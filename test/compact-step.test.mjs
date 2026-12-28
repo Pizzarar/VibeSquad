@@ -81,8 +81,8 @@ function setup(mode) {
   return { dir, r, compactor, restarts, watch, laneLog };
 }
 
-const buddy = (id, provider = "claude") => ({ id, provider, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
-const lead = (id, provider = "claude") => ({ id, provider, title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
+const buddy = (id, provider = "claude") => ({ wakeVersion: 1, wakeOrigins: [], id, provider, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
+const lead = (id, provider = "claude") => ({ wakeVersion: 1, wakeOrigins: [], id, provider, title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
 const compacts = (r) => r.sent.filter((s) => s.text.startsWith("/compact"));
 
 test("buddy: compaction under the cap -> no restart, same id, outcome in its own lane log", async () => {

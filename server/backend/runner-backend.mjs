@@ -1,6 +1,6 @@
 import { requireWake, wakeFields, withWakeOrigins } from "../wake-origin.mjs";
 import { foldWake, mergeWakeFields, wakeRecord } from "../../runner/wake-record.mjs";
-import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
+import { restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 // RunnerBackend: the AgentBackend seam over the VS agent runner's HTTP API (docs/PLAN_OWN_DAEMON.md Block 3).
 // squad/team/lane/role/ord/profile are first-class fields on the runner record; this class maps them (and the
 // runner's event log) back into the agent shapes callers read.
@@ -285,7 +285,10 @@ export function toAgent(rec) {
   }
   labels.backend = "runner";
   return {
-    ...eventOrigin(rec),
+    // Preserve the source version. Re-stamping an older/unknown snapshot
+    // as a new event would turn it into a verified runner source.
+    ...(rec.wakeVersion != null ? { wakeVersion: rec.wakeVersion, wakeOrigins: rec.wakeOrigins } : mergeWakeFields(rec)),
+    ...(rec.readOnlySpawn || restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}),
     id: rec.id,
     provider: rec.provider,
     model: rec.model ?? null,
@@ -450,7 +453,7 @@ export function feedFoldLine(st, line) {
   if (e.type !== "meta" && e.type !== "archive") st.lastLiveTs = e.ts;
   if (e.type === "input" || e.type === "created") st.lastPromptTs = e.ts;
   if (isTurnProgressEvent(e)) st.lastProgressTs = e.ts;
-  if (e.type === "created") { st.created = { provider: e.provider, model: e.model, cwd: e.cwd, ts: e.ts }; Object.assign(st.meta, e.meta); }
+  if (e.type === "created") { st.created = { provider: e.provider, model: e.model, cwd: e.cwd, ts: e.ts, readOnlySpawn: restrictedSpawnMeta(e.meta) }; Object.assign(st.meta, e.meta); }
   else if (e.type === "meta") {
     if (st.offered?.efforts?.length && e.patch?.model !== undefined && e.patch.model !== (st.meta.model ?? st.created?.model)) {
       st.offered = { ...st.offered, efforts: [] };
@@ -497,7 +500,7 @@ export function finishFold(id, st, home, env, liveness) {
     !st.sessionId.startsWith("-");
   const { created, meta } = st;
   return toAgent({
-    ...st.wake, id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}),
+    ...st.wake, readOnlySpawn: created.readOnlySpawn, id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}),
     status: st.exited ? "exited" : status, createdAt: created.ts, updatedAt: st.hasLast ? st.lastTs : undefined, archivedAt: st.archivedAt,
     lastPromptAt: st.lastPromptTs ?? null, lastProgressAt: st.lastProgressTs ?? null,
     usage: st.usage, turns: st.turns ?? 0, pendingPermissions: [...st.perms.values()], resumable, openTool: oldestOpenTool(st.tools), bgHeld: st.bgHeld === true && status === "idle" && !st.exited,
@@ -522,7 +525,7 @@ export const ROSTER_FOLD = {
     if (foldVersion) return foldVersion;
     let tools = "";
     try { tools = fs.readFileSync(path.join(REPO_ROOT, "runner", "open-tools.mjs"), "utf8"); } catch { tools = String(Math.random()); } // unreadable: never trust an old index
-    foldVersion = createHash("sha1").update([newFoldState, feedFoldLine, saveFoldState, loadFoldState, isTurnProgressEvent, foldWake, mergeWakeFields, wakeRecord].map(String).join("|") + tools + JSON.stringify([...NON_PROGRESS_LOG_EVENTS]) + JSON.stringify(USAGE_KEYS)).digest("hex").slice(0, 16);
+    foldVersion = createHash("sha1").update([newFoldState, feedFoldLine, restrictedSpawnMeta, saveFoldState, loadFoldState, isTurnProgressEvent, foldWake, mergeWakeFields, wakeRecord].map(String).join("|") + tools + JSON.stringify([...NON_PROGRESS_LOG_EVENTS]) + JSON.stringify(USAGE_KEYS)).digest("hex").slice(0, 16);
     return foldVersion;
   },
 };

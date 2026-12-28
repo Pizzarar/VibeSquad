@@ -174,7 +174,7 @@ test("r5 H3: Buddies have no 80k warning, compact at 150k, restart only at 250k,
   t.after(() => rmSync(rootDir, { recursive: true, force: true }));
   const r = makeFakeRunner();
   r.agents.set("rn-bud", {
-    id: "rn-bud",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-bud",
     provider: "claude",
     status: "idle",
     labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },

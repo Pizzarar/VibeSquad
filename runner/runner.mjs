@@ -826,7 +826,9 @@ function projectUsage(u) {
 
 // The status record of a fold state (no liveness: status() adds that).
 function foldRecord(id, st) {
-  return { ...st.wake, id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
+  // Match agentCallerRecord even if a later config change replaced plan mode.
+  const restricted = restrictedSpawnMeta(st.created.meta) || restrictedSpawnMeta(st.meta);
+  return { ...st.wake, ...(restricted ? { readOnlySpawn: true } : {}), id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
 }
 
 // idea-1144: watch-open errors that are transient (inotify instance/watch budget exhausted): retried with a capped backoff.

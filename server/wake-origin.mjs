@@ -53,11 +53,28 @@ export function snapshotWake(id, snapshot) {
   return snapshot;
 }
 
+// A system author is not proof of a system-only entry. Walk nested watch
+// items, suite runs, reviewer metadata and refs, including future wrappers.
+export function runnerWakeRefs(entry) {
+  const ids = new Set(), seen = new Set(), pending = [entry];
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === "string") {
+      for (const match of value.matchAll(/\brn-[a-zA-Z0-9_-]+/g)) ids.add(match[0]);
+    } else if (value && typeof value === "object" && !seen.has(value)) {
+      seen.add(value);
+      for (const [key, child] of Object.entries(value)) {
+        if (key.includes("rn-")) pending.push(key);
+        pending.push(child);
+      }
+    }
+  }
+  return [...ids];
+}
+
 export async function resolveWakeSources(entry, lookup) {
   if (!mayWake(entry) || (entry?.refs != null && !Array.isArray(entry.refs))) return null;
-  const ids = new Set([entry?.agent, entry?.reviewMediums?.reviewerId, entry?.claudeCross?.reviewerId,
-    entry?.crossLine?.reviewerId, ...(entry?.refs ?? [])]
-    .filter(id => typeof id === "string").map(id => id.trim()).filter(id => id.startsWith("rn-")));
+  const ids = runnerWakeRefs(entry);
   const sources = [entry];
   for (const id of ids) {
     try {

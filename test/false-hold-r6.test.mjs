@@ -116,7 +116,7 @@ test("r6 H1: brainstormRestartTokens=150000 reads as 250k (team and global); cus
     ],
   }));
 
-  const agentIn = (team, lane) => ({ id: `rn-${team}`, provider: "claude", status: "idle", labels: { role: "brainstorm", team, lane } });
+  const agentIn = (team, lane) => ({ wakeVersion: 1, wakeOrigins: [], id: `rn-${team}`, provider: "claude", status: "idle", labels: { role: "brainstorm", team, lane } });
   assert.equal(loadBrainstormThresholds(agentIn("old", "l"), rootDir).restartTokens, 250_000, "team 150000 migrates to 250k");
   assert.equal(loadBrainstormThresholds(agentIn("global", "g"), rootDir).restartTokens, 250_000, "global 150000 migrates to 250k");
   assert.equal(loadBrainstormThresholds(agentIn("custom", "c"), rootDir).restartTokens, 180_000, "custom owner value stays");
@@ -224,7 +224,7 @@ test("r8 H3: Buddy at 260k defers while queued, starting, or mid-turn (event or 
     ["rn-b-running", "codex", "running", {}],
     ["rn-b-hasq", "claude", "idle", { queued: true }],
   ]) {
-    r.agents.set(id, { id, provider, status, ...extra, labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } });
+    r.agents.set(id, { wakeVersion: 1, wakeOrigins: [], id, provider, status, ...extra, labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } });
     r.usage(id, 260_000, status);
     await tick();
   }
@@ -242,13 +242,13 @@ test("r8 H3: Buddy at 260k defers while queued, starting, or mid-turn (event or 
     if (id === "rn-b-freshq") return { agent: { ...r.agents.get(id), status: "idle", queued: true } };
     return origFetch(id);
   };
-  r.agents.set("rn-b-freshq", { id: "rn-b-freshq", provider: "claude", status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } });
+  r.agents.set("rn-b-freshq", { wakeVersion: 1, wakeOrigins: [], id: "rn-b-freshq", provider: "claude", status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } });
   r.usage("rn-b-freshq", 260_000, "idle");
   await tick();
   assert.ok(!restarts.includes("rn-b-freshq"), "fresh snapshot with queued must defer restart");
 
   // Errored Buddy still restarts at 260k.
-  r.agents.set("rn-b-err", { id: "rn-b-err", provider: "claude", status: "error", labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } });
+  r.agents.set("rn-b-err", { wakeVersion: 1, wakeOrigins: [], id: "rn-b-err", provider: "claude", status: "error", labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } });
   r.usage("rn-b-err", 260_000, "error");
   await tick();
   assert.ok(restarts.includes("rn-b-err"), "errored Buddy still restarts at 260k");
@@ -327,7 +327,7 @@ test("r10 M1: runner read of 260k decides over concurrent idle 100k snapshot; no
   t.after(() => w.stop());
 
   r.agents.set("rn-b-shrink", {
-    id: "rn-b-shrink",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-b-shrink",
     provider: "claude",
     status: "idle",
     queued: false,
@@ -353,13 +353,13 @@ test("r10 M1: runner read of 260k decides over concurrent idle 100k snapshot; no
 
   // A snapshot with no usage number does not count as small.
   r.agents.set("rn-b-nousage", {
-    id: "rn-b-nousage",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-b-nousage",
     provider: "claude",
     status: "idle",
     queued: false,
     labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
   });
-  r.fetchAgent = async (id) => ({ agent: { id, provider: "claude", status: "idle", queued: false, labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } } });
+  r.fetchAgent = async (id) => ({ agent: { wakeVersion: 1, wakeOrigins: [], id, provider: "claude", status: "idle", queued: false, labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" } } });
   r.usage("rn-b-nousage", 260_000, "idle");
   await tick(40);
   assert.deepEqual(restarts, ["rn-b-shrink", "rn-b-nousage"], "no-usage snapshot must not suppress restart");
@@ -392,7 +392,7 @@ test("r11 M1: fetched 100k resolving after newer 265k upsert triggers one rechec
   t.after(() => w.stop());
 
   r.agents.set("rn-b-grow", {
-    id: "rn-b-grow",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-b-grow",
     provider: "claude",
     status: "idle",
     queued: false,
@@ -711,7 +711,7 @@ test("r9 H3: newer queued event wins over older idle fetchAgent snapshot; restar
   t.after(() => w.stop());
 
   r.agents.set("rn-b-race", {
-    id: "rn-b-race",
+    wakeVersion: 1, wakeOrigins: [], id: "rn-b-race",
     provider: "claude",
     status: "idle",
     queued: false,
@@ -894,7 +894,7 @@ test("r13 M2: Buddy over restart cap during busy lower-cap compaction is re-eval
     let releaseCompact;
     const calls = [];
     const buddy = {
-      id: "rn-buddy-r13m2",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r13m2",
       provider: "claude",
       status: "idle",
       labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
@@ -967,7 +967,7 @@ test("r14 M1: ok compaction measured below restartTokens drops queued rechecks u
     let inPostSettle = false;
     const calls = [];
     const buddy = {
-      id: "rn-buddy-r14m1",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r14m1",
       provider: "claude",
       status: "idle",
       labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
@@ -1220,7 +1220,7 @@ test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is dec
     let emittedDuringSpend = false;
     let fetchCalls = 0;
     const buddy = {
-      id: "rn-buddy-r15-real",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r15-real",
       provider: "claude",
       status: "idle",
       labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
@@ -1311,7 +1311,7 @@ test("r15 M1: queued over-cap reading after ok(<restartTokens) compaction is dec
     let inPostSettle = false;
     const calls = [];
     const buddy = {
-      id: "rn-buddy-r15-ctrl",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r15-ctrl",
       provider: "claude",
       status: "idle",
       labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
@@ -1494,7 +1494,7 @@ test("r16: event only says look; runner read inside evaluation decides", async (
     const compactDone = deferred();
     let fetchCount = 0;
     const buddy = {
-      id: "rn-buddy-r16",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r16",
       provider: "claude",
       status: "idle",
       queued: false,
@@ -1759,7 +1759,7 @@ test("r17: restart stage reads runner last and re-checks wake eligibility", asyn
     let fetchCount = 0;
     let listCount = 0;
     const buddy = {
-      id: "rn-buddy-r17",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r17",
       provider: "claude",
       status: "idle",
       queued: false,
@@ -1966,7 +1966,7 @@ test("r18: retry check uses the final snapshot and keeps unknown state eligible"
     let fetchCount = 0;
     let listCount = 0;
     const buddy = {
-      id: "rn-buddy-r18",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r18",
       provider: "claude",
       status: "idle",
       queued: false,
@@ -2185,7 +2185,7 @@ test("r19: retry matches live map only and uses one final snapshot for scope, us
     let fetchCount = 0;
     let listCount = 0;
     const buddy = {
-      id: "rn-buddy-r19",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r19",
       provider: "claude",
       status: "idle",
       queued: false,
@@ -2467,7 +2467,7 @@ test("r20: retry reads the roster once and keeps peer-blocked Buddies eligible",
     let fetchCount = 0;
     let listCount = 0;
     const buddy = {
-      id: "rn-buddy-r20",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r20",
       provider: "claude",
       status: "idle",
       queued: false,
@@ -2542,7 +2542,7 @@ test("r20: retry reads the roster once and keeps peer-blocked Buddies eligible",
       t.after(() => rmSync(home, { recursive: true, force: true }));
       const start = Date.now();
       const record = (id, lane, contextTokens, seq) => ({
-        id,
+        wakeVersion: 1, wakeOrigins: [], id,
         provider: "codex",
         cwd: home,
         status: "idle",
@@ -3235,7 +3235,7 @@ test("r22: retry restores direct subject read before peer-only roster read", asy
     let fetchCount = 0;
     let listCount = 0;
     const buddy = {
-      id: "rn-buddy-r22",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r22",
       provider: "claude",
       status: "idle",
       queued: false,
@@ -3315,7 +3315,7 @@ test("r22: retry restores direct subject read before peer-only roster read", asy
       t.after(() => rmSync(home, { recursive: true, force: true }));
       const start = Date.now();
       const record = (id, lane, contextTokens, seq) => ({
-        id,
+        wakeVersion: 1, wakeOrigins: [], id,
         provider: "codex",
         cwd: home,
         status: "idle",

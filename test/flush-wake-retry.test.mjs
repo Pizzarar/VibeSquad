@@ -767,3 +767,33 @@ test(
     assert.ok(elapsed < 4500, `process exited promptly without waiting on 60s retry timer (${elapsed}ms)`);
   }),
 );
+
+test("r9 pending watch rechecks a missing member without dropping unrelated authorized work after Review steer",
+  withSandbox(async sb => {
+    const { withExactWakeOrigins } = await import("../server/wake-origin.mjs");
+    const clean = { wakeVersion: 1, wakeOrigins: [] };
+    const lead = mkLead("rn-lead", sb.repo, { ...clean, status: "running" });
+    const watched = mkWorker("rn-watch", sb.repo, { ...clean, status: "closed", archivedAt: new Date().toISOString() });
+    const plain = mkWorker("rn-plain", sb.repo, clean);
+    const agents = new Map([lead, watched, plain].map(a => [a.id, a]));
+    const h = makeHarness(sb, agents, { watchSets: {}, leadWakeCooldownMs: 10,
+      timelineByAgent: new Map([[watched.id, [{ item: { type: "assistant_message", text: "PASS 0/0/0 watched" }, turnEnd: true }]]]) });
+    try {
+      const { id } = addWatch({ owner: lead.id, team: "vibesquad", lane: "feat-alpha",
+        items: [{ kind: "agent", ref: watched.id }] }, { home: sb.home });
+      await h.watch.tick();
+      assert.ok(h.watch.get(id).pings.length);
+      appendTeamLog(sb.home, [{ agent: plain.id, type: "done", text: "PASS 0/0/0 unrelated", refs: [plain.id] }]);
+      h.scanLogs(false);
+      await wait(80);
+      assert.equal(h.sent.length, 0);
+      agents.delete(watched.id);
+      lead.status = "idle";
+      lead.wakeOrigins = [{ id: "rn-review", readOnlySpawn: true }];
+      await withExactWakeOrigins(lead, () => h.emit("agent.turn_ended", { agent: lead, turnId: "end", outcome: { kind: "completed" } }));
+      await wait(100);
+      assert.equal(h.sent.length, 1);
+      assert.match(h.sent[0].text, /unrelated/);
+      assert.doesNotMatch(h.sent[0].text, /Watch |watched/);
+    } finally { h.stop(); }
+  }));

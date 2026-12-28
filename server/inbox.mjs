@@ -1,3 +1,4 @@
+import { mergeWakeFields } from "../runner/wake-record.mjs";
 import { requireWake, resolveWakeSources, wakeFields, withWakeOrigins } from "./wake-origin.mjs";
 import { existsSync, mkdirSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -125,7 +126,7 @@ const cardsMutation = (file, mutate) => (data) => {
   const out = mutate(cards);
   const result = out === undefined ? cards : out;
   if (before) for (const card of result) {
-    if (before.get(card.id) !== JSON.stringify(card)) Object.assign(card, origin);
+    if (before.get(card.id) !== JSON.stringify(card)) Object.assign(card, mergeWakeFields(card, origin));
   }
   return result;
 };
@@ -935,6 +936,20 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
           throw new Error(`cannot merge ${foreign.id} into alpha-tester card ${targetId}: a tester card only takes the same tester's cards from the same Squad (merge the tester card into the other card instead)`);
         }
       }
+
+      Object.assign(target, mergeWakeFields(target, ...sources));
+      // A card has one metadata slot per review type. Keep every reviewer
+      // as a source even when that slot was already occupied.
+      const refs = new Set(target.refs ?? []);
+      for (const src of sources) {
+        for (const ref of src.refs ?? []) refs.add(ref);
+        for (const key of ["reviewMediums", "claudeCross", "crossLine"]) {
+          if (!src[key]) continue;
+          target[key] ??= src[key];
+          if (src[key].reviewerId) refs.add(src[key].reviewerId);
+        }
+      }
+      if (refs.size) target.refs = [...refs];
 
       const bullets = [...toBulletLines(target.text)];
       const mergedFrom = new Set([...(Array.isArray(target.mergedFromIds) ? target.mergedFromIds : [])]);

@@ -1855,3 +1855,27 @@ test("r8 unstamped inputs-consumed inherits the current turn", async () => {
   const row = stampWakeEvent("worker", { type: "inputs-consumed" }, () => ({ wake: reviewWake }));
   assert.deepEqual(row.wakeOrigins, reviewWake.wakeOrigins);
 });
+
+test("r9 token watcher respects the original Lead restriction through HTTP and cold roster folds", async t => {
+  const { startTokenWatcher } = await import("../server/token-watch.mjs");
+  const { newFoldState, feedFoldLine, finishFold } = await import("../server/backend/runner-backend.mjs");
+  const s = await squad();
+  t.after(s.stop);
+  const id = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "lead", permissionMode: "plan",
+  } });
+  const home = tmp();
+  writeDiscovery(home, { port: s.port, token: ADMIN });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), hooks: false });
+  const evaluateLead = t.mock.fn();
+  const watcher = startTokenWatcher({ runner: backend, coordinator: { evaluateLead }, isAsleep: () => false });
+  t.after(() => watcher.stop());
+  assert.equal((await s.call("admin", "POST", "/agents/" + id + "/config", { modeId: "auto" })).status, 202);
+  const cold = newFoldState();
+  for (const row of s.runner.timeline(id)) feedFoldLine(cold, JSON.stringify(row));
+  for (const a of [(await backend.fetchAgent(id)).agent, finishFold(id, cold, home, {}, null)]) {
+    assert.equal(a.modeId, "auto");
+    await watcher.evaluate({ ...a, status: "idle", lastUsage: { contextWindowUsedTokens: 310000 } });
+  }
+  assert.equal(evaluateLead.mock.calls.filter(c => c.arguments[0].id === id).length, 0);
+});

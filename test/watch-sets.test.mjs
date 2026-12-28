@@ -47,7 +47,10 @@ function engineFor(sb, { clock, attempt = true, ...opts } = {}) {
   return { engine, delivered, clock: c };
 }
 
-const agentEv = (id, status, extra = {}) => ({ kind: "status", agentId: id, agent: { id, status, labels: { role: "worker" }, ...extra } });
+const cleanSnapshot = id => ({ id, status: "idle", wakeVersion: 1, wakeOrigins: [] });
+const suiteEngineFor = (sb, opts) => engineFor(sb, { getAgent: cleanSnapshot, ...opts });
+
+const agentEv = (id, status, extra = {}) => ({ kind: "status", agentId: id, agent: { ...cleanSnapshot(id), status, labels: { role: "worker" }, ...extra } });
 const doneEntry = (agent, at, text = "PASS: shipped", refs = []) => ({ ts: iso(at), agent, lane: "vibesquad", type: "done", text, refs });
 
 // ---------------------------------------------------------------------------
@@ -645,14 +648,14 @@ test("suite item: a last-run record in a group/other-open or symlinked lock dir 
     const link = join(sb.dir, "linked");
     symlinkSync(real, link);
     const a = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-runner" }] }, { home: sb.home, now: T0 });
-    const viaLink = engineFor({ ...sb, tmp: link }, { clock: { t: T0 + 3000 } });
+    const viaLink = suiteEngineFor({ ...sb, tmp: link }, { clock: { t: T0 + 3000 } });
     await viaLink.engine.tick();
     assert.equal(viaLink.delivered.length, 0, "a symlinked lock dir is not read");
     viaLink.engine.stop?.();
     // The sandbox's own dir, opened up to group/other.
     writeFileSync(join(sb.tmp, SUITE_RESULT_FILE), pass);
     chmodSync(sb.tmp, 0o775);
-    const { engine, delivered, clock } = engineFor(sb, { clock: { t: T0 + 3000 } });
+    const { engine, delivered, clock } = suiteEngineFor(sb, { clock: { t: T0 + 3000 } });
     await engine.tick();
     assert.equal(delivered.length, 0, "an open lock dir is not read");
     assert.notEqual(engine.get(a.id).items[0].state, "done");
@@ -672,7 +675,7 @@ test("suite watches ignore foreign and unidentified full runs unless explicitly 
     const watch = (ref) => addWatch({ owner: "rn-lead", items: [{ kind: "suite", ref }] }, { home: sb.home, now: T0 }).id;
     const bound = watch("rn-lead");
     const any = watch("");
-    const { engine, delivered, clock } = engineFor(sb);
+    const { engine, delivered, clock } = suiteEngineFor(sb);
     const finish = async (pid, agentId) => {
       const startedAt = ++clock.t;
       const rec = { agentId, pid, startedAt, finishedAt: ++clock.t, full: true, tests: 5, pass: 5, fail: 0 };
@@ -700,7 +703,7 @@ test("suite item: PASS record = done, FAIL record = done-with-FAIL (pinged), dea
     const lockFile = join(sb.tmp, SUITE_LOCK_FILE);
     // FAIL with another item still pending -> a stall-type ping reporting the FAIL.
     const a = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-runner" }, { kind: "agent", ref: "w-1" }] }, { home: sb.home, now: T0 });
-    const { engine, delivered, clock } = engineFor(sb);
+    const { engine, delivered, clock } = suiteEngineFor(sb);
     engine.onRunnerEvent(agentEv("w-1", "running"));
     writeFileSync(lockFile, JSON.stringify({ pid: 111, agentId: "rn-runner", startedAt: T0 + 1000, full: true, files: [] }));
     clock.t = T0 + 20 * MIN; // a live holder never stalls, however long it runs
@@ -759,7 +762,7 @@ test("suite item: only a full run started after registration counts; a queued 17
 
     // (a) Partial PASS records (one with full:false, one old record with no `full` field) never satisfy the item.
     const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: T0 });
-    const { engine, delivered, clock } = engineFor(sb);
+    const { engine, delivered, clock } = suiteEngineFor(sb);
     writeFileSync(resultFile, JSON.stringify(partial(T0 + 1000)));
     clock.t = T0 + 2 * MIN;
     await engine.tick();
@@ -846,7 +849,7 @@ const FULL = (pid, extra = {}) => ({ pid, agentId: "rn-a", startedAt: NOW - 5 * 
 const PART = (pid) => ({ pid, agentId: "rn-p", startedAt: NOW + 1000, full: false, files: ["a", "b", "c", "d", "e"] });
 async function suiteWatch(sb, armAt) {
   const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: armAt });
-  const ctl = engineFor(sb, { clock: { t: armAt + MIN }, alive: (pid) => pid === 111 || pid === 222 });
+  const ctl = suiteEngineFor(sb, { clock: { t: armAt + MIN }, alive: (pid) => pid === 111 || pid === 222 });
   await ctl.engine.tick();
   return { ...ctl, item: () => ctl.engine.get(a.id).items[0] };
 }
@@ -949,7 +952,7 @@ test("M1: a full run tracked since arming that dies with nobody taking the lock 
     const alive = new Set([111]);
     writeFileSync(paths.lock, JSON.stringify(FULL(111)));
     const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW });
-    const ctl = engineFor(sb, { clock: { t: NOW + MIN }, alive: (pid) => alive.has(pid) });
+    const ctl = suiteEngineFor(sb, { clock: { t: NOW + MIN }, alive: (pid) => alive.has(pid) });
     await ctl.engine.tick();
     assert.equal(ctl.engine.get(a.id).items[0].phase, "running");
     alive.delete(111);
@@ -980,7 +983,7 @@ test("H2: a primary partial record carries lastFull, and that full result is jud
     writeFileSync(mine.lock, JSON.stringify(p));
     finishSlot(mine, p, { tests: 5, pass: 5, fail: 0, failingFiles: [] });
     const a1 = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW - 10 * MIN });
-    const { engine, delivered } = engineFor(sb, { clock: { t: Date.now() + 1000 }, legacyTmpdir: legacy });
+    const { engine, delivered } = suiteEngineFor(sb, { clock: { t: Date.now() + 1000 }, legacyTmpdir: legacy });
     await engine.tick();
     assert.equal(engine.get(a1.id).items[0].state, "done");
     assert.match(delivered[0].text, /PASS 3\/3/);
@@ -1002,7 +1005,7 @@ test("H1 (round 3): a legacy mirror reclaimed after the PASS leaves a died recor
     assert.equal(readLast(old).died, true);
     const arm = NOW - 10 * MIN;
     const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: arm });
-    const { engine, delivered } = engineFor(sb, { clock: { t: Date.now() + 1000 }, legacyTmpdir: legacy });
+    const { engine, delivered } = suiteEngineFor(sb, { clock: { t: Date.now() + 1000 }, legacyTmpdir: legacy });
     await engine.tick();
     assert.equal(engine.get(a.id).items[0].state, "done");
     assert.match(delivered[0].text, /PASS 4\/4/);
@@ -1031,7 +1034,7 @@ test("round 4 H2: an old partial record in primary, an older PASS in the legacy 
     writeFileSync(mine.last, JSON.stringify({ ...PART(114), startedAt: NOW - 2 * MIN, finishedAt: NOW - MIN }));
     writeFileSync(old.last, JSON.stringify(FULL(115, { startedAt: NOW - 8 * MIN, finishedAt: NOW - 7 * MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] })));
     const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW - 10 * MIN });
-    const ctl = engineFor(sb, { clock: { t: Date.now() + 1000 }, legacyTmpdir: legacy });
+    const ctl = suiteEngineFor(sb, { clock: { t: Date.now() + 1000 }, legacyTmpdir: legacy });
     await ctl.engine.tick();
     assert.equal(ctl.engine.get(a.id).items[0].state, "waiting");
     assert.equal(ctl.delivered.length, 0);
@@ -1047,7 +1050,7 @@ test("M1 (round 3): armed against an already-dead holder, then reclaimed: tracks
     const dead = FULL(333, { startedAt: NOW - MIN });
     writeFileSync(paths.lock, JSON.stringify(dead));
     const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW });
-    const ctl = engineFor(sb, { clock: { t: NOW + MIN }, alive: (pid) => pid === 222 });
+    const ctl = suiteEngineFor(sb, { clock: { t: NOW + MIN }, alive: (pid) => pid === 222 });
     await ctl.engine.tick();
     assert.equal(ctl.engine.get(a.id).items[0].phase, "queued", "a holder dead before arming is not tracked");
     recordDied(paths, dead);
@@ -1140,7 +1143,7 @@ test("restart item: restart-<ts>.json ok:true = done, ok:false = stall, none aft
   try {
     writeFileSync(join(sb.home, "restart-old.json"), JSON.stringify({ startedAt: iso(T0 - 5 * MIN), finishedAt: iso(T0 - 4 * MIN), ok: true, cutAgents: [] }));
     const a = addWatch({ owner: "lead-1", items: [{ kind: "restart" }] }, { home: sb.home, now: T0 });
-    const { engine, delivered, clock } = engineFor(sb);
+    const { engine, delivered, clock } = suiteEngineFor(sb);
     await engine.tick();
     assert.equal(delivered.length, 0, "a record from before registration is not ours");
     writeFileSync(join(sb.home, "restart-dry.json"), JSON.stringify({ startedAt: iso(T0 + 1), finishedAt: iso(T0 + 2), dryRun: true, ok: true }));
@@ -5068,7 +5071,7 @@ test("idea-3585: watch completion line skips mid-turn narration before the verdi
     const clock = { t: T0 };
     const pass = "PASS 0/0/4 823839cd8..cef871aa2";
     const fullTurn = `Release files are display-only. Now check the tests.\n${pass}\nAll findings resolved.`;
-    const { engine, delivered } = engineFor(sb, { clock, lastMessage: async () => fullTurn });
+    const { engine, delivered } = engineFor(sb, { clock, getAgent: cleanSnapshot, lastMessage: async () => fullTurn });
     engine.onRunnerEvent(agentEv("rn-252", "running", { labels: { role: "worker", profile: "Review" } }));
     addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "rn-252" }] }, { home: sb.home, now: clock.t });
     clock.t += 1000;
@@ -5364,4 +5367,54 @@ test("watch polls merge persisted origins and ignore the tick caller", async () 
       assert.equal(delivered.length, denied ? 0 : 1);
     } finally { sb.cleanup(); }
   }
+});
+
+import { resolveWakeSources } from "../server/wake-origin.mjs";
+
+for (const state of ["missing", "incomplete", "clean", "missing owner"]) {
+  test(`r9 watch verifies ${state} snapshots before pinging a Lead`, async t => {
+    const sb = sandbox();
+    t.after(sb.cleanup);
+    const owner = "rn-lead", ref = "rn-watched";
+    const origin = { id: "rn-writer", profile: "Implement", role: "worker", readOnlySpawn: false };
+    addWatch({ owner, items: [{ kind: "agent", ref }], stallMin: 1 }, { home: sb.home, now: T0 });
+    const { engine, delivered, clock } = engineFor(sb, {
+      getAgent: async id => {
+        if (id === owner && state === "missing owner" || id === ref && state === "missing") return null;
+        if (id === ref && state === "incomplete") return { id, status: "idle" };
+        return { id, status: "idle", wakeVersion: 1, wakeOrigins: id === ref ? [origin] : [] };
+      },
+      lastMessage: async () => "finished",
+    });
+    await engine.tick();
+    clock.t += 2 * MIN;
+    await engine.tick();
+    assert.equal(delivered.length, state === "clean" ? 1 : 0);
+    if (state === "clean") {
+      assert.equal(delivered[0].owner, owner);
+      assert.deepEqual(delivered[0].wakeOrigins, [origin]);
+    }
+  });
+}
+
+test("r9 nested watch refs cannot be treated as unstamped system work", async () => {
+  for (const src of [{ set: { items: [{ ref: "rn-missing" }] } }, { refs: [{ id: "rn-missing" }] }, { owner: "rn-missing" },
+    { nested: { "rn-missing": true } }, { text: "received from rn-missing." }]) {
+    assert.equal(await resolveWakeSources({ agent: "watch", ...src }, () => null), null);
+  }
+});
+
+test("r9 watch backfill checks a report's other sources before using its text", async t => {
+  const sb = sandbox();
+  t.after(sb.cleanup);
+  const ref = "rn-watched";
+  addWatch({ owner: "rn-lead", items: [{ kind: "agent", ref }] }, { home: sb.home, now: T0 });
+  mkdirSync(join(sb.home, "teams", "vibesquad"), { recursive: true });
+  appendFileSync(join(sb.home, "teams", "vibesquad", "log.jsonl"),
+    JSON.stringify(doneEntry(ref, T0 + 1000, "PASS: while down", ["rn-missing"])) + "\n");
+  const { engine, delivered } = engineFor(sb, {
+    getAgent: id => id === "rn-missing" ? null : cleanSnapshot(id),
+  });
+  await engine.tick();
+  assert.equal(delivered.length, 0);
 });

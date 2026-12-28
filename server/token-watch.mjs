@@ -1,3 +1,6 @@
+import { mergeWakeFields } from "../runner/wake-record.mjs";
+import { restrictedSpawnMeta } from "./spawn-caller.mjs";
+import { mayWake, snapshotWake, withWakeOrigins, withExactWakeOrigins } from "./wake-origin.mjs";
 // Server-side context watcher for runner agents (PLAN_PLUGIN_DUTIES_PORT T1). Drives lead compact-first at 150k/250k
 // with 250k/300k successor handoff, and Buddy compact-first at 150k with automatic restart at 250k (no lead wrap-up nudge
 // or Buddy 80k warning), from the runner's usage-bearing "agent" upserts. Idempotent through labels across restarts/replays.
@@ -91,8 +94,12 @@ export function startTokenWatcher({
     if (typeof runner.fetchAgent !== "function") return null;
     try {
       const a = (await runner.fetchAgent(id))?.agent ?? null;
-      return a && (!a.id || a.id === id) ? a : null;
-    } catch { return null; }
+      return a && (a.id === id || (!a.id && !id.startsWith("rn-"))) ? a : null;
+    } catch (err) {
+      // Only a transient read failure permits the existing event fallback.
+      // A missing or mismatched record must never authorize a restart.
+      return isAgentNotFoundError(err) ? null : undefined;
+    }
   }
 
   // Compaction logs to the agent's own lane. Buddies use it by default.
@@ -173,9 +180,10 @@ export function startTokenWatcher({
     if (isRecheck) {
       if (goneOrStopped()) return;
       if (prefetched && !isLiveBuddy(prefetched)) { liveStop(); return; }
+      if (prefetched === null && agent.id.startsWith("rn-")) return;
       if (!prefetched && afterCompactBelowCap) return { compactedBelowCap: true };
       agent = prefetched ?? live.get(agent.id) ?? agent;
-      if (!prefetched && !isLiveBuddy(agent)) return;
+      if (!isLiveBuddy(agent) || !canAutomate(agent.id, agent)) return;
       if (isAsleep(agent)) { restartWaiting.delete(agent.id); return; }
       labels = agent.labels ?? {};
     }
@@ -245,7 +253,9 @@ export function startTokenWatcher({
     const isRetry = restartRetried.has(agent.id);
     const nowSnap = await readFreshAgent(agent.id);
     if (goneOrStopped()) return;
-    const current = nowSnap ?? live.get(agent.id) ?? agent;
+    if (nowSnap === null && agent.id.startsWith("rn-")) return;
+    const current = nowSnap ?? prefetched ?? live.get(agent.id) ?? agent;
+    if (!canAutomate(agent.id, current)) return;
     if (!isLiveBuddy(current) || (live.has(agent.id) && !isLiveBuddy(live.get(agent.id)))) { liveStop(); return; }
     if (isAsleep(current)) { restartWaiting.delete(agent.id); return; }
     if (isBusyForRestart(current) || isBusyForRestart(live.get(agent.id))) { restartWaiting.add(agent.id); return; }
@@ -276,7 +286,9 @@ export function startTokenWatcher({
     let res;
     let err = null;
     try {
-      res = await restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: finalUsed, oldAgent: current });
+      if (live.has(agent.id) && !canAutomate(agent.id, live.get(agent.id))) { restarted.delete(agent.id); return; }
+      res = await withWakeOrigins(snapshotWake(agent.id, current), () =>
+        restartBuddy({ agentId: agent.id, reason: "auto-token-limit", usedTokens: finalUsed, oldAgent: current }));
     } catch (e) {
       err = e;
     }
@@ -307,12 +319,22 @@ export function startTokenWatcher({
   }
 
   // source "roster": a startup / reconnect seed. Leads and Buddies evaluate it as before; workers only observe it (old usage, idea-162 P0).
-  async function evaluate(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false } = {}) {
+  function canAutomate(id, agent) {
+    return agent && !restrictedSpawnMeta(agent) && mayWake(snapshotWake(id, agent));
+  }
+
+  async function evaluate(agent, opts) {
+    return withExactWakeOrigins(snapshotWake(agent?.id, agent), () => evaluateSnapshot(agent, opts));
+  }
+
+  async function evaluateSnapshot(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false } = {}) {
     if (!agent?.id || agent.archivedAt || agent.status === "closed") return { role: "skip" };
     // B11a: an asleep Squad gets no automated nudge, handoff, compaction or Buddy restart (nothing is killed); the next usage
     // event after a wake evaluates it as usual.
     if (isAsleep(agent)) return { role: "skip", asleep: true };
     const role = effectiveAgentRole(agent);
+    // The worker guard records metrics only, including for Review workers.
+    if ((role === "lead" || role === "brainstorm") && !canAutomate(agent.id, agent)) return { role: "skip" };
     if (role === "lead") {
       const result = await coord.evaluateLead(agent);
       // idea-2910 r3 (H1): a capped stamp claimed elsewhere (another process, or this one before a restart) is kept while its spawn
@@ -358,7 +380,7 @@ export function startTokenWatcher({
   // stamp is orphaned and evaluateLead clears it and hands off again (instead of the lead idling stranded until some later upsert).
   function reviveCappedPredecessor(succ, removed) {
     const fromId = String(succ?.labels?.["vs.handoff-from"] ?? "").trim();
-    if (!fromId || fromId === succ.id) return;
+    if (!fromId || fromId === succ.id || !canAutomate(succ.id, succ)) return;
     if (!removed && !succ.archivedAt && !isRetiredAgent(succ) && effectiveAgentRole(succ) === "lead") return;
     const pred = live.get(fromId);
     if (!pred || pred.archivedAt || effectiveAgentRole(pred) !== "lead" || pred.labels?.[CAPPED_HANDOFF_LABEL] !== "1") return;
@@ -390,6 +412,11 @@ export function startTokenWatcher({
     const seen = live.get(id);
     const fresh = seen ?? (typeof runner.fetchAgent === "function" ? (await runner.fetchAgent(id).catch(() => null))?.agent : null);
     if (!fresh || fresh.archivedAt || fresh.status === "closed") return;
+    return withExactWakeOrigins(mergeWakeFields(snapshotWake(id, fresh), ev), () =>
+      canAutomate(id, fresh) && recordCompact(id, ev, failed, fresh));
+  }
+
+  async function recordCompact(id, ev, failed, fresh) {
     const role = effectiveAgentRole(fresh);
     if (role === "lead" && typeof coord.recordAutoCompact === "function") {
       const rec = await coord.recordAutoCompact(fresh, {
@@ -529,7 +556,7 @@ export function startTokenWatcher({
       clearHardCapTimer(ev.agentId);
       clearCooldownTimer(ev.agentId);
       clearRetryTimer(ev.agentId);
-      if (gone) reviveCappedPredecessor(gone, true);
+      if (gone && mayWake(ev)) reviveCappedPredecessor(gone, true);
     }
     if (ev.kind === "timeline" && ev.type === "compacting" && ev.agentId) {
       if (ev.active === true) {
@@ -558,8 +585,13 @@ export function startTokenWatcher({
     // idea-2910 r2: a roster replay (server restart) lands whole before any evaluation reads `live`: a capped lead evaluated ahead
     // of its successor's row would read its stamp as orphaned and hand off a second time.
     if (source === "roster") for (const agent of agents) if (agent?.id) live.set(agent.id, agent);
-    for (const agent of agents) {
-      if (!agent?.id) continue;
+    for (const row of agents) {
+      if (!row?.id) continue;
+      // The fetch can already describe the next turn. Preserve the event
+      // stamp as well, including when a timer later reads the cached row.
+      const agent = ev.kind === "roster" ? row : {
+        ...row, ...mergeWakeFields(snapshotWake(ev.agentId ?? row.id, row), ev),
+      };
       live.set(agent.id, agent);
       if (!isLiveBuddy(agent)) {
         clearCooldownTimer(agent.id);

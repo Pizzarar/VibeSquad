@@ -503,7 +503,7 @@ test("r3 M1+M2: timed-out compaction retries after watcher restart on Claude and
       };
 
       const agents = new Map([[`rn-${provider}`, {
-        id: `rn-${provider}`,
+        wakeVersion: 1, wakeOrigins: [], id: `rn-${provider}`,
         provider,
         title: `★ ${provider}`,
         cwd: hRoot,
@@ -641,7 +641,7 @@ test("r4 H4: compaction retry uses only last attempt time + 10 min cooldown (no 
     };
 
     const agents = new Map([["rn-lead-h4", {
-      id: "rn-lead-h4",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-lead-h4",
       provider: "claude",
       title: "★ Hub85",
       cwd: hRoot,
@@ -956,7 +956,7 @@ test("r12 M3: 10-minute compaction cooldown belongs to its own threshold across 
   try {
     let nowMs = Date.UTC(2026, 11, 27, 12, 0, 0);
     const buddy = {
-      id: "rn-buddy-m3",
+      wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-m3",
       provider: "claude",
       status: "idle",
       labels: { team: "vibesquad", lane: "vibesquad", role: "brainstorm" },
@@ -1123,7 +1123,7 @@ test("r13 M1: latestCompactAttempt picks the newer timestamp (tie goes to attemp
     const bRoot = mkTmp("r13-m1-broot-");
     try {
       const buddy = {
-        id: "rn-buddy-r13m1",
+        wakeVersion: 1, wakeOrigins: [], id: "rn-buddy-r13m1",
         provider: "claude",
         status: "idle",
         labels: {
