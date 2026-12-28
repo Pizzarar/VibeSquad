@@ -712,6 +712,14 @@ function bindAgentTeam(caller, bodyTeam, what) {
   if (want && !sameId(want, own)) throw forbidden(`${what}: ${caller.id} is in Squad "${own}", not "${want}"; an agent writes only its own Squad's ${what}`);
   return own;
 }
+// A worker report may wake the destination lead. Only coordinators and owners choose that lane.
+function logLane(caller, requested) {
+  if (!caller || caller.role === "lead" || caller.role === "brainstorm") return requested;
+  const lane = String(caller.lane ?? "").trim();
+  if (!lane || !TEAM_ID.test(lane)) throw forbidden("worker log requires a verified lane");
+  return lane;
+}
+
 
 /** X1c: an agent's `callerId` must be the verified id (missing → filled in); never another agent's. */
 function bindCallerId(caller, body, what) {
@@ -1092,7 +1100,7 @@ async function handleLog(req, res, opts = {}) {
       const rec = await digestLogRecord(caller, who.type, t, opts.backend); // idea-883: text + server-attested reviewer verdict
       const { entry } = appendVsLogEntry({
         teamId: String(team),
-        laneId: String(lane || team),
+        laneId: logLane(caller, String(lane || team)),
         agent: who.agent,
         type: who.type,
         text: rec.text,
@@ -1888,7 +1896,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       // X1c: a verified agent is attributed by the server (never the body), with the worker/digest/lead rules.
       const caller = agentCaller(req);
       const teamId = (caller ? bindAgentTeam(caller, body.teamId || body.team, "vs-log") : body.teamId || body.team) || "vibesquad"; // idea-176
-      let laneId = body.laneId || body.lane || teamId;
+      const laneId = logLane(caller, body.laneId || body.lane || teamId);
       if (body.reviewOverrideAsk === true) {
         return sendJson(res, 400, { ok: false, error: "Reviews never need the owner; fix and spawn the next Review instead of setting reviewOverrideAsk." });
       }

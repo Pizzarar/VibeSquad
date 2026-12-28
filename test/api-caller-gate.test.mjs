@@ -599,3 +599,19 @@ test("runner proxy preserves owner plan mode on agent meta writes", async () => 
     }
   }
 });
+
+test("both log endpoints bind workers to their verified lane and preserve coordinator routing", async () => {
+  const review = mk({ team: "sq", lane: "art", role: "worker", profile: "Review" });
+  const unassigned = mk({ team: "sq", role: "worker", profile: "Review" });
+  for (const route of ["/__vibesquad/vs-log", "/__vibesquad/log"]) {
+    const post = (actor, fields) => call(actor, "POST", route, logBody({ lane: "ui", ...fields }));
+    const cases = [[review, "metric", "art"], [ids.worker, "metric", "art"], [ids.lead, "metric", "ui"], ["header", "metric", "ui"]];
+    if (route.endsWith("vs-log")) cases.push([review, "blocker", "art"], [review, "done", "art"], [ids.digest, "done", "art"]);
+    for (const [actor, type, lane] of cases) {
+      const result = await post(actor, { type, laneId: "ui" });
+      assert.equal(result.status, 200, result.text);
+      assert.equal((result.body.entry ?? result.body).lane, lane, route + " " + type);
+    }
+    assert.equal((await post(unassigned, {})).status, 403);
+  }
+});
