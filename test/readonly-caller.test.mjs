@@ -161,6 +161,9 @@ test("worker admission requires a known profile and an unambiguous, readable reg
   assert.equal(await status("Observer", "role=implement"), 403);
   assert.equal(await status("Architect"), 201);
   assert.equal(await status("Builder"), 201);
+  assert.equal(await status("Builder", "stakes=normal tier=- role=- why=default"), 201);
+  assert.equal(await status("Unknown", "role=-"), 403);
+  assert.equal(await status("Observer", "role=-"), 403);
   assert.equal(await status("Builder", "role=unknown"), 403);
   assert.equal(await status("Routed", "role=work-order"), 201);
 });

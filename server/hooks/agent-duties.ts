@@ -6361,7 +6361,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           if (!roleRoute && legacyReviewMid) routeTier = "mid";
           if (!routeTier) routeTier = routeTierOf(requestedProfileName || matchedProfile?.name || "", stakesRaw);
-          if (!routeRole) routeRole = routeRoleKeyOf(requestedProfileName || matchedProfile?.name || "");
+          if (!routeRole) routeRole = matchedProfile?.roleKey || routeRoleKeyOf(requestedProfileName || matchedProfile?.name || "");
           stampTier = routeTier;
           if (requestedProfileName && routeTier) {
             const at = Date.now();

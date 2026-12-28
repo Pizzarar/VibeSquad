@@ -2436,3 +2436,11 @@ test("Solid91 L1: reviewPinCovers never treats two unknown-line models of one fa
   assert.equal(reviewPinCovers(["claude-opus-5-5"], "claude-opus-5-5-high"), true);
   assert.equal(reviewPinCovers(["anthropic/claude-opus-5-5"], "claude-opus-5-5-high"), true);
 });
+
+test("custom worker route stamps its resolved profile roleKey", withEnv(async () => {
+  const h = harness();
+  try {
+    const out = await h.spawn({ provider: C }, { labels: LABELS("Custom Builder") });
+    assert.match(out.labels[ROUTE_LABEL], /\brole=implement\b/);
+  } finally { h.stop(); }
+}, [{ name: "Custom Builder", provider: C, role: "worker", roleKey: "implement", model: "claude-sonnet-5-5" }]));

@@ -71,7 +71,7 @@ export function verifiedReadOnlySpawnCaller(caller, inputTarget = null) {
   if (route) {
     const matches = [...String(route).matchAll(/(?:^|\s)role=(\S+)/gi)];
     if (matches.length !== 1) return true;
-    roles.push(matches[0][1]);
+    if (matches[0][1] !== "-") roles.push(matches[0][1]);
   }
   for (const [key, role] of Object.entries(config.roles)) {
     if (profileKey(role.name) === name) roles.push(key);
