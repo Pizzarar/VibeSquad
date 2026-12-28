@@ -23,8 +23,11 @@ const dec = await import("../server/decisions.mjs");
 const gui = await import("../server/remote-gui-approvals.mjs");
 
 const who = {
-  "tok-w1": { id: "rn-w1", role: "worker", team: "alpha", lane: "for" },
-  "tok-w2": { id: "rn-w2", role: "worker", team: "alpha", lane: "for" },
+  "tok-plan": { id: "rn-plan", role: "lead", modeId: "plan", team: "alpha", lane: "for" },
+  "tok-buddy": { id: "rn-buddy", role: "brainstorm", team: "alpha", lane: "for" },
+  "tok-hub": { id: "rn-hub", role: "lead", team: "alpha", lane: "alpha" },
+  "tok-w1": { id: "rn-w1", role: "worker", profile: "Implement", team: "alpha", lane: "for" },
+  "tok-w2": { id: "rn-w2", role: "worker", profile: "Implement", team: "alpha", lane: "for" },
   "tok-lead": { id: "rn-lead", role: "lead", team: "alpha", lane: "for" },
   "tok-dig": { id: "rn-dig", role: "worker", team: "alpha", lane: "for", digest: true },
 };
@@ -250,4 +253,9 @@ test("a grouped answer never approves a gui card, even when the other source was
   } finally {
     dec.setDecisionAssistantForTest();
   }
+});
+
+test("restricted callers cannot open GUI cards while coordinators retain needs-you", async () => {
+  assert.equal((await call(AG("tok-plan"), "POST", G("request"), RUN)).status, 403);
+  for (const tok of ["tok-lead", "tok-buddy", "tok-hub"]) assert.ok((await request(tok)).rid);
 });
