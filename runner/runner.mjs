@@ -393,7 +393,7 @@ export function callerSpawnFields(meta, provider, createdMeta = null) {
     profile,
     ...(painterDirectorKey(profile) ? { duetJob: labels.job } : {}),
     ...(labels["vs.route"] ? { spawnRoute: labels["vs.route"] } : {}),
-    ...(role !== "lead" && PROVIDERS[provider]?.readOnlyWorker ? { readOnlyWorker: true } : {}),
+    ...(role !== "lead" && PROVIDERS[adapterProvider(provider)]?.readOnlyWorker ? { readOnlyWorker: true } : {}),
     ...(restrictedSpawnMeta(createdMeta) || restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}),
   };
 }

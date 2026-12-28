@@ -30,8 +30,12 @@ export function restrictedSpawnMeta(record) {
   const labels = record.labels ?? {};
   if (restrictedMode(record) || restrictedMode(labels)) return true;
   if (record.digest || record.digestFor || labels.digestFor) return true;
-  const route = /(?:^|\s)role=(\S+)/i.exec(String(labels["vs.route"] ?? ""))?.[1];
-  return record.readOnlySpawn === true || [record.role, record.profile, labels.role, labels.profile, route].some(readOnlyRole);
+  for (const route of [record.spawnRoute, labels["vs.route"]]) {
+    for (const match of String(route ?? "").matchAll(/(?:^|\s)role=(\S+)/gi)) {
+      if (readOnlyRole(match[1])) return true;
+    }
+  }
+  return record.readOnlySpawn === true || [record.role, record.profile, labels.role, labels.profile].some(readOnlyRole);
 }
 
 const workers = new Set(["implement", "planner", "workorder"]);

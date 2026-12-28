@@ -1,4 +1,5 @@
 import "./setup/hermetic.mjs";
+import { PROVIDER_ALIASES } from "../runner/adapters/acp.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
 import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 import { test } from "node:test";
@@ -319,4 +320,20 @@ test("restricted lead cannot confirm takeover before body parsing", async () => 
   const response = await post("lead-handoff/confirm", undefined, undefined, "{");
   assert.equal(response.status, 403);
   assert.equal((await response.json()).error, READ_ONLY_SPAWN_ERROR);
+});
+
+test("provider alias inherits read-only worker policy", t => {
+  PROVIDER_ALIASES.testReadonly = "grok";
+  t.after(() => { delete PROVIDER_ALIASES.testReadonly; });
+  const { runner } = fixture("Implement");
+  const status = runner.status;
+  runner.status = () => ({ ...status(), provider: "testReadonly" });
+  assert.equal(verifiedReadOnlySpawnCaller(runner.verifyAgent(id, token)), true);
+});
+
+test("direct spawnRoute and label restrictions independently override coordinator access", () => {
+  const lead = { id, role: "lead" };
+  assert.equal(verifiedReadOnlySpawnCaller({ ...lead, spawnRoute: "role=review" }), true);
+  assert.equal(verifiedReadOnlySpawnCaller({ ...lead, spawnRoute: "role=lead", labels: { "vs.route": "role=review" } }), true);
+  assert.equal(verifiedReadOnlySpawnCaller({ ...lead, spawnRoute: "role=lead" }), false);
 });
