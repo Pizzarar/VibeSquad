@@ -1,3 +1,4 @@
+import { agentWakeFields, withWakeOrigins } from "./wake-origin.mjs";
 import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "./spawn-caller.mjs";
 import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -4880,7 +4881,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     // Agent headers need the runner (one GET /verify-agent per request); everything else resolves synchronously as before.
     if (isApi && hasAgentHeaders(req)) {
       return callerFromRequest(req, { verifyAgent }).then(
-        (caller) => gated(req, res, next, path, isApi, caller),
+        (caller) => withWakeOrigins(agentWakeFields(caller), () => gated(req, res, next, path, isApi, caller)),
         (e) => sendServerError(res, e, "agent caller check"), // idea-249
       );
     }

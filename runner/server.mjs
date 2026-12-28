@@ -22,6 +22,7 @@ import { admitPilotInput, liveReplyLead } from '../server/owner-replies.mjs';
 import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { RUNNER_ENTRY, readDiskFilesBatch, runnerImportClosure } from '../server/runner-closure.mjs';
+import { agentWakeFields } from "../server/wake-origin.mjs";
 import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
 import { SEAT_PROMPT_FIELD, SEAT_SECURITY, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
@@ -176,7 +177,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
   const resolveCaller = (req) => {
     const h = (k) => { const v = req.headers[k]; return Array.isArray(v) ? v[0] : v; };
     const agentId = String(h('x-vs-agent-id') ?? '').trim();
-    if (agentId) {
+    if (agentId || h('x-vs-agent-token') != null) {
       const v = runner.verifyAgent(agentId, String(h('x-vs-agent-token') ?? ''));
       return v ? { kind: 'agent', ...v } : { deny: 403, error: 'agent token invalid (x-vs-agent-id does not match x-vs-agent-token, or the agent is gone/retired)' };
     }
@@ -494,7 +495,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       }
       if (parts[2] === 'cancel' && req.method === 'POST') {
         if (!scoped(res, caller, 'cancel', id)) return;
-        runner.cancel(id);
+        runner.cancel(id, "cancel", isAgent ? agentWakeFields(caller) : {});
         return json(res, 202, { ok: true });
       }
       if (parts[2] === 'meta' && req.method === 'POST') {
@@ -545,7 +546,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (b?.ifTurns !== undefined) opts.ifTurns = b.ifTurns;
         if (b?.ifLastSeq !== undefined) opts.ifLastSeq = b.ifLastSeq;
         if (b?.autoArchived !== undefined) opts.autoArchived = b.autoArchived;
-        const r = runner.archive(id, opts);
+        const r = runner.archive(id, opts, isAgent ? agentWakeFields(caller) : {});
         return json(res, 202, { ok: true, ...(r?.applied !== undefined ? { applied: r.applied } : {}) });
       }
       if (parts[2] === 'unarchive' && req.method === 'POST') {

@@ -1,3 +1,4 @@
+import { requireWake, wakeFields } from "../wake-origin.mjs";
 import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 // RunnerBackend: the AgentBackend seam over the VS agent runner's HTTP API (docs/PLAN_OWN_DAEMON.md Block 3).
 // squad/team/lane/role/ord/profile are first-class fields on the runner record; this class maps them (and the
@@ -1047,13 +1048,19 @@ export function reduceTurn(t, e) {
     if (!inTurn) {
       t.errSinceInput = false;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
-      t.cancelled = false; t.cancelNote = undefined;
+      t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin;
     }
     t.awaiting = true;
     return null;
   }
   if (e.type === "error") { if (inTurn) { t.errored = true; t.error = e.message; t.errSinceInput = true; } return null; }
-  if (e.type === "cancel") { if (inTurn) t.cancelled = true; return null; }
+  if (e.type === "cancel") {
+    if (inTurn) {
+      t.cancelled = true;
+      t.cancelOrigin = wakeFields(e);
+    }
+    return null;
+  }
   // idea-3380: an adapter turn that ends `cancelled` on its own (Grok after a refused tool, once idea-3372's re-prompts run out)
   // did not complete: no digest may read its trailing text as a reviewer's missing verdict. The runner's note names the cause.
   if (e.type === "turn_done") {
@@ -1065,7 +1072,7 @@ export function reduceTurn(t, e) {
     // turn_started/turn_ended. A turn the restart cut is abandoned here, not reported completed (no digest, no takeover).
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
-    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
+    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
     return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
@@ -1083,7 +1090,7 @@ export function reduceTurn(t, e) {
       t.errored = false; // next turn began
       t.error = undefined;
       t.failedTurn = undefined;
-      t.cancelled = false; t.cancelNote = undefined;
+      t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
       return wasRunning ? null : { kind: "turn_started" };
     }
@@ -1092,7 +1099,7 @@ export function reduceTurn(t, e) {
       const outcome = t.errored ? { kind: "failed", error: { message: String(t.error ?? "turn failed") } } : t.cancelled ? { kind: "cancelled", ...(t.cancelNote ? { reason: t.cancelNote } : {}) } : { kind: "completed" };
       t.cancelNote = undefined;
       if (outcome.kind === "failed") t.failedTurn = String(e.seq); // idea-3140 Q1: which failed turn the shown "error" is (errorTurnId)
-      return { kind: "turn_ended", turnId: String(e.seq), outcome };
+      return { kind: "turn_ended", turnId: String(e.seq), outcome, ...t.cancelOrigin };
     }
     return null;
   }
@@ -1729,6 +1736,7 @@ export class RunnerBackend {
   }
 
   async createAgent({ config = {}, initialPrompt, prompt, seatPrompt, onCreated, labels = {}, env = {}, caller, signal, serverPing } = {}) {
+    requireWake();
     // @Dra seat fix H1: a mock seat (server/mock-seat.mjs) passes its prompt as `seatPrompt`. It is admitted only on a runner
     // that advertises the seat security capability (runner/seat-transcript.mjs SEAT_SECURITY): checked on /health first, then
     // on the create answer of the runner that actually took the prompt (a stale runner never sees it: older code does not
@@ -2146,6 +2154,9 @@ export class RunnerBackend {
    * { ok, queued, ahead? } (queued: the turn waits for a family slot), or { redirectedTo } for a retired-lead redirect.
    */
   async sendAgentPrompt(id, text, opts = {}) {
+    // Scoped live steers still go through runner agentMay. An admin send
+    // can implicitly resume a parked session even without serverPing.
+    if (opts.serverPing || !(("caller" in opts ? opts.caller : this.selfAgentCaller()))) requireWake(opts);
     const as = "caller" in opts ? { caller: opts.caller } : {};
     // An agent (opts.senderId) writing to a retired Lead/Buddy is redirected to the live one (plugin handleSendAgentPrompt).
     if (opts.senderId && !opts.skipRedirect) {
@@ -2244,6 +2255,7 @@ export class RunnerBackend {
     // Recheck the effective runner identity both on entry and after any lock/list
     // waits, immediately before using admin credentials on the caller's behalf.
     const authorizeRevive = async (target) => {
+      requireWake(opts);
       const caller = "caller" in opts ? opts.caller : this.selfAgentCaller();
       if (caller == null && !opts.redirectGuard) return;
       let verified;
@@ -2503,6 +2515,7 @@ export class RunnerBackend {
 
   /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). */
   async unarchiveAgent(id, opts = {}) {
+    requireWake(opts);
     await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts)));
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
     return { archivedAt: null };
@@ -2565,6 +2578,7 @@ export class RunnerBackend {
 
   /** Reopens a closed agent in place when the runner can resume it (lost or parked with a saved session): same id, same history. */
   async refreshAgent(id, opts = {}) {
+    requireWake(opts);
     const agent = (await this.fetchAgent(id)).agent;
     if (agent.status !== "closed" || agent.archivedAt) return agent;
     try {
@@ -3070,8 +3084,8 @@ export class RunnerBackend {
     if (e.type === "archive") {
       this.live.archived.add(id);
       if (t0 && !(t0.status === "running" || t0.status === "initializing" || t0.awaiting)) this.live.turn.delete(id); // an open turn is kept until its exit closes it
-      this.emitEvent({ kind: "archived", agentId: id });
-      this.emitEvent({ kind: "remove", agentId: id });
+      this.emitEvent({ kind: "archived", agentId: id, ...wakeFields(e) });
+      this.emitEvent({ kind: "remove", agentId: id, ...wakeFields(e) });
       return;
     }
     // A new agent is seeded from its own "created" event, never from a fetch (which already shows later log state), so its

@@ -667,3 +667,18 @@ test("runningLaneWorkers (idea-2871): a whitespace-only team or lane label count
   assert.equal(runningLaneWorkers([mk({ team: "t", lane: "   " })], target, "t", safeSegment("   ")).length, 0);
   assert.equal(runningLaneWorkers([mk({ team: "t", lane: "solid" })], target, "t", "solid").length, 1);
 });
+
+test("idle kick checks persisted work origins before choosing a card, plan or unit", async () => {
+  const { agentWakeFields } = await import("../server/wake-origin.mjs");
+  for (const actor of [null, { id: "r", role: "worker", profile: "Review" }, { id: "b", role: "brainstorm", modeId: "ask" }]) {
+    const denied = agentWakeFields(actor);
+    const s = setup({ deps: { openWork: () => [
+      { text: "idea-1", ...denied }, { text: "plan block Z1", ...denied }, { text: "unit", unit: denied },
+      { text: "allowed", ...agentWakeFields({ id: "lead", role: "lead" }) },
+    ] } });
+    await s.kick.tick();
+    s.advance(11 * MIN);
+    await s.kick.tick();
+    assert.deepEqual(s.sent, [{ id: "L", text: kickText("allowed") }]);
+  }
+});

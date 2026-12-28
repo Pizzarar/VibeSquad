@@ -1,3 +1,4 @@
+import { agentWakeFields } from "../server/wake-origin.mjs";
 import { painterDirectorKey, profileKey, restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -3396,7 +3397,7 @@ export class Runner {
       return preDelivery ? { ...pos, ...this._deliveryMeta(preDelivery, pos) } : pos;
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
-    if (canInterrupt) this.cancel(id);
+    if (canInterrupt) this.cancel(id, "cancel", opts.verifiedCaller ? agentWakeFields(opts.verifiedCaller) : {});
     const isServerPing = provenance.serverPing === true;
     const owner = !isServerPing && opts.owner === true;
     const family = live?.family ?? tail?.family ?? providerFamily(spec.provider);
@@ -3534,12 +3535,12 @@ export class Runner {
   // Live tail of every log append: fn(id, event). Returns the unsubscribe.
   subscribe(fn) { return this.store.onAppend(fn); }
 
-  cancel(id, reason = 'cancel') {
+  cancel(id, reason = 'cancel', origin = {}) {
     const entry = this.live.get(id);
     if (!entry?.handle) throw new Error(`agent ${id} is not running`);
     entry.cancelled = true;
     if (!entry.stopKilling && (!entry.stopCause || entry.stopCause === 'cancel')) entry.stopCause = reason;
-    this.store.append(id, 'cancel', reason && reason !== 'cancel' ? { reason } : {});
+    this.store.append(id, 'cancel', { ...origin, ...(reason && reason !== 'cancel' ? { reason } : {}) });
     entry.handle.cancel();
   }
 
@@ -3723,7 +3724,7 @@ export class Runner {
   // inflight count before touching queues, live handles, labels, or log. Returns `{ applied: false }` if state moved or a
   // prompt/turn is active/queued (or if already archived); otherwise marks `vs.auto-archived=1` (when `autoArchived: true`),
   // archives, and returns `{ applied: true }`.
-  archive(id, { ifTurns, ifLastSeq, autoArchived } = {}) {
+  archive(id, { ifTurns, ifLastSeq, autoArchived } = {}, origin = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const guarded = ifTurns !== undefined || ifLastSeq !== undefined;
     if (ifTurns !== undefined && !(Number.isSafeInteger(ifTurns) && ifTurns >= 0)) throw new Error('ifTurns must be a non-negative integer');
@@ -3753,7 +3754,7 @@ export class Runner {
         e.archiveWhenIdle = true;
         e.stopCause = 'archive';
         e.stopKilling = true;
-        try { this.cancel(id, 'archive'); } catch { /* already ending */ }
+        try { this.cancel(id, 'archive', origin); } catch { /* already ending */ }
         e.archiveTimer = setTimeout(() => { if (this.live.get(id) === e) this._stopKeepingSession(id, e, 'archive'); this._pump(); }, this.archiveKillMs); // hung or ignoring cancel
         e.archiveTimer.unref?.();
       }
@@ -3764,7 +3765,7 @@ export class Runner {
     if (autoArchived === true) {
       this.store.append(id, 'meta', { patch: { labels: { 'vs.auto-archived': '1' } } });
     }
-    this.store.append(id, 'archive', {});
+    this.store.append(id, 'archive', origin);
     for (const a of new Set(Object.values(this.adapters))) a.cleanup?.(id); // drop per-agent prompt file; a resume rewrites it
     let seat = false;
     try { seat = isSeatTranscript(this._fold(id)?.meta); } catch { /* unreadable log: nothing to scrub */ }
