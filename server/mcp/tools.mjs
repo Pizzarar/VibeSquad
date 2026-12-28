@@ -1565,7 +1565,7 @@ async function getWatchSets(ctx) {
 async function watchTool(ctx, args = {}) {
   const action = clean(args.action);
   if (!["add", "list", "cancel"].includes(action)) throw new Error("watch action must be one of: add, list, cancel");
-  await verifyCaller(ctx); // X1b: the gate is the verified caller; a wrong/missing token is a 403 before any lookup
+  const verified = await verifyCaller(ctx);
   const callerId = clean(ctx.identity.agentId);
   const callerRole = clean(ctx.identity.role).toLowerCase();
   const teams = ctx.teams ?? loadTeamsRegistry();
@@ -1586,6 +1586,7 @@ async function watchTool(ctx, args = {}) {
   if (!caller || !isLiveAgent(caller) || (recRole !== "lead" && recRole !== "brainstorm")) {
     throw new Error("only a live lead or Buddy may use the watch verb");
   }
+  if (action === "add" && verifiedReadOnlySpawnCaller(verified)) throw forbidden(READ_ONLY_SPAWN_ERROR);
   // Lane and Squad come from the caller's own record, never from env (VS_LANE/VS_TEAM are spoofable).
   const callerTeam = findTeamInRegistry(clean(caller.labels?.team), teams);
   const callerLane = findLaneInRegistry(clean(caller.labels?.lane || caller.labels?.lead), teams, callerTeam?.id);
