@@ -1568,8 +1568,10 @@ test("M2 (Solid693): CLI shim never falls back to another snap's TMPDIR when own
   assert.ok(!fs.lstatSync(r19Root).isSymbolicLink(), "R19 root must not be a symlink");
   const r19Real = fs.realpathSync(r19Root);
   for (const bad of ["/tmp", "/var/tmp"]) {
-    const rel = path.relative(fs.realpathSync(bad), r19Real);
-    assert.ok(rel.startsWith("..") || path.isAbsolute(rel), `R19 root must not resolve inside ${bad}: ${r19Real}`);
+    let badReal;
+    try { badReal = fs.realpathSync(bad); } catch (e) { if (e?.code === "ENOENT") continue; throw e; } // image without this dir: nothing to be inside
+    const rel = path.relative(badReal, r19Real);
+    assert.ok(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel), `R19 root must not resolve inside ${bad}: ${r19Real}`);
   }
   const nonTmpBase = (INITIAL_TMPDIR && fs.existsSync(INITIAL_TMPDIR) && path.relative(r19Real, fs.realpathSync(INITIAL_TMPDIR)).split(path.sep)[0] !== ".." && !path.isAbsolute(path.relative(r19Real, fs.realpathSync(INITIAL_TMPDIR))))
     ? INITIAL_TMPDIR

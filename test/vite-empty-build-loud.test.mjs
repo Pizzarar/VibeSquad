@@ -8,7 +8,8 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,13 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const dirs = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "vs-empty-build-")); dirs.push(d); return d; };
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+/** Swap fs.renameSync (the live binding build-dist.mjs imports) for `fn`; returns the undo. */
+function patchRename(fn) {
+  const real = fs.renameSync;
+  fs.renameSync = fn;
+  syncBuiltinESMExports();
+  return () => { fs.renameSync = real; syncBuiltinESMExports(); };
+}
 const put = (root, rel, text) => { mkdirSync(dirname(join(root, rel)), { recursive: true }); writeFileSync(join(root, rel), text); };
 
 /** Top-level await expressions (and for-await loops) outside any function body, as "file:offset". */
@@ -278,4 +286,66 @@ test("Solid942 H1: syncRuntimeDir refuses a staged copy with no dist/index.html 
   const r = syncRuntimeDir(dir, { env: { LOCALAPPDATA: tmp(), VIBESQUAD_HOME: tmp(), VIBESQUAD_RUNTIME_DIR: runtime } });
   assert.equal(r.synced, false);
   assert.match(r.error, /missing dist\/index\.html/);
+});
+
+test("Solid957 M1: a failed promotion restores the old dist (fault injection on the stage rename)", () => {
+  const root = tmp();
+  put(root, "dist/index.html", "old build");
+  const stage = makeStageDir(root);
+  put(stage, "index.html", "new build");
+  const realRename = fs.renameSync;
+  let calls = 0;
+  const restore = patchRename((from, to) => { calls++; if (calls === 2) throw Object.assign(new Error("EXDEV injected"), { code: "EXDEV" }); return realRename(from, to); });
+  try {
+    assert.throws(() => promoteStage(root, stage), /EXDEV injected/);
+  } finally { restore(); }
+  assert.equal(readFileSync(join(root, "dist", "index.html"), "utf8"), "old build", "old dist restored");
+  assert.deepEqual(readdirSync(root).filter((n) => n.startsWith(".vs-dist-old-")), [], "no backup left when restore worked");
+  discardStage(stage);
+});
+
+test("Solid957 M1: promotion plus restore failure names the stranded backup and the restore error", () => {
+  const root = tmp();
+  put(root, "dist/index.html", "old build");
+  const stage = makeStageDir(root);
+  put(stage, "index.html", "new build");
+  const realRename = fs.renameSync;
+  let calls = 0;
+  const restore = patchRename((from, to) => {
+    calls++;
+    if (calls === 2) throw Object.assign(new Error("install injected"), { code: "EIO" });
+    if (calls === 3) throw Object.assign(new Error("restore injected"), { code: "EACCES" });
+    return realRename(from, to);
+  });
+  let err;
+  try { promoteStage(root, stage); } catch (e) { err = e; } finally { restore(); }
+  assert.ok(err, "must throw");
+  const [backup] = readdirSync(root).filter((n) => n.startsWith(".vs-dist-old-"));
+  assert.ok(backup, "the last good build stays on disk");
+  assert.equal(readFileSync(join(root, backup, "index.html"), "utf8"), "old build");
+  assert.ok(err.message.includes(join(root, backup)), err.message);
+  assert.match(err.message, /install injected/);
+  assert.match(err.message, /restore injected/);
+  discardStage(stage);
+});
+
+test("Solid957 L1: ensureDist's default build runs vite from node_modules with a stage outDir and promotes it", async () => {
+  const root = tmp();
+  put(root, "src/App.tsx", "x");
+  put(root, "dist/index.html", "old");
+  // Fake vite: writes index.html into the --outDir it was given (and records its args).
+  put(root, "node_modules/vite/bin/vite.js", `const fs = require("node:fs"); const path = require("node:path");
+const a = process.argv.slice(2); const out = a[a.indexOf("--outDir") + 1];
+fs.mkdirSync(out, { recursive: true }); fs.writeFileSync(path.join(out, "index.html"), "fake vite " + a[0]);\n`);
+  await ensureDist({ repoRoot: root, override: null });
+  assert.equal(readFileSync(join(root, "dist", "index.html"), "utf8"), "fake vite build");
+  assert.ok(existsSync(join(root, "dist", ".build-stamp")));
+  assert.deepEqual(readdirSync(root).filter((n) => n.startsWith(".vs-dist-")), []);
+});
+
+test("Solid957 L1: ensureDist's default build refuses a fake vite that exits 0 and writes nothing", async () => {
+  const root = tmp();
+  put(root, "src/App.tsx", "x");
+  put(root, "node_modules/vite/bin/vite.js", "process.exit(0);\n");
+  await assert.rejects(ensureDist({ repoRoot: root, override: null }), (e) => e.message.includes(ENV_EMPTY));
 });

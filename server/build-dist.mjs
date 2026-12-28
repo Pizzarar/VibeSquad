@@ -40,7 +40,13 @@ export function promoteStage(repoRoot, stage) {
   try {
     renameSync(stage, dist);
   } catch (err) {
-    if (hadDist) { try { renameSync(old, dist); } catch {} }
+    if (hadDist) {
+      let restoreErr = null;
+      try { renameSync(old, dist); } catch (e) { restoreErr = e; }
+      if (restoreErr) {
+        throw new Error(`promoting ${stage} to ${dist} failed (${err?.message ?? err}) and restoring the previous build failed too (${restoreErr?.message ?? restoreErr}); the last good build is stranded at ${old}, move it back to ${dist}`, { cause: err });
+      }
+    }
     throw err;
   }
   if (hadDist) discardStage(old);
