@@ -156,7 +156,7 @@ test('a parked Director is resumed by its Painter\'s send across park cycles and
     runner.park(director.id);
     await backend.archiveAgent(director.id);
     const outsider = await spawn('Other lead', 'Lead - Opus', { team: 'other', role: 'lead' });
-    for (const respawnedAs of ['', 'rn-private-successor']) {
+    for (const respawnedAs of ['', painter.id]) {
       await backend.updateAgent(director.id, { labels: { respawnedAs } });
       for (const caller of [asPainter.caller, { id: outsider.id, token: runner.tokensById.get(outsider.id) }]) {
         await assert.rejects(() => backend.unarchiveAgent(director.id, { caller }), {
@@ -171,7 +171,7 @@ test('a parked Director is resumed by its Painter\'s send across park cycles and
     await assert.rejects(() => backend.unarchiveAgent('rn-missing', asPainter), { status: 404 });
     await assert.rejects(() => backend.unarchiveAgent(director.id, {
       caller: { id: lead.id, token: runner.tokensById.get(lead.id) },
-    }), { code: 'WORKER_SUPERSEDED', successorId: 'rn-private-successor' });
+    }), { code: 'WORKER_SUPERSEDED', successorId: painter.id });
   } finally {
     runner.shutdown();
     server.close(); server.closeAllConnections?.();

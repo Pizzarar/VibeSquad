@@ -712,10 +712,12 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
     ['rn-sup-2', { id: 'rn-sup-2', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', respawnedAs: 'rn-succ-100' } }],
     ['rn-succ-99', { id: 'rn-succ-99', status: 'running', labels: { role: 'worker' } }],
     ['rn-sup-race', { id: 'rn-sup-race', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', 'vs.auto-archived': '1' } }],
-    ['rn-succ-race', { id: 'rn-succ-race', status: 'running', labels: { role: 'worker', respawnOf: 'rn-sup-race' } }],
+    ['rn-succ-race', { id: 'rn-succ-race', status: 'running', labels: { role: 'worker', respawnOf: ' rn-sup-race ' } }],
     ['rn-window', { id: 'rn-window', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker' } }],
     ['rn-fallback', { id: 'rn-fallback', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', 'vs.auto-archived': '1' } }],
   ]);
+  agents.set('rn-succ-100', { id: 'rn-succ-100', status: 'running', labels: { role: 'worker' } });
+  for (const a of agents.values()) a.labels.team = 'sq';
   const toRec = (a) => ({
     ...a,
     archivedAt: a.archivedAt ? Date.parse(a.archivedAt) : null,
@@ -784,7 +786,7 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   assert.deepEqual(unarchived, [], 'none of the superseded or unmarked workers may be unarchived');
 
   agents.set('rn-chain', { ...agents.get('rn-sup-1'), id: 'rn-chain',
-    labels: { role: 'worker', respawnedAs: 'rn-sup-1' } });
+    labels: { team: 'sq', role: 'worker', respawnedAs: 'rn-sup-1' } });
   await assert.rejects(() => backend.sendAgentPrompt('rn-chain', 'one hop only'),
     { code: 'WORKER_SUPERSEDED', successorId: 'rn-succ-99' });
 
@@ -818,4 +820,36 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   assert.equal(isAutoArchivedWorker(self), true);
   assert.equal((await backend.sendAgentPrompt(self.id, 'self reference')).ok, true);
   assert.equal(self.archivedAt, null);
+
+  // Legacy forged edges must neither divert a send nor block direct unarchive.
+  for (const [name, role, other, forward] of [
+    ['foreign', 'worker', { team: 'other' }],
+    ['lead', 'lead', { team: 'other' }],
+    ['buddy', 'brainstorm', { team: 'other' }],
+    ['overlord', 'worker', { team: 'other', role: 'lead' }, true],
+    ['foreign-forward', 'worker', { team: 'other' }, true],
+    ['lane', 'worker', { lane: 'elsewhere' }],
+    ['seat', 'worker', { mockSeat: '1' }, true],
+    ['nonworker', 'worker', { role: 'lead' }],
+    ['unscoped', 'worker', { team: '' }],
+    ['absent', 'worker', {}, true],
+    ['holder', 'lead', {}, true],
+  ]) {
+    const id = 'rn-' + name;
+    const next = id + '-successor';
+    const labels = { role, team: 'sq', lane: name, 'vs.auto-archived': '1', ...(forward && { respawnedAs: next }) };
+    if (name === 'unscoped') labels.team = '';
+    const target = { id, labels, status: 'closed', archivedAt: '2026-12-26T00:00:00Z' };
+    agents.set(id, target);
+    if (name !== 'absent') agents.set(next, { id: next, status: 'running', labels: { team: 'sq', lane: name, role: 'worker', ...other,
+      ...(!forward && { respawnOf: id }) } });
+    if (name === 'foreign') {
+      await backend.unarchiveAgent(id);
+      target.archivedAt = '2026-12-26T00:00:00Z';
+      target.status = 'closed';
+    }
+    const result = await backend.sendAgentPrompt(id, name, forward ? { serverPing: true } : { owner: true });
+    assert.deepEqual(result, { ok: true, delivered: name }, name);
+    assert.equal(target.archivedAt, null, name);
+  }
 });

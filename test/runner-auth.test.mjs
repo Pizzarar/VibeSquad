@@ -1518,3 +1518,38 @@ test("idea-3109 r16 H1: a Buddy-spawned Lead loses vs.route-override / vs.lead-p
     assert.equal(s.runner.status(child).meta.labels?.["vs.lead-model-pick"], undefined);
   } finally { await s.stop(); }
 });
+
+test("3795: unarchive HTTP scope hides succession and revoked callers cannot probe even missing ids", async () => {
+  const s = await squad();
+  const { ids, runner } = s;
+  const home = tmp();
+  writeDiscovery(home, { port: s.port, token: ADMIN });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }) });
+  const vs = await miniVsServer(backend);
+  try {
+    const caller = { id: ids.lead, token: runner.tokensById.get(ids.lead) };
+    const post = async (id, as) => {
+      const res = await fetch(`http://127.0.0.1:${vs.port}/__vibesquad/runner/agents/${id}/unarchive`, {
+        method: "POST", headers: { "x-vs-agent-id": as.id, "x-vs-agent-token": as.token },
+      });
+      const body = await res.json();
+      assert.doesNotMatch(JSON.stringify(body), new RegExp(`successorId|code|WORKER_SUPERSEDED|${ids.worker2}`));
+      return res.status;
+    };
+    runner.archive(ids.worker);
+    const peer = { id: ids.uiWorker, token: runner.tokensById.get(ids.uiWorker) };
+    assert.equal(await post(ids.worker, peer), 403);
+    await backend.updateAgent(ids.worker, { labels: { respawnedAs: ids.worker2 } });
+    assert.equal(await post(ids.worker, peer), 403);
+    assert.equal(await post("rn-missing", peer), 404);
+    runner.archive(caller.id);
+    for (const id of [ids.worker, "rn-missing"]) {
+      await assert.rejects(backend.unarchiveAgent(id, { caller }), e => e.status === 403 && !e.successorId && !e.message.includes(ids.worker2));
+      assert.equal(await post(id, caller), 403);
+    }
+    assert.ok(runner.status(ids.worker).archivedAt);
+  } finally {
+    await close(vs.srv);
+    await s.stop();
+  }
+});

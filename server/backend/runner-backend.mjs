@@ -100,12 +100,19 @@ export const isAutoArchivedWorker = (agent) =>
   Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1" && !successorLabel(agent.id, agent.labels));
 
 /** Workers, retired roles (e.g. former-lead), and auto-archived leads/Buddies carry vs.auto-archived=1 and revive on send. */
-export const isAutoArchivedAgent = (agent) => {
+export const isAutoArchivedAgent = (agent) => hasAutoArchiveMarker(agent) &&
+  (agent.labels.role !== "worker" || !successorLabel(agent.id, agent.labels));
+
+function hasAutoArchiveMarker(agent) {
   if (!agent?.archivedAt || agent.labels?.["vs.auto-archived"] !== "1") return false;
-  if (successorLabel(agent.id, agent.labels)) return false;
   const role = String(agent.labels?.role ?? "").trim().toLowerCase();
   return role === "worker" || role === "lead" || role === "brainstorm" || role === "buddy" || isRetiredRole(role);
-};
+}
+
+function scopedWorker(agent) {
+  return agent?.labels?.role === "worker" && typeof agent.labels.team === "string" &&
+    agent.labels.team.trim() !== "" && !isSeatTranscript(agent);
+}
 
 function workerSuperseded(id, successorId) {
   return Object.assign(new Error(`cannot revive ${id}: superseded by ${successorId}; message ${successorId} instead`), {
@@ -2308,9 +2315,12 @@ export class RunnerBackend {
     };
     const revive = async () => {
       const a = (await this.fetchAgent(id)).agent;
-      const supersededBy = successorLabel(id, a?.labels);
-      if (supersededBy) throw workerSuperseded(id, supersededBy);
-      if (!isAutoArchivedAgent(a)) return false;
+      // A manually closed worker can still point to a replacement, but never wake it in place.
+      // Auto-archived workers get the same check on fresh state inside unarchiveAgent.
+      if (!hasAutoArchiveMarker(a)) {
+        if (successorLabel(id, a?.labels)) await this.assertWorkerNotSuperseded(a);
+        return false;
+      }
       const holderRole = holderRoleOf(a);
       if (holderRole) {
         return await reviveHolderGuard(a, holderRole);
@@ -2489,6 +2499,23 @@ export class RunnerBackend {
     return this.archiveAgent(id, opts);
   }
 
+  async assertWorkerNotSuperseded(target) {
+    if (!scopedWorker(target)) return;
+    const { id, labels } = target;
+    const next = successorLabel(id, labels);
+    const all = await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
+      throw new Error(`cannot revive ${id}: could not check for a successor`, { cause });
+    });
+    // Older records can carry caller-written edges. Require both endpoints in the
+    // same worker scope, even when the predecessor already names its replacement.
+    const eligible = (x) => x?.id && x.id !== id && scopedWorker(x) &&
+      x.labels.team === labels.team && (x.labels.lane || x.labels.team) === (labels.lane || labels.team);
+    // The replacement can appear before the predecessor's backlink is stamped.
+    const successor = (next && all.find(x => x?.id === next && eligible(x))) ||
+      all.find(x => eligible(x) && String(x.labels?.respawnOf ?? "").trim() === id);
+    if (successor) throw workerSuperseded(id, successor.id);
+  }
+
   /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). A superseded agent requires force: true. */
   async unarchiveAgent(id, opts = {}) {
     await retryWorktreeCleanup(async () => {
@@ -2503,14 +2530,7 @@ export class RunnerBackend {
         if (caller != null && !agentMay(verified, "unarchive", target)) {
           throw new RunnerHttpError(403, `${verified?.id} may not unarchive ${id}`);
         }
-        const supersededBy = successorLabel(id, target.meta?.labels);
-        if (supersededBy) throw workerSuperseded(id, supersededBy);
-        // A successor may already exist before the old agent's respawnedAs label is stamped.
-        const all = await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
-          throw new Error(`cannot revive ${id}: could not check for a successor`, { cause });
-        });
-        const successor = all.find((x) => x?.id && x.id !== id && x.labels?.respawnOf === id);
-        if (successor) throw workerSuperseded(id, successor.id);
+        await this.assertWorkerNotSuperseded(toAgent(target));
       }
       return this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts));
     });

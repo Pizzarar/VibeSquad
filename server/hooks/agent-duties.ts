@@ -7945,8 +7945,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           title,
           prompt: spawnPrompt,
           labels: newLabels,
-          trustedRespawnOf: deadId,
           serverPing: true,
+          trustedRespawnOf: deadId,
           env: { VS_PROFILE: alt.name },
         });
         newId = String(handle?.id ?? handle?.agent?.id ?? "").trim();
