@@ -153,7 +153,8 @@ test("guard: hard rung logs outcome=fail with the arm; unarmed / gemini workers 
 test("token-watch: leads and Buddies never read vs.ctx; workers never reach the compactor (K2 order untouched)", async () => {
   const evaluated = [];
   const compacts = [];
-  const runner = { subscribeEvents: () => () => {}, updateAgent: async () => {}, sendAgentPrompt: async () => ({ delivered: true }), fetchAgent: async () => null };
+  const lead = usageAt(w("rn-l", { role: "lead", lead: "feat", [CTX_LABEL]: "160" }), 170_000);
+  const runner = { subscribeEvents: () => () => {}, updateAgent: async () => {}, sendAgentPrompt: async () => ({ delivered: true }), fetchAgent: async id => ({ agent: id === lead.id ? lead : null }) };
   const tw = startTokenWatcher({
     runner,
     rootDir: mk("exp14-root-"),
@@ -163,7 +164,7 @@ test("token-watch: leads and Buddies never read vs.ctx; workers never reach the 
     workerGuard: { evaluateWorker: async (a) => { evaluated.push(["worker", a.id, ctxOfAgent(a)]); return null; }, observeWorker: () => null },
     getBuddyThresholds: () => ({ warnTokens: 900_000, restartTokens: 990_000 }),
   });
-  await tw.evaluate(usageAt(w("rn-l", { role: "lead", lead: "feat", [CTX_LABEL]: "160" }), 170_000));
+  await tw.evaluate(lead);
   await tw.evaluate(usageAt(w("rn-w", { [CTX_LABEL]: "160" }), 170_000));
   tw.stop();
   assert.deepEqual(evaluated, [["lead", "rn-l", "160"], ["worker", "rn-w", "160"]]);

@@ -5317,13 +5317,13 @@ test("watch delivery checks the original registration, archive, cancel and repor
   }
 });
 
-test("read-only Review steering a running Lead still flushes an authorized pending watch", withPluginEnv(async sb => {
+test("r10 A1 read-only Review steering a running Lead still flushes an authorized pending watch", withPluginEnv(async sb => {
   const { withExactWakeOrigins, agentWakeFields, mayWake } = await import("../server/wake-origin.mjs");
   const { agentMay } = await import("../runner/runner.mjs");
   const { reduceTurn } = await import("../server/backend/runner-backend.mjs");
   const now = Date.now();
-  const lead = { ...mk("lead-1", "lead", "vibesquad"), status: "running" };
-  const worker = { ...mk("w-1", "worker", "vibesquad"), status: "closed", archivedAt: iso(now + 1000) };
+  const lead = { wakeVersion: 1, wakeOrigins: [], ...mk("rn-lead00000001", "lead", "vibesquad"), status: "running" };
+  const worker = { wakeVersion: 1, wakeOrigins: [], ...mk("rn-work00000001", "worker", "vibesquad"), status: "closed", archivedAt: iso(now + 1000) };
   const h = await pluginHarness(sb, new Map([[lead.id, lead], [worker.id, worker]]), {
     watchSets: { now: () => now + 2000 },
     timelineFor: () => [{ item: { type: "assistant_message", text: "PASS 0/0/0 deadbeef" }, turnEnd: true }],
@@ -5340,6 +5340,7 @@ test("read-only Review steering a running Lead still flushes an authorized pendi
     const turn = { status: lead.status };
     reduceTurn(turn, { type: "input", steerOnly: true, text: "review note", ...agentWakeFields(reviewer) });
     lead.status = "idle";
+    Object.assign(lead, agentWakeFields(reviewer));
     const ended = reduceTurn(turn, { type: "status", status: lead.status, seq: 3 });
     assert.equal(ended.kind, "turn_ended");
     assert.equal(mayWake(ended), false);
@@ -5371,8 +5372,8 @@ test("watch polls merge persisted origins and ignore the tick caller", async () 
 
 import { resolveWakeSources } from "../server/wake-origin.mjs";
 
-for (const state of ["missing", "incomplete", "clean", "missing owner"]) {
-  test(`r9 watch verifies ${state} snapshots before pinging a Lead`, async t => {
+for (const state of ["missing", "incomplete", "clean", "missing owner", "steered owner", "restricted"]) {
+  test(`r10 A3 watch verifies ${state} snapshots before pinging a Lead`, async t => {
     const sb = sandbox();
     t.after(sb.cleanup);
     const owner = "rn-lead", ref = "rn-watched";
@@ -5382,15 +5383,18 @@ for (const state of ["missing", "incomplete", "clean", "missing owner"]) {
       getAgent: async id => {
         if (id === owner && state === "missing owner" || id === ref && state === "missing") return null;
         if (id === ref && state === "incomplete") return { id, status: "idle" };
-        return { id, status: "idle", wakeVersion: 1, wakeOrigins: id === ref ? [origin] : [] };
+        return { id, status: "idle", wakeVersion: 1, wakeOrigins:
+          (id === owner && state === "steered owner") || (id === ref && state === "restricted")
+            ? [{ id: "rn-review", readOnlySpawn: true }] : id === ref ? [origin] : [] };
       },
       lastMessage: async () => "finished",
     });
     await engine.tick();
     clock.t += 2 * MIN;
     await engine.tick();
-    assert.equal(delivered.length, state === "clean" ? 1 : 0);
-    if (state === "clean") {
+    const allowed = state === "clean" || state.endsWith("owner");
+    assert.equal(delivered.length, allowed ? 1 : 0);
+    if (allowed) {
       assert.equal(delivered[0].owner, owner);
       assert.deepEqual(delivered[0].wakeOrigins, [origin]);
     }
@@ -5398,8 +5402,8 @@ for (const state of ["missing", "incomplete", "clean", "missing owner"]) {
 }
 
 test("r9 nested watch refs cannot be treated as unstamped system work", async () => {
-  for (const src of [{ set: { items: [{ ref: "rn-missing" }] } }, { refs: [{ id: "rn-missing" }] }, { owner: "rn-missing" },
-    { nested: { "rn-missing": true } }, { text: "received from rn-missing." }]) {
+  for (const src of [{ set: { items: [{ ref: "rn-missing" }] } }, { refs: [{ id: "rn-missing" }] }, { refs: [{ "rn-missing": true }] },
+    { set: { items: [{ refs: ["rn-missing"] }] } }, { crossLine: { reviewerId: "rn-missing" } }]) {
     assert.equal(await resolveWakeSources({ agent: "watch", ...src }, () => null), null);
   }
 });

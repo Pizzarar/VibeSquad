@@ -797,3 +797,28 @@ test("r9 pending watch rechecks a missing member without dropping unrelated auth
       assert.doesNotMatch(h.sent[0].text, /Watch |watched/);
     } finally { h.stop(); }
   }));
+
+for (const scenario of ["A2 spawning Lead stamp", "A5 evicted ID in prose"]) {
+  test(`r10 ${scenario} preserves authorized pending done`, withSandbox(async sb => {
+    const { withExactWakeOrigins } = await import("../server/wake-origin.mjs");
+    const lead = mkLead("rn-lead", sb.repo, { wakeVersion: 1, wakeOrigins: [], status: "running" });
+    const wakeOrigins = scenario.startsWith("A2")
+      ? [{ id: lead.id, role: "lead", profile: "Lead", readOnlySpawn: false }] : [];
+    const worker = mkWorker("rn-work", sb.repo, { wakeVersion: 1, wakeOrigins });
+    const h = makeHarness(sb, new Map([[lead.id, lead], [worker.id, worker]]), { leadWakeCooldownMs: 10 });
+    try {
+      const text = "PASS 0/0/0 authorized" + (scenario.startsWith("A5") ? " from rn-f349b66d3277" : "");
+      appendTeamLog(sb.home, [{ agent: worker.id, type: "done", text, refs: [worker.id],
+        ...(wakeOrigins.length ? { wakeOrigins } : {}) }]);
+      h.scanLogs(false);
+      await wait(80);
+      assert.equal(h.sent.length, 0);
+      lead.status = "idle";
+      lead.wakeOrigins = [{ id: "rn-review", readOnlySpawn: true }];
+      await withExactWakeOrigins(lead, () => h.emit("agent.turn_ended", { agent: lead, turnId: "end", outcome: { kind: "completed" } }));
+      await wait(100);
+      assert.equal(h.sent.length, 1);
+      assert.match(h.sent[0].text, /authorized/);
+    } finally { h.stop(); }
+  }));
+}

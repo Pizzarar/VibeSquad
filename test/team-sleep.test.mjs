@@ -293,7 +293,7 @@ test("token watch: an asleep Squad's lead gets no nudge or handoff", async () =>
     async sendAgentPrompt(id, text) { sent.push({ id, text }); },
     async createAgent(p) { created.push(p); return { id: "x" }; },
     async updateAgent() {},
-    async fetchAgent() { return { agent: null }; },
+    async fetchAgent(id) { return { agent: id === lead.id ? lead : null }; },
   };
   let asleep = true;
   const w = startTokenWatcher({ runner, coordinator: { evaluateLead: async () => { sent.push({ id: "coord" }); } }, isAsleep: () => asleep });

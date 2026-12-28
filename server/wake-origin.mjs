@@ -53,21 +53,37 @@ export function snapshotWake(id, snapshot) {
   return snapshot;
 }
 
-// A system author is not proof of a system-only entry. Walk nested watch
-// items, suite runs, reviewer metadata and refs, including future wrappers.
+// Only source references require a current runner snapshot. Recipients,
+// quoted reports and previously verified wake stamps are not live sources.
 export function runnerWakeRefs(entry) {
-  const ids = new Set(), seen = new Set(), pending = [entry];
-  while (pending.length) {
-    const value = pending.pop();
-    if (typeof value === "string") {
-      for (const match of value.matchAll(/\brn-[a-zA-Z0-9_-]+/g)) ids.add(match[0]);
-    } else if (value && typeof value === "object" && !seen.has(value)) {
+  const ids = new Set();
+  function add(value) {
+    if (typeof value === "string" && /^rn-[a-zA-Z0-9_-]+$/.test(value.trim())) ids.add(value.trim());
+  }
+  // Legacy refs include nested arrays, records and ID-keyed maps. Keep
+  // that interpretation confined to refs, never arbitrary entry keys.
+  const seen = new Set();
+  function collectRefs(refs) {
+    const pending = [refs];
+    while (pending.length) {
+      const value = pending.pop();
+      if (!value || typeof value !== "object") { add(value); continue; }
+      if (seen.has(value)) continue;
       seen.add(value);
       for (const [key, child] of Object.entries(value)) {
-        if (key.includes("rn-")) pending.push(key);
-        pending.push(child);
+        add(key);
+        if (Array.isArray(value) || ["id", "agent", "ref", "refs", "reviewerId"].includes(key)) pending.push(child);
       }
     }
+  }
+  add(entry?.agent);
+  collectRefs(entry?.refs);
+  for (const key of ["reviewMediums", "claudeCross", "crossLine"]) add(entry?.[key]?.reviewerId);
+  const items = entry?.set?.items ?? entry?.items;
+  if (Array.isArray(items)) for (const item of items) {
+    // Older agent items may omit kind.
+    if (item?.kind == null || item.kind === "agent") add(item?.ref);
+    collectRefs(item?.refs);
   }
   return [...ids];
 }

@@ -2780,7 +2780,9 @@ export class RunnerBackend {
               ...(typeof e.error === "string" && e.error ? { error: e.error } : {}),
             }
           : {};
-    this.emitEvent({ kind: "timeline", agentId: id, seq: e.seq, type: e.type, ...(Number.isFinite(e.ts) ? { ts: e.ts } : {}), ...extra });
+    this.emitEvent({ kind: "timeline", agentId: id,
+      ...(["input", "compacting", "compacted"].includes(e.type) ? eventOrigin(e) : {}),
+      seq: e.seq, type: e.type, ...(Number.isFinite(e.ts) ? { ts: e.ts } : {}), ...extra });
   }
 
   emitEvent(ev) {

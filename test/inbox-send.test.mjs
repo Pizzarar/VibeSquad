@@ -460,3 +460,11 @@ test("r8 unstamped cross-line card checks the reviewer snapshot before delivery"
   await send();
   assert.equal(agentClient.calls.sent.length, 1);
 });
+
+test("r10 A4 owner card can cite an evicted runner in prose", async t => {
+  const baseHome = seed(t, [{ id: "c1", laneId: "bug-chaser", text: "Fix bug seen in rn-f349b66d3277" }]);
+  const agentClient = fakeClient([agent("bud-1", "brainstorm", "bug-chaser")]);
+  await sendInboxCard({ cardId: "c1", baseHome, agentClient }, repoRoot);
+  assert.equal(agentClient.calls.sent.length, 1);
+  assert.match(agentClient.calls.sent[0].text, /rn-f349b66d3277/);
+});

@@ -8933,7 +8933,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (d.team && teamAsleep(d.team, d.lane)) return; // M2: source lane put on hold while deliverWatchPing awaited
       const entry: LogEntry = { ts: new Date().toISOString(), agent: "watch", lane: d.lane, type: "watch", text: detail ? `${text}
 
-${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d)] };
+${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
       Object.assign(entry, wakeFields(d, d.set, ...d.set.items));
       watchKeyOf.set(entry, d.key);
       watchSourceOf.set(entry, { team: d.team, lane: d.lane });
