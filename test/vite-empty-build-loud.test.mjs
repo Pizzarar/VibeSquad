@@ -346,6 +346,8 @@ fs.mkdirSync(out, { recursive: true }); fs.writeFileSync(path.join(out, "index.h
 test("Solid957 L1: ensureDist's default build refuses a fake vite that exits 0 and writes nothing", async () => {
   const root = tmp();
   put(root, "src/App.tsx", "x");
+  put(root, "dist/index.html", "existing");
   put(root, "node_modules/vite/bin/vite.js", "process.exit(0);\n");
   await assert.rejects(ensureDist({ repoRoot: root, override: null }), (e) => e.message.includes(ENV_EMPTY));
+  assert.equal(readFileSync(join(root, "dist", "index.html"), "utf8"), "existing");
 });

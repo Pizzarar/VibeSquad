@@ -25,8 +25,8 @@ test("idea-4069 L1: need-a-look resting border is the strong text colour", () =>
 });
 
 test("idea-3603: Decide counts name the total next to shown/deferred and the project remainder", () => {
-  assert.match(desk, /in view of \$\{decideCounts\.total\} total/);
-  assert.match(desk, /total in all projects/);
+  assert.match(desk, /in view of \$\{decideCounts\.total\}\$\{feedPlus\} total/);
+  assert.match(desk, /total in \$\{decideCounts\.asleepCount > 0 \? "awake" : "all"\} projects/);
   assert.match(desk, /total in this project, \$\{pillCount - nonOlderHere\} listed elsewhere/);
 });
 
@@ -79,4 +79,16 @@ test("solid924: feed summary uses a neutral item label when proposals are includ
 test("solid924: deferred breakdown condition uses the non-older count", () => {
   assert.match(desk, /const nonOlderHere = grp\.items\.filter\(\(i\) => !i\.older\)\.length;\n\s+if \(pillCount !== undefined && pillCount > nonOlderHere\)/);
   assert.doesNotMatch(desk, /pillCount > grp\.items\.length/);
+});
+
+test("idea-4083/4090: feed summary scope names awake projects when asleep is revealed and never hides a partial count", () => {
+  // revealed asleep project: never "in view of N total" where view can exceed total
+  assert.match(desk, /anyAsleepShown \? `in view \(incl\. asleep\) · \$\{decideCounts\.total\}\$\{feedPlus\} in awake projects`/);
+  // an exact-match "asks"/"items" label is not used while asleep items are in view
+  assert.match(desk, /activeFeedTotal === decideCounts\.total && !anyAsleepShown/);
+  // "all projects" only when nothing is asleep
+  assert.match(desk, /decideCounts\.asleepCount > 0 \? "awake" : "all"/);
+  // unreadable chats: same condition as the heading's +
+  assert.match(desk, /const feedPlus = decideCounts\.unreadableCount > 0 \? "\+" : ""/);
+  assert.match(desk, /\$\{activeFeedTotal\}\$\{feedPlus\} \$\{activeFeedTotal === decideCounts\.total/);
 });
