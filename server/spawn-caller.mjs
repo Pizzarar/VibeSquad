@@ -1,5 +1,7 @@
 // Only pass runner-held metadata or a verified caller here. Work kind, title,
 // child labels and the calling process's environment are not credentials.
+import { readFileSync } from "node:fs";
+import { getProfilesPath } from "./profiles.mjs";
 import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 
@@ -20,7 +22,7 @@ function restrictedMode(record) {
     .some(mode => ["readonly", "ask", "plan"].includes(profileKey(mode)));
 }
 
-export function readOnlySpawnCaller(record) {
+export function restrictedSpawnMeta(record) {
   if (!record) return false;
   const labels = record.labels ?? {};
   if (restrictedMode(record) || restrictedMode(labels)) return true;
@@ -29,15 +31,56 @@ export function readOnlySpawnCaller(record) {
   return record.readOnlySpawn === true || [record.role, record.profile, labels.role, labels.profile, route].some(readOnlyRole);
 }
 
-// A custom profile can predate route stamping or have no built-in role name.
-// Read the server's profile registry only on creation, never on every token lookup.
-export async function verifiedReadOnlySpawnCaller(caller) {
-  if (readOnlySpawnCaller(caller)) return true;
-  const name = profileKey(caller?.profile);
-  if (!name || ["lead", "brainstorm", "buddy"].includes(caller.role)) return false;
-  const { loadProfiles } = await import("./profiles.mjs");
-  const { profiles } = loadProfiles(undefined, { autoSeed: false, readOnly: true });
-  return profiles.some(p => (profileKey(p.name) === name || profileKey(p.id) === name) && readOnlyRole(p.roleKey));
+const workers = new Set(["implement", "planner", "workorder"]);
+const coordinators = new Set(["lead", "brainstorm", "buddy", "overlord"]);
+const object = value => value && typeof value === "object" && !Array.isArray(value);
+
+// Read one snapshot, without loadProfiles/loadRoles recovery defaults or seeding.
+// A fresh installation without a registry uses built-in roles only.
+function registry() {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(getProfilesPath(), "utf8").replace(/^\uFEFF/, ""));
+  } catch (error) {
+    if (error.code === "ENOENT" && !process.env.VIBESQUAD_PROFILES_PATH) return { profiles: [], roles: {} };
+    return null;
+  }
+  const profiles = Array.isArray(raw) ? raw : raw?.profiles ?? [];
+  const roles = raw?.roles ?? {};
+  if (!Array.isArray(raw) && !Array.isArray(raw?.profiles) && !object(raw?.roles)) return null;
+  if (!Array.isArray(profiles) || !profiles.every(object) || !object(roles) || !Object.values(roles).every(object)) return null;
+  return { profiles, roles };
 }
 
-export const READ_ONLY_SPAWN_ERROR = "Read-only Review and check agents cannot create agents or spawn replacements.";
+// Synchronous so the runner can check immediately before a scoped spawn or revive.
+// Only the verified role grants coordinator rights. Worker profiles and protected
+// routes may grant worker rights, and conflicting restricted evidence always wins.
+export function verifiedReadOnlySpawnCaller(caller) {
+  if (caller == null || caller.kind === "owner") return false;
+  if (restrictedSpawnMeta(caller)) return true;
+  if (coordinators.has(caller.role)) return false;
+  if (caller.role !== "worker" || typeof caller.profile !== "string") return true;
+  const name = profileKey(caller.profile);
+  if (!name) return true;
+  const config = registry();
+  if (!config) return true;
+  const roles = [];
+  const route = caller.spawnRoute ?? caller.labels?.["vs.route"];
+  if (route) {
+    const matches = [...String(route).matchAll(/(?:^|\s)role=(\S+)/gi)];
+    if (matches.length !== 1) return true;
+    roles.push(matches[0][1]);
+  }
+  for (const [key, role] of Object.entries(config.roles)) {
+    if (profileKey(role.name) === name) roles.push(key);
+  }
+  for (const profile of config.profiles) {
+    if (profileKey(profile.name) !== name && profileKey(profile.id) !== name) continue;
+    if (restrictedMode(profile) || readOnlyRole(profile.name)) return true;
+    if (profile.roleKey != null) roles.push(profile.roleKey);
+  }
+  if (!roles.length) roles.push(legacy.get(name) ?? name);
+  return !roles.every(role => typeof role === "string" && workers.has(profileKey(role)));
+}
+
+export const READ_ONLY_SPAWN_ERROR = "Read-only or unrecognized callers cannot create or revive agents.";

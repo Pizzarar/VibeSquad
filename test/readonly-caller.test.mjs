@@ -128,3 +128,32 @@ test("punctuation and explicit read-only execution signals survive verification"
     assert.throws(() => spawnMetaForAgent(runner.verifyAgent(id, token)), reason);
   }
 });
+
+test("worker admission requires a known profile and an unambiguous, readable registry", async t => {
+  for (const profile of [null, "Unknown"]) {
+    assert.equal((await fixture(profile).post("runner/spawn")).status, 403);
+  }
+  const path = join(process.env.TMPDIR, "roles.json");
+  const previous = process.env.VIBESQUAD_PROFILES_PATH;
+  t.after(() => {
+    if (previous == null) delete process.env.VIBESQUAD_PROFILES_PATH;
+    else process.env.VIBESQUAD_PROFILES_PATH = previous;
+  });
+  process.env.VIBESQUAD_PROFILES_PATH = path;
+  const status = async (profile, route) => (await fixture(profile, "worker", { "vs.route": route }).post("runner/spawn")).status;
+  for (const bad of ["{", "null", '{"roles":[]}', '{"profiles":false}']) {
+    writeFileSync(path, bad);
+    assert.equal(await status("Implement"), 403);
+  }
+  process.env.VIBESQUAD_PROFILES_PATH = process.env.TMPDIR;
+  assert.equal(await status("Implement"), 403);
+  process.env.VIBESQUAD_PROFILES_PATH = path;
+  writeFileSync(path, JSON.stringify({ schemaVersion: 2, profiles: [{ name: "Builder", roleKey: "implement" }],
+    roles: { review: { name: "Implement" }, "pre-check": { name: "Observer" }, planner: { name: "Architect" } } }));
+  assert.equal(await status("Implement"), 403);
+  assert.equal(await status("Observer", "role=implement"), 403);
+  assert.equal(await status("Architect"), 201);
+  assert.equal(await status("Builder"), 201);
+  assert.equal(await status("Builder", "role=unknown"), 403);
+  assert.equal(await status("Routed", "role=work-order"), 201);
+});
