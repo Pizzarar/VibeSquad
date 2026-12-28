@@ -117,6 +117,7 @@ function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · 
   };
   agents.set(workerId, {
     id: workerId,
+    wakeVersion: 1, wakeOrigins: [],
     title: workerTitle,
     cwd: CWD,
     provider: 'claude',
