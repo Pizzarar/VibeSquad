@@ -281,9 +281,10 @@ test("owner and server can start Review and its failover replacement", async () 
     },
   });
   const config = { provider: "claude", cwd: "." };
-  await backend.createAgent({ config, labels });
-  await backend.createAgent({ config, caller: null, labels: { ...labels, profile: "Review - Sonnet", respawnOf: "rn-old" } });
+  await backend.createAgent({ config, labels: { ...labels, respawnOf: "rn-untrusted" } });
+  await backend.createAgent({ config, caller: null, trustedRespawnOf: "rn-old", labels: { ...labels, profile: "Review - Sonnet" } });
   assert.deepEqual(created.map(m => m.profile), ["Review", "Review - Sonnet"]);
+  assert.equal(created[0].labels.respawnOf, undefined);
   assert.equal(created[1].labels.respawnOf, "rn-old");
 });
 
