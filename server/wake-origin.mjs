@@ -26,6 +26,10 @@ export function withoutWakeOrigins(run) {
   return requests.run(undefined, run);
 }
 
+export function withExactWakeOrigins(source, run) {
+  return requests.run(mergeWakeFields(source).wakeOrigins, run);
+}
+
 export function withWakeOrigins(source, run) {
   return requests.run(wakeFields(source).wakeOrigins, run);
 }
