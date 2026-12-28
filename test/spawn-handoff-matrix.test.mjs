@@ -328,7 +328,9 @@ test("spoofed --role/--lane/--team/--agent/--ord cannot make a worker spawn a le
   try {
     buddy(w);
     lead(w);
-    writeRunnerRecord(w.vsHome, "rn-work1", { team: "mx", lane: "feat", role: "worker", title: "Worker" });
+    const worker = { team: "mx", lane: "feat", role: "worker", profile: "Implement", title: "Worker" };
+    writeRunnerRecord(w.vsHome, "rn-work1", worker);
+    w.seed({ id: "rn-work1", labels: worker }); // token verification reads the backend roster
     writeRunnerRecord(w.vsHome, "rn-lead1", { team: "mx", lane: "feat", role: "lead", title: "Lead 1", ord: "1" });
     Object.assign(process.env, { VS_AGENT_ID: "rn-work1", PASEO_AGENT_ID: "rn-work1", VS_AGENT_TOKEN: tokenFor("rn-work1"), VS_ROLE: "lead", VS_TEAM: "mx", VS_LANE: "hub" });
     const spoof = { role: "lead", lane: "hub", team: "mx", agent: "rn-lead1", ord: "9" };
