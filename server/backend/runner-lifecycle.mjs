@@ -2,7 +2,7 @@
 // log-derived events (`created`, `turn_started`, `turn_ended`) that feeds the plugin hook host, so runner agents get the same
 // agent.created / agent.turn_started / agent.turn_ended behaviour (labels, digest, handoff, A4 retry, lead wakeups) Paseo agents get
 // from the Paseo daemon. Runs once, in the VS server process; Paseo agents never reach it (their events are not runner events).
-import { withWakeOrigins } from "../wake-origin.mjs";
+import { withExactWakeOrigins } from "../wake-origin.mjs";
 import { sharedRunnerBackend } from "./index.mjs";
 import { isRunnerId, logHooksUnavailable } from "./runner-backend.mjs";
 
@@ -36,7 +36,7 @@ export async function startRunnerLifecycle({ runner = sharedRunnerBackend(), sta
   const buffer = [];
   let chain = Promise.resolve();
   const dispatch = ([hook, payload, origin]) => {
-    chain = chain.then(() => (stopped ? undefined : withWakeOrigins(origin, () => host.emit(hook, payload)))).catch(() => {});
+    chain = chain.then(() => (stopped ? undefined : withExactWakeOrigins(origin, () => host.emit(hook, payload)))).catch(() => {});
   };
   const off = runner.subscribeEvents((ev) => {
     const hook = HOOK_FOR[ev.kind];

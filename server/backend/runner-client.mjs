@@ -1,3 +1,5 @@
+import { wakeFields } from "../wake-origin.mjs";
+import { wakeRecord } from "../../runner/wake-record.mjs";
 // HTTP client + process lifecycle for the VS agent runner (runner/server.mjs).
 // Discovery: <home>/runner.json (port, pid) and <home>/token (bearer, mode 0600).
 import { spawn } from "node:child_process";
@@ -197,6 +199,12 @@ export class RunnerClient {
     if (!this.conn) throw new RunnerHttpError(0, "runner is not running");
     const { port } = this.conn;
     const auth = this.authHeaders(opts);
+    // Keep provenance outside arbitrary request bodies (including meta patches).
+    // Agent-only requests are independently stamped by the runner.
+    const origin = wakeFields(opts);
+    if (method !== "GET" || origin.wakeOrigins) {
+      auth["x-vs-wake"] = Buffer.from(JSON.stringify(wakeRecord(origin))).toString("base64url");
+    }
     const ac = new AbortController();
     // create/input queue for a slot inside the runner (up to queueMs), so a silent 15s is not proof of a hang: probe /health instead.
     const queued = method === "POST" && (route === "/agents" || /^\/agents\/[^/]+\/input$/.test(route));

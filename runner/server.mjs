@@ -1,3 +1,4 @@
+import { wakeRecord } from "./wake-record.mjs";
 // Runner entry point + local API. Loopback HTTP/JSON: any VS process (or curl) can talk to it,
 // it survives VS restarts, and needs no framing code.
 //   node runner/server.mjs [--port 0] [--dir <agent log dir>] [--home <runner home>]
@@ -204,6 +205,16 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       const caller = resolveCaller(req);
       if (caller.deny) return json(res, caller.deny, { error: caller.error });
       const isAgent = caller.kind === 'agent';
+      let forwarded;
+      // Never deserialize agent-controlled provenance. Only the VS server
+      // (admin bearer) may forward additional origins across this boundary.
+      if (req.headers['x-vs-wake'] != null && (!isAgent || (token && tokenMatches(req.headers.authorization, token)))) {
+        try {
+          forwarded = JSON.parse(Buffer.from(req.headers['x-vs-wake'], 'base64url').toString());
+          if (forwarded?.wakeVersion !== 1 || !Array.isArray(forwarded.wakeOrigins)) throw new Error();
+        } catch { return forbid(res, 'invalid wake origin'); }
+      }
+      const origin = wakeRecord(forwarded, isAgent && agentWakeFields(caller));
       const declared = Number(req.headers['content-length'] ?? 0);
       const isInput = req.method === 'POST' && /^\/agents\/[^/]+\/input$/.test(req.url.split('?')[0]);
       if (declared > (isInput ? maxInputBytes : maxBodyBytes)) { res.setHeader('connection', 'close'); return json(res, 413, { error: 'request body too large' }); }
@@ -362,7 +373,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           if (pool) await checkBudget(pool, runner.budgetHome, model);
           // idea-3186 Race 4: if the coordinator/client disconnected while awaiting budget, do not commit an orphan create.
           if (res.destroyed || res.writableEnded || req.socket?.destroyed) return;
-          const nid = runner.create(b);
+          const nid = runner.create({ ...b, ...origin });
           let position;
           // Solid867 M1: the agent exists now; a failure past this point is a 5xx, never the catch's default 400 (read as "not created").
           try { position = runner.queuePosition(nid); } catch (err) { return json(res, 500, { error: err?.message || String(err) }); }
@@ -447,7 +458,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         let activeTurnBehavior = b.activeTurnBehavior;
         if (isAgent && activeTurnBehavior === 'interrupt' && !agentMay(caller, 'cancel', target)) activeTurnBehavior = 'steer';
         // steerOnly (idea-169): join the open turn or drop ({ delivered: false, reason }); never starts a turn. Any caller may ask: it is strictly weaker.
-        const send = pilotReceipt => runner.send(id, b.text, { images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
+        const send = pilotReceipt => runner.send(id, b.text, { ...origin, images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
           ...(auditCaller ? { verifiedCaller: auditCaller } : {}),
           ...(pilotReceipt ? { pilotReceipt } : {}), ...(b.steerOnly === true ? { steerOnly: true } : {}),
           ...(owner && b.steerOnly !== true ? { includeDeliveryMeta: true } : {}) });
@@ -474,7 +485,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         }
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
         if (!scoped(res, caller, 'resume', id)) return;
-        if (!await runner.resume(id)) return json(res, 409, { error: 'agent cannot be resumed' });
+        if (!await runner.resume(id, origin)) return json(res, 409, { error: 'agent cannot be resumed' });
         return json(res, 202, { ok: true });
       }
       if (parts[2] === 'unwedge' && req.method === 'POST') {
@@ -489,13 +500,13 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
         if (!scoped(res, caller, 'stop-background', id)) return;
         try {
-          const r = await runner.stopBackground(id, { by: isAgent ? caller.id : 'admin' });
+          const r = await runner.stopBackground(id, { ...origin, by: isAgent ? caller.id : 'admin' });
           return json(res, 200, { ok: true, stopped: r.stopped, ...(r.spared ? { spared: r.spared, held: r.held } : {}) });
         } catch (err) { return json(res, err.status ?? 500, { error: String(err.message ?? err) }); }
       }
       if (parts[2] === 'cancel' && req.method === 'POST') {
         if (!scoped(res, caller, 'cancel', id)) return;
-        runner.cancel(id, "cancel", isAgent ? agentWakeFields(caller) : {});
+        runner.cancel(id, "cancel", origin);
         return json(res, 202, { ok: true });
       }
       if (parts[2] === 'meta' && req.method === 'POST') {
@@ -546,12 +557,12 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (b?.ifTurns !== undefined) opts.ifTurns = b.ifTurns;
         if (b?.ifLastSeq !== undefined) opts.ifLastSeq = b.ifLastSeq;
         if (b?.autoArchived !== undefined) opts.autoArchived = b.autoArchived;
-        const r = runner.archive(id, opts, isAgent ? agentWakeFields(caller) : {});
+        const r = runner.archive(id, opts, origin);
         return json(res, 202, { ok: true, ...(r?.applied !== undefined ? { applied: r.applied } : {}) });
       }
       if (parts[2] === 'unarchive' && req.method === 'POST') {
         if (!scoped(res, caller, 'unarchive', id)) return;
-        await runner.unarchive(id);
+        await runner.unarchive(id, origin);
         return json(res, 202, { ok: true });
       }
       return json(res, 404, { error: 'not found' });

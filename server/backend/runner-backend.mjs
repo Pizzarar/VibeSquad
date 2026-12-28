@@ -1,4 +1,5 @@
 import { requireWake, wakeFields, withWakeOrigins } from "../wake-origin.mjs";
+import { foldWake, mergeWakeFields, wakeRecord } from "../../runner/wake-record.mjs";
 import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 // RunnerBackend: the AgentBackend seam over the VS agent runner's HTTP API (docs/PLAN_OWN_DAEMON.md Block 3).
 // squad/team/lane/role/ord/profile are first-class fields on the runner record; this class maps them (and the
@@ -160,7 +161,11 @@ export function createOutcomeUncertain(err, posted) {
 export const isRunnerId =(id) => typeof id === "string" && id.startsWith("rn-");
 
 /** The runner-client request option for a backend call's opts: only when the caller was given explicitly (null = admin). */
-const asCaller = (opts) => (opts && "caller" in opts ? { caller: opts.caller } : {});
+// Keep explicit server authority across serialization. Legacy events retain
+// their old shape so a missing stamp on a versioned event remains detectable.
+const eventOrigin = (...rows) => rows.some(row => row?.wakeVersion) ? wakeRecord(...rows) : mergeWakeFields(...rows);
+const pairedInputRevive = Symbol("verified paired Director input");
+const asCaller = (opts) => ({ ...mergeWakeFields(opts), ...(opts && "caller" in opts ? { caller: opts.caller } : {}) });
 
 // Non-enumerable key on a created agent carrying per-await createAgent timing (ms, in order) so the caller's
 // `spawn-timing` metric can print createAgent sub-parts (docs/PLAN_WORKAROUND_FOLLOWUPS.md F1b). Object spread drops it.
@@ -280,6 +285,7 @@ export function toAgent(rec) {
   }
   labels.backend = "runner";
   return {
+    ...eventOrigin(rec),
     id: rec.id,
     provider: rec.provider,
     model: rec.model ?? null,
@@ -437,6 +443,7 @@ export function feedFoldLine(st, line) {
   let e;
   try { e = JSON.parse(line); } catch { st.invalidLine = true; return; }
   if (typeof e?.type !== "string") { st.invalidLine = true; return; }
+  foldWake(st, e);
   st.hasLast = true;
   st.lastTs = e?.ts;
   applyToolEvent(st.tools, e);
@@ -490,7 +497,7 @@ export function finishFold(id, st, home, env, liveness) {
     !st.sessionId.startsWith("-");
   const { created, meta } = st;
   return toAgent({
-    id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}),
+    ...st.wake, id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}),
     status: st.exited ? "exited" : status, createdAt: created.ts, updatedAt: st.hasLast ? st.lastTs : undefined, archivedAt: st.archivedAt,
     lastPromptAt: st.lastPromptTs ?? null, lastProgressAt: st.lastProgressTs ?? null,
     usage: st.usage, turns: st.turns ?? 0, pendingPermissions: [...st.perms.values()], resumable, openTool: oldestOpenTool(st.tools), bgHeld: st.bgHeld === true && status === "idle" && !st.exited,
@@ -1065,13 +1072,24 @@ export function reduceTurn(t, e) {
   const inTurn = t.status === "running" || !!t.awaiting;
   // A fresh prompt opens a new awaited turn. `errored` stays (the shown status keeps "error" until that turn runs); only
   // `errSinceInput` (idea-868: did THIS prompt's wait see an error) starts over.
+  if (e.type === "input" && e.ownTurn) {
+    (t.queuedOrigins ??= []).push({ seq: e.seq, ...eventOrigin(e) });
+    return null;
+  }
+  if (e.type === "inputs-consumed") {
+    const pending = t.queuedOrigins ?? [];
+    const taken = pending.filter(p => e.upTo == null || p.seq <= e.upTo);
+    t.queuedOrigins = pending.filter(p => !taken.includes(p));
+    if (e.how === "dropped") return null;
+    e = { ...e, ...eventOrigin(e, ...taken), type: "input" };
+  }
   if (e.type === "input") {
     if (!inTurn) {
       t.errSinceInput = false;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
       t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin;
     }
-    const inputOrigin = wakeFields(inTurn ? t.inputOrigin : null, e);
+    const inputOrigin = eventOrigin(inTurn ? t.inputOrigin : null, e);
     if (inputOrigin.wakeOrigins) t.inputOrigin = inputOrigin;
     else delete t.inputOrigin;
     t.awaiting = true;
@@ -1081,7 +1099,7 @@ export function reduceTurn(t, e) {
   if (e.type === "cancel") {
     if (inTurn) {
       t.cancelled = true;
-      t.cancelOrigin = wakeFields(e);
+      t.cancelOrigin = eventOrigin(t.cancelOrigin, e);
     }
     return null;
   }
@@ -1111,6 +1129,10 @@ export function reduceTurn(t, e) {
     t.status = STATUS[e.status] ?? e.status;
     t.queued = e.status === "queued" ? { ahead: Number.isInteger(e.ahead) ? e.ahead : 0 } : undefined; // waiting for a turn slot
     if (t.status === "running") {
+      // A missed inputs-consumed row (or an older runner) leaves only the
+      // queued input and the running transition. Never charge the previous turn.
+      const queued = !inTurn ? t.queuedOrigins?.shift() : null;
+      t.inputOrigin = eventOrigin(t.inputOrigin, t.cancelOrigin, queued, e);
       t.errored = false; // next turn began
       t.error = undefined;
       t.failedTurn = undefined;
@@ -1123,7 +1145,7 @@ export function reduceTurn(t, e) {
       const outcome = t.errored ? { kind: "failed", error: { message: String(t.error ?? "turn failed") } } : t.cancelled ? { kind: "cancelled", ...(t.cancelNote ? { reason: t.cancelNote } : {}) } : { kind: "completed" };
       t.cancelNote = undefined;
       if (outcome.kind === "failed") t.failedTurn = String(e.seq); // idea-3140 Q1: which failed turn the shown "error" is (errorTurnId)
-      const origin = wakeFields(t.inputOrigin, t.cancelOrigin);
+      const origin = eventOrigin(t.inputOrigin, t.cancelOrigin, e);
       delete t.inputOrigin;
       delete t.cancelOrigin;
       return { kind: "turn_ended", turnId: String(e.seq), outcome, ...origin };
@@ -1140,7 +1162,7 @@ export function reduceTurn(t, e) {
     const stderrNote = typeof e.stderr === "string" && e.stderr.trim() ? `: stderr: ${formatStderrTail([e.stderr])}` : "";
     const error = { message: String(e.error ?? `agent exited (${exitReason}${stopNote})${stderrNote}`), ...(e.regionBlocked === true ? { regionBlocked: true } : {}) };
     t.failedTurn = String(e.seq);
-    const origin = wakeFields(t.inputOrigin, t.cancelOrigin);
+    const origin = eventOrigin(t.inputOrigin, t.cancelOrigin, e);
     delete t.inputOrigin;
     delete t.cancelOrigin;
     return { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error }, ...origin };
@@ -1786,7 +1808,8 @@ export class RunnerBackend {
     }
     // The VS server spawning for a verified agent (runner-api POST /spawn): it runs the hook here, so it tells the runner
     // with its bearer + the agent's headers (the runner still applies the agent's spawn scope, spawnMetaForAgent).
-    const as = caller ? { caller: { ...caller, viaServer: true } } : caller !== undefined ? { caller } : {};
+    const as = asCaller(options);
+    if (caller) as.caller = { ...caller, viaServer: true };
     // Per-await spawn timing (docs/PLAN_WORKAROUND_FOLLOWUPS.md F1b): ms since the previous await, so a slow step
     // shows up in the caller's `spawn-timing` metric as createAgent sub-parts. Each mark runs in a finally so a
     // throw mid-spawn keeps the partial timing; it is attached to the returned agent under SPAWN_TIMING (non-
@@ -1845,7 +1868,7 @@ export class RunnerBackend {
             if (rec?.id !== caller.id) return null;
             return { kind: "agent", id: rec.id, team: rec.team, lane: rec.lane, role: rec.role, overlord: rec.overlord };
           };
-          out = await host.before("agent.create", { request, reviewCaller, onDispatch: (settle, token) => { settleDispatch = settle; dispatchToken = token; } });
+          out = await withWakeOrigins(options, () => host.before("agent.create", { request, reviewCaller, onDispatch: (settle, token) => { settleDispatch = settle; dispatchToken = token; } }));
         } finally { mark("hk"); }
         const next = out ?? request;
         config = next.config ?? config;
@@ -2191,7 +2214,7 @@ export class RunnerBackend {
     // can implicitly resume a parked session even without serverPing.
     const scopedCaller = "caller" in opts ? opts.caller : this.selfAgentCaller?.();
     if (opts.serverPing || !scopedCaller) requireWake(opts);
-    const as = "caller" in opts ? { caller: opts.caller } : {};
+    const as = asCaller(opts);
     // An agent (opts.senderId) writing to a retired Lead/Buddy is redirected to the live one (plugin handleSendAgentPrompt).
     if (opts.senderId && !opts.skipRedirect) {
       const host = await this.hookHost();
@@ -2290,17 +2313,23 @@ export class RunnerBackend {
     // Recheck the effective runner identity both on entry and after any lock/list
     // waits, immediately before using admin credentials on the caller's behalf.
     const authorizeRevive = async (target, redirect = false) => {
-      requireWake(opts);
       const caller = "caller" in opts ? opts.caller : this.selfAgentCaller();
-      if (caller == null && !opts.redirectGuard) return;
+      if (caller == null && !opts.redirectGuard) return requireWake(opts);
       let verified;
       try { if (caller) verified = await this.verifyAgent(caller); } catch { /* refuse below */ }
+      const origins = wakeFields(opts).wakeOrigins ?? [];
+      // Only a freshly verified Painter sending to its own Director may use
+      // target-specific authority. A mixed source still needs ordinary authority.
+      const paired = verified?.id && verifiedReadOnlySpawnCaller(verified)
+        && origins.every(o => o?.id === verified.id && o.profile === verified.profile && o.role === verified.role);
+      if (!paired) requireWake(opts);
       if (!verified?.id || verified.id !== caller.id || verifiedReadOnlySpawnCaller(verified, target?.labels)) {
         throw Object.assign(new Error(READ_ONLY_SPAWN_ERROR), { status: 403 });
       }
       if (redirect && !agentMay(verified, "input", { ...target, meta: { labels: target.labels } })) {
         throw new RunnerHttpError(403, `${verified.id} may not redirect input from ${id}`);
       }
+      return paired;
     };
     const reviveHolderGuard = async (target, holderRole) => {
       const teams = loadTeamsRegistry();
@@ -2363,8 +2392,8 @@ export class RunnerBackend {
       }
       const holderRole = holderRoleOf(a);
       if (holderRole) return await reviveHolderGuard(a, holderRole);
-      await authorizeRevive(a);
-      await this.unarchiveAgent(id, { caller: null, authorizeRevive, ...wakeFields(opts) });
+      const paired = await authorizeRevive(a);
+      await this.unarchiveAgent(id, { caller: null, authorizeRevive, [pairedInputRevive]: paired, ...wakeFields(opts) });
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
       return true;
     };
@@ -2498,16 +2527,19 @@ export class RunnerBackend {
   }
 
   async cancelAgent(id, opts = {}) {
+    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
     await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, asCaller(opts));
   }
 
   /** idea-230: kill an idle agent's held background shells (runner POST stop-background); { stopped: [{pid,name,cmd}] }. */
   async stopBackground(id, opts = {}) {
+    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
     const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/stop-background`, {}, asCaller(opts));
     return { stopped: Array.isArray(r?.stopped) ? r.stopped : [] };
   }
 
   async archiveAgent(id, opts = {}) {
+    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
     const agent = (await this.fetchAgent(id).catch(() => null))?.agent;
     const lane = agent?.labels?.lane;
     const hasGuard = opts.ifTurns !== undefined || opts.ifLastSeq !== undefined || opts.autoArchived !== undefined;
@@ -2541,7 +2573,7 @@ export class RunnerBackend {
   }
 
   async assertWorkerNotSuperseded(target, authorizeRevive) {
-    if (!scopedWorker(target)) return;
+    if (!scopedWorker(target)) return authorizeRevive?.(target);
     const { id, labels } = target;
     const next = successorLabel(id, labels);
     const all = await this.listAgents({ filter: { includeArchived: true } }).catch((cause) => {
@@ -2561,7 +2593,7 @@ export class RunnerBackend {
 
   /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). A superseded agent requires force: true. */
   async unarchiveAgent(id, opts = {}) {
-    requireWake(opts);
+    if (!opts[pairedInputRevive]) requireWake(opts);
     await retryWorktreeCleanup(async () => {
       if (opts.force !== true) {
         // Match runner scoped() before exposing successor information. Verify first so
@@ -2576,7 +2608,7 @@ export class RunnerBackend {
         }
         await this.assertWorkerNotSuperseded(toAgent(target), opts.authorizeRevive);
       }
-      requireWake(opts);
+      if (!opts[pairedInputRevive]) requireWake(opts);
       return this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts));
     });
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
@@ -3145,10 +3177,10 @@ export class RunnerBackend {
     this.invalidateRosterCache();
     if (e.type === "archive") {
       this.live.archived.add(id);
-      if (t0 && e.wakeOrigins) t0.cancelOrigin = wakeFields(e);
+      if (t0) t0.cancelOrigin = eventOrigin(t0.cancelOrigin, e);
       if (t0 && !(t0.status === "running" || t0.status === "initializing" || t0.awaiting)) this.live.turn.delete(id); // an open turn is kept until its exit closes it
-      this.emitEvent({ kind: "archived", agentId: id, ...wakeFields(e) });
-      this.emitEvent({ kind: "remove", agentId: id, ...wakeFields(e) });
+      this.emitEvent({ kind: "archived", agentId: id, ...eventOrigin(e) });
+      this.emitEvent({ kind: "remove", agentId: id, ...eventOrigin(e) });
       return;
     }
     // A new agent is seeded from its own "created" event, never from a fetch (which already shows later log state), so its
@@ -3190,7 +3222,7 @@ export class RunnerBackend {
       t.error,
     );
     this.emitEvent({ kind: "agent", agent: shown });
-    if (e.type === "created") this.emitEvent({ kind: "created", agentId: id, agent: shown });
+    if (e.type === "created") this.emitEvent({ kind: "created", agentId: id, agent: shown, ...eventOrigin(e) });
     const failedError = lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed" ? lifecycle.outcome.error : null;
     const regionBlocked = failedError?.regionBlocked === true || REGION_BLOCKED_RE.test(failedError?.message ?? "")
       || (e.type === "exit" && (e.regionBlocked === true || REGION_BLOCKED_RE.test(e.error ?? "")));
@@ -3212,7 +3244,7 @@ export class RunnerBackend {
     // Retain the diagnostic event for subscribers. The lifecycle bridge only
     // forwards non-quota exits to the automatic respawn hook.
     if (failedError?.quotaExhausted) {
-      this.emitEvent({ ...wakeFields(lifecycle), kind: "upstream_exit", agentId: id, agent: shown, error: t.quotaFault ?? failedError.message, ts: e.ts, quota: true, quotaExhausted });
+      this.emitEvent({ ...eventOrigin(lifecycle, e), kind: "upstream_exit", agentId: id, agent: shown, error: t.quotaFault ?? failedError.message, ts: e.ts, quota: true, quotaExhausted });
     }
     const spawnOutcome = spawnOutcomeOf(shown, lifecycle, Number.isFinite(e.ts) ? { at: e.ts } : undefined);
     if (spawnOutcome) void noteLaneSpawnOutcome(spawnOutcome, this.spawnStreakFile ? { file: this.spawnStreakFile } : undefined); // idea-820
@@ -3228,9 +3260,9 @@ export class RunnerBackend {
       const modelUnavailable = e.modelUnavailable === true || MODEL_UNAVAILABLE_RE.test(e.error ?? "");
       if (modelUnavailable && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${isSeatTranscript(agent) ? SEAT_CAP_DIAGNOSTIC : String(e.error ?? "").slice(0, 200)}`);
       if (!regionBlocked && !quotaExhausted && !exitQuota && !rateLimited && (e.upstream === true || modelUnavailable || exitFault?.kind === "binary-missing") && !t?.cancelled) {
-        this.emitEvent({ ...wakeFields(lifecycle), kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts });
+        this.emitEvent({ ...eventOrigin(lifecycle, e), kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts });
       } else if (!lifecycle) {
-        this.emitEvent({ ...wakeFields(lifecycle), kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || e.signal || (e.code ?? 0) !== 0) });
+        this.emitEvent({ ...eventOrigin(lifecycle, e), kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || e.signal || (e.code ?? 0) !== 0) });
       }
     }
     if (e.type === "exit") await this.refreshLaneWhosHere(agent.labels?.lane);

@@ -703,3 +703,13 @@ test("restricted leads cannot trip another worker's watch by cancel or archive",
   }
   assert.deepEqual(results, [403, 403, 403, 403]);
 });
+
+test("restricted coordinators cannot release workers through promise reconciliation", async () => {
+  for (const modeId of ["plan", "ask", "read-only"]) {
+    const caller = mk({ team: "sq", lane: "sq", role: "lead", labels: { modeId } });
+    for (const path of ["/__vibesquad/proposals", "/api/commitments", "/api/commitments/try"]) {
+      const r = await call(caller, "POST", path, { teamId: "sq", lane: "ui", action: path.endsWith("proposals") ? "set-promise" : "propose_for_master" });
+      assert.equal(r.status, 403, path);
+    }
+  }
+});

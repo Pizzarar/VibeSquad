@@ -1,3 +1,4 @@
+import { mergeWakeFields } from "../runner/wake-record.mjs";
 // An absent stamp denotes server/owner work. Once an agent credential is
 // present even a missing verification result gets a (denied) stamp. Never
 // serialize tokens, arbitrary labels or the caller's request body.
@@ -16,13 +17,17 @@ export function agentWakeFields(verified) {
 // Carry authority across awaits. Persist these same fields on work that
 // crosses a queue, file or process boundary, including mixed-source pings.
 export function wakeFields(...sources) {
-  const origins = [...(requests.getStore() ?? [])];
-  for (const s of sources) {
-    if (!s || !Object.hasOwn(s, "wakeOrigins")) continue;
-    if (!Array.isArray(s.wakeOrigins) || !s.wakeOrigins.length) origins.push(null);
-    else origins.push(...s.wakeOrigins);
-  }
-  return origins.length ? { wakeOrigins: origins } : {};
+  const ambient = requests.getStore();
+  return mergeWakeFields(ambient && { wakeOrigins: ambient }, ...sources);
+}
+
+// Detached queues and runner events have their own authority.
+export function withoutWakeOrigins(run) {
+  return requests.run(undefined, run);
+}
+
+export function withExactWakeOrigins(source, run) {
+  return requests.run(mergeWakeFields(source).wakeOrigins, run);
 }
 
 export function withWakeOrigins(source, run) {

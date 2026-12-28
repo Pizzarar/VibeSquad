@@ -183,7 +183,7 @@ import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextF
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
-import { mayWake, wakeFields, withWakeOrigins } from "../wake-origin.mjs";
+import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins } from "../wake-origin.mjs";
 import type { DeliveredWatchFinal, WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -9750,8 +9750,12 @@ ${detail}` : text, refs: [d.setId] };
       return { text: `\nWorker ${worker} final message (auto-forwarded report):\n${body}\n`, worker, hash };
     }
 
-    async function flushWake(paseo: Paseo, leadId: string, recheck = false) {
-      if (!mayWake()) return;
+    function flushWake(paseo: Paseo, leadId: string, recheck = false) {
+      // A turn ending is only a drain signal. Each queued entry carries its own authority.
+      return withoutWakeOrigins(() => drainPendingWake(paseo, leadId, recheck));
+    }
+
+    async function drainPendingWake(paseo: Paseo, leadId: string, recheck: boolean) {
       if (flushingLeads.has(leadId)) return;
       if (!pendingWake.get(leadId)?.length) return;
       flushingLeads.add(leadId);

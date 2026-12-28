@@ -169,8 +169,8 @@ test("worker admission requires a known profile and an unambiguous, readable reg
   assert.equal(await status("Routed", "role=work-order"), 201);
 });
 
-function revivalFixture(profile, role) {
-  const base = fixture(profile, role);
+function revivalFixture(profile, role, labels) {
+  const base = fixture(profile, role, labels);
   const { backend } = base;
   let running = false;
   const mutations = [];
@@ -357,7 +357,7 @@ test("admin send, spawn, unarchive and resume check agent authority after async 
     const stored = await withWakeOrigins(origin, async () => {
       await Promise.resolve();
       for (const op of [() => backend.createAgent(), () => backend.sendAgentPrompt(id, "wake"),
-        () => backend.unarchiveAgent(id), () => backend.refreshAgent(id)]) await assert.rejects(op, { status: 403 });
+        () => backend.archiveAgent(id), () => backend.cancelAgent(id), () => backend.stopBackground(id), () => backend.unarchiveAgent(id), () => backend.refreshAgent(id)]) await assert.rejects(op, { status: 403 });
       return JSON.parse(JSON.stringify(wakeFields()));
     });
     await assert.rejects(backend.sendAgentPrompt(id, "wake", { serverPing: true, ...stored }), { status: 403 });
@@ -385,4 +385,74 @@ test("stored origins guard trusted respawn, forced unarchive and admin sends ins
   await assert.rejects(backend.createAgent({ trustedRespawnOf: "rn-old", ...denied }), { status: 403 });
   await assert.rejects(backend.unarchiveAgent("rn-old", { force: true, ...denied }), { status: 403 });
   assert.deepEqual(requests, []);
+});
+
+test("paired Painter HTTP revival checks the target and all contributing callers", async () => {
+  for (const [job, mixed, expected] of [["tiles", false, 200], ["other", false, 403], ["tiles", true, 403]]) {
+    const { client, post, deliveries } = revivalFixture("Art Painter", "worker", { job: "tiles" });
+    client.fetchAgent = async () => ({ agent: { archivedAt: 1, labels: {
+      role: "worker", team: "sq", lane: "art", profile: "Art Director", job, "vs.auto-archived": "1",
+    } } });
+    const request = client.rc.request;
+    client.rc.request = (method, path, ...args) => {
+      if (method === "GET" && path === "/agents/rn-child") {
+        return client.fetchAgent().then(({ agent }) => ({ id: "rn-child", meta: { labels: agent.labels } }));
+      }
+      if (path.endsWith("/unarchive")) { client.unarchiveAgentForTest(); return {}; }
+      return request(method, path, ...args);
+    };
+    client.unarchiveAgentForTest = client.unarchiveAgent;
+    delete client.unarchiveAgent;
+    client.refreshLaneWhosHere = async () => {};
+    const res = await withWakeOrigins(mixed ? agentWakeFields(null) : {}, () => post("runner/agents/rn-child/input", { text: "gallery" }));
+    assert.equal(res.status, expected, await res.text());
+    assert.equal(deliveries.length, expected === 403 ? 0 : 1);
+  }
+});
+
+test("missing origins on versioned lifecycle records fail closed", async () => {
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  assert.equal(mayWake({ wakeVersion: 1 }), false);
+  assert.equal(mayWake({}), true);
+});
+
+test("a queued turn retains its origin when the consumption marker was missed", async () => {
+  const { reduceTurn } = await import("../server/backend/runner-backend.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const t = { status: "running" };
+  reduceTurn(t, { type: "input", seq: 1, ownTurn: true, ...agentWakeFields(null) });
+  assert.equal(mayWake(reduceTurn(t, { type: "status", status: "idle" })), true);
+  assert.equal(mayWake(reduceTurn(t, { type: "status", status: "running" })), false);
+  assert.equal(mayWake(reduceTurn(t, { type: "status", status: "idle" })), false);
+});
+
+test("admin creation forwards stored origins to the runner", async () => {
+  const origin = agentWakeFields({ id, role: "lead", profile: "Lead" });
+  let sent;
+  const backend = new RunnerBackend({
+    client: {
+      async requireRunning() {},
+      async request(method, path, body, options) {
+        if (method === "POST" && path === "/agents") sent = options;
+        return { id: "rn-created", provider: "claude", cwd: ".", status: "idle", meta: {} };
+      },
+    },
+    buildPrefix: async () => "", whosHere: async () => {}, lanes: () => new Set(),
+    hooks: { before: async () => {} },
+  });
+  await backend.createAgent({ config: { provider: "claude", cwd: "." }, ...origin });
+  assert.deepEqual(sent.wakeOrigins, origin.wakeOrigins);
+});
+
+test("runner hook sends and trusted respawns retain explicit stored origins", async () => {
+  const { runnerPaseoFacade } = await import("../server/backend/runner-hooks.mjs");
+  const backend = new RunnerBackend({ client: {
+    async requireRunning() { assert.fail("unexpected runner start"); },
+    async request() { assert.fail("unexpected runner request"); },
+  } });
+  const { agents } = runnerPaseoFacade(backend, { splitProviderModel: () => ({ provider: "claude" }) });
+  for (const stored of [agentWakeFields(null), { wakeVersion: 1 }]) {
+    await assert.rejects(agents.ref(id).send("redirect", { senderId: "rn-old", ...stored }), { status: 403 });
+    await assert.rejects(agents.create({ trustedRespawnOf: id, ...stored }), { status: 403 });
+  }
 });

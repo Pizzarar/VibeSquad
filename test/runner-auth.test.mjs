@@ -733,7 +733,9 @@ test("X1a: runner-client: VS_AGENT_TOKEN set → agent headers only (no bearer);
   await admin.request("GET", "/verify-agent", undefined, { caller: { id: "rn-them", token: "t2" } });
   assert.deepEqual(fetchImpl.calls.at(-1).headers, { "x-vs-agent-id": "rn-them", "x-vs-agent-token": "t2" }, "the server forwards a verified agent's headers");
   await agent.request("POST", "/agents/rn-x/meta", { title: "t" }, { caller: null });
-  assert.deepEqual(fetchImpl.calls.at(-1).headers, { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, "caller:null forces the admin bearer");
+  const { "x-vs-wake": stamp, ...headers } = fetchImpl.calls.at(-1).headers;
+  assert.deepEqual(JSON.parse(Buffer.from(stamp, "base64url")), { wakeVersion: 1, wakeOrigins: [] });
+  assert.deepEqual(headers, { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, "caller:null forces the admin bearer");
   const pinned = new RunnerClient({ home, fetchImpl, env: { VS_AGENT_ID: "rn-env", VS_AGENT_TOKEN: "e" }, caller: null });
   await pinned.request("GET", "/health");
   assert.deepEqual(fetchImpl.calls.at(-1).headers, { authorization: `Bearer ${ADMIN}` }, "a client pinned to admin ignores the env identity");
@@ -1019,7 +1021,7 @@ test("idea-1214 #6: authHeadersFor viaServer = bearer + agent headers, refused (
   const fetchImpl = recordingFetch();
   const server = new RunnerClient({ home: clientHome(), fetchImpl, env: {} });
   await server.request("POST", "/agents", { provider: "claude" }, { caller: { id: "rn-a", token: "t", viaServer: true } });
-  assert.deepEqual(fetchImpl.calls.at(-1).headers, { authorization: `Bearer ${ADMIN}`, "x-vs-agent-id": "rn-a", "x-vs-agent-token": "t", "content-type": "application/json" });
+  assert.deepEqual(fetchImpl.calls.at(-1).headers, { "x-vs-wake": Buffer.from(JSON.stringify({ wakeVersion: 1, wakeOrigins: [] })).toString("base64url"), authorization: `Bearer ${ADMIN}`, "x-vs-agent-id": "rn-a", "x-vs-agent-token": "t", "content-type": "application/json" });
 });
 
 /** A minimal VS server for the spawn route: resolves the agent caller from its headers (verifyAgent), then handleRunnerApi. */
@@ -1645,8 +1647,13 @@ test("3795 + 4230: superseded worker redirects respect caller wake permissions",
   await assert.rejects(backend.sendAgentPrompt(ids.worker, "follow up", as(ids.lead)),
     { code: "WORKER_SUPERSEDED", successorId: ids.worker2 });
   assert.equal(inputs().length, 0);
-  for (const opts of [{ owner: true }, { serverPing: true }]) {
+  const { agentWakeFields } = await import("../server/wake-origin.mjs");
+  const stored = agentWakeFields({ id: ids.lead, role: "lead", profile: "Lead" });
+  await assert.rejects(backend.sendAgentPrompt(ids.worker, "blocked", { ...as(ids.lead), ...agentWakeFields(null) }),
+    e => e.status === 403 && !e.successorId);
+  for (const opts of [{ owner: true }, { serverPing: true, ...stored }]) {
     const result = await backend.sendAgentPrompt(ids.worker, "HOLD: follow up", opts);
+    if (opts.serverPing) assert.deepEqual(inputs().at(-1).wakeOrigins, stored.wakeOrigins);
     assert.equal(result.redirectedTo, ids.worker2);
   }
   assert.ok(runner.status(ids.worker).archivedAt);
@@ -1654,4 +1661,119 @@ test("3795 + 4230: superseded worker redirects respect caller wake permissions",
   await backend.sendAgentPrompt(ids.worker2, "report", as(reviewer));
   assert.equal(inputs().length, 3);
   assert.equal(inputs().at(-1).senderId, reviewer);
+});
+
+test("queued slash origin survives delivery, lifecycle, watch and runner restart", async () => {
+  const { reduceTurn, toAgent } = await import("../server/backend/runner-backend.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const { createWatchEngine, addWatch } = await import("../server/watch-sets.mjs");
+  const { saveFold, loadFold } = await import("../runner/fold-index.mjs");
+  const { dir, runner, fake, ids, call, as, stop } = await squad();
+  const id = ids.worker;
+  const home = tmp();
+  const deliveries = [];
+  const engine = createWatchEngine({ home, deliver: d => deliveries.push(d), retryMs: 0 });
+  let restarted;
+  try {
+    runner.send(id, "HOLD:first");
+    const events = [];
+    const t = { status: "running" };
+    runner.subscribe((agent, e) => { if (agent === id) events.push(e); });
+    const r = await call(as(ids.worker2), "POST", "/agents/" + id + "/input", { text: "/status" });
+    assert.equal(r.status, 202);
+    assert.equal(r.body.queued, true);
+    const pending = loadFold(JSON.parse(JSON.stringify(saveFold(runner._fold(id))))).pending.at(-1);
+    fake.starts.find(x => x.id === id).emit("status", { status: "idle" });
+    await until(() => events.filter(e => e.status === "idle").length === 2);
+    const turns = events.map(e => reduceTurn(t, e)).filter(Boolean);
+    assert.deepEqual(turns.map(e => mayWake(e)), [true, false, false]);
+    assert.equal(mayWake(pending), false);
+    assert.equal(mayWake(events.filter(e => e.status === "idle").at(-1)), false);
+    restarted = new Runner({ dir, adapters: { claude: fake.adapter }, bgProbe: null });
+    const snapshot = toAgent(restarted.status(id));
+    assert.equal(mayWake(snapshot), false);
+    addWatch({ owner: ids.lead, items: [{ kind: "agent", ref: id }] }, { home });
+    engine.start();
+    engine.onRunnerEvent({ kind: "roster", agents: [snapshot] });
+    for (const turn of turns.slice(1)) engine.onRunnerEvent({ ...turn, agentId: id });
+    engine.onRunnerEvent({ kind: "remove", agentId: id });
+    await engine.tick();
+    assert.equal(deliveries.length, 0);
+  } finally { restarted?.shutdown(); await stop(); }
+});
+
+test("archive and cancel origins merge and persist on cold status", async () => {
+  const { agentWakeFields, mayWake } = await import("../server/wake-origin.mjs");
+  const { dir, runner, fake, ids, stop } = await squad();
+  const cold = new Runner({ dir, adapters: { claude: fake.adapter }, bgProbe: null });
+  try {
+    runner.cancel(ids.worker, "cancel", agentWakeFields(null));
+    runner.cancel(ids.worker);
+    runner.archive(ids.worker2, {}, agentWakeFields(null));
+    for (const id of [ids.worker, ids.worker2]) assert.equal(mayWake(cold.status(id)), false);
+  } finally { cold.shutdown(); await stop(); }
+});
+
+test("admin runner writes carry verified HTTP/MCP origin across transport", async () => {
+  const { agentWakeFields, withWakeOrigins } = await import("../server/wake-origin.mjs");
+  const s = await squad();
+  try {
+    const home = tmp();
+    writeDiscovery(home, { port: s.port, token: ADMIN });
+    const rc = new RunnerClient({ home, env: {} });
+    const origin = agentWakeFields({ id: s.ids.lead, role: "lead" });
+    await withWakeOrigins(origin, async () => {
+      await rc.request("POST", "/agents/" + s.ids.worker + "/cancel", {});
+      await rc.request("POST", "/agents/" + s.ids.worker2 + "/archive", {});
+      await rc.request("POST", "/agents/" + s.ids.uiWorker + "/input", { text: "ping" });
+    });
+    for (const id of [s.ids.worker, s.ids.worker2, s.ids.uiWorker]) {
+      assert.deepEqual(s.runner.status(id).wakeOrigins, JSON.parse(JSON.stringify(origin.wakeOrigins)));
+    }
+  } finally { await s.stop(); }
+});
+
+test("restart while a restricted slash is queued keeps it separate from the continued turn", async () => {
+  const { reduceTurn } = await import("../server/backend/runner-backend.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const s = await squad();
+  const id = s.ids.worker;
+  let cold;
+  try {
+    s.runner.send(id, "HOLD:continue me");
+    await until(() => s.runner._fold(id).sessionId);
+    assert.equal((await s.call(s.as(s.ids.worker2), "POST", "/agents/" + id + "/input", { text: "/status" })).body.queued, true);
+    s.runner.shutdown({ keepResumable: true });
+    cold = new Runner({ dir: s.dir, adapters: { claude: fakeAdapter().adapter }, bgProbe: null });
+    cold.recoverQueued();
+    assert.equal(await cold.resume(id), true);
+    await until(() => cold.status(id).status === "idle");
+    const state = {};
+    const turns = cold.timeline(id).map(e => reduceTurn(state, e)).filter(e => e?.kind === "turn_ended");
+    assert.deepEqual(turns.map(e => mayWake(e)), [true, false]);
+    assert.equal(mayWake(cold.status(id)), false);
+  } finally { cold?.shutdown(); await s.stop(); }
+});
+
+test("versioned turns and snapshots keep explicit authority and reject an incomplete fold", async () => {
+  const { reduceTurn, toAgent } = await import("../server/backend/runner-backend.mjs");
+  const { loadFold, saveFold } = await import("../runner/fold-index.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const s = await squad();
+  try {
+    const id = s.ids.worker;
+    s.runner.send(id, "trusted");
+    const t = {};
+    const turns = s.runner.timeline(id).map(e => reduceTurn(t, e)).filter(Boolean);
+    assert.equal(turns.length, 2);
+    for (const row of [...turns, toAgent(s.runner.status(id))]) {
+      assert.deepEqual(row.wakeOrigins, []);
+      assert.equal(mayWake(row), true);
+      delete row.wakeOrigins;
+      assert.equal(mayWake(row), false);
+    }
+    const saved = JSON.parse(JSON.stringify(saveFold(s.runner._fold(id))));
+    delete saved.wake;
+    assert.throws(() => loadFold(saved), /wake/);
+  } finally { await s.stop(); }
 });

@@ -1,3 +1,4 @@
+import { mergeWakeFields } from "../../runner/wake-record.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -67,6 +68,7 @@ export function runnerPaseoFacade(backend, plugin, { pollMs = 1000 } = {}) {
           refresh: async () => ({ agent: await backend.getAgent(id) }),
           // raw send: skipRedirect keeps the retired-lead redirect from re-entering itself while preserving senderId
           send: (text, opts) => backend.sendAgentPrompt(id, text, {
+            ...mergeWakeFields(opts),
             ...(opts?.steerOnly ? { steerOnly: true } : opts?.pilotDelivery ? { pilotDelivery: opts.pilotDelivery } : {}),
             ...(opts?.serverPing === true ? { serverPing: true } : {}),
             ...(opts?.clientMsgId ? { clientMsgId: opts.clientMsgId } : {}),
@@ -85,10 +87,12 @@ export function runnerPaseoFacade(backend, plugin, { pollMs = 1000 } = {}) {
         const archived = opts?.filter?.includeArchived === true ? { filter: { includeArchived: true } } : undefined;
         return { entries: (await backend.listAgents(archived)).map((agent) => ({ agent })) };
       },
-      async create({ config = {}, cwd, title, prompt, labels, env, autoArchive, serverPing, trustedRespawnOf } = {}) {
+      async create(opts = {}) {
+        const { config = {}, cwd, title, prompt, labels, env, autoArchive, serverPing, trustedRespawnOf } = opts;
         const pm = plugin.splitProviderModel(config.provider, config.model);
         const { provider: _p, model: _m, ...rest } = config;
         const agent = await backend.createAgent({
+          ...mergeWakeFields(opts),
           config: { ...rest, provider: pm.provider, ...(pm.model ? { model: pm.model } : {}), cwd: cwd ?? config.cwd, title },
           prompt,
           labels,
