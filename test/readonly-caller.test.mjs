@@ -1,5 +1,6 @@
 import "./setup/hermetic.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
+import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
@@ -55,7 +56,7 @@ for (const profile of ["Review", "UX Review", "Pre-check"]) {
     for (const path of ["runner/spawn", "brainstorm-restart", "lead-handoff", "handoff"]) {
       const res = await post(path);
       assert.equal(res.status, 403, path);
-      assert.match((await res.json()).error, reason);
+      assert.equal((await res.json()).error, READ_ONLY_SPAWN_ERROR);
     }
     await assert.rejects(client.createAgent({ labels: forged.labels, prompt: forged.prompt }), denied);
     for (const name of ["spawn_worker", "create_agent", "restart_buddy", "handoff_lead"]) {
@@ -107,7 +108,7 @@ test("stored profile roleKey applies even without a route stamp", async t => {
     for (const path of ["brainstorm-restart", "lead-handoff", "handoff"]) {
       const res = await post(path, {});
       assert.equal(res.status, 403, path);
-      assert.match((await res.json()).error, reason);
+      assert.equal((await res.json()).error, READ_ONLY_SPAWN_ERROR);
     }
     assert.equal((await post("runner/spawn")).status, 403);
     await assert.rejects(tool("spawn_worker"), reason);
@@ -186,7 +187,7 @@ test("Review can report to a live agent but cannot revive an auto-archived child
   for (const action of ["input", "unarchive", "resume"]) {
     const res = await post("runner/agents/rn-child/" + action, { text: "report" });
     assert.equal(res.status, 403, action);
-    assert.match((await res.json()).error, reason);
+    assert.equal((await res.json()).error, READ_ONLY_SPAWN_ERROR);
     assert.equal(agentMay(caller, action, { ...target, archivedAt: 1 }), false);
   }
   for (const status of ["lost", "parked"]) assert.equal(agentMay(caller, "input", { ...target, status }), false);
@@ -248,4 +249,11 @@ test("Painter input can wake only the matching Director and never authorizes spa
   for (const change of [{ lane: "other" }, { profile: "Implement" }, { labels: { job: "other" } }]) {
     assert.equal(wake({ ...target, ...change }), false);
   }
+});
+
+test("agent attribution is required even when the role or profile looks authorized", () => {
+  for (const caller of [{ role: "lead" }, { role: "worker", profile: "Planner" }, { id, profile: "Implement" }]) {
+    assert.equal(verifiedReadOnlySpawnCaller(caller), true);
+  }
+  for (const caller of [null, undefined, { kind: "owner" }]) assert.equal(verifiedReadOnlySpawnCaller(caller), false);
 });

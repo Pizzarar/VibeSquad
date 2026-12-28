@@ -626,7 +626,7 @@ async function requestedSpawnRole(name, profiles) {
 }
 
 async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
-  if (await verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
+  if (verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
   const prompt = need(args, "prompt", "initialPrompt");
   const profileName = clean(pick(args, "profile", "profileId") ?? args.labels?.profile);
   const given = { provider: clean(args.provider), model: clean(args.model), modeId: clean(pick(args, "modeId", "mode")) };
@@ -1198,7 +1198,7 @@ async function isCrossLaneRequest(ctx, askedId, askedLane, callerId) {
  * nobody else. Idempotent: a second call returns the existing successor.
  */
 async function handoffLead(ctx, args = {}) {
-  if (await verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
+  if (verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
   const callerRole = clean(ctx.identity.role).toLowerCase();
   const callerId = clean(ctx.identity.agentId);
   const askedId = clean(pick(args, "id", "agentId"));
@@ -1464,7 +1464,7 @@ const httpRefusal = (e) => {
  * (idea-1592): the Squad's live hub Buddy (RiffBot) may START the first Buddy of a Buddy-less lane in its own Squad, never restart one.
  */
 async function restartBuddy(ctx, args = {}) {
-  if (await verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
+  if (verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
   const callerId = clean(ctx.identity.agentId);
   const askedLane = clean(pick(args, "lane", "laneId"));
   const teams = ctx.teams ?? loadTeamsRegistry();

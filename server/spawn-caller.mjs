@@ -58,6 +58,7 @@ function registry() {
 // routes may grant worker rights, and conflicting restricted evidence always wins.
 export function verifiedReadOnlySpawnCaller(caller, inputTarget = null) {
   if (caller == null || caller.kind === "owner") return false;
+  if (typeof caller.id !== "string" || !caller.id.trim()) return true;
   if (restrictedSpawnMeta(caller)) return true;
   if (coordinators.has(caller.role)) return false;
   if (caller.role !== "worker" || typeof caller.profile !== "string") return true;

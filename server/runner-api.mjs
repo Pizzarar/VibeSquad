@@ -251,7 +251,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       return sendJson(res, 200, await host.sweepDoneWorkersReport({ apply: body?.apply === true }));
     }
     if (parts[0] === "spawn" && req.method === "POST") {
-      if (agent && await verifiedReadOnlySpawnCaller(caller)) return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
+      if (agent && verifiedReadOnlySpawnCaller(caller)) return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
       // idea-1214: every agent spawn lands here (RunnerBackend.createAgent in an agent process delegates to this route). The
       // backend runs before("agent.create") in this server, then calls the runner with the bearer + the verified agent's
       // headers, the only agent POST /agents the runner accepts. A body `caller` is never read; only the known keys pass.
