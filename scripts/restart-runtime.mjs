@@ -35,7 +35,7 @@
 // (src-tauri restart_marker_fresh: valid 120s, so refreshed every 30s) and server.pid, the desktop's server launch
 // (spawn_server_process: node server/serve.mjs, cwd = runtime dir, VIBESQUAD_RUNTIME_DIR/BUNDLED_NODE/PORT/START_RUNNER).
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -1388,8 +1388,13 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     result.finishedAt = new Date(d.now()).toISOString();
     try {
       // idea-3893: temp + rename in the same dir, so a reader never sees half a file (first write or the final rewrite).
-      const tmpFile = `${resultFile}.${process.pid}.tmp`;
-      try { (d.writeFileSync ?? writeFileSync)(tmpFile, JSON.stringify(result, null, 2)); renameSync(tmpFile, resultFile); } catch (e) { rmSync(tmpFile, { force: true }); throw e; }
+      // Solid971 L1: a random name created exclusively (wx), so a planted file or symlink in a shared --out-dir is never followed;
+      // a path that already existed (EEXIST) is never ours, so it is left alone on error.
+      const tmpFile = `${resultFile}.${randomBytes(6).toString('hex')}.tmp`;
+      try {
+        (d.writeFileSync ?? writeFileSync)(tmpFile, JSON.stringify(result, null, 2), { flag: 'wx', encoding: 'utf8' });
+        renameSync(tmpFile, resultFile);
+      } catch (e) { if (e?.code !== 'EEXIST') { try { rmSync(tmpFile, { force: true }); } catch { /* best effort */ } } throw e; }
       result.resultFile = resultFile;
       if (logPath) log(`result: ${resultFile}`);
       return true;

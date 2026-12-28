@@ -5,14 +5,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import * as coordMod from "../server/restart-coord.mjs";
 import { coordLoadRefusal, parseArgs, restartRuntime } from "../scripts/restart-runtime.mjs";
 import { confirmRestartStarted } from "../cli/vs.mjs";
-import { stepRequest } from "../server/restart-request.mjs";
+import { createRestartRequest, createRestartRequestLoop, readRestartRequest, REQUEST_FILE, restartRefusalLine, runVsAsync, stepRequest } from "../server/restart-request.mjs";
 
 const tmpDirs = [];
 const tmp = (prefix) => { const d = mkdtempSync(path.join(os.tmpdir(), prefix)); tmpDirs.push(d); return d; };
@@ -326,7 +327,7 @@ register("data:text/javascript," + encodeURIComponent(\`export async function lo
   const cli = path.resolve(import.meta.dirname, "..", "cli", "vs.mjs");
   const env = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, HOME: root, TMPDIR: root, VS_TEST_TMPDIR: root, VIBESQUAD_HOME: vsHome, VIBESQUAD_PORT: "1", NODE_OPTIONS: `--import ${loader}` };
   const r = spawnSync(process.execPath, [cli, ...argv], { env, encoding: "utf8", timeout: 60_000 });
-  return { r, out: `${r.stdout}\n${r.stderr}` };
+  return { r, out: `${r.stdout}\n${r.stderr}`, vsHome };
 }
 
 test("idea-3893 (Solid860 H1): a broken restart-coord.mjs does not crash the vs CLI; vs restart prints the coord-load-failed refusal", () => {
@@ -372,5 +373,85 @@ test("idea-3893 (Solid936 M3): a primary restart-coord with non-callable detectR
     assert.ok(used.detect > 0 && used.guard > 0, JSON.stringify(used));
     assert.deepEqual(guardLines(logs)[0], { ok: true });
     assert.equal(r.ok, true, JSON.stringify(r.errors));
+  } finally { await w.cleanup(); }
+});
+
+test("idea-3893 (Solid971 M1): vs restart request --force-full refuses (exit 1, no request saved) when only drainGuard is missing", () => {
+  // Every real export, with drainGuard shadowed: restart-request.mjs still loads (it does not import drainGuard).
+  const real = `${pathToFileURL(path.resolve(import.meta.dirname, "..", "server", "restart-coord.mjs")).href}?real`;
+  const { r, out, vsHome } = runCliWithCoord(`export * from '${real}'; export const drainGuard = undefined;`, ["restart", "request", "abc1234", "--force-full"]);
+  assert.match(out, /vs restart: refused: restart-coord failed to load \(no drainGuard export\)/, out);
+  assert.match(out, /Repair .*server[\\/]restart-coord\.mjs/, out);
+  assert.equal(r.status, 1, out);
+  assert.equal(existsSync(path.join(vsHome, REQUEST_FILE)), false, "no restart request was persisted");
+  assert.doesNotMatch(out, /state=requested|requested/i, out);
+});
+
+test("idea-3893 (Solid971 M2): a refusal whose result file was not saved aborts the request with the full coordinator error and file to repair", async () => {
+  const msg = coordLoadRefusal(new Error(`SyntaxError: Unexpected token '}' in ${"/very/long/runtime/path/".repeat(6)}restart-coord.mjs:12`));
+  assert.ok(msg.length > 300);
+  // The CLI output when the guard ack carries no resultFile (the save failed): the message, then the log path.
+  const cliErr = `${msg}\nlog: /h/logs/restart-runtime.log\n`;
+  const exec = async () => ({ ok: false, code: 1, out: "", err: cliErr });
+  const direct = await runVsAsync(["restart"], { exec });
+  assert.ok(!direct.error.includes("restart-coord failed to load"), "the 300-char tail alone has lost the coordinator error");
+  assert.equal(direct.refusal, msg);
+  assert.equal(restartRefusalLine("vs: other\nnothing here"), null);
+
+  const home = tmp("vs-3893-m2-");
+  const OVE = { id: "rn-ove", title: "rn-ove · t", status: "idle", cwd: "", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" }, createdAt: "2026-11-19T00:00:00Z" };
+  let t = NOW;
+  let fires = 0;
+  const loop = createRestartRequestLoop({
+    home,
+    teams: () => [{ id: "vibesquad", name: "VibeSquad", hub: "vibesquad", lanes: [{ id: "vibesquad" }] }],
+    now: () => t,
+    listAgents: async () => [OVE],
+    heldList: async () => null,
+    runVs: async () => ({ ok: true }),
+    sync: async (req) => ({ ok: true, commit: req?.tip ?? null, built: true }),
+    fire: async () => { fires++; return runVsAsync(["restart"], { exec }); },
+  });
+  createRestartRequest(home, { tip: "abc1234def", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", now: NOW });
+  assert.equal((await loop.tick()).state, "firing");
+  assert.equal(readRestartRequest(home).launch.refusal.length > 300, true, JSON.stringify(readRestartRequest(home).launch));
+  t += 60_000;
+  assert.equal((await loop.tick()).state, "aborted");
+  const reason = readRestartRequest(home).abortReason;
+  assert.ok(reason.length > 300, reason);
+  assert.match(reason, /restart-coord failed to load \(SyntaxError: Unexpected token .?\}.? in \/very\/long/);
+  assert.match(reason, /Repair \S*server\/restart-coord\.mjs/);
+  assert.match(reason, /node --check.*npm run sync-runtime from the VibeSquad source checkout/);
+  assert.match(reason, /--kill-background is owner-only/);
+  await loop.tick();
+  assert.equal(fires, 1, "no retry");
+});
+
+test("idea-3893 (Solid971 L1): the result temp file is random and created exclusively; a planted symlink is never written through", async () => {
+  const w = await deadWorld();
+  try {
+    const boom = async () => { throw new SyntaxError("Unexpected token '}'"); };
+    const victim = path.join(tmp("vs-3893-victim-"), "victim.txt");
+    writeFileSync(victim, "untouched");
+    const seen = [];
+    const plant = (f, data, opts) => {
+      seen.push({ f, opts });
+      symlinkSync(victim, f); // an attacker wins the race to the temp name
+      return writeFileSync(f, data, opts);
+    };
+    const logs = [];
+    const r = await w.run({}, logs, { coord: boom, coordFallback: boom, writeFileSync: plant });
+    assert.ok(seen.length >= 1);
+    for (const { f, opts } of seen) {
+      assert.match(path.basename(f), /^restart-.*\.json\.[0-9a-f]{12}\.tmp$/, f);
+      assert.deepEqual(opts, { flag: "wx", encoding: "utf8" });
+    }
+    assert.notEqual(seen[0].f, seen[1]?.f, "each write uses a fresh random name");
+    assert.equal(readFileSync(victim, "utf8"), "untouched", "the symlink target was not overwritten");
+    const g = guardLines(logs)[0];
+    assert.equal(g.reason, "coord-load-failed");
+    assert.equal("resultFile" in g, false, "a failed exclusive create never names a result file");
+    assert.equal(r.resultFile, undefined);
+    assert.match(g.message, /restart-coord failed to load/);
   } finally { await w.cleanup(); }
 });
