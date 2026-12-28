@@ -183,7 +183,7 @@ import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextF
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
-import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins, withExactWakeOrigins, resolveWakeSources, snapshotWake } from "../wake-origin.mjs";
+import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins, withExactWakeOrigins, resolveWakeSources, runnerWakeRefs, snapshotWake } from "../wake-origin.mjs";
 import type { DeliveredWatchFinal, WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -8856,10 +8856,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     async function nudgeIdleWorker(id: string, text: string) {
       if (!paseoApi) return;
       const w = await snap(paseoApi, id);
-      if (!w || w.archivedAt || w.status !== "idle" || !isLiveAgent(w)) return;
+      if (!w || w.archivedAt || w.status !== "idle" || !isLiveAgent(w) || !mayWake(snapshotWake(id, w))) return;
       const rawRole = String(w.labels?.role ?? "").trim().toLowerCase();
       if (effectiveAgentRole(w) !== "worker" || rawRole === "overlord") return;
-      await paseoApi.agents.ref(id).send(text, { serverPing: true }).catch((e: unknown) => log(`watch idle nudge to ${id} failed: ${e}`));
+      await withWakeOrigins(snapshotWake(id, w), () => paseoApi.agents.ref(id).send(text, { serverPing: true })).catch((e: unknown) => log(`watch idle nudge to ${id} failed: ${e}`));
     }
 
     /** True when `entry` was taken over by a watch set whose ping goes to `leadId`: the set's one ping replaces this wake. */
@@ -8932,7 +8932,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (d.team && teamAsleep(d.team, d.lane)) return; // M2: source lane put on hold while deliverWatchPing awaited
       const entry: LogEntry = { ts: new Date().toISOString(), agent: "watch", lane: d.lane, type: "watch", text: detail ? `${text}
 
-${detail}` : text, refs: [d.setId] };
+${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d)] };
       Object.assign(entry, wakeFields(d, d.set, ...d.set.items));
       watchKeyOf.set(entry, d.key);
       watchSourceOf.set(entry, { team: d.team, lane: d.lane });

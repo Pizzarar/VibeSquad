@@ -1,5 +1,5 @@
 import { mergeWakeFields } from "../runner/wake-record.mjs";
-import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins } from "./wake-origin.mjs";
+import { snapshotWake, resolveWakeSources, runnerWakeRefs, mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins } from "./wake-origin.mjs";
 // Watch sets (docs/PLAN_COMPLETION_DIGEST_RELAY.md, block W1): a lead registers what it waits on (agents, its suite run, a
 // restart) and ends its turn. This deterministic watcher (0 tokens) pings the owner ONCE when the whole set is finished, plus
 // once per item that stalls (the set stays armed for the rest). A lead stops polling with `vs wait` loops and heartbeats.
@@ -1051,6 +1051,8 @@ export function stepSet(set, ctx) {
     if (item.kind === "agent" && c.state !== "waiting") {
       const reports = (ctx.reports.get(item.ref) ?? []).filter(r => timeOf(r.ts) >= timeOf(set.createdAt));
       Object.assign(item, mergeWakeFields(item, ctx.agents.get(item.ref), ...reports));
+      const refs = new Set([...(item.refs ?? []), ...reports.flatMap(r => r.refs ?? [])]);
+      if (refs.size) item.refs = [...refs];
     }
     if (c.phase !== item.phase) {
       item.phase = c.phase;
@@ -1274,10 +1276,10 @@ export function createWatchEngine({
     return true;
   }
 
-  function observe(a, t, activity = true) {
-    if (!a?.id) return;
-    const o = obsFor(String(a.id));
-    Object.assign(o, mergeWakeFields(o, a));
+  function observe(a, t, activity = true, expectedId = a?.id) {
+    if (!expectedId) return;
+    const o = obsFor(String(expectedId));
+    Object.assign(o, mergeWakeFields(o, snapshotWake(expectedId, a)));
     const wasLost = isLostAgent(o);
     const st = String(a.status ?? "");
     const wasBusy = o.status === "running" || o.status === "initializing";
@@ -1335,7 +1337,7 @@ export function createWatchEngine({
         o.lastEventAt = t;
         return;
       }
-      if (ev.agent) observe(ev.agent, t);
+      if (ev.agent) observe(ev.agent, t, true, ev.agentId ?? ev.agent.id);
       else if (ev.agentId) obsFor(String(ev.agentId)).lastEventAt = t;
       // idea-3453: a prompt landed in the agent's log (a follow-up). Its cached status/final may be an earlier turn's, also when
       // no roster event follows (an older backend that swallowed a revived worker's events): re-read it on the next tick.
@@ -1346,7 +1348,7 @@ export function createWatchEngine({
       if (ev.kind === "turn_started" && ev.agentId) {
         const o = obsFor(String(ev.agentId));
         delete o.wakeOrigins;
-        Object.assign(o, mergeWakeFields(o, ev));
+        Object.assign(o, mergeWakeFields(snapshotWake(ev.agentId, ev.agent), ev));
         o.turnStartedAt = t;
         o.activeAt = t;
         o.attention = false;
@@ -1557,7 +1559,7 @@ export function createWatchEngine({
           // still get their final-message read even if the runner has removed the record.
           const snapshot = a === null && !current?.archived ? { id: ref, status: "closed", lost: true } : a;
           if (!snapshot) continue;
-          observe({ ...snapshot, id: snapshot.id ?? ref }, readAt, false);
+          observe(snapshot, readAt, false, ref);
           const o = agents.get(ref);
           // Roster seeds can see a lost process before a restart's resume starts. Require a successful direct read
           // after the grace period before spending the watch item's one stall ping.
@@ -1598,7 +1600,10 @@ export function createWatchEngine({
     for (const ref of refs) {
       const list = [];
       for (const e of reports.get(ref) ?? []) if (await reportCounts(e, ref)) {
-        list.push({ type: e.type, ts: e.ts, agent: String(e.agent ?? ""), text: String(e.text ?? ""), verdict: e.verdict });
+        // Both live and backfilled rows are untrusted until this read.
+        const origin = await resolveWakeSources(e, getAgent);
+        if (!origin) continue;
+        list.push({ ...origin, refs: runnerWakeRefs(e), type: e.type, ts: e.ts, agent: String(e.agent ?? ""), text: String(e.text ?? ""), verdict: e.verdict });
       }
       valid.set(ref, list);
     }
@@ -1663,14 +1668,15 @@ export function createWatchEngine({
     if (!nudge) return;
     const due = openSets().flatMap((s) => s.items.filter((i) => i.nudgeDueAt && !i.nudgeSentAt).map((i) => ({ set: s, item: i })));
     for (const { set, item } of due) {
-      if (!mayWake(set, item)) continue;
+      const origin = await resolveWakeSources({ set, ...mergeWakeFields(set, ...set.items) }, getAgent);
+      if (!origin) continue;
       if (isAsleep(set.team, set.lane)) continue; // B11a: unclaimed, so the nudge still goes after a wake
       let obs = agents.get(item.ref);
       if (!obs?.labels && getAgent) {
         try {
           const snap = await getAgent(item.ref);
           if (snap) {
-            observe({ ...snap, id: snap.id ?? item.ref }, now(), false);
+            observe(snap, now(), false, item.ref);
             obs = agents.get(item.ref);
           }
         } catch {
@@ -1708,7 +1714,7 @@ export function createWatchEngine({
       reload();
       if (!claimed) continue;
       try {
-        await withWakeOrigins(wakeFields(set, item), () => nudge(item.ref, IDLE_NUDGE_TEXT));
+        await withWakeOrigins(origin, () => nudge(item.ref, IDLE_NUDGE_TEXT));
       } catch (e) {
         log(`watch ${set.id} nudge to ${item.ref} failed: ${e?.message ?? e}`);
       }
@@ -1737,8 +1743,11 @@ export function createWatchEngine({
         if (isAsleep(liveSet.team, liveSet.lane)) break;
         const merge = spawnDigest && livePing.text.length > DIGEST_MERGE_MAX;
         lastOffer.set(key, t);
-        const origin = mergeWakeFields(liveSet, livePing, ...liveSet.items);
-        if (!mayWake(origin)) continue;
+        const origin = await resolveWakeSources({ set: liveSet, ...mergeWakeFields(liveSet, livePing, ...liveSet.items) }, getAgent);
+        if (!origin) continue;
+        const checked = reload().sets.find(x => x.id === liveSet.id);
+        if (!checked || checked.cancelledAt || isAsleep(checked.team, checked.lane) ||
+            !checked.pings.some(p => p.key === livePing.key && !p.attemptedAt && !p.deliveredAt)) continue;
         const d = { ...origin, key, setId: liveSet.id, pingKey: livePing.key, text: livePing.text, ...(livePing.detail ? { detail: livePing.detail } : {}), ...(livePing.finalRefs ? { finalRefs: livePing.finalRefs } : {}), owner: liveSet.owner, team: liveSet.team, lane: liveSet.lane, ...(livePing.target ? { target: livePing.target } : {}), set: structuredClone(liveSet) };
         if (merge) {
           // W4: a too-long ping is merged by one Pre-check - Flash worker, which sends the digest to the owner. The one-ping

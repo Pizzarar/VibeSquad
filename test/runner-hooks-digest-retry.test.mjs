@@ -132,7 +132,7 @@ function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · 
   push(workerId, { type: 'user_message', text: 'build thing' });
   if (workerFinal !== null) push(workerId, { type: 'assistant_message', text: workerFinal });
   for (const a of extraAgents) {
-    agents.set(a.id, { ...a, labels: { ...a.labels } });
+    agents.set(a.id, { wakeVersion: 1, wakeOrigins: [], ...a, labels: { ...a.labels } });
     timelines.set(a.id, []);
   }
   return {
@@ -551,8 +551,8 @@ async function watchPingThenInlineDigest(workerId, owner, { laterFinal = '' } = 
   f.setHost(host);
   try {
     const watch = host.dispose.watchSets;
-    const ev = (status) => ({ kind: 'status', agentId: workerId, agent: { id: workerId, status, labels: { role: 'worker' } } });
-    watch.onRunnerEvent({ kind: 'turn_started', agentId: workerId });
+    const ev = (status) => ({ kind: 'status', agentId: workerId, agent: { wakeVersion: 1, wakeOrigins: [], id: workerId, status, labels: { role: 'worker' } } });
+    watch.onRunnerEvent({ kind: 'turn_started', agentId: workerId, agent: ev("running").agent });
     watch.onRunnerEvent(ev('running'));
     clock.t += 60_000;
     watch.onRunnerEvent(ev('idle'));
