@@ -1713,3 +1713,44 @@ test("E3 queued Review timeout retains completed and pending origins", async t =
   assert.equal(runner._timeoutReview(id, Date.now() + 3601000), true);
   assert.deepEqual(runner.status(id).wakeOrigins, [lead, ...reviewWake.wakeOrigins]);
 });
+
+for (const forced of [false, true]) test(`E1 background completion retains Review steer (forced=${forced})`, async t => {
+  const { runner, fake, ids, stop } = await squad();
+  t.after(stop);
+  const id = ids.worker;
+  runner.send(id, "HOLD:first");
+  runner.send(id, "HOLD:steer", reviewWake);
+  fake.starts.find(x => x.id === id).emit("status", { status: "idle" });
+  await until(() => runner.status(id).status === "idle" && runner._fold(id).sessionId);
+  assert.deepEqual(runner.status(id).wakeOrigins, reviewWake.wakeOrigins);
+  const work = [{ cmd: "build" }];
+  if (forced) {
+    runner.park(id);
+    runner._forcedWake(id, work, 1000, "room", null);
+  } else {
+    const entry = runner.live.get(id);
+    entry.heldWork = work;
+    runner._wakeAfterBackground(id, entry);
+  }
+  await until(() => runner.status(id).status === "idle" && runner.live.has(id));
+  assert.deepEqual(runner.status(id).wakeOrigins, reviewWake.wakeOrigins);
+});
+
+for (const mode of ["plan", "origin"]) test(`E2 retired lead cannot relay to parked successor (${mode})`, async t => {
+  const { runner, ids, stop } = await squad();
+  t.after(stop);
+  const id = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "former-lead", labels: { "handoff-successor": ids.lead },
+    ...(mode === "plan" ? { permissionMode: "plan" } : {}),
+  } });
+  runner.send(ids.lead, "ready");
+  runner.send(id, "first", mode === "origin" ? reviewWake : {});
+  await until(() => runner._fold(ids.lead).sessionId && runner.status(id).status === "idle");
+  runner.park(ids.lead);
+  assert.equal(runner.status(ids.lead).status, "parked");
+  assert.equal(runner._resolveRetiredLeadTarget(id).targetId, ids.lead);
+  const entry = runner.live.get(id);
+  entry.heldWork = [{ cmd: "build" }];
+  runner._wakeAfterBackground(id, entry);
+  assert.equal(runner.status(ids.lead).status, "parked");
+});

@@ -1,5 +1,5 @@
 import { mergeWakeFields, stampWakeEvent, wakeRecord } from "./wake-record.mjs";
-import { agentWakeFields } from "../server/wake-origin.mjs";
+import { agentWakeFields, mayWake } from "../server/wake-origin.mjs";
 import { painterDirectorKey, profileKey, restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -2439,7 +2439,7 @@ export class Runner {
         try { predTitle = this.status(id)?.meta?.title ?? null; } catch { /* best effort */ }
         this.store.append(id, 'bg-wake', { work, relayedTo: resolved.targetId });
         try {
-          this.send(resolved.targetId, bgWakeRelayText(id, work, predTitle), { origin: 'bg-wake' });
+          this.send(resolved.targetId, bgWakeRelayText(id, work, predTitle), { origin: 'bg-wake', backgroundFrom: id });
         } catch (err) {
           try { this.store.append(id, 'error', { message: `bg-wake relay to ${resolved.targetId}: ${err.message}` }); } catch { /* log gone */ }
         }
@@ -3352,7 +3352,26 @@ export class Runner {
 
   _sendInput(id, text, opts) {
     const provenance = typeof opts.senderId === 'string' && opts.senderId ? { senderId: opts.senderId } : opts.origin === 'bg-wake' ? { origin: 'bg-wake' } : {}; // origin: a runtime wake (idea-112), never a caller's
-    Object.assign(provenance, wakeRecord(opts, opts.verifiedCaller && agentWakeFields(opts.verifiedCaller)));
+    // Internal continuations inherit the source turn. Fresh RPC inputs carry
+    // an explicit wake record, including an empty one for owner/server work.
+    const background = opts.origin === 'bg-wake';
+    const sourceId = background ? opts.backgroundFrom ?? id : id;
+    const source = background || (opts.wakeVersion == null && !opts.verifiedCaller)
+      ? this._fold(sourceId) : null;
+    let inherited = source?.wake;
+    if (background && sourceId !== id) {
+      if (!source?.created) throw Object.assign(new Error(READ_ONLY_SPAWN_ERROR), { status: 403 });
+      if (restrictedSpawnMeta(source.created.meta) || restrictedSpawnMeta(source.meta)) {
+        inherited = wakeRecord(inherited, agentWakeFields({ id: sourceId, readOnlySpawn: true }));
+      }
+      // A restricted relay can steer a live successor, never revive one.
+      const target = this.status(id);
+      if (!mayWake(inherited, opts) && (!this.live.has(id) || target?.archivedAt || target?.exit ||
+          !['running', 'idle'].includes(target?.status))) {
+        throw Object.assign(new Error(READ_ONLY_SPAWN_ERROR), { status: 403 });
+      }
+    }
+    Object.assign(provenance, wakeRecord(inherited, opts, opts.verifiedCaller && agentWakeFields(opts.verifiedCaller)));
     if (opts.serverPing === true) provenance.serverPing = true;
     // Persist the validated retry key so clients reconcile by exact identity even across restarts/chip rewrites.
     if (isClientMsgId(opts.clientMsgId)) provenance.clientMsgId = opts.clientMsgId;
