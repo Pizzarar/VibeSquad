@@ -901,3 +901,13 @@ test('roster cache version changes with each wake fold dependency', async () => 
     }
   }
 });
+
+test('r11 queued ownTurn input leaves the current timeline origin clean', () => {
+  const events = [];
+  const backend = { live: { emitted: new WeakSet() }, emitEvent: e => events.push(e) };
+  const wakeOrigins = [{ id: 'rn-review', role: 'worker', profile: 'Review' }];
+  for (const ownTurn of [true, false]) {
+    RunnerBackend.prototype.emitTimeline.call(backend, { id: 'rn-lead', event: { type: 'input', ownTurn, wakeOrigins } });
+  }
+  assert.deepEqual(events.map(e => e.wakeOrigins), [undefined, wakeOrigins]);
+});

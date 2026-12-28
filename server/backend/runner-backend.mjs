@@ -2781,7 +2781,7 @@ export class RunnerBackend {
             }
           : {};
     this.emitEvent({ kind: "timeline", agentId: id,
-      ...(["input", "compacting", "compacted"].includes(e.type) ? eventOrigin(e) : {}),
+      ...(((e.type === "input" && e.ownTurn !== true) || e.type === "compacting" || e.type === "compacted") ? eventOrigin(e) : {}),
       seq: e.seq, type: e.type, ...(Number.isFinite(e.ts) ? { ts: e.ts } : {}), ...extra });
   }
 

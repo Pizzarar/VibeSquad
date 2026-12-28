@@ -4024,6 +4024,7 @@ const DEFAULT_DEPS: Deps = {
 // ---------------------------------------------------------------------------
 
 interface AgentSnap {
+  readOnlySpawn?: boolean;
   modeId?: string;
   id: string;
   title: string | null;
@@ -7416,7 +7417,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     stops.push(
       server.on("agent.created", async ({ agent }: { agent: any }, { paseo }: { paseo: any }) => {
-        paseoApi = paseo;
+        bindPaseo(paseo);
         const st = stepTimer();
         let timedTeam = "";
         let timedLane = "";
@@ -7745,7 +7746,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           { agent, turnId, outcome }: { agent: any; turnId: string | null; outcome: any },
           { paseo }: { paseo: any },
         ) => {
-          paseoApi = paseo;
+          bindPaseo(paseo);
+          if (logTail) await logTail;
           await slots.finish(agent?.id, outcome.kind === "failed").catch(e => log(`dispatch release failed: ${e}`));
           markTurnSeen(agent?.id);
           try {
@@ -7990,7 +7992,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     try {
       stops.push(
         server.on("agent.upstream_exit" as any, async (payload: { agent: any; error?: string; ts?: number; quota?: boolean; quotaExhausted?: unknown }, { paseo }: { paseo: any }) => {
-          paseoApi = paseo;
+          bindPaseo(paseo);
           try {
             await slots.finish(payload?.agent?.id, true).catch(e => log(`dispatch release failed: ${e}`));
             if (payload?.quotaExhausted) return;
@@ -8311,6 +8313,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (!mayWake(entry)) return;
       Object.assign(entry, wakeFields(entry));
       wakeQueue.push({ team, entry });
+      scheduleWake();
+    }
+
+    function scheduleWake() {
       if (wakeTimer) return;
       wakeTimer = later(() => {
         wakeTimer = null;
@@ -8648,13 +8654,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return reportsFailure(entry.text);
     }
 
-    function noteWorkerDone(entry: LogEntry) {
+    function noteWorkerDone(entry: LogEntry, epochs?: Map<string, number>) {
       // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
       if (entryReportsFailure(entry)) return;
       // The subject of a final report: the author (worker's own `report`) and its refs (the digest agent files PASS/FAIL verdicts
       // against the worker). Non-agent refs and non-worker roles fall out in closeFinishedWorker.
       const ids = new Set([entry.agent, ...(entry.refs ?? [])].map((x) => String(x ?? "").trim()).filter((x) => x && x !== "plugin" && x !== "you"));
       for (const id of ids) {
+        if (epochs && epochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
         doneReported.add(id);
         later(() => {
           if (paseoApi) void closeFinishedWorker(paseoApi, id).catch((e: unknown) => log(`worker auto-close failed for ${id}: ${e}`));
@@ -8733,11 +8740,48 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return false;
     }
 
-    async function noteEntry(team: string, entry: LogEntry) {
-      if (!WAKE_TYPES.has(entry.type) || !paseoApi || !await authorizeEntry(paseoApi, entry)) return;
+    let logTail: Promise<void> | null = null;
+    let heldLogs = false;
+
+    function bindPaseo(p: Paseo) {
+      paseoApi = p;
+      if (p && heldLogs) {
+        heldLogs = false;
+        withoutWakeOrigins(() => scanLogs(false));
+      }
+      if (p && wakeQueue.length && !wakeTimer) scheduleWake();
+    }
+
+    // Only snapshot lookups yield. Later lines (including plain ones) must
+    // stay behind any outstanding lookup for watch and relay deduplication.
+    function acceptLine(team: string, entry: LogEntry): boolean {
+      if (!WAKE_TYPES.has(entry.type) || !mayWake(entry) ||
+          (entry.refs != null && !Array.isArray(entry.refs))) return true;
+      const lookup = runnerWakeRefs(entry).length > 0;
+      const api = paseoApi;
+      if (lookup && !api) return false;
+      if (!lookup && !logTail) {
+        noteEntry(team, entry);
+        return true;
+      }
+      // A new turn can start while a report waits for authorization.
+      const epochs = entry.type === "done" ? new Map([entry.agent, ...(entry.refs ?? [])].map(value => {
+        const id = String(value ?? "").trim();
+        return [id, turnEpoch.get(id) ?? 0] as const;
+      })) : undefined;
+      const next = (logTail ?? Promise.resolve()).then(async () => {
+        if (lookup && !await authorizeEntry(api, entry)) return;
+        if (!lifetime.signal.aborted) noteEntry(team, entry, epochs);
+      }).catch(err => log(`log wake failed: ${err}`));
+      logTail = next;
+      void next.then(() => { if (logTail === next) logTail = null; });
+      return true;
+    }
+
+    function noteEntry(team: string, entry: LogEntry, epochs?: Map<string, number>) {
       // idea-3141: recovered old/already-delivered [done] lines are logged durably without waking anyone or triggering 3s auto-close.
       if (entry.type === "done" && entry.silent === true) return;
-      if (entry.type === "done") noteWorkerDone(entry);
+      if (entry.type === "done") noteWorkerDone(entry, epochs);
       const taken = watch?.onLogEntry(team, entry) ?? [];
       if (taken.length) watchTaken.set(entry, taken);
       // idea-450: a duplicate [done] line (a digest re-running `vs log done`) must not wake the lead a second time.
@@ -9281,7 +9325,8 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
       };
       const callerFromSnap = (a: AgentSnap | null) => {
         if (!a || a.status === "exited" || (a as any).exit || a.archivedAt) return null;
-        const meta = { ...targetMetaOf(a).meta, profile: a.labels?.profile || a.profile, modeId: a.modeId };
+        const meta = { ...targetMetaOf(a).meta, profile: a.labels?.profile || a.profile, modeId: a.modeId,
+          ...(a.readOnlySpawn ? { readOnlySpawn: true } : {}) };
         if ([meta?.role, meta?.labels?.role].some((r) => isRetiredRole(r))) return null;
         const { role: cRole, lane: cLane, team: cTeam, labels } = identityOf(meta);
         const orphan = String(labels.orphan ?? "").trim().toLowerCase();
@@ -9433,7 +9478,7 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
     try {
       stops.push(
         server.on("agent.turn_started" as any, async ({ agent }: { agent: any }, { paseo }: { paseo: any }) => {
-          paseoApi = paseo;
+          bindPaseo(paseo);
           markTurnSeen(agent?.id);
           if (agent?.id) {
             doneReported.delete(agent.id); // a new turn after a report: the worker is working again, do not close it
@@ -10125,22 +10170,28 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
         const fd = fs.openSync(file, "r");
         try {
           const buf = Buffer.alloc(size - seen);
-          fs.readSync(fd, buf, 0, buf.length, seen);
-          const text = buf.toString("utf8");
-          const complete = text.lastIndexOf("\n") + 1;
-          offsets.set(file, seen + Buffer.byteLength(text.slice(0, complete)));
-          for (const line of text.slice(0, complete).split(/\r?\n/)) {
-            if (!line.trim()) continue;
+          const bytes = fs.readSync(fd, buf, 0, buf.length, seen);
+          let start = 0;
+          while (start < bytes) {
+            const end = buf.indexOf(10, start);
+            if (end < 0 || end >= bytes) break;
+            const line = buf.toString("utf8", start, end);
             try {
-              void noteEntry(team, JSON.parse(line) as LogEntry).catch(err => log(`log wake failed: ${err}`));
+              if (line.trim() && !acceptLine(team, JSON.parse(line) as LogEntry)) {
+                heldLogs = true;
+                break; // replay this line and the remaining bytes on bind
+              }
             } catch {
               // skip malformed
             }
+            start = end + 1;
           }
+          offsets.set(file, seen + start);
         } finally {
           fs.closeSync(fd);
         }
       }
+      return logTail;
     }
 
     /** Only an explicit role=worker label is archivable: a missing/empty/unknown role normalizes to "worker" elsewhere. */
@@ -11280,7 +11331,7 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
     }
 
     (dispose as any).setPaseo = (p: Paseo) => {
-      paseoApi = p;
+      bindPaseo(p);
       if (!handoverPending) {
         handoverPending = handOverLegacyPendingContextResumes(p)
           .catch((err) => log(`context-resume-pending.json handover failed: ${err?.message ?? err}`))
