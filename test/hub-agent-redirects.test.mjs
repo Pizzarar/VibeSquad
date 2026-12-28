@@ -403,6 +403,15 @@ test("M1 (idea-3694): agent.turn_started redirect enforces redirectGuard atomica
         return origSend(id, text, opts);
       };
 
+      // Preserve the parked state on refresh so the hook checks wake rights before delivery.
+      const fetchAgent = backend.fetchAgent.bind(backend);
+      backend.fetchAgent = async (...args) => {
+        const result = await fetchAgent(...args);
+        if (result.agent?.id === successor.id && runner.status(successor.id).status === "parked") {
+          return { ...result, agent: { ...result.agent, status: "parked" } };
+        }
+        return result;
+      };
       // 1. Normal turn_started redirect succeeds with redirectGuard attached and no caller token.
       appendTurnInput(workerA.id, "turn-normal", "m-norm");
       await host.emit("agent.turn_started", { agent: { id: oldLeadA.id } });

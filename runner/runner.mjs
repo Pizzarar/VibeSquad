@@ -384,6 +384,19 @@ export function identityOf(meta = {}) {
   return { role, lane: pick('lane'), team: pick('team'), profile: pick('profile'), labels };
 }
 
+// Share wake authorization evidence with the hook's tokenless turn_started snapshot.
+// The runner additionally checks immutable creation metadata at delivery.
+export function callerSpawnFields(meta, provider, createdMeta = null) {
+  const { role, profile, labels } = identityOf(meta);
+  return {
+    profile,
+    ...(painterDirectorKey(profile) ? { duetJob: labels.job } : {}),
+    ...(labels["vs.route"] ? { spawnRoute: labels["vs.route"] } : {}),
+    ...(role !== "lead" && PROVIDERS[provider]?.readOnlyWorker ? { readOnlyWorker: true } : {}),
+    ...(restrictedSpawnMeta(createdMeta) || restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}),
+  };
+}
+
 /**
  * idea-629: the schedule id of a schedule-spawned agent, or null. Trusted because `schedule` is a protected label: an agent
  * spawn has it stripped (STRIPPED_SPAWN_LABELS) and an agent meta patch setting it is a 403 (protectedMetaIn), so only the
@@ -1460,7 +1473,6 @@ export class Runner {
     if (!s || s.status === 'exited' || s.exit || s.archivedAt) return null;
     const meta = s.meta ?? {};
     const createdMeta = this.folds?.get(id)?.created?.meta; // status() populated the fold.
-    const providerReadOnly = PROVIDERS[s.provider]?.readOnlyWorker;
     if (isRetiredMeta(meta)) return null;
     const { role, lane, team, profile, labels } = identityOf(meta);
     const orphan = String(labels.orphan ?? '').trim().toLowerCase();
@@ -1469,11 +1481,8 @@ export class Runner {
     const digest = isDigestProfileLabel(profile) && !!digestFor;
     const overlord = role === 'lead' && !!lane && !!team && this.hubLane(team) === lane;
     const schedule = scheduleOf(meta); // idea-629: a schedule-spawned agent (trusted label, see scheduleOf)
-    return { id, role, lane, team, profile, digest, digestFor, status: s.status, overlord, schedule,
-      ...(painterDirectorKey(profile) ? { duetJob: labels.job } : {}),
-      ...(labels["vs.route"] ? { spawnRoute: labels["vs.route"] } : {}),
-      ...(role !== "lead" && providerReadOnly ? { readOnlyWorker: true } : {}),
-      ...(restrictedSpawnMeta(createdMeta) || restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}) };
+    return { id, role, lane, team, digest, digestFor, status: s.status, overlord, schedule,
+      ...callerSpawnFields(meta, s.provider, createdMeta) };
   }
 
   // A lead that still counts for the lane: created, not exited, not archived, not retired, role lead, same team + lane.
