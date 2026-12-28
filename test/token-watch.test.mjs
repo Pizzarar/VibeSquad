@@ -1195,3 +1195,17 @@ test("r10 Lead handoff rechecks the source after claiming the hard cap", async t
   assert.deepEqual(runner.agents.get(row.id).wakeOrigins, reviewSteer.wakeOrigins);
   assert.equal(runner.created.length, 0);
 });
+
+test("r11 Buddy compaction checks the fresh source below restart cap", async t => {
+  const current = { ...buddy("rn-b"), provider: "claude", wakeVersion: 1, wakeOrigins: [],
+    lastUsage: { contextWindowUsedTokens: 160000 } };
+  for (const fresh of [null, { ...current, modeId: "plan" }, current]) {
+    const runner = makeRunner();
+    runner.fetchAgent = async () => ({ agent: fresh });
+    const compactor = { run: t.mock.fn(async () => ({ outcome: "ok" })) };
+    const watcher = startTokenWatcher({ runner, compactor, isAsleep: () => false });
+    t.after(watcher.stop);
+    await watcher.evaluate(current);
+    assert.equal(compactor.run.mock.callCount(), fresh === current ? 1 : 0);
+  }
+});

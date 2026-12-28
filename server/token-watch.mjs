@@ -234,7 +234,9 @@ export function startTokenWatcher({
       }
       const attemptAt = formatCompactAttempt(new Date(now()).toISOString(), compactTokens);
       const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
-      const res = await runCompact(agent, {
+      const fresh = await automationSnapshot(agent.id, agent);
+      if (goneOrStopped() || !isLiveBuddy(fresh) || !isIdleForCompact(fresh) || isAsleep(fresh)) return;
+      const res = await runCompact(fresh, {
         focus: BUDDY_COMPACT_FOCUS,
         cap: compactTokens,
         kind: "buddy",
