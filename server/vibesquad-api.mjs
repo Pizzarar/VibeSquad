@@ -4913,7 +4913,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       if (req.method === "GET" && isSchedulerAgentReadPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
       // These handlers can create a successor as the server. Check the original caller first.
-      if (["/__vibesquad/handoff", "/__vibesquad/lead-handoff", "/__vibesquad/brainstorm-restart"].includes(path)
+      if (["/__vibesquad/handoff", "/__vibesquad/lead-handoff", "/__vibesquad/lead-handoff/confirm", "/__vibesquad/brainstorm-restart"].includes(path)
         && verifiedReadOnlySpawnCaller(caller)) return sendJson(res, 403, { error: READ_ONLY_SPAWN_ERROR });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);

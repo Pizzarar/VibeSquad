@@ -26,8 +26,8 @@ function fixture(profile, role = "worker", labels = {}) {
   const verifyAgent = ({ id, token }) => runner.verifyAgent(id, token);
   const backend = { verifyAgent, createAgent(body) { calls.push(body); return { id: "fake" }; } };
   const middleware = createVibesquadMiddleware(process.cwd(), { backend });
-  function post(path, body = forged, headers = { "x-vs-agent-id": id, "x-vs-agent-token": token }) {
-    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+  function post(path, body = forged, headers = { "x-vs-agent-id": id, "x-vs-agent-token": token }, raw) {
+    const req = Object.assign(Readable.from([Buffer.from(raw ?? JSON.stringify(body))]), {
       method: "POST", url: "/__vibesquad/" + path, socket: { localAddress: "127.0.0.1", remoteAddress: "127.0.0.1" },
       headers: { host: "127.0.0.1", "content-type": "application/json", ...headers },
     });
@@ -53,7 +53,7 @@ for (const profile of ["Review", "UX Review", "Pre-check"]) {
   test(profile + " cannot create via HTTP, RunnerBackend or MCP", async () => {
     const { runner, calls, post, client, tool } = fixture(profile);
     const denied = e => e.status === 403 && reason.test(e.message);
-    for (const path of ["runner/spawn", "brainstorm-restart", "lead-handoff", "handoff"]) {
+    for (const path of ["runner/spawn", "brainstorm-restart", "lead-handoff", "lead-handoff/confirm", "handoff"]) {
       const res = await post(path);
       assert.equal(res.status, 403, path);
       assert.equal((await res.json()).error, READ_ONLY_SPAWN_ERROR);
@@ -312,4 +312,11 @@ test("read-only provider restricts workers but keeps its explicit Lead exception
     runner.status = () => ({ ...status(), provider: "grok" });
     assert.equal(verifiedReadOnlySpawnCaller(runner.verifyAgent(id, token)), role !== "lead");
   }
+});
+
+test("restricted lead cannot confirm takeover before body parsing", async () => {
+  const { post } = fixture("Lead", "lead", { modeId: "plan" });
+  const response = await post("lead-handoff/confirm", undefined, undefined, "{");
+  assert.equal(response.status, 403);
+  assert.equal((await response.json()).error, READ_ONLY_SPAWN_ERROR);
 });
