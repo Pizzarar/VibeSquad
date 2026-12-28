@@ -313,7 +313,7 @@ function harness(
   return {
     stop,
     archivedIds,
-    scanLogs: (stop as any).scanLogs as (baseline?: boolean) => void,
+    scanLogs: (stop as any).scanLogs as (baseline?: boolean) => Promise<void> | null | undefined,
     sweepStaleDigests: (stop as any).sweepStaleDigests as (now?: number) => Promise<string[]>,
     sweepDoneWorkers: (stop as any).sweepDoneWorkers as (now?: number) => Promise<string[]>,
     sweepDoneWorkersReport: (stop as any).sweepDoneWorkersReport as (o?: { apply?: boolean; now?: number }) => Promise<any>,
@@ -5835,3 +5835,44 @@ test(
     }
   }),
 );
+
+for (const scenario of ["before bind", "mixed chunk", "immediate turn end"]) {
+  test(`r11 log scan: ${scenario}`, withEnv(async ({ vsHome, briefRoot }) => {
+    const worker = { id: "rn-report", title: "W", cwd: CWD, status: "idle", provider: "claude",
+      wakeVersion: 1, wakeOrigins: [], labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } };
+    const h = harness(new Map([[worker.id, worker], ["rn-source", { ...worker, id: "rn-source" }]]), { briefRoot, watchSets: {} });
+    try {
+      const plugin = h.stop as any;
+      const seen: string[] = [];
+      plugin.watchSets.onLogEntry = (_team: string, entry: any) => { seen.push(entry.text); return []; };
+      const dir = join(vsHome, "teams", "vibesquad");
+      mkdirSync(dir, { recursive: true });
+      const line = (text: string, refs: any = [], type = "decision") =>
+        JSON.stringify({ ts: new Date().toISOString(), lane: "vibesquad", agent: "plugin", refs, type, text }) + "\r\n";
+      const ref = h.paseo.agents.ref;
+      h.paseo.agents.ref = id => {
+        const r = ref(id);
+        return { ...r, async refresh() {
+          if (id === "rn-source" && scenario === "immediate turn end") await new Promise(resolve => setTimeout(resolve, 40));
+          else await new Promise<void>(resolve => setImmediate(resolve));
+          return r.refresh();
+        } };
+      };
+      if (scenario !== "before bind") plugin.setPaseo(h.paseo);
+      writeFileSync(join(dir, "log.jsonl"), line("first 🪲") + line("PASS", ["rn-source", worker.id], "done") +
+        line("missing", ["rn-unknown"]) + line("invalid", {}) + line("last"));
+      h.scanLogs(false);
+      if (scenario === "before bind") {
+        h.scanLogs(false);
+        assert.deepEqual(seen, ["first 🪲"]);
+        plugin.setPaseo(h.paseo);
+      }
+      if (scenario === "immediate turn end") {
+        await h.onTurnEnded(worker);
+        assert.deepEqual(h.archivedIds, [worker.id]);
+      }
+      await h.scanLogs(false);
+      assert.deepEqual(seen, ["first 🪲", "PASS", "last"]);
+    } finally { h.stop?.(); }
+  }));
+}
