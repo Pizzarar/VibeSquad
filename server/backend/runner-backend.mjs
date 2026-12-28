@@ -53,6 +53,8 @@ const STATUS = { starting: "initializing", queued: "initializing", running: "run
 function callerSpawnLabels(labels) {
   const copy = { ...labels };
   for (const key of HOOK_ONLY_SPAWN_LABELS) delete copy[key];
+  delete copy.respawnOf;
+  delete copy.respawnedAs;
   delete copy[ERR_RELAYED_LABEL]; // rn-34151678335c H2: server-only failure-relay stamp, never caller-supplied
   return copy;
 }
@@ -1739,7 +1741,7 @@ export class RunnerBackend {
     return (underTestRunner() ? null : agentCallerFromEnv(process.env)) ?? own ?? null;
   }
 
-  async createAgent({ config = {}, initialPrompt, prompt, seatPrompt, onCreated, labels = {}, env = {}, caller, signal, serverPing } = {}) {
+  async createAgent({ config = {}, initialPrompt, prompt, seatPrompt, onCreated, labels = {}, env = {}, caller, signal, serverPing, trustedRespawnOf } = {}) {
     // @Dra seat fix H1: a mock seat (server/mock-seat.mjs) passes its prompt as `seatPrompt`. It is admitted only on a runner
     // that advertises the seat security capability (runner/seat-transcript.mjs SEAT_SECURITY): checked on /health first, then
     // on the create answer of the runner that actually took the prompt (a stale runner never sees it: older code does not
@@ -1786,6 +1788,8 @@ export class RunnerBackend {
       // The hook falls back to config.labels and can merge both sources. Strip
       // caller stamps from each before the hook writes its own trusted labels.
       labels = callerSpawnLabels(labels);
+      // Only the in-process failover hook supplies this option. HTTP spawn allowlists its fields.
+      if (!caller && trustedRespawnOf) labels.respawnOf = trustedRespawnOf;
       if (config.labels != null) config.labels = callerSpawnLabels(config.labels);
       if (PROVIDER_ALIASES[config.provider]) config.provider = PROVIDER_ALIASES[config.provider]; // the plugin's antigravity-cli guard keys on the canonical id
       let host;

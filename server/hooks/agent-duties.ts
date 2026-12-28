@@ -7945,6 +7945,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           title,
           prompt: spawnPrompt,
           labels: newLabels,
+          trustedRespawnOf: deadId,
           serverPing: true,
           env: { VS_PROFILE: alt.name },
         });
