@@ -1,3 +1,4 @@
+import { mergeWakeFields } from "../runner/wake-record.mjs";
 // An absent stamp denotes server/owner work. Once an agent credential is
 // present even a missing verification result gets a (denied) stamp. Never
 // serialize tokens, arbitrary labels or the caller's request body.
@@ -23,16 +24,6 @@ export function wakeFields(...sources) {
 // Detached queues and runner events have their own authority.
 export function withoutWakeOrigins(run) {
   return requests.run(undefined, run);
-}
-
-export function mergeWakeFields(...sources) {
-  const origins = [];
-  for (const s of sources) {
-    if (!s || !Object.hasOwn(s, "wakeOrigins")) continue;
-    if (!Array.isArray(s.wakeOrigins) || !s.wakeOrigins.length) origins.push(null);
-    else origins.push(...s.wakeOrigins);
-  }
-  return origins.length ? { wakeOrigins: [...new Map(origins.map(o => [JSON.stringify(o), o])).values()] } : {};
 }
 
 export function withWakeOrigins(source, run) {

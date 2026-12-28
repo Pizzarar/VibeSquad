@@ -1,3 +1,4 @@
+import { mergeWakeFields } from "../runner/wake-record.mjs";
 import { mayWake, wakeFields, withWakeOrigins } from "./wake-origin.mjs";
 // Watch sets (docs/PLAN_COMPLETION_DIGEST_RELAY.md, block W1): a lead registers what it waits on (agents, its suite run, a
 // restart) and ends its turn. This deterministic watcher (0 tokens) pings the owner ONCE when the whole set is finished, plus
@@ -1049,7 +1050,7 @@ export function stepSet(set, ctx) {
     const c = classifyItem(item, set, ctx);
     if (item.kind === "agent" && c.state !== "waiting") {
       const reports = (ctx.reports.get(item.ref) ?? []).filter(r => timeOf(r.ts) >= timeOf(set.createdAt));
-      Object.assign(item, wakeFields(ctx.agents.get(item.ref), ...reports));
+      Object.assign(item, mergeWakeFields(item, ctx.agents.get(item.ref), ...reports));
     }
     if (c.phase !== item.phase) {
       item.phase = c.phase;
@@ -1276,6 +1277,7 @@ export function createWatchEngine({
   function observe(a, t, activity = true) {
     if (!a?.id) return;
     const o = obsFor(String(a.id));
+    Object.assign(o, mergeWakeFields(o, a));
     const wasLost = isLostAgent(o);
     const st = String(a.status ?? "");
     const wasBusy = o.status === "running" || o.status === "initializing";
@@ -1327,7 +1329,7 @@ export function createWatchEngine({
       }
       if (ev.kind === "remove") {
         const o = obsFor(String(ev.agentId));
-        Object.assign(o, wakeFields(ev));
+        Object.assign(o, mergeWakeFields(o, ev));
         o.archived = true;
         o.finalChecked = 0; // an earlier idle tick's SNAP_REFRESH_MS throttle must not hide the final report now
         o.lastEventAt = t;
@@ -1344,7 +1346,7 @@ export function createWatchEngine({
       if (ev.kind === "turn_started" && ev.agentId) {
         const o = obsFor(String(ev.agentId));
         delete o.wakeOrigins;
-        Object.assign(o, wakeFields(ev));
+        Object.assign(o, mergeWakeFields(o, ev));
         o.turnStartedAt = t;
         o.activeAt = t;
         o.attention = false;
@@ -1356,7 +1358,7 @@ export function createWatchEngine({
         o.attention = false;
         o.activeAt = t;
         o.finalChecked = 0; // re-read the final message on the next tick
-        Object.assign(o, wakeFields(ev));
+        Object.assign(o, mergeWakeFields(o, ev));
         // idea-3380: remember a cancelled / failed end so a report-less item stalls as an early exit, not NO VERDICT.
         const kind = ev.outcome?.kind;
         if (kind === "cancelled" || kind === "failed") {

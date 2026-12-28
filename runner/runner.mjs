@@ -1,3 +1,4 @@
+import { mergeWakeFields, stampWakeEvent, wakeRecord } from "./wake-record.mjs";
 import { agentWakeFields } from "../server/wake-origin.mjs";
 import { painterDirectorKey, profileKey, restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
@@ -91,7 +92,7 @@ export function turnGroups(items) {
     if (!joins) { last = { text, slash }; out.push(last); }
     else last.text = `${last.text}\n\n${text}`;
     if (resume === true) last.resume = true;
-    if (Number.isSafeInteger(seq)) (last.inputs ??= []).push({ seq, own: own === true });
+    if (Number.isSafeInteger(seq)) (last.inputs ??= []).push({ seq, own: own === true, ...mergeWakeFields(item) });
   }
   return out;
 }
@@ -825,7 +826,7 @@ function projectUsage(u) {
 
 // The status record of a fold state (no liveness: status() adds that).
 function foldRecord(id, st) {
-  return { id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
+  return { ...st.wake, id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
 }
 
 // idea-1144: watch-open errors that are transient (inotify instance/watch budget exhausted): retried with a capped backoff.
@@ -881,7 +882,10 @@ export class Runner {
     // (nothing in the product does that; a seat is one turn then archived) would append unscrubbed text. The log already on
     // disk stays scrubbed, and the live-read stubs (runner/server.mjs, server/runner-api.mjs) key off the labels, not this set.
     this._sealedSeats = new Set();
-    this.store.transform = (id, ev) => (this._sealedSeats.has(id) ? redactSeatEvent(ev) : ev);
+    this.store.transform = (id, ev) => {
+      const row = this._sealedSeats.has(id) ? redactSeatEvent(ev) : ev;
+      return stampWakeEvent(id, row, key => this._fold(key));
+    };
     this.hubLane = hubLane;
     this.folds = new Map(); // id -> log-derived status (no liveness), valid while the log file's size + mtime are unchanged
     // Roster scans (statusAll*, laneHasLiveLead) skip the per-log stat for ids in _foldClean (idea-233: ~4133 stats a pass).
@@ -2717,7 +2721,7 @@ export class Runner {
   // a restart while both sit queued must not run an owed input (or a /compact) before the interrupted turn is continued.
   _pendingTexts(id, plan) {
     const inputs = this._fold(id)?.pending;
-    const items = Array.isArray(inputs) ? inputs.map((e) => ({ text: e.text, seq: e.seq, own: e.own === true, ...(e.resume === true ? { resume: true } : {}) })) : [];
+    const items = Array.isArray(inputs) ? inputs.map((e) => ({ ...mergeWakeFields(e), text: e.text, seq: e.seq, own: e.own === true, ...(e.resume === true ? { resume: true } : {}) })) : [];
     if (!items.length || items.map((e) => e.text).join('\n\n') !== plan.text) return [plan.text];
     return [...items.filter((e) => e.resume), ...items.filter((e) => !e.resume)];
   }
@@ -2729,16 +2733,17 @@ export class Runner {
   // are tagged now with one `inputs-held` line, so the turn before them does not read as their delivery.
   _turnJob(id, g, ownTurn) {
     const inputs = g.inputs ?? [];
-    if (!inputs.length || !(ownTurn || inputs.some((i) => i.own))) return {};
+    const origin = wakeRecord(...inputs);
+    if (!inputs.length || !(ownTurn || inputs.some((i) => i.own))) return origin;
     const untagged = ownTurn ? inputs.filter((i) => !i.own).map((i) => i.seq) : [];
     if (untagged.length) this.store.append(id, 'inputs-held', { seqs: untagged });
-    return { upTo: Math.max(...inputs.map((i) => i.seq)) };
+    return { ...origin, upTo: Math.max(...inputs.map((i) => i.seq)) };
   }
 
   // idea-869: logs that the job's inputs left the queue (delivered, failed or dropped), for the fold's pending (_turnJob).
   _consumed(job, how) {
     if (job.upTo === undefined) return;
-    try { this.store.append(job.id, 'inputs-consumed', { upTo: job.upTo, ...(how ? { how } : {}) }); } catch { /* log gone */ }
+    try { this.store.append(job.id, 'inputs-consumed', { ...wakeRecord(job), upTo: job.upTo, ...(how ? { how } : {}) }); } catch { /* log gone */ }
   }
 
   // idea-869: the inputs still owed to turns of their own (the fold's pending tagged `own`) that no job carries: the previous
@@ -2756,7 +2761,7 @@ export class Runner {
     const meta = f.meta ?? {};
     const stale = this.queueMaxAgeMs > 0 && Date.now() - (f.lastStatus?.ts ?? 0) > this.queueMaxAgeMs;
     return {
-      items: own.map((p) => ({ text: p.text, seq: p.seq, own: true })),
+      items: own.map((p) => ({ ...mergeWakeFields(p), text: p.text, seq: p.seq, own: true })),
       upTo: Math.max(...own.map((p) => p.seq)),
       owner: own.some((p) => isOwnerInputRow({ ...p, type: 'input' })),
       deliverable: !f.exit && !f.archived && !stale && !isRetiredMeta(meta) && !this._successorOf(id, meta),
@@ -3345,7 +3350,7 @@ export class Runner {
 
   _sendInput(id, text, opts) {
     const provenance = typeof opts.senderId === 'string' && opts.senderId ? { senderId: opts.senderId } : opts.origin === 'bg-wake' ? { origin: 'bg-wake' } : {}; // origin: a runtime wake (idea-112), never a caller's
-    if (opts.verifiedCaller) Object.assign(provenance, agentWakeFields(opts.verifiedCaller));
+    Object.assign(provenance, wakeRecord(opts, opts.verifiedCaller && agentWakeFields(opts.verifiedCaller)));
     if (opts.serverPing === true) provenance.serverPing = true;
     // Persist the validated retry key so clients reconcile by exact identity even across restarts/chip rewrites.
     if (isClientMsgId(opts.clientMsgId)) provenance.clientMsgId = opts.clientMsgId;
@@ -3398,7 +3403,7 @@ export class Runner {
       return preDelivery ? { ...pos, ...this._deliveryMeta(preDelivery, pos) } : pos;
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
-    if (canInterrupt) this.cancel(id, "cancel", opts.verifiedCaller ? agentWakeFields(opts.verifiedCaller) : {});
+    if (canInterrupt) this.cancel(id, "cancel", wakeRecord(provenance));
     const isServerPing = provenance.serverPing === true;
     const owner = !isServerPing && opts.owner === true;
     const family = live?.family ?? tail?.family ?? providerFamily(spec.provider);
@@ -3410,6 +3415,7 @@ export class Runner {
       const seq = this._appendInput(id, text, images, opts, provenance, tracked ? { ownTurn: true } : {}).seq;
       if (tracked && Number.isSafeInteger(seq)) queued.upTo = seq;
       queued.text = queued.text ? `${queued.text}\n\n${text}` : text;
+      Object.assign(queued, wakeRecord(queued, provenance));
       queued.needsTurn = true; // a create without a prompt now has one
       queued.images = [...(queued.images ?? []), ...images];
       if (owner && !queued.owner) {
@@ -3434,7 +3440,7 @@ export class Runner {
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
     const own = behind || mineAt > 0;
     const seq = this._appendInput(id, text, images, opts, provenance, own ? { ownTurn: true } : {}).seq;
-    if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
+    if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own, ...mergeWakeFields(provenance) });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
       const job = {

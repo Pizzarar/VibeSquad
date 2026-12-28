@@ -388,3 +388,9 @@ test("paired Painter HTTP revival checks the target and all contributing callers
     assert.equal(deliveries.length, expected === 403 ? 0 : 1);
   }
 });
+
+test("missing origins on versioned lifecycle records fail closed", async () => {
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  assert.equal(mayWake({ wakeVersion: 1 }), false);
+  assert.equal(mayWake({}), true);
+});

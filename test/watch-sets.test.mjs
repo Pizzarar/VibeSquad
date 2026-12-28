@@ -5298,6 +5298,7 @@ test("watch delivery checks the original registration, archive, cancel and repor
       if (source === "cancel") {
         const turn = { status: "running" };
         reduceTurn(turn, { type: "cancel", ...origin });
+        reduceTurn(turn, { type: "cancel" });
         engine.onRunnerEvent({ agentId: "w-1", ...reduceTurn(turn, { type: "status", status: "idle", seq: 3 }) });
       } else if (source === "input") {
         const turn = { status: "idle" };

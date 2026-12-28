@@ -1578,3 +1578,54 @@ test("owner plan mode survives direct and forwarded agent meta writes", async t 
     }
   }
 });
+
+test("queued slash origin survives delivery, lifecycle, watch and runner restart", async () => {
+  const { reduceTurn, toAgent } = await import("../server/backend/runner-backend.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const { createWatchEngine, addWatch } = await import("../server/watch-sets.mjs");
+  const { saveFold, loadFold } = await import("../runner/fold-index.mjs");
+  const { dir, runner, fake, ids, call, as, stop } = await squad();
+  const id = ids.worker;
+  const home = tmp();
+  const deliveries = [];
+  const engine = createWatchEngine({ home, deliver: d => deliveries.push(d), retryMs: 0 });
+  let restarted;
+  try {
+    runner.send(id, "HOLD:first");
+    const events = [];
+    const t = { status: "running" };
+    runner.subscribe((agent, e) => { if (agent === id) events.push(e); });
+    const r = await call(as(ids.worker2), "POST", "/agents/" + id + "/input", { text: "/status" });
+    assert.equal(r.status, 202);
+    assert.equal(r.body.queued, true);
+    const pending = loadFold(JSON.parse(JSON.stringify(saveFold(runner._fold(id))))).pending.at(-1);
+    fake.starts.find(x => x.id === id).emit("status", { status: "idle" });
+    await until(() => events.filter(e => e.status === "idle").length === 2);
+    const turns = events.map(e => reduceTurn(t, e)).filter(Boolean);
+    assert.deepEqual(turns.map(e => mayWake(e)), [true, false, false]);
+    assert.equal(mayWake(pending), false);
+    assert.equal(mayWake(events.filter(e => e.status === "idle").at(-1)), false);
+    restarted = new Runner({ dir, adapters: { claude: fake.adapter }, bgProbe: null });
+    const snapshot = toAgent(restarted.status(id));
+    assert.equal(mayWake(snapshot), false);
+    addWatch({ owner: ids.lead, items: [{ kind: "agent", ref: id }] }, { home });
+    engine.start();
+    engine.onRunnerEvent({ kind: "roster", agents: [snapshot] });
+    for (const turn of turns.slice(1)) engine.onRunnerEvent({ ...turn, agentId: id });
+    engine.onRunnerEvent({ kind: "remove", agentId: id });
+    await engine.tick();
+    assert.equal(deliveries.length, 0);
+  } finally { restarted?.shutdown(); await stop(); }
+});
+
+test("archive and cancel origins merge and persist on cold status", async () => {
+  const { agentWakeFields, mayWake } = await import("../server/wake-origin.mjs");
+  const { dir, runner, fake, ids, stop } = await squad();
+  const cold = new Runner({ dir, adapters: { claude: fake.adapter }, bgProbe: null });
+  try {
+    runner.cancel(ids.worker, "cancel", agentWakeFields(null));
+    runner.cancel(ids.worker);
+    runner.archive(ids.worker2, {}, agentWakeFields(null));
+    for (const id of [ids.worker, ids.worker2]) assert.equal(mayWake(cold.status(id)), false);
+  } finally { cold.shutdown(); await stop(); }
+});
