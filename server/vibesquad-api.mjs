@@ -868,7 +868,12 @@ export function handleAuthStatus(req, res, rootDir = REPO_ROOT) {
   try {
     relay = relayStatus?.() ?? null;
   } catch {}
-  return sendJson(res, 200, { ...full, paired: true, localAccess: localAccess(req), ...deviceFields(req), relay });
+  // idea-3772: over the relay, /api/auth/status must keep returning ONLY the primary caFingerprint (never lanCaFingerprint),
+  // preserving foldOverChannel / foldRelayHost identity checks.
+  const payload = isRelayRequest(req)
+    ? (({ lanCaFingerprint: _lfp, lanCaMode: _lm, ...rest }) => rest)(full)
+    : full;
+  return sendJson(res, 200, { ...payload, paired: true, localAccess: localAccess(req), ...deviceFields(req), relay });
 }
 
 export { teamsRevision, validateTeamsBody, writeTeamsRegistry };

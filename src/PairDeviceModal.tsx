@@ -89,6 +89,8 @@ type PairStartResponse = {
   caHttpUrl: string | null;
   desktopSetupHttpUrl?: string | null;
   caFingerprint: Fingerprint;
+  lanCaFingerprint?: Fingerprint | null;
+  lanCaMode?: "primary" | "lan" | null;
   /** idea-384: SHA-256 of the file each download link serves (null until hashed / not built). */
   desktopInstallerSha256?: Fingerprint | null;
   androidApkSha256?: Fingerprint | null;
@@ -109,6 +111,8 @@ type PendingPair = { pendingId: string; name: string; ip: string; createdAt: str
 type DevicesResponse = {
   devices: PairedDevice[];
   caFingerprint: Fingerprint;
+  lanCaFingerprint?: Fingerprint | null;
+  lanCaMode?: "primary" | "lan" | null;
   meshnetHost: string;
   meshnetIp: string | null;
   lanIp?: string | null;
@@ -504,6 +508,8 @@ export function PairDeviceModal({
   const [devices, setDevices] = useState<PairedDevice[]>([]);
   const [meta, setMeta] = useState<{
     caFingerprint: Fingerprint;
+    lanCaFingerprint?: Fingerprint | null;
+    lanCaMode?: "primary" | "lan" | null;
     meshnetHost: string;
     meshnetIp: string | null;
     lanIp: string | null;
@@ -640,6 +646,8 @@ export function PairDeviceModal({
         });
         return {
           caFingerprint: data.caFingerprint,
+          lanCaFingerprint: data.lanCaFingerprint ?? null,
+          lanCaMode: data.lanCaMode ?? null,
           meshnetHost: data.meshnetHost,
           meshnetIp: data.meshnetIp,
           ...mergedLan,
@@ -701,6 +709,8 @@ export function PairDeviceModal({
         };
         setMeta((prev) => ({
           caFingerprint: prev?.caFingerprint ?? { full: null, short: null },
+          lanCaFingerprint: null,
+          lanCaMode: null,
           meshnetHost: prev?.meshnetHost ?? "",
           meshnetIp: prev?.meshnetIp ?? null,
           lanIp: prev?.lanIp ?? null,
@@ -742,6 +752,8 @@ export function PairDeviceModal({
           };
           setMeta((prev) => ({
             caFingerprint: prev?.caFingerprint ?? { full: null, short: null },
+            lanCaFingerprint: null,
+            lanCaMode: null,
             meshnetHost: prev?.meshnetHost ?? "",
             meshnetIp: prev?.meshnetIp ?? null,
             lanIp: data.lanIp ?? prev?.lanIp ?? null,
@@ -788,6 +800,8 @@ export function PairDeviceModal({
         prev
           ? {
               ...prev,
+              lanCaFingerprint: data.lanCaFingerprint ?? null,
+              lanCaMode: data.lanCaMode ?? null,
               lanIp: data.lanIp ?? prev.lanIp,
               lanCertCovered: data.lanCertCovered ?? prev.lanCertCovered,
               lanCertReason: data.lanCertReason ?? null,
@@ -1013,7 +1027,9 @@ export function PairDeviceModal({
   // fall back to LAN only when no Meshnet host/IP exists (and LAN is covered by the leaf certificate).
   const playtestServerUrl = host ? `https://${host}:${port}` : lanIp ? `https://${lanIp}:${port}` : "";
 
-  const fp = pair?.caFingerprint?.short ? pair.caFingerprint : meta?.caFingerprint;
+  const primaryFp = pair?.caFingerprint?.short ? pair.caFingerprint : meta?.caFingerprint;
+  const lanFp = pair?.lanCaFingerprint?.short ? pair.lanCaFingerprint : meta?.lanCaFingerprint;
+  const fp = isLan && lanFp?.short ? lanFp : primaryFp;
   const installerSha = pair?.desktopInstallerSha256?.short ? pair.desktopInstallerSha256 : meta?.desktopInstallerSha256;
   const apkSha =
     pair?.androidApkSha256?.full && HEX_SHA256_RE.test(pair.androidApkSha256.full)

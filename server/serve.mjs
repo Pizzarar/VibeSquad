@@ -35,7 +35,9 @@ import {
   authenticate,
   discardPlainHttpPairCode,
   getLocalToken,
+  getLanTls,
   getTls,
+  invalidateLanTlsCache,
   mintLocalLoginNonce,
   handleCaCrt,
   handleEnter,
@@ -440,7 +442,7 @@ export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().mes
   const handleMeshnetHttp = (req, res) => {
     const path = (req.url ?? "").split("?")[0];
     if (path === "/ca.crt" && (req.method === "GET" || req.method === "HEAD")) {
-      return handleCaCrt(req, res);
+      return handleCaCrt(req, res, { caPem: tls.ca });
     }
     // idea-3773 (U6): serve Android APK over plain HTTP so phones whose browser refuses our self-signed CA
     // ("Peer's certificate has an invalid signature") can still download the APK; SHA-256 is shown out of band
@@ -482,7 +484,7 @@ export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().mes
   const handleMeshnetHttps = (req, res) => {
     const path = (req.url ?? "").split("?")[0];
     if (path === "/ca.crt" && (req.method === "GET" || req.method === "HEAD")) {
-      return handleCaCrt(req, res);
+      return handleCaCrt(req, res, { caPem: tls.ca });
     }
     if ((path === "/VibeSquad-setup.exe" || path === "/__vibesquad/desktop/VibeSquad-setup.exe") && (req.method === "GET" || req.method === "HEAD")) {
       return handleDesktopInstaller(req, res, rootDir);
@@ -780,6 +782,7 @@ if (isMain) {
     server.once("close", () => void restartRequests.then((l) => l?.stop()).catch(() => {}));
     void refreshStale({ rootDir }).catch(() => {});
     let activeMuxes = [];
+    let currentListenGen = 0;
     const applyLanListeners = (wantLan) => {
       for (const m of activeMuxes) {
         try {
@@ -787,10 +790,13 @@ if (isMain) {
         } catch {}
       }
       activeMuxes = [];
+      invalidateLanTlsCache();
       const { meshnetIp, meshnetHost, lanIp } = netConfig();
       const bindIps = wantLan ? [...new Set([lanIp, meshnetIp].filter((ip) => ip && ip !== "127.0.0.1"))] : [];
-      setExposure(wantLan, bindIps, applyLanListeners);
+      // Only advertise IPs after mux.listen succeeds (failed binds stay excluded from exposedIps).
+      setExposure(wantLan, [], applyLanListeners);
       const listenGen = setLanListeningState({ enabled: Boolean(wantLan), starting: Boolean(wantLan) && bindIps.length > 0 });
+      currentListenGen = listenGen;
       if (!wantLan) {
         setLanTlsRefused(null);
         console.log("Loopback only. Pass --lan (or VIBESQUAD_LAN=1) or enable in Settings to listen on LAN/meshnet.");
@@ -798,12 +804,36 @@ if (isMain) {
       }
       if (bindIps.length > 0) {
         const nextMuxes = [];
+        const boundIps = new Set();
+        const syncExposure = () => {
+          if (listenGen !== currentListenGen) return;
+          setExposure(true, [...boundIps], applyLanListeners);
+        };
         let pending = bindIps.length;
         try {
-          const tls = getTls();
-          const lanCert = lanCertCoverage(lanIp, meshnetIp, { certPem: tls.cert });
+          const primaryTls = getTls();
           for (const ip of bindIps) {
-            const { mux } = createMeshnetMux({ port, meshnetHost, tls });
+            let listenerTls = {
+              key: primaryTls.key,
+              cert: primaryTls.cert,
+              ca: primaryTls.ca,
+              mode: "primary",
+            };
+            if (ip === lanIp) {
+              try {
+                listenerTls = getLanTls({ lanIp, primaryTls });
+              } catch (lanErr) {
+                console.warn(`Home LAN TLS setup on ${ip}:${port} failed:`, lanErr?.message ?? lanErr);
+                pending -= 1;
+                if (pending <= 0) setLanStarting(false, listenGen);
+                continue;
+              }
+            }
+            const lanCovered =
+              ip === lanIp
+                ? listenerTls.mode === "lan" || lanCertCoverage(lanIp, meshnetIp, { certPem: listenerTls.cert }).covered
+                : false;
+            const { mux } = createMeshnetMux({ port, meshnetHost, tls: listenerTls });
             let muxDead = false;
             let settled = false;
             const settle = () => {
@@ -815,24 +845,36 @@ if (isMain) {
             mux.on("error", (err) => {
               muxDead = true;
               dropLanIpListening(ip, mux, listenGen);
+              boundIps.delete(ip);
+              syncExposure();
               console.warn(`TLS/HTTP mux listener on ${ip}:${port} failed:`, err.message);
               settle();
             });
             mux.on("close", () => {
               muxDead = true;
               dropLanIpListening(ip, mux, listenGen);
+              boundIps.delete(ip);
+              syncExposure();
               settle();
             });
             mux.listen(port, ip, () => {
-              if (muxDead) {
+              if (muxDead || listenGen !== currentListenGen) {
                 settle();
                 return;
               }
-              recordLanIpListening(ip, mux, listenGen, tls.ca);
+              recordLanIpListening(ip, mux, listenGen, listenerTls.ca, {
+                mode: listenerTls.mode,
+                certPem: listenerTls.cert,
+                caFingerprint: listenerTls.caFingerprint,
+              });
+              boundIps.add(ip);
+              syncExposure();
               const label = ip === lanIp
-                ? lanCert.covered
-                  ? `Home LAN https://${ip}:${port}`
-                  : `Home LAN ${ip}:${port} (HTTPS unavailable: certificate doesn't cover ${ip})`
+                ? listenerTls.mode === "lan"
+                  ? `Home LAN https://${ip}:${port} (ca-lan)`
+                  : lanCovered
+                    ? `Home LAN https://${ip}:${port}`
+                    : `Home LAN ${ip}:${port} (HTTPS unavailable: certificate doesn't cover ${ip})`
                 : `Meshnet https://${meshnetHost}:${port} (${ip}:${port})`;
               console.log(`VibeSquad HTTPS/HTTP mux serving on ${label}`);
               settle();
@@ -848,6 +890,7 @@ if (isMain) {
             } catch {}
           }
           setLanListeningState({ enabled: true, starting: false });
+          setExposure(true, [], applyLanListeners);
           setLanTlsRefused(err);
           console.warn("TLS setup skipped:", err);
         }
