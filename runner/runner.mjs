@@ -3293,6 +3293,16 @@ export class Runner {
       }
     }
     const { clientMsgId } = opts;
+    // Scope follows the final destination, including guarded sends on behalf of an agent.
+    if (opts.verifiedCaller) {
+      const target = this.status(targetId);
+      if (!agentMay(opts.verifiedCaller, "input", target)) {
+        throw Object.assign(new Error(`${opts.verifiedCaller.id} may not input ${targetId}`), { status: 403 });
+      }
+      if (opts.activeTurnBehavior === "interrupt" && !agentMay(opts.verifiedCaller, "cancel", target)) {
+        opts = { ...opts, activeTurnBehavior: "steer" };
+      }
+    }
     const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
     if (!isClientMsgId(clientMsgId)) return withRedirect(this._sendInput(targetId, text, opts));
 

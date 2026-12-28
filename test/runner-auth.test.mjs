@@ -1511,3 +1511,27 @@ test("idea-3109 r16 H1: a Buddy-spawned Lead loses vs.route-override / vs.lead-p
     assert.equal(s.runner.status(child).meta.labels?.["vs.lead-model-pick"], undefined);
   } finally { await s.stop(); }
 });
+
+test("retired lead redirects check the final wake for agent and guarded input", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const { runner, ids } = s;
+  const reviewer = runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "art", role: "worker", profile: "Review" } });
+  const old = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "former-lead", labels: { "handoff-successor": ids.lead },
+  } });
+  const status = runner.status.bind(runner);
+  const delivered = [];
+  runner._sendInput = id => { delivered.push(id); return {}; };
+  for (const state of ["parked", "lost"]) {
+    runner.status = id => id === ids.lead ? { ...status(id), status: state } : status(id);
+    for (const senderId of [reviewer, ids.worker, ids.other]) {
+      const expected = senderId === reviewer ? 403 : 202;
+      const route = "/agents/" + old + "/input";
+      assert.equal((await s.call(s.as(senderId), "POST", route, { text: "hi" })).status, expected);
+      const redirectGuard = { senderId, expectedTeam: "sq" };
+      assert.equal((await s.call("admin", "POST", route, { text: "hi", senderId, redirectGuard })).status, expected);
+    }
+  }
+  assert.deepEqual(delivered, Array(8).fill(ids.lead));
+});
