@@ -1140,7 +1140,28 @@ for (const path of ["done sweep", "digest sweep", "ad hoc", "mixed", "missing", 
     try {
       host.scanLogs(true);
       const log = { lane: "bug-chaser", type: "done", text: "PASS restricted report", agent: id, refs: [id] };
-      if (path === "mixed") appendLog("vibesquad", { ...log, type: "blocker", agent: "plugin", refs: [], text: "authorized notice" });
+      if (path === "mixed") {
+        // Both entries reach pendingWake while the Lead is busy. The worker's
+        // authority changes before flush, so only the system notice can drain.
+        lead.status = "running";
+        const restricted = worker.wakeOrigins;
+        worker.wakeOrigins = [];
+        let dispatched = false;
+        const list = f.backend.listAgents;
+        f.backend.listAgents = async () => {
+          const agents = await list();
+          dispatched = true;
+          return agents;
+        };
+        appendLog("vibesquad", { ...log, type: "blocker", agent: "plugin", refs: [], text: "authorized notice" });
+        appendLog("vibesquad", { ...log, agent: "plugin" }); // only the ref identifies the worker
+        host.scanLogs(false);
+        await waitFor(() => dispatched);
+        assert.equal(f.sends.length, 0);
+        worker.wakeOrigins = restricted;
+        lead.status = "closed";
+        await host.emit("agent.turn_ended", { agent: lead, turnId: "r8", outcome: { kind: "cancelled" } });
+      }
       if (background) {
         worker.bgHeld = true;
         await host.dispose.sweepDoneWorkers(now);
@@ -1149,9 +1170,9 @@ for (const path of ["done sweep", "digest sweep", "ad hoc", "mixed", "missing", 
       }
       if (path === "done sweep" || background) await host.dispose.sweepDoneWorkers(now);
       else if (path === "digest sweep") await host.dispose.sweepStaleDigests(now);
-      else appendLog("vibesquad", log);
+      else if (path !== "mixed") appendLog("vibesquad", log);
       if (path !== "done sweep" && !background) host.scanLogs(false);
-      const done = readTeamLog().find(e => e.agent === id && e.type === "done");
+      const done = readTeamLog().find(e => e.refs?.includes(id) && e.type === "done");
       assert.ok(done);
       if (background || path === "mixed") await waitFor(() => f.sends.length);
       else await new Promise(resolve => setTimeout(resolve, path === "ad hoc" ? 3200 : 200));
