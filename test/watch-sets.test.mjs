@@ -5314,8 +5314,10 @@ test("watch delivery checks the original registration, archive, cancel and repor
   }
 });
 
-test("restricted turn completion drains an unrelated pending watch", withPluginEnv(async sb => {
-  const { withWakeOrigins, agentWakeFields } = await import("../server/wake-origin.mjs");
+test("read-only Review steering a running Lead still flushes an authorized pending watch", withPluginEnv(async sb => {
+  const { withExactWakeOrigins, agentWakeFields, mayWake } = await import("../server/wake-origin.mjs");
+  const { agentMay } = await import("../runner/runner.mjs");
+  const { reduceTurn } = await import("../server/backend/runner-backend.mjs");
   const now = Date.now();
   const lead = { ...mk("lead-1", "lead", "vibesquad"), status: "running" };
   const worker = { ...mk("w-1", "worker", "vibesquad"), status: "closed", archivedAt: iso(now + 1000) };
@@ -5324,14 +5326,26 @@ test("restricted turn completion drains an unrelated pending watch", withPluginE
     timelineFor: () => [{ item: { type: "assistant_message", text: "PASS 0/0/0 deadbeef" }, turnEnd: true }],
   });
   try {
-    addWatch({ owner: lead.id, team: "vibesquad", lane: "vibesquad", items: [{ kind: "agent", ref: worker.id }] }, { home: sb.home, now });
+    const { id: watchId } = addWatch({ owner: lead.id, team: "vibesquad", lane: "vibesquad", items: [{ kind: "agent", ref: worker.id }] }, { home: sb.home, now });
     await h.watch.tick();
     await wait(100);
     assert.equal(h.sent.length, 0);
+    const reviewer = { id: "review-1", team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Review" };
+    const target = { id: lead.id, status: lead.status, meta: lead.labels };
+    assert.equal(agentMay(reviewer, "input", target), true);
+    assert.equal(agentMay(reviewer, "input", { ...target, status: "parked" }), false);
+    const turn = { status: lead.status };
+    reduceTurn(turn, { type: "input", steerOnly: true, text: "review note", ...agentWakeFields(reviewer) });
     lead.status = "idle";
-    await withWakeOrigins(agentWakeFields(null), () => h.emit("agent.turn_ended", { agent: lead, turnId: "t", outcome: { kind: "completed" } }));
+    const ended = reduceTurn(turn, { type: "status", status: lead.status, seq: 3 });
+    assert.equal(ended.kind, "turn_ended");
+    assert.equal(mayWake(ended), false);
+    await withExactWakeOrigins(ended, () => h.emit("agent.turn_ended", { agent: lead, turnId: ended.turnId, outcome: ended.outcome }));
     await wait(250);
     assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0].to, lead.id);
+    assert.equal(h.sent[0].serverPing, true);
+    assert.ok(h.sent[0].text.includes(watchId));
   } finally { h.stop(); }
 }));
 
