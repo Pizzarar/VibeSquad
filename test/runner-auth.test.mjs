@@ -1695,3 +1695,21 @@ test("versioned turns and snapshots keep explicit authority and reject an incomp
     assert.throws(() => loadFold(saved), /wake/);
   } finally { await s.stop(); }
 });
+
+const reviewWake = { wakeVersion: 1, wakeOrigins: [{ id: "rn-review", role: "worker", profile: "Review", readOnlySpawn: true }] };
+
+test("E3 queued Review timeout retains completed and pending origins", async t => {
+  const { runner, ids, stop } = await squad();
+  t.after(stop);
+  const id = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "worker", profile: "Review",
+  } });
+  const lead = { id: ids.lead, role: "lead", profile: "Lead", readOnlySpawn: false };
+  runner.send(id, "first", { wakeVersion: 1, wakeOrigins: [lead] });
+  await until(() => runner.status(id).status === "idle");
+  runner.store.append(id, "input", { text: "/status", ownTurn: true, ...reviewWake });
+  runner.store.append(id, "status", { status: "queued" });
+  assert.equal(runner._fold(id).pending.at(-1).own, true);
+  assert.equal(runner._timeoutReview(id, Date.now() + 3601000), true);
+  assert.deepEqual(runner.status(id).wakeOrigins, [lead, ...reviewWake.wakeOrigins]);
+});

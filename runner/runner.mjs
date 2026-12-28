@@ -2121,7 +2121,7 @@ export class Runner {
       if (f.lastState !== 'queued' || this.live.get(id)?.inflight) return false;
       // All queued inputs are stale (a new input advances lastActivityTs).
       // Consume even own-turn groups, then use the normal recoverable failure.
-      this.store.append(id, 'inputs-consumed', { how: 'failed' });
+      this.store.append(id, 'inputs-consumed', { how: 'failed', ...wakeRecord(f.wake, ...(f.pending ?? [])) });
       this.queue = this.queue.filter((job) => job.id !== id);
       this._failJob({ id }, new Error(message));
     }
