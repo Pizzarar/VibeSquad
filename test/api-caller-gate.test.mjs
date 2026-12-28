@@ -551,7 +551,7 @@ test("idea-629: a schedule-spawned worker (protected schedule label, runner-veri
     return existsSync(f) ? readFileSync(f, "utf8").split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l)) : [];
   };
   // The VS server's schedule spawn is an admin create (server/schedules.mjs execute): no caller, labels.schedule set.
-  const sched = mk({ team: "sq", lane: "art", role: "worker", labels: { schedule: "sch-abc123", scheduleName: "nightly" } });
+  const sched = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { schedule: "sch-abc123", scheduleName: "nightly" } });
   assert.equal(runner.verifyAgent(sched, runner.tokensById.get(sched))?.schedule, "sch-abc123", "verify-agent carries the schedule id");
   assert.equal(runner.verifyAgent(ids.worker, runner.tokensById.get(ids.worker))?.schedule, null, "a plain worker has none");
 
@@ -606,12 +606,34 @@ test("both log endpoints bind workers to their verified lane and preserve coordi
   for (const route of ["/__vibesquad/vs-log", "/__vibesquad/log"]) {
     const post = (actor, fields) => call(actor, "POST", route, logBody({ lane: "ui", ...fields }));
     const cases = [[review, "metric", "art"], [ids.worker, "metric", "art"], [ids.lead, "metric", "ui"], ["header", "metric", "ui"]];
-    if (route.endsWith("vs-log")) cases.push([review, "blocker", "art"], [review, "done", "art"], [ids.digest, "done", "art"]);
+    if (route.endsWith("vs-log")) cases.push([ids.worker, "blocker", "art"], [ids.worker, "done", "art"], [ids.digest, "done", "art"]);
     for (const [actor, type, lane] of cases) {
       const result = await post(actor, { type, laneId: "ui" });
       assert.equal(result.status, 200, result.text);
       assert.equal((result.body.entry ?? result.body).lane, lane, route + " " + type);
     }
     assert.equal((await post(unassigned, {})).status, 403);
+  }
+});
+
+test("only unrestricted coordinators may route wake logs across lanes", async () => {
+  const restricted = ["lead", "brainstorm", "worker"].map((role, i) =>
+    mk({ team: "sq", lane: "art", role, profile: "Implement", labels: { modeId: ["plan", "ask", "read-only"][i] } }));
+  for (const route of ["/__vibesquad/vs-log", "/__vibesquad/log"]) {
+    const post = (actor, type, lane) => call(actor, "POST", route, logBody({ type, lane, laneId: lane, text: "r4-" + actor + type }));
+    for (const actor of restricted) {
+      for (const lane of ["art", "ui"]) {
+        for (const type of ["decision", "needs-you", ...(route.endsWith("vs-log") ? ["done", "blocker"] : [])]) {
+          assert.equal((await post(actor, type, lane)).status, 403, route + type);
+        }
+      }
+      const metric = await post(actor, "metric", "ui");
+      assert.equal((metric.body.entry ?? metric.body).lane, "art");
+    }
+    for (const actor of [ids.lead, ids.buddy, ids.overlord]) {
+      const r = await post(actor, "decision", "ui");
+      assert.equal(r.status, 200, r.text);
+      assert.equal((r.body.entry ?? r.body).lane, "ui");
+    }
   }
 });
