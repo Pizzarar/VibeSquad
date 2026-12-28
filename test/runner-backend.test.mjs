@@ -728,10 +728,17 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   const unarchived = [];
   const rosterError = new Error('roster unavailable');
   let rosterFails = false;
+  let restrictAfterScan = false;
+  let restricted = false;
   const rc = {
+    async verifyAgent({ id, token }) {
+      if (id !== 'rn-sender' || token !== 'test') return null;
+      return { id, team: 'sq', role: 'worker', profile: restricted ? 'Review' : 'Implement' };
+    },
     async request(method, reqPath, body) {
       if (method === 'GET' && reqPath.startsWith('/agents') && !reqPath.startsWith('/agents/')) {
         if (rosterFails) throw rosterError;
+        if (restrictAfterScan) restricted = true;
         return { agents: [...agents.values()].map(toRec) };
       }
       const mGet = reqPath.match(/^\/agents\/([^/?]+)$/);
@@ -772,6 +779,12 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
     () => backend.sendAgentPrompt('rn-sup-2', 'hello', { caller: { id: 'rn-sender', token: 'test' } }),
     (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-100' && /rn-succ-100/.test(err.message),
   );
+  restrictAfterScan = true;
+  await assert.rejects(
+    () => backend.sendAgentPrompt('rn-sup-2', 'hello', { caller: { id: 'rn-sender', token: 'test' } }),
+    (err) => err.status === 403 && !err.successorId && !err.message.includes('rn-succ-100'),
+  );
+  assert.ok(restricted, 'rechecked caller after the successor scan');
   await assert.rejects(
     () => backend.sendAgentPrompt('rn-sup-race', 'hello', { skipRedirect: true }),
     (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-race' && /rn-succ-race/.test(err.message),
