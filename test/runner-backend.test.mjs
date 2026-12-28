@@ -710,6 +710,7 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   const agents = new Map([
     ['rn-sup-1', { id: 'rn-sup-1', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', 'vs.auto-archived': '1', respawnedAs: 'rn-succ-99' } }],
     ['rn-sup-2', { id: 'rn-sup-2', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', respawnedAs: 'rn-succ-100' } }],
+    ['rn-succ-99', { id: 'rn-succ-99', status: 'running', labels: { role: 'worker' } }],
     ['rn-sup-race', { id: 'rn-sup-race', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', 'vs.auto-archived': '1' } }],
     ['rn-succ-race', { id: 'rn-succ-race', status: 'running', labels: { role: 'worker', respawnOf: 'rn-sup-race' } }],
     ['rn-window', { id: 'rn-window', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker' } }],
@@ -759,17 +760,23 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   assert.equal(isAutoArchivedWorker(agents.get('rn-sup-1')), false, 'superseded worker is not auto-archived worker');
 
   await assert.rejects(
-    () => backend.sendAgentPrompt('rn-sup-1', 'hello'),
+    () => backend.sendAgentPrompt('rn-sup-1', 'hello', { senderId: 'rn-sender' }),
     (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-99' && /rn-succ-99/.test(err.message),
   );
   await assert.rejects(
-    () => backend.sendAgentPrompt('rn-sup-2', 'hello'),
+    () => backend.sendAgentPrompt('rn-sup-2', 'hello', { caller: { id: 'rn-sender', token: 'test' } }),
     (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-100' && /rn-succ-100/.test(err.message),
   );
   await assert.rejects(
-    () => backend.sendAgentPrompt('rn-sup-race', 'hello'),
+    () => backend.sendAgentPrompt('rn-sup-race', 'hello', { skipRedirect: true }),
     (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-race' && /rn-succ-race/.test(err.message),
   );
+  assert.deepEqual(await backend.sendAgentPrompt('rn-sup-1', 'hello'), {
+    ok: true, delivered: 'hello', redirectedTo: 'rn-succ-99',
+  });
+  assert.deepEqual(await backend.sendAgentPrompt('rn-sup-race', 'hello'), {
+    ok: true, delivered: 'hello', redirectedTo: 'rn-succ-race',
+  });
   await assert.rejects(() => backend.sendAgentPrompt('rn-window', 'hello'), /not running/);
   assert.deepEqual(unarchived, [], 'none of the superseded or unmarked workers may be unarchived');
 

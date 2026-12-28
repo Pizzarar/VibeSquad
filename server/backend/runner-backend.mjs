@@ -2318,7 +2318,7 @@ export class RunnerBackend {
       return true;
     };
     // The runner's answer ({ ok, queued, ahead? }) goes back: the compact step (K2a) must know whether its /compact is waiting in the queue.
-    const REDIRECT_REVIVE_CODES = new Set(["LEAD_ALREADY_LIVE", "LEAD_REVIVE_LOSER", "BUDDY_ALREADY_LIVE", "BUDDY_REVIVE_LOSER"]);
+    const REDIRECT_REVIVE_CODES = new Set(["LEAD_ALREADY_LIVE", "LEAD_REVIVE_LOSER", "BUDDY_ALREADY_LIVE", "BUDDY_REVIVE_LOSER", "WORKER_SUPERSEDED"]);
     try {
       return await post();
     } catch (err) {
@@ -2327,9 +2327,10 @@ export class RunnerBackend {
       try {
         revived = await revive();
       } catch (revErr) {
-        if (REDIRECT_REVIVE_CODES.has(revErr?.code) && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {
-          const delivered = await this.sendAgentPrompt(revErr.winnerId, text, { ...opts, skipRedirect: true });
-          return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo: revErr.winnerId };
+        const redirectedTo = revErr?.successorId ?? revErr?.winnerId;
+        if (REDIRECT_REVIVE_CODES.has(revErr?.code) && redirectedTo && !opts.senderId && !opts.caller && !opts.skipRedirect) {
+          const delivered = await this.sendAgentPrompt(redirectedTo, text, { ...opts, skipRedirect: true });
+          return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo };
         }
         throw revErr;
       }
