@@ -374,4 +374,3 @@ test("idea-3893 (Solid936 M3): a primary restart-coord with non-callable detectR
     assert.equal(r.ok, true, JSON.stringify(r.errors));
   } finally { await w.cleanup(); }
 });
-
