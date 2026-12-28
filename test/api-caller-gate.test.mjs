@@ -73,7 +73,7 @@ function fakeAdapter() {
 
 // One runner + one VS server for the whole file (the squad is static; each test uses its own cards / log lines).
 const runnerHome = path.join(HOME, "runner");
-const runner = new Runner({ dir: path.join(runnerHome, "agents"), adapters: { claude: fakeAdapter() }, parkGraceMs: 60_000, bgProbe: null });
+const runner = new Runner({ dir: path.join(runnerHome, "agents"), adapters: { claude: fakeAdapter(), codex: fakeAdapter() }, parkGraceMs: 60_000, bgProbe: null });
 const mk = (meta) => runner.create({ provider: "claude", cwd: ROOT, meta });
 const ids = {
   overlord: mk({ team: "sq", lane: "sq", role: "lead", labels: {} }),
@@ -392,7 +392,7 @@ test("X1c: /lead-handoff and /brainstorm-restart: an agent's callerId must be th
 
 test("idea-3870: POST /__vibesquad/lead-handoff refuses non-manual or missing triggers from verified agent callers with 403 and refuses usedTokens", async () => {
   const sameLanePeerLead = mk({ team: "sq", lane: "art", role: "lead", labels: { ord: "2" } });
-  const beforeAgents = new Set(runner.list().map((a) => a.id));
+  const beforeAgents = new Set(runner.list());
   // Exact exploit: verified lead sends trigger:"auto" + usedTokens:310000 against itself, same-lane lead, and other-lane lead.
   for (const targetId of [ids.lead, sameLanePeerLead, ids.uiLead, ids.othLead]) {
     const r = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "auto", agentId: targetId, usedTokens: 310_000 });
@@ -411,16 +411,12 @@ test("idea-3870: POST /__vibesquad/lead-handoff refuses non-manual or missing tr
     assert.equal(r.status, 403, `body=${JSON.stringify(body)}: ${JSON.stringify(r.body)}`);
   }
   // No successor was spawned and no target lead was retired or stamped.
-  assert.deepEqual(runner.list().map((a) => a.id).filter((id) => !beforeAgents.has(id)), []);
+  assert.deepEqual(runner.list().filter((id) => !beforeAgents.has(id)), []);
   for (const targetId of [ids.lead, sameLanePeerLead, ids.uiLead, ids.othLead]) {
     const meta = runner.status(targetId)?.meta;
     assert.equal(meta?.labels?.role ?? meta?.role, "lead", `${targetId} must remain lead`);
     assert.equal(meta?.labels?.["handoff-hard-300"], undefined, `${targetId} must not be stamped`);
   }
-  // usedTokens sent alongside trigger:"self" by a lead is refused with 403 (idea-3852 stricter rule).
-  const selfWithTokens = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "self", agentId: ids.lead, usedTokens: 310_000 });
-  assert.equal(selfWithTokens.status, 403, JSON.stringify(selfWithTokens.body));
-  assert.match(String(selfWithTokens.body?.error ?? ""), /usedTokens/);
 });
 
 test("idea-3852: HTTP /__vibesquad/lead-handoff refuses server-only triggers and usedTokens from authenticated agent callers, and sanitizeBody strips internal DI keys", async () => {
@@ -450,12 +446,6 @@ test("idea-3852: HTTP /__vibesquad/lead-handoff refuses server-only triggers and
   const rTokSelf = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "self", reason: "wedged", agentId: ids.lead, usedTokens: 300_001 });
   assert.equal(rTokSelf.status, 403, JSON.stringify(rTokSelf.body));
   assert.match(String(rTokSelf.body.error), /usedTokens/);
-  const rTokBuddy = await call(ids.buddy, "POST", "/__vibesquad/lead-handoff", { trigger: "buddy", agentId: ids.lead, usedTokens: 250_000 });
-  assert.equal(rTokBuddy.status, 403, JSON.stringify(rTokBuddy.body));
-  assert.match(String(rTokBuddy.body.error), /usedTokens/);
-  const rTokOverlord = await call(ids.overlord, "POST", "/__vibesquad/lead-handoff", { trigger: "overlord", agentId: ids.lead, usedTokens: 250_000 });
-  assert.equal(rTokOverlord.status, 403, JSON.stringify(rTokOverlord.body));
-  assert.match(String(rTokOverlord.body.error), /usedTokens/);
   const rBadAction = await call(ids.worker, "POST", "/__vibesquad/lead-handoff", { action: "bogus", agentId: ids.lead });
   assert.equal(rBadAction.status, 400, JSON.stringify(rBadAction.body));
   const rNonStringTrigger = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: ["self"], agentId: ids.lead });
@@ -584,4 +574,41 @@ test("idea-629: a schedule-spawned worker (protected schedule label, runner-veri
   assert.equal(patch.status, 403, JSON.stringify(patch.body));
   assert.equal(runner.status(ids.worker).meta.labels.schedule, undefined);
   assert.equal(["n629-plain", "n629-dig", "n629-forged", "n629-dec", "n629-you"].some((t) => logLines("sq", "art").some((l) => l.text === t)), false, "no refused entry was written");
+});
+
+test("idea-3873: the handoff trigger allowlist is immutable", async () => {
+  const { AGENT_HANDOFF_TRIGGERS } = await import("../server/vibesquad-api.mjs");
+  assert.deepEqual(AGENT_HANDOFF_TRIGGERS, ["self", "buddy", "overlord"]);
+  assert.throws(() => AGENT_HANDOFF_TRIGGERS.push("auto"), TypeError);
+  assert.throws(() => { AGENT_HANDOFF_TRIGGERS[0] = "auto"; }, TypeError);
+});
+
+test("idea-3873: owner handoff rejects an explicit non-string trigger", async () => {
+  for (const trigger of [null, 0, false, ["self"], {}]) {
+    const r = await call("header", "POST", "/__vibesquad/lead-handoff", { trigger, agentId: "rn-missing" });
+    assert.equal(r.status, 400, r.text);
+    assert.match(r.body.error, /trigger must be a string/, r.text);
+  }
+});
+
+test("idea-3873: Buddy and Overlord can hand off a lead through HTTP without a token override", async () => {
+  const freshLead = mk({ team: "sq", lane: "fresh", role: "lead", labels: {} });
+  const route = "/__vibesquad/lead-handoff";
+  for (const [caller, body, lane] of [
+    [ids.freshBuddy, { trigger: "buddy", agentId: freshLead }, "fresh"],
+    [ids.overlord, { trigger: "overlord", agentId: ids.uiLead, force: true, steer: "Continue the UI plan" }, "ui"],
+  ]) {
+    const refused = await call(caller, "POST", route, { ...body, usedTokens: 310_000 });
+    assert.equal(refused.status, 403, refused.text);
+    assert.match(refused.body.error, /usedTokens/);
+
+    const result = await call(caller, "POST", route, { ...body, httpWaitMs: null });
+    assert.equal(result.status, 200, result.text);
+    assert.equal(result.body.triggered, true, result.text);
+    assert.equal(result.body.trigger, body.trigger, result.text);
+    assert.equal(result.body.oldLeadId, body.agentId, result.text);
+    assert.ok(runner.status(result.body.successorId), result.text);
+    assert.equal(result.body.successor.labels.role, "lead", result.text);
+    assert.equal(result.body.successor.labels.lane, lane, result.text);
+  }
 });

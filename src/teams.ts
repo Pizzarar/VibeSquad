@@ -1539,14 +1539,16 @@ export function ordOf(a: PaseoAgent): number {
   return identityOrdOf({ labels: labelsOf(a) });
 }
 
-/** Lead is due a successor if a current handoff marker is set, or context reached autoHandoffTokens (250k).
- *  The old 150k nudge wrote handoff-nudged + handoff-flagged together; ignore that pair unless a current marker is set. */
+/** Lead is due a successor at the automatic threshold or with an explicit handoff readiness or stage marker. */
 export const successorDue = (m: Member): boolean => {
   if (m.kind !== "lead" || m.agent.archivedAt) return false;
   if (usedTokens(m) >= getLeadThresholds(m.team).autoHandoffTokens) return true;
   const l = labelsOf(m.agent);
-  if (l["handoff-ready"] || l["handoff-write-prompted"] || l["handoff-auto-250"]) return true;
-  return Boolean(l["handoff-flagged"]) && !l["handoff-nudged"];
+  return Boolean(l["handoff-ready"])
+    || l["handoff-write-prompted"] === "1"
+    || l["handoff-auto-250"] === "1"
+    || l["handoff-hard-300"] === "1"
+    || l["handoff-capped"] === "1";
 };
 
 /** Lane ordinal across every team (0-based), used as the lead's look bucket. */

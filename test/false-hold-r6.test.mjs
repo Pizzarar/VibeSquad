@@ -148,8 +148,7 @@ test("r6 H1: brainstormRestartTokens=150000 reads as 250k (team and global); cus
   assert.equal(restarts.length, 0, "upgraded Squad at 160k must NOT restart");
 });
 
-// M2: handoff-flagged + handoff-nudged pair below 250k does not trigger successorDue unless current marker is set.
-test("r6 M2: successorDue ignores paired handoff-nudged + handoff-flagged below 250k unless current marker is set", () => {
+test("successorDue requires a current handoff marker or the automatic threshold", () => {
   const member = (labels, used = 160_000) => ({
     kind: "lead",
     team: { id: "t", name: "T", color: "#000", lanes: [], paths: [] },
@@ -162,10 +161,12 @@ test("r6 M2: successorDue ignores paired handoff-nudged + handoff-flagged below 
     },
   });
   assert.equal(successorDue(member({ "handoff-flagged": "1", "handoff-nudged": "1" })), false, "legacy pair alone must be false");
-  assert.equal(successorDue(member({ "handoff-flagged": "1" })), true, "handoff-flagged alone must be true");
+  assert.equal(successorDue(member({ "handoff-flagged": "1" })), false, "handoff-flagged alone must be false");
   assert.equal(successorDue(member({ "handoff-flagged": "1", "handoff-nudged": "1", "handoff-write-prompted": "1" })), true);
   assert.equal(successorDue(member({ "handoff-flagged": "1", "handoff-nudged": "1", "handoff-auto-250": "1" })), true);
   assert.equal(successorDue(member({ "handoff-flagged": "1", "handoff-nudged": "1", "handoff-ready": "1" })), true);
+  assert.equal(successorDue(member({ "handoff-capped": "1" })), true);
+  assert.equal(successorDue(member({ "handoff-hard-300": "1" })), true);
   assert.equal(successorDue(member({ "handoff-flagged": "1", "handoff-nudged": "1" }, 250_000)), true, "250k+ still due");
 });
 
