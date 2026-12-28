@@ -6738,6 +6738,7 @@ export function BoringDecisionDesk({
           const olderDeferredCount = deferred.length - activeDeferredCount;
           const activeOffscreenCount = offscreenItems.filter((i) => !i.older).length;
           const hasChatAsks = visibleChatAsks.length > 0;
+          const feedPlus = decideCounts.unreadableCount > 0 ? "+" : "";
           const extraParts = [
             ...(activeDeferredCount > 0 ? [`${activeDeferredCount} deferred`] : []),
             ...(hasChatAsks ? [`${visibleChatAsks.length} from chat`] : []),
@@ -6752,8 +6753,8 @@ export function BoringDecisionDesk({
           const metaContent = showExtra
             ? decideCounts.total === null
               ? `Oldest first · ${[leadingPart, ...extraParts].join(" · ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-              : `Oldest first · ${activeFeedTotal} ${activeFeedTotal === decideCounts.total ? (waitingProposals > 0 ? (activeFeedTotal === 1 ? "item" : "items") : (activeFeedTotal === 1 ? "ask" : "asks")) : `in view of ${decideCounts.total} total`}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-            : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred", ...(isOneDecide && decideCounts.total !== null && decideCounts.total !== prominent.length + deferred.length ? [` · ${decideCounts.total} total in all projects`] : [])];
+              : `Oldest first · ${activeFeedTotal}${feedPlus} ${activeFeedTotal === decideCounts.total && !anyAsleepShown ? (waitingProposals > 0 ? (activeFeedTotal === 1 ? "item" : "items") : (activeFeedTotal === 1 ? "ask" : "asks")) : (anyAsleepShown ? `in view (incl. asleep) · ${decideCounts.total}${feedPlus} in awake projects` : `in view of ${decideCounts.total}${feedPlus} total`)}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
+            : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred", ...(isOneDecide && decideCounts.total !== null && decideCounts.total !== prominent.length + deferred.length ? [` · ${decideCounts.total}${feedPlus} total in ${decideCounts.asleepCount > 0 ? "awake" : "all"} projects`] : [])];
           return (
             <div className="boring-decision-section-head">
               {!isOneDecide && <h2 className="boring-decision-section-title">Decisions</h2>}
