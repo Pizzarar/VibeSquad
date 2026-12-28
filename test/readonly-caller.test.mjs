@@ -338,3 +338,11 @@ test("direct spawnRoute and label restrictions independently override coordinato
   assert.equal(verifiedReadOnlySpawnCaller({ ...lead, spawnRoute: "role=lead", labels: { "vs.route": "role=review" } }), true);
   assert.equal(verifiedReadOnlySpawnCaller({ ...lead, spawnRoute: "role=lead" }), false);
 });
+
+test("worker admission checks every supplied route carrier", () => {
+  const worker = { id, role: "worker", profile: "Implement", spawnRoute: "role=implement" };
+  for (const route of ["role=custom-auditor", "malformed", false]) {
+    assert.equal(verifiedReadOnlySpawnCaller({ ...worker, labels: { "vs.route": route } }), true);
+  }
+  assert.equal(verifiedReadOnlySpawnCaller({ ...worker, labels: { "vs.route": "role=planner" } }), false);
+});

@@ -73,8 +73,9 @@ export function verifiedReadOnlySpawnCaller(caller, inputTarget = null) {
   const config = registry();
   if (!config) return true;
   const roles = [];
-  const route = caller.spawnRoute ?? caller.labels?.["vs.route"];
-  if (route) {
+  for (const route of [caller.spawnRoute, caller.labels?.["vs.route"]]) {
+    if (route == null) continue;
+    if (typeof route !== "string") return true;
     const matches = [...String(route).matchAll(/(?:^|\s)role=(\S+)/gi)];
     if (matches.length !== 1) return true;
     if (matches[0][1] !== "-") roles.push(matches[0][1]);
