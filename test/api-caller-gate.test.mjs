@@ -586,3 +586,16 @@ test("idea-629: a schedule-spawned worker (protected schedule label, runner-veri
   assert.equal(runner.status(ids.worker).meta.labels.schedule, undefined);
   assert.equal(["n629-plain", "n629-dig", "n629-forged", "n629-dec", "n629-you"].some((t) => logLines("sq", "art").some((l) => l.text === t)), false, "no refused entry was written");
 });
+
+test("runner proxy preserves owner plan mode on agent meta writes", async () => {
+  const id = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.uiLead } });
+  const path = "/__vibesquad/runner/agents/" + id;
+  assert.equal((await call("header", "POST", path + "/config", { modeId: "plan" })).status, 200);
+  for (const actor of [ids.lead, ids.overlord, ids.uiLead]) {
+    for (const patch of [{ permissionMode: "auto" }, { labels: { readOnlyWorker: false } }]) {
+      const result = await call(actor, "POST", path + "/meta", patch);
+      assert.equal(result.status, 403, result.text);
+      assert.equal(runner.agentCallerRecord(id).readOnlySpawn, true);
+    }
+  }
+});

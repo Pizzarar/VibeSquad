@@ -1549,3 +1549,27 @@ test("only admin can change mode and creation restrictions survive a config upda
   assert.equal(s.runner.status(id).meta.permissionMode, "auto");
   assert.equal(s.runner.agentCallerRecord(id).readOnlySpawn, true);
 });
+
+test("owner plan mode survives direct and forwarded agent meta writes", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const { lead, overlord, other: parent } = s.ids;
+  const id = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": parent },
+  } });
+  const path = "/agents/" + id;
+  assert.equal((await s.call("admin", "POST", path + "/config", { modeId: "plan" })).status, 202);
+  for (const actor of [lead, overlord, parent]) {
+    for (const auth of [s.as(actor), s.via(actor)]) {
+      assert.equal((await s.call(auth, "POST", path + "/meta", { title: "ok" })).status, 202);
+      for (const key of ["permissionMode", "acpMode", "modeId", "readOnlyWorker", "readOnlySpawn"]) {
+        const field = { [key]: key.startsWith("readOnly") ? false : "auto" };
+        for (const patch of [field, { labels: field }]) {
+          assert.equal((await s.call(auth, "POST", path + "/meta", patch)).status, 403, JSON.stringify(patch));
+          assert.equal(s.runner.status(id).meta.permissionMode, "plan");
+          assert.equal(s.runner.agentCallerRecord(id).readOnlySpawn, true);
+        }
+      }
+    }
+  }
+});
