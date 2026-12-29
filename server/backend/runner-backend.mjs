@@ -281,6 +281,7 @@ export function toAgent(rec) {
     thinkingOptions: (providerConfig?.nativePermissionConfig ? CLAUDE_EFFORTS : (rec.offered?.efforts ?? []))
       .filter((id) => typeof id === "string" && id.trim())
       .map((id) => ({ id, label: id })),
+    ...(typeof rec.compactSupported === "boolean" ? { compactSupported: rec.compactSupported } : {}),
     ...(meta.featureValues ? { featureValues: meta.featureValues } : {}),
     ...(rec.queued ? { queued: { ahead: rec.queued.ahead } } : {}),
     requiresAttention: (rec.pendingPermissions ?? []).length > 0,
@@ -311,7 +312,7 @@ function recCacheKey(r) {
   if (p?.length) {
     for (let i = 0; i < p.length; i++) perms += `${i ? "," : ""}${p[i].id}:${p[i].toolName ?? ""}`;
   }
-  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.model ?? ""}:${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted === true ? 1 : 0}` : ""}`;
+  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${typeof r.compactSupported === "boolean" ? (r.compactSupported ? 1 : 0) : ""}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.model ?? ""}:${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted === true ? 1 : 0}` : ""}`;
 }
 
 /**
@@ -400,6 +401,7 @@ export function newFoldState() {
     perms: new Map(),
     meta: {},
     offered: null,
+    compactSupported: undefined,
     sessionId: null,
     tools: new Map(), // R4-1: open tool calls, same reducer as the runner's own fold
     turns: 0,
@@ -431,6 +433,7 @@ export function feedFoldLine(st, line) {
     if (e.sessionId) st.sessionId = e.sessionId;
     if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: Array.isArray(e.models) ? e.models : [] };
     if (Array.isArray(e.efforts)) st.offered = { ...(st.offered ?? { modes: [], models: [] }), efforts: e.efforts };
+    if (typeof e.compactSupported === "boolean") st.compactSupported = e.compactSupported;
   }
   else if (e.type === "park-held") st.bgHeld = true;
   else if (e.type === "status") { if (e.status !== "idle") st.bgHeld = false; st.status = e.status; st.queued = e.status === "queued" && Number.isInteger(e.ahead) ? { ahead: e.ahead } : null; }
@@ -467,7 +470,7 @@ export function finishFold(id, st, home, env, liveness) {
     !st.sessionId.startsWith("-");
   const { created, meta } = st;
   return toAgent({
-    id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}),
+    id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.compactSupported === "boolean" ? { compactSupported: st.compactSupported } : {}),
     status: st.exited ? "exited" : status, createdAt: created.ts, updatedAt: st.hasLast ? st.lastTs : undefined, archivedAt: st.archivedAt,
     lastPromptAt: st.lastPromptTs ?? null, lastProgressAt: st.lastProgressTs ?? null,
     usage: st.usage, turns: st.turns ?? 0, pendingPermissions: [...st.perms.values()], resumable, openTool: oldestOpenTool(st.tools), bgHeld: st.bgHeld === true && status === "idle" && !st.exited,

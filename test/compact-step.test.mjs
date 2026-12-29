@@ -1003,3 +1003,88 @@ test("idea-2845 L2: default label write without patch sends only vs.compacted-at
   assert.deepEqual(Object.keys(ifCalls[0].op.labels), [COMPACTED_AT_LABEL]);
   assert.equal(res.outcome, "ok");
 });
+
+test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs unmeasured vs explicit compact-failed", async () => {
+  // Unknown (undefined) and legacy (false) fail closed; confirmed runtime capability (true) enables bare /compact.
+  assert.equal(canCompact({ provider: "codex" }), false);
+  assert.equal(canCompact({ provider: "codex", compactSupported: false }), false);
+  assert.equal(canCompact({ provider: "codex", compactSupported: true }), true);
+  assert.equal(canCompact({ provider: "claude", compactSupported: false }), false);
+  assert.equal(compactCommand({ provider: "codex", compactSupported: true }, "keep everything"), "/compact");
+
+  // Unknown/legacy skips with no sends and no label writes.
+  for (const extra of [{}, { compactSupported: false }]) {
+    const a = { ...K("rn-codex-nocap"), provider: "codex", ...extra };
+    const s = scripted(a);
+    const res = await s.c.run(a, { focus: "x", cap: 150_000, armed: true, labels: {} });
+    assert.deepEqual(res, { outcome: "skipped", reason: "no-compact" });
+    assert.equal(compactNotAttempted(res), true);
+    assert.equal(s.sends.length + s.labelWrites.length, 0);
+  }
+
+  // Fresh runner snapshot downgrading compactSupported to false skips before label write or send.
+  {
+    const a = { ...K("rn-codex-downgrade"), provider: "codex", compactSupported: true };
+    const s = scripted(a, { fresh: () => ({ status: "idle", compactSupported: false }) });
+    const res = await s.c.run(a, { focus: "x", cap: 150_000, armed: true, labels: {} });
+    assert.deepEqual(res, { outcome: "skipped", reason: "no-compact" });
+    assert.equal(s.sends.length + s.labelWrites.length, 0);
+  }
+
+  // Confirmed Codex with real post-compact drop -> ok with bare /compact.
+  {
+    const a = { ...K("rn-codex-ok"), provider: "codex", compactSupported: true, usedTokens: 220_000 };
+    const s = scripted(a, {
+      onSend: (_n, later) => {
+        later(5, STARTED);
+        later(10, COMPACTED);
+        return { ok: true, queued: false };
+      },
+      fresh: (n) => (n === 1 ? { status: "idle", compactSupported: true } : { status: "idle", compactSupported: true, usedTokens: 42_000 }),
+      events: () => [ev("input", { text: "/compact" }), ev("compacted", { before: 220_000, trigger: "manual", unmeasured: true }), ev("usage", { contextTokens: 42_000 }), ev("turn_done", {})],
+    });
+    const res = await s.c.run(a, { focus: "keep plan", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    assert.equal(res.outcome, "ok");
+    assert.equal(res.after, 42_000);
+    assert.deepEqual(s.sends.map((x) => x.text), ["/compact"]);
+  }
+
+  // Confirmed Codex with unmeasured boundary and no meter drop -> fails closed (unmeasured, uncounted).
+  {
+    const a = { ...K("rn-codex-unmeasured"), provider: "codex", compactSupported: true, usedTokens: 220_000 };
+    const s = scripted(a, {
+      onSend: (_n, later) => {
+        later(5, STARTED);
+        later(10, COMPACTED);
+        return { ok: true, queued: false };
+      },
+      fresh: () => ({ status: "idle", compactSupported: true, usedTokens: 220_000 }),
+      events: () => [ev("input", { text: "/compact" }), ev("compacted", { before: 220_000, trigger: "manual", unmeasured: true }), ev("turn_done", {})],
+    });
+    const res = await s.c.run(a, { focus: "keep plan", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    assert.equal(res.outcome, "failed");
+    assert.equal(res.reason, "unmeasured");
+    assert.equal(res.uncounted, true);
+  }
+
+  // Explicit compacting(active:false, result:"failed"|"cancelled") fails closed promptly without waiting for timeoutMs.
+  for (const result of ["failed", "cancelled"]) {
+    const a = { ...K(`rn-codex-${result}`), provider: "codex", compactSupported: true, usedTokens: 220_000 };
+    const s = scripted(a, {
+      onSend: (_n, later) => {
+        later(5, STARTED);
+        later(15, { kind: "timeline", type: "compacting", active: false, result });
+        later(20, { kind: "turn_ended", outcome: { kind: "completed" } });
+        return { ok: true, queued: false };
+      },
+      opts: { timeoutMs: 400 },
+    });
+    const t0 = Date.now();
+    const res = await s.c.run(a, { focus: "keep plan", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.outcome, "failed", result);
+    assert.equal(res.reason, "compact-failed", result);
+    assert.equal(res.uncounted, true, result);
+    assert.ok(elapsed < 150, `${result}: expected prompt failure, got ${elapsed}ms`);
+  }
+});

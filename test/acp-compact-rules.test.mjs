@@ -8,7 +8,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Runner } from "../runner/runner.mjs";
-import { createAcpAdapter, READ_ONLY_DENY_NOTE } from "../runner/adapters/acp.mjs";
+import { createAcpAdapter, isCodexCompactAgentInfo, READ_ONLY_DENY_NOTE } from "../runner/adapters/acp.mjs";
+import { loadFold, newFold, foldEvent, saveFold } from "../runner/fold-index.mjs";
+import { readRunnerAgentSync, toAgent } from "../server/backend/runner-backend.mjs";
+import { canCompact } from "../server/compact-step.mjs";
 
 const tmpDirs = [];
 test.after(() => {
@@ -51,6 +54,8 @@ function makeHarness(provider, handlers, { resumeCaps = true, adapterOpts = {}, 
               agentCapabilities: resumeCaps ? { sessionCapabilities: { resume: {} } } : {},
             },
           });
+        } else if (m.method === "_codex/hooks/list") {
+          child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } });
         } else if (m.method === "session/new") {
           child.push({
             jsonrpc: "2.0",
@@ -438,7 +443,9 @@ test("M1: failed resume followed by /compact keeps history recap primer on synth
               child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
             } else if (m.method === "session/resume") {
               child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "session gone" } });
-            } else if (m.method === "session/new") {
+            } else if (m.method === "_codex/hooks/list") {
+          child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } });
+        } else if (m.method === "session/new") {
               child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: "S-new" } });
             } else if (m.method === "session/prompt") {
               prompts.push(m.params.prompt.map((p) => p.text ?? "").join(""));
@@ -855,7 +862,9 @@ test("M1: rate-limit during resume handshake after compact-park keeps resendRule
               continue;
             }
             child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
-          } else if (m.method === "session/new") {
+          } else if (m.method === "_codex/hooks/list") {
+          child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } });
+        } else if (m.method === "session/new") {
             child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: "S" } });
           } else if (m.method === "session/resume") {
             child.push({ jsonrpc: "2.0", id: m.id, result: {} });
@@ -923,7 +932,9 @@ test("M1: stop during resume handshake after compact-park keeps resendRules:true
           if (m.method === "initialize") {
             if (n === 2) continue; // stall handshake while stop runs
             child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
-          } else if (m.method === "session/new") {
+          } else if (m.method === "_codex/hooks/list") {
+          child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } });
+        } else if (m.method === "session/new") {
             child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: "S" } });
           } else if (m.method === "session/resume") {
             child.push({ jsonrpc: "2.0", id: m.id, result: {} });
@@ -1121,7 +1132,9 @@ test("L2: fallback to session/new, park before first turn, then resume sends rul
           const m = JSON.parse(l);
           if (m.method === "initialize") {
             child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
-          } else if (m.method === "session/new") {
+          } else if (m.method === "_codex/hooks/list") {
+          child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } });
+        } else if (m.method === "session/new") {
             child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: n === 1 ? "S-old" : "S-new" } });
           } else if (m.method === "session/resume") {
             resumeCalls++;
@@ -1179,4 +1192,242 @@ test("L2: fallback to session/new, park before first turn, then resume sends rul
   const parkedAfterTurn = runner.timeline(id).filter((e) => e.type === "parked").at(-1);
   assert.equal(parkedAfterTurn?.resendRules, false);
   assert.equal(parkedAfterTurn?.resendPrimer, undefined);
+});
+
+// --- idea-4285: Codex ACP 2.18.0 in-place compaction & capability propagation ---
+
+function makeCodexHarness(handlers, { agentInfo = { name: "@agentclientprotocol/codex-acp", title: "Codex", version: "2.18.0" }, sendCommands = true, commands = [{ name: "compact", input: null }], sessionId = "S-codex" } = {}) {
+  const prompts = [];
+  const initRequests = [];
+  let turnIdx = 0;
+  let lastChild = null;
+  const spawnImpl = () => {
+    const child = new EventEmitter();
+    lastChild = child;
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit("exit", null, "SIGTERM");
+    child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+    child.stdin.on("data", (d) => {
+      for (const l of String(d).split("\n").filter(Boolean)) {
+        const m = JSON.parse(l);
+        if (m.method === "initialize") {
+          initRequests.push(m.params);
+          child.push({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: {
+              protocolVersion: 1,
+              ...(agentInfo ? { agentInfo } : {}),
+              agentCapabilities: { sessionCapabilities: { resume: {} } },
+            },
+          });
+        } else if (m.method === "_codex/hooks/list") {
+          child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } });
+        } else if (m.method === "session/new") {
+          child.push({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: {
+              sessionId,
+              configOptions: [{ id: "model", category: "model", currentValue: "gpt-6.2-sol", options: [{ value: "gpt-6.2-sol" }] }],
+            },
+          });
+          if (sendCommands) {
+            setImmediate(() => {
+              upd(child, { sessionUpdate: "available_commands_update", availableCommands: commands }, sessionId);
+            });
+          }
+        } else if (m.method === "session/prompt") {
+          const text = m.params.prompt.map((p) => p.text ?? "").join("");
+          prompts.push(text);
+          const h = handlers[turnIdx++];
+          if (h) h(child, m, text);
+          else child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+        }
+      }
+    });
+    return child;
+  };
+  const home = tmp();
+  const agentsDir = path.join(home, "agents");
+  const adapter = createAcpAdapter({ spawnImpl, provider: "codex", mcp: false, resolved: { file: "/bin/fake", args: [] } });
+  const runner = new Runner({ dir: agentsDir, adapters: { codex: adapter } });
+  return { runner, prompts, initRequests, home, getChild: () => lastChild };
+}
+
+test("idea-4285: Codex ACP 2.18.0 negotiates compaction capability, propagates through fold/snapshot/canCompact, and compacts with correlated completion + real post-compact usage", async () => {
+  assert.equal(isCodexCompactAgentInfo({ name: "@agentclientprotocol/codex-acp", version: "2.18.0" }), true);
+  assert.equal(isCodexCompactAgentInfo({ name: "@agentclientprotocol/codex-acp", version: "2.19.1" }), true);
+  assert.equal(isCodexCompactAgentInfo({ name: "@agentclientprotocol/codex-acp", version: "2.14.1" }), false);
+  assert.equal(isCodexCompactAgentInfo({ name: "@zed-industries/codex-acp", version: "0.16.0" }), false);
+  assert.equal(isCodexCompactAgentInfo(undefined), false);
+
+  const { runner, prompts, initRequests, home } = makeCodexHarness([
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    (c, m) => {
+      // Summarizer usage before completion must be held and never emitted as new context.
+      upd(c, { sessionUpdate: "usage_update", used: 238_000, size: 258_400 }, "S-codex");
+      // Foreign session & mismatched compactionId must be ignored.
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "foreign-op", status: "in_progress" }, "S-other");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-1", status: "in_progress" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "wrong-id", status: "completed" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-1", status: "completed" }, "S-codex");
+      // Duplicate completion for the same compactionId must be ignored.
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-1", status: "completed" }, "S-codex");
+      // Foreign post-compact usage must be ignored; real session post-compact usage is accepted.
+      upd(c, { sessionUpdate: "usage_update", used: 1000, size: 258_400 }, "S-other");
+      upd(c, { sessionUpdate: "usage_update", used: 42_000, size: 258_400 }, "S-codex");
+      // PromptResponse.usage (summarizer output) must NOT overwrite the real post-compact usage_update.
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 238_000, outputTokens: 9_500 } } });
+    },
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+  ]);
+
+  const id = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+
+  assert.deepEqual(initRequests[0]?.clientCapabilities, { session: { compaction: {} } });
+  const rec = runner.status(id);
+  assert.equal(rec.compactSupported, true);
+  assert.equal(canCompact(toAgent(rec)), true);
+  const syncSnap = readRunnerAgentSync(id, { home, liveness: null });
+  assert.equal(syncSnap?.compactSupported, true);
+  assert.equal(canCompact(syncSnap), true);
+
+  // Verify fold-index save/load round-trip preserves compactSupported.
+  const f = newFold();
+  for (const e of runner.timeline(id)) foldEvent(f, e);
+  f.offset = 100;
+  assert.equal(loadFold(saveFold(f)).compactSupported, true);
+
+  runner.send(id, "/compact");
+  await settle();
+  runner.send(id, "turn 2");
+  await settle();
+  runner.send(id, "turn 3");
+  await settle();
+
+  assert.equal(prompts[0], `${RULES}\n\nturn 1`);
+  assert.equal(prompts[1], "/compact");
+  assert.equal(prompts[2], `${RULES}\n\nturn 2`);
+  assert.equal(prompts[3], "turn 3");
+
+  const tl = runner.timeline(id);
+  const compacted = tl.filter((e) => e.type === "compacted");
+  assert.equal(compacted.length, 1, "exactly one compacted boundary despite duplicate and foreign events");
+  assert.equal(compacted[0].before, 220_000);
+  assert.equal(compacted[0].trigger, "manual");
+  assert.equal(compacted[0].unmeasured, true);
+
+  const usages = tl.filter((e) => e.type === "usage");
+  assert.equal(usages.some((u) => u.contextTokens === 238_000), false, "summarizer usage_update must never leak");
+  assert.equal(usages.some((u) => u.contextTokens === 1000), false, "foreign session usage_update must be ignored");
+  assert.equal(usages.some((u) => u.contextTokens === 9_500 && u.estimated === true), false, "PromptResponse.usage estimate must never overwrite real post-compact usage");
+  const postCompactUsage = usages.find((u) => u.contextTokens === 42_000);
+  assert.ok(postCompactUsage, "real post-compact usage_update recorded");
+  assert.equal(postCompactUsage.compacted, undefined);
+  assert.equal(postCompactUsage.estimated, undefined);
+});
+
+test("idea-4285: Codex legacy 0.16.0 / missing compact command stays fail-closed on snapshot/fold and never manufactures compaction", async () => {
+  const { runner, home } = makeCodexHarness(
+    [
+      (c, m) => {
+        upd(c, { sessionUpdate: "usage_update", used: 200_000, size: 258_400 }, "S-codex");
+        c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      },
+      (c, m) => {
+        // Legacy adapter has no compaction_update; even with outputTokens it must never manufacture compacted or fake drop.
+        c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 200_000, outputTokens: 5_000 } } });
+      },
+    ],
+    { agentInfo: { name: "@zed-industries/codex-acp", version: "0.16.0" }, sendCommands: false },
+  );
+
+  const id = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  const rec = runner.status(id);
+  assert.equal(rec.compactSupported, false);
+  assert.equal(canCompact(toAgent(rec)), false);
+  const syncSnap = readRunnerAgentSync(id, { home, liveness: null });
+  assert.equal(syncSnap?.compactSupported, false);
+  assert.equal(canCompact(syncSnap), false);
+
+  runner.send(id, "/compact");
+  await settle();
+  const tl = runner.timeline(id);
+  assert.equal(tl.filter((e) => e.type === "compacted").length, 0, "legacy codex must never manufacture compacted");
+  assert.equal(runner.status(id).usage?.contextTokens, 200_000, "summarizer output must not drop context meter");
+});
+
+test("idea-4285: Codex compaction_update completed without post-compact usage_update emits no estimate from PromptResponse.usage", async () => {
+  const { runner } = makeCodexHarness([
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 210_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    (c, m) => {
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-nometer", status: "in_progress" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-nometer", status: "completed" }, "S-codex");
+      // No post-compact usage_update arrives; only summarizer PromptResponse.usage.
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 210_000, outputTokens: 8_000 } } });
+    },
+  ]);
+
+  const id = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+
+  const tl = runner.timeline(id);
+  const compacted = tl.filter((e) => e.type === "compacted");
+  assert.equal(compacted.length, 1);
+  assert.equal(compacted[0].unmeasured, true);
+  assert.equal(runner.status(id).usage?.contextTokens, 210_000, "meter must stay at pre-compact 210k without real post-compact usage_update");
+});
+
+test("idea-4285: Codex compaction_update failed/cancelled never logs raw provider error text, emits no compacted, and discards held summarizer usage", async () => {
+  const RAW_SECRET = "RAW_PROVIDER_ERROR_sk-secret-9999";
+  const { runner, prompts } = makeCodexHarness([
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 205_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 215_000, size: 258_400 }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-fail", status: "in_progress" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-fail", status: "failed", error: RAW_SECRET }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 215_000, outputTokens: 1_200 } } });
+    },
+    (c, m) => {
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-cancel", status: "in_progress" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-cancel", status: "cancelled" }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "cancelled" } });
+    },
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+  ]);
+
+  const id = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "t1", systemPrompt: RULES });
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.send(id, "/compact");
+  await settle();
+  runner.send(id, "t2");
+  await settle();
+
+  const tl = runner.timeline(id);
+  assert.equal(tl.filter((e) => e.type === "compacted").length, 0);
+  const compacting = tl.filter((e) => e.type === "compacting");
+  assert.ok(compacting.some((e) => e.active === false && e.result === "failed" && e.error === undefined));
+  assert.ok(compacting.some((e) => e.active === false && e.result === "cancelled"));
+  assert.equal(JSON.stringify(tl).includes(RAW_SECRET), false, "raw provider error text must never be logged");
+  assert.equal(runner.status(id).usage?.contextTokens, 205_000, "held summarizer usage must be discarded on failure/cancel");
+  assert.equal(prompts[3], "t2", "failed/cancelled compaction must not re-arm rules");
 });

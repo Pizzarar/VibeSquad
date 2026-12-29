@@ -161,6 +161,7 @@ export function foldEvent(st, e) {
     if (e.sessionId) st.sessionId = e.sessionId;
     if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: Array.isArray(e.models) ? e.models : [] };
     if (Array.isArray(e.efforts)) st.offered = { ...(st.offered ?? { modes: [], models: [] }), efforts: e.efforts };
+    if (typeof e.compactSupported === 'boolean') st.compactSupported = e.compactSupported;
   }
   else if (e.type === 'archive') { st.archivedAt = e.ts; st.archived = true; }
   else if (e.type === 'unarchive') { st.archivedAt = null; st.archived = false; }
@@ -172,6 +173,7 @@ export function saveFold(st) {
   return {
     created: st.created, lastSeq: st.lastSeq, lastTs: st.lastTs, lastActivityTs: st.lastActivityTs, status: st.status, ahead: st.ahead, turns: st.turns ?? 0, usage: st.usage,
     perms: [...st.perms], tools: [...st.tools], meta: st.meta, sessionId: st.sessionId, offered: st.offered,
+    ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}),
     archivedAt: st.archivedAt, exit: st.exit, offset: st.offset,
     seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending,
   };
@@ -199,6 +201,7 @@ export function loadFold(o) {
   st.meta = o.meta;
   if (o.sessionId !== undefined) st.sessionId = o.sessionId;
   if (o.offered !== undefined) st.offered = o.offered;
+  if (typeof o.compactSupported === 'boolean') st.compactSupported = o.compactSupported;
   st.archivedAt = o.archivedAt ?? null;
   st.exit = o.exit ?? null;
   st.offset = o.offset;

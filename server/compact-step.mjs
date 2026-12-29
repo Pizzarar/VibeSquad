@@ -121,7 +121,11 @@ function compactProvider(agent, registry) {
 
 /** True when the agent's provider has a working /compact (the callers' crossing trackers only arm for these). */
 export function canCompact(agent, registry = PROVIDERS) {
-  return !!compactProvider(agent, registry);
+  const cfg = compactProvider(agent, registry);
+  if (!cfg) return false;
+  if (agent?.compactSupported === false) return false;
+  if (cfg.runtime === true) return agent?.compactSupported === true;
+  return true;
 }
 
 /** The /compact line for this agent: with the focus where the provider takes one. */
@@ -185,6 +189,7 @@ export function createCompactor({
       if (ev?.agentId !== id) return;
       let s = null;
       if (ev.kind === "timeline" && ev.type === "compacted") s = "compacted";
+      else if (ev.kind === "timeline" && ev.type === "compacting" && ev.active === false && (ev.result === "failed" || ev.result === "cancelled")) s = "compact-failed";
       else if (ev.kind === "turn_started") s = "started";
       else if (ev.kind === "turn_ended") s = ev.outcome?.kind === "failed" || ev.outcome?.kind === "cancelled" ? "failed" : "ended";
       if (!s) return;
@@ -236,7 +241,14 @@ export function createCompactor({
         continue;
       }
       // C2-shaped (was waited through): a turn end before the queued /compact's own turn started fails closed.
-      if (!started) return "ended-before-start";
+      if (!started) {
+        if (s === "compact-failed") continue;
+        return "ended-before-start";
+      }
+      if (s === "compact-failed") {
+        if (!sawNoBoundary && !foreignTurn) return "compact-failed";
+        continue;
+      }
       if (s === "failed" && !sawNoBoundary && !foreignTurn) return "turn-failed";
       // A completed turn end without a boundary can belong to an earlier leftover steer that finished after
       // /compact was sent (rn-84a14479329b: 1.2s reply, then real compaction 40s later). Because Claude's
@@ -302,6 +314,7 @@ export function createCompactor({
     if (busyForCompact(agent)) return { outcome: "skipped", reason: "busy" };
     // C1: the snapshot that triggered this can be stale (the turn a wake started is already running): the runner decides.
     const now = await freshAgent(id);
+    if (now?.compactSupported === false) return { outcome: "skipped", reason: "no-compact" };
     if (now && busyForCompact(now)) return { outcome: "skipped", reason: "busy" };
 
     const before = leadUsedTokens(agent);
