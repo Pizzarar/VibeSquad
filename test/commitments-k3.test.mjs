@@ -701,7 +701,7 @@ test("H1 integration (lead-handoff): handoff reconciles commitments before laneC
       cwd: dir,
       status: "running",
       createdAt: "2026-12-21T01:00:00.000Z",
-      labels: { team: "vibesquad", lane: "mod", role: "lead", ord: "1", profile: "Lead" },
+      labels: { "vs.compact-outcome": "failed", team: "vibesquad", lane: "mod", role: "lead", ord: "1", profile: "Lead" },
     };
     agents.set(lead.id, lead);
     const coordinator = createLeadHandoffCoordinator({

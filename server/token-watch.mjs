@@ -560,6 +560,7 @@ export function startTokenWatcher({
     if (source === "roster") for (const agent of agents) if (agent?.id) live.set(agent.id, agent);
     for (const agent of agents) {
       if (!agent?.id) continue;
+      const previous = live.get(agent.id);
       live.set(agent.id, agent);
       if (!isLiveBuddy(agent)) {
         clearCooldownTimer(agent.id);
@@ -568,6 +569,13 @@ export function startTokenWatcher({
       reviveCappedPredecessor(agent, false);
       if (busy.has(agent.id)) {
         if (source === "roster") workers.observeWorker(agent); // still baseline a worker whose upsert is mid-evaluation (sync, never sends)
+        // An idle edge or token jump can arrive while the previous snapshot
+        // is being evaluated. Replay the latest once, ignoring label-only echoes.
+        if (effectiveAgentRole(agent) === "lead" && isIdleForCompact(agent) &&
+            (!isIdleForCompact(previous) || leadUsedTokens(agent) > leadUsedTokens(previous))) {
+          recheck.add(agent.id);
+          leadRecheck.add(agent.id);
+        }
         // G1 R2 / r13 M2: a turn's idle upsert and its turn_ended arrive back to back; a waiting restart or a Buddy
         // at/over restartTokens must not lose the newer event while an earlier evaluation (e.g. compaction) is busy.
         if (

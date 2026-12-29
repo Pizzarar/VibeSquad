@@ -3855,7 +3855,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // One Chat N2 / H1: flush a deferred post-compaction note whenever vs.compact-count > vs.compact-note-count
     // (including 150k-249k after a 250k compaction), keeping the idle / not dead / no handoff / under hard cap guards.
     // If a new compaction is due right now, let it run first so compaction/handoff is never delayed and the fresh note covers it.
-    if (pilotLane && rawUsed < hardCapTokens && !handoffUnderway() && !isDeadForCompact(lead)) {
+    const canTryCompact = rawUsed < hardCapTokens && !isDeadForCompact(lead) && !isStalePredecessor(lead);
+    if (pilotLane && canTryCompact && !handoffUnderway()) {
       const pendingCompactCount = Number(labels[COMPACT_COUNT_LABEL]) || 0;
       const sentNoteCount = Number(labels[COMPACT_NOTE_COUNT_LABEL]) || 0;
       const compactDueNow = typeof deps.compactStep === "function" &&
@@ -3877,7 +3878,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // Turn-count lead rotation is retired; leads compact in place at 150k and 250k.
     // idea-3849: all leads (pilot and non-pilot) have no compaction life cap (150k and 250k both compact indefinitely while
     // healthy; crossing hysteresis still guards against repeat-every-turn loops, and failed/still-over/300k/dead/capped still hand off).
-    if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !handoffUnderway() && !isDeadForCompact(lead)) {
+    if (typeof deps.compactStep === "function" && canTryCompact && !handoffUnderway()) {
       const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() });
       if (plan.action === "compact" && retryCoolingDownFor(plan.cap)) {
         // One simple rule: retry only after 10 minutes have passed since the last attempt at this threshold.
@@ -4103,15 +4104,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    // idea-3850: after an ok compaction (crossing still armed while waiting for a real post-compact reading to re-arm),
-    // ACP agents (antigravity-cli) can emit a stale pre-compaction usage_update at the start of the resumed next turn
-    // before the model runs (without estimated:true). Defer soft stages (flag nudge, 250k auto-handoff) while mid-turn
-    // so the turn's real reading can arrive and re-arm; once the turn ends (idle/parked) or if compaction actually failed
-    // / timed out / stayed over, soft stages proceed normally. The raw 300k hard cap above is never deferred.
-    if (used >= flagTokens && !handoffUnderway() && !isDeadForCompact(lead) && !isStalePredecessor(lead)) {
+    // A stale pre-compact reading can persist past idle. Only an actual
+    // failure unlocks Stage 3 for a healthy lead, even during retry cooldown.
+    const compactOutcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
+    const compactFailed = compactOutcome === "failed" || compactOutcome === "timeout" || compactOutcome === "still-over";
+    if (used >= flagTokens && !handoffUnderway() && canTryCompact) {
       const compactState = compactCrossing.state(lead, [flagTokens, autoHandoffTokens]);
-      const compactOutcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
-      const compactFailed = compactOutcome === "failed" || compactOutcome === "timeout" || compactOutcome === "still-over";
       const status = String(lead.status ?? "").trim().toLowerCase();
       const midTurn = status === "running" || status === "starting" || status === "initializing" || status === "queued";
       if (compactState.stage > 0 && !compactFailed && midTurn) {
@@ -4119,7 +4117,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    // Stage 3: >= 250k and < 300k VS Auto-Handoff.
+    // Stage 3: recover existing claims before deciding whether a new handoff is warranted.
     if (used >= autoHandoffTokens) {
       const blocked = await recoverStaleStageStamp({
         stage: "auto-250",
@@ -4131,6 +4129,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
       if (blocked) return blocked;
       // A stale predecessor (stuck initializing/queued, or silent too long) can't be steered: hand it off now.
       const stalePred = isStalePredecessor(lead);
+      if (!stalePred && !isDeadForCompact(lead) && !compactFailed) {
+        return { stage: "compact-pending", triggered: false, usedTokens: used };
+      }
       const isRunning = lead.status === "running";
       const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
       // B7 L1: a pilot lane hands off from chips, so it never waits on (or asks for) the prose packet.
@@ -4210,8 +4211,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    // Hub80: no ~150k wrap-up nudge is sent to leads on any provider. Compaction runs above where supported; if it fails or the
-    // provider cannot compact, the lead keeps working and the 250k auto-handoff / 300k hard cap take over on their own.
+    // Hub80: no ~150k wrap-up nudge is sent to leads on any provider.
     return { stage: "none", triggered: false, usedTokens: used };
   }
 

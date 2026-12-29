@@ -12,6 +12,8 @@ import {
   COMPACT_COUNT_LABEL,
   COMPACT_LIFE_CAP,
   COMPACT_STAGE_LABEL,
+  COMPACT_OUTCOME_LABEL,
+  COMPACT_ATTEMPT_AT_LABEL,
   COMPACTED_AT,
   compactPending,
   createCrossingTracker,
@@ -630,6 +632,64 @@ test("buddy: no life-cap restart even after server restart below 250k", async ()
 
 function setupOneChat(mode = "ok", extra = {}) {
   return setup(mode, { ...extra, oneChat: true });
+}
+
+test("N1 amendment: idle jump to 260k during a running evaluation compacts the same lead", async (t) => {
+  const { r, w } = setupOneChat();
+  t.after(() => w.stop());
+  const a = lead("rn-jump");
+  r.agents.set(a.id, a);
+  a.status = "running";
+  r.usage(a.id, 120_000);
+  a.status = "idle";
+  await step(r, a.id, 260_000, () => a.labels[COMPACT_OUTCOME_LABEL] === "ok");
+  assert.equal(compacts(r).length, 1);
+  assert.equal(r.created.length, 0);
+});
+
+for (const [mode, outcome] of [["fail", "failed"], ["timeout", "timeout"], ["over", "still-over"]]) {
+  test(`N1 amendment: stale 260k waits through cooldown then hands off on ${outcome}`, async (t) => {
+    const { r, w } = setupOneChat("ok", { timeoutMs: budget(150) });
+    t.after(() => w.stop());
+    const a = lead("rn-retry");
+    r.agents.set(a.id, a);
+    const evaluate = () => {
+      a.lastUsage = { contextWindowUsedTokens: 260_000 };
+      return w.evaluate({ ...a });
+    };
+    assert.equal((await evaluate()).result.stage, "compact");
+    assert.equal(a.labels[COMPACT_OUTCOME_LABEL], "ok");
+    assert.equal((await evaluate()).result.stage, "compact-pending");
+    assert.equal(compacts(r).length, 1);
+    assert.equal(r.created.length, 0);
+    const old = new Date(Date.now() - 11 * 60_000).toISOString();
+    a.labels[COMPACTED_AT] = old;
+    a.labels[COMPACT_ATTEMPT_AT_LABEL] = old + "|" + AUTO;
+    r.mode = mode;
+    assert.equal((await evaluate()).result.stage, "auto-250");
+    assert.equal(a.labels[COMPACT_OUTCOME_LABEL], outcome);
+    assert.equal(compacts(r).length, 2);
+    assert.equal(r.created.length, 1);
+  });
+}
+
+for (const status of ["idle", "errored", "queued"]) {
+  test(`N1 amendment: pending compact yields to ${status === "idle" ? "300k" : status} lead recovery`, async (t) => {
+    const { r, w } = setupOneChat();
+    t.after(() => w.stop());
+    const a = lead("rn-recover");
+    r.agents.set(a.id, a);
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact");
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact-pending");
+    a.status = status;
+    if (status === "idle") a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT };
+    if (status === "queued") a.lastPromptAt = new Date(0).toISOString();
+    await w.evaluate({ ...a });
+    assert.equal(r.created.length, 1);
+    assert.equal(r.created[0].labels["vs.handoff-trigger"], status === "idle" ? "hard-300" : "auto-250");
+  });
 }
 
 test("N1: one-chat lead goes past 5 compactions (150k and 250k) with the same agent and no life-cap handoff", async () => {
@@ -2352,7 +2412,7 @@ test("idea-3849: non-pilot lead compacts past 5 (no life cap), no reason=life-ca
   }
 });
 
-test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE; real still-over still reaches nudge, 250k auto-handoff, and 300k hard cap", async () => {
+test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE; idle stale usage stays in place until the hard cap", async () => {
   // 1) Reproduces rn-1b1b8b8a5d67 / rn-0a7e4ff998b1: ACP /compact succeeds (estimated 6517 -> crossing still armed at 150k),
   //    then next turn starts (status=running) and emits stale pre-compact usage 208193 (without estimated:true), then 51494.
   {
@@ -2407,7 +2467,7 @@ test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE;
     w.stop();
   }
 
-  // 3) Real still-over after ok compaction at 250k: when idle, 250k auto-handoff fires.
+  // 3) A stale reading after ok compaction at 250k must not start a handoff, even at idle.
   {
     const compactor = { tried: new Set(), run: async () => ({ outcome: "ok", after: 6_517 }) };
     const { r, w } = setup("ok", { compactor });
@@ -2421,12 +2481,12 @@ test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE;
     assert.equal((await w.evaluate({ ...a })).result.stage, "compact-deferred");
     assert.equal(texts(r).includes("packet"), false);
 
-    // Turn ends (idle) still over 250k -> packet prompt & auto-250 handoff fire
+    // Turn ends with the same stale reading
     a.status = "idle";
     const idleEval = await w.evaluate({ ...a });
-    assert.equal(idleEval.result.stage, "prompt-250");
-    assert.equal(idleEval.result.triggered, true);
-    assert.equal(texts(r).includes("packet"), true);
+    assert.equal(idleEval.result.stage, "compact-pending");
+    assert.equal(idleEval.result.triggered, false);
+    assert.equal(texts(r).includes("packet"), false);
     w.stop();
   }
 

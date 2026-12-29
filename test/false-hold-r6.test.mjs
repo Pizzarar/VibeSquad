@@ -194,7 +194,7 @@ test("r8 M1: prompt-250 claims handoff-write-prompted before sending and passes 
     createAgent: async () => ({ id: "rn-s" }),
   });
   const res = await coord.evaluateLead(
-    { id: "rn-m1", provider: "claude", status: "running", labels: { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "1" } },
+    { id: "rn-m1", provider: "claude", status: "running", labels: { "vs.compact-outcome": "failed", role: "lead", team: "vibesquad", lane: "vibesquad", ord: "1" } },
     { usedTokens: 260_000 },
   );
   assert.equal(res.triggered, true);

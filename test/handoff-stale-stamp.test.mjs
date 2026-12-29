@@ -115,6 +115,7 @@ test("handoff-stale-stamp: legacy stamp=1 with no successor (crash between stamp
         role: "lead",
         ord: "1",
         profile: "Lead - Claude",
+        "vs.compact-outcome": "failed",
         "handoff-flagged": "1",
         [c.stampKey]: "1", // left behind by a crash before spawnSuccessor ran
       },

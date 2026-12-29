@@ -225,7 +225,7 @@ test('idea-3186 Race 3: auto-250 and hard-300 roll back in-memory set and label 
       cwd: dir,
       status: 'idle',
       usage: { inputTokens: tokens, outputTokens: 0 },
-      labels: { team: 'sq', lane: 'feat', role: 'lead', ord: '1', profile: 'Lead - Claude' },
+      labels: { 'vs.compact-outcome': 'failed', team: 'sq', lane: 'feat', role: 'lead', ord: '1', profile: 'Lead - Claude' },
     };
     agents.set(lead.id, lead);
     let createAttempt = 0;

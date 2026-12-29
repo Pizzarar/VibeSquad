@@ -352,8 +352,9 @@ test("Done-when #1: simulated lead stepping flag -> 250k -> 300k triggers flag, 
     assert.equal(r180.triggered, false);
     assert.equal(messages.length, 0);
 
-    // Step 2a: 250k while lead is running -> sends write-handoff prompt ONCE and waits for idle
+    // Step 2a: failed compaction at 250k while lead is running -> sends write-handoff prompt ONCE and waits for idle
     lead.status = "running";
+    lead.labels["vs.compact-outcome"] = "failed";
     const r250RunningA = await coordinator.evaluateLead(lead, { usedTokens: 250_000 });
     assert.equal(r250RunningA.triggered, true);
     assert.equal(r250RunningA.stage, "prompt-250");
@@ -764,7 +765,7 @@ test("Plugin integration: successor turn_ended automatically confirms takeover a
       model: "claude-opus-5-5",
       cwd: env.dir,
       status: "idle",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
+      labels: { "vs.compact-outcome": "failed", team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
       lastUsage: { contextWindowUsedTokens: 255_000 },
     };
     store.set(oldLead.id, oldLead);
@@ -1874,7 +1875,7 @@ test("B7 L1/Low: pilot 250k handoff with no packet file hands off from chips, no
     const messages = [];
     const createdAgents = [];
     const lead = { id: "lead-p", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
+      labels: { "vs.compact-outcome": "failed", team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
     agents.set(lead.id, lead);
     const coordinator = createLeadHandoffCoordinator({
       rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
@@ -1938,7 +1939,7 @@ test("B7 r3: adopted pilot successor gets one plain send with zero inherited dec
     const messages = [];
     const createdAgents = [];
     const lead = { id: "lead-r3", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
+      labels: { "vs.compact-outcome": "failed", team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
     agents.set(lead.id, lead);
     const coordinator = createLeadHandoffCoordinator({
       rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
@@ -2001,7 +2002,7 @@ test("B7: a thrown adoption send waits for owner chat without replaying on hando
     const lead = {
       id: "lead-adoption-failure", title: "★ VIBESQUAD ord1", provider: "claude",
       model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
+      labels: { "vs.compact-outcome": "failed", team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
     };
     const agents = new Map([[lead.id, lead]]);
     const sends = [];

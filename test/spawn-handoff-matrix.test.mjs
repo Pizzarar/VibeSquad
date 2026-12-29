@@ -639,6 +639,7 @@ test("L2r2: evaluateLead releases its once-only claim when setLabels fails, so t
   const w = setup();
   try {
     const old = lead(w);
+    old.labels["vs.compact-outcome"] = "failed";
     let fail = true;
     const c = coordinator(w, { setLabels: async (id, labels, name) => { if (fail) throw new Error("label boom"); return w.updateAgent(id, { name, labels }); } });
     await assert.rejects(c.evaluateLead(old, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT }), /label boom/);
