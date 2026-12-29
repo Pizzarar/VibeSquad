@@ -21,5 +21,5 @@ export function kTokens(n) {
  * unless wedged with --reason). Only Classic uses the fallback handoff at autoHandoffTokens. Both controllers enforce hardCapTokens.
  */
 export function leadContextNote({ flagTokens = LEAD_FLAG_DEFAULT, autoHandoffTokens = LEAD_AUTO_HANDOFF_DEFAULT, hardCapTokens = LEAD_HARD_CAP_DEFAULT } = {}) {
-  return `Context management: at ~${kTokens(flagTokens)} (leadFlagTokens) VS compacts you in place where supported; if compaction fails or your provider cannot compact, keep working (healthy self-handoff refused unless wedged with --reason). One Chat stays in place. Classic can hand off if compaction is unavailable or the retry fails at ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}.`;
+  return `At ~${kTokens(flagTokens)} (leadFlagTokens) VS compacts you in place where supported. If unavailable or a retry fails, keep working in One Chat. Classic then hands off at ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}.`;
 }
