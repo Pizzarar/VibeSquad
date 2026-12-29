@@ -16,10 +16,13 @@ after(() => rmSync(root, { recursive: true, force: true }));
 // The fixture's own temp dir is <root>/tmp, so <root>/home and <root>/loose count as ordinary disk.
 const home = join(root, "home");
 const tmp = join(root, "tmp");
+const systemTmp = join(root, "system-tmp");
 const repo = join(home, "repo");
 mkdirSync(join(repo, ".git"), { recursive: true });
+writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
 mkdirSync(join(repo, "src"), { recursive: true });
 mkdirSync(tmp);
+mkdirSync(join(systemTmp, ".git"), { recursive: true });
 const env = { HOME: home, TMPDIR: tmp, VIBESQUAD_WORKTREES_DIR: join(root, "base", "worktrees") };
 // win32: temp paths are C:\Users\..., and these commands are bash text. Unquoted, bash eats the backslashes, so spell them as a Git Bash
 // user does (C:/Users/...), same trap as test/git-guard.test.mjs:34. fw() forward-slashes a path for use inside a command string.
@@ -44,6 +47,24 @@ test("allowed: managed roots, tmpdir vs-*, inside a checkout; loose and tmp dirs
   for (const p of [join(tmp, "scratch"), join(home, "clone2"), join(root, "loose")]) assert.equal(isManagedDir(p, { env }), false, p);
 });
 
+test("idea-4340: TMPDIR can be a checkout, but an empty .git does not make it one", () => {
+  const checkout = join(root, "checkout-tmp");
+  mkdirSync(join(checkout, ".git"), { recursive: true });
+  const checkoutEnv = { ...env, TMPDIR: checkout };
+  const target = join(checkout, "ordinary", "deep");
+  assert.equal(isManagedDir(target, { env: checkoutEnv }), false);
+  assert.equal(isManagedDir(join(checkout, "vs-unit", "deep"), { env: checkoutEnv }), true);
+
+  const init = spawnSync("git", ["init", checkout], { encoding: "utf8" });
+  assert.equal(init.status, 0, init.stderr);
+  assert.equal(isManagedDir(target, { env: checkoutEnv }), true);
+
+  const gitfileCheckout = join(root, "gitfile-tmp");
+  const separate = spawnSync("git", ["init", "--separate-git-dir", join(root, "git-metadata"), gitfileCheckout], { encoding: "utf8" });
+  assert.equal(separate.status, 0, separate.stderr);
+  assert.equal(isManagedDir(join(gitfileCheckout, "ordinary"), { env: { ...env, TMPDIR: gitfileCheckout } }), true);
+});
+
 test("R19 test temp: ~/.cache/vs-test-tmp is allowed, and so is a $TMPDIR that resolves under it", () => {
   const testTmp = join(home, ".cache", "vs-test-tmp");
   for (const p of [testTmp, join(testTmp, "unit", "d")]) assert.equal(isManagedDir(p, { env }), true, p);
@@ -63,7 +84,7 @@ test("a symlink inside a managed root is judged by where it points", () => {
   for (const [i, base] of [join(home, ".cache", "vs-test-tmp"), join(root, "base", "worktrees"), join(root, "base", "scratch"), join(root, "base", "cache"), join(repo, "src")].entries()) {
     mkdirSync(base, { recursive: true });
     const link = join(base, "lnk");
-    symlinkSync(process.platform === "win32" ? tmp : "/tmp", link, "junction");
+    symlinkSync(systemTmp, link, "junction");
     assert.equal(isManagedDir(join(link, "escaped", "deep"), { env }), false, base);
     assert.match(call(`mkdir ${fw(link)}/escaped`, `rn-lnk${i}`), /vs dir-guard: refused/, base);
     rmSync(link);
@@ -916,7 +937,7 @@ test("Solid630 M1: overflow allows fixed literal absolute destinations while sti
   assert.equal(checkSafe(`${tmpOverflow}; cp -r ${fw(repo)}/src ${fw(managedOk)}`), null);
   assert.equal(checkSafe(`${tmpOverflow}; new-item -ItemType Directory -Path ${fw(managedOk)}/ni-ok`), null);
   // Fixed literal target outside managed roots still gets ordinary R19 refusal, NOT state-overflow
-  assert.match(checkSafe(`${tmpOverflow}; mkdir /tmp/vs-guard-loose-630`) ?? "", /outside the managed roots/);
+  assert.match(checkSafe(`${tmpOverflow}; mkdir ${fw(systemTmp)}/vs-guard-loose-630`) ?? "", /outside the managed roots/);
 
   // Other dir-creating commands with env/cwd dependence after overflow MUST still fail closed
   // (use managed TMPDIR/cwd branches so all kept branches pass R19 and only state-overflow refuses it)
