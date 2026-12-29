@@ -90,14 +90,14 @@ function compactFailures(labels, cap, flagTokens) {
   return Number.isInteger(count) && count > 0 && count <= COMPACT_RETRY_LIMIT + 1 ? count : 1;
 }
 
-function nextCompactFailure(labels, cap, flagTokens, now) {
+function nextCompactFailure(labels, cap, flagTokens, now, { native = false } = {}) {
   const failures = compactFailures(labels, cap, flagTokens);
   const attempt = latestCompactAttempt(labels, flagTokens);
-  // Native events inside cooldown neither spend the retry nor move its deadline.
-  const cooling = failures > 0 && now - attempt.ms < COMPACT_RETRY_COOLDOWN_MS;
+  // Native repeats never spend the explicit retry or move its deadline, even after cooldown.
+  const preserve = failures > 0 && (native || now - attempt.ms < COMPACT_RETRY_COOLDOWN_MS);
   return {
-    [COMPACT_FAILURES_LABEL]: String(cooling ? failures : Math.min(COMPACT_RETRY_LIMIT + 1, failures + 1)),
-    [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(new Date(cooling ? attempt.ms : now).toISOString(), cap),
+    [COMPACT_FAILURES_LABEL]: String(preserve ? failures : Math.min(COMPACT_RETRY_LIMIT + 1, failures + 1)),
+    [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(new Date(preserve ? attempt.ms : now).toISOString(), cap),
   };
 }
 
@@ -4318,7 +4318,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     if (failed) {
       const reason = error ? `auto-${String(error).replace(/\s+/g, "_").slice(0, 40)}` : "auto-failed";
       const patch = {
-        ...nextCompactFailure(labels, cap, flagTokens, nowMs()),
+        ...nextCompactFailure(labels, cap, flagTokens, nowMs(), { native: true }),
         [COMPACT_OUTCOME_LABEL]: "failed",
       };
       labels = { ...labels, ...patch };
@@ -4344,7 +4344,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const nowIso = new Date(completed).toISOString();
     const patch = {
       [COMPACTED_AT]: nowIso,
-      ...(outcome === "still-over" ? nextCompactFailure(labels, cap, flagTokens, completed) : {
+      ...(outcome === "still-over" ? nextCompactFailure(labels, cap, flagTokens, completed, { native: true }) : {
         [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(nowIso, cap),
         ...resetCompactFailures(labels),
       }),

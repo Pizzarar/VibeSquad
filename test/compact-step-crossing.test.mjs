@@ -2878,3 +2878,33 @@ for (const [trigger, tokens] of [["auto", 260_000], ["manual", 260_000], ["manua
     assert.equal(w.coordinator.state.recordedAutoCompactSeq.has(a.id), trigger === "auto");
   });
 }
+
+for (const oneChat of [false, true]) {
+  for (const outcome of ["still-over", "failed"]) {
+    test(`N1 busy retry: ${oneChat ? "One Chat" : "Classic"} native ${outcome} after cooldown leaves one explicit retry`, async t => {
+      const { r, w } = setup("fail", { oneChat });
+      t.after(() => w.stop());
+      writeCurrentPacket();
+      const a = { ...lead("rn-busy-retry"), status: "running", lastUsage: { contextWindowUsedTokens: 260_000 } };
+      r.agents.set(a.id, a);
+      const start = Date.now();
+      let now = start;
+      t.mock.method(Date, "now", () => now);
+      for (const minute of [0, 11]) {
+        now = start + minute * 60_000;
+        await emitNativeOutcome(r, a, minute + 1, outcome);
+        assert.equal(a.labels["vs.compact-failures"], "1");
+        assert.equal(a.labels[COMPACT_ATTEMPT_AT_LABEL], new Date(start).toISOString() + "|" + AUTO);
+        assert.equal(compacts(r).length, 0);
+        assert.equal(r.created.length, 0);
+        assert.notEqual(a.labels["vs.compact-status"], "compact-exhausted");
+      }
+      a.status = "idle";
+      r.usage(a.id, 255_000);
+      await until(() => oneChat ? a.labels["vs.compact-status"] === "compact-exhausted" : r.created.length === 1);
+      assert.equal(compacts(r).length, 1);
+      assert.equal(a.labels["vs.compact-failures"], "2");
+      assert.equal(r.created.length, oneChat ? 0 : 1);
+    });
+  }
+}
