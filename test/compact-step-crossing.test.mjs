@@ -1,6 +1,10 @@
 // K2c (docs/PLAN_PER_K2_1124.md): compaction once per threshold CROSSING for leads and Buddies, before each soft handoff
 // stage, with a life cap; the hard cap never waits on it.
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2831,5 +2835,46 @@ for (const [failures, expected] of [["1", "compact-cooling"], ["2", "compact-exh
     assert.equal(recallNotes(r).length, 1);
     assert.equal(compacts(r).length, 0);
     assert.equal(r.created.length, 0);
+  });
+}
+
+for (const [trigger, tokens] of [["auto", 260_000], ["manual", 260_000], ["manual", 305_000]]) {
+  test(`N1 stream-json: Claude ${trigger} failure at ${tokens} reaches watcher`, async t => {
+    const { r, w, laneLog } = setup();
+    t.after(() => w.stop());
+    const a = { ...lead("rn-stream-" + trigger), status: "running" };
+    r.agents.set(a.id, a);
+    const root = process.env.VIBESQUAD_ROOT;
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() {},
+    });
+    const adapter = createClaudeAdapter({ spawnImpl: () => child, command: process.execPath, mcp: false, promptsDir: join(root, "prompts") });
+    const backend = Object.create(RunnerBackend.prototype);
+    backend.live = { emitted: new WeakSet() };
+    const events = [];
+    backend.listeners = new Set([ev => { events.push(ev); r.emit(ev); }]);
+    let seq = 0;
+    const handle = adapter.start({
+      id: a.id, cwd: root, meta: a, env: {}, onExit() {},
+      emit: (type, data) => backend.emitTimeline({ id: a.id, event: { seq: ++seq, type, ...data } }),
+    });
+    t.after(() => handle.kill());
+    handle.send(trigger === "manual" ? "/compact keep decisions" : "continue");
+    const status = fields => child.stdout.write(JSON.stringify({ type: "system", subtype: "status", ...fields }) + "\n");
+    status({ status: "compacting" });
+    r.usage(a.id, tokens);
+    await tick();
+    assert.equal(r.created.length, 0);
+    status({ status: null, compact_result: "failed", compact_error: "too_few_groups" });
+    await tick();
+    assert.equal(a.labels["vs.compact-failures"], trigger === "auto" ? "1" : undefined);
+    if (tokens >= 300_000) {
+      await until(() => r.created.length === 1);
+      assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
+      assert.match(laneLog(), /before=305000.*reason=manual-too_few_groups/);
+    }
+    if (trigger === "auto" || tokens >= 300_000) assert.equal(a.labels[COMPACT_OUTCOME_LABEL], "failed");
+    assert.equal(events.find(e => e.result === "failed")?.trigger, trigger);
+    assert.equal(w.coordinator.state.recordedAutoCompactSeq.has(a.id), trigger === "auto");
   });
 }

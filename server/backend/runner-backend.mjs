@@ -2651,6 +2651,7 @@ export class RunnerBackend {
           ? {
               active: Boolean(e.active),
               ...(typeof e.result === "string" && e.result ? { result: e.result } : {}),
+              ...(typeof e.trigger === "string" && e.trigger ? { trigger: e.trigger } : {}),
               ...(typeof e.error === "string" && e.error ? { error: e.error } : {}),
             }
           : {};

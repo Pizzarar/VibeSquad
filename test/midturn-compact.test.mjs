@@ -269,7 +269,7 @@ test("EFI reproduction: Claude lead gets --autocompact, parses real recorded fra
   child.stdout.write(JSON.stringify(PROBE_COMPACT_BOUNDARY) + "\n");
   await tick();
   const doneStatus = adapterEvents.find((e) => e.type === "compacting" && e.active === false);
-  assert.deepEqual(doneStatus, { type: "compacting", active: false, result: "success" });
+  assert.deepEqual(doneStatus, { type: "compacting", active: false, trigger: "auto", result: "success" });
   const compactedEv = adapterEvents.find((e) => e.type === "compacted");
   assert.deepEqual(compactedEv, { type: "compacted", before: 63438, after: 22635, trigger: "auto", durationMs: 6150 });
   assert.ok(adapterEvents.some((e) => e.type === "usage" && e.contextTokens === 22635));
@@ -328,9 +328,9 @@ test("mid-turn auto-compaction failure treats any non-'success' compact_result a
   await tick();
   const ended = adapterEvents.filter((e) => e.type === "compacting" && e.active === false);
   assert.deepEqual(ended, [
-    { type: "compacting", active: false, result: "failed", error: "too_few_groups" },
-    { type: "compacting", active: false, result: "failed", error: "aborted" },
-    { type: "compacting", active: false, result: "failed", error: "context_too_small" },
+    { type: "compacting", active: false, trigger: "auto", result: "failed", error: "too_few_groups" },
+    { type: "compacting", active: false, trigger: "auto", result: "failed", error: "aborted" },
+    { type: "compacting", active: false, trigger: "auto", result: "failed", error: "context_too_small" },
   ]);
 
   const { r, w, readLog } = setupWatcher({ hardCapCompactWaitMs: 500 });

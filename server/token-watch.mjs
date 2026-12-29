@@ -19,7 +19,7 @@ import {
 import { listWatches } from "./watch-sets.mjs";
 import { BUDDY_RESTART_DEDUPE_COOLDOWN_MS, appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
 import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact, readAgentLogTail } from "./compact-step.mjs";
-import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_OUTCOME_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt } from "./compact-crossing.mjs";
 import { createWorkerContextGuard } from "./worker-context-guard.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -546,14 +546,18 @@ export function startTokenWatcher({
         if (ev.result === "failed" && isNativeAuto(ev)) {
           onAutoCompactEvent(ev.agentId, ev, { failed: true }).catch((e) => console.warn(`[vibesquad] auto-compact failed ${ev.agentId}: ${e?.message ?? e}`));
         } else if (ev.result === "failed" && waiting && !compactPending.has(ev.agentId)) {
-          // Claude status failures can lack a trigger. Release the hard-cap wait
-          // and retain its diagnostic without charging the auto retry budget.
+          // Manual and legacy untagged failures release the hard-cap wait without spending an auto retry.
           const lead = live.get(ev.agentId);
           if (lead) {
             const { teamId, laneId } = resolveTeamAndLane(lead, rootDir);
+            const beforeTokens = Number.isFinite(ev.before) ? ev.before : leadUsedTokens(lead);
+            const source = ev.trigger === "manual" ? "manual" : "unknown";
+            const reason = String(ev.error || "failed").replace(/\s+/g, "_").slice(0, 40);
+            runner.updateAgent(lead.id, { labels: { [COMPACT_OUTCOME_LABEL]: "failed" } })
+              .catch(e => console.warn(`[vibesquad] compact outcome ${lead.id}: ${e?.message ?? e}`));
             try {
               appendVsLogEntry({ teamId, laneId, agent: lead.id, type: "metric",
-                text: `compact-step lead agent=${lead.id} outcome=failed reason=hard-cap-wait-ended` }, baseHome);
+                text: `compact-step lead agent=${lead.id} outcome=failed before=${beforeTokens} after=? reason=${source}-${reason}` }, baseHome);
             } catch { /* logging never blocks */ }
           }
           recheckHardCap(ev.agentId);
