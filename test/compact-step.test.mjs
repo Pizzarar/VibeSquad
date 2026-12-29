@@ -1153,4 +1153,82 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     assert.equal(res.uncounted, true, result);
     assert.ok(elapsed < 150, `${result}: expected prompt failure, got ${elapsed}ms`);
   }
+
+  // H1 (r2): runner-side precondition rejection rolls back labels and skips cleanly.
+  for (const [rejectReason, expectedReason] of [["busy", "busy"], ["session-changed", "no-compact"], ["no-compact", "no-compact"]]) {
+    const a = { ...K(`rn-codex-reject-${rejectReason}`), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
+    const s = scripted(a, {
+      onSend: () => ({ ok: true, queued: false, rejected: true, reason: rejectReason }),
+      fresh: () => ({ status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }),
+    });
+    const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    assert.deepEqual(res, { outcome: "skipped", reason: expectedReason }, rejectReason);
+    assert.equal(a.labels[COMPACTED_AT_LABEL], "", `${rejectReason}: stamped label must be rolled back`);
+  }
+
+  // H2 (r2): valid manual boundary arriving before queued turn_started settles via authoritative inputSeq correlation.
+  {
+    const a = { ...K("rn-codex-h2-early"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
+    const s = scripted(a, {
+      onSend: (_n, later) => {
+        // Boundary (seq 10 > inputSeq 9) arrives before turn_started.
+        later(5, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 10 });
+        later(15, STARTED);
+        return { ok: true, queued: true, ahead: 1, inputSeq: 9 };
+      },
+      fresh: (n) => (n === 1
+        ? { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }
+        : { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 45_000, lastSeq: 11 }),
+      events: () => [
+        ev("input", { seq: 9, text: "/compact" }),
+        ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }),
+        ev("usage", { seq: 11, contextTokens: 45_000, sessionId: "S1" }),
+        ev("turn_done", { seq: 12 }),
+      ],
+    });
+    const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    assert.equal(res.outcome, "ok");
+    assert.equal(res.after, 45_000);
+  }
+
+  // H3 (r2): later turn's or later auto-compaction's meter cannot satisfy an unmeasured /compact attempt.
+  for (const [label, logEvents] of [
+    [
+      "later-turn-usage",
+      [
+        ev("input", { seq: 9, text: "/compact" }),
+        ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }),
+        ev("turn_done", { seq: 11 }),
+        ev("input", { seq: 12, text: "next turn" }),
+        ev("usage", { seq: 13, contextTokens: 40_000, sessionId: "S1" }),
+      ],
+    ],
+    [
+      "later-auto-compact-usage",
+      [
+        ev("input", { seq: 9, text: "/compact" }),
+        ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }),
+        ev("compacted", { seq: 11, before: 220_000, trigger: "auto", unmeasured: true, sessionId: "S1" }),
+        ev("usage", { seq: 12, contextTokens: 40_000, sessionId: "S1" }),
+      ],
+    ],
+  ]) {
+    const a = { ...K(`rn-codex-h3-r2-${label}`), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
+    const s = scripted(a, {
+      onSend: (_n, later) => {
+        later(5, STARTED);
+        later(10, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 10 });
+        return { ok: true, queued: false, inputSeq: 9 };
+      },
+      // Even if fetchAgent now shows 40k from the later turn/auto-compact, this attempt had no usage of its own.
+      fresh: (n) => (n === 1
+        ? { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }
+        : { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 40_000, lastSeq: 13 }),
+      events: () => logEvents,
+    });
+    const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    assert.equal(res.outcome, "failed", label);
+    assert.equal(res.reason, "unmeasured", label);
+    assert.equal(res.uncounted, true, label);
+  }
 });

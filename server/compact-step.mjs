@@ -61,35 +61,71 @@ export function compactSpendFromLog(events) {
 }
 
 /**
- * Positive, non-estimated context usage recorded in the runner log strictly after the matched manual
- * `compacted` boundary (and in the same session, if tagged). Returns the latest positive `contextTokens`
- * or null when absent, unmeasured, or from another session.
+ * Authoritative log slice for one dispatched `/compact` attempt (H2/H3):
+ * Anchors on the exact `input` event (`dispatchSeq` when known, else last `/compact` input),
+ * and stops at a replacement `session` event, a subsequent `input` (next turn), a second `compacted`
+ * event, or the `turn_done` closing this attempt's turn.
+ * Returns { boundary, postUsage, turnDone, sessionChanged } strictly within this attempt's turn and session.
  */
-function postBoundaryUsageFromLog(events, { sessionId = null, boundarySeq = null } = {}) {
+function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, sessionId = null, boundarySeq = null, runtimeCap = false } = {}) {
   if (!Array.isArray(events) || !events.length) return null;
-  let c = -1;
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i];
-    if (e?.type !== "compacted") continue;
-    if (e.trigger === "auto") continue;
-    if (Number.isSafeInteger(boundarySeq) && Number.isSafeInteger(e.seq) && e.seq !== boundarySeq) continue;
-    if (sessionId && typeof e.sessionId === "string" && e.sessionId && e.sessionId !== sessionId) continue;
-    c = i;
-    break;
+  let inputIdx = -1;
+  if (Number.isSafeInteger(inputSeq)) {
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (events[i]?.type === "input" && events[i].seq === inputSeq) { inputIdx = i; break; }
+    }
+  } else {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i];
+      if (e?.type !== "input" || !COMPACT_LINE_RE.test(String(e.text ?? ""))) continue;
+      if (Number.isSafeInteger(minSeq) && Number.isSafeInteger(e.seq) && e.seq <= minSeq) continue;
+      inputIdx = i;
+      break;
+    }
   }
-  if (c < 0) return null;
-  const bSid = (typeof events[c].sessionId === "string" && events[c].sessionId) || sessionId;
-  let found = null;
-  for (let i = c + 1; i < events.length; i++) {
+  if (inputIdx < 0) return null;
+
+  let boundary = null;
+  let boundaryIdx = -1;
+  let postUsage = null;
+  let turnDone = false;
+  let sessionChanged = false;
+  let bSid = sessionId;
+
+  for (let i = inputIdx + 1; i < events.length; i++) {
     const e = events[i];
-    if (e?.type === "session" && typeof e.sessionId === "string" && e.sessionId && bSid && e.sessionId !== bSid) break;
-    if (e?.type !== "usage") continue;
-    if (e.compacted === true || e.estimated === true) continue;
-    if (bSid && typeof e.sessionId === "string" && e.sessionId && e.sessionId !== bSid) continue;
-    const ctx = num(e.contextTokens);
-    if (ctx > 0) found = ctx;
+    if (!e) continue;
+    if (e.type === "session" && typeof e.sessionId === "string" && e.sessionId) {
+      if (bSid && e.sessionId !== bSid) { sessionChanged = true; break; }
+      if (!bSid) bSid = e.sessionId;
+    }
+    if (e.type === "input") break; // later turn started: never borrow later turns' boundaries or usage
+    if (e.type === "compacted") {
+      if (boundary) break; // later compaction: never borrow its usage
+      if (e.trigger === "auto") continue;
+      if (runtimeCap && e.trigger !== "manual") continue;
+      if (bSid && typeof e.sessionId === "string" && e.sessionId && e.sessionId !== bSid) continue;
+      if (Number.isSafeInteger(boundarySeq) && Number.isSafeInteger(e.seq) && e.seq !== boundarySeq) continue;
+      boundary = e;
+      boundaryIdx = i;
+      if (typeof e.sessionId === "string" && e.sessionId) bSid = e.sessionId;
+      continue;
+    }
+    if (e.type === "usage" && boundaryIdx >= 0) {
+      if (e.compacted === true || e.estimated === true) continue;
+      if (bSid && typeof e.sessionId === "string" && e.sessionId && e.sessionId !== bSid) continue;
+      const ctx = num(e.contextTokens);
+      if (ctx > 0) postUsage = ctx;
+      continue;
+    }
+    if (e.type === "turn_done") {
+      if (boundaryIdx >= 0 || runtimeCap) {
+        turnDone = true;
+        break;
+      }
+    }
   }
-  return found;
+  return { boundary, postUsage, turnDone, sessionChanged };
 }
 
 /**
@@ -214,7 +250,7 @@ export function createCompactor({
   }
 
   /** The agent's turn signals for this run. next(ms) -> signal | "tick". */
-  function watchAgent(id, { startSessionId = null, runtimeCap = false, preDispatchSeq = null } = {}) {
+  function watchAgent(id, { startSessionId = null, runtimeCap = false, dispatch = { seq: null } } = {}) {
     const signals = [];
     let wake = null;
     const off = runner.subscribeEvents((ev) => {
@@ -225,14 +261,14 @@ export function createCompactor({
         if (ev.trigger === "auto") return;
         if (runtimeCap && ev.trigger !== "manual") return;
         if (startSessionId && typeof ev.sessionId === "string" && ev.sessionId && ev.sessionId !== startSessionId) return;
-        if (Number.isSafeInteger(preDispatchSeq) && Number.isSafeInteger(ev.seq) && ev.seq <= preDispatchSeq) return;
+        if (Number.isSafeInteger(dispatch.seq) && Number.isSafeInteger(ev.seq) && ev.seq <= dispatch.seq) return;
         s = { type: "compacted", seq: Number.isSafeInteger(ev.seq) ? ev.seq : null, sessionId: typeof ev.sessionId === "string" && ev.sessionId ? ev.sessionId : null };
       } else if (ev.kind === "timeline" && ev.type === "compacting" && ev.active === false && (ev.result === "failed" || ev.result === "cancelled")) {
         if (ev.trigger === "auto") return;
         if (runtimeCap && ev.trigger !== "manual") return;
         if (startSessionId && typeof ev.sessionId === "string" && ev.sessionId && ev.sessionId !== startSessionId) return;
-        if (Number.isSafeInteger(preDispatchSeq) && Number.isSafeInteger(ev.seq) && ev.seq <= preDispatchSeq) return;
-        s = "compact-failed";
+        if (Number.isSafeInteger(dispatch.seq) && Number.isSafeInteger(ev.seq) && ev.seq <= dispatch.seq) return;
+        s = { type: "compact-failed", seq: Number.isSafeInteger(ev.seq) ? ev.seq : null };
       }
       else if (ev.kind === "turn_started") s = "started";
       else if (ev.kind === "turn_ended") s = ev.outcome?.kind === "failed" || ev.outcome?.kind === "cancelled" ? "failed" : "ended";
@@ -259,7 +295,7 @@ export function createCompactor({
    * and the fresh raw meter reaches hardCap (polled every idlePollMs; a running turn can grow it; K2c: the reading that
    * tripped it is reported, so the caller's forced handoff is not held behind the compaction).
    */
-  async function awaitCompact(w, queued, id, hardCap, { runtimeCap = false } = {}) {
+  async function awaitCompact(w, queued, id, hardCap, { runtimeCap = false, inputSeq = null, minSeq = null, startSessionId = null } = {}) {
     let started = !queued; // a direct delivery opened a turn at send time
     let sawStarted = false; // avoids treating a direct delivery's own turn_started as a foreign turn
     let deadline = Date.now() + (started ? timeoutMs : queueTimeoutMs);
@@ -271,10 +307,26 @@ export function createCompactor({
       if (left <= 0) return sawNoBoundary ? "no-boundary" : started ? "turn-timeout" : "queue-timeout";
       const s = await w.next(started && poll ? Math.min(left, idlePollMs) : left);
       if (s && typeof s === "object" && s.type === "compacted") {
-        // H2: ignore boundaries that arrived before our queued manual /compact turn started, or on a foreign turn for runtimeCap.
-        if (!started) continue;
+        if (Number.isSafeInteger(minSeq) && Number.isSafeInteger(s.seq) && s.seq <= minSeq) continue;
+        if (!started) {
+          // H2: before queued turn_started, accept only when authoritative runner inputSeq proves this manual
+          // boundary is strictly after our exact dispatched input; otherwise ignore prior-turn boundaries.
+          if (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(s.seq) && s.seq > inputSeq) {
+            return { status: "compacted", seq: s.seq, sessionId: s.sessionId };
+          }
+          continue;
+        }
         if (runtimeCap && foreignTurn) continue;
         return { status: "compacted", seq: s.seq, sessionId: s.sessionId };
+      }
+      if (s && typeof s === "object" && s.type === "compact-failed") {
+        if (Number.isSafeInteger(minSeq) && Number.isSafeInteger(s.seq) && s.seq <= minSeq) continue;
+        if (!started) {
+          if (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(s.seq) && s.seq > inputSeq) return "compact-failed";
+          continue;
+        }
+        if (!sawNoBoundary && !foreignTurn) return "compact-failed";
+        continue;
       }
       if (s === "cancelled") return "turn-failed";
       if (s === "tick") {
@@ -291,15 +343,22 @@ export function createCompactor({
         continue;
       }
       // C2-shaped (was waited through): a turn end before the queued /compact's own turn started fails closed.
-      if (!started) {
-        if (s === "compact-failed") continue;
-        return "ended-before-start";
-      }
-      if (s === "compact-failed") {
-        if (!sawNoBoundary && !foreignTurn) return "compact-failed";
-        continue;
-      }
+      if (!started) return "ended-before-start";
       if (s === "failed" && !sawNoBoundary && !foreignTurn) return "turn-failed";
+      // H2: for runtimeCap, consult authoritative runner log order before waiting out timeout on a no-boundary turn_ended.
+      if (runtimeCap && !foreignTurn) {
+        try {
+          const attempt = attemptOutcomeFromLog(await readEvents(id), { inputSeq, minSeq, sessionId: startSessionId, runtimeCap: true });
+          if (attempt?.boundary) {
+            return {
+              status: "compacted",
+              seq: Number.isSafeInteger(attempt.boundary.seq) ? attempt.boundary.seq : null,
+              sessionId: typeof attempt.boundary.sessionId === "string" && attempt.boundary.sessionId ? attempt.boundary.sessionId : startSessionId,
+            };
+          }
+          if (attempt?.turnDone) return "no-boundary";
+        } catch { /* fall through to deadline */ }
+      }
       // A completed turn end without a boundary can belong to an earlier leftover steer that finished after
       // /compact was sent (rn-84a14479329b: 1.2s reply, then real compaction 40s later). Because Claude's
       // stream-json result has no input correlation id, wait up to the turn deadline (hard-cap still polls)
@@ -339,24 +398,24 @@ export function createCompactor({
   }
 
   /** The /compact turn's spend + summary off the log; waits up to settleMs for its turn_done to land (compacted fires just before it). */
-  async function spendOf(id, { startSessionId = null, boundarySeq = null, runtimeCap = false } = {}) {
+  async function spendOf(id, { startSessionId = null, inputSeq = null, minSeq = null, boundarySeq = null, runtimeCap = false } = {}) {
     const t0 = Date.now();
     for (;;) {
       let r = null;
       let summary = null;
-      let postUsage = null;
+      let attempt = null;
       try {
         const events = await readEvents(id);
         r = compactSpendFromLog(events);
         summary = compactSummaryFromLog(events);
-        if (runtimeCap) postUsage = postBoundaryUsageFromLog(events, { sessionId: startSessionId, boundarySeq });
+        if (runtimeCap) attempt = attemptOutcomeFromLog(events, { inputSeq, minSeq, sessionId: startSessionId, boundarySeq, runtimeCap: true });
       } catch { /* unreadable log: no spend figure */ }
       const ready = runtimeCap
-        ? (postUsage !== null && (r?.costUsd !== undefined || r !== null))
+        ? Boolean(attempt?.turnDone || (attempt?.boundary && attempt?.postUsage !== null))
         : (r?.costUsd !== undefined);
       if (ready || Date.now() - t0 >= settleMs) {
         const base = r ? { ...r, ...(summary ? { summary } : {}) } : (summary ? { summary } : null);
-        return runtimeCap ? { ...(base ?? {}), postUsage } : base;
+        return runtimeCap ? { ...(base ?? {}), attempt } : base;
       }
       await new Promise((res) => setTimeout(res, 50));
     }
@@ -485,17 +544,43 @@ export function createCompactor({
       return finish("failed", { reason, ...extra, ...(rolledBack ? { uncounted: true, rollback } : {}) });
     };
 
-    const w = watchAgent(id, { startSessionId, runtimeCap, preDispatchSeq });
+    const dispatch = { seq: preDispatchSeq };
+    const w = watchAgent(id, { startSessionId, runtimeCap, dispatch });
     let got;
+    let inputSeq = null;
+    let minSeq = preDispatchSeq;
     try {
       attempts = 1;
       let sent;
       try {
-        sent = await runner.sendAgentPrompt(id, compactCommand(agent, focus), { serverPing: true });
+        const compactGuard = runtimeCap || startSessionId
+          ? {
+              requireIdle: true,
+              ...(runtimeCap ? { requireCompactSupported: true } : {}),
+              ...(startSessionId ? { expectedSessionId: startSessionId } : {}),
+            }
+          : undefined;
+        sent = await runner.sendAgentPrompt(id, compactCommand(agent, focus), { serverPing: true, ...(compactGuard ? { compactGuard } : {}) });
       } catch {
         return await failNotCounted("send");
       }
-      got = await awaitCompact(w, sent?.queued === true, id, hardCap, { runtimeCap });
+      if (sent?.rejected === true) {
+        // H1: runner-side admission precondition failed (became busy, session changed, or capability withdrawn).
+        tried.delete(id);
+        const n = Number(patch?.[COMPACT_COUNT_LABEL]);
+        const rollback = {
+          [COMPACTED_AT_LABEL]: String(labels[COMPACTED_AT_LABEL] ?? ""),
+          ...(armed && Number.isFinite(n) && n > 0 ? { [COMPACT_COUNT_LABEL]: n > 1 ? String(n - 1) : "" } : {}),
+        };
+        try { await writeLabels(rollback); } catch { /* best-effort rollback */ }
+        return { outcome: "skipped", reason: sent.reason === "busy" ? "busy" : "no-compact" };
+      }
+      if (Number.isSafeInteger(sent?.inputSeq)) {
+        inputSeq = sent.inputSeq;
+        minSeq = sent.inputSeq;
+        dispatch.seq = sent.inputSeq;
+      }
+      got = await awaitCompact(w, sent?.queued === true, id, hardCap, { runtimeCap, inputSeq, minSeq, startSessionId });
     } finally {
       w.off();
     }
@@ -506,21 +591,25 @@ export function createCompactor({
     if (got?.status !== "compacted") return await failNotCounted(got);
     const boundarySeq = got.seq ?? null;
     const boundarySessionId = got.sessionId ?? startSessionId;
-    const meter = await usedNow(id, before, { startSessionId: boundarySessionId, runtimeCap, boundarySeq });
-    const after = meter.after;
-    const spend = await spendOf(id, { startSessionId: boundarySessionId, boundarySeq, runtimeCap });
-    const costUsd = spend?.costUsd, tokens = spend ? spend.tokens : undefined;
     if (runtimeCap) {
-      // H3: require a positive fresh usage sample in the same session and strictly after the boundary,
-      // plus a measured drop from the pre-dispatch baseline; unmeasured/missing/stale meter cannot pass.
-      const measuredAfter = Number.isFinite(after) && after > 0 ? after : null;
-      const postLogOk = Number.isFinite(spend?.postUsage) && spend.postUsage > 0 && spend.postUsage < before;
-      if (meter.sessionChanged || !meter.freshSample || !postLogOk || !(before > 0) || measuredAfter === null || measuredAfter >= before) {
-        return await failNotCounted("unmeasured", { after: measuredAfter ?? before, costUsd, tokens });
+      // H3: measure strictly within this dispatched attempt's boundary, turn, and session from the authoritative log.
+      // No later turn or later auto-compaction meter can satisfy it; fail closed on missing exact data.
+      const spend = await spendOf(id, { startSessionId: boundarySessionId, inputSeq, minSeq, boundarySeq, runtimeCap: true });
+      const costUsd = spend?.costUsd, tokens = spend ? spend.tokens : undefined;
+      const attempt = spend?.attempt ?? null;
+      const attemptAfter = Number.isFinite(attempt?.postUsage) && attempt.postUsage > 0 ? attempt.postUsage : null;
+      const freshAfter = await freshAgent(id);
+      const freshSessionChanged = Boolean(boundarySessionId && typeof freshAfter?.sessionId === "string" && freshAfter.sessionId && freshAfter.sessionId !== boundarySessionId);
+      if (!attempt?.boundary || attempt.sessionChanged || freshSessionChanged || !(before > 0) || attemptAfter === null || attemptAfter >= before) {
+        return await failNotCounted("unmeasured", { after: attemptAfter ?? before, costUsd, tokens });
       }
-      if (Number.isFinite(cap) && measuredAfter >= cap) return finish("still-over", { after: measuredAfter, costUsd, tokens });
-      return finish("ok", { after: measuredAfter, costUsd, tokens, ...(spend?.summary ? { summary: spend.summary } : {}) });
+      if (Number.isFinite(cap) && attemptAfter >= cap) return finish("still-over", { after: attemptAfter, costUsd, tokens });
+      return finish("ok", { after: attemptAfter, costUsd, tokens, ...(spend?.summary ? { summary: spend.summary } : {}) });
     }
+    const meter = await usedNow(id, before, { startSessionId: boundarySessionId, runtimeCap: false, boundarySeq });
+    const after = meter.after;
+    const spend = await spendOf(id, { startSessionId: boundarySessionId, inputSeq, minSeq, boundarySeq, runtimeCap: false });
+    const costUsd = spend?.costUsd, tokens = spend ? spend.tokens : undefined;
     // idea-2912: a boundary with no measure whose meter did not drop is not a compaction (rn-e294498aae33: "Individual quota
     // reached" ended the /compact turn, the adapter synthesized `compacted` unmeasured, the meter stayed at 185,610).
     if (spend?.unmeasured === true && after >= before) return await failNotCounted("unmeasured", { after, costUsd, tokens });

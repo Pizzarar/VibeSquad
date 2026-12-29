@@ -3315,6 +3315,11 @@ export class Runner {
     // Persist the validated retry key so clients reconcile by exact identity even across restarts/chip rewrites.
     if (isClientMsgId(opts.clientMsgId)) provenance.clientMsgId = opts.clientMsgId;
     if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, provenance);
+    // H1: runner-side synchronous admission precondition for managed /compact sends (idle, exact sessionId, capability).
+    if (opts.compactGuard) {
+      const deny = this._checkCompactGuard(id, opts.compactGuard);
+      if (deny) return { queued: false, rejected: true, reason: deny.reason };
+    }
     // Persist the receipt in the very same event as the accepted input.
     if (opts.pilotReceipt) provenance.pilotReceipt = opts.pilotReceipt;
     let live = this.live.get(id);
@@ -3358,9 +3363,10 @@ export class Runner {
       restartGate: Boolean(this._restartGate && Date.now() < this._restartGate.until),
       interrupted: canInterrupt,
     } : null;
-    const finish = () => {
+    const finish = (inputSeq) => {
       const pos = this.queuePosition(id);
-      return preDelivery ? { ...pos, ...this._deliveryMeta(preDelivery, pos) } : pos;
+      const withSeq = Number.isSafeInteger(inputSeq) ? { ...pos, inputSeq } : pos;
+      return preDelivery ? { ...withSeq, ...this._deliveryMeta(preDelivery, pos) } : withSeq;
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
     if (canInterrupt) this.cancel(id);
@@ -3382,7 +3388,7 @@ export class Runner {
         this._reinsertOwner(queued); // move it ahead of non-owner jobs of its family
         this._pump(); // as an owner job it may now start over the cap
       }
-      return finish();
+      return finish(seq);
     }
 
     if (spec?.drainNotice) this.store.append(id, 'drain-notice', { text: spec.drainNotice });
@@ -3410,6 +3416,7 @@ export class Runner {
         ...this._turnJob(id, g, ownTurn),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only
+        ...(opts.compactGuard && i === mineAt ? { compactGuard: opts.compactGuard } : {}), // H1: re-verified on dequeue so stale queued /compact cannot cross session replacement
       };
       return job;
     });
@@ -3417,7 +3424,26 @@ export class Runner {
     if (live?.inflight > 0 && !behind) first.run(); // steering a running turn: it already holds its slot
     else this._admit(first);
     for (const job of rest) this._admit(job); // queued behind `first` (same agent): each waits for the turn before it to end
-    return finish();
+    return finish(seq);
+  }
+
+  _checkCompactGuard(id, guard) {
+    if (!guard || typeof guard !== 'object') return null;
+    const live = this.live.get(id);
+    const fold = this._fold(id);
+    const queued = this.queue.some((j) => j.id === id);
+    if (guard.requireIdle === true) {
+      const idle = Boolean(live?.handle) && live.inflight === 0 && !live.configStale && !queued && (live.status === 'idle' || live.status === 'ready');
+      if (!idle) return { reason: 'busy' };
+    }
+    const currentSid = live?.sessionId ?? fold?.sessionId ?? null;
+    if (typeof guard.expectedSessionId === 'string' && guard.expectedSessionId) {
+      if (!currentSid || currentSid !== guard.expectedSessionId) return { reason: 'session-changed' };
+    }
+    if (guard.requireCompactSupported === true) {
+      if (fold?.compactSupported !== true) return { reason: 'no-compact' };
+    }
+    return null;
   }
 
   // A steer-only send (idea-169: guard/nudge inputs): it joins the agent's OPEN turn or is dropped. It never starts, resumes,
@@ -3467,6 +3493,23 @@ export class Runner {
   // Starts (or resumes) the job's agent and delivers its text, marking an owner job that begins a fresh turn over the
   // family cap as an over-cap owner turn (tracked for the +OWNER_OVER_CAP budget).
   _deliverJob(job) {
+    if (job.compactGuard) {
+      // H1: stale queued /compact must never cross a session replacement, dead process, or withdrawn capability.
+      const live = this.live.get(job.id);
+      const fold = this._fold(job.id);
+      const sidOk = !job.compactGuard.expectedSessionId || (live?.sessionId && live.sessionId === job.compactGuard.expectedSessionId);
+      const capOk = job.compactGuard.requireCompactSupported !== true || fold?.compactSupported === true;
+      if (!live?.handle || live.configStale || !sidOk || !capOk) {
+        this._consumed(job);
+        this.store.append(job.id, 'compacting', {
+          active: false,
+          result: 'cancelled',
+          trigger: 'manual',
+          ...(job.compactGuard.expectedSessionId ? { sessionId: job.compactGuard.expectedSessionId } : {}),
+        });
+        return;
+      }
+    }
     const entry = this.live.get(job.id) ?? this._resume(job.id, job.spec, { yieldHolds: job.yieldHolds !== false, owner: job.owner === true });
     this._noteOverCap(job, entry);
     this._consumed(job); // idea-869: before the hand-off (a send that throws goes to _failJob, which drops them all the same)

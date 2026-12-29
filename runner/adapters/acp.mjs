@@ -735,6 +735,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let codexHasCompactCommand = false; // available_commands_update for this session includes { name: "compact" }
       let lastCompactSupported = false; // latest compactSupported published on session events (codex only)
       const pendingCodexCommandsBySession = new Map(); // M1: sessionId -> hasCompact buffered before sessionId is bound
+      function bindSessionId(sid) {
+        sessionId = sid;
+        if (codex && sid && pendingCodexCommandsBySession.has(sid)) {
+          codexHasCompactCommand = pendingCodexCommandsBySession.get(sid);
+        }
+        pendingCodexCommandsBySession.clear();
+      }
       let activeCompactionId = null; // correlated compactionId currently in_progress (codex)
       const MAX_COMPLETED_COMPACTION_IDS = 128; // M3: bounded per-session replay retention
       const completedCompactionIds = new Set(); // bounded FIFO of `${sessionId}:${compactionId}`
@@ -815,6 +822,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 break;
               }
               if (updSid !== sessionId) break;
+              // M1: latest same-session offer wins (including withdrawal); invalidate any cached offer.
+              pendingCodexCommandsBySession.delete(updSid);
               codexHasCompactCommand = hasCompact;
               publishCompactSupport();
               break;
@@ -1097,7 +1106,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               for (let attempt = 0; ; attempt++) {
                 try {
                   s = (await request(via, params)) ?? {};
-                  sessionId = resume;
+                  bindSessionId(resume);
                   break;
                 } catch (e) {
                   lifetime.signal.throwIfAborted();
@@ -1134,7 +1143,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
           rulesDecided = true;
         }
-        if (!s) { s = await request('session/new', sessionParams); sessionId = s.sessionId; }
+        if (!s) { s = await request('session/new', sessionParams); bindSessionId(s.sessionId); }
         // Model lists come either as `models` (opencode, agy: session/set_model) or as a `model` configOption
         // (codex-acp: session/set_config_option).
         const opt = (s.configOptions ?? []).find((o) => o.id === 'model' || o.category === 'model');
@@ -1298,10 +1307,6 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (grok && isExplicitLead && registryRow(`${GROK_SUB_PREFIX}${grokBuildModelId(activeModel)}`)?.status !== 'active') {
           throw new Error('Grok Lead requires an active Grok subscription model');
         }
-        if (codex && sessionId && pendingCodexCommandsBySession.has(sessionId)) {
-          codexHasCompactCommand = pendingCodexCommandsBySession.get(sessionId);
-        }
-        pendingCodexCommandsBySession.clear();
         sessionReady = true;
         lastOfferedEfforts = offeredEfforts();
         lastCompactSupported = codex ? Boolean(codexAgentSupportsCompact && codexHasCompactCommand) : false;

@@ -2214,6 +2214,7 @@ export class RunnerBackend {
     if (opts.senderId) body.senderId = opts.senderId;
     if (opts.redirectGuard) body.redirectGuard = opts.redirectGuard;
     if (opts.serverPing === true) body.serverPing = true;
+    if (opts.compactGuard && typeof opts.compactGuard === "object" && !Array.isArray(opts.compactGuard)) body.compactGuard = opts.compactGuard;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
       body.steerOnly = true;

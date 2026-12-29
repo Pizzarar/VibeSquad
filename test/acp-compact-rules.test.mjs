@@ -1582,3 +1582,119 @@ test("idea-4285 M3: bounded per-session replay retention still ignores stale com
   const compacted = runner.timeline(id).filter((e) => e.type === "compacted");
   assert.equal(compacted.length, 135, "replayed evicted and recent completed events must both be ignored");
 });
+
+test("idea-4285 M1 (r2): latest same-session command offer wins across setup and withdrawal invalidates cached offers", async () => {
+  const spawnImpl = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit("exit", null, "SIGTERM");
+    child.stdin.on("data", (d) => {
+      for (const l of String(d).split("\n").filter(Boolean)) {
+        const m = JSON.parse(l);
+        if (m.method === "initialize") {
+          child.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: { protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, agentCapabilities: {} },
+          }) + "\n");
+        } else if (m.method === "_codex/hooks/list") {
+          child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "not found" } }) + "\n");
+        } else if (m.method === "session/new") {
+          // Pre-bind offer advertising compact arrives in same chunk as session/new response (which triggers set_config_option).
+          const offer = JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "S-withdraw", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", input: null }] } },
+          });
+          const resp = JSON.stringify({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: {
+              sessionId: "S-withdraw",
+              configOptions: [{ id: "model", category: "model", currentValue: "other-model", options: [{ value: "other-model" }, { value: "gpt-6.2-sol" }] }],
+            },
+          });
+          child.stdout.write(offer + "\n" + resp + "\n");
+        } else if (m.method === "session/set_config_option") {
+          // Mid-setup withdrawal for the same session must override the earlier cached offer.
+          child.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "S-withdraw", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "review", input: null }] } },
+          }) + "\n");
+          child.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: { configOptions: [{ id: "model", category: "model", currentValue: "gpt-6.2-sol", options: [{ value: "gpt-6.2-sol" }] }] },
+          }) + "\n");
+        } else if (m.method === "session/prompt") {
+          child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }) + "\n");
+        }
+      }
+    });
+    return child;
+  };
+  const home = tmp();
+  const adapter = createAcpAdapter({ spawnImpl, provider: "codex", mcp: false, resolved: { file: "/bin/fake", args: [] } });
+  const runner = new Runner({ dir: path.join(home, "agents"), adapters: { codex: adapter } });
+  const id = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "hi" });
+  await settle();
+  const snap = toAgent(runner.status(id));
+  assert.equal(snap.sessionId, "S-withdraw");
+  assert.equal(snap.compactSupported, false, "mid-setup withdrawal must invalidate cached pre-bind offer");
+  assert.equal(canCompact(snap), false);
+});
+
+test("idea-4285 H1 (r2): runner-side compactGuard enforces idle/session/capability at admission and drops stale queued work across session replacement", async () => {
+  let holdResolve = null;
+  const { runner, prompts, getChild } = makeCodexHarness([
+    (c, m) => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }),
+    (c, m) => { holdResolve = () => c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }); },
+  ]);
+  const id = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "t1" });
+  await settle();
+  assert.equal(runner.status(id).compactSupported, true);
+
+  // Wrong expectedSessionId refused synchronously before logging input.
+  const beforeInputs = runner.timeline(id).filter((e) => e.type === "input").length;
+  const badSid = runner.send(id, "/compact", { serverPing: true, compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-stale" } });
+  assert.deepEqual(badSid, { queued: false, rejected: true, reason: "session-changed" });
+  assert.equal(runner.timeline(id).filter((e) => e.type === "input").length, beforeInputs);
+
+  // Busy turn refused synchronously before logging input.
+  runner.send(id, "long turn");
+  await settle(2);
+  const busyRes = runner.send(id, "/compact", { serverPing: true, compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-codex" } });
+  assert.deepEqual(busyRes, { queued: false, rejected: true, reason: "busy" });
+  assert.equal(runner.timeline(id).filter((e) => e.type === "input").length, beforeInputs + 1);
+  holdResolve?.();
+  await settle();
+
+  // Capability withdrawn -> refused synchronously before logging input.
+  upd(getChild(), { sessionUpdate: "available_commands_update", availableCommands: [] }, "S-codex");
+  await settle(2);
+  assert.equal(runner.status(id).compactSupported, false);
+  const noCapRes = runner.send(id, "/compact", { serverPing: true, compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-codex" } });
+  assert.deepEqual(noCapRes, { queued: false, rejected: true, reason: "no-compact" });
+
+  // Re-offer compact, then simulate a queued compact job crossing session replacement in _deliverJob.
+  upd(getChild(), { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", input: null }] }, "S-codex");
+  await settle(2);
+  assert.equal(runner.status(id).compactSupported, true);
+  const promptsBefore = prompts.length;
+  const liveEntry = runner.live.get(id);
+  liveEntry.sessionId = "S-replaced";
+  runner._deliverJob({
+    id,
+    family: "codex",
+    text: "/compact",
+    images: [],
+    compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-codex" },
+  });
+  await settle(2);
+  assert.equal(prompts.length, promptsBefore, "stale queued /compact must never be delivered after session replacement");
+  const cancelledEv = runner.timeline(id).filter((e) => e.type === "compacting" && e.result === "cancelled" && e.trigger === "manual");
+  assert.ok(cancelledEv.length >= 1, "dropped queued compact emits explicit manual cancelled compacting event");
+});

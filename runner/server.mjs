@@ -445,9 +445,17 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const serverPing = !isAgent && b.serverPing === true;
         let activeTurnBehavior = b.activeTurnBehavior;
         if (isAgent && activeTurnBehavior === 'interrupt' && !agentMay(caller, 'cancel', target)) activeTurnBehavior = 'steer';
+        const compactGuard = !isAgent && !b.steerOnly && b.compactGuard && typeof b.compactGuard === 'object' && !Array.isArray(b.compactGuard)
+          ? {
+              ...(b.compactGuard.requireIdle === true ? { requireIdle: true } : {}),
+              ...(b.compactGuard.requireCompactSupported === true ? { requireCompactSupported: true } : {}),
+              ...(typeof b.compactGuard.expectedSessionId === 'string' && b.compactGuard.expectedSessionId ? { expectedSessionId: b.compactGuard.expectedSessionId } : {}),
+            }
+          : null;
         // steerOnly (idea-169): join the open turn or drop ({ delivered: false, reason }); never starts a turn. Any caller may ask: it is strictly weaker.
         const send = pilotReceipt => runner.send(id, b.text, { images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
           ...(pilotReceipt ? { pilotReceipt } : {}), ...(b.steerOnly === true ? { steerOnly: true } : {}),
+          ...(compactGuard ? { compactGuard } : {}),
           ...(owner && b.steerOnly !== true ? { includeDeliveryMeta: true } : {}) });
         const ticket = !isAgent && !b.steerOnly && b.pilotDelivery;
         const pos = ticket ? await admitPilotInput({ ...ticket, baseHome: path.dirname(path.dirname(runner.store.dir)) }, ticket, id, receipt => {
