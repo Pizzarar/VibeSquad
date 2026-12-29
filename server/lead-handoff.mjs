@@ -86,11 +86,18 @@ function compactFailures(labels, cap, flagTokens) {
   const outcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
   if (!["failed", "timeout", "still-over"].includes(outcome)) return 0;
   if (latestCompactAttempt(labels, flagTokens).threshold !== cap) return 0;
-  return Number(labels[COMPACT_FAILURES_LABEL]) === COMPACT_RETRY_LIMIT + 1 ? COMPACT_RETRY_LIMIT + 1 : 1;
+  const count = Number(labels[COMPACT_FAILURES_LABEL]);
+  return Number.isInteger(count) && count > 0 && count <= COMPACT_RETRY_LIMIT + 1 ? count : 1;
 }
 
-function nextCompactFailure(labels, cap, flagTokens) {
-  return String(Math.min(COMPACT_RETRY_LIMIT + 1, compactFailures(labels, cap, flagTokens) + 1));
+function nextCompactFailure(labels, cap, flagTokens, now) {
+  const failures = compactFailures(labels, cap, flagTokens);
+  // Provider-native events can arrive during cooldown. They cannot spend
+  // the retry until the same interval as an explicit attempt has elapsed.
+  if (failures && now - latestCompactAttempt(labels, flagTokens).ms <= COMPACT_RETRY_COOLDOWN_MS) {
+    return String(failures);
+  }
+  return String(Math.min(COMPACT_RETRY_LIMIT + 1, failures + 1));
 }
 
 function resetCompactFailures(labels) {
@@ -3888,9 +3895,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }).catch(e => console.warn(`[vibesquad] compact status ${lead.id}: ${e?.message ?? e}`));
       if (applied) labels = { ...labels, [COMPACT_STATUS_LABEL]: status };
     };
-    if (canTryCompact && labels[COMPACT_STATUS_LABEL] && (!pilotLane || used < autoHandoffTokens ||
-        (compactSupported && labels[COMPACT_STATUS_LABEL] === "compact-unsupported"))) {
-      await setCompactStatus("");
+    if (canTryCompact && labels[COMPACT_STATUS_LABEL]) {
+      const currentCap = used >= autoHandoffTokens ? autoHandoffTokens : flagTokens;
+      const stillHeld = labels[COMPACT_STATUS_LABEL] === "compact-unsupported"
+        ? !compactSupported && used >= autoHandoffTokens
+        : compactSupported && used >= flagTokens && compactFailures(labels, currentCap, flagTokens) > COMPACT_RETRY_LIMIT;
+      if (!pilotLane || !stillHeld) await setCompactStatus("");
     }
     if (pilotLane && canTryCompact && !handoffUnderway()) {
       const pendingCompactCount = Number(labels[COMPACT_COUNT_LABEL]) || 0;
@@ -3945,7 +3955,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (compactPending.has(lead.id) || autoCompactPending.has(lead.id)) {
           return { stage: "compact-deferred", triggered: false, usedTokens: used };
         }
-        const failureCount = nextCompactFailure(labels, plan.cap, flagTokens);
+        const failureCount = nextCompactFailure(labels, plan.cap, flagTokens, nowMs());
         const attemptIso = new Date(nowMs()).toISOString();
         const attemptAt = formatCompactAttempt(attemptIso, plan.cap);
         const res = await deps
@@ -4265,6 +4275,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
+    // A lower-threshold hold remains visible until recovery or the next crossing.
+    if (pilotLane && compactSupported && used >= flagTokens && canTryCompact &&
+        compactFailures(labels, flagTokens, flagTokens) > COMPACT_RETRY_LIMIT) {
+      await setCompactStatus("compact-exhausted");
+      return { stage: "compact-exhausted", triggered: false, usedTokens: used };
+    }
     // Hub80: no ~150k wrap-up nudge is sent to leads on any provider.
     return { stage: "none", triggered: false, usedTokens: used };
   }
@@ -4299,7 +4315,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const reason = error ? `auto-${String(error).replace(/\s+/g, "_").slice(0, 40)}` : "auto-failed";
       const patch = {
         [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(new Date(nowMs()).toISOString(), cap),
-        [COMPACT_FAILURES_LABEL]: nextCompactFailure(labels, cap, flagTokens),
+        [COMPACT_FAILURES_LABEL]: nextCompactFailure(labels, cap, flagTokens, nowMs()),
         [COMPACT_OUTCOME_LABEL]: "failed",
       };
       labels = { ...labels, ...patch };
@@ -4325,7 +4341,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const patch = {
       [COMPACTED_AT]: nowIso,
       [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(nowIso, cap),
-      ...(outcome === "still-over" ? { [COMPACT_FAILURES_LABEL]: nextCompactFailure(labels, cap, flagTokens) } : resetCompactFailures(labels)),
+      ...(outcome === "still-over" ? { [COMPACT_FAILURES_LABEL]: nextCompactFailure(labels, cap, flagTokens, nowMs()) } : resetCompactFailures(labels)),
       [COMPACT_STAGE_LABEL]: String(cap),
       [COMPACT_COUNT_LABEL]: String(nextCount),
       [COMPACT_OUTCOME_LABEL]: outcome,

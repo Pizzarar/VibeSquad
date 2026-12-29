@@ -788,6 +788,42 @@ for (const oneChat of [false, true]) {
   }
 }
 
+test("N1 retry: native failures inside cooldown cannot spend the Classic retry", async (t) => {
+  const { r, w } = setup("fail");
+  t.after(() => w.stop());
+  writeCurrentPacket();
+  const a = { ...lead("rn-native"), lastUsage: { contextWindowUsedTokens: 260_000 } };
+  r.agents.set(a.id, a);
+  for (const seq of [1, 2]) {
+    await w.coordinator.recordAutoCompact({ ...a }, { before: 260_000, failed: true, seq });
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
+    assert.equal(r.created.length, 0);
+  }
+  expireCooldown(a);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "auto-250");
+  assert.equal(compacts(r).length, 1);
+  assert.equal(r.created.length, 1);
+});
+
+test("N1 retry: One Chat shows exhaustion at 150k and gives 250k a fresh budget", async (t) => {
+  const { r, w } = setupOneChat("fail");
+  t.after(() => w.stop());
+  const a = { ...lead("rn-threshold"), lastUsage: { contextWindowUsedTokens: FLAG + 100 } };
+  r.agents.set(a.id, a);
+  await w.evaluate({ ...a });
+  expireCooldown(a, FLAG);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "compact-exhausted");
+  assert.equal(a.labels["vs.compact-status"], "compact-exhausted");
+  expireCooldown(a, FLAG);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "compact-exhausted");
+  assert.equal(compacts(r).length, 2);
+  a.lastUsage = { contextWindowUsedTokens: 260_000 };
+  assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
+  assert.equal(a.labels["vs.compact-status"], "");
+  assert.equal(compacts(r).length, 3);
+  assert.equal(r.created.length, 0);
+});
+
 test("N1 retry: success and re-arm reset the failure budget", async (t) => {
   const { r, w } = setupOneChat("fail");
   t.after(() => w.stop());
