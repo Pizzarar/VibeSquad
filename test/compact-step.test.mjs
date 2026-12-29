@@ -1141,7 +1141,10 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     const res = await s.c.run(a, { focus: "keep plan", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
     assert.equal(res.outcome, "failed", label);
     assert.equal(res.reason, "unmeasured", label);
-    assert.equal(res.uncounted, true, label);
+    assert.equal(res.uncounted, undefined, `${label}: managed unmeasured failure stays counted for coordinator retry/cooldown`);
+    assert.equal(res.labelOwnership, "owned", label);
+    assert.ok(res.attemptPin?.ifLabels?.[COMPACT_ATTEMPT_ID_LABEL]?.[0], `${label}: owned failure supplies attemptPin`);
+    assert.equal(s.labelWrites.length, 1, `${label}: must not roll back before returning owned failure`);
   }
 
   // Explicit manual compacting(active:false, result:"failed"|"cancelled") fails closed promptly without waiting for timeoutMs.
@@ -1162,20 +1165,27 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     const elapsed = Date.now() - t0;
     assert.equal(res.outcome, "failed", result);
     assert.equal(res.reason, "compact-failed", result);
-    assert.equal(res.uncounted, true, result);
+    assert.equal(res.uncounted, undefined, `${result}: managed compact-failed stays counted owned + pin`);
+    assert.equal(res.labelOwnership, "owned", result);
+    assert.ok(res.attemptPin?.ifLabels?.[COMPACT_ATTEMPT_ID_LABEL]?.[0], `${result}: supplies attemptPin`);
+    assert.equal(s.labelWrites.length, 1, `${result}: must not roll back before returning owned failure`);
     assert.ok(elapsed < 150, `${result}: expected prompt failure, got ${elapsed}ms`);
   }
 
-  // H1 (r2): runner-side precondition rejection rolls back labels and skips cleanly.
+  // H1 (r2): runner-side precondition rejection performs full atomic rollback of every stamped key and returns rolled-back (no pin).
   for (const [rejectReason, expectedReason] of [["busy", "busy"], ["session-changed", "no-compact"], ["no-compact", "no-compact"]]) {
     const a = { ...K(`rn-codex-reject-${rejectReason}`), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
     const s = scripted(a, {
       onSend: () => ({ ok: true, queued: false, rejected: true, reason: rejectReason }),
       fresh: () => ({ status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }),
     });
-    const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1", "vs.compact-attempt-at": "2026-12-29T02:00:00.000Z" } });
     assert.deepEqual(res, { outcome: "skipped", reason: expectedReason, labelOwnership: "rolled-back" }, rejectReason);
-    assert.equal(a.labels[COMPACTED_AT_LABEL], "", `${rejectReason}: stamped label must be rolled back`);
+    assert.equal(a.labels[COMPACTED_AT_LABEL], "", `${rejectReason}: compacted-at restored to absence`);
+    assert.equal(a.labels[COMPACT_ATTEMPT_ID_LABEL], "", `${rejectReason}: unique attempt-id restored to absence`);
+    assert.equal(a.labels["vs.compact-stage"], "", `${rejectReason}: stage restored to absence`);
+    assert.equal(a.labels["vs.compact-count"], "", `${rejectReason}: count restored to absence`);
+    assert.equal(a.labels["vs.compact-attempt-at"], "", `${rejectReason}: attempt-at restored to absence`);
   }
 
   // H2 (r2): valid manual boundary arriving before queued turn_started settles via authoritative inputSeq + compactInputSeq correlation.
@@ -1226,7 +1236,9 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
     assert.equal(res.outcome, "failed");
     assert.equal(res.reason, "unmeasured");
-    assert.equal(res.uncounted, true);
+    assert.equal(res.uncounted, undefined);
+    assert.equal(res.labelOwnership, "owned");
+    assert.ok(res.attemptPin?.ifLabels?.[COMPACT_ATTEMPT_ID_LABEL]?.[0]);
   }
 
   // H3 (r2): later turn's or later auto-compaction's meter cannot satisfy an unmeasured /compact attempt.
@@ -1267,7 +1279,9 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
     assert.equal(res.outcome, "failed", label);
     assert.equal(res.reason, "unmeasured", label);
-    assert.equal(res.uncounted, true, label);
+    assert.equal(res.uncounted, undefined, label);
+    assert.equal(res.labelOwnership, "owned", label);
+    assert.ok(res.attemptPin?.ifLabels?.[COMPACT_ATTEMPT_ID_LABEL]?.[0], label);
   }
 
   // H2 (r3): delayed earlier turn_ended (seq <= inputSeq) cannot abort a queued /compact attempt.
@@ -1397,7 +1411,8 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     assert.equal(sends, 0, `${caseName}: stale plan must not dispatch /compact`);
   }
 
-  // H1 (r5): queue cancellation (failNotCounted) uses attempt-owned CAS rollback so it never overwrites newer attempt labels.
+  // H1 (r5) + Bug1133: completed/cancelled dispatched attempt stays counted owned + attemptPin (no rollback write in compactor),
+  // so newer attempt labels cannot be overwritten by compactor OR by a consumer CAS using res.attemptPin.
   {
     const a = {
       ...K("rn-codex-h1-cancel-cas"),
@@ -1424,6 +1439,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
         // Newer attempt overwrites labels before queued cancellation arrives.
         a.labels["vs.compact-count"] = "5";
         a.labels[COMPACTED_AT_LABEL] = "2026-12-29T02:59:59.000Z";
+        a.labels[COMPACT_ATTEMPT_ID_LABEL] = "newer-attempt-id";
         setTimeout(() => {
           for (const l of listeners) l({ agentId: a.id, kind: "timeline", type: "compacting", active: false, result: "cancelled", trigger: "manual", sessionId: "S1", seq: 10, compactInputSeq: 9 });
         }, 10);
@@ -1434,10 +1450,15 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     const res = await c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" } });
     assert.equal(res.outcome, "failed");
     assert.equal(res.reason, "compact-failed");
-    assert.equal(res.uncounted, undefined, "rejected CAS rollback must not report uncounted");
-    assert.equal(casCount, 2, "initial stamp + CAS rollback attempted");
-    assert.equal(a.labels["vs.compact-count"], "5", "queue cancellation rollback must never overwrite newer count");
-    assert.equal(a.labels[COMPACTED_AT_LABEL], "2026-12-29T02:59:59.000Z", "queue cancellation rollback must never overwrite newer compacted-at");
+    assert.equal(res.uncounted, undefined, "counted failure must not report uncounted");
+    assert.equal(res.labelOwnership, "owned");
+    assert.ok(res.attemptPin?.ifLabels?.[COMPACT_ATTEMPT_ID_LABEL]?.[0]);
+    assert.equal(casCount, 1, "compactor must not roll back before returning owned failure");
+    // Consumer CAS with res.attemptPin rejects cleanly because newer attempt took ownership.
+    const consumerCas = await runner.updateLabelsIf(a.id, { labels: { "vs.compact-stage": "" }, ...res.attemptPin });
+    assert.deepEqual(consumerCas, { applied: false });
+    assert.equal(a.labels["vs.compact-count"], "5", "newer count remains intact");
+    assert.equal(a.labels[COMPACTED_AT_LABEL], "2026-12-29T02:59:59.000Z", "newer compacted-at remains intact");
   }
 
   // M2 (r5): summary and spend are bound strictly to this managed attempt; never borrow later unrelated turn/compaction summary or spend.
@@ -1515,8 +1536,41 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       assert.deepEqual(await sAlready.c.run(alreadyAgent, { focus: "x", cap: 150_000, armed: false }), { outcome: "skipped", reason: "already-compacted", labelOwnership: "none" });
     }
 
-    // 3. Anti-ABA: two attempts with identical timestamp/stage/count get distinct vs.compact-attempt-id;
-    // rollback of attempt 1 after attempt 2 replaces it with identical timestamp/stage/count misses CAS -> labelOwnership: "lost".
+    // 3. Full rollback on pre-execution send throw restores EVERY stamped key (stage, count, attempt-at, compacted-at, attempt-id)
+    // back to exact prior values (absent -> ""), with labelOwnership: "rolled-back", uncounted: true, and NO attemptPin.
+    {
+      const a = {
+        ...K("rn-codex-full-rb-send"),
+        provider: "codex",
+        sessionId: "S1",
+        compactSupported: true,
+        usedTokens: 220_000,
+        labels: { role: "lead", team: "t1", lane: "l1", "vs.compact-count": "1", [COMPACTED_AT_LABEL]: "2026-12-29T01:00:00.000Z" },
+      };
+      const s = scripted(a, {
+        onSend: () => { throw new Error("send down"); },
+        fresh: () => ({ status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, labels: { ...a.labels } }),
+      });
+      const res = await s.c.run(a, {
+        focus: "keep",
+        cap: 150_000,
+        armed: true,
+        labels: { "vs.compact-stage": "150000", "vs.compact-count": "2", "vs.compact-attempt-at": "2026-12-29T02:00:00.000Z" },
+      });
+      assert.equal(res.outcome, "failed");
+      assert.equal(res.reason, "send");
+      assert.equal(res.uncounted, true);
+      assert.equal(res.labelOwnership, "rolled-back");
+      assert.equal(res.attemptPin, undefined, "rolled-back must not repin restored previous labels");
+      assert.equal(a.labels["vs.compact-stage"], "", "absent stage restored to ''");
+      assert.equal(a.labels["vs.compact-attempt-at"], "", "absent attempt-at restored to ''");
+      assert.equal(a.labels[COMPACT_ATTEMPT_ID_LABEL], "", "absent unique attempt-id restored to ''");
+      assert.equal(a.labels["vs.compact-count"], "1", "prior count restored");
+      assert.equal(a.labels[COMPACTED_AT_LABEL], "2026-12-29T01:00:00.000Z", "prior compacted-at restored");
+    }
+
+    // 4. Anti-ABA: two attempts with identical timestamp/stage/count get distinct vs.compact-attempt-id;
+    // pre-execution rollback of attempt 1 after attempt 2 replaces it with identical timestamp/stage/count misses CAS -> labelOwnership: "lost".
     {
       const sameTs = "2026-12-29T02:00:00.000Z";
       const a = {
@@ -1529,9 +1583,8 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
         labels: { role: "lead", team: "t1", lane: "l1" },
       };
       const seenIf = [];
-      const listeners = new Set();
       const runner = {
-        subscribeEvents: (l) => { listeners.add(l); return () => listeners.delete(l); },
+        subscribeEvents: () => () => {},
         async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
         async updateLabelsIf(_id, op) {
           seenIf.push(op.ifLabels);
@@ -1550,10 +1603,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
             [COMPACTED_AT_LABEL]: sameTs,
             [COMPACT_ATTEMPT_ID_LABEL]: "newer-attempt-uuid",
           };
-          setTimeout(() => {
-            for (const l of listeners) l({ agentId: a.id, kind: "timeline", type: "compacting", active: false, result: "failed", trigger: "manual", sessionId: "S1", seq: 10, compactInputSeq: 9 });
-          }, 10);
-          return { ok: true, queued: false, inputSeq: 9 };
+          throw new Error("send failed after ABA replacement");
         },
       };
       const c = createCompactor({ runner, timeoutMs: 200, settleMs: 20 });
@@ -1564,6 +1614,8 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
         labels: { "vs.compact-stage": "150000", "vs.compact-count": "1", "vs.compact-attempt-at": sameTs },
       });
       assert.equal(res.outcome, "failed");
+      assert.equal(res.reason, "send");
+      assert.equal(res.uncounted, undefined);
       assert.equal(res.labelOwnership, "lost", "ABA replacement with identical timestamp/stage/count must fail CAS rollback -> lost");
       assert.equal(res.attemptPin, undefined);
       assert.equal(a.labels[COMPACT_ATTEMPT_ID_LABEL], "newer-attempt-uuid", "newer attempt ownership must remain intact");
@@ -1573,7 +1625,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       assert.ok(seenIf[1][COMPACT_ATTEMPT_ID_LABEL]?.[0] && seenIf[1][COMPACT_ATTEMPT_ID_LABEL][0] !== "newer-attempt-uuid");
     }
 
-    // 4. Rollback error (updateLabelsIf throws on rollback) -> labelOwnership: "lost" (distinct from "rolled-back").
+    // 5. Rollback error (updateLabelsIf throws on rollback) -> labelOwnership: "lost" (distinct from "rolled-back").
     {
       let calls = 0;
       const a = { ...K("rn-codex-rb-err"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, labels: { role: "brainstorm", team: "t1", lane: "l1" } };

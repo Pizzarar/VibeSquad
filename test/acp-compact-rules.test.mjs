@@ -1849,13 +1849,15 @@ test("idea-4285 H2+H3+cancel (r3): real Runner + ACP + reduceTurn + createCompac
   await settle();
   assert.ok(prompts.some((p) => p.includes("ordinary follow-up queued during compact")), "queued ordinary input runs on next turn");
 
-  // Normal cancellation on real Runner + ACP + compactor fails closed promptly and uncounted.
+  // Normal cancellation on real Runner + ACP + compactor fails closed promptly as counted owned + attemptPin.
   const snap2 = toAgent(runner.status(id));
   assert.equal(snap2.tokenUsage?.contextWindowUsedTokens, 210_000);
   const res2 = await compactor.run(snap2, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" } });
   assert.equal(res2.outcome, "failed");
   assert.equal(res2.reason, "compact-failed");
-  assert.equal(res2.uncounted, true);
+  assert.equal(res2.uncounted, undefined);
+  assert.equal(res2.labelOwnership, "owned");
+  assert.ok(res2.attemptPin?.ifLabels?.["vs.compact-attempt-id"]?.[0]);
 });
 
 test("idea-4285 H1 (r4): guarded queued /compact rejected at delivery consumes exact input, restores idle when empty, preserves ordinary queued work, and allows new /compact after reoffer", async () => {

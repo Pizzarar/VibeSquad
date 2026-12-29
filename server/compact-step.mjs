@@ -673,36 +673,43 @@ export function createCompactor({
         return false;
       }
     };
-    // idea-2912: an armed attempt that never compacted (send failed, no boundary, the turn failed, or a boundary with no measure
-    // and no meter drop: agy's quota notice ends the /compact turn and the adapter still synthesizes `compacted`) is not counted.
-    // vs.compacted-at and vs.compact-count go back to what they read before this run, so the life cap and the compacted stamp
-    // only count real compactions. vs.compact-stage stays: the crossing tracker's loop guard (that crossing is not retried).
-    // Unarmed runs keep the stamp: there it IS the once-per-life loop guard.
+    // Full atomic rollback of every key stamped in writtenLabels (absent prior keys restore "").
+    const fullRollback = () => {
+      const rb = {};
+      for (const k of Object.keys(writtenLabels)) rb[k] = replacedValues[k] ?? "";
+      return rb;
+    };
+    // idea-2912: for legacy non-managed providers, an armed attempt that never compacted rolls back compacted-at + count.
+    // For managed runtime providers (runtimeCap), genuine completed/in-flight failures (compact-failed, turn-failed,
+    // no-boundary, unmeasured, timeout, hard-cap) stay counted with labelOwnership: "owned" + attemptPin so coordinators
+    // drive retry/cooldown via CAS without partial rollback leaving stage/attempt-at stuck. Only pre-execution failures
+    // (send throw, runner rejection) perform a full atomic rollback of every stamped key -> "rolled-back" | "lost".
     const failNotCounted = async (reason, extra = {}) => {
       if (!armed) return finish("failed", { reason, ...extra });
+      if (runtimeCap) {
+        if (reason !== "send") {
+          return finish("failed", { reason, ...extra, labelOwnership: "owned" });
+        }
+        const rollback = fullRollback();
+        const rolledBack = await casRollback(rollback);
+        return finish("failed", {
+          reason,
+          ...extra,
+          ...(rolledBack ? { uncounted: true, rollback } : {}),
+          labelOwnership: rolledBack ? "rolled-back" : "lost",
+        });
+      }
       const n = Number(patch?.[COMPACT_COUNT_LABEL]);
       const rollback = {
         [COMPACTED_AT_LABEL]: replacedValues[COMPACTED_AT_LABEL] ?? String(labels[COMPACTED_AT_LABEL] ?? ""),
         ...(Number.isFinite(n) && n > 0
           ? { [COMPACT_COUNT_LABEL]: Object.hasOwn(replacedValues, COMPACT_COUNT_LABEL) ? replacedValues[COMPACT_COUNT_LABEL] : (n > 1 ? String(n - 1) : "") }
           : {}),
-        ...(runtimeCap ? { [COMPACT_ATTEMPT_ID_LABEL]: replacedValues[COMPACT_ATTEMPT_ID_LABEL] ?? "" } : {}),
       };
-      // H1: for managed runtime attempts, use attempt-owned CAS rollback so queue cancellation or failure
-      // can never overwrite a newer attempt's labels.
       let rolledBack = true;
-      if (runtimeCap) {
-        rolledBack = await casRollback(rollback);
-      } else {
-        try { rolledBack = (await writeLabels(rollback)).applied; } catch { rolledBack = false; }
-      }
+      try { rolledBack = (await writeLabels(rollback)).applied; } catch { rolledBack = false; }
       // A rollback that did not land leaves the attempt counted (fails safe: one life-cap slot, never a retry loop).
-      return finish("failed", {
-        reason,
-        ...extra,
-        ...(rolledBack ? { uncounted: true, rollback } : {}),
-        ...(runtimeCap ? { labelOwnership: rolledBack ? "rolled-back" : "lost" } : {}),
-      });
+      return finish("failed", { reason, ...extra, ...(rolledBack ? { uncounted: true, rollback } : {}) });
     };
 
     const dispatch = { seq: preDispatchSeq, inputSeq: null };
@@ -735,10 +742,9 @@ export function createCompactor({
       }
       if (sent?.rejected === true) {
         // H1 + M1: runner-side admission precondition failed (busy, role-changed, session changed, or capability withdrawn).
-        // Restore only the exact values this attempt replaced via CAS pin if still the attempt owner.
+        // Restore every stamped key atomically under exact CAS if still the attempt owner.
         tried.delete(id);
-        const rollback = {};
-        for (const k of Object.keys(writtenLabels)) rollback[k] = replacedValues[k] ?? "";
+        const rollback = fullRollback();
         const rolledBack = await casRollback(rollback);
         const skipReason = sent.reason === "busy" ? "busy" : sent.reason === "role-changed" ? "role-changed" : "no-compact";
         return { outcome: "skipped", reason: skipReason, ...(runtimeCap ? { labelOwnership: rolledBack ? "rolled-back" : "lost" } : {}) };
