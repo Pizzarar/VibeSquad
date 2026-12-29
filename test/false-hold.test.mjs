@@ -117,16 +117,10 @@ test("Hub80: no 150k nudge on any provider; failed compaction retries on a later
       assert.deepEqual(sent, [], provider);
     }
 
-    // 250k prompt goes out at most once (idle with no packet after compaction fails)
+    // 250k prompt goes out at most once (idle with no packet after compaction fails or is unavailable)
     lead.status = "idle";
     const p1 = await coord.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 100 });
     const p2 = await coord.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 200 });
-    if (provider === "codex" || provider === "grok") {
-      assert.equal(p1.stage, "compact-pending", provider);
-      assert.equal(p2.stage, "compact-pending", provider);
-      assert.deepEqual(sent, [], "unsupported compaction is not a failed attempt");
-      continue;
-    }
     assert.equal(p1.stage, "prompt-250", provider);
     assert.equal(p1.triggered, true, provider);
     assert.equal(p2.triggered, false, provider);

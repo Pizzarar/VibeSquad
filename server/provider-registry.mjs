@@ -930,6 +930,17 @@ export const PROVIDERS = deepFreeze(Object.fromEntries(
   Object.entries(providerEntries).map(([id, provider]) => [id, { ...provider, id }]),
 ));
 
+export function compactProvider(agent, registry = PROVIDERS) {
+  const id = String(agent?.provider ?? "").toLowerCase();
+  return (Object.hasOwn(registry, id) ? registry[id].compact : undefined)
+    ?? Object.values(registry).find(p => p.compact?.aliases?.includes(id))?.compact;
+}
+
+/** True when the agent's provider has a working /compact. */
+export function canCompact(agent, registry = PROVIDERS) {
+  return !!compactProvider(agent, registry);
+}
+
 /**
  * Route families that are a pool, not a provider id (R10): a runner provider serving another family's models under its
  * own cap key. `runner` = the provider that runs it, `family` = its model family, `direct` = the provider route it sits

@@ -5,9 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { PROVIDERS } from "../server/provider-registry.mjs";
 import { startTokenWatcher } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
-import { createCompactor, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
+import { canCompact, createCompactor, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
 import {
   COMPACT_COUNT_LABEL,
   COMPACT_LIFE_CAP,
@@ -633,6 +634,43 @@ test("buddy: no life-cap restart even after server restart below 250k", async ()
 function setupOneChat(mode = "ok", extra = {}) {
   return setup(mode, { ...extra, oneChat: true });
 }
+
+const noCompactProvider = Object.keys(PROVIDERS).find(id => !canCompact({ provider: id }));
+
+test("N1 amendment: idle 260k lead without compact capability hands off immediately", async (t) => {
+  const { r, w } = setupOneChat();
+  t.after(() => w.stop());
+  assert.ok(noCompactProvider);
+  const a = { ...lead("rn-no-compact"), provider: noCompactProvider, lastUsage: { contextWindowUsedTokens: 260_000 } };
+  assert.equal(canCompact(a), false);
+  r.agents.set(a.id, a);
+  const { result } = await w.evaluate({ ...a });
+  assert.equal(result.stage, "auto-250");
+  assert.equal(compacts(r).length, 0);
+  assert.equal(r.created.length, 1);
+  assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
+});
+
+test("N1 amendment: same 260k lead stays in place until provider loses compact capability", async (t) => {
+  const { r, w } = setupOneChat();
+  t.after(() => w.stop());
+  const a = lead("rn-capability");
+  r.agents.set(a.id, a);
+  const evaluate = () => {
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    return w.evaluate({ ...a });
+  };
+  assert.equal(canCompact(a), true);
+  assert.equal((await evaluate()).result.stage, "compact");
+  assert.equal((await evaluate()).result.stage, "compact-pending");
+  assert.equal(compacts(r).length, 1);
+  assert.equal(r.created.length, 0);
+  a.provider = noCompactProvider;
+  assert.equal(canCompact(a), false);
+  assert.equal((await evaluate()).result.stage, "auto-250");
+  assert.equal(compacts(r).length, 1);
+  assert.equal(r.created.length, 1);
+});
 
 test("N1 amendment: idle jump to 260k during a running evaluation compacts the same lead", async (t) => {
   const { r, w } = setupOneChat();

@@ -55,7 +55,7 @@ import { roleSpawnConfig } from "./spawn-route.mjs";
 import { createDispatchSlots } from "./dispatch-slots.mjs";
 import { FAILOVER_FROM_LABEL, availableSpawnModel, effectiveModelMode, defaultCoordinatorProfile, customCoordinatorProfiles, isModelCapUsage, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
-import { PROVIDERS, capBlocksModel, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
+import { PROVIDERS, canCompact, capBlocksModel, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
@@ -3485,9 +3485,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
       hardCapWaitSince.delete(lead.id);
     }
 
-    // Healthy leads compact in place at both soft thresholds, with no life cap.
+    // Healthy leads with adapter support compact in place at both soft thresholds.
     // Busy waits for idle. The crossing tracker handles re-arm and cooldown.
-    // A skipped attempt (including an unsupported provider) is not a failure.
+    // Providers without that capability retain the 250k handoff.
     // Never start compaction during a handoff or at the raw hard cap.
     // A self handoff through ANY coordinator (MCP handoff_lead / vs handoff use the HTTP route's) shows in the shared slot maps
     // (key as in triggerSelfHandoff) until the old lead is retired.
@@ -4099,15 +4099,16 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    // A stale pre-compact reading can persist past idle. Only an actual
-    // failure unlocks Stage 3 for a healthy lead, even during retry cooldown.
+    // A stale pre-compact reading can persist past idle. Check the current
+    // adapter even when cooldown or a saved crossing skipped compactStep.
+    const compactSupported = canCompact(lead);
     const compactOutcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
     const compactFailed = compactOutcome === "failed" || compactOutcome === "timeout" || compactOutcome === "still-over";
     if (used >= flagTokens && !handoffUnderway() && canTryCompact) {
       const compactState = compactCrossing.state(lead, [flagTokens, autoHandoffTokens]);
       const status = String(lead.status ?? "").trim().toLowerCase();
       const midTurn = status === "running" || status === "starting" || status === "initializing" || status === "queued";
-      if (compactState.stage > 0 && !compactFailed && midTurn) {
+      if (compactSupported && compactState.stage > 0 && !compactFailed && midTurn) {
         return { stage: "compact-deferred", triggered: false, usedTokens: used };
       }
     }
@@ -4124,7 +4125,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       if (blocked) return blocked;
       // A stale predecessor (stuck initializing/queued, or silent too long) can't be steered: hand it off now.
       const stalePred = isStalePredecessor(lead);
-      if (!stalePred && !isDeadForCompact(lead) && !compactFailed) {
+      if (compactSupported && !stalePred && !isDeadForCompact(lead) && !compactFailed) {
         return { stage: "compact-pending", triggered: false, usedTokens: used };
       }
       const isRunning = lead.status === "running";
