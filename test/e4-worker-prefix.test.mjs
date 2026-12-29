@@ -17,7 +17,7 @@ const render = (profile, crunch, studio, arm) => {
   return composeSpawnPromptParts(prefix, notes, "Unit brief", "Git snapshot").join("\n\n");
 };
 
-test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clauses + idea-3050 Tier A Pre-check rule + lead/Buddy recipe index + vs:conference lead rule", (t) => {
+test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clauses + idea-3050 Tier A Pre-check rule + lead/Buddy recipe index + vs:conference lead rule + One Chat lead context note", (t) => {
   const hash = createHash("sha256");
   let count = 0;
   for (const profile of DEFAULT_PACK_PROFILES) {
@@ -33,7 +33,7 @@ test("full prompt matrix matches origin/master 1e62ef14 + R0 line + process clau
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "ea89859ef9dda167fff880ab3cac3d13bb60b690757fbb0f86f631b0fb5b9af2"); // idea-3095 seat-label hint (2af37454) + shorter floor-doing spawn rule (452b73b3), merged in batch 28; before: 3e670dbc (origin/master f9b2afaa9)
+  assert.equal(hash.digest("hex"), "759c01bfd987d511aabcbb3a17f40bcd86a9f1f64df87e6faa688eac4f29496e"); // One Chat leadContextNote() guidance (74ba89f01, idea-3937 N1-amend); before: ea89859e (upstream 8a9e9bddb, idea-3095 + floor-doing)
 });
 
 const eligible = {
