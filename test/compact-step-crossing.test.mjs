@@ -635,6 +635,33 @@ function setupOneChat(mode = "ok", extra = {}) {
   return setup(mode, { ...extra, oneChat: true });
 }
 
+// Independent of the unsupported-provider policy. A repeated pre-compact
+// reading at idle must never rotate an otherwise healthy lead.
+for (const [status, scenario] of [["idle", "ordinary no-rotation"], ["running", "busy then cooling"]]) {
+  test(`N1 amendment: 260k ${scenario}`, async (t) => {
+    const { r, w } = setupOneChat();
+    t.after(() => w.stop());
+    const a = { ...lead(`rn-healthy-${status}`), status };
+    r.agents.set(a.id, a);
+    const evaluate = () => {
+      a.lastUsage = { contextWindowUsedTokens: 260_000 };
+      return w.evaluate({ ...a });
+    };
+    if (status === "running") {
+      assert.equal((await evaluate()).result.stage, "compact-deferred");
+      assert.equal(compacts(r).length, 0);
+      assert.equal(r.created.length, 0);
+      a.status = "idle";
+    }
+    assert.equal((await evaluate()).result.stage, "compact");
+    assert.equal(a.labels[COMPACT_OUTCOME_LABEL], "ok");
+    assert.equal((await evaluate()).result.stage, "compact-pending");
+    assert.deepEqual(compacts(r).map(prompt => prompt.id), [a.id]);
+    assert.equal(r.created.length, 0);
+    assert.equal(texts(r).includes("packet"), false);
+  });
+}
+
 const noCompactProvider = Object.keys(PROVIDERS).find(id => !canCompact({ provider: id }));
 
 test("N1 amendment: idle 260k lead without compact capability hands off immediately", async (t) => {
