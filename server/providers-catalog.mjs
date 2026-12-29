@@ -408,7 +408,7 @@ const logLineFiles = new Map(); // path -> { size, mtimeMs, offset, head, recs: 
 const archiveIndex = new Map(); // homeDir -> { mtimeMs, names, folded }
 let archiveScans = 0; // listings built (readdir of agents-archive)
 let archiveFolds = 0; // per-file stat passes over the archive
-export const clearUsageCache = () => { usageFiles.clear(); logLineFiles.clear(); usageResults.clear(); archiveIndex.clear(); squadReposCache = null; repoHeadCheck.clear(); routeRepoCache.clear(); };
+export const clearUsageCache = () => { usageFiles.clear(); logLineFiles.clear(); usageResults.clear(); archiveIndex.clear(); squadReposCache = null; repoHeadCheck.clear(); routeRepoCache.clear(); reviewerGitEvidence.clear(); };
 let usageReadBytes = 0;
 export const usageStats = () => ({ files: usageFiles.size, logFiles: logLineFiles.size, readBytes: usageReadBytes, archive: { scans: archiveScans, folds: archiveFolds, files: [...archiveIndex.values()].reduce((n, a) => n + a.names.length, 0) } });
 
@@ -555,6 +555,10 @@ function secondaryUnitRefs(st) {
 
 function foldEvent(st, ev) {
   const t = tsMs(ev.ts);
+  if ((ev.type === "tool" || ev.type === "thought") && st.curLine && classifyJobKind(st) === "reviewer") {
+    // Codex commentary and Claude text blocks can end without a newline before a tool or thought.
+    foldOutputLines(st, "\n", st.lastOutputLineTs);
+  }
   if (t !== null) {
     if (st.firstTs === undefined || t < st.firstTs) st.firstTs = t;
     if (st.lastTs === undefined || t > st.lastTs) st.lastTs = t;
@@ -728,6 +732,7 @@ function foldEvent(st, ev) {
     if (st.firstOutputTs === undefined && t !== null) st.firstOutputTs = t;
     if (typeof ev.text === "string") {
       foldOutputLines(st, ev.text, t);
+      if (ev.text) st.lastOutputLineTs = t;
       st.msgVerdict = messageVerdict(st);
       st.pass = st.msgVerdict === "FAIL" || st.msgVerdict === "BLOCKED" ? false : (st.priorPass || st.msgVerdict === "PASS");
     }
@@ -2590,6 +2595,9 @@ function unitReviewVerdicts(index, branchShas) {
 const FAIL_PRECISION_BASIS = "reviewer-fail-precision";
 const emptyFailCounts = () => ({ failsConfirmed: 0, failsFalse: 0, failsUnknown: 0 });
 const compatibleTips = (a, b) => a.startsWith(b) || b.startsWith(a);
+const reviewerGitEvidence = new Map(); // [repo, full FAIL tip, full next tip] -> NUL-delimited changed paths
+const MAX_REVIEWER_GIT_PAIRS = 4096;
+const MAX_REVIEWER_DIFF_CHARS = 4096;
 
 /** Judge the recorded review sequence, including open branches. A same-tip PASS can overturn a FAIL only
  * before the first observed change of tip. A change of tip is evaluated once, even if later rounds fix more files. */
@@ -2644,11 +2652,28 @@ function* reviewerFailCounts(index, runs, scoredIds, { home, since, until, git, 
     if (!results.has(key)) {
       let value;
       try {
-        value = !git && noSyncGit ? yield gitAsyncIn(root)(args).catch(() => "") : (git ?? gitIn(root))(args);
-      } catch { value = ""; }
+        value = !git && noSyncGit ? yield gitAsyncIn(root)(args).catch(() => null) : (git ?? gitIn(root))(args);
+      } catch { value = null; }
       results.set(key, value);
     }
     return results.get(key);
+  }
+  function* resolveTip(root, hash) {
+    // A short prefix can become ambiguous when Git objects are added. Resolve it per request.
+    return SHA_RE.test(hash) ? hash : (yield* readGit(root, ["rev-parse", "--verify", hash + "^{commit}"]))?.trim();
+  }
+  function* changedPaths(root, before, after) {
+    const key = JSON.stringify([normRepoKey(root), before, after]);
+    if (!git && reviewerGitEvidence.has(key)) return reviewerGitEvidence.get(key);
+    const ancestor = (yield* readGit(root, ["merge-base", before, after]))?.trim();
+    if (ancestor !== before) return null;
+    const paths = yield* readGit(root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", before, after, "--"]);
+    // Cache successful descendant comparisons, including empty diffs. Retry missing Git evidence on the next request.
+    if (!git && typeof paths === "string" && paths.length <= MAX_REVIEWER_DIFF_CHARS) {
+      if (reviewerGitEvidence.size >= MAX_REVIEWER_GIT_PAIRS) reviewerGitEvidence.delete(reviewerGitEvidence.keys().next().value);
+      reviewerGitEvidence.set(key, paths);
+    }
+    return paths;
   }
   for (const fail of failures) {
     const tally = getOrSet(counts, fail.reviewer, emptyFailCounts);
@@ -2664,20 +2689,19 @@ function* reviewerFailCounts(index, runs, scoredIds, { home, since, until, git, 
       if (changes.length) {
         const next = changes[0];
         if (at === fail.at || !batch.every((v) => compatibleTips(v.hash, next.hash)) || !fail.files?.length) break;
-        const ancestor = (yield* readGit(fail.root, ["merge-base", fail.hash, next.hash])).trim();
-        if (!SHA_RE.test(ancestor) || !ancestor.startsWith(fail.hash)) break;
-        const changed = new Set((yield* readGit(fail.root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", fail.hash, next.hash, "--"])).split("\0"));
+        const before = yield* resolveTip(fail.root, fail.hash);
+        const after = yield* resolveTip(fail.root, next.hash);
+        if (!SHA_RE.test(before) || !SHA_RE.test(after)) break;
+        const paths = yield* changedPaths(fail.root, before, after);
+        const changed = new Set(paths?.split("\0"));
         if (fail.files.some((file) => changed.has(file))) result = "failsConfirmed";
         break;
       }
       if (at === fail.at || !fail.family) continue;
       for (const pass of batch) {
         if (pass.verdict !== "PASS" || pass.reviewer === fail.reviewer || !pass.family || pass.family === fail.family) continue;
-        const resolveTip = function* (hash) {
-          return SHA_RE.test(hash) ? hash : (yield* readGit(fail.root, ["rev-parse", "--verify", hash + "^{commit}"])).trim();
-        };
-        const failTip = yield* resolveTip(fail.hash);
-        if (SHA_RE.test(failTip) && failTip === (yield* resolveTip(pass.hash))) {
+        const failTip = yield* resolveTip(fail.root, fail.hash);
+        if (SHA_RE.test(failTip) && failTip === (yield* resolveTip(fail.root, pass.hash))) {
           result = "failsFalse";
           break;
         }

@@ -649,18 +649,34 @@ test('idea-4306: reviewer FAIL precision uses the first intervening tip and an i
     }
     return '';
   };
-  const record = (branch, tip, verdict, order, { provider = 'codex', cite = true, reviewedTip = sha(tip), id = branch + order } = {}) => {
+  const record = (branch, tip, verdict, order, { provider = 'codex', cite = true, reviewedTip = sha(tip), id = branch + order, boundaries = false } = {}) => {
     const ts = T0 + order * 1000;
+    const verdictLine = `${verdict} ${verdict === 'PASS' ? '0/0/0' : '1/0/0'} ${reviewedTip}`;
+    const finding = 'H1 [finding](server/cited.mjs:10)';
     writeAgent(home, id, [
       { ts, type: 'created', provider, model: provider === 'codex' ? 'gpt-6.2-sol' : 'claude-opus-5-5', meta: {
         lane: 'usage', role: 'worker', profile: 'Review', stakes: 'tierA-security', labels: { 'vs.review-branch': branch },
       } },
-      { ts: ts + 100, type: 'output', text: `${verdict} ${verdict === 'PASS' ? '0/0/0' : '1/0/0'} ${reviewedTip}\n` },
-      ...(verdict === 'FAIL' && cite ? [{ ts: ts + 150, type: 'output', text: 'H1 [finding](server/cited.mjs:10)\n' }] : []),
+      ...(boundaries ? [
+        { ts: ts + 30, type: 'output', text: 'I’ll check the diff.' },
+        { ts: ts + 40, type: 'tool', phase: 'call' },
+        { ts: ts + 50, type: 'tool', phase: 'update' },
+        // Adjacent output deltas still form one line.
+        { ts: ts + 90, type: 'output', text: verdictLine.slice(0, -4) },
+        { ts: ts + 100, type: 'output', text: verdictLine.slice(-4) },
+        { ts: ts + 120, type: 'thought' },
+      ] : [{ ts: ts + 100, type: 'output', text: verdictLine + '\n' }]),
+      ...(verdict === 'FAIL' && cite ? [
+        { ts: ts + 150, type: 'output', text: finding + (boundaries ? '' : '\n') },
+        ...(boundaries ? [
+          { ts: ts + 160, type: 'tool', phase: 'call' },
+          { ts: ts + 170, type: 'output', text: 'The following line is separate.' },
+        ] : []),
+      ] : []),
       { ts: ts + 200, type: 'turn_done' },
     ]);
   };
-  record('confirmed', 10, 'FAIL', 1);
+  record('confirmed', 10, 'FAIL', 1, { boundaries: true });
   record('confirmed', 20, 'PASS', 3, { provider: 'claude' });
   record('confirmed', 10, 'PASS', 4, { provider: 'claude' });
   record('uncited-change', 11, 'FAIL', 1);
@@ -668,7 +684,7 @@ test('idea-4306: reviewer FAIL precision uses the first intervening tip and an i
   record('uncited-change', 22, 'PASS', 3, { provider: 'claude' });
   record('uncited-change', 11, 'PASS', 4, { provider: 'claude' });
   record('false', 12, 'FAIL', 1);
-  record('false', 12, 'PASS', 2, { provider: 'claude', reviewedTip: sha(12).slice(0, 9) });
+  record('false', 12, 'PASS', 2, { provider: 'claude', reviewedTip: sha(12).slice(0, 9), boundaries: true });
   record('false', 22, 'PASS', 3, { provider: 'claude' });
   record('no-citation', 13, 'FAIL', 1, { cite: false });
   record('no-citation', 23, 'PASS', 3, { provider: 'claude' });
@@ -694,6 +710,7 @@ test('idea-4306: reviewer FAIL precision uses the first intervening tip and an i
 });
 
 test('idea-4306: async export resolves a real Git descendant and deduplicates attested FAILs', async () => {
+  const { gitSpawnStats } = await import('../server/git-spawn.mjs');
   const home = tmp();
   const repo = tmp();
   const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
@@ -704,8 +721,9 @@ test('idea-4306: async export resolves a real Git descendant and deduplicates at
   git('commit', '-qm', 'before');
   const before = git('rev-parse', 'HEAD');
   fs.writeFileSync(path.join(repo, 'cited.js'), 'after\n');
-  git('commit', '-qam', 'after');
-  const after = git('rev-parse', 'HEAD');
+  git('add', 'cited.js');
+  const after = git('commit-tree', git('write-tree'), '-p', before, '-m', 'after');
+  const nextObject = path.join(repo, '.git', 'objects', after.slice(0, 2), after.slice(2));
   const record = (id, ts, tip, line) => writeAgent(home, id, [
     { ts, type: 'created', provider: 'codex', model: 'gpt-6.2-sol', cwd: repo, meta: {
       team: 'vibesquad', role: 'worker', profile: 'Review', stakes: 'tierA-security', labels: { 'vs.review-branch': 'unit-usage', 'vs.review-tip': tip },
@@ -726,13 +744,25 @@ test('idea-4306: async export resolves a real Git descendant and deduplicates at
   const old = process.env.VIBESQUAD_ROOT;
   process.env.VIBESQUAD_ROOT = repo;
   try {
-    const read = async (until) => (await getUsageAsync({ home, since: '2026-12-20', until, forExport: true })).byProfile[0];
+    const read = async (until) => (await getUsageAsync({ home, since: '2026-12-20', until, forExport: true, cacheMs: 0 })).byProfile[0];
     const terminal = await read('2026-12-20');
     assert.deepEqual([terminal.successRate, terminal.failsConfirmed, terminal.failsFalse, terminal.failsUnknown], [null, 0, 0, 1]);
     assert.match(buildUsageReviewPrompt({ byProfile: [terminal] }, { home }),
       /FAIL precision no signal \(n = 0, 0 confirmed, 0 false\)\. Unknown FAILs = 1/);
+    // A reviewed commit may arrive in the repository after its runner record.
+    fs.renameSync(nextObject, nextObject + '.pending');
+    try {
+      const unavailable = await read('2026-12-21');
+      assert.deepEqual([unavailable.failsConfirmed, unavailable.failsFalse, unavailable.failsUnknown], [0, 0, 1]);
+    } finally {
+      fs.renameSync(nextObject + '.pending', nextObject);
+    }
     const resolved = await read('2026-12-21');
     assert.deepEqual([resolved.successRate, resolved.failsConfirmed, resolved.failsFalse, resolved.failsUnknown], [1, 1, 0, 0]);
+    const dispatches = gitSpawnStats.dispatches;
+    const warm = await read('2026-12-21');
+    assert.deepEqual(warm, resolved);
+    assert.equal(gitSpawnStats.dispatches - dispatches, 0, 'warm rollup reuses exact-tip Git evidence');
   } finally {
     if (old === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = old;
   }
