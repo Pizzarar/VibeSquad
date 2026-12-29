@@ -755,24 +755,21 @@ test("N1: one-chat lead still hands off on 300k hard cap, dead lead, and capped 
     assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
     w.stop();
   }
-  // Capped provider
+  // A new provider cap takes precedence even while a successful compact is cooling down.
   {
     resetLeadHandoffState();
-    const { r, w } = setupOneChat("ok");
-    r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: "7" }));
-    const coord = createLeadHandoffCoordinator({
-      rootDir: process.env.VIBESQUAD_ROOT, baseHome: process.env.VIBESQUAD_HOME,
-      leadCapped: () => ({ capped: true, reason: "quota" }),
-      usageProviders: () => [],
-      setLabels: (id, labels) => r.updateAgent(id, { labels }),
-      sendMessage: (id, text) => r.sendAgentPrompt(id, text),
-      createAgent: (p) => r.createAgent(p),
-      listAgents: async () => [...r.agents.values()],
-      getAgent: async (id) => r.agents.get(id) ?? null,
-      deleteHeartbeat: async () => {},
-      compactStep: async () => { throw new Error("should not compact when capped"); },
-    });
-    const res = await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: FLAG + 10 } });
+    const { r, w } = setupOneChat();
+    const a = lead("rn-capped");
+    r.agents.set(a.id, a);
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact");
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact-pending");
+    writeFileSync(join(process.env.VIBESQUAD_HOME, "capped-providers.json"), JSON.stringify({
+      capped: { claude: { reason: "quota", updatedAt: new Date().toISOString() } },
+    }));
+    const { result: res } = await w.evaluate({ ...a });
+    assert.equal(compacts(r).length, 1);
     assert.equal(res.stage, "capped");
     assert.equal(res.triggered, true);
     assert.equal(r.created.length, 1);

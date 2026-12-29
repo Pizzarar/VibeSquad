@@ -3430,8 +3430,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
         : loadLeadThresholds(teamDef || teamId, rootDir));
 
     // G2: working tokens (meter minus the provider's fixed preamble) so an agy lead is not handed off for a cost it cannot shed.
-    // Idle seam: the flag nudge is steerOnly, the 250k stage writes the packet and waits for idle, only the 300k hard cap
-    // (used >= hardCapTokens) may act on a running lead, unchanged.
     // The hard cap is a safety net on the RAW meter: the subtraction applies to the soft stages (compact, flag, 250k) only.
     const used = leadWorkingTokens(lead, options.usedTokens);
     let rawUsed = leadUsedTokens(lead, options.usedTokens);
@@ -3487,13 +3485,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
       hardCapWaitSince.delete(lead.id);
     }
 
-    // K2c / idea-2880 / idea-3849: compaction is the default path for all leads with no life cap. Before each soft stage (flag
-    // nudge, 250k packet) a lead whose provider can compact (compact-step COMPACT_PROVIDERS; others skip as no-compact and walk
-    // the ladder) gets one compaction attempt per crossing (server/compact-crossing.mjs: re-armed once the meter is back under
-    // min(90% of the lowest stage, 75% of the stage tried)). Busy = defer to the next idle upsert. Anything else but a clean "ok"
-    // under the stage threshold (failed, timed out, no boundary, still over) falls through to the unchanged ladder, and that
-    // crossing is not tried again. The hard cap (raw meter) is never delayed by an attempt, and a handoff already under way is
-    // not compacted.
+    // Healthy leads compact in place at both soft thresholds, with no life cap.
+    // Busy waits for idle. The crossing tracker handles re-arm and cooldown.
+    // A skipped attempt (including an unsupported provider) is not a failure.
+    // Never start compaction during a handoff or at the raw hard cap.
     // A self handoff through ANY coordinator (MCP handoff_lead / vs handoff use the HTTP route's) shows in the shared slot maps
     // (key as in triggerSelfHandoff) until the old lead is retired.
     const slotKey = `${deps.sharedSlots ? `${rootDir}:` : ""}${teamId}:${laneId}:ord${parseLeadOrd(lead)}`;
