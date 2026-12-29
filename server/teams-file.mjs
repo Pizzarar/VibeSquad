@@ -739,8 +739,12 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders, raw 
         ? firstTeam.leadHardCapTokens
         : cur.leadHardCapTokens ?? LEAD_HARD_CAP_DEFAULT;
   const { leadTurnHandoff: _curTurnHandoff, ...curWithoutTurnHandoff } = cur;
+  // Rotation is retired, but settings clients may omit this field. Keep valid
+  // saved values (including zero) unless explicitly cleared with null.
+  const turnHandoff = parsed.leadTurnHandoff === undefined ? _curTurnHandoff : parsed.leadTurnHandoff;
   const next = {
     ...curWithoutTurnHandoff,
+    ...(isValidTurnHandoff(turnHandoff) ? { leadTurnHandoff: turnHandoff } : {}),
     leadHandoffTokens: leadFlagTokens,
     leadFlagTokens,
     leadAutoHandoffTokens,

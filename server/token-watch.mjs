@@ -19,7 +19,7 @@ import {
 import { listWatches } from "./watch-sets.mjs";
 import { BUDDY_RESTART_DEDUPE_COOLDOWN_MS, appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
 import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact, readAgentLogTail } from "./compact-step.mjs";
-import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_OUTCOME_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, isManagedCompactResult, ownsCompactAttempt, writeWithAttemptPin, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt } from "./compact-crossing.mjs";
 import { createWorkerContextGuard } from "./worker-context-guard.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -75,7 +75,7 @@ export function startTokenWatcher({
     const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
     const role = effectiveAgentRole(agent);
     // Work labels can outlive their item. Context limits follow the active lane.
-    // idea-3040: omit role for leads so one-chat pilot leads (which run live) still get compaction, 250k auto-handoff, and 300k hard-cap enforcement.
+    // idea-3040: omit role for leads so one-chat pilot leads (which run live) still get compaction, failure recovery, and 300k hard-cap enforcement.
     // Project pause/hold/sleep and lane work holds still apply via isWorkWakeBlocked.
     return isWorkWakeBlocked({ project: teamId, lane: laneId, ...(role === "lead" ? {} : { role }) },
       { rootDir, homeDir: baseHome });
@@ -221,20 +221,23 @@ export function startTokenWatcher({
         restartWaiting.add(agent.id);
         return;
       }
+      if (compactNotAttempted(res)) return { recheck: true };
+      const managed = isManagedCompactResult(agent, res);
       if (res?.outcome === "ok") {
+        if (managed && !ownsCompactAttempt(res)) return;
         buddyCrossing.record(agent.id, plan.cap, plan.count);
         restartWaiting.delete(agent.id);
         if (Number.isFinite(res.after) && res.after < restartTokens) return { compactedBelowCap: true };
         return;
       }
-      if (!compactNotAttempted(res)) {
-        const nextCount = res?.uncounted ? Math.max(0, plan.count - 1) : plan.count;
-        buddyCrossing.rearm(agent.id, nextCount);
-        const retryPatch = {
-          [COMPACT_STAGE_LABEL]: "",
-          [COMPACT_ATTEMPT_AT_LABEL]: attemptAt,
-          ...(res?.uncounted && res?.rollback ? res.rollback : {}),
-        };
+      const retryPatch = {
+        [COMPACT_STAGE_LABEL]: "",
+        [COMPACT_ATTEMPT_AT_LABEL]: attemptAt,
+        ...(!managed && res?.uncounted && res?.rollback ? res.rollback : {}),
+      };
+      if (managed && !await writeWithAttemptPin(runner.updateLabelsIf?.bind(runner), agent.id, retryPatch, res)) return;
+      buddyCrossing.rearm(agent.id, res?.uncounted ? Math.max(0, plan.count - 1) : plan.count);
+      if (!managed) {
         await runner.updateAgent(agent.id, { labels: retryPatch }).catch((e) => console.warn(`[vibesquad] buddy compact retry clear ${agent.id}: ${e?.message ?? e}`));
       }
       return;
@@ -307,7 +310,12 @@ export function startTokenWatcher({
   }
 
   // source "roster": a startup / reconnect seed. Leads and Buddies evaluate it as before; workers only observe it (old usage, idea-162 P0).
-  async function evaluate(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false } = {}) {
+  async function evaluate(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false, planRetry = false } = {}) {
+    if (planRetry && !isRecheck) {
+      const id = agent.id;
+      agent = await readFreshAgent(id);
+      if (stopped || !live.has(id)) return { role: "skip" };
+    }
     if (!agent?.id || agent.archivedAt || agent.status === "closed") return { role: "skip" };
     // B11a: an asleep Squad gets no automated nudge, handoff, compaction or Buddy restart (nothing is killed); the next usage
     // event after a wake evaluates it as usual.
@@ -337,8 +345,16 @@ export function startTokenWatcher({
     if (stopped) return;
     busy.add(agent.id);
     let compactedBelowCap = false;
+    let planRetry = false;
     evaluate(agent, { source, ...opts })
-      .then((out) => { compactedBelowCap = out?.result?.compactedBelowCap === true; })
+      .then((out) => {
+        compactedBelowCap = out?.result?.compactedBelowCap === true;
+        // One fresh read per skipped plan, coalesced with any concurrent idle edge or token jump.
+        if (!out?.result?.recheck || opts?.planRetry || stopped) return;
+        recheck.add(agent.id);
+        if (out.role === "lead") leadRecheck.add(agent.id);
+        planRetry = true;
+      })
       .catch((e) => console.warn(`[vibesquad] token watch ${agent.id}: ${e?.message ?? e}`))
       .finally(() => {
         busy.delete(agent.id);
@@ -346,9 +362,10 @@ export function startTokenWatcher({
         const retry = leadRecheck.delete(agent.id);
         const cur = recheck.delete(agent.id) ? live.get(agent.id) : null;
         if (!cur) return;
-        if (retry) { runEvaluate(cur, "agent"); return; }
+        if (retry) { runEvaluate(cur, "agent", { planRetry }); return; }
         if (isLiveBuddy(cur) && !restarted.has(cur.id) && !cooldownTimers.has(cur.id) && !retryTimers.has(cur.id)) {
-          runEvaluate(cur, "agent", { recheck: true, afterCompactBelowCap: compactedBelowCap });
+          // Only a newer Buddy upsert may stand in for a failed plan refresh.
+          runEvaluate(cur, "agent", { planRetry, recheck: !planRetry || cur !== agent, afterCompactBelowCap: compactedBelowCap });
         }
       });
   }
@@ -374,18 +391,23 @@ export function startTokenWatcher({
       hardCapTimers.delete(id);
     }
   }
+  function recheckHardCap(id) {
+    const a = live.get(id);
+    if (!a || a.archivedAt) return;
+    if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); } else runEvaluate(a, "agent");
+  }
   function armHardCapTimer(id, ms) {
     if (hardCapTimers.has(id)) return;
     const t = setTimeout(() => {
       hardCapTimers.delete(id);
-      const a = live.get(id);
-      if (!a || a.archivedAt) return;
-      if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); } else runEvaluate(a, "agent");
+      recheckHardCap(id);
     }, Math.max(10, ms));
     t.unref?.();
     hardCapTimers.set(id, t);
   }
   const recordedBuddyAutoCompactSeq = new Map();
+  // A manual /compact can run outside compactPending or replay after its timeout.
+  const isNativeAuto = ev => !compactPending.has(ev.agentId) && typeof ev.trigger === "string" && ev.trigger.trim().toLowerCase() === "auto";
   async function onAutoCompactEvent(id, ev, { failed = false } = {}) {
     const seen = live.get(id);
     const fresh = seen ?? (typeof runner.fetchAgent === "function" ? (await runner.fetchAgent(id).catch(() => null))?.agent : null);
@@ -536,18 +558,33 @@ export function startTokenWatcher({
         autoCompactPending.set(ev.agentId, Date.now());
       } else {
         autoCompactPending.delete(ev.agentId);
+        const waiting = hardCapTimers.has(ev.agentId);
         clearHardCapTimer(ev.agentId);
-        if (ev.result === "failed" && !compactPending.has(ev.agentId)) {
+        if (ev.result === "failed" && isNativeAuto(ev)) {
           onAutoCompactEvent(ev.agentId, ev, { failed: true }).catch((e) => console.warn(`[vibesquad] auto-compact failed ${ev.agentId}: ${e?.message ?? e}`));
+        } else if (ev.result === "failed" && waiting && !compactPending.has(ev.agentId)) {
+          // Manual and legacy untagged failures release the hard-cap wait without spending an auto retry.
+          const lead = live.get(ev.agentId);
+          if (lead) {
+            const { teamId, laneId } = resolveTeamAndLane(lead, rootDir);
+            const beforeTokens = Number.isFinite(ev.before) ? ev.before : leadUsedTokens(lead);
+            const source = ev.trigger === "manual" ? "manual" : "unknown";
+            const reason = String(ev.error || "failed").replace(/\s+/g, "_").slice(0, 40);
+            runner.updateAgent(lead.id, { labels: { [COMPACT_OUTCOME_LABEL]: "failed" } })
+              .catch(e => console.warn(`[vibesquad] compact outcome ${lead.id}: ${e?.message ?? e}`));
+            try {
+              appendVsLogEntry({ teamId, laneId, agent: lead.id, type: "metric",
+                text: `compact-step lead agent=${lead.id} outcome=failed before=${beforeTokens} after=? reason=${source}-${reason}` }, baseHome);
+            } catch { /* logging never blocks */ }
+          }
+          recheckHardCap(ev.agentId);
         }
       }
     }
     if (ev.kind === "timeline" && ev.type === "compacted" && ev.agentId) {
       autoCompactPending.delete(ev.agentId);
       clearHardCapTimer(ev.agentId);
-      // L2 (bug-3849f): distinguish CLI auto-compaction (trigger="auto") from VS's own /compact (trigger="manual")
-      // so a manual compacted event replayed after a reconnect + compact-step timeout is not counted twice.
-      if (!compactPending.has(ev.agentId) && String(ev.trigger ?? "").trim().toLowerCase() === "auto") {
+      if (isNativeAuto(ev)) {
         onAutoCompactEvent(ev.agentId, ev).catch((e) => console.warn(`[vibesquad] auto-compact record ${ev.agentId}: ${e?.message ?? e}`));
       }
     }
@@ -557,9 +594,11 @@ export function startTokenWatcher({
     const source = ev.kind === "roster" ? "roster" : "agent";
     // idea-2910 r2: a roster replay (server restart) lands whole before any evaluation reads `live`: a capped lead evaluated ahead
     // of its successor's row would read its stamp as orphaned and hand off a second time.
+    const previousLive = source === "roster" ? new Map(live) : live;
     if (source === "roster") for (const agent of agents) if (agent?.id) live.set(agent.id, agent);
     for (const agent of agents) {
       if (!agent?.id) continue;
+      const previous = previousLive.get(agent.id);
       live.set(agent.id, agent);
       if (!isLiveBuddy(agent)) {
         clearCooldownTimer(agent.id);
@@ -568,6 +607,13 @@ export function startTokenWatcher({
       reviveCappedPredecessor(agent, false);
       if (busy.has(agent.id)) {
         if (source === "roster") workers.observeWorker(agent); // still baseline a worker whose upsert is mid-evaluation (sync, never sends)
+        // An idle edge or token jump can arrive while the previous snapshot
+        // is being evaluated. Replay the latest once, ignoring label-only echoes.
+        if (effectiveAgentRole(agent) === "lead" && isIdleForCompact(agent) &&
+            (!isIdleForCompact(previous) || leadUsedTokens(agent) > leadUsedTokens(previous))) {
+          recheck.add(agent.id);
+          leadRecheck.add(agent.id);
+        }
         // G1 R2 / r13 M2: a turn's idle upsert and its turn_ended arrive back to back; a waiting restart or a Buddy
         // at/over restartTokens must not lose the newer event while an earlier evaluation (e.g. compaction) is busy.
         if (
