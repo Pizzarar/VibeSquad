@@ -104,7 +104,15 @@ export function foldEvent(st, e) {
     if (e.status !== 'queued') { if (!(e.status === 'parked' && e.queued === true)) st.pending = st.pending.filter((p) => p.own === true); if (e.status !== 'parked') st.park = null; }
   }
   // idea-869: the runner delivered (or failed/dropped) the job holding every input up to seq `upTo` (an agent's jobs run in send order).
-  else if (e.type === 'inputs-consumed') st.pending = Number.isSafeInteger(e.upTo) ? st.pending.filter((p) => !(Number.isSafeInteger(p.seq) && p.seq <= e.upTo)) : [];
+  // H1 (idea-4285): `seqs` removes only the named input seqs (e.g. dropping transient server-managed compactions on recovery while keeping ordinary queued work).
+  else if (e.type === 'inputs-consumed') {
+    if (Array.isArray(e.seqs)) {
+      const seqs = new Set(e.seqs);
+      st.pending = st.pending.filter((p) => !seqs.has(p.seq));
+    } else {
+      st.pending = Number.isSafeInteger(e.upTo) ? st.pending.filter((p) => !(Number.isSafeInteger(p.seq) && p.seq <= e.upTo)) : [];
+    }
+  }
   // idea-869: untagged inputs (an older runner's coalesced queue) re-admitted as a later turn of their own: owed until consumed.
   else if (e.type === 'inputs-held') { const seqs = new Set(Array.isArray(e.seqs) ? e.seqs : []); st.pending = st.pending.map((p) => (seqs.has(p.seq) ? { ...p, own: true } : p)); }
   else if (e.type === 'parked') st.park = {
@@ -129,6 +137,8 @@ export function foldEvent(st, e) {
           ...(e.ownTurn === true && seq.seq !== undefined ? { own: true } : {}),
           ...(e.resume === true ? { resume: true } : {}),
           ...(e.serverPing === true ? { serverPing: true } : {}),
+          ...(e.compactManaged === true ? { compactManaged: true } : {}),
+          ...(typeof e.compactSessionId === 'string' && e.compactSessionId ? { compactSessionId: e.compactSessionId } : {}),
           ...(typeof e.senderId === 'string' && e.senderId ? { senderId: e.senderId } : {}),
           ...(typeof e.origin === 'string' && e.origin ? { origin: e.origin } : {}),
         });
@@ -214,7 +224,7 @@ export function loadFold(o) {
   // resume paths decide park/resume/lost/cut from them, so the entry is folded from 0 instead. FOLD_VERSION already drops an
   // index from older fold code wholesale; this is the per-entry backstop. A missing key reads as undefined, which fails here.
   if (typeof o.seqMono !== 'boolean' || typeof o.archived !== 'boolean') throw new Error('bad spec fold');
-  if (!Array.isArray(o.pending) || !o.pending.every((p) => isObj(p) && typeof p.text === 'string' && (p.seq === undefined || Number.isSafeInteger(p.seq)) && (p.own === undefined || p.own === true) && (p.resume === undefined || p.resume === true) && (p.serverPing === undefined || p.serverPing === true) && (p.senderId === undefined || typeof p.senderId === 'string') && (p.origin === undefined || typeof p.origin === 'string'))) throw new Error('bad spec fold');
+  if (!Array.isArray(o.pending) || !o.pending.every((p) => isObj(p) && typeof p.text === 'string' && (p.seq === undefined || Number.isSafeInteger(p.seq)) && (p.own === undefined || p.own === true) && (p.resume === undefined || p.resume === true) && (p.serverPing === undefined || p.serverPing === true) && (p.compactManaged === undefined || p.compactManaged === true) && (p.compactSessionId === undefined || typeof p.compactSessionId === 'string') && (p.senderId === undefined || typeof p.senderId === 'string') && (p.origin === undefined || typeof p.origin === 'string'))) throw new Error('bad spec fold');
   for (const k of ['park', 'refused', 'stopped', 'lastStatus']) if (o[k] !== null && !isObj(o[k])) throw new Error('bad spec fold');
   if (o.park !== null && (typeof o.park.prompt !== 'boolean' || (o.park.resendRules !== undefined && typeof o.park.resendRules !== 'boolean') || (o.park.resendPrimer !== undefined && o.park.resendPrimer !== true))) throw new Error('bad spec fold');
   if (o.lastState !== null && typeof o.lastState !== 'string') throw new Error('bad spec fold'); // a non-string status already fails o.status

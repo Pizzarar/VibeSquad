@@ -62,9 +62,10 @@ export function compactSpendFromLog(events) {
 
 /**
  * Authoritative log slice for one dispatched `/compact` attempt (H2/H3):
- * Anchors on the exact `input` event (`dispatchSeq` when known, else last `/compact` input),
- * and stops at a replacement `session` event, a subsequent `input` (next turn), a second `compacted`
- * event, or the `turn_done` closing this attempt's turn.
+ * Anchors on the exact `input` event (`inputSeq` when known, else last `/compact` input after `minSeq`).
+ * Ordinary `input` events queued during compaction are NOT turn-start boundaries (H3).
+ * Uses durable `compactInputSeq` when present (surviving backend reordering) and stops at replacement `session`,
+ * a second `compacted` event, or the `turn_done` / `status: "idle"` closing this attempt's turn.
  * Returns { boundary, postUsage, turnDone, sessionChanged } strictly within this attempt's turn and session.
  */
 function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, sessionId = null, boundarySeq = null, runtimeCap = false } = {}) {
@@ -91,6 +92,7 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
   let turnDone = false;
   let sessionChanged = false;
   let bSid = sessionId;
+  const hasTaggedTurn = Number.isSafeInteger(inputSeq) && events.slice(inputIdx + 1).some((e) => e?.compactInputSeq === inputSeq);
 
   for (let i = inputIdx + 1; i < events.length; i++) {
     const e = events[i];
@@ -99,9 +101,12 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
       if (bSid && e.sessionId !== bSid) { sessionChanged = true; break; }
       if (!bSid) bSid = e.sessionId;
     }
-    if (e.type === "input") break; // later turn started: never borrow later turns' boundaries or usage
+    // If another managed compaction attempt's events appear, never borrow them.
+    if (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(e.compactInputSeq) && e.compactInputSeq !== inputSeq) continue;
+    const isThisAttemptEvent = !hasTaggedTurn || e.compactInputSeq === inputSeq;
     if (e.type === "compacted") {
       if (boundary) break; // later compaction: never borrow its usage
+      if (!isThisAttemptEvent) continue;
       if (e.trigger === "auto") continue;
       if (runtimeCap && e.trigger !== "manual") continue;
       if (bSid && typeof e.sessionId === "string" && e.sessionId && e.sessionId !== bSid) continue;
@@ -112,13 +117,15 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
       continue;
     }
     if (e.type === "usage" && boundaryIdx >= 0) {
+      if (!isThisAttemptEvent) continue;
       if (e.compacted === true || e.estimated === true) continue;
       if (bSid && typeof e.sessionId === "string" && e.sessionId && e.sessionId !== bSid) continue;
       const ctx = num(e.contextTokens);
       if (ctx > 0) postUsage = ctx;
       continue;
     }
-    if (e.type === "turn_done") {
+    if (e.type === "turn_done" || (hasTaggedTurn && e.type === "status" && e.status === "idle" && e.compactInputSeq === inputSeq)) {
+      if (!isThisAttemptEvent) continue;
       if (boundaryIdx >= 0 || runtimeCap) {
         turnDone = true;
         break;
@@ -250,28 +257,32 @@ export function createCompactor({
   }
 
   /** The agent's turn signals for this run. next(ms) -> signal | "tick". */
-  function watchAgent(id, { startSessionId = null, runtimeCap = false, dispatch = { seq: null } } = {}) {
+  function watchAgent(id, { startSessionId = null, runtimeCap = false, dispatch = { seq: null, inputSeq: null } } = {}) {
     const signals = [];
     let wake = null;
     const off = runner.subscribeEvents((ev) => {
       if (ev?.agentId !== id) return;
+      const evSeq = Number.isSafeInteger(ev.seq) ? ev.seq : null;
+      const evCompactSeq = Number.isSafeInteger(ev.compactInputSeq) ? ev.compactInputSeq : null;
       let s = null;
       if (ev.kind === "timeline" && ev.type === "compacted") {
         // H2: never score concurrent auto-compaction, foreign sessions, or events predating our dispatch.
         if (ev.trigger === "auto") return;
         if (runtimeCap && ev.trigger !== "manual") return;
         if (startSessionId && typeof ev.sessionId === "string" && ev.sessionId && ev.sessionId !== startSessionId) return;
-        if (Number.isSafeInteger(dispatch.seq) && Number.isSafeInteger(ev.seq) && ev.seq <= dispatch.seq) return;
-        s = { type: "compacted", seq: Number.isSafeInteger(ev.seq) ? ev.seq : null, sessionId: typeof ev.sessionId === "string" && ev.sessionId ? ev.sessionId : null };
+        if (Number.isSafeInteger(dispatch.seq) && evSeq !== null && evSeq <= dispatch.seq) return;
+        if (Number.isSafeInteger(dispatch.inputSeq) && evCompactSeq !== null && evCompactSeq !== dispatch.inputSeq) return;
+        s = { type: "compacted", seq: evSeq, compactInputSeq: evCompactSeq, sessionId: typeof ev.sessionId === "string" && ev.sessionId ? ev.sessionId : null };
       } else if (ev.kind === "timeline" && ev.type === "compacting" && ev.active === false && (ev.result === "failed" || ev.result === "cancelled")) {
         if (ev.trigger === "auto") return;
         if (runtimeCap && ev.trigger !== "manual") return;
         if (startSessionId && typeof ev.sessionId === "string" && ev.sessionId && ev.sessionId !== startSessionId) return;
-        if (Number.isSafeInteger(dispatch.seq) && Number.isSafeInteger(ev.seq) && ev.seq <= dispatch.seq) return;
-        s = { type: "compact-failed", seq: Number.isSafeInteger(ev.seq) ? ev.seq : null };
+        if (Number.isSafeInteger(dispatch.seq) && evSeq !== null && evSeq <= dispatch.seq) return;
+        if (Number.isSafeInteger(dispatch.inputSeq) && evCompactSeq !== null && evCompactSeq !== dispatch.inputSeq) return;
+        s = { type: "compact-failed", seq: evSeq, compactInputSeq: evCompactSeq };
       }
-      else if (ev.kind === "turn_started") s = "started";
-      else if (ev.kind === "turn_ended") s = ev.outcome?.kind === "failed" || ev.outcome?.kind === "cancelled" ? "failed" : "ended";
+      else if (ev.kind === "turn_started") s = { type: "started", seq: evSeq, compactInputSeq: evCompactSeq };
+      else if (ev.kind === "turn_ended") s = { type: ev.outcome?.kind === "failed" || ev.outcome?.kind === "cancelled" ? "failed" : "ended", seq: evSeq, compactInputSeq: evCompactSeq };
       if (!s) return;
       signals.push(s);
       wake?.();
@@ -306,28 +317,6 @@ export function createCompactor({
       const left = deadline - Date.now();
       if (left <= 0) return sawNoBoundary ? "no-boundary" : started ? "turn-timeout" : "queue-timeout";
       const s = await w.next(started && poll ? Math.min(left, idlePollMs) : left);
-      if (s && typeof s === "object" && s.type === "compacted") {
-        if (Number.isSafeInteger(minSeq) && Number.isSafeInteger(s.seq) && s.seq <= minSeq) continue;
-        if (!started) {
-          // H2: before queued turn_started, accept only when authoritative runner inputSeq proves this manual
-          // boundary is strictly after our exact dispatched input; otherwise ignore prior-turn boundaries.
-          if (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(s.seq) && s.seq > inputSeq) {
-            return { status: "compacted", seq: s.seq, sessionId: s.sessionId };
-          }
-          continue;
-        }
-        if (runtimeCap && foreignTurn) continue;
-        return { status: "compacted", seq: s.seq, sessionId: s.sessionId };
-      }
-      if (s && typeof s === "object" && s.type === "compact-failed") {
-        if (Number.isSafeInteger(minSeq) && Number.isSafeInteger(s.seq) && s.seq <= minSeq) continue;
-        if (!started) {
-          if (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(s.seq) && s.seq > inputSeq) return "compact-failed";
-          continue;
-        }
-        if (!sawNoBoundary && !foreignTurn) return "compact-failed";
-        continue;
-      }
       if (s === "cancelled") return "turn-failed";
       if (s === "tick") {
         if (started && poll) {
@@ -336,17 +325,43 @@ export function createCompactor({
         }
         continue;
       }
-      if (s === "started") {
+      // H2: filter out any delayed lifecycle/boundary event predating our admitted attempt or tagged for another attempt.
+      if (Number.isSafeInteger(minSeq) && Number.isSafeInteger(s.seq) && s.seq <= minSeq) continue;
+      if (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(s.compactInputSeq) && s.compactInputSeq !== inputSeq) continue;
+      const matchesOwnAttempt = Number.isSafeInteger(inputSeq) && s.compactInputSeq === inputSeq;
+      if (s.type === "compacted") {
+        if (!started) {
+          // H2: before queued turn_started, accept only when authoritative runner inputSeq proves this manual
+          // boundary belongs to our exact admitted attempt; otherwise ignore prior-turn boundaries.
+          if (matchesOwnAttempt || (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(s.seq) && s.seq > inputSeq)) {
+            return { status: "compacted", seq: s.seq, sessionId: s.sessionId };
+          }
+          continue;
+        }
+        if (runtimeCap && foreignTurn && !matchesOwnAttempt) continue;
+        return { status: "compacted", seq: s.seq, sessionId: s.sessionId };
+      }
+      if (s.type === "compact-failed") {
+        if (!started) {
+          if (matchesOwnAttempt || (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(s.seq) && s.seq > inputSeq)) return "compact-failed";
+          continue;
+        }
+        if (matchesOwnAttempt || (!sawNoBoundary && !foreignTurn)) return "compact-failed";
+        continue;
+      }
+      if (s.type === "started") {
         if (!started) { started = true; sawStarted = true; deadline = Date.now() + timeoutMs; }
+        else if (matchesOwnAttempt) { sawStarted = true; }
         else if (sawStarted || sawNoBoundary) foreignTurn = true;
         else sawStarted = true;
         continue;
       }
       // C2-shaped (was waited through): a turn end before the queued /compact's own turn started fails closed.
+      // Delayed earlier turn ends with seq <= minSeq were already filtered above (H2).
       if (!started) return "ended-before-start";
-      if (s === "failed" && !sawNoBoundary && !foreignTurn) return "turn-failed";
+      if (s.type === "failed" && (matchesOwnAttempt || (!sawNoBoundary && !foreignTurn))) return "turn-failed";
       // H2: for runtimeCap, consult authoritative runner log order before waiting out timeout on a no-boundary turn_ended.
-      if (runtimeCap && !foreignTurn) {
+      if (runtimeCap && (matchesOwnAttempt || !foreignTurn)) {
         try {
           const attempt = attemptOutcomeFromLog(await readEvents(id), { inputSeq, minSeq, sessionId: startSessionId, runtimeCap: true });
           if (attempt?.boundary) {
@@ -492,7 +507,7 @@ export function createCompactor({
     };
     // idea-2845: pin compaction label writes (and rollbacks) to the snapshot's role and archived state via labels-if,
     // so a lead retired while compaction is starting never gets compacted or overwritten.
-    const writeLabels = async (labelPatch) => {
+    const writeLabels = async (labelPatch, extraIfLabels = null) => {
       if (typeof runner.updateLabelsIf !== "function") {
         await runner.updateAgent(id, { labels: labelPatch });
         return { applied: true };
@@ -501,7 +516,7 @@ export function createCompactor({
       try {
         r = await runner.updateLabelsIf(id, {
           labels: labelPatch,
-          ifLabels: { role: [String(labels.role ?? "").trim()] },
+          ifLabels: { role: [String(labels.role ?? "").trim()], ...(extraIfLabels ?? {}) },
           ifArchived: Boolean(agent.archivedAt),
         });
       } catch (e) {
@@ -514,11 +529,13 @@ export function createCompactor({
       }
       return { applied: r?.applied === true };
     };
+    let writtenLabels = null;
     try {
       const attemptRaw = patch?.[COMPACT_ATTEMPT_AT_LABEL];
       const attemptMs = attemptRaw ? parseCompactAttempt(attemptRaw).ms : 0;
       const compactedAt = new Date(attemptMs > 0 ? attemptMs : Date.now()).toISOString();
-      const wrote = await writeLabels({ ...(patch ?? {}), [COMPACTED_AT_LABEL]: compactedAt });
+      writtenLabels = { ...(patch ?? {}), [COMPACTED_AT_LABEL]: compactedAt };
+      const wrote = await writeLabels(writtenLabels);
       if (!wrote.applied) {
         tried.delete(id);
         return { outcome: "skipped", reason: "role-changed" };
@@ -544,7 +561,7 @@ export function createCompactor({
       return finish("failed", { reason, ...extra, ...(rolledBack ? { uncounted: true, rollback } : {}) });
     };
 
-    const dispatch = { seq: preDispatchSeq };
+    const dispatch = { seq: preDispatchSeq, inputSeq: null };
     const w = watchAgent(id, { startSessionId, runtimeCap, dispatch });
     let got;
     let inputSeq = null;
@@ -565,20 +582,35 @@ export function createCompactor({
         return await failNotCounted("send");
       }
       if (sent?.rejected === true) {
-        // H1: runner-side admission precondition failed (became busy, session changed, or capability withdrawn).
+        // H1 + M1: runner-side admission precondition failed (busy, session changed, or capability withdrawn).
+        // Restore every written attempt/stage/count/timestamp label atomically via CAS pin so next idle is
+        // immediately eligible without undoing any newer attempt's labels.
         tried.delete(id);
-        const n = Number(patch?.[COMPACT_COUNT_LABEL]);
-        const rollback = {
-          [COMPACTED_AT_LABEL]: String(labels[COMPACTED_AT_LABEL] ?? ""),
-          ...(armed && Number.isFinite(n) && n > 0 ? { [COMPACT_COUNT_LABEL]: n > 1 ? String(n - 1) : "" } : {}),
-        };
-        try { await writeLabels(rollback); } catch { /* best-effort rollback */ }
+        if (writtenLabels) {
+          const rollback = {};
+          const expected = {};
+          for (const [k, v] of Object.entries(writtenLabels)) {
+            rollback[k] = String(labels[k] ?? "");
+            expected[k] = [String(v)];
+          }
+          try {
+            if (typeof runner.updateLabelsIf === "function") {
+              await writeLabels(rollback, expected);
+            } else {
+              const cur = await freshAgent(id);
+              const curLabels = cur?.labels;
+              const unchanged = !curLabels || Object.entries(writtenLabels).every(([k, v]) => curLabels[k] === undefined || String(curLabels[k]) === String(v));
+              if (unchanged) await writeLabels(rollback);
+            }
+          } catch { /* best-effort rollback */ }
+        }
         return { outcome: "skipped", reason: sent.reason === "busy" ? "busy" : "no-compact" };
       }
       if (Number.isSafeInteger(sent?.inputSeq)) {
         inputSeq = sent.inputSeq;
         minSeq = sent.inputSeq;
         dispatch.seq = sent.inputSeq;
+        dispatch.inputSeq = sent.inputSeq;
       }
       got = await awaitCompact(w, sent?.queued === true, id, hardCap, { runtimeCap, inputSeq, minSeq, startSessionId });
     } finally {

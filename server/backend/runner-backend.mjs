@@ -2657,6 +2657,7 @@ export class RunnerBackend {
             ...(typeof e.trigger === "string" && e.trigger ? { trigger: e.trigger } : {}),
             ...(Number.isFinite(e.durationMs) ? { durationMs: e.durationMs } : {}),
             ...(typeof e.sessionId === "string" && e.sessionId ? { sessionId: e.sessionId } : {}),
+            ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
           }
         : e.type === "compacting"
           ? {
@@ -2664,6 +2665,7 @@ export class RunnerBackend {
               ...(typeof e.result === "string" && e.result ? { result: e.result } : {}),
               ...(typeof e.trigger === "string" && e.trigger ? { trigger: e.trigger } : {}),
               ...(typeof e.sessionId === "string" && e.sessionId ? { sessionId: e.sessionId } : {}),
+              ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
               ...(typeof e.error === "string" && e.error ? { error: e.error } : {}),
             }
           : {};
@@ -3129,7 +3131,15 @@ export class RunnerBackend {
       if (quotaExhausted) Object.assign(failedError, { quota: true, quotaExhausted });
       else if (rateLimited) Object.assign(failedError, { kind: "transient-rate-limit", at: e.ts });
     }
-    if (lifecycle) this.emitEvent({ ...lifecycle, agentId: id, agent: shown });
+    if (lifecycle) {
+      this.emitEvent({
+        ...lifecycle,
+        agentId: id,
+        agent: shown,
+        ...(Number.isSafeInteger(e.seq) ? { seq: e.seq } : {}),
+        ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
+      });
+    }
     // Retain the diagnostic event for subscribers. The lifecycle bridge only
     // forwards non-quota exits to the automatic respawn hook.
     if (failedError?.quotaExhausted) {

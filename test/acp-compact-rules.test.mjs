@@ -10,8 +10,8 @@ import path from "node:path";
 import { Runner } from "../runner/runner.mjs";
 import { createAcpAdapter, isCodexCompactAgentInfo, READ_ONLY_DENY_NOTE } from "../runner/adapters/acp.mjs";
 import { loadFold, newFold, foldEvent, saveFold } from "../runner/fold-index.mjs";
-import { feedFoldLine, finishFold, newFoldState, readRunnerAgentSync, toAgent } from "../server/backend/runner-backend.mjs";
-import { canCompact } from "../server/compact-step.mjs";
+import { feedFoldLine, finishFold, newFoldState, readRunnerAgentSync, reduceTurn, toAgent } from "../server/backend/runner-backend.mjs";
+import { canCompact, createCompactor } from "../server/compact-step.mjs";
 
 const tmpDirs = [];
 test.after(() => {
@@ -1697,4 +1697,160 @@ test("idea-4285 H1 (r2): runner-side compactGuard enforces idle/session/capabili
   assert.equal(prompts.length, promptsBefore, "stale queued /compact must never be delivered after session replacement");
   const cancelledEv = runner.timeline(id).filter((e) => e.type === "compacting" && e.result === "cancelled" && e.trigger === "manual");
   assert.ok(cancelledEv.length >= 1, "dropped queued compact emits explicit manual cancelled compacting event");
+});
+
+test("idea-4285 H1 (r3): runner recovery drops transient server-managed /compact with explicit settlement while replaying ordinary queued work", async () => {
+  const prompts1 = [];
+  const prompts2 = [];
+  const makeAdapter = (prompts) => createAcpAdapter({
+    provider: "codex",
+    mcp: false,
+    resolved: { file: "/bin/fake", args: [] },
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => child.emit("exit", null, "SIGTERM");
+      child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+      child.stdin.on("data", (d) => {
+        for (const l of String(d).split("\n").filter(Boolean)) {
+          const m = JSON.parse(l);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+          } else if (m.method === "_codex/hooks/list") {
+            child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "not found" } });
+          } else if (m.method === "session/new") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: "S-rec", configOptions: [{ id: "model", category: "model", currentValue: "gpt-6.2-sol", options: [{ value: "gpt-6.2-sol" }] }] } });
+            setImmediate(() => upd(child, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", input: null }] }, "S-rec"));
+          } else if (m.method === "session/resume") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { configOptions: [{ id: "model", category: "model", currentValue: "gpt-6.2-sol", options: [{ value: "gpt-6.2-sol" }] }] } });
+          } else if (m.method === "session/prompt") {
+            const text = m.params.prompt.map((p) => p.text ?? "").join("");
+            prompts.push(text);
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      });
+      return child;
+    },
+  });
+
+  const dir = path.join(tmp(), "agents");
+  const runner1 = new Runner({ dir, adapters: { codex: makeAdapter(prompts1) }, turnCaps: { codex: 1, other: 1 } });
+  const id = runner1.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "initial" });
+  await settle();
+  assert.equal(runner1.status(id).compactSupported, true);
+
+  // Simulate a queued managed /compact + an ordinary queued follow-up sitting in the log when the runner restarts.
+  const cEv = runner1.store.append(id, "input", { text: "/compact", serverPing: true, ownTurn: true, compactManaged: true, compactSessionId: "S-rec" });
+  runner1.store.append(id, "status", { status: "queued", ahead: 1 });
+  runner1.store.append(id, "input", { text: "ordinary follow-up after restart", ownTurn: true });
+  runner1.store.append(id, "status", { status: "queued", ahead: 2 });
+  runner1.kill(id);
+
+  // Fresh runner boots on the same log dir and recovers queued work.
+  const runner2 = new Runner({ dir, adapters: { codex: makeAdapter(prompts2) } });
+  const recovered = runner2.recoverQueued();
+  await settle(10);
+
+  assert.ok(recovered.includes(id), "ordinary queued follow-up must still be recovered");
+  assert.equal(prompts2.some((p) => p.includes("/compact")), false, "transient managed /compact must never replay unguarded on recovery");
+  assert.equal(prompts2.some((p) => p.includes("ordinary follow-up after restart")), true, "ordinary queued work must replay unchanged");
+  const tl = runner2.timeline(id);
+  const settled = tl.find((e) => e.type === "compacting" && e.result === "cancelled" && e.reason === "runner-recovery" && e.compactInputSeq === cEv.seq);
+  assert.ok(settled, "dropped managed compaction must emit explicit clean settlement with durable attribution");
+  assert.ok(tl.some((e) => e.type === "inputs-consumed" && Array.isArray(e.seqs) && e.seqs.includes(cEv.seq)), "inputs-consumed drops only managed seq");
+});
+
+test("idea-4285 H2+H3+cancel (r3): real Runner + ACP + reduceTurn + createCompactor survives ordinary input queued during compaction and handles normal cancellation", async () => {
+  let releaseCompact = null;
+  const { runner, prompts } = makeCodexHarness([
+    // Turn 1: initial usage at 220k
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Turn 2: /compact holds briefly so an ordinary follow-up input is queued mid-compaction
+    (c, m) => {
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-live-1", status: "in_progress" }, "S-codex");
+      releaseCompact = () => {
+        upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-live-1", status: "completed" }, "S-codex");
+        upd(c, { sessionUpdate: "usage_update", used: 44_000, size: 258_400 }, "S-codex");
+        c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      };
+    },
+    // Turn 3: ordinary queued follow-up runs after /compact
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 210_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Turn 4: second /compact gets cancelled normally
+    (c, m) => {
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-cancel-2", status: "in_progress" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-cancel-2", status: "cancelled" }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "cancelled" } });
+    },
+  ]);
+
+  const listeners = new Set();
+  const turns = new Map();
+  const emit = (ev) => { for (const l of listeners) l(ev); };
+  runner.subscribe((agentId, e) => {
+    if (e.type === "compacted" || e.type === "compacting") {
+      emit({
+        kind: "timeline",
+        agentId,
+        seq: e.seq,
+        type: e.type,
+        ...(typeof e.active === "boolean" ? { active: e.active } : {}),
+        ...(typeof e.result === "string" ? { result: e.result } : {}),
+        ...(typeof e.trigger === "string" ? { trigger: e.trigger } : {}),
+        ...(typeof e.sessionId === "string" ? { sessionId: e.sessionId } : {}),
+        ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
+      });
+    }
+    const t = turns.get(agentId) ?? turns.set(agentId, { status: "idle" }).get(agentId);
+    const lc = reduceTurn(t, e);
+    if (lc) {
+      emit({
+        ...lc,
+        agentId,
+        ...(Number.isSafeInteger(e.seq) ? { seq: e.seq } : {}),
+        ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
+      });
+    }
+  });
+  const backend = {
+    subscribeEvents(l) { listeners.add(l); return () => listeners.delete(l); },
+    async fetchAgent(agentId) { return { agent: toAgent(runner.status(agentId)) }; },
+    async updateAgent(agentId, body) { runner.updateMeta(agentId, { labels: body.labels }); },
+    async sendAgentPrompt(agentId, text, opts) { return { ok: true, ...runner.send(agentId, text, opts) }; },
+  };
+  const compactor = createCompactor({ runner: backend, timeoutMs: 800, settleMs: 120, idlePollMs: 20, readEvents: (agentId) => runner.timeline(agentId) });
+
+  const id = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "turn 1", systemPrompt: RULES });
+  await settle();
+  const snap1 = toAgent(runner.status(id));
+  assert.equal(canCompact(snap1), true);
+
+  // Start managed /compact; while it is running, queue an ordinary follow-up input (H3: must NOT break same-turn measurement).
+  const runP = compactor.run(snap1, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+  await settle(3);
+  runner.send(id, "ordinary follow-up queued during compact");
+  await settle(2);
+  releaseCompact?.();
+  const res1 = await runP;
+  assert.equal(res1.outcome, "ok");
+  assert.equal(res1.after, 44_000);
+  await settle();
+  assert.ok(prompts.some((p) => p.includes("ordinary follow-up queued during compact")), "queued ordinary input runs on next turn");
+
+  // Normal cancellation on real Runner + ACP + compactor fails closed promptly and uncounted.
+  const snap2 = toAgent(runner.status(id));
+  assert.equal(snap2.tokenUsage?.contextWindowUsedTokens, 210_000);
+  const res2 = await compactor.run(snap2, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" } });
+  assert.equal(res2.outcome, "failed");
+  assert.equal(res2.reason, "compact-failed");
+  assert.equal(res2.uncounted, true);
 });

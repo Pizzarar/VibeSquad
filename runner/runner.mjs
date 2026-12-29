@@ -1732,6 +1732,7 @@ export class Runner {
       }
       let turnEnded = false;
       let permResolved = false;
+      const activeCompactSeq = Number.isSafeInteger(entry.activeCompactInputSeq) ? entry.activeCompactInputSeq : null;
       if (type === 'status') {
         entry.status = data.status;
         if (data.status === 'idle' || data.status === 'running') entry.lastActive = Date.now();
@@ -1747,6 +1748,7 @@ export class Runner {
         if (data.status === 'idle') {
           entry.inflight = 0;
           entry.slashTurn = false; // idea-869: the slash-command turn (if it was one) is over
+          entry.activeCompactInputSeq = null;
           entry.turns++;
           entry.idleProgress = entry.progress;
           // A completed turn ends a plain cancel interrupt; keep review-timeout until a fresh turn starts, and keep process-killing stops.
@@ -1812,7 +1814,10 @@ export class Runner {
         if (canonical === CODEX_LIMITS_PROVIDER) this._pollCodex?.onTurnEnd();
       }
       if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
-      this.store.append(id, type === 'status' ? 'status' : type, data);
+      const stamped = activeCompactSeq !== null && (type === 'status' || type === 'compacting' || type === 'compacted' || type === 'usage' || type === 'turn_done')
+        ? { ...data, compactInputSeq: activeCompactSeq }
+        : data;
+      this.store.append(id, type === 'status' ? 'status' : type, stamped);
       // idea-230: _armPark's timer skips an agent with a pending permission and never re-arms; a permission that resolves while
       // the agent is idle (no turn left to end and re-arm) would leave it unparked forever, so re-arm when the last one clears.
       if (permResolved && !turnEnded && entry.inflight === 0 && entry.turns >= 1 && this._parkable(entry)) this._scheduleParkAfterTurn(id, entry);
@@ -2657,11 +2662,33 @@ export class Runner {
     return { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: this._createdPrompt(id) ?? undefined, resume: sessionId };
   }
 
+  // H1 (idea-4285): transient server-managed /compact inputs never replay unguarded across a runner restart.
+  // Drop only `compactManaged: true` pending entries with explicit clean settlement while leaving ordinary queued work untouched.
+  _cancelManagedCompactsOnRecovery(id) {
+    if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return 0;
+    const f = this._fold(id);
+    const managed = (f?.pending ?? []).filter((p) => p.compactManaged === true && Number.isSafeInteger(p.seq));
+    if (!managed.length) return 0;
+    for (const p of managed) {
+      this.store.append(id, 'compacting', {
+        active: false,
+        result: 'cancelled',
+        trigger: 'manual',
+        reason: 'runner-recovery',
+        compactInputSeq: p.seq,
+        ...(p.compactSessionId ? { sessionId: p.compactSessionId } : {}),
+      });
+    }
+    this.store.append(id, 'inputs-consumed', { seqs: managed.map((p) => p.seq), how: 'dropped-recovery' });
+    return managed.length;
+  }
+
   // An agent whose log ends in a `queued` status never got its turn: nothing was delivered after the queued events. The runner's
   // queue is in memory, so a runner restart drops the job while the log still says queued. Returns the spec to start it (fresh
   // or, when a session was recorded, resumed) and the inputs logged since the last real status, or null if it is not that case.
   _unstartedPlan(id) {
     if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return null; // a queued job already owns these inputs
+    this._cancelManagedCompactsOnRecovery(id);
     // From the fold (idea-307): lastState = the last status, or 'exited' after an exit; pending = the text inputs (not steer-only:
     // those never start a turn) after the last non-queued status (inputs before it were delivered).
     const f = this._fold(id);
@@ -2726,6 +2753,7 @@ export class Runner {
   // pending, where a later queued restart would replay it. Null: nothing owed, or a live process / queued job has them.
   _owedOwn(id) {
     if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return null;
+    this._cancelManagedCompactsOnRecovery(id);
     const f = this._fold(id);
     const own = (f?.pending ?? []).filter((p) => p.own === true && Number.isSafeInteger(p.seq));
     if (!own.length) return null;
@@ -2812,6 +2840,7 @@ export class Runner {
       try {
         // Before the generic age cutoff or a fresh slot can hide an expired wait.
         if (seats.has(id)) continue;
+        this._cancelManagedCompactsOnRecovery(id);
         if (this.folds.get(id)?.lastState === 'queued' && this._timeoutReview(id, Date.now())) continue;
         plan = this._unstartedPlan(id);
       } catch (err) { console.error('queue recovery failed', id, err); }
@@ -3404,7 +3433,10 @@ export class Runner {
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
     const own = behind || mineAt > 0;
-    const seq = this._appendInput(id, text, images, opts, provenance, own ? { ownTurn: true } : {}).seq;
+    const compactInputExtra = opts.compactGuard
+      ? { compactManaged: true, ...(opts.compactGuard.expectedSessionId ? { compactSessionId: opts.compactGuard.expectedSessionId } : {}) }
+      : {};
+    const seq = this._appendInput(id, text, images, opts, provenance, { ...(own ? { ownTurn: true } : {}), ...compactInputExtra }).seq;
     if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
@@ -3416,7 +3448,7 @@ export class Runner {
         ...this._turnJob(id, g, ownTurn),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only
-        ...(opts.compactGuard && i === mineAt ? { compactGuard: opts.compactGuard } : {}), // H1: re-verified on dequeue so stale queued /compact cannot cross session replacement
+        ...(opts.compactGuard && i === mineAt ? { compactGuard: opts.compactGuard, ...(Number.isSafeInteger(seq) ? { compactInputSeq: seq } : {}) } : {}), // H1/H2: re-verified on dequeue and stamps durable turn identity
       };
       return job;
     });
@@ -3500,11 +3532,12 @@ export class Runner {
       const sidOk = !job.compactGuard.expectedSessionId || (live?.sessionId && live.sessionId === job.compactGuard.expectedSessionId);
       const capOk = job.compactGuard.requireCompactSupported !== true || fold?.compactSupported === true;
       if (!live?.handle || live.configStale || !sidOk || !capOk) {
-        this._consumed(job);
+        this._consumed(job, 'dropped');
         this.store.append(job.id, 'compacting', {
           active: false,
           result: 'cancelled',
           trigger: 'manual',
+          ...(Number.isSafeInteger(job.compactInputSeq) ? { compactInputSeq: job.compactInputSeq } : {}),
           ...(job.compactGuard.expectedSessionId ? { sessionId: job.compactGuard.expectedSessionId } : {}),
         });
         return;
@@ -3513,7 +3546,15 @@ export class Runner {
     const entry = this.live.get(job.id) ?? this._resume(job.id, job.spec, { yieldHolds: job.yieldHolds !== false, owner: job.owner === true });
     this._noteOverCap(job, entry);
     this._consumed(job); // idea-869: before the hand-off (a send that throws goes to _failJob, which drops them all the same)
-    this._deliver(entry, job.text, job.images ?? []);
+    if (entry && Number.isSafeInteger(job.compactInputSeq)) entry.activeCompactInputSeq = job.compactInputSeq;
+    try {
+      this._deliver(entry, job.text, job.images ?? []);
+    } catch (err) {
+      if (entry && Number.isSafeInteger(job.compactInputSeq) && entry.activeCompactInputSeq === job.compactInputSeq) {
+        entry.activeCompactInputSeq = null;
+      }
+      throw err;
+    }
   }
 
   // An owner/digest job that begins a fresh turn over the family cap is tracked against its over-cap budget

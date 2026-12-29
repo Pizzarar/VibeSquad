@@ -1231,4 +1231,85 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     assert.equal(res.reason, "unmeasured", label);
     assert.equal(res.uncounted, true, label);
   }
+
+  // H2 (r3): delayed earlier turn_ended (seq <= inputSeq) cannot abort a queued /compact attempt.
+  {
+    const a = { ...K("rn-codex-h2-delayed-end"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
+    const s = scripted(a, {
+      onSend: (_n, later) => {
+        // Delayed turn_ended from earlier turn (seq 7 <= inputSeq 9) arrives before queued /compact starts.
+        later(4, { kind: "turn_ended", outcome: { kind: "completed" }, seq: 7 });
+        later(10, { kind: "turn_started", seq: 10, compactInputSeq: 9 });
+        later(16, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 11, compactInputSeq: 9 });
+        return { ok: true, queued: true, ahead: 1, inputSeq: 9 };
+      },
+      fresh: (n) => (n === 1
+        ? { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }
+        : { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 46_000, lastSeq: 12 }),
+      events: () => [
+        ev("input", { seq: 9, text: "/compact", compactManaged: true }),
+        ev("compacted", { seq: 11, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1", compactInputSeq: 9 }),
+        ev("usage", { seq: 12, contextTokens: 46_000, sessionId: "S1", compactInputSeq: 9 }),
+        ev("turn_done", { seq: 13, compactInputSeq: 9 }),
+      ],
+    });
+    const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    assert.equal(res.outcome, "ok");
+    assert.equal(res.after, 46_000);
+  }
+
+  // M1 (r3): rejected admission restores ALL written attempt/stage/count/timestamp labels via CAS pin without undoing newer attempt state.
+  for (const newerRaced of [false, true]) {
+    const a = {
+      ...K(`rn-codex-m1-cas-${newerRaced}`),
+      provider: "codex",
+      sessionId: "S1",
+      compactSupported: true,
+      usedTokens: 220_000,
+      lastSeq: 8,
+      labels: { role: "lead", "vs.compact-stage": "100000", "vs.compact-count": "1", "vs.compact-attempt-at": "2026-12-29T01:00:00.000Z", [COMPACTED_AT_LABEL]: "2026-12-29T01:00:00.000Z" },
+    };
+    const casOps = [];
+    const runner = {
+      subscribeEvents: () => () => {},
+      async fetchAgent() { return { agent: a }; },
+      async updateAgent() { throw new Error("unexpected unpinned updateAgent"); },
+      async updateLabelsIf(_id, op) {
+        casOps.push(op);
+        if (casOps.length === 1) {
+          a.labels = { ...a.labels, ...op.labels };
+          if (newerRaced) {
+            // Simulate a newer attempt overwriting labels before our rollback runs.
+            a.labels["vs.compact-attempt-at"] = "2026-12-29T02:59:00.000Z";
+            a.labels["vs.compact-stage"] = "250000";
+          }
+          return { applied: true };
+        }
+        // Check CAS precondition against current labels.
+        const match = Object.entries(op.ifLabels ?? {}).every(([k, vals]) => vals.includes(String(a.labels[k] ?? "")));
+        if (!match) return { applied: false };
+        a.labels = { ...a.labels, ...op.labels };
+        return { applied: true };
+      },
+      async sendAgentPrompt() { return { ok: true, queued: false, rejected: true, reason: "busy" }; },
+    };
+    const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20 });
+    const res = await c.run(a, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "2", "vs.compact-attempt-at": "2026-12-29T02:30:00.000Z" },
+    });
+    assert.deepEqual(res, { outcome: "skipped", reason: "busy" });
+    assert.equal(casOps.length, 2, "must perform CAS-pinned rollback");
+    if (!newerRaced) {
+      assert.equal(a.labels["vs.compact-stage"], "100000", "stage restored for immediate next-idle eligibility");
+      assert.equal(a.labels["vs.compact-count"], "1", "count restored");
+      assert.equal(a.labels["vs.compact-attempt-at"], "2026-12-29T01:00:00.000Z", "attempt-at restored");
+      assert.equal(a.labels[COMPACTED_AT_LABEL], "2026-12-29T01:00:00.000Z", "compacted-at restored");
+    } else {
+      assert.equal(a.labels["vs.compact-stage"], "250000", "CAS rollback must never undo newer attempt stage");
+      assert.equal(a.labels["vs.compact-attempt-at"], "2026-12-29T02:59:00.000Z", "CAS rollback must never undo newer attempt timestamp");
+    }
+  }
 });
