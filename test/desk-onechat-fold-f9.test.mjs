@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { browserSkipReason, cleanupShotsDir, findBrowser, resolvePlaywright, shotsDir, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 // F9 (docs/PLAN_DESK_ONECHAT_FOLD.md): with the fold ON the successor dialog has no "Initial prompt" box (the first prompt is
 // `/spawn lead <prompt>` in One Chat); OFF, or no One Chat, keeps the box.
+const shots = shotsDir("desk-oc-f9");
+mkdirSync(shots, { recursive: true });
+test.after(() => cleanupShotsDir(shots));
 const pw = resolvePlaywright({ npx: true });
 const exe = findBrowser();
 const now = new Date().toISOString();
@@ -65,8 +68,6 @@ const run = (name, fn) => test(name, async (t) => {
 });
 
 run("fold ON (default): One Chat on screen, so the dialog has no prompt box, only the hint; Spawn stays enabled", async (session) => {
-  const shots = new URL("../docs/shots/desk-oc-f9/", import.meta.url).pathname; // kept: the task asks for committed shots
-  mkdirSync(shots, { recursive: true });
   for (const theme of ["dark", "light"]) {
     const { page, context } = await open(session, { theme });
     assert.ok(await page.locator("#shell-v2-overlord-chat").count(), "One Chat is on screen");
@@ -84,7 +85,7 @@ run("1000: One Chat is a drawer (always-open rail starts at 1091px), so there is
   assert.equal(await page.locator("#shell-v2-overlord-chat").count(), 0);
   await page.getByText("Initial prompt", { exact: true }).waitFor();
   assert.equal(await page.getByTestId("handoff-prompt-in-onechat").count(), 0);
-  await page.screenshot({ path: new URL("../docs/shots/desk-oc-f9/handoff-no-onechat-1000-dark.png", import.meta.url).pathname, animations: "disabled" });
+  await page.screenshot({ path: join(shots, "handoff-no-onechat-1000-dark.png"), animations: "disabled" });
   await context.close();
 });
 
