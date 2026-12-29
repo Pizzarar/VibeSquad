@@ -92,8 +92,19 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
   let turnDone = false;
   let sessionChanged = false;
   let bSid = sessionId;
+  let baseCost = 0;
+  for (let i = inputIdx - 1; i >= 0; i--) {
+    if (events[i]?.type === "turn_done" && Number.isFinite(Number(events[i].costUsd))) {
+      baseCost = Number(events[i].costUsd);
+      break;
+    }
+  }
+  let tokens = 0;
+  let costUsd;
+  let explicitSummary = null;
+  const summaryChunks = [];
   // H2+M2: for managed runtime attempts with returned inputSeq, require explicit exact compactInputSeq on all
-  // boundary/usage/terminal evidence; untagged events never settle or satisfy the attempt.
+  // boundary/usage/spend/summary/terminal evidence; untagged events never settle or satisfy the attempt.
   const requireTag = Boolean(strictManaged && Number.isSafeInteger(inputSeq));
   const hasTaggedTurn = requireTag || (Number.isSafeInteger(inputSeq) && events.slice(inputIdx + 1).some((e) => e?.compactInputSeq === inputSeq));
 
@@ -110,7 +121,7 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
       ? e.compactInputSeq === inputSeq
       : (!hasTaggedTurn || e.compactInputSeq === inputSeq);
     if (e.type === "compacted") {
-      if (boundary) break; // later compaction: never borrow its usage
+      if (boundary) break; // later compaction: never borrow its usage/spend/summary
       if (!isThisAttemptEvent) continue;
       if (e.trigger === "auto") continue;
       if (runtimeCap && e.trigger !== "manual") continue;
@@ -119,25 +130,37 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
       boundary = e;
       boundaryIdx = i;
       if (typeof e.sessionId === "string" && e.sessionId) bSid = e.sessionId;
+      if (typeof e.summary === "string" && e.summary.trim()) explicitSummary = e.summary.trim();
       continue;
     }
-    if (e.type === "usage" && boundaryIdx >= 0) {
+    if (e.type === "output" && isThisAttemptEvent && typeof e.text === "string" && e.text.trim()) {
+      summaryChunks.push(e.text.trim());
+      continue;
+    }
+    if (e.type === "usage") {
       if (!isThisAttemptEvent) continue;
-      if (e.compacted === true || e.estimated === true) continue;
-      if (bSid && typeof e.sessionId === "string" && e.sessionId && e.sessionId !== bSid) continue;
-      const ctx = num(e.contextTokens);
-      if (ctx > 0) postUsage = ctx;
+      if (e.windowOnly !== true) tokens += num(e.inputTokens) + num(e.outputTokens);
+      if (boundaryIdx >= 0) {
+        if (e.compacted === true || e.estimated === true) continue;
+        if (bSid && typeof e.sessionId === "string" && e.sessionId && e.sessionId !== bSid) continue;
+        const ctx = num(e.contextTokens);
+        if (ctx > 0) postUsage = ctx;
+      }
       continue;
     }
     if (e.type === "turn_done" || (hasTaggedTurn && e.type === "status" && e.status === "idle" && e.compactInputSeq === inputSeq)) {
       if (!isThisAttemptEvent) continue;
+      if (e.type === "turn_done" && Number.isFinite(Number(e.costUsd))) {
+        costUsd = costDelta(Number(e.costUsd), baseCost);
+      }
       if (boundaryIdx >= 0 || runtimeCap) {
         turnDone = true;
         break;
       }
     }
   }
-  return { boundary, postUsage, turnDone, sessionChanged };
+  const summary = explicitSummary || summaryChunks.join("\n").trim() || null;
+  return { boundary, postUsage, turnDone, sessionChanged, tokens, ...(costUsd !== undefined ? { costUsd } : {}), ...(summary ? { summary } : {}) };
 }
 
 /**
@@ -428,16 +451,27 @@ export function createCompactor({
       let attempt = null;
       try {
         const events = await readEvents(id);
-        r = compactSpendFromLog(events);
-        summary = compactSummaryFromLog(events);
-        if (runtimeCap) attempt = attemptOutcomeFromLog(events, { inputSeq, minSeq, sessionId: startSessionId, boundarySeq, runtimeCap: true, strictManaged });
+        if (runtimeCap) {
+          // M2: bind spend, summary, and usage strictly to this exact managed attempt; never fall back to latest-log.
+          attempt = attemptOutcomeFromLog(events, { inputSeq, minSeq, sessionId: startSessionId, boundarySeq, runtimeCap: true, strictManaged });
+        } else {
+          r = compactSpendFromLog(events);
+          summary = compactSummaryFromLog(events);
+        }
       } catch { /* unreadable log: no spend figure */ }
       const ready = runtimeCap
-        ? Boolean(attempt?.turnDone || (attempt?.boundary && attempt?.postUsage !== null))
+        ? Boolean(attempt?.turnDone || (attempt?.boundary && attempt?.postUsage !== null && attempt?.costUsd !== undefined))
         : (r?.costUsd !== undefined);
       if (ready || Date.now() - t0 >= settleMs) {
-        const base = r ? { ...r, ...(summary ? { summary } : {}) } : (summary ? { summary } : null);
-        return runtimeCap ? { ...(base ?? {}), attempt } : base;
+        if (runtimeCap) {
+          return {
+            attempt,
+            ...(attempt?.costUsd !== undefined ? { costUsd: attempt.costUsd } : {}),
+            ...(attempt?.boundary ? { tokens: attempt.tokens } : {}),
+            ...(attempt?.summary ? { summary: attempt.summary } : {}),
+          };
+        }
+        return r ? { ...r, ...(summary ? { summary } : {}) } : (summary ? { summary } : null);
       }
       await new Promise((res) => setTimeout(res, 50));
     }
@@ -537,18 +571,26 @@ export function createCompactor({
       return { applied: r?.applied === true };
     };
     let writtenLabels = null;
-    const baseLabels = (now?.labels && typeof now.labels === "object") ? now.labels : labels;
     const replacedValues = {};
+    const attemptRaw = patch?.[COMPACT_ATTEMPT_AT_LABEL];
+    const attemptMs = attemptRaw ? parseCompactAttempt(attemptRaw).ms : 0;
+    const compactedAt = new Date(attemptMs > 0 ? attemptMs : Date.now()).toISOString();
+    writtenLabels = { ...(patch ?? {}), [COMPACTED_AT_LABEL]: compactedAt };
+    // M1: fail closed before initial stamp if the fresh snapshot's stage/count/cooldown labels already diverged
+    // from the caller's plan-basis labels (never stamp a stale plan merely by matching fresh values).
+    if (runtimeCap && now?.labels && typeof now.labels === "object") {
+      const checkKeys = new Set([...Object.keys(writtenLabels), COMPACTED_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_ATTEMPT_AT_LABEL, "vs.compact-stage"]);
+      for (const k of checkKeys) {
+        if (String(now.labels[k] ?? "").trim() !== String(labels[k] ?? "").trim()) {
+          tried.delete(id);
+          return { outcome: "skipped", reason: "stale-plan" };
+        }
+      }
+    }
     try {
-      const attemptRaw = patch?.[COMPACT_ATTEMPT_AT_LABEL];
-      const attemptMs = attemptRaw ? parseCompactAttempt(attemptRaw).ms : 0;
-      const compactedAt = new Date(attemptMs > 0 ? attemptMs : Date.now()).toISOString();
-      writtenLabels = { ...(patch ?? {}), [COMPACTED_AT_LABEL]: compactedAt };
-      // M1: snapshot actual values replaced from the fresh label state and CAS-pin initial stamp for runtimeCap
-      // so a concurrent before-stamp race cannot be overwritten.
       const initialIf = {};
       for (const k of Object.keys(writtenLabels)) {
-        const prev = String(baseLabels[k] ?? "").trim();
+        const prev = String(labels[k] ?? "").trim();
         replacedValues[k] = prev;
         initialIf[k] = [prev];
       }
@@ -560,6 +602,23 @@ export function createCompactor({
     } catch {
       return finish("failed", { reason: "label-write" }); // without the label a replay could loop: do not compact
     }
+    const casRollback = async (rollback) => {
+      if (!writtenLabels) return false;
+      const expected = {};
+      for (const [k, v] of Object.entries(writtenLabels)) expected[k] = [String(v)];
+      try {
+        if (typeof runner.updateLabelsIf === "function") {
+          return (await writeLabels(rollback, expected)).applied;
+        }
+        const cur = await freshAgent(id);
+        const curLabels = cur?.labels;
+        const unchanged = !curLabels || Object.entries(writtenLabels).every(([k, v]) => curLabels[k] === undefined || String(curLabels[k]) === String(v));
+        if (!unchanged) return false;
+        return (await writeLabels(rollback)).applied;
+      } catch {
+        return false;
+      }
+    };
     // idea-2912: an armed attempt that never compacted (send failed, no boundary, the turn failed, or a boundary with no measure
     // and no meter drop: agy's quota notice ends the /compact turn and the adapter still synthesizes `compacted`) is not counted.
     // vs.compacted-at and vs.compact-count go back to what they read before this run, so the life cap and the compacted stamp
@@ -569,11 +628,19 @@ export function createCompactor({
       if (!armed) return finish("failed", { reason, ...extra });
       const n = Number(patch?.[COMPACT_COUNT_LABEL]);
       const rollback = {
-        [COMPACTED_AT_LABEL]: String(labels[COMPACTED_AT_LABEL] ?? ""),
-        ...(Number.isFinite(n) && n > 0 ? { [COMPACT_COUNT_LABEL]: n > 1 ? String(n - 1) : "" } : {}),
+        [COMPACTED_AT_LABEL]: replacedValues[COMPACTED_AT_LABEL] ?? String(labels[COMPACTED_AT_LABEL] ?? ""),
+        ...(Number.isFinite(n) && n > 0
+          ? { [COMPACT_COUNT_LABEL]: Object.hasOwn(replacedValues, COMPACT_COUNT_LABEL) ? replacedValues[COMPACT_COUNT_LABEL] : (n > 1 ? String(n - 1) : "") }
+          : {}),
       };
+      // H1: for managed runtime attempts, use attempt-owned CAS rollback so queue cancellation or failure
+      // can never overwrite a newer attempt's labels.
       let rolledBack = true;
-      try { rolledBack = (await writeLabels(rollback)).applied; } catch { rolledBack = false; }
+      if (runtimeCap) {
+        rolledBack = await casRollback(rollback);
+      } else {
+        try { rolledBack = (await writeLabels(rollback)).applied; } catch { rolledBack = false; }
+      }
       // A rollback that did not land leaves the attempt counted (fails safe: one life-cap slot, never a retry loop).
       return finish("failed", { reason, ...extra, ...(rolledBack ? { uncounted: true, rollback } : {}) });
     };
@@ -587,11 +654,18 @@ export function createCompactor({
       attempts = 1;
       let sent;
       try {
+        const guardRole = String(labels.role ?? "").trim();
+        const guardTeam = String(labels.team ?? labels.squad ?? "").trim();
+        const guardLane = String(labels.lane ?? "").trim();
         const compactGuard = runtimeCap || startSessionId
           ? {
               requireIdle: true,
               ...(runtimeCap ? { requireCompactSupported: true } : {}),
               ...(startSessionId ? { expectedSessionId: startSessionId } : {}),
+              ...(guardRole ? { expectedRole: guardRole } : {}),
+              ...(guardTeam ? { expectedTeam: guardTeam } : {}),
+              ...(guardLane ? { expectedLane: guardLane } : {}),
+              expectedArchived: Boolean(agent.archivedAt),
             }
           : undefined;
         sent = await runner.sendAgentPrompt(id, compactCommand(agent, focus), { serverPing: true, ...(compactGuard ? { compactGuard } : {}) });
@@ -599,28 +673,14 @@ export function createCompactor({
         return await failNotCounted("send");
       }
       if (sent?.rejected === true) {
-        // H1 + M1: runner-side admission precondition failed (busy, session changed, or capability withdrawn).
+        // H1 + M1: runner-side admission precondition failed (busy, role-changed, session changed, or capability withdrawn).
         // Restore only the exact values this attempt replaced via CAS pin if still the attempt owner.
         tried.delete(id);
-        if (writtenLabels) {
-          const rollback = {};
-          const expected = {};
-          for (const [k, v] of Object.entries(writtenLabels)) {
-            rollback[k] = replacedValues[k] ?? "";
-            expected[k] = [String(v)];
-          }
-          try {
-            if (typeof runner.updateLabelsIf === "function") {
-              await writeLabels(rollback, expected);
-            } else {
-              const cur = await freshAgent(id);
-              const curLabels = cur?.labels;
-              const unchanged = !curLabels || Object.entries(writtenLabels).every(([k, v]) => curLabels[k] === undefined || String(curLabels[k]) === String(v));
-              if (unchanged) await writeLabels(rollback);
-            }
-          } catch { /* best-effort rollback */ }
-        }
-        return { outcome: "skipped", reason: sent.reason === "busy" ? "busy" : "no-compact" };
+        const rollback = {};
+        for (const k of Object.keys(writtenLabels)) rollback[k] = replacedValues[k] ?? "";
+        await casRollback(rollback);
+        const skipReason = sent.reason === "busy" ? "busy" : sent.reason === "role-changed" ? "role-changed" : "no-compact";
+        return { outcome: "skipped", reason: skipReason };
       }
       if (Number.isSafeInteger(sent?.inputSeq)) {
         inputSeq = sent.inputSeq;

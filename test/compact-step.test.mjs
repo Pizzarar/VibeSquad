@@ -1323,7 +1323,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       async sendAgentPrompt() { sends++; return { ok: true, queued: false, rejected: true, reason: "busy" }; },
     };
     const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20 });
-    const res = await c.run(a, {
+    const res = await c.run({ ...a, labels: { ...a.labels } }, {
       focus: "keep",
       cap: 150_000,
       armed: true,
@@ -1346,5 +1346,115 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       assert.equal(a.labels["vs.compact-stage"], "250000", "CAS rollback must never undo newer attempt stage");
       assert.equal(a.labels["vs.compact-attempt-at"], "2026-12-29T02:59:00.000Z", "CAS rollback must never undo newer attempt timestamp");
     }
+  }
+
+  // M1 (r5): stale plan (fresh snapshot stage/count/cooldown already diverged from caller's snapshot) fails closed before initial stamp.
+  {
+    const staleAgent = {
+      ...K("rn-codex-m1-stale-plan"),
+      provider: "codex",
+      sessionId: "S1",
+      compactSupported: true,
+      usedTokens: 220_000,
+      lastSeq: 8,
+      labels: { role: "lead", "vs.compact-stage": "100000", "vs.compact-count": "1" },
+    };
+    let labelWrites = 0;
+    let sends = 0;
+    const runner = {
+      subscribeEvents: () => () => {},
+      async fetchAgent() {
+        return {
+          agent: {
+            ...staleAgent,
+            labels: { role: "lead", "vs.compact-stage": "250000", "vs.compact-count": "2", "vs.compact-attempt-at": "2026-12-29T02:50:00.000Z" },
+          },
+        };
+      },
+      async updateLabelsIf() { labelWrites++; return { applied: true }; },
+      async sendAgentPrompt() { sends++; return { ok: true, queued: false }; },
+    };
+    const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20 });
+    const res = await c.run(staleAgent, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" } });
+    assert.deepEqual(res, { outcome: "skipped", reason: "stale-plan" });
+    assert.equal(labelWrites, 0, "stale plan must not stamp labels");
+    assert.equal(sends, 0, "stale plan must not dispatch /compact");
+  }
+
+  // H1 (r5): queue cancellation (failNotCounted) uses attempt-owned CAS rollback so it never overwrites newer attempt labels.
+  {
+    const a = {
+      ...K("rn-codex-h1-cancel-cas"),
+      provider: "codex",
+      sessionId: "S1",
+      compactSupported: true,
+      usedTokens: 220_000,
+      lastSeq: 8,
+      labels: { role: "lead", "vs.compact-stage": "100000", "vs.compact-count": "1", [COMPACTED_AT_LABEL]: "2026-12-29T01:00:00.000Z" },
+    };
+    const listeners = new Set();
+    let casCount = 0;
+    const runner = {
+      subscribeEvents: (l) => { listeners.add(l); return () => listeners.delete(l); },
+      async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
+      async updateLabelsIf(_id, op) {
+        casCount++;
+        const match = Object.entries(op.ifLabels ?? {}).every(([k, vals]) => vals.includes(String(a.labels[k] ?? "").trim()));
+        if (!match) return { applied: false };
+        a.labels = { ...a.labels, ...op.labels };
+        return { applied: true };
+      },
+      async sendAgentPrompt() {
+        // Newer attempt overwrites labels before queued cancellation arrives.
+        a.labels["vs.compact-count"] = "5";
+        a.labels[COMPACTED_AT_LABEL] = "2026-12-29T02:59:59.000Z";
+        setTimeout(() => {
+          for (const l of listeners) l({ agentId: a.id, kind: "timeline", type: "compacting", active: false, result: "cancelled", trigger: "manual", sessionId: "S1", seq: 10, compactInputSeq: 9 });
+        }, 10);
+        return { ok: true, queued: true, ahead: 1, inputSeq: 9 };
+      },
+    };
+    const c = createCompactor({ runner, timeoutMs: 200, queueTimeoutMs: 200, settleMs: 20 });
+    const res = await c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" } });
+    assert.equal(res.outcome, "failed");
+    assert.equal(res.reason, "compact-failed");
+    assert.equal(res.uncounted, undefined, "rejected CAS rollback must not report uncounted");
+    assert.equal(casCount, 2, "initial stamp + CAS rollback attempted");
+    assert.equal(a.labels["vs.compact-count"], "5", "queue cancellation rollback must never overwrite newer count");
+    assert.equal(a.labels[COMPACTED_AT_LABEL], "2026-12-29T02:59:59.000Z", "queue cancellation rollback must never overwrite newer compacted-at");
+  }
+
+  // M2 (r5): summary and spend are bound strictly to this managed attempt; never borrow later unrelated turn/compaction summary or spend.
+  {
+    const a = { ...K("rn-codex-m2-bound-spend"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
+    const s = scripted(a, {
+      onSend: (_n, later) => {
+        later(5, { kind: "turn_started", seq: 10, compactInputSeq: 9 });
+        later(10, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 11, compactInputSeq: 9 });
+        return { ok: true, queued: false, inputSeq: 9 };
+      },
+      fresh: (n) => (n === 1
+        ? { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }
+        : { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 43_000, lastSeq: 15 }),
+      events: () => [
+        ev("turn_done", { seq: 8, costUsd: 1.0 }),
+        ev("input", { seq: 9, text: "/compact", compactManaged: true }),
+        ev("compacted", { seq: 11, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1", compactInputSeq: 9 }),
+        ev("usage", { seq: 12, contextTokens: 43_000, inputTokens: 1000, outputTokens: 200, sessionId: "S1", compactInputSeq: 9 }),
+        ev("turn_done", { seq: 13, costUsd: 1.12, compactInputSeq: 9 }),
+        // Later unrelated compaction with different summary and higher spend must NEVER be borrowed.
+        ev("input", { seq: 14, text: "/compact" }),
+        ev("output", { seq: 15, text: "LATER UNRELATED SUMMARY" }),
+        ev("compacted", { seq: 16, before: 180_000, trigger: "manual", summary: "LATER UNRELATED SUMMARY" }),
+        ev("usage", { seq: 17, contextTokens: 30_000, inputTokens: 50_000, outputTokens: 5_000 }),
+        ev("turn_done", { seq: 18, costUsd: 5.99 }),
+      ],
+    });
+    const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    assert.equal(res.outcome, "ok");
+    assert.equal(res.after, 43_000);
+    assert.equal(res.costUsd, 0.12, "spend must come from exact managed attempt, not later turn");
+    assert.equal(res.tokens, 1200, "tokens must come from exact managed attempt");
+    assert.equal(res.summary, undefined, "must not borrow later unrelated summary");
   }
 });

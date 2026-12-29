@@ -2023,3 +2023,107 @@ test("idea-4285 H2+M2 (r4): actual HTTP -> RunnerBackend -> Runner ignores inter
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("idea-4285 H2 (r5): actual HTTP -> RunnerBackend -> Runner revalidates role/lane authority at admission and queued delivery with unchanged session", async () => {
+  let releaseBlocker = null;
+  const promptsByRole = { blocker: [], lead: [] };
+  let spawnCount = 0;
+  const spawnImpl = () => {
+    const which = spawnCount++ === 0 ? "blocker" : "lead";
+    const sid = which === "blocker" ? "S-blk-h2" : "S-lead-h2";
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit("exit", null, "SIGTERM");
+    child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+    child.stdin.on("data", (d) => {
+      for (const l of String(d).split("\n").filter(Boolean)) {
+        const m = JSON.parse(l);
+        if (m.method === "initialize") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, agentCapabilities: {} } });
+        } else if (m.method === "_codex/hooks/list") {
+          child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "not found" } });
+        } else if (m.method === "session/new") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: sid, configOptions: [{ id: "model", category: "model", currentValue: "gpt-6.2-sol", options: [{ value: "gpt-6.2-sol" }] }] } });
+          setImmediate(() => upd(child, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", input: null }] }, sid));
+        } else if (m.method === "session/prompt") {
+          const text = m.params.prompt.map((p) => p.text ?? "").join("");
+          promptsByRole[which].push(text);
+          if (which === "blocker" && text === "hold") {
+            releaseBlocker = () => child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          } else {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      }
+    });
+    return child;
+  };
+
+  const home = tmp();
+  const dir = path.join(home, "agents");
+  const adapter = createAcpAdapter({ spawnImpl, provider: "codex", mcp: false, resolved: { file: "/bin/fake", args: [] } });
+  const runner = new Runner({ dir, adapters: { codex: adapter }, turnCaps: { codex: 1, other: 1 } });
+  const token = "test-tok-h2-auth";
+  const server = createServer(runner, { token });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  writeDiscovery(home, { port, token });
+  const client = new RunnerClient({ home, env: {} });
+  const backend = new RunnerBackend({ client });
+  try {
+    const blockerId = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "b0" });
+    await settle();
+    const leadId = runner.create({
+      provider: "codex",
+      cwd: ".",
+      model: "gpt-6.2-sol",
+      prompt: "l0",
+      meta: { role: "lead", team: "vibesquad", lane: "solid", labels: { role: "lead", team: "vibesquad", lane: "solid" } },
+    });
+    await settle();
+    assert.equal(runner.status(leadId).compactSupported, true);
+
+    // 1. Admission check via HTTP: lane reassigned while sessionId is unchanged -> rejected synchronously.
+    runner.updateMeta(leadId, { lane: "other", labels: { lane: "other" } });
+    const rejLane = await backend.sendAgentPrompt(leadId, "/compact", {
+      serverPing: true,
+      compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-lead-h2", expectedRole: "lead", expectedTeam: "vibesquad", expectedLane: "solid", expectedArchived: false },
+    });
+    assert.equal(rejLane.rejected, true);
+    assert.equal(rejLane.reason, "role-changed");
+    assert.equal(promptsByRole.lead.includes("/compact"), false);
+
+    // Restore lane, hold family turn slot, queue guarded /compact, then retire lead with unchanged sessionId.
+    runner.updateMeta(leadId, { lane: "solid", labels: { lane: "solid" } });
+    runner.send(blockerId, "hold");
+    await settle(3);
+    const queued = await backend.sendAgentPrompt(leadId, "/compact", {
+      serverPing: true,
+      compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-lead-h2", expectedRole: "lead", expectedTeam: "vibesquad", expectedLane: "solid", expectedArchived: false },
+    });
+    assert.equal(queued.queued, true);
+    assert.ok(Number.isSafeInteger(queued.inputSeq));
+
+    // Retire lead while queued (same live sessionId S-lead-h2).
+    runner.updateMeta(leadId, { role: "former-lead", labels: { role: "former-lead" } });
+    releaseBlocker?.();
+    await settle(6);
+
+    assert.equal(promptsByRole.lead.includes("/compact"), false, "retired lead must never receive queued /compact even with unchanged session");
+    assert.equal(runner.status(leadId).status, "idle", "visible status restored to idle after queued drop");
+    const tl = runner.timeline(leadId);
+    assert.ok(tl.some((e) => e.type === "inputs-consumed" && Array.isArray(e.seqs) && e.seqs.includes(queued.inputSeq)));
+    assert.ok(tl.some((e) => e.type === "compacting" && e.result === "cancelled" && e.compactInputSeq === queued.inputSeq));
+
+    // Ordinary input (no compactGuard) still works without any new gate.
+    const ord = await backend.sendAgentPrompt(leadId, "ordinary question", { owner: true });
+    assert.equal(ord.rejected, undefined);
+    assert.equal("inputSeq" in ord, false);
+    await settle(4);
+    assert.equal(promptsByRole.lead.includes("ordinary question"), true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

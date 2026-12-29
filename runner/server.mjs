@@ -450,6 +450,10 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
               ...(b.compactGuard.requireIdle === true ? { requireIdle: true } : {}),
               ...(b.compactGuard.requireCompactSupported === true ? { requireCompactSupported: true } : {}),
               ...(typeof b.compactGuard.expectedSessionId === 'string' && b.compactGuard.expectedSessionId ? { expectedSessionId: b.compactGuard.expectedSessionId } : {}),
+              ...(typeof b.compactGuard.expectedRole === 'string' && b.compactGuard.expectedRole ? { expectedRole: b.compactGuard.expectedRole } : {}),
+              ...(typeof b.compactGuard.expectedTeam === 'string' && b.compactGuard.expectedTeam ? { expectedTeam: b.compactGuard.expectedTeam } : {}),
+              ...(typeof b.compactGuard.expectedLane === 'string' && b.compactGuard.expectedLane ? { expectedLane: b.compactGuard.expectedLane } : {}),
+              ...(typeof b.compactGuard.expectedArchived === 'boolean' ? { expectedArchived: b.compactGuard.expectedArchived } : {}),
             }
           : null;
         // steerOnly (idea-169): join the open turn or drop ({ delivered: false, reason }); never starts a turn. Any caller may ask: it is strictly weaker.

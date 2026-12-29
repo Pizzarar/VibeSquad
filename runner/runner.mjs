@@ -1814,7 +1814,7 @@ export class Runner {
         if (canonical === CODEX_LIMITS_PROVIDER) this._pollCodex?.onTurnEnd();
       }
       if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
-      const stamped = activeCompactSeq !== null && (type === 'status' || type === 'compacting' || type === 'compacted' || type === 'usage' || type === 'turn_done' || type === 'error')
+      const stamped = activeCompactSeq !== null && (type === 'status' || type === 'compacting' || type === 'compacted' || type === 'usage' || type === 'turn_done' || type === 'error' || type === 'output')
         ? { ...data, compactInputSeq: activeCompactSeq }
         : data;
       this.store.append(id, type === 'status' ? 'status' : type, stamped);
@@ -3463,10 +3463,27 @@ export class Runner {
     return finish(seq);
   }
 
+  _compactGuardAuthorityOk(fold, guard) {
+    if (!fold) return false;
+    if (guard.expectedArchived !== undefined && Boolean(fold.archivedAt) !== Boolean(guard.expectedArchived)) return false;
+    const ident = identityOf(fold.meta);
+    const curLabels = projectedLabels(fold.meta);
+    const curRole = String(ident.role ?? curLabels.role ?? '').trim();
+    const curTeam = String(ident.team ?? curLabels.team ?? curLabels.squad ?? '').trim();
+    const curLane = String(ident.lane ?? curLabels.lane ?? '').trim();
+    if (typeof guard.expectedRole === 'string' && guard.expectedRole) {
+      if (curRole !== guard.expectedRole || isRetiredMeta(fold.meta)) return false;
+    }
+    if (typeof guard.expectedTeam === 'string' && guard.expectedTeam && curTeam !== guard.expectedTeam) return false;
+    if (typeof guard.expectedLane === 'string' && guard.expectedLane && curLane !== guard.expectedLane) return false;
+    return true;
+  }
+
   _checkCompactGuard(id, guard) {
     if (!guard || typeof guard !== 'object') return null;
     const live = this.live.get(id);
     const fold = this._fold(id);
+    if (!this._compactGuardAuthorityOk(fold, guard)) return { reason: 'role-changed' };
     const queued = this.queue.some((j) => j.id === id);
     if (guard.requireIdle === true) {
       const idle = Boolean(live?.handle) && live.inflight === 0 && !live.configStale && !queued && (live.status === 'idle' || live.status === 'ready');
@@ -3530,12 +3547,14 @@ export class Runner {
   // family cap as an over-cap owner turn (tracked for the +OWNER_OVER_CAP budget).
   _deliverJob(job) {
     if (job.compactGuard) {
-      // H1: stale queued /compact must never cross a session replacement, dead process, or withdrawn capability.
+      // H1 + H2: stale queued /compact must never cross a session replacement, dead process, withdrawn capability,
+      // or retired/reassigned role authority (even with an unchanged session).
       const live = this.live.get(job.id);
       const fold = this._fold(job.id);
       const sidOk = !job.compactGuard.expectedSessionId || (live?.sessionId && live.sessionId === job.compactGuard.expectedSessionId);
       const capOk = job.compactGuard.requireCompactSupported !== true || fold?.compactSupported === true;
-      if (!live?.handle || live.configStale || !sidOk || !capOk) {
+      const authOk = this._compactGuardAuthorityOk(fold, job.compactGuard);
+      if (!live?.handle || live.configStale || !sidOk || !capOk || !authOk) {
         if (Number.isSafeInteger(job.compactInputSeq)) {
           try { this.store.append(job.id, 'inputs-consumed', { seqs: [job.compactInputSeq], how: 'dropped' }); } catch { /* log gone */ }
         } else {
