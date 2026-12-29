@@ -2201,3 +2201,249 @@ test("idea-4285 H3+M2+M3 (r6): Codex ignores session_info_update markers and for
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("idea-4285 H1+H2 (r7): real HTTP lost POST response reconciles exact managed input without duplicate dispatch; unreconcilable transport and missing identity fail closed keeping owned + pin", async () => {
+  const { home, runner, prompts } = makeCodexHarness([
+    // Turn 1: initial usage at 220k
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Turn 2: /compact admitted by runner even though HTTP POST response is dropped on the wire!
+    (c, m) => {
+      setTimeout(() => {
+        upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-lost-resp", status: "in_progress" }, "S-codex");
+        upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-lost-resp", status: "completed" }, "S-codex");
+        upd(c, { sessionUpdate: "usage_update", used: 45_000, size: 258_400 }, "S-codex");
+        c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      }, 25);
+    },
+    // Turn 3: raise usage back to 220k for unreconcilable / missing-identity checks
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Turn 4: /compact admitted but HTTP response dropped AND log unreadable
+    (c, m) => {
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-unrec", status: "in_progress" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-unrec", status: "completed" }, "S-codex");
+      upd(c, { sessionUpdate: "usage_update", used: 44_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Turn 5: raise usage back to 220k for step 3 (missing-identity)
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Turn 6: /compact whose HTTP response is stripped of inputSeq
+    (c, m) => {
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-noid", status: "in_progress" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-noid", status: "completed" }, "S-codex");
+      upd(c, { sessionUpdate: "usage_update", used: 43_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+  ]);
+
+  const token = "test-tok-r7-h1";
+  const server = createServer(runner, { token });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  writeDiscovery(home, { port, token });
+
+  let mode = "drop-after-admit"; // "drop-after-admit" | "strip-input-seq" | "normal"
+  const fetchImpl = async (url, init) => {
+    const res = await fetch(url, init);
+    if (init?.method === "POST" && /\/agents\/[^/]+\/input$/.test(String(url))) {
+      if (mode === "drop-after-admit") {
+        // Runner already admitted and persisted the input; simulate lost HTTP response on wire.
+        const err = new Error("other side closed");
+        err.cause = { code: "UND_ERR_SOCKET" };
+        throw err;
+      }
+      if (mode === "strip-input-seq") {
+        const data = await res.json();
+        delete data.inputSeq;
+        return new Response(JSON.stringify(data), { status: res.status, headers: { "content-type": "application/json" } });
+      }
+    }
+    return res;
+  };
+  const client = new RunnerClient({ home, env: {}, fetchImpl });
+  const backend = new RunnerBackend({ client });
+  let allowLogRead = true;
+  const compactor = createCompactor({
+    runner: backend,
+    timeoutMs: 1200,
+    settleMs: 120,
+    idlePollMs: 20,
+    readEvents: (agentId) => (allowLogRead ? runner.timeline(agentId) : []),
+  });
+
+  try {
+    const id = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "t1", systemPrompt: RULES, meta: { role: "lead", team: "t1", lane: "l1" } });
+    await settle(6);
+
+    // 1. H1: Lost HTTP POST response after runner admission -> reconciles exact managed input via clientMsgId, settles ok, zero duplicate dispatch.
+    const snap1 = (await backend.fetchAgent(id)).agent;
+    const res1 = await compactor.run(snap1, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" },
+    });
+    assert.equal(res1.outcome, "ok", "reconciled lost-response managed compaction must settle ok");
+    assert.equal(res1.after, 45_000);
+    assert.equal(res1.labelOwnership, "owned");
+    assert.ok(res1.attemptPin?.ifLabels?.["vs.compact-attempt-id"]?.[0]);
+    assert.equal(prompts.filter((p) => p.includes("/compact")).length, 1, "zero duplicate dispatch on lost response");
+
+    // Raise context back to 220k.
+    mode = "normal";
+    runner.send(id, "raise again");
+    await settle(6);
+
+    // 2. H1: Lost HTTP POST response when durable log is unreadable -> NEVER rolls back, keeps owned + pin, fails closed.
+    mode = "drop-after-admit";
+    allowLogRead = false;
+    const snap2 = (await backend.fetchAgent(id)).agent;
+    const res2 = await compactor.run(snap2, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" },
+    });
+    assert.equal(res2.outcome, "failed");
+    assert.equal(res2.reason, "send");
+    assert.equal(res2.uncounted, undefined, "uncertain transport must never mark uncounted");
+    assert.equal(res2.labelOwnership, "owned", "uncertain transport keeps ownership");
+    assert.ok(res2.attemptPin?.ifLabels?.["vs.compact-attempt-id"]?.[0]);
+    const afterUncertain = (await backend.fetchAgent(id)).agent;
+    assert.equal(afterUncertain.labels["vs.compact-count"], "2", "stamped labels preserved without rollback");
+
+    // 3. H2: Real HTTP 2xx response missing inputSeq (and unreadable log) -> fails closed as missing-identity, keeps owned + pin.
+    mode = "normal";
+    runner.send(id, "raise for missing-id");
+    await settle(6);
+    mode = "strip-input-seq";
+    const snap3 = (await backend.fetchAgent(id)).agent;
+    const res3 = await compactor.run(snap3, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "3" },
+    });
+    assert.equal(res3.outcome, "failed");
+    assert.equal(res3.reason, "missing-identity");
+    assert.equal(res3.labelOwnership, "owned");
+    assert.ok(res3.attemptPin?.ifLabels?.["vs.compact-attempt-id"]?.[0]);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("idea-4285 M1+M3 (r7): real HTTP Buddy alias + squad fallback admitted/pinned cleanly and pre-delivery queue drop triggers full atomic CAS rollback", async () => {
+  let releaseBlocker = null;
+  let targetChild = null;
+  let spawnCount = 0;
+  const spawnImpl = () => {
+    const role = spawnCount++ === 0 ? "blocker" : "target";
+    const sid = role === "blocker" ? "S-blocker" : "S-buddy";
+    const child = new EventEmitter();
+    if (role === "target") targetChild = child;
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit("exit", null, "SIGTERM");
+    child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+    child.stdin.on("data", (d) => {
+      for (const l of String(d).split("\n").filter(Boolean)) {
+        const m = JSON.parse(l);
+        if (m.method === "initialize") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, agentCapabilities: {} } });
+        } else if (m.method === "_codex/hooks/list") {
+          child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "not found" } });
+        } else if (m.method === "session/new") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: sid, configOptions: [{ id: "model", category: "model", currentValue: "gpt-6.2-sol", options: [{ value: "gpt-6.2-sol" }] }] } });
+          setImmediate(() => upd(child, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", input: null }] }, sid));
+        } else if (m.method === "session/prompt") {
+          const text = m.params.prompt.map((p) => p.text ?? "").join("");
+          if (role === "blocker" && text === "hold slot") {
+            releaseBlocker = () => child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          } else {
+            upd(child, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, sid);
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      }
+    });
+    return child;
+  };
+
+  const home = tmp();
+  const runner = new Runner({
+    dir: path.join(home, "runner"),
+    adapters: { codex: createAcpAdapter({ spawnImpl, provider: "codex", mcp: false, resolved: { file: "/bin/fake", args: [] } }) },
+    turnCaps: { codex: 1, other: 1 },
+  });
+  const token = "test-tok-r7-m1m3";
+  const server = createServer(runner, { token });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  writeDiscovery(home, { port, token });
+  const client = new RunnerClient({ home, env: {} });
+  const backend = new RunnerBackend({ client });
+  const compactor = createCompactor({
+    runner: backend,
+    timeoutMs: 1200,
+    queueTimeoutMs: 1200,
+    settleMs: 120,
+    idlePollMs: 20,
+    readEvents: (agentId) => runner.timeline(agentId),
+  });
+
+  try {
+    const blockerId = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "init" });
+    await settle(6);
+    // M3: Buddy alias role="buddy" + squad="sq-alpha" (team absent) + lane="l1".
+    const buddyId = runner.create({
+      provider: "codex",
+      cwd: ".",
+      model: "gpt-6.2-sol",
+      prompt: "init buddy",
+      meta: { role: "buddy", squad: "sq-alpha", lane: "l1" },
+    });
+    await settle(6);
+
+    // Hold the single codex turn slot so Buddy's /compact is admitted into the runner queue.
+    runner.send(blockerId, "hold slot");
+    await settle(4);
+    assert.ok(releaseBlocker);
+
+    const snap = (await backend.fetchAgent(buddyId)).agent;
+    const runP = compactor.run(snap, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "1", "vs.compact-attempt-at": "2026-12-29T03:00:00.000Z" },
+    });
+    await settle(6);
+
+    // Withdraw capability while queued -> pre-delivery drop emits durable preDelivery: true event!
+    upd(targetChild, { sessionUpdate: "available_commands_update", availableCommands: [] }, "S-buddy");
+    await settle(4);
+    releaseBlocker();
+    const res = await runP;
+
+    assert.deepEqual(res, { outcome: "skipped", reason: "no-compact", labelOwnership: "rolled-back" });
+    const after = (await backend.fetchAgent(buddyId)).agent;
+    assert.equal(after.labels["vs.compact-stage"] ?? "", "", "stage restored to absence on pre-delivery drop");
+    assert.equal(after.labels["vs.compact-count"] ?? "", "", "count restored to absence on pre-delivery drop");
+    assert.equal(after.labels["vs.compact-attempt-at"] ?? "", "", "attempt-at restored to absence on pre-delivery drop");
+    assert.equal(after.labels["vs.compact-attempt-id"] ?? "", "", "unique attempt-id restored to absence on pre-delivery drop");
+    assert.equal(after.labels["vs.compacted-at"] ?? "", "", "compacted-at restored to absence on pre-delivery drop");
+    const dropEv = runner.timeline(buddyId).find((e) => e.type === "compacting" && e.preDelivery === true && e.reason === "no-compact");
+    assert.ok(dropEv, "M1: durable distinct preDelivery: true event recorded in runner timeline");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

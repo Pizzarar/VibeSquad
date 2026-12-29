@@ -8,12 +8,27 @@ import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { LEAD_COMPACT_FOCUS, leadUsedTokens } from "./lead-handoff.mjs";
+import { isRetiredRole } from "./identity.mjs";
 import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, compactPending, parseCompactAttempt } from "./compact-crossing.mjs";
 import { PROVIDERS } from "./provider-registry.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 
 export const COMPACTED_AT_LABEL = "vs.compacted-at";
 export const COMPACT_ATTEMPT_ID_LABEL = "vs.compact-attempt-id";
+
+function canonicalRole(v) {
+  const r = String(v ?? "").trim().toLowerCase();
+  return r === "buddy" ? "brainstorm" : r;
+}
+
+/** Positively proven pre-dispatch send failure (runner never received/admitted the POST). */
+function isProvenPreDispatchError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (err.code === "RUNNER_DOWN" || err.code === "ECONNREFUSED") return true;
+  if (err.status === 0 && !err.transport) return true;
+  if (!err.transport && Number.isInteger(err.status) && err.status >= 400 && err.status < 500) return true;
+  return false;
+}
 // K2a (docs/lanes/perfection/K2A.md): the /compact turn's budget from the moment the /compact turn STARTS (queue time excluded). 120s
 // timed out 4 compactions that all finished (claude compact durationMs 126-136s); ok compactions ran up to 110s.
 export const COMPACT_TIMEOUT_MS = 240_000;
@@ -72,6 +87,8 @@ export function compactSpendFromLog(events) {
  */
 function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, sessionId = null, boundarySeq = null, runtimeCap = false, strictManaged = false } = {}) {
   if (!Array.isArray(events) || !events.length) return null;
+  // H2: managed runtime attempts require a valid integer inputSeq; never fall through to untagged/legacy scan.
+  if (runtimeCap && !Number.isSafeInteger(inputSeq)) return null;
   let inputIdx = -1;
   if (Number.isSafeInteger(inputSeq)) {
     for (let i = events.length - 1; i >= 0; i--) {
@@ -93,6 +110,9 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
   let postUsage = null;
   let turnDone = false;
   let sessionChanged = false;
+  let droppedPreDelivery = false;
+  let dropReason = null;
+  let compactFailed = false;
   let bSid = sessionId;
   let baseCost = 0;
   for (let i = inputIdx - 1; i >= 0; i--) {
@@ -105,9 +125,9 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
   let costUsd;
   let explicitSummary = null;
   const summaryChunks = [];
-  // H2+M2: for managed runtime attempts with returned inputSeq, require explicit exact compactInputSeq on all
+  // H2+M2: for managed runtime attempts, ALWAYS require explicit exact compactInputSeq on all
   // boundary/usage/spend/summary/terminal evidence; untagged events never settle or satisfy the attempt.
-  const requireTag = Boolean(strictManaged && Number.isSafeInteger(inputSeq));
+  const requireTag = Boolean(runtimeCap || (strictManaged && Number.isSafeInteger(inputSeq)));
   const hasTaggedTurn = requireTag || (Number.isSafeInteger(inputSeq) && events.slice(inputIdx + 1).some((e) => e?.compactInputSeq === inputSeq));
 
   for (let i = inputIdx + 1; i < events.length; i++) {
@@ -122,6 +142,17 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
     const isThisAttemptEvent = requireTag
       ? e.compactInputSeq === inputSeq
       : (!hasTaggedTurn || e.compactInputSeq === inputSeq);
+    if (e.type === "compacting" && e.active === false && (e.result === "failed" || e.result === "cancelled") && isThisAttemptEvent) {
+      if (e.trigger === "auto") continue;
+      if (runtimeCap && e.trigger !== "manual") continue;
+      if (e.preDelivery === true && !boundary && !turnDone) {
+        droppedPreDelivery = true;
+        dropReason = typeof e.reason === "string" && e.reason ? e.reason : null;
+        break;
+      }
+      compactFailed = true;
+      continue;
+    }
     if (e.type === "compacted") {
       if (boundary) break; // later compaction: never borrow its usage/spend/summary
       if (!isThisAttemptEvent) continue;
@@ -170,7 +201,7 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
     }
   }
   const summary = explicitSummary || summaryChunks.join("\n").trim() || null;
-  return { boundary, postUsage, turnDone, sessionChanged, tokens, ...(costUsd !== undefined ? { costUsd } : {}), ...(summary ? { summary } : {}) };
+  return { boundary, postUsage, turnDone, sessionChanged, droppedPreDelivery, dropReason, compactFailed, tokens, ...(costUsd !== undefined ? { costUsd } : {}), ...(summary ? { summary } : {}) };
 }
 
 /**
@@ -317,7 +348,13 @@ export function createCompactor({
         if (startSessionId && typeof ev.sessionId === "string" && ev.sessionId && ev.sessionId !== startSessionId) return;
         if (Number.isSafeInteger(dispatch.seq) && evSeq !== null && evSeq <= dispatch.seq) return;
         if (Number.isSafeInteger(dispatch.inputSeq) && evCompactSeq !== null && evCompactSeq !== dispatch.inputSeq) return;
-        s = { type: "compact-failed", seq: evSeq, compactInputSeq: evCompactSeq };
+        s = {
+          type: "compact-failed",
+          seq: evSeq,
+          compactInputSeq: evCompactSeq,
+          preDelivery: ev.preDelivery === true,
+          reason: typeof ev.reason === "string" && ev.reason ? ev.reason : null,
+        };
       }
       else if (ev.kind === "turn_started") s = { type: "started", seq: evSeq, compactInputSeq: evCompactSeq };
       else if (ev.kind === "turn_ended") s = { type: ev.outcome?.kind === "failed" || ev.outcome?.kind === "cancelled" ? "failed" : "ended", seq: evSeq, compactInputSeq: evCompactSeq };
@@ -345,7 +382,9 @@ export function createCompactor({
    * tripped it is reported, so the caller's forced handoff is not held behind the compaction).
    */
   async function awaitCompact(w, queued, id, hardCap, { runtimeCap = false, inputSeq = null, minSeq = null, startSessionId = null } = {}) {
-    const strictManaged = Boolean(runtimeCap && Number.isSafeInteger(inputSeq));
+    // H2: managed runtime attempts always enforce strict compactInputSeq correlation; never fall back to untagged events.
+    if (runtimeCap && !Number.isSafeInteger(inputSeq)) return "missing-identity";
+    const strictManaged = Boolean(runtimeCap);
     let started = !queued; // a direct delivery opened a turn at send time
     let sawStarted = false; // avoids treating a direct delivery's own turn_started as a foreign turn
     let deadline = Date.now() + (started ? timeoutMs : queueTimeoutMs);
@@ -382,6 +421,9 @@ export function createCompactor({
         return { status: "compacted", seq: s.seq, sessionId: s.sessionId };
       }
       if (s.type === "compact-failed") {
+        if (runtimeCap && s.preDelivery === true && !started && matchesOwnAttempt) {
+          return { status: "dropped-pre-delivery", reason: s.reason };
+        }
         if (!started) {
           if (matchesOwnAttempt) return "compact-failed";
           continue;
@@ -526,11 +568,29 @@ export function createCompactor({
     }
     if (now && busyForCompact(now)) return { outcome: "skipped", reason: "busy", ...none };
 
-    // M1: runtime plan must match expected live session and fresh usable context must still warrant the planned
-    // crossing (e.g. never send a 220k plan at 41k or onto a replacement session). Non-mutating before tried/labels.
+    // M2 + M1: both snapshots must identify the same live session, authority must be live/consistent, and fresh usable
+    // context must still warrant the planned crossing (e.g. never send a 220k plan at 41k or onto a replaced/missing session).
+    // All checks are non-mutating before tried/labels.
     if (runtimeCap) {
-      if (typeof agent.sessionId === "string" && agent.sessionId && typeof now?.sessionId === "string" && now.sessionId && now.sessionId !== agent.sessionId) {
+      const plannedSid = typeof agent.sessionId === "string" ? agent.sessionId.trim() : "";
+      const freshSid = typeof now?.sessionId === "string" ? now.sessionId.trim() : "";
+      if (!plannedSid || !freshSid || freshSid !== plannedSid) {
         return { outcome: "skipped", reason: "stale-plan", labelOwnership: "none" };
+      }
+      if (isRetiredRole(labels.role) || (now?.labels && isRetiredRole(now.labels.role))) {
+        return { outcome: "skipped", reason: "role-changed", labelOwnership: "none" };
+      }
+      if (now && Boolean(now.archivedAt) !== Boolean(agent.archivedAt)) {
+        return { outcome: "skipped", reason: "role-changed", labelOwnership: "none" };
+      }
+      if (now?.labels && typeof now.labels === "object") {
+        if (
+          canonicalRole(now.labels.role) !== canonicalRole(labels.role) ||
+          String(now.labels.team || now.labels.squad || "").trim() !== String(labels.team || labels.squad || "").trim() ||
+          String(now.labels.lane || "").trim() !== String(labels.lane || "").trim()
+        ) {
+          return { outcome: "skipped", reason: "role-changed", labelOwnership: "none" };
+        }
       }
       const plannedStage = Number(patch?.["vs.compact-stage"]);
       const requiredFloor = Number.isFinite(plannedStage) && plannedStage > 0 ? plannedStage : (Number.isFinite(cap) && cap > 0 ? cap : 0);
@@ -566,10 +626,11 @@ export function createCompactor({
         }
       }
     }
-    // Pin projected role/team/lane (absent -> [""]) and archive state alongside exact attempt labels (incl. unique attemptId).
+    // M3: pin all raw projected inputs needed for canonical role/team/squad/lane equivalence (absent -> [""]) and archive state.
     const authorityIfLabels = {
       role: [String(labels.role ?? "").trim()],
       team: [String(labels.team ?? "").trim()],
+      squad: [String(labels.squad ?? "").trim()],
       lane: [String(labels.lane ?? "").trim()],
     };
     const attemptPin = runtimeCap
@@ -636,13 +697,14 @@ export function createCompactor({
       }
       return { applied: r?.applied === true };
     };
-    const replacedValues = {};
+    // L1: preserve exact raw original rollback values separately from trimmed CAS comparison values.
+    const rawReplacedValues = {};
     try {
       const initialIf = {};
       for (const k of Object.keys(writtenLabels)) {
-        const prev = String(labels[k] ?? "").trim();
-        replacedValues[k] = prev;
-        initialIf[k] = [prev];
+        const rawPrev = labels[k] === undefined || labels[k] === null ? "" : String(labels[k]);
+        rawReplacedValues[k] = rawPrev;
+        initialIf[k] = [rawPrev.trim()];
       }
       const wrote = await writeLabels(writtenLabels, runtimeCap ? initialIf : null);
       if (wrote.unsupported) {
@@ -673,37 +735,54 @@ export function createCompactor({
         return false;
       }
     };
-    // Full atomic rollback of every key stamped in writtenLabels (absent prior keys restore "").
+    // Full atomic rollback of every key stamped in writtenLabels (preserving exact raw prior values; absent keys -> "").
     const fullRollback = () => {
       const rb = {};
-      for (const k of Object.keys(writtenLabels)) rb[k] = replacedValues[k] ?? "";
+      for (const k of Object.keys(writtenLabels)) rb[k] = rawReplacedValues[k] ?? "";
       return rb;
+    };
+    // H1: reconcile exact durable managed input by clientMsgId === attemptId when POST response is lost or lacks inputSeq.
+    const reconcileManagedInputSeq = async () => {
+      if (!attemptId) return null;
+      const deadline = Date.now() + Math.min(settleMs, 300);
+      for (;;) {
+        try {
+          const events = await readEvents(id);
+          if (Array.isArray(events)) {
+            for (let i = events.length - 1; i >= 0; i--) {
+              const e = events[i];
+              if (
+                e?.type === "input" &&
+                e.compactManaged === true &&
+                e.clientMsgId === attemptId &&
+                Number.isSafeInteger(e.seq) &&
+                (!Number.isSafeInteger(preDispatchSeq) || e.seq > preDispatchSeq)
+              ) {
+                return e.seq;
+              }
+            }
+          }
+        } catch { /* unreadable log */ }
+        if (Date.now() >= deadline) return null;
+        await new Promise((r) => setTimeout(r, 25));
+      }
     };
     // idea-2912: for legacy non-managed providers, an armed attempt that never compacted rolls back compacted-at + count.
     // For managed runtime providers (runtimeCap), genuine completed/in-flight failures (compact-failed, turn-failed,
-    // no-boundary, unmeasured, timeout, hard-cap) stay counted with labelOwnership: "owned" + attemptPin so coordinators
-    // drive retry/cooldown via CAS without partial rollback leaving stage/attempt-at stuck. Only pre-execution failures
-    // (send throw, runner rejection) perform a full atomic rollback of every stamped key -> "rolled-back" | "lost".
+    // no-boundary, unmeasured, timeout, hard-cap, missing-identity) stay counted with labelOwnership: "owned" + attemptPin
+    // so coordinators drive retry/cooldown via CAS without partial rollback leaving stage/attempt-at stuck. Only positively
+    // proven pre-execution failures (proven pre-dispatch send error, runner rejection, pre-delivery drop) perform a full
+    // atomic rollback of every stamped key -> "rolled-back" | "lost".
     const failNotCounted = async (reason, extra = {}) => {
       if (!armed) return finish("failed", { reason, ...extra });
       if (runtimeCap) {
-        if (reason !== "send") {
-          return finish("failed", { reason, ...extra, labelOwnership: "owned" });
-        }
-        const rollback = fullRollback();
-        const rolledBack = await casRollback(rollback);
-        return finish("failed", {
-          reason,
-          ...extra,
-          ...(rolledBack ? { uncounted: true, rollback } : {}),
-          labelOwnership: rolledBack ? "rolled-back" : "lost",
-        });
+        return finish("failed", { reason, ...extra, labelOwnership: "owned" });
       }
       const n = Number(patch?.[COMPACT_COUNT_LABEL]);
       const rollback = {
-        [COMPACTED_AT_LABEL]: replacedValues[COMPACTED_AT_LABEL] ?? String(labels[COMPACTED_AT_LABEL] ?? ""),
+        [COMPACTED_AT_LABEL]: rawReplacedValues[COMPACTED_AT_LABEL] ?? String(labels[COMPACTED_AT_LABEL] ?? ""),
         ...(Number.isFinite(n) && n > 0
-          ? { [COMPACT_COUNT_LABEL]: Object.hasOwn(replacedValues, COMPACT_COUNT_LABEL) ? replacedValues[COMPACT_COUNT_LABEL] : (n > 1 ? String(n - 1) : "") }
+          ? { [COMPACT_COUNT_LABEL]: Object.hasOwn(rawReplacedValues, COMPACT_COUNT_LABEL) ? rawReplacedValues[COMPACT_COUNT_LABEL] : (n > 1 ? String(n - 1) : "") }
           : {}),
       };
       let rolledBack = true;
@@ -719,12 +798,13 @@ export function createCompactor({
     let minSeq = preDispatchSeq;
     try {
       attempts = 1;
-      let sent;
+      let sent = null;
+      let sendErr = null;
       try {
-        const guardRole = String(labels.role ?? "").trim();
-        const guardTeam = String(labels.team ?? labels.squad ?? "").trim();
-        const guardLane = String(labels.lane ?? "").trim();
-        // H2: always represent expected role/team/lane explicitly (including "" for absent) distinct from omitted legacy precondition.
+        const guardRole = canonicalRole(labels.role);
+        const guardTeam = String(labels.team || labels.squad || "").trim();
+        const guardLane = String(labels.lane || "").trim();
+        // H2 + M3: always represent canonical expected role/team/lane explicitly (including "" for absent).
         const compactGuard = runtimeCap || startSessionId
           ? {
               requireIdle: true,
@@ -736,28 +816,98 @@ export function createCompactor({
               expectedArchived: Boolean(agent.archivedAt),
             }
           : undefined;
-        sent = await runner.sendAgentPrompt(id, compactCommand(agent, focus), { serverPing: true, ...(compactGuard ? { compactGuard } : {}) });
-      } catch {
-        return await failNotCounted("send");
+        sent = await runner.sendAgentPrompt(id, compactCommand(agent, focus), {
+          serverPing: true,
+          ...(attemptId ? { clientMsgId: attemptId } : {}),
+          ...(compactGuard ? { compactGuard } : {}),
+        });
+      } catch (err) {
+        sendErr = err;
       }
-      if (sent?.rejected === true) {
-        // H1 + M1: runner-side admission precondition failed (busy, role-changed, session changed, or capability withdrawn).
-        // Restore every stamped key atomically under exact CAS if still the attempt owner.
-        tried.delete(id);
-        const rollback = fullRollback();
-        const rolledBack = await casRollback(rollback);
-        const skipReason = sent.reason === "busy" ? "busy" : sent.reason === "role-changed" ? "role-changed" : "no-compact";
-        return { outcome: "skipped", reason: skipReason, ...(runtimeCap ? { labelOwnership: rolledBack ? "rolled-back" : "lost" } : {}) };
+      if (sendErr) {
+        if (!runtimeCap) return await failNotCounted("send");
+        // H1: only positively proven pre-dispatch failures may roll back; ambiguous transport errors keep ownership
+        // and reconcile exact durable input by clientMsgId if admitted.
+        if (isProvenPreDispatchError(sendErr)) {
+          if (!armed) return finish("failed", { reason: "send", labelOwnership: "owned" });
+          const rollback = fullRollback();
+          const rolledBack = await casRollback(rollback);
+          return finish("failed", {
+            reason: "send",
+            ...(rolledBack ? { uncounted: true, rollback } : {}),
+            labelOwnership: rolledBack ? "rolled-back" : "lost",
+          });
+        }
+        const recoveredSeq = await reconcileManagedInputSeq();
+        if (!Number.isSafeInteger(recoveredSeq)) {
+          return finish("failed", { reason: "send", labelOwnership: "owned" });
+        }
+        inputSeq = recoveredSeq;
+        minSeq = recoveredSeq;
+        dispatch.seq = recoveredSeq;
+        dispatch.inputSeq = recoveredSeq;
+        // Reconcile already-settled durable outcome before awaiting live stream.
+        try {
+          const settled = attemptOutcomeFromLog(await readEvents(id), { inputSeq, minSeq, sessionId: startSessionId, runtimeCap: true, strictManaged: true });
+          if (settled?.droppedPreDelivery) {
+            got = { status: "dropped-pre-delivery", reason: settled.dropReason };
+          } else if (settled?.boundary) {
+            got = {
+              status: "compacted",
+              seq: Number.isSafeInteger(settled.boundary.seq) ? settled.boundary.seq : null,
+              sessionId: typeof settled.boundary.sessionId === "string" && settled.boundary.sessionId ? settled.boundary.sessionId : startSessionId,
+            };
+          } else if (settled?.compactFailed) {
+            got = "compact-failed";
+          } else if (settled?.turnDone) {
+            got = "no-boundary";
+          }
+        } catch { /* fall through to live await */ }
+        if (!got) {
+          got = await awaitCompact(w, true, id, hardCap, { runtimeCap: true, inputSeq, minSeq, startSessionId });
+        }
+      } else {
+        if (sent?.rejected === true) {
+          // H1 + M1: runner-side admission precondition failed (busy, role-changed, session changed, or capability withdrawn).
+          // Restore every stamped key atomically under exact CAS if still the attempt owner.
+          tried.delete(id);
+          const rollback = fullRollback();
+          const rolledBack = await casRollback(rollback);
+          const skipReason = sent.reason === "busy" ? "busy" : sent.reason === "role-changed" ? "role-changed" : "no-compact";
+          return { outcome: "skipped", reason: skipReason, ...(runtimeCap ? { labelOwnership: rolledBack ? "rolled-back" : "lost" } : {}) };
+        }
+        if (Number.isSafeInteger(sent?.inputSeq)) {
+          inputSeq = sent.inputSeq;
+        } else if (runtimeCap) {
+          inputSeq = await reconcileManagedInputSeq();
+        }
+        if (runtimeCap && !Number.isSafeInteger(inputSeq)) {
+          // H2: fail closed without falling through to legacy untagged paths when managed input identity is missing.
+          return finish("failed", { reason: "missing-identity", labelOwnership: "owned" });
+        }
+        if (Number.isSafeInteger(inputSeq)) {
+          minSeq = inputSeq;
+          dispatch.seq = inputSeq;
+          dispatch.inputSeq = inputSeq;
+        }
+        got = await awaitCompact(w, sent?.queued === true, id, hardCap, { runtimeCap, inputSeq, minSeq, startSessionId });
       }
-      if (Number.isSafeInteger(sent?.inputSeq)) {
-        inputSeq = sent.inputSeq;
-        minSeq = sent.inputSeq;
-        dispatch.seq = sent.inputSeq;
-        dispatch.inputSeq = sent.inputSeq;
-      }
-      got = await awaitCompact(w, sent?.queued === true, id, hardCap, { runtimeCap, inputSeq, minSeq, startSessionId });
     } finally {
       w.off();
+    }
+    if (got?.status === "dropped-pre-delivery") {
+      // M1: proven not-executed pre-delivery drop -> full atomic CAS rollback -> rolled-back | lost (no pin).
+      tried.delete(id);
+      const rollback = fullRollback();
+      const rolledBack = await casRollback(rollback);
+      const skipReason = got.reason === "busy"
+        ? "busy"
+        : got.reason === "role-changed"
+          ? "role-changed"
+          : (got.reason === "no-compact" || got.reason === "session-changed")
+            ? "no-compact"
+            : "dropped-pre-delivery";
+      return { outcome: "skipped", reason: skipReason, labelOwnership: rolledBack ? "rolled-back" : "lost" };
     }
     // hard-cap and the timeouts leave the attempt counted: the /compact turn may still be running (and compact) after this returns.
     if (got?.stop === "hard-cap") return finish("failed", { reason: "hard-cap", rawUsed: got.raw });
@@ -766,7 +916,7 @@ export function createCompactor({
     if (got?.status !== "compacted") return await failNotCounted(got);
     const boundarySeq = got.seq ?? null;
     const boundarySessionId = got.sessionId ?? startSessionId;
-    const strictManaged = Boolean(runtimeCap && Number.isSafeInteger(inputSeq));
+    const strictManaged = Boolean(runtimeCap);
     if (runtimeCap) {
       // H3 + M2: measure strictly within this dispatched attempt's boundary, turn, and session from the authoritative log.
       // No later turn, later auto-compaction, or untagged event can satisfy it; fail closed on missing exact data.

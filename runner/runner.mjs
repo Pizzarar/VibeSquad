@@ -2676,6 +2676,7 @@ export class Runner {
         active: false,
         result: 'cancelled',
         trigger: 'manual',
+        preDelivery: true,
         reason: 'runner-recovery',
         compactInputSeq: p.seq,
         ...(p.compactSessionId ? { sessionId: p.compactSessionId } : {}),
@@ -3468,15 +3469,20 @@ export class Runner {
     if (guard.expectedArchived !== undefined && Boolean(fold.archivedAt) !== Boolean(guard.expectedArchived)) return false;
     const ident = identityOf(fold.meta);
     const curLabels = projectedLabels(fold.meta);
-    const curRole = String(ident.role ?? curLabels.role ?? '').trim();
-    const curTeam = String(ident.team ?? curLabels.team ?? curLabels.squad ?? '').trim();
-    const curLane = String(ident.lane ?? curLabels.lane ?? '').trim();
+    const canonRole = (v) => {
+      const r = String(v ?? '').trim().toLowerCase();
+      return r === 'buddy' ? 'brainstorm' : r;
+    };
+    const curRole = canonRole(ident.role || curLabels.role);
+    const curTeam = String(ident.team || curLabels.team || curLabels.squad || '').trim();
+    const curLane = String(ident.lane || curLabels.lane || '').trim();
     if (typeof guard.expectedRole === 'string') {
-      if (curRole !== guard.expectedRole) return false;
-      if (guard.expectedRole && isRetiredMeta(fold.meta)) return false;
+      const expRole = canonRole(guard.expectedRole);
+      if (curRole !== expRole) return false;
+      if (expRole && isRetiredMeta(fold.meta)) return false;
     }
-    if (typeof guard.expectedTeam === 'string' && curTeam !== guard.expectedTeam) return false;
-    if (typeof guard.expectedLane === 'string' && curLane !== guard.expectedLane) return false;
+    if (typeof guard.expectedTeam === 'string' && curTeam !== guard.expectedTeam.trim()) return false;
+    if (typeof guard.expectedLane === 'string' && curLane !== guard.expectedLane.trim()) return false;
     return true;
   }
 
@@ -3561,10 +3567,13 @@ export class Runner {
         } else {
           this._consumed(job, 'dropped');
         }
+        const dropReason = !authOk ? 'role-changed' : !sidOk ? 'session-changed' : !capOk ? 'no-compact' : 'pre-delivery-drop';
         this.store.append(job.id, 'compacting', {
           active: false,
           result: 'cancelled',
           trigger: 'manual',
+          preDelivery: true,
+          reason: dropReason,
           ...(Number.isSafeInteger(job.compactInputSeq) ? { compactInputSeq: job.compactInputSeq } : {}),
           ...(job.compactGuard.expectedSessionId ? { sessionId: job.compactGuard.expectedSessionId } : {}),
         });
