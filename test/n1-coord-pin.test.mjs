@@ -24,7 +24,7 @@ const newer = {
 };
 const rollback = { "vs.compact-count": "0", "vs.compacted-at": "" };
 let seq = 0;
-async function run(t, role, { ownership = "owned", outcome = "failed", reason, change = {}, cas, pin, tokenFlag, provider = "codex" } = {}) {
+async function run(t, role, { ownership = "owned", outcome = "failed", reason, change = {}, cas, pin, tokenFlag, concurrent, provider = "codex" } = {}) {
   const id = "rn-pin-" + ++seq;
   const original = { role, team: "t", lane: "l", "vs.needs-you": "owner question", custom: "keep", "handoff-nudged": "1" };
   if (tokenFlag) Object.assign(original, { "needs-you": SOFT_FLAG_REASON, "needs-you-at": "stamp" });
@@ -57,7 +57,12 @@ async function run(t, role, { ownership = "owned", outcome = "failed", reason, c
   const compactor = { async run(snapshot, opts) {
     seen.push(snapshot.labels.custom);
     if (seen.length > 2) throw new Error("unbounded retry");
-    if (outcome === "skipped") live.labels.custom = "fresh";
+    if (outcome === "skipped") {
+      if (concurrent && seen.length === 1) emit({ kind: "agent", agent: {
+        ...agent, lastUsage: { contextWindowUsedTokens: 201_000 },
+      } });
+      live.labels.custom = "fresh";
+    }
     else Object.assign(live.labels, opts.labels, { "vs.compacted-at": "attempt" });
     expected = { ifArchived: false, ifLabels: Object.fromEntries(
       ["role", "team", "lane", ...Object.keys(opts.labels), "vs.compacted-at"].map(k => [k, [live.labels[k]]])) };
@@ -165,4 +170,10 @@ test("lead clears a token flag only after successful outcome CAS", async t => {
   assertPin(accepted);
   assert.equal(accepted.writes[0]["vs.compact-outcome"], "ok");
   assert.equal(accepted.writes[1]["needs-you"], "");
+});
+
+test("lead coalesces a token jump with a stale plan into one fresh retry", async t => {
+  const r = await run(t, "lead", { outcome: "skipped", reason: "stale-plan", ownership: "none", concurrent: true });
+  unchanged(r);
+  assert.deepEqual(r.seen, ["keep", "fresh"]);
 });

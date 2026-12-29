@@ -310,7 +310,12 @@ export function startTokenWatcher({
   }
 
   // source "roster": a startup / reconnect seed. Leads and Buddies evaluate it as before; workers only observe it (old usage, idea-162 P0).
-  async function evaluate(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false } = {}) {
+  async function evaluate(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false, planRetry = false } = {}) {
+    if (planRetry) {
+      const id = agent.id;
+      agent = await readFreshAgent(id);
+      if (stopped || !live.has(id)) return { role: "skip" };
+    }
     if (!agent?.id || agent.archivedAt || agent.status === "closed") return { role: "skip" };
     // B11a: an asleep Squad gets no automated nudge, handoff, compaction or Buddy restart (nothing is killed); the next usage
     // event after a wake evaluates it as usual.
@@ -340,15 +345,15 @@ export function startTokenWatcher({
     if (stopped) return;
     busy.add(agent.id);
     let compactedBelowCap = false;
-    let planRetry;
+    let planRetry = false;
     evaluate(agent, { source, ...opts })
-      .then(async (out) => {
+      .then((out) => {
         compactedBelowCap = out?.result?.compactedBelowCap === true;
-        // One fresh read per skipped plan, with busy held until the replay is queued.
+        // One fresh read per skipped plan, coalesced with any concurrent idle edge or token jump.
         if (!out?.result?.recheck || opts?.planRetry || stopped) return;
-        const fresh = await readFreshAgent(agent.id);
-        if (!fresh || stopped || !live.has(agent.id)) return;
-        planRetry = fresh;
+        recheck.add(agent.id);
+        if (out.role === "lead") leadRecheck.add(agent.id);
+        planRetry = true;
       })
       .catch((e) => console.warn(`[vibesquad] token watch ${agent.id}: ${e?.message ?? e}`))
       .finally(() => {
@@ -356,11 +361,10 @@ export function startTokenWatcher({
         if (stopped) return;
         const retry = leadRecheck.delete(agent.id);
         const cur = recheck.delete(agent.id) ? live.get(agent.id) : null;
-        if (planRetry && !cur) { runEvaluate(planRetry, "agent", { planRetry: true }); return; }
         if (!cur) return;
-        if (retry) { runEvaluate(cur, "agent"); return; }
+        if (retry) { runEvaluate(cur, "agent", { planRetry }); return; }
         if (isLiveBuddy(cur) && !restarted.has(cur.id) && !cooldownTimers.has(cur.id) && !retryTimers.has(cur.id)) {
-          runEvaluate(cur, "agent", { recheck: true, afterCompactBelowCap: compactedBelowCap });
+          runEvaluate(cur, "agent", { planRetry, recheck: !planRetry, afterCompactBelowCap: compactedBelowCap });
         }
       });
   }
