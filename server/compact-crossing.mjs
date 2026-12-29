@@ -1,3 +1,5 @@
+import { PROVIDERS } from "./provider-registry.mjs";
+
 // K2c (docs/PLAN_PER_K2_1124.md): compaction is the default context path for leads and Buddies, once per threshold CROSSING
 // (it was once per agent life: 65 of 70 long former-lead runs compacted once, then handed off later anyway; EXP7b).
 //
@@ -72,9 +74,43 @@ export const compactPending = new Set();
 /** Shared across token-watch and lead-handoff: agent ids currently inside a provider-native auto-compaction (id -> startedAt ms). */
 export const autoCompactPending = new Map();
 
-/** compact-step outcomes that leave no attempt behind: busy (retry at the next idle, K2a), no-compact (provider without one, K2b), and role-changed (idea-2845). */
+/** A skipped plan never produced an attempt, regardless of the reason. */
 export function compactNotAttempted(res) {
-  return res?.outcome === "skipped" && (res.reason === "busy" || res.reason === "no-compact" || res.reason === "role-changed");
+  return res?.outcome === "skipped";
+}
+
+// Match compact-step's registry and alias lookup. Only known legacy providers
+// may complete an attempt without an ownership declaration.
+export function isManagedCompactResult(agent, res) {
+  if (res?.labelOwnership !== undefined) return true;
+  const id = String(agent?.provider ?? "").toLowerCase();
+  const compact = (Object.hasOwn(PROVIDERS, id) ? PROVIDERS[id].compact : undefined)
+    ?? Object.values(PROVIDERS).find(p => p.compact?.aliases?.includes(id))?.compact;
+  return !compact || compact.runtime === true;
+}
+
+function isValidAttemptPin(pin) {
+  const map = pin?.ifLabels;
+  if (typeof pin?.ifArchived !== "boolean" || !map || typeof map !== "object" || Array.isArray(map)) return false;
+  const entries = Object.entries(map);
+  return entries.length > 0 && entries.every(([key, allowed]) =>
+    key.length > 0 && Array.isArray(allowed) && allowed.length > 0 && Array.from(allowed).every(v => typeof v === "string"));
+}
+
+export function ownsCompactAttempt(res) {
+  // A successful rollback relinquishes the attempt. Never replay its snapshot.
+  return res?.labelOwnership === "owned" && isValidAttemptPin(res.attemptPin);
+}
+
+export async function writeWithAttemptPin(updateLabelsIf, id, patch, res) {
+  if (compactNotAttempted(res) || !ownsCompactAttempt(res) || typeof updateLabelsIf !== "function") return false;
+  const { ifLabels, ifArchived } = res.attemptPin;
+  try {
+    const result = await updateLabelsIf(id, { labels: patch, ifLabels, ifArchived });
+    return result?.applied === true;
+  } catch {
+    return false;
+  }
 }
 
 /**

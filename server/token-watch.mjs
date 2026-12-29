@@ -19,7 +19,7 @@ import {
 import { listWatches } from "./watch-sets.mjs";
 import { BUDDY_RESTART_DEDUPE_COOLDOWN_MS, appendVsLogEntry, performBrainstormRestart } from "./brainstorm.mjs";
 import { BUDDY_COMPACT_FOCUS, canCompact, createCompactor, isIdleForCompact, readAgentLogTail } from "./compact-step.mjs";
-import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_OUTCOME_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_OUTCOME_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, COMPACTED_AT, autoCompactPending, compactBusy, compactNotAttempted, isManagedCompactResult, ownsCompactAttempt, writeWithAttemptPin, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt } from "./compact-crossing.mjs";
 import { createWorkerContextGuard } from "./worker-context-guard.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -221,20 +221,23 @@ export function startTokenWatcher({
         restartWaiting.add(agent.id);
         return;
       }
+      if (compactNotAttempted(res)) return { recheck: true };
+      const managed = isManagedCompactResult(agent, res);
       if (res?.outcome === "ok") {
+        if (managed && !ownsCompactAttempt(res)) return;
         buddyCrossing.record(agent.id, plan.cap, plan.count);
         restartWaiting.delete(agent.id);
         if (Number.isFinite(res.after) && res.after < restartTokens) return { compactedBelowCap: true };
         return;
       }
-      if (!compactNotAttempted(res)) {
-        const nextCount = res?.uncounted ? Math.max(0, plan.count - 1) : plan.count;
-        buddyCrossing.rearm(agent.id, nextCount);
-        const retryPatch = {
-          [COMPACT_STAGE_LABEL]: "",
-          [COMPACT_ATTEMPT_AT_LABEL]: attemptAt,
-          ...(res?.uncounted && res?.rollback ? res.rollback : {}),
-        };
+      const retryPatch = {
+        [COMPACT_STAGE_LABEL]: "",
+        [COMPACT_ATTEMPT_AT_LABEL]: attemptAt,
+        ...(!managed && res?.uncounted && res?.rollback ? res.rollback : {}),
+      };
+      if (managed && !await writeWithAttemptPin(runner.updateLabelsIf?.bind(runner), agent.id, retryPatch, res)) return;
+      buddyCrossing.rearm(agent.id, res?.uncounted ? Math.max(0, plan.count - 1) : plan.count);
+      if (!managed) {
         await runner.updateAgent(agent.id, { labels: retryPatch }).catch((e) => console.warn(`[vibesquad] buddy compact retry clear ${agent.id}: ${e?.message ?? e}`));
       }
       return;
@@ -337,14 +340,23 @@ export function startTokenWatcher({
     if (stopped) return;
     busy.add(agent.id);
     let compactedBelowCap = false;
+    let planRetry;
     evaluate(agent, { source, ...opts })
-      .then((out) => { compactedBelowCap = out?.result?.compactedBelowCap === true; })
+      .then(async (out) => {
+        compactedBelowCap = out?.result?.compactedBelowCap === true;
+        // One fresh read per skipped plan, with busy held until the replay is queued.
+        if (!out?.result?.recheck || opts?.planRetry || stopped) return;
+        const fresh = await readFreshAgent(agent.id);
+        if (!fresh || stopped || !live.has(agent.id)) return;
+        planRetry = fresh;
+      })
       .catch((e) => console.warn(`[vibesquad] token watch ${agent.id}: ${e?.message ?? e}`))
       .finally(() => {
         busy.delete(agent.id);
         if (stopped) return;
         const retry = leadRecheck.delete(agent.id);
         const cur = recheck.delete(agent.id) ? live.get(agent.id) : null;
+        if (planRetry && !cur) { runEvaluate(planRetry, "agent", { planRetry: true }); return; }
         if (!cur) return;
         if (retry) { runEvaluate(cur, "agent"); return; }
         if (isLiveBuddy(cur) && !restarted.has(cur.id) && !cooldownTimers.has(cur.id) && !retryTimers.has(cur.id)) {
