@@ -2123,6 +2123,77 @@ test("idea-4285 H2 (r5): actual HTTP -> RunnerBackend -> Runner revalidates role
     assert.equal("inputSeq" in ord, false);
     await settle(4);
     assert.equal(promptsByRole.lead.includes("ordinary question"), true);
+
+    // H2 (r6): explicit absent role/team/lane ("") is preserved over HTTP and rejects later assignment,
+    // distinct from omitted legacy precondition (undefined).
+    const plainId = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "p0" });
+    await settle();
+    runner.updateMeta(plainId, { role: "lead", labels: { role: "lead" } });
+    const rejAbsent = await backend.sendAgentPrompt(plainId, "/compact", {
+      serverPing: true,
+      compactGuard: { requireIdle: true, requireCompactSupported: true, expectedRole: "", expectedTeam: "", expectedLane: "", expectedArchived: false },
+    });
+    assert.equal(rejAbsent.rejected, true);
+    assert.equal(rejAbsent.reason, "role-changed");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("idea-4285 H3+M2+M3 (r6): Codex ignores session_info_update markers and foreign output deltas, and captures PromptResponse.usage separately on turn_done", async () => {
+  const { runner, home } = makeCodexHarness([
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    (c, m) => {
+      // H3: generic/legacy opencode session_info_update marker must NEVER trigger Codex compaction.
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "started" } } }, "S-codex");
+      upd(c, { sessionUpdate: "session_info_update", _meta: { "opencode/compaction": { status: "completed", reason: "manual" } } }, "S-codex");
+      // M2: foreign session output/tool deltas must be filtered out before stamping.
+      upd(c, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FOREIGN_SESSION_TEXT" } }, "S-other");
+      upd(c, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Own compact summary." } }, "S-codex");
+      // Real Codex compaction_update + real post-compact usage_update + real PromptResponse.usage spend.
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-m3", status: "in_progress" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-m3", status: "completed" }, "S-codex");
+      upd(c, { sessionUpdate: "usage_update", used: 42_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 12_000, outputTokens: 1_500 } } });
+    },
+  ]);
+
+  const token = "test-tok-r6";
+  const server = createServer(runner, { token });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  writeDiscovery(home, { port, token });
+  const client = new RunnerClient({ home, env: {} });
+  const backend = new RunnerBackend({ client });
+  const compactor = createCompactor({
+    runner: backend,
+    timeoutMs: 1000,
+    settleMs: 150,
+    idlePollMs: 20,
+    readEvents: (agentId) => runner.timeline(agentId),
+  });
+  try {
+    const id = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "t1", systemPrompt: RULES });
+    await settle(6);
+    const snap = (await backend.fetchAgent(id)).agent;
+    const res = await compactor.run(snap, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" },
+    });
+    assert.equal(res.outcome, "ok");
+    assert.equal(res.after, 42_000, "context drop comes strictly from real post-compact usage_update");
+    assert.equal(res.tokens, 13_500, "M3: real PromptResponse.usage input+output captured separately from context-window sample");
+    assert.equal(res.summary, "Own compact summary.", "M2: foreign session output filtered out");
+    assert.equal(res.labelOwnership, "owned");
+    assert.ok(res.attemptPin?.ifLabels, "owned result exposes CAS attemptPin");
+    const tl = runner.timeline(id);
+    assert.equal(tl.filter((e) => e.type === "compacted").length, 1, "H3: session_info_update did not emit duplicate/spurious compacted");
+    assert.equal(JSON.stringify(tl).includes("FOREIGN_SESSION_TEXT"), false, "M2: foreign output never logged");
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

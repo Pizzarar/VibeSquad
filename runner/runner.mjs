@@ -3471,11 +3471,12 @@ export class Runner {
     const curRole = String(ident.role ?? curLabels.role ?? '').trim();
     const curTeam = String(ident.team ?? curLabels.team ?? curLabels.squad ?? '').trim();
     const curLane = String(ident.lane ?? curLabels.lane ?? '').trim();
-    if (typeof guard.expectedRole === 'string' && guard.expectedRole) {
-      if (curRole !== guard.expectedRole || isRetiredMeta(fold.meta)) return false;
+    if (typeof guard.expectedRole === 'string') {
+      if (curRole !== guard.expectedRole) return false;
+      if (guard.expectedRole && isRetiredMeta(fold.meta)) return false;
     }
-    if (typeof guard.expectedTeam === 'string' && guard.expectedTeam && curTeam !== guard.expectedTeam) return false;
-    if (typeof guard.expectedLane === 'string' && guard.expectedLane && curLane !== guard.expectedLane) return false;
+    if (typeof guard.expectedTeam === 'string' && curTeam !== guard.expectedTeam) return false;
+    if (typeof guard.expectedLane === 'string' && curLane !== guard.expectedLane) return false;
     return true;
   }
 

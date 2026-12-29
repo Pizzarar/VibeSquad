@@ -871,16 +871,20 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             }
             case 'agent_message_chunk':
             case 'agent_thought_chunk':
+              if (codex && (!sessionId || m.params?.sessionId !== sessionId)) break;
+              if (!codex && sessionId && m.params?.sessionId !== undefined && m.params.sessionId !== sessionId) break;
               if (u.content?.type === 'text') {
                 if (promptInFlight && !compacting) {
                   turnHasModelOutput = true;
                   postCompactHeld = null; // any usage_update before model output was pre-call (stale)
                 }
-                emit(u.sessionUpdate === 'agent_message_chunk' ? 'output' : 'thought', { text: u.content.text });
+                emit(u.sessionUpdate === 'agent_message_chunk' ? 'output' : 'thought', { text: u.content.text, ...(codex && sessionId ? { sessionId } : {}) });
                 if (meterId) checkRunningCost(null, u.content.text?.length);
               }
               break;
             case 'tool_call': {
+              if (codex && (!sessionId || m.params?.sessionId !== sessionId)) break;
+              if (!codex && sessionId && m.params?.sessionId !== undefined && m.params.sessionId !== sessionId) break;
               if (promptInFlight && !compacting) {
                 turnHasModelOutput = true;
                 if (postCompact && postCompactHeld) {
@@ -901,6 +905,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'usage_update': {
               const codexInCompact = codex && (activeCompactionId !== null || compacting);
               if (codex && ((codexInCompact && (!sessionId || m.params?.sessionId !== sessionId)) || (m.params?.sessionId !== undefined && (!sessionId || m.params.sessionId !== sessionId)))) break;
+              if (!codex && sessionId && m.params?.sessionId !== undefined && m.params.sessionId !== sessionId) break;
               // K2b: during a /compact turn the reading is the summarizer call (agy: above the pre-compact size), never the new context.
               // M2: for Codex, also hold/discard summarizer usage while an auto-compaction is in_progress (activeCompactionId !== null).
               // Once manual compaction_update(completed) has been observed (compactSeen === true), a subsequent usage_update
@@ -941,8 +946,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               if (meterId && !heldUsage) checkRunningCost(u);
               break;
             }
-            case 'tool_call_update': emit('tool', { phase: 'update', id: u.toolCallId, status: u.status }); break;
+            case 'tool_call_update':
+              if (codex && (!sessionId || m.params?.sessionId !== sessionId)) break;
+              if (!codex && sessionId && m.params?.sessionId !== undefined && m.params.sessionId !== sessionId) break;
+              emit('tool', { phase: 'update', id: u.toolCallId, status: u.status });
+              break;
             case 'session_info_update': {
+              // H3: Codex runtime compaction uses correlated current-session compaction_update exclusively, never generic session_info markers.
+              if (codex) break;
+              if (sessionId && m.params?.sessionId !== undefined && m.params.sessionId !== sessionId) break;
               const c = compactMarker(u);
               if (c?.status === 'started') {
                 compactStarted = true;
@@ -1526,7 +1538,17 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (usage) emit('usage', { contextTokens: usage.contextTokens, ...(tok ? { inputTokens: tok.inputTokens, outputTokens: tok.outputTokens, ...(tok.cachedReadTokens ? { cachedReadTokens: tok.cachedReadTokens } : {}), ...(tok.cachedWriteTokens ? { cachedWriteTokens: tok.cachedWriteTokens } : {}) } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.compacted ? { compacted: true } : {}) });
           // Plan usage draws on a subscription allowance, even when a list price exists.
           if (tok && !isPlanBilledModel(activeModel, provider)) turnCost = estimateCostUsd(activeModel, tok);
-          const done = { stopReason: r?.stopReason };
+          const done = { stopReason: r?.stopReason, ...(codex && compacted && sessionId ? { sessionId } : {}) };
+          // M3: capture real PromptResponse.usage input/output counts separately from context-window usage_update samples
+          // so Codex compaction spend is recorded on the exact attempt without polluting or faking contextTokens.
+          if (codex && compacted && tok) {
+            done.promptUsage = {
+              inputTokens: tok.inputTokens,
+              outputTokens: tok.outputTokens,
+              ...(tok.cachedReadTokens ? { cachedReadTokens: tok.cachedReadTokens } : {}),
+              ...(tok.cachedWriteTokens ? { cachedWriteTokens: tok.cachedWriteTokens } : {}),
+            };
+          }
           if (cancelledByRefusal) {
             done.cancelledByRefusedCommand = cancelledByRefusal;
             done.note = `cancelled by refused ${turnRefusal?.kind && turnRefusal.kind !== 'execute' ? 'tool' : 'command'}: ${cancelledByRefusal}`;

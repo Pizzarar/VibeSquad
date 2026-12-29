@@ -1031,7 +1031,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     const a = { ...K("rn-codex-downgrade"), provider: "codex", sessionId: "S1", compactSupported: true };
     const s = scripted(a, { fresh: () => freshSnap });
     const res = await s.c.run(a, { focus: "x", cap: 150_000, armed: true, labels: {} });
-    assert.deepEqual(res, { outcome: "skipped", reason: "no-compact" });
+    assert.deepEqual(res, { outcome: "skipped", reason: "no-compact", labelOwnership: "none" });
     assert.equal(s.sends.length + s.labelWrites.length, 0);
   }
 
@@ -1162,7 +1162,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       fresh: () => ({ status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }),
     });
     const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
-    assert.deepEqual(res, { outcome: "skipped", reason: expectedReason }, rejectReason);
+    assert.deepEqual(res, { outcome: "skipped", reason: expectedReason, labelOwnership: "rolled-back" }, rejectReason);
     assert.equal(a.labels[COMPACTED_AT_LABEL], "", `${rejectReason}: stamped label must be rolled back`);
   }
 
@@ -1329,29 +1329,37 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       armed: true,
       labels: { "vs.compact-stage": "150000", "vs.compact-count": "2", "vs.compact-attempt-at": "2026-12-29T02:30:00.000Z" },
     });
-    assert.deepEqual(res, { outcome: "skipped", reason: "busy" }, raceMode);
+    assert.equal(res.outcome, "skipped", raceMode);
+    assert.equal(res.reason, "busy", raceMode);
     if (raceMode === "before-stamp") {
+      assert.equal(res.labelOwnership, "none");
       assert.equal(casOps.length, 1, "before-stamp race rejects on initial CAS");
       assert.equal(sends, 0, "before-stamp race never dispatches /compact");
       assert.equal(a.labels["vs.compact-stage"], "250000", "before-stamp race preserves concurrent attempt stage");
       assert.equal(a.labels["vs.compact-attempt-at"], "2026-12-29T02:55:00.000Z", "before-stamp race preserves concurrent attempt timestamp");
     } else if (raceMode === "none") {
+      assert.equal(res.labelOwnership, "rolled-back");
       assert.equal(casOps.length, 2, "must perform CAS-pinned rollback");
       assert.equal(a.labels["vs.compact-stage"], "100000", "stage restored for immediate next-idle eligibility");
       assert.equal(a.labels["vs.compact-count"], "1", "count restored");
       assert.equal(a.labels["vs.compact-attempt-at"], "2026-12-29T01:00:00.000Z", "attempt-at restored");
       assert.equal(a.labels[COMPACTED_AT_LABEL], "2026-12-29T01:00:00.000Z", "compacted-at restored");
     } else {
+      assert.equal(res.labelOwnership, "lost");
       assert.equal(casOps.length, 2, "after-stamp race attempts CAS rollback");
       assert.equal(a.labels["vs.compact-stage"], "250000", "CAS rollback must never undo newer attempt stage");
       assert.equal(a.labels["vs.compact-attempt-at"], "2026-12-29T02:59:00.000Z", "CAS rollback must never undo newer attempt timestamp");
     }
   }
 
-  // M1 (r5): stale plan (fresh snapshot stage/count/cooldown already diverged from caller's snapshot) fails closed before initial stamp.
-  {
+  // M1 (r5+r6): stale plan (diverged labels, replaced session, or fresh context already below planned crossing) fails closed non-mutating before initial stamp.
+  for (const [caseName, freshOverride] of [
+    ["diverged-labels", { labels: { role: "lead", "vs.compact-stage": "250000", "vs.compact-count": "2", "vs.compact-attempt-at": "2026-12-29T02:50:00.000Z" } }],
+    ["replaced-session", { sessionId: "S2", compactSupported: true }],
+    ["context-already-dropped-to-41k", { usedTokens: 41_000 }],
+  ]) {
     const staleAgent = {
-      ...K("rn-codex-m1-stale-plan"),
+      ...K(`rn-codex-m1-stale-${caseName}`),
       provider: "codex",
       sessionId: "S1",
       compactSupported: true,
@@ -1364,21 +1372,17 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     const runner = {
       subscribeEvents: () => () => {},
       async fetchAgent() {
-        return {
-          agent: {
-            ...staleAgent,
-            labels: { role: "lead", "vs.compact-stage": "250000", "vs.compact-count": "2", "vs.compact-attempt-at": "2026-12-29T02:50:00.000Z" },
-          },
-        };
+        return { agent: { ...staleAgent, ...freshOverride } };
       },
       async updateLabelsIf() { labelWrites++; return { applied: true }; },
       async sendAgentPrompt() { sends++; return { ok: true, queued: false }; },
     };
     const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20 });
     const res = await c.run(staleAgent, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" } });
-    assert.deepEqual(res, { outcome: "skipped", reason: "stale-plan" });
-    assert.equal(labelWrites, 0, "stale plan must not stamp labels");
-    assert.equal(sends, 0, "stale plan must not dispatch /compact");
+    assert.deepEqual(res, { outcome: "skipped", reason: "stale-plan", labelOwnership: "none" }, caseName);
+    assert.equal(c.tried.has(staleAgent.id), false, `${caseName}: stale-plan skip must not mutate tried`);
+    assert.equal(labelWrites, 0, `${caseName}: stale plan must not stamp labels`);
+    assert.equal(sends, 0, `${caseName}: stale plan must not dispatch /compact`);
   }
 
   // H1 (r5): queue cancellation (failNotCounted) uses attempt-owned CAS rollback so it never overwrites newer attempt labels.
