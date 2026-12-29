@@ -75,6 +75,7 @@ export const LEAD_COMPACT_LIFE_CAP = Infinity;
 // Matches COMPACT_TIMEOUT_MS in server/compact-step.mjs so a hung compaction still ends in a forced handoff.
 export const HARD_CAP_COMPACT_WAIT_MS = 240_000;
 export { COMPACT_OUTCOME_LABEL };
+const COMPACT_STATUS_LABEL = "vs.compact-status";
 // idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
 export const CAPPED_HANDOFF_LABEL = "handoff-capped";
 export const CAPPED_RETRY_MS = 10 * 60 * 1000;
@@ -3487,7 +3488,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     // Healthy leads with adapter support compact in place at both soft thresholds.
     // Busy waits for idle. The crossing tracker handles re-arm and cooldown.
-    // Providers without that capability retain the 250k handoff.
+    // Classic lanes without that capability retain the 250k handoff.
     // Never start compaction during a handoff or at the raw hard cap.
     // A self handoff through ANY coordinator (MCP handoff_lead / vs handoff use the HTTP route's) shows in the shared slot maps
     // (key as in triggerSelfHandoff) until the old lead is retired.
@@ -3851,6 +3852,18 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // (including 150k-249k after a 250k compaction), keeping the idle / not dead / no handoff / under hard cap guards.
     // If a new compaction is due right now, let it run first so compaction/handoff is never delayed and the fresh note covers it.
     const canTryCompact = rawUsed < hardCapTokens && !isDeadForCompact(lead) && !isStalePredecessor(lead);
+    const compactSupported = canCompact(lead);
+    // The watcher consumes the stage, while the UI reads the same status
+    // on the lead. Avoid a write/upsert loop on repeated idle snapshots.
+    const setCompactStatus = async (status) => {
+      if ((labels[COMPACT_STATUS_LABEL] ?? "") === status) return;
+      await patchLeadLabels(lead, { [COMPACT_STATUS_LABEL]: status }, {
+        pin: stampPin(labels, COMPACT_STATUS_LABEL), what: "compact status",
+      }).catch(e => console.warn(`[vibesquad] compact status ${lead.id}: ${e?.message ?? e}`));
+    };
+    if (canTryCompact && labels[COMPACT_STATUS_LABEL] && (!pilotLane || used < autoHandoffTokens || compactSupported)) {
+      await setCompactStatus("");
+    }
     if (pilotLane && canTryCompact && !handoffUnderway()) {
       const pendingCompactCount = Number(labels[COMPACT_COUNT_LABEL]) || 0;
       const sentNoteCount = Number(labels[COMPACT_NOTE_COUNT_LABEL]) || 0;
@@ -4101,7 +4114,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     // A stale pre-compact reading can persist past idle. Check the current
     // adapter even when cooldown or a saved crossing skipped compactStep.
-    const compactSupported = canCompact(lead);
     const compactOutcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
     const compactFailed = compactOutcome === "failed" || compactOutcome === "timeout" || compactOutcome === "still-over";
     if (used >= flagTokens && !handoffUnderway() && canTryCompact) {
@@ -4125,8 +4137,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
       if (blocked) return blocked;
       // A stale predecessor (stuck initializing/queued, or silent too long) can't be steered: hand it off now.
       const stalePred = isStalePredecessor(lead);
-      if (compactSupported && !stalePred && !isDeadForCompact(lead) && !compactFailed) {
-        return { stage: "compact-pending", triggered: false, usedTokens: used };
+      if (!stalePred && !isDeadForCompact(lead)) {
+        if (!compactSupported && pilotLane) {
+          await setCompactStatus("compact-unsupported");
+          return { stage: "compact-unsupported", triggered: false, usedTokens: used };
+        }
+        if (compactSupported && !compactFailed) {
+          return { stage: "compact-pending", triggered: false, usedTokens: used };
+        }
       }
       const isRunning = lead.status === "running";
       const packetPath = getHandoffPacketPath(teamId, laneId, getBase());

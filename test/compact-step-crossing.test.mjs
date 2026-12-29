@@ -664,21 +664,43 @@ for (const [status, scenario] of [["idle", "ordinary no-rotation"], ["running", 
 
 const noCompactProvider = Object.keys(PROVIDERS).find(id => !canCompact({ provider: id }));
 
-test("N1 amendment: idle 260k lead without compact capability hands off immediately", async (t) => {
-  const { r, w } = setupOneChat();
-  t.after(() => w.stop());
+function writeCurrentPacket() {
+  const dir = join(process.env.VIBESQUAD_HOME, "teams", "t");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "packet-l.md"), "# packet\n");
+}
+
+test("N1 amendment: unsupported at 260k hands off Classic only", async (t) => {
   assert.ok(noCompactProvider);
-  const a = { ...lead("rn-no-compact"), provider: noCompactProvider, lastUsage: { contextWindowUsedTokens: 260_000 } };
-  assert.equal(canCompact(a), false);
-  r.agents.set(a.id, a);
-  const { result } = await w.evaluate({ ...a });
-  assert.equal(result.stage, "auto-250");
-  assert.equal(compacts(r).length, 0);
-  assert.equal(r.created.length, 1);
-  assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
+  for (const oneChat of [false, true]) {
+    const { r, w } = setup("ok", { oneChat });
+    t.after(() => w.stop());
+    writeCurrentPacket();
+    const a = { ...lead("rn-unsupported-" + oneChat), provider: noCompactProvider, lastUsage: { contextWindowUsedTokens: 260_000 } };
+    r.agents.set(a.id, a);
+    const { result } = await w.evaluate({ ...a });
+    assert.equal(compacts(r).length, 0);
+    if (!oneChat) {
+      assert.equal(result.stage, "auto-250");
+      assert.equal(r.created.length, 1);
+      assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
+      continue;
+    }
+    assert.equal(result.stage, "compact-unsupported");
+    assert.equal(result.triggered, false);
+    assert.equal(a.labels["vs.compact-status"], result.stage);
+    const writes = r.labelIfWrites.length;
+    assert.equal((await w.evaluate({ ...a })).result.stage, result.stage);
+    assert.equal(r.labelIfWrites.length, writes);
+    assert.equal(r.created.length, 0);
+    assert.equal(r.agents.get(a.id), a);
+    a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "hard-300");
+    assert.equal(r.created.length, 1);
+  }
 });
 
-test("N1 amendment: same 260k lead stays in place until provider loses compact capability", async (t) => {
+test("N1 amendment: same 260k One Chat lead tracks unavailable and restored capability", async (t) => {
   const { r, w } = setupOneChat();
   t.after(() => w.stop());
   const a = lead("rn-capability");
@@ -692,11 +714,14 @@ test("N1 amendment: same 260k lead stays in place until provider loses compact c
   assert.equal((await evaluate()).result.stage, "compact-pending");
   assert.equal(compacts(r).length, 1);
   assert.equal(r.created.length, 0);
+  const supported = a.provider;
   a.provider = noCompactProvider;
-  assert.equal(canCompact(a), false);
-  assert.equal((await evaluate()).result.stage, "auto-250");
+  assert.equal((await evaluate()).result.stage, "compact-unsupported");
+  a.provider = supported;
+  assert.equal((await evaluate()).result.stage, "compact-pending");
+  assert.equal(a.labels["vs.compact-status"], "");
   assert.equal(compacts(r).length, 1);
-  assert.equal(r.created.length, 1);
+  assert.equal(r.created.length, 0);
 });
 
 test("N1 amendment: idle jump to 260k during a running evaluation compacts the same lead", async (t) => {
