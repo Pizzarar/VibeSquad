@@ -104,7 +104,7 @@ test("Hub80: no 150k nudge on any provider; failed compaction retries on a later
 
     // Same idle does not spin
     await coord.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 200 });
-    assert.equal(attempts, provider === "codex" || provider === "grok" ? 2 : 1, `${provider}: no same-idle spin`);
+    assert.equal(attempts, provider === "codex" || provider === "grok" ? 0 : 1, `${provider}: no same-idle spin`);
 
     if (provider === "claude" || provider === "antigravity-cli") {
       // After 10 minutes have passed -> later idle retries compaction and succeeds

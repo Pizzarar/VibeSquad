@@ -144,7 +144,7 @@ function setup(mode = "ok", { compactor, timeoutMs = budget(2000), oneChat = fal
   // idea-2880: no injected lead tracker. The lead coordinator's own default (LEAD_COMPACT_LIFE_CAP) is what these tests run.
   const w = startTokenWatcher({ runner: r, rootDir: dir, baseHome: join(dir, "home"), compactor: c, restartBuddy: async (b) => { restarts.push(b); } });
   const laneLog = () => { const p = join(dir, "home", "logs", "t--l.jsonl"); return existsSync(p) ? readFileSync(p, "utf8") : ""; };
-  return { r, w, restarts, laneLog, compactLogs: () => compactLogCount };
+  return { r, w, compactor: c, restarts, laneLog, compactLogs: () => compactLogCount };
 }
 
 const buddy = (id, extra = {}) => ({ id, provider: "claude", title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", ...extra } });
@@ -677,12 +677,14 @@ function writeCurrentPacket() {
 test("N1 amendment: unsupported at 260k hands off Classic only", async (t) => {
   assert.ok(noCompactProvider);
   for (const oneChat of [false, true]) {
-    const { r, w } = setup("ok", { oneChat });
+    const { r, w, compactor } = setup("ok", { oneChat });
+    const run = t.mock.method(compactor, "run");
     t.after(() => w.stop());
     writeCurrentPacket();
     const a = { ...lead("rn-unsupported-" + oneChat), provider: noCompactProvider, lastUsage: { contextWindowUsedTokens: 260_000 } };
     r.agents.set(a.id, a);
     const { result } = await w.evaluate({ ...a });
+    assert.equal(run.mock.callCount(), 0, "unsupported capability must skip dispatch");
     assert.equal(compacts(r).length, 0);
     if (!oneChat) {
       assert.equal(result.stage, "auto-250");

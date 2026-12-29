@@ -79,6 +79,12 @@ const COMPACT_STATUS_LABEL = "vs.compact-status";
 const COMPACT_FAILURES_LABEL = "vs.compact-failures";
 const COMPACT_RETRY_LIMIT = 1;
 
+// Resolve once per evaluation so dispatch, cooldown and Stage 3 use the
+// same capability. The runtime capability check plugs in here.
+function canCompactLead(lead) {
+  return canCompact(lead);
+}
+
 // The lifetime count rolls back failed sends. Track consecutive failures
 // separately so the retry budget survives a watcher restart. A legacy failure
 // with a timestamp counts as one attempt, never as an exhausted retry.
@@ -3885,7 +3891,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // (including 150k-249k after a 250k compaction), keeping the idle / not dead / no handoff / under hard cap guards.
     // If a new compaction is due right now, let it run first so compaction/handoff is never delayed and the fresh note covers it.
     const canTryCompact = rawUsed < hardCapTokens && !isDeadForCompact(lead) && !isStalePredecessor(lead);
-    const compactSupported = canCompact(lead);
+    const compactSupported = canCompactLead(lead);
     // The watcher consumes the stage, while the UI reads the same status
     // on the lead. Avoid a write/upsert loop on repeated idle snapshots.
     const setCompactStatus = async (status) => {
@@ -3905,7 +3911,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     if (pilotLane && canTryCompact && !handoffUnderway()) {
       const pendingCompactCount = Number(labels[COMPACT_COUNT_LABEL]) || 0;
       const sentNoteCount = Number(labels[COMPACT_NOTE_COUNT_LABEL]) || 0;
-      const compactDueNow = typeof deps.compactStep === "function" &&
+      const compactDueNow = compactSupported && typeof deps.compactStep === "function" &&
         compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() }).action === "compact";
       if (pendingCompactCount > 0 && pendingCompactCount > sentNoteCount && !compactDueNow) {
         const flushed = await deliverPostCompactNote(pendingCompactCount);
@@ -3926,7 +3932,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // threshold-specific cooldown and a bounded retry at the handoff stage.
     if (typeof deps.compactStep === "function" && canTryCompact && !handoffUnderway()) {
       const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() });
-      if (plan.action === "compact" && (retryCoolingDownFor(plan.cap) ||
+      if (plan.action === "compact" && (!compactSupported || retryCoolingDownFor(plan.cap) ||
           ((pilotLane || plan.cap === autoHandoffTokens) && compactFailures(labels, plan.cap, flagTokens) > COMPACT_RETRY_LIMIT))) {
         // Keep walking to the single Stage 3 decision below.
       } else if (plan.action === "rearm") {
