@@ -4280,7 +4280,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
 
     // A lower-threshold hold remains visible until recovery or the next crossing.
-    if (pilotLane && compactSupported && used >= flagTokens && canTryCompact &&
+    if (pilotLane && compactSupported && used >= flagTokens && canTryCompact && !handoffUnderway() &&
         compactFailures(labels, flagTokens, flagTokens) > COMPACT_RETRY_LIMIT) {
       await setCompactStatus("compact-exhausted");
       return { stage: "compact-exhausted", triggered: false, usedTokens: used };

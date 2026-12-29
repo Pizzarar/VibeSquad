@@ -2908,3 +2908,29 @@ for (const oneChat of [false, true]) {
     });
   }
 }
+
+test("N1 controller: corrupt teams.json falls back to Classic", async t => {
+  const { r, w } = setup("ok", { oneChat: true });
+  t.after(() => w.stop());
+  writeCurrentPacket();
+  writeFileSync(join(process.env.VIBESQUAD_ROOT, "teams.json"), "{");
+  const a = { ...lead("rn-corrupt"), provider: noCompactProvider, lastUsage: { contextWindowUsedTokens: 260_000 } };
+  r.agents.set(a.id, a);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "auto-250");
+  assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
+});
+
+test("N1 controller: 150k exhaustion does not stamp a One Chat lead during self-handoff", async t => {
+  const { r, w } = setupOneChat("fail");
+  t.after(() => w.stop());
+  const a = { ...lead("rn-self-handoff", {
+    [COMPACT_OUTCOME_LABEL]: "failed", [COMPACT_ATTEMPT_AT_LABEL]: new Date().toISOString() + "|" + FLAG,
+    "vs.compact-failures": "2",
+  }), lastUsage: { contextWindowUsedTokens: FLAG + 100 } };
+  r.agents.set(a.id, a);
+  w.coordinator.state.selfHandedOff.add(a.id);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "none");
+  assert.equal(a.labels["vs.compact-status"], undefined);
+  w.coordinator.state.selfHandedOff.delete(a.id);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "compact-exhausted");
+});
