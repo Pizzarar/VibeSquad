@@ -836,7 +836,7 @@ test("r4 automatic senders all pass a sender mark (serverPing or senderId)", () 
   const repoRoot = join(import.meta.dirname, "..");
   const checked = [
     ["server/token-watch.mjs", /sendAgentPrompt\(id, text, \{ \.\.\.opts, serverPing: true \}\)/],
-    ["server/compact-step.mjs", /sendAgentPrompt\(id, compactCommand\(agent, focus\), \{ serverPing: true \}\)/],
+    ["server/compact-step.mjs", /sendAgentPrompt\(id, compactCommand\(agent, focus\), \{\s*serverPing: true(?:,\s*[^;]*?)?\s*\}\)/],
     ["server/lead-handoff.mjs", /sendAgentPrompt\(agentId, text, \{ \.\.\.opts, serverPing: true \}\)/],
     ["server/idle-lane-kick.mjs", /noLeadText\([\s\S]*?\), \{ serverPing: true \}/],
     ["server/idle-lane-kick.mjs", /unitEscalateText\([\s\S]*?\), \{ serverPing: true \}/],
