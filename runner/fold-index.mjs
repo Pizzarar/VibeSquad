@@ -101,7 +101,12 @@ export function foldEvent(st, e) {
     // idea-868: a park tagged `queued: true` freed a queued agent's process: its queued inputs are still owed (not delivered).
     // idea-869: a status delivers the inputs that ride the next turn (untagged: the legacy rule, every older log); an input that
     // waits for a turn of its own (`own`) is another turn's status away from delivery and leaves only by an `inputs-consumed` marker.
-    if (e.status !== 'queued') { if (!(e.status === 'parked' && e.queued === true)) st.pending = st.pending.filter((p) => p.own === true); if (e.status !== 'parked') st.park = null; }
+    // H2: pending managed compaction inputs (`compactManaged: true`) may only be consumed by exact delivery (`inputs-consumed`)
+    // or durable atomic pre-delivery drop (`compacting { preDelivery: true, compactInputSeq }`), never by status transitions (incl. rate-limit park).
+    if (e.status !== 'queued') {
+      if (!(e.status === 'parked' && e.queued === true)) st.pending = st.pending.filter((p) => p.own === true || p.compactManaged === true);
+      if (e.status !== 'parked') st.park = null;
+    }
   }
   // idea-869: the runner delivered (or failed/dropped) the job holding every input up to seq `upTo` (an agent's jobs run in send order).
   // H1 (idea-4285): `seqs` removes only the named input seqs (e.g. dropping transient server-managed compactions on recovery while keeping ordinary queued work).

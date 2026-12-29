@@ -428,6 +428,9 @@ export function createCompactor({
     let sawNoBoundary = false;
     let foreignTurn = false;
     const poll = Number.isFinite(hardCap);
+    // M2: reuse the existing timer tick (bounded by idlePollMs) to periodically check exact durable terminal/drop evidence
+    // for managed attempts even when hardCap is absent or SSE stream misses a post-read exit/drop.
+    const durablePollMs = Math.max(50, Math.min(idlePollMs, 2_000));
     const finishManagedOr = async (fallback) => {
       if (!runtimeCap) return fallback;
       const durable = await reconcileDurableOutcome(id, { inputSeq, minSeq, sessionId: startSessionId });
@@ -436,9 +439,14 @@ export function createCompactor({
     for (;;) {
       const left = deadline - Date.now();
       if (left <= 0) return await finishManagedOr(sawNoBoundary ? "no-boundary" : started ? "turn-timeout" : "queue-timeout");
-      const s = await w.next(started && poll ? Math.min(left, idlePollMs) : left);
+      const waitMs = (runtimeCap || (started && poll)) ? Math.min(left, (started && poll) ? idlePollMs : durablePollMs) : left;
+      const s = await w.next(waitMs);
       if (s === "cancelled") return await finishManagedOr("turn-failed");
       if (s === "tick") {
+        if (runtimeCap) {
+          const durable = await reconcileDurableOutcome(id, { inputSeq, minSeq, sessionId: startSessionId });
+          if (durable) return durable;
+        }
         if (started && poll) {
           const now = await freshAgent(id);
           if (overCap(now, hardCap)) return { stop: "hard-cap", raw: leadUsedTokens(now) };
@@ -787,20 +795,18 @@ export function createCompactor({
         return { found: false, complete: false, replaced: null, logHasMeta: false };
       }
     };
-    // H1: rollback strictly from exact durable compactReplaced record when meta history exists; fail closed on truncated/incomplete record.
+    // H1: managed rollback exclusively from exact matching durable compactReplaced record even with acknowledged stamp;
+    // no empty/no-meta snapshot fallback — missing or truncated record fails closed as lost without writing.
     const rollbackOwnStamp = async () => {
       if (!runtimeCap) {
         const rb = fullRollback(rawReplacedValues);
         return { rolledBack: await casRollback(rb), rollback: rb };
       }
       const rec = await findDurableStampRecord();
-      if (rec.found) {
-        if (!rec.complete) return { rolledBack: false, rollback: null };
-        const rb = fullRollback(rec.replaced);
-        return { rolledBack: await casRollback(rb), rollback: rb };
+      if (!rec.found || !rec.complete) {
+        return { rolledBack: false, rollback: null };
       }
-      if (rec.logHasMeta) return { rolledBack: false, rollback: null }; // real meta log exists, but our stamp was truncated out -> fail closed without guessed values
-      const rb = fullRollback(rawReplacedValues);
+      const rb = fullRollback(rec.replaced);
       return { rolledBack: await casRollback(rb), rollback: rb };
     };
     try {

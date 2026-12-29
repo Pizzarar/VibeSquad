@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Runner } from "../runner/runner.mjs";
+import { Runner, validateCompactGuard } from "../runner/runner.mjs";
 import { createServer, writeDiscovery } from "../runner/server.mjs";
 import { createAcpAdapter, isCodexCompactAgentInfo, READ_ONLY_DENY_NOTE } from "../runner/adapters/acp.mjs";
 import { loadFold, newFold, foldEvent, saveFold } from "../runner/fold-index.mjs";
@@ -2850,6 +2850,169 @@ test("idea-4285 H1-H3+M1-M3 (r9): durable compactReplaced & truncated-history fa
     assert.equal(runner._fold(archId).pending.length, 0, "H2: durable preDelivery event atomically consumes managed input on archive");
     assert.equal(resArch.outcome, "skipped");
     assert.equal(resArch.labelOwnership, "lost", "H2: archive changes ifArchived so CAS rollback fails closed as lost without mutating archived agent");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("idea-4285 H2+H3+M1+M3 (r10): fold preserves pending managed inputs across status transitions, rate-limit park emits tagged active failure without conflating queued jobs, guard validation runs before redirect/receipt reuse and round-trips optional booleans, primer excludes dropped managed inputs", async () => {
+  // 1. H2: foldEvent preserves pending managed inputs (even without ownTurn) across rate-limit park / idle / running / lost;
+  // ordinary non-own inputs keep legacy consumption semantics; only inputs-consumed or preDelivery drop consumes managed inputs.
+  {
+    const st = newFold();
+    foldEvent(st, { seq: 1, ts: 1, type: "created", provider: "codex", cwd: ".", model: "gpt-6.2-sol", meta: {} });
+    foldEvent(st, { seq: 2, ts: 2, type: "input", text: "ordinary work" });
+    foldEvent(st, { seq: 3, ts: 3, type: "input", text: "/compact", compactManaged: true, compactSessionId: "S1" }); // no ownTurn!
+    foldEvent(st, { seq: 4, ts: 4, type: "status", status: "parked" }); // e.g. rate-limit park (queued !== true)
+    assert.equal(st.pending.some((p) => p.seq === 2), false, "H2: ordinary non-own input keeps legacy status consumption");
+    assert.equal(st.pending.some((p) => p.seq === 3), true, "H2: pending managed input survives rate-limit park status transition");
+    foldEvent(st, { seq: 5, ts: 5, type: "status", status: "idle" });
+    assert.equal(st.pending.some((p) => p.seq === 3), true, "H2: pending managed input survives idle status transition");
+    foldEvent(st, { seq: 6, ts: 6, type: "compacting", active: false, result: "cancelled", trigger: "manual", preDelivery: true, reason: "runner-recovery", compactInputSeq: 3 });
+    assert.equal(st.pending.some((p) => p.seq === 3), false, "H2: single durable preDelivery event consumes managed input");
+  }
+
+  // 2. M1: validateCompactGuard preserves optional booleans (never serializes valid guard into invalid {}) and round-trips.
+  {
+    const v = validateCompactGuard({ requireIdle: false });
+    assert.equal(v.ok, true);
+    assert.deepEqual(v.guard, { requireIdle: false });
+    const roundTrip = validateCompactGuard(v.guard);
+    assert.equal(roundTrip.ok, true, "M1: canonical guard must round-trip without producing invalid empty object");
+    assert.deepEqual(roundTrip.guard, { requireIdle: false });
+  }
+
+  // 3. H3 (rate-limit park exit with active managed compaction vs queued managed job) + M1 (guard before redirect/receipt reuse) + M3 (primer excludes dropped managed input).
+  let releaseBlocker = null;
+  let spawnNum = 0;
+  const spawnImpl = () => {
+    const role = spawnNum++ === 0 ? "active" : spawnNum === 2 ? "queuedTarget" : "successor";
+    const sid = `S-${role}`;
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit("exit", null, "SIGTERM");
+    child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+    child.stdin.on("data", (d) => {
+      for (const l of String(d).split("\n").filter(Boolean)) {
+        const m = JSON.parse(l);
+        if (m.method === "initialize") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, agentCapabilities: {} } });
+        } else if (m.method === "_codex/hooks/list") {
+          child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "not found" } });
+        } else if (m.method === "session/new") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: sid, configOptions: [{ id: "model", category: "model", currentValue: "gpt-6.2-sol", options: [{ value: "gpt-6.2-sol" }] }] } });
+          setImmediate(() => upd(child, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", input: null }] }, sid));
+        } else if (m.method === "session/prompt") {
+          const text = m.params.prompt.map((p) => p.text ?? "").join("");
+          if (role === "active" && text === "/compact") {
+            // H3: child writes 429 to stderr and exits directly (without ending the turn) while managed compaction is actively running!
+            setTimeout(() => {
+              child.stderr.write("429 Too Many Requests: rate limit exceeded\n");
+              setTimeout(() => child.emit("exit", 1, null), 15);
+            }, 20);
+          } else if (role === "queuedTarget" && text === "hold turn") {
+            releaseBlocker = () => {
+              child.stderr.write("429 Too Many Requests: rate limit exceeded\n");
+              setTimeout(() => child.emit("exit", 1, null), 15);
+            };
+          } else {
+            upd(child, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, sid);
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      }
+    });
+    return child;
+  };
+
+  const home = tmp();
+  const baseAdapter = createAcpAdapter({ spawnImpl, provider: "codex", mcp: false, resolved: { file: "/bin/fake", args: [] } });
+  const rateLimitAdapter = {
+    ...baseAdapter,
+    start(opts) {
+      return baseAdapter.start({
+        ...opts,
+        onExit: (info) => opts.onExit(info?.code === 1 ? { ...info, error: "429 Too Many Requests" } : info),
+      });
+    },
+  };
+  const runner = new Runner({
+    dir: path.join(home, "runner"),
+    adapters: { codex: rateLimitAdapter },
+  });
+  const token = "test-tok-r10";
+  const server = createServer(runner, { token });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  writeDiscovery(home, { port, token });
+  const client = new RunnerClient({ home, env: {} });
+  const backend = new RunnerBackend({ client });
+  const compactor = createCompactor({
+    runner: backend,
+    timeoutMs: 1000,
+    queueTimeoutMs: 1000,
+    settleMs: 120,
+    idlePollMs: 50,
+    readEvents: (agentId) => runner.timeline(agentId),
+  });
+
+  try {
+    // H3 positive: active managed compaction exits on transient rate limit -> parks session AND emits tagged failure -> settles promptly!
+    const activeId = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "init active", meta: { role: "lead", team: "t1", lane: "l1" } });
+    await settle(6);
+    const snapActive = (await backend.fetchAgent(activeId)).agent;
+    const t0 = Date.now();
+    const resRL = await compactor.run(snapActive, {
+      focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" },
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(resRL.outcome, "failed", "H3: rate-limit park exit during active managed compaction settles as failed");
+    assert.equal(resRL.reason, "compact-failed");
+    assert.equal(resRL.labelOwnership, "owned");
+    assert.ok(elapsed < 500, `H3: settled promptly without waiting for timeout (got ${elapsed}ms)`);
+    const tlActive = runner.timeline(activeId);
+    assert.ok(tlActive.some((e) => e.type === "parked"), "H3: session still parked cleanly on rate limit");
+    assert.ok(tlActive.some((e) => e.type === "compacting" && e.result === "failed" && e.reason === "rate-limit-exit" && Number.isSafeInteger(e.compactInputSeq)), "H3: tagged terminal failure emitted for active managed attempt");
+
+    // H3 negative: queued managed job behind a running turn is NOT conflated with the running turn's rate-limit exit!
+    const qId = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "ordinary prompt before drop", meta: { role: "lead", team: "t1", lane: "l2" } });
+    await settle(6);
+    runner.send(qId, "hold turn");
+    await settle(4);
+    const qCompact = runner.send(qId, "/compact", {
+      serverPing: true,
+      compactGuard: { requireIdle: false, requireCompactSupported: true, expectedSessionId: "S-queuedTarget", expectedRole: "lead", expectedTeam: "t1", expectedLane: "l2", expectedArchived: false },
+    });
+    assert.equal(qCompact.queued, true);
+    releaseBlocker();
+    await settle(6);
+    const tlQ = runner.timeline(qId);
+    assert.equal(
+      tlQ.some((e) => e.type === "compacting" && e.reason === "rate-limit-exit" && e.compactInputSeq === qCompact.inputSeq),
+      false,
+      "H3: queued managed job must NOT be conflated with running turn's rate-limit exit",
+    );
+
+    // M3: _primer excludes dropped managed input sequences while preserving ordinary prompt history!
+    const primerText = await runner._primer(qId);
+    assert.equal(primerText.includes("ordinary prompt before drop"), true, "M3: ordinary prompt history preserved in primer");
+    assert.equal(primerText.includes("/compact"), false, "M3: dropped managed /compact excluded from primer");
+
+    // M1: malformed compactGuard rejected BEFORE clientMsgId receipt reuse and BEFORE retired-lead redirect!
+    const succId = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "init succ", meta: { role: "lead", team: "t1", lane: "l3" } });
+    await settle(6);
+    const firstOrd = runner.send(succId, "cached ordinary", { clientMsgId: "reuse-key-1" });
+    assert.equal("inputSeq" in firstOrd, false, "M1: legacy ordinary receipt omits inputSeq");
+    assert.throws(
+      () => runner.send(succId, "/compact", { clientMsgId: "reuse-key-1", compactGuard: "malformed" }),
+      /compactGuard/,
+      "M1: malformed compactGuard rejected BEFORE clientMsgId receipt reuse",
+    );
+    // Ordinary retry with same clientMsgId still reuses cached receipt unchanged.
+    const secondOrd = runner.send(succId, "cached ordinary", { clientMsgId: "reuse-key-1" });
+    assert.deepEqual(secondOrd, firstOrd, "M1: ordinary clientMsgId receipt reuse preserved");
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

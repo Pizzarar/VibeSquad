@@ -474,6 +474,7 @@ function scripted(agent, { onSend = () => ({ ok: true, queued: false }), fresh, 
   const listeners = new Set();
   const sends = [];
   const labelWrites = [];
+  const metaEvents = [];
   let fetches = 0;
   let lastSendOpts = null;
   let lastSendRes = null;
@@ -488,6 +489,15 @@ function scripted(agent, { onSend = () => ({ ok: true, queued: false }), fresh, 
         const cur = agent.labels ?? {};
         for (const [k, allowed] of Object.entries(op.ifLabels ?? {})) {
           if (!allowed.map(String).includes(String(cur[k] ?? "").trim())) return { applied: false };
+        }
+        const stampId = typeof op.labels?.[COMPACT_ATTEMPT_ID_LABEL] === "string" && op.labels[COMPACT_ATTEMPT_ID_LABEL].trim()
+          ? op.labels[COMPACT_ATTEMPT_ID_LABEL].trim()
+          : null;
+        if (stampId) {
+          const compactReplaced = Object.fromEntries(
+            Object.keys(op.labels).map((k) => [k, cur[k] === undefined || cur[k] === null ? "" : String(cur[k])])
+          );
+          metaEvents.push({ type: "meta", patch: { labels: { ...op.labels } }, compactReplaced });
         }
         labelWrites.push(op.labels);
         agent.labels = { ...cur, ...op.labels };
@@ -527,7 +537,7 @@ function scripted(agent, { onSend = () => ({ ok: true, queued: false }), fresh, 
       if (!hasMatchedInput && cid && Number.isSafeInteger(lastSendRes?.inputSeq)) {
         mapped.unshift({ type: "input", seq: lastSendRes.inputSeq, text: "/compact", compactManaged: true, clientMsgId: cid, ...(sid ? { compactSessionId: sid } : {}) });
       }
-      return mapped;
+      return [...metaEvents, ...mapped];
     },
     ...opts,
   });
@@ -1370,6 +1380,10 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
         casOps.push(op);
         const match = Object.entries(op.ifLabels ?? {}).every(([k, vals]) => vals.includes(String(a.labels[k] ?? "").trim()));
         if (!match) return { applied: false };
+        if (op.labels?.[COMPACT_ATTEMPT_ID_LABEL]) {
+          const compactReplaced = Object.fromEntries(Object.keys(op.labels).map((k) => [k, a.labels[k] === undefined ? "" : String(a.labels[k])]));
+          metaLog.push({ type: "meta", patch: { labels: { ...op.labels } }, compactReplaced });
+        }
         a.labels = { ...a.labels, ...op.labels };
         if (casOps.length === 1 && raceMode === "after-stamp") {
           a.labels["vs.compact-attempt-at"] = "2026-12-29T02:59:00.000Z";
@@ -1379,7 +1393,8 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       },
       async sendAgentPrompt() { sends++; return { ok: true, queued: false, rejected: true, reason: "busy" }; },
     };
-    const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20 });
+    const metaLog = [];
+    const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20, readEvents: () => metaLog });
     const res = await c.run({ ...a, labels: { ...a.labels } }, {
       focus: "keep",
       cap: 150_000,
@@ -1666,12 +1681,17 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       let sentClientMsgId = null;
       const listeners = new Set();
       const labelWrites = [];
+      const metaLog = [];
       const runner = {
         subscribeEvents: (l) => { listeners.add(l); return () => listeners.delete(l); },
         async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
         async updateLabelsIf(_id, op) {
           const match = Object.entries(op.ifLabels ?? {}).every(([k, vals]) => vals.includes(String(a.labels[k] ?? "").trim()));
           if (!match) return { applied: false };
+          if (op.labels?.[COMPACT_ATTEMPT_ID_LABEL]) {
+            const compactReplaced = Object.fromEntries(Object.keys(op.labels).map((k) => [k, a.labels[k] === undefined ? "" : String(a.labels[k])]));
+            metaLog.push({ type: "meta", patch: { labels: { ...op.labels } }, compactReplaced });
+          }
           labelWrites.push(op);
           a.labels = { ...a.labels, ...op.labels };
           return { applied: true };
@@ -1687,7 +1707,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       };
       const c = createCompactor({
         runner, timeoutMs: 200, queueTimeoutMs: 200, settleMs: 20,
-        readEvents: () => (sentClientMsgId ? [ev("input", { seq: 9, text: "/compact", compactManaged: true, clientMsgId: sentClientMsgId, compactSessionId: "S1" })] : []),
+        readEvents: () => [...metaLog, ...(sentClientMsgId ? [ev("input", { seq: 9, text: "/compact", compactManaged: true, clientMsgId: sentClientMsgId, compactSessionId: "S1" })] : [])],
       });
       const res = await c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1", "vs.compact-attempt-at": "2026-12-29T02:00:00.000Z" } });
       // M3: canonical role alias Buddy -> brainstorm + squad fallback + raw projected inputs pinned.
@@ -1721,6 +1741,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
         labels: { role: "lead", team: "t1", lane: "l1" },
       };
       const seenIf = [];
+      const metaLog = [];
       const runner = {
         subscribeEvents: () => () => {},
         async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
@@ -1728,6 +1749,10 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
           seenIf.push(op.ifLabels);
           const match = Object.entries(op.ifLabels ?? {}).every(([k, vals]) => vals.includes(String(a.labels[k] ?? "").trim()));
           if (!match) return { applied: false };
+          if (op.labels?.[COMPACT_ATTEMPT_ID_LABEL]) {
+            const compactReplaced = Object.fromEntries(Object.keys(op.labels).map((k) => [k, a.labels[k] === undefined ? "" : String(a.labels[k])]));
+            metaLog.push({ type: "meta", patch: { labels: { ...op.labels } }, compactReplaced });
+          }
           a.labels = { ...a.labels, ...op.labels };
           return { applied: true };
         },
@@ -1744,7 +1769,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
           throw Object.assign(new Error("runner down before dispatch"), { status: 0 });
         },
       };
-      const c = createCompactor({ runner, timeoutMs: 200, settleMs: 20 });
+      const c = createCompactor({ runner, timeoutMs: 200, settleMs: 20, readEvents: () => metaLog });
       const res = await c.run(a, {
         focus: "keep",
         cap: 150_000,
@@ -1806,6 +1831,58 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       assert.deepEqual(res, { outcome: "skipped", reason: "no-compact", labelOwnership: "rolled-back" });
       assert.equal(a.labels["vs.compact-stage"], "");
       assert.equal(a.labels[COMPACT_ATTEMPT_ID_LABEL], "");
+    }
+
+    // 10. H1 (r10): acknowledged stamp with empty/missing durable meta.compactReplaced fails closed as "lost" with ZERO rollback write!
+    {
+      let casCalls = 0;
+      const a = { ...K("rn-codex-h1-no-meta-rb"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8, labels: { role: "lead", team: "t1", lane: "l1" } };
+      const runner = {
+        subscribeEvents: () => () => {},
+        async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
+        async updateLabelsIf(_id, op) {
+          casCalls++;
+          a.labels = { ...a.labels, ...op.labels };
+          return { applied: true };
+        },
+        async sendAgentPrompt() { return { ok: true, queued: false, rejected: true, reason: "busy" }; },
+      };
+      // Empty log (no durable meta.compactReplaced record) -> must NOT fall back to snapshot values!
+      const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20, readEvents: () => [] });
+      const res = await c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+      assert.deepEqual(res, { outcome: "skipped", reason: "busy", labelOwnership: "lost" });
+      assert.equal(casCalls, 1, "H1: must fail closed as lost without issuing a guessed rollback write");
+    }
+
+    // 11. M2 (r10): exit arriving in durable log AFTER initial read with NO SSE events and NO hardCap is caught by bounded periodic durable check well before timeoutMs!
+    {
+      let sentClientMsgId = null;
+      let exitLogged = false;
+      const a = { ...K("rn-codex-m2-periodic"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8, labels: { role: "lead", team: "t1", lane: "l1" } };
+      const runner = {
+        subscribeEvents: () => () => {}, // silent stream: zero SSE events!
+        async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
+        async updateLabelsIf(_id, op) { a.labels = { ...a.labels, ...op.labels }; return { applied: true }; },
+        async sendAgentPrompt(_id, _text, opts) {
+          sentClientMsgId = opts.clientMsgId;
+          setTimeout(() => { exitLogged = true; }, 60); // lands AFTER initial durable read!
+          return { ok: true, queued: false, inputSeq: 9 };
+        },
+      };
+      const c = createCompactor({
+        runner, timeoutMs: 1500, queueTimeoutMs: 1500, settleMs: 20, idlePollMs: 50,
+        readEvents: () => [
+          ...(sentClientMsgId ? [ev("input", { seq: 9, text: "/compact", compactManaged: true, clientMsgId: sentClientMsgId, compactSessionId: "S1" })] : []),
+          ...(exitLogged ? [ev("exit", { seq: 10, code: 1, compactInputSeq: 9 })] : []),
+        ],
+      });
+      const t0 = Date.now();
+      const res = await c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+      const elapsed = Date.now() - t0;
+      assert.equal(res.outcome, "failed");
+      assert.equal(res.reason, "compact-failed");
+      assert.equal(res.labelOwnership, "owned");
+      assert.ok(elapsed < 400, `M2: periodic durable check must settle promptly without stream (got ${elapsed}ms vs 1500ms timeout)`);
     }
   }
 });

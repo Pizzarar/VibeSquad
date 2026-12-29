@@ -114,12 +114,12 @@ export function validateCompactGuard(raw) {
     }
   }
   const guard = {
-    ...(raw.requireIdle === true ? { requireIdle: true } : {}),
-    ...(raw.requireCompactSupported === true ? { requireCompactSupported: true } : {}),
+    ...(typeof raw.requireIdle === 'boolean' ? { requireIdle: raw.requireIdle } : {}),
+    ...(typeof raw.requireCompactSupported === 'boolean' ? { requireCompactSupported: raw.requireCompactSupported } : {}),
     ...(typeof raw.expectedSessionId === 'string' && raw.expectedSessionId.trim() ? { expectedSessionId: raw.expectedSessionId.trim() } : {}),
-    ...(Object.hasOwn(raw, 'expectedRole') && raw.expectedRole !== undefined ? { expectedRole: raw.expectedRole === null ? '' : raw.expectedRole } : {}),
-    ...(Object.hasOwn(raw, 'expectedTeam') && raw.expectedTeam !== undefined ? { expectedTeam: raw.expectedTeam === null ? '' : raw.expectedTeam } : {}),
-    ...(Object.hasOwn(raw, 'expectedLane') && raw.expectedLane !== undefined ? { expectedLane: raw.expectedLane === null ? '' : raw.expectedLane } : {}),
+    ...(Object.hasOwn(raw, 'expectedRole') && raw.expectedRole !== undefined ? { expectedRole: raw.expectedRole === null ? null : raw.expectedRole } : {}),
+    ...(Object.hasOwn(raw, 'expectedTeam') && raw.expectedTeam !== undefined ? { expectedTeam: raw.expectedTeam === null ? null : raw.expectedTeam } : {}),
+    ...(Object.hasOwn(raw, 'expectedLane') && raw.expectedLane !== undefined ? { expectedLane: raw.expectedLane === null ? null : raw.expectedLane } : {}),
     ...(typeof raw.expectedArchived === 'boolean' ? { expectedArchived: raw.expectedArchived } : {}),
   };
   return { ok: true, guard };
@@ -1943,6 +1943,21 @@ export class Runner {
           const rateLimitParked = limit === 'transient-rate-limit' && !entry.cancelled && !archiving && !info?.regionBlocked && !info?.modelUnavailable &&
               this.adapters[provider].canPark && (entry.sessionId || entry.setupText);
           if (rateLimitParked) {
+            // H3: if a managed compaction turn was actively running when the child exited on rate limit,
+            // emit a tagged terminal failure for that active attempt even though the session parks.
+            // Queued managed jobs are NOT in entry.activeCompactInputSeq and are never conflated here.
+            if (Number.isSafeInteger(entry.activeCompactInputSeq)) {
+              const failedSeq = entry.activeCompactInputSeq;
+              entry.activeCompactInputSeq = null;
+              this.store.append(id, 'compacting', {
+                active: false,
+                result: 'failed',
+                trigger: 'manual',
+                reason: 'rate-limit-exit',
+                compactInputSeq: failedSeq,
+                ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+              });
+            }
             if (!entry.limit) this.store.append(id, 'error', { message: info.error });
             this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: systemPrompt ?? null,
               ...parkedRulesField(entry.handle),
@@ -1985,6 +2000,14 @@ export class Runner {
   async _primer(id, maxChars = 8000) {
     const events = await this.store.readAsync(id);
     const dropped = droppedSteerSeqs(events);
+    // M3: exclude dropped managed compaction input sequences from fresh session primers while preserving ordinary history.
+    for (const e of events) {
+      if (e?.type === 'compacting' && e.preDelivery === true && Number.isSafeInteger(e.compactInputSeq)) {
+        dropped.add(e.compactInputSeq);
+      } else if (e?.type === 'inputs-consumed' && Array.isArray(e.seqs) && (e.how === 'dropped' || e.how === 'dropped-recovery')) {
+        for (const s of e.seqs) if (Number.isSafeInteger(s)) dropped.add(s);
+      }
+    }
     const turns = [];
     for (const e of events) {
       if (e.type === 'input' && typeof e.text === 'string') { if (!dropped.has(e.seq)) turns.push({ who: 'User', text: e.text }); }
@@ -3371,6 +3394,13 @@ export class Runner {
   }
 
   send(id, text, opts = {}) {
+    // M1: validate explicitly supplied compactGuard BEFORE redirect or clientMsgId receipt reuse.
+    if (Object.hasOwn(opts, 'compactGuard') && opts.compactGuard !== undefined) {
+      if (opts.steerOnly === true) throw new Error('compactGuard cannot be combined with steerOnly');
+      const checked = validateCompactGuard(opts.compactGuard);
+      if (!checked.ok) throw new Error(checked.error);
+      opts = { ...opts, compactGuard: checked.guard };
+    }
     let targetId = id;
     let redirectedTo = null;
     if (opts.origin === 'bg-wake') {
@@ -3526,7 +3556,8 @@ export class Runner {
     const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash));
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
-    const own = behind || mineAt > 0;
+    // H2: managed compaction inputs always own their turn so status transitions never silently consume them.
+    const own = behind || mineAt > 0 || Boolean(opts.compactGuard);
     const compactInputExtra = opts.compactGuard
       ? { compactManaged: true, ...(opts.compactGuard.expectedSessionId ? { compactSessionId: opts.compactGuard.expectedSessionId } : {}) }
       : {};
@@ -3565,13 +3596,13 @@ export class Runner {
     const curRole = canonRole(ident.role || curLabels.role);
     const curTeam = String(ident.team || curLabels.team || curLabels.squad || '').trim();
     const curLane = String(ident.lane || curLabels.lane || '').trim();
-    if (typeof guard.expectedRole === 'string') {
-      const expRole = canonRole(guard.expectedRole);
+    if (guard.expectedRole !== undefined) {
+      const expRole = canonRole(guard.expectedRole ?? '');
       if (curRole !== expRole) return false;
       if (expRole && isRetiredMeta(fold.meta)) return false;
     }
-    if (typeof guard.expectedTeam === 'string' && curTeam !== guard.expectedTeam.trim()) return false;
-    if (typeof guard.expectedLane === 'string' && curLane !== guard.expectedLane.trim()) return false;
+    if (guard.expectedTeam !== undefined && curTeam !== String(guard.expectedTeam ?? '').trim()) return false;
+    if (guard.expectedLane !== undefined && curLane !== String(guard.expectedLane ?? '').trim()) return false;
     return true;
   }
 

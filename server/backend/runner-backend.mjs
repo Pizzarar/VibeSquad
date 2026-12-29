@@ -2154,6 +2154,14 @@ export class RunnerBackend {
    * { ok, queued, ahead? } (queued: the turn waits for a family slot), or { redirectedTo } for a retired-lead redirect.
    */
   async sendAgentPrompt(id, text, opts = {}) {
+    // M1: validate explicitly supplied compactGuard BEFORE redirect hook, steerOnly, or send.
+    let validatedGuard = null;
+    if (Object.hasOwn(opts, "compactGuard") && opts.compactGuard !== undefined) {
+      if (opts.steerOnly === true) throw Object.assign(new Error("compactGuard cannot be combined with steerOnly"), { status: 400 });
+      const checked = validateCompactGuard(opts.compactGuard);
+      if (!checked.ok) throw Object.assign(new Error(checked.error), { status: 400 });
+      validatedGuard = checked.guard;
+    }
     const as = "caller" in opts ? { caller: opts.caller } : {};
     // An agent (opts.senderId) writing to a retired Lead/Buddy is redirected to the live one (plugin handleSendAgentPrompt).
     if (opts.senderId && !opts.skipRedirect) {
@@ -2214,13 +2222,7 @@ export class RunnerBackend {
     if (opts.senderId) body.senderId = opts.senderId;
     if (opts.redirectGuard) body.redirectGuard = opts.redirectGuard;
     if (opts.serverPing === true) body.serverPing = true;
-    // M2: reuse canonical guard validation before steer/send; never coerce truthiness or silently drop malformed explicit values.
-    if (Object.hasOwn(opts, "compactGuard") && opts.compactGuard !== undefined) {
-      if (opts.steerOnly === true) throw Object.assign(new Error("compactGuard cannot be combined with steerOnly"), { status: 400 });
-      const checked = validateCompactGuard(opts.compactGuard);
-      if (!checked.ok) throw Object.assign(new Error(checked.error), { status: 400 });
-      body.compactGuard = opts.compactGuard;
-    }
+    if (validatedGuard) body.compactGuard = validatedGuard;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
       body.steerOnly = true;
