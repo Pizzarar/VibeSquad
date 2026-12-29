@@ -1,5 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { registerHooks } from "node:module";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
@@ -15,14 +16,15 @@ const fixture = registerHooks({
 });
 const { startTokenWatcher } = await import("../server/token-watch.mjs");
 const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
-const { compactNotAttempted, createCrossingTracker } = await import("../server/compact-crossing.mjs");
+const { PROVIDERS } = await import("../server/provider-registry.mjs");
+const { compactNotAttempted, createCrossingTracker, parseCompactAttempt } = await import("../server/compact-crossing.mjs");
 fixture.deregister();
 
 const newer = {
   "vs.compact-count": "8", "vs.compacted-at": "2026-12-28T00:00:00.000Z",
   "vs.compact-stage": "250000", "vs.compact-attempt-at": "newer",
 };
-const legacyRollback = { "vs.compact-count": "0", "vs.compacted-at": "" };
+const COMPACT_ATTEMPT_ID_LABEL = "vs.compact-attempt-id";
 let seq = 0;
 async function run(t, role, { ownership = "owned", outcome = "failed", reason, change = {}, cas, pin, tokenFlag, concurrent, tokens = 200_000, provider = "codex" } = {}) {
   const id = "rn-pin-" + ++seq;
@@ -58,31 +60,62 @@ async function run(t, role, { ownership = "owned", outcome = "failed", reason, c
   const compactor = { async run(snapshot, opts) {
     seen.push(snapshot.labels.custom);
     if (seen.length > 2) throw new Error("unbounded retry");
-    const prior = { ...live.labels };
-    const stamps = { ...opts.labels, "vs.compacted-at": new Date(Date.now()).toISOString() };
+    // Hub ff582fd60 compact-step.runOnce: only runtime providers declare ownership.
+    const runtimeCap = PROVIDERS[snapshot.provider]?.compact?.runtime === true;
+    const none = runtimeCap ? { labelOwnership: "none" } : {};
     if (outcome === "skipped") {
       if (concurrent && seen.length === 1) emit({ kind: "agent", agent: {
         ...agent, lastUsage: { contextWindowUsedTokens: 201_000 },
       } });
       live.labels.custom = "fresh";
-    } else Object.assign(live.labels, stamps);
-    expected = { ifArchived: false, ifLabels: Object.fromEntries(
-      ["role", "team", "lane", ...Object.keys(opts.labels), "vs.compacted-at"].map(k => [k, [live.labels[k]]])) };
-    // The compactor restores the entire pre-stamp state under its original pin.
-    // A subsequent writer may advance it before the coordinator sees the result.
-    if (ownership === "lost") Object.assign(live.labels, change);
-    let terminal = ownership;
-    if (ownership === "rolled-back" || ownership === "lost") {
-      terminal = matches(expected) ? "rolled-back" : "lost";
-      if (terminal === "rolled-back") live.labels = prior;
+      before = { ...live.labels };
+      return { outcome, reason, ...none };
     }
-    if (ownership !== "lost") Object.assign(live.labels, change);
+    const finish = { outcome, before: snapshot.lastUsage.contextWindowUsedTokens, attempts: 1 };
+    if (ownership === "none") {
+      before = { ...live.labels };
+      return { ...finish, attempts: 0, reason: "label-write", ...none };
+    }
+    const attemptMs = parseCompactAttempt(opts.labels["vs.compact-attempt-at"]).ms;
+    const writtenLabels = {
+      ...opts.labels,
+      "vs.compacted-at": new Date(attemptMs || Date.now()).toISOString(),
+      ...(runtimeCap ? { [COMPACT_ATTEMPT_ID_LABEL]: randomUUID() } : {}),
+    };
+    const previous = key => String(snapshot.labels[key] ?? "").trim();
+    const replacedValues = Object.fromEntries(Object.keys(writtenLabels).map(k => [k, previous(k)]));
+    Object.assign(live.labels, writtenLabels);
+    expected = runtimeCap ? {
+      ifLabels: {
+        role: [previous("role")], team: [previous("team")], lane: [previous("lane")],
+        ...Object.fromEntries(Object.entries(writtenLabels).map(([k, v]) => [k, [String(v)]])),
+      },
+      ifArchived: Boolean(snapshot.archivedAt),
+    } : null;
+
+    // Send failures restore every stamped key under the original attempt pin.
+    // Legacy agents restore only the timestamp and count, without ownership.
+    if (!runtimeCap || ownership === "rolled-back" || ownership === "lost") {
+      if (ownership === "lost") Object.assign(live.labels, change);
+      const rollback = runtimeCap ? replacedValues : {
+        "vs.compacted-at": replacedValues["vs.compacted-at"],
+        "vs.compact-count": replacedValues["vs.compact-count"],
+      };
+      const rolledBack = !runtimeCap || matches(expected);
+      if (rolledBack) Object.assign(live.labels, rollback, change);
+      before = { ...live.labels };
+      return { ...finish, reason: "send",
+        ...(rolledBack ? { uncounted: true, rollback } : {}),
+        ...(runtimeCap ? { labelOwnership: rolledBack ? "rolled-back" : "lost" } : {}) };
+    }
+
+    Object.assign(live.labels, change);
     before = { ...live.labels };
-    return { outcome, reason, after: 40_000,
-      ...(ownership === "missing" && provider !== "codex" ? { uncounted: true, rollback: legacyRollback }
-        : { uncounted: ownership !== "owned" }),
-      ...(ownership === "missing" ? {} : { labelOwnership: terminal }),
-      ...(ownership === "owned" ? { attemptPin: pin === undefined ? expected : pin } : {}) };
+    const extra = outcome === "ok" ? { after: 40_000 }
+      : outcome === "still-over" ? { after: opts.cap }
+      : { reason: outcome === "timeout" ? "turn" : "compact-failed" };
+    return { ...finish, ...extra,
+      ...(ownership === "missing" ? {} : { labelOwnership: "owned", attemptPin: pin === undefined ? expected : pin }) };
   } };
   const watcher = startTokenWatcher({ runner, rootDir: process.env.VIBESQUAD_HOME, baseHome: process.env.VIBESQUAD_HOME,
     compactor, compactCrossing: tracker });
@@ -143,7 +176,7 @@ for (const role of ["brainstorm", "lead"]) {
       assert.deepEqual(r.labels, { ...r.before, ...patch });
     });
   }
-  for (const reason of ["stale-plan", "already-compacted"]) {
+  for (const reason of ["no-compact", "stale-plan", "already-compacted"]) {
     test(role + " bounded fresh retry " + reason, async t => {
       const r = await run(t, role, { outcome: "skipped", ownership: "none", reason });
       unchanged(r);
@@ -167,7 +200,8 @@ for (const role of ["brainstorm", "lead"]) {
     test(role + " legacy " + provider, async t => {
       const r = await run(t, role, { provider, ownership: "missing", cas: "missing" });
       assert.equal(r.plain.length, 1);
-      assert.equal(r.labels["vs.compact-count"], "0");
+      assert.equal(r.labels["vs.compact-count"], "");
+      assert.equal(r.labels[COMPACT_ATTEMPT_ID_LABEL], undefined);
       assert.equal(r.labels["vs.compact-stage"], "");
     });
   }
@@ -195,10 +229,24 @@ for (const role of ["brainstorm", "lead"]) {
   test(role + " full rollback leaves no attempt or failure telemetry", async t => {
     const r = await run(t, role, { ownership: "rolled-back" });
     unchanged(r);
-    for (const key of ["vs.compact-stage", "vs.compact-attempt-at", "vs.compacted-at", "vs.compact-count",
-      "vs.compact-failures", "vs.compact-outcome"]) {
-      assert.equal(r.labels[key], undefined, key);
+    for (const key of ["vs.compact-stage", "vs.compact-attempt-at", "vs.compacted-at", "vs.compact-count", COMPACT_ATTEMPT_ID_LABEL]) {
+      assert.equal(r.labels[key], "", key);
     }
+    assert.equal(r.labels["vs.compact-failures"], undefined);
+    assert.equal(r.labels["vs.compact-outcome"], undefined);
+  });
+
+  test(role + " rejects an otherwise identical replacement attempt by ID alone", async t => {
+    const replacement = randomUUID();
+    const r = await run(t, role, { change: { "vs.compact-attempt-id": replacement } });
+    unchanged(r, 1);
+    const { ifLabels } = r.calls[0];
+    assert.deepEqual(Object.keys(ifLabels).sort(), [
+      "lane", "role", "team", "vs.compact-attempt-at", "vs.compact-attempt-id",
+      "vs.compact-count", "vs.compact-stage", "vs.compacted-at",
+    ]);
+    assert.equal(r.labels["vs.compact-attempt-id"], replacement);
+    assert.deepEqual(Object.keys(ifLabels).filter(k => !ifLabels[k].includes(r.labels[k])), ["vs.compact-attempt-id"]);
   });
 
   test(role + " counted failure with superseded attempt pin advances nothing", async t => {
@@ -245,6 +293,7 @@ for (const role of ["brainstorm", "lead"]) {
     await r.idle();
     assert.equal(r.seen.length, 2);
     assert.equal(r.labels["vs.compact-count"], "2");
+    assert.notEqual(r.calls[0].ifLabels[COMPACT_ATTEMPT_ID_LABEL][0], r.calls[1].ifLabels[COMPACT_ATTEMPT_ID_LABEL][0]);
     assert.equal(r.writes[1]["vs.compact-attempt-at"], new Date(now).toISOString() + "|" + cap);
     if (lead) {
       assert.equal(r.labels["vs.compact-failures"], "2");
