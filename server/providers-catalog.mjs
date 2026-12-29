@@ -2599,8 +2599,9 @@ const reviewerGitEvidence = new Map(); // [repo, full FAIL tip, full next tip] -
 const MAX_REVIEWER_GIT_PAIRS = 4096;
 const MAX_REVIEWER_DIFF_CHARS = 4096;
 
-/** Judge the recorded review sequence, including open branches. A same-tip PASS can overturn a FAIL only
- * before the first observed change of tip. A change of tip is evaluated once, even if later rounds fix more files. */
+/** Judge the recorded review sequence, including open branches. An independent same-tip PASS can overturn a FAIL
+ * before the first observed change of tip. A PASS on that changed tip can also overturn it if Git verifies a
+ * descendant comparison and all cited paths are unchanged. Only the first changed tip is evaluated. */
 function* reviewerFailCounts(index, runs, scoredIds, { home, since, until, git, noSyncGit, now }) {
   const byReviewer = new Map(runs.map((a) => [a.agentId, a]));
   const repos = git ? [] : readSquadRepos(home, now);
@@ -2691,10 +2692,17 @@ function* reviewerFailCounts(index, runs, scoredIds, { home, since, until, git, 
         if (at === fail.at || !batch.every((v) => compatibleTips(v.hash, next.hash)) || !fail.files?.length) break;
         const before = yield* resolveTip(fail.root, fail.hash);
         const after = yield* resolveTip(fail.root, next.hash);
-        if (!SHA_RE.test(before) || !SHA_RE.test(after)) break;
+        if (!SHA_RE.test(before) || !SHA_RE.test(after) || before === after) break;
         const paths = yield* changedPaths(fail.root, before, after);
-        const changed = new Set(paths?.split("\0"));
+        if (typeof paths !== "string") break;
+        const changed = new Set(paths.split("\0"));
         if (fail.files.some((file) => changed.has(file))) result = "failsConfirmed";
+        else for (const pass of batch) {
+          if (pass.verdict === "PASS" && (yield* resolveTip(fail.root, pass.hash)) === after) {
+            result = "failsFalse";
+            break;
+          }
+        }
         break;
       }
       if (at === fail.at || !fail.family) continue;

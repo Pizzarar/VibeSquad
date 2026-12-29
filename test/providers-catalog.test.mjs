@@ -629,7 +629,7 @@ test('usa-12: lead, Buddy and reviewer without adjudicated FAILs report no signa
   assert.equal(u.byRole.find((r) => r.role === 'lead').successBasis, 'no-signal');
 });
 
-test('idea-4306: reviewer FAIL precision uses the first intervening tip and an independent exact-tip PASS', () => {
+test('idea-4306/4328: reviewer FAIL precision uses the first changed tip and an independent exact-tip PASS', () => {
   const home = tmp();
   const T0 = Date.UTC(2026, 11, 20, 12);
   const sha = (n) => (256 + n).toString(16).padEnd(40, '0');
@@ -639,10 +639,15 @@ test('idea-4306: reviewer FAIL precision uses the first intervening tip and an i
     [sha(22), [sha(11), 'server/cited.mjs']],
     [sha(23), [sha(13), 'server/cited.mjs']],
     [sha(24), [sha(24), 'server/cited.mjs']],
+    [sha(25), [sha(17), 'server/other.mjs']],
+    [sha(26), [sha(18), null]],
   ]);
   const git = (args) => {
     if (args[0] === 'merge-base') return results.get(args[2])?.[0] ?? '';
-    if (args[0] === 'diff') return (results.get(args.at(-2))?.[1] ?? '') + '\0';
+    if (args[0] === 'diff') {
+      const file = results.get(args.at(-2))?.[1];
+      return file == null ? null : file + '\0';
+    }
     if (args[0] === 'rev-parse' && args[1] === '--verify') {
       const prefix = args[2].split('^')[0];
       return Array.from({ length: 30 }, (_, n) => sha(n)).find((h) => h.startsWith(prefix)) ?? '';
@@ -696,20 +701,25 @@ test('idea-4306: reviewer FAIL precision uses the first intervening tip and an i
   record('early-or-tied-pass', 16, 'PASS', 1, { provider: 'claude' });
   record('early-or-tied-pass', 16, 'PASS', 2, { provider: 'claude', id: 'tie' });
   record('early-or-tied-pass', 16, 'FAIL', 2);
+  record('no-immediate-pass', 17, 'FAIL', 1);
+  record('no-immediate-pass', 25, 'FAIL', 2, { provider: 'claude' });
+  record('no-immediate-pass', 25, 'PASS', 3, { provider: 'claude' });
+  record('missing-diff', 18, 'FAIL', 1);
+  record('missing-diff', 26, 'PASS', 2, { provider: 'claude' });
   const u = getUsage({ home, git });
   const p = u.byProfile.find((row) => row.model === 'gpt-6.2-sol');
-  assert.deepEqual([p.successRate, p.successBasis, p.passShare], [0.5, 'reviewer-fail-precision', 0.125]);
-  assert.deepEqual([p.failsConfirmed, p.failsFalse, p.failsUnknown], [1, 1, 5]);
-  assert.equal(u.byRole.find((r) => r.role === 'worker').successRate, 0.5);
+  assert.deepEqual([p.failsConfirmed, p.failsFalse, p.failsUnknown], [1, 2, 6]);
+  assert.deepEqual([p.successRate, p.successBasis, p.passShare], [0.333, 'reviewer-fail-precision', 0.1]);
+  assert.equal(u.byRole.find((r) => r.role === 'worker').successRate, 0.333);
   const prompt = buildUsageReviewPrompt(u, { home });
-  const precisionLine = /FAIL precision 0\.5 \(n = 2, 1 confirmed, 1 false\)\. Unknown FAILs = 5/;
+  const precisionLine = /FAIL precision 0\.333 \(n = 3, 1 confirmed, 2 false\)\. Unknown FAILs = 6/;
   assert.match(prompt, precisionLine);
   assert.match(prompt, /Never rank reviewers on FAIL precision alone/);
   assert.match(prompt, /Writers may edit cited files even when a finding was unwarranted/);
   assert.match(usageToMarkdown(u), precisionLine);
 });
 
-test('idea-4306: async export resolves a real Git descendant and deduplicates attested FAILs', async () => {
+test('idea-4328: async export verifies uncited changes on a real Git descendant and deduplicates attested FAILs', async () => {
   const { gitSpawnStats } = await import('../server/git-spawn.mjs');
   const home = tmp();
   const repo = tmp();
@@ -720,8 +730,8 @@ test('idea-4306: async export resolves a real Git descendant and deduplicates at
   git('add', 'cited.js');
   git('commit', '-qm', 'before');
   const before = git('rev-parse', 'HEAD');
-  fs.writeFileSync(path.join(repo, 'cited.js'), 'after\n');
-  git('add', 'cited.js');
+  fs.writeFileSync(path.join(repo, 'other.js'), 'after\n');
+  git('add', 'other.js');
   const after = git('commit-tree', git('write-tree'), '-p', before, '-m', 'after');
   const nextObject = path.join(repo, '.git', 'objects', after.slice(0, 2), after.slice(2));
   const record = (id, ts, tip, line) => writeAgent(home, id, [
@@ -758,7 +768,7 @@ test('idea-4306: async export resolves a real Git descendant and deduplicates at
       fs.renameSync(nextObject + '.pending', nextObject);
     }
     const resolved = await read('2026-12-21');
-    assert.deepEqual([resolved.successRate, resolved.failsConfirmed, resolved.failsFalse, resolved.failsUnknown], [1, 1, 0, 0]);
+    assert.deepEqual([resolved.successRate, resolved.failsConfirmed, resolved.failsFalse, resolved.failsUnknown], [0, 0, 1, 0]);
     const dispatches = gitSpawnStats.dispatches;
     const warm = await read('2026-12-21');
     assert.deepEqual(warm, resolved);
