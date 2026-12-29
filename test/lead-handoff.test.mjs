@@ -2475,6 +2475,13 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
     } finally { c.env.cleanup(); }
   }
 
+  {
+    const c = mkCase({ "handoff-auto-250": "1" });
+    try {
+      await assert.rejects(() => c.run({ callerId: c.lead.id }), /VS compacts you in place/);
+    } finally { c.env.cleanup(); }
+  }
+
   // 4. VS itself asked for the handoff (handoff-write-prompted) -> allowed, reason logged; legacy handoff-nudged no longer authorises self-handoff
   {
     const c = mkCase({ "handoff-write-prompted": "1" });

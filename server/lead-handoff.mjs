@@ -533,7 +533,6 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
   }
   const vsAsked =
     lead.labels["handoff-write-prompted"] === "1" ||
-    lead.labels["handoff-auto-250"] === "1" ||
     lead.labels["handoff-hard-300"] === "1" ||
     lead.labels[CAPPED_HANDOFF_LABEL] === "1";
   if (vsAsked) {
