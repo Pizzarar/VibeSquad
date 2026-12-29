@@ -2,6 +2,7 @@
 // self/auto, Buddy-spawns-lead, resume-in-place) runs against ONE in-memory fake backend, with double-click / concurrent and
 // "create timed out but the agent exists" variants. After each scenario the roster must hold exactly one live lead (and one live
 // Buddy) for the lane, by the same filter `vs who` uses (whoCandidate + resolveLeadWinner). No live runner.
+import { failedCompactRetry } from "./helpers/compact-retry.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -639,7 +640,7 @@ test("L2r2: evaluateLead releases its once-only claim when setLabels fails, so t
   const w = setup();
   try {
     const old = lead(w);
-    old.labels["vs.compact-outcome"] = "failed";
+    Object.assign(old.labels, failedCompactRetry);
     let fail = true;
     const c = coordinator(w, { setLabels: async (id, labels, name) => { if (fail) throw new Error("label boom"); return w.updateAgent(id, { name, labels }); } });
     await assert.rejects(c.evaluateLead(old, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT }), /label boom/);

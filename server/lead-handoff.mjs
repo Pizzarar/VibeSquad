@@ -76,6 +76,29 @@ export const LEAD_COMPACT_LIFE_CAP = Infinity;
 export const HARD_CAP_COMPACT_WAIT_MS = 240_000;
 export { COMPACT_OUTCOME_LABEL };
 const COMPACT_STATUS_LABEL = "vs.compact-status";
+const COMPACT_FAILURES_LABEL = "vs.compact-failures";
+const COMPACT_RETRY_LIMIT = 1;
+
+// The lifetime count rolls back failed sends. Track consecutive failures
+// separately so the retry budget survives a watcher restart. A legacy failure
+// with a timestamp counts as one attempt, never as an exhausted retry.
+function compactFailures(labels, cap, flagTokens) {
+  const outcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
+  if (!["failed", "timeout", "still-over"].includes(outcome)) return 0;
+  if (latestCompactAttempt(labels, flagTokens).threshold !== cap) return 0;
+  return Number(labels[COMPACT_FAILURES_LABEL]) === COMPACT_RETRY_LIMIT + 1 ? COMPACT_RETRY_LIMIT + 1 : 1;
+}
+
+function nextCompactFailure(labels, cap, flagTokens) {
+  return String(Math.min(COMPACT_RETRY_LIMIT + 1, compactFailures(labels, cap, flagTokens) + 1));
+}
+
+function resetCompactFailures(labels) {
+  return {
+    ...(labels[COMPACT_FAILURES_LABEL] ? { [COMPACT_FAILURES_LABEL]: "" } : {}),
+    ...(labels[COMPACT_STATUS_LABEL] ? { [COMPACT_STATUS_LABEL]: "" } : {}),
+  };
+}
 // idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
 export const CAPPED_HANDOFF_LABEL = "handoff-capped";
 export const CAPPED_RETRY_MS = 10 * 60 * 1000;
@@ -529,7 +552,10 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
   }
   const labelOutcome = String(lead.labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
   const outcome = labelOutcome || String(latestCompactOutcome ?? "").trim().toLowerCase();
-  if (outcome === "failed" || outcome === "timeout" || outcome === "still-over") {
+  // A tracked failure belongs to the retry ladder. A pending or exhausted
+  // retry must not let a bare self-handoff bypass the controller policy.
+  if (!lead.labels[COMPACT_FAILURES_LABEL] && !lead.labels[COMPACT_STATUS_LABEL] &&
+      (outcome === "failed" || outcome === "timeout" || outcome === "still-over")) {
     return { refuse: false, allowReason: "compact-failed", logReason: `compact-${outcome}` };
   }
   const vsAsked =
@@ -3857,11 +3883,13 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // on the lead. Avoid a write/upsert loop on repeated idle snapshots.
     const setCompactStatus = async (status) => {
       if ((labels[COMPACT_STATUS_LABEL] ?? "") === status) return;
-      await patchLeadLabels(lead, { [COMPACT_STATUS_LABEL]: status }, {
+      const applied = await patchLeadLabels(lead, { [COMPACT_STATUS_LABEL]: status }, {
         pin: stampPin(labels, COMPACT_STATUS_LABEL), what: "compact status",
       }).catch(e => console.warn(`[vibesquad] compact status ${lead.id}: ${e?.message ?? e}`));
+      if (applied) labels = { ...labels, [COMPACT_STATUS_LABEL]: status };
     };
-    if (canTryCompact && labels[COMPACT_STATUS_LABEL] && (!pilotLane || used < autoHandoffTokens || compactSupported)) {
+    if (canTryCompact && labels[COMPACT_STATUS_LABEL] && (!pilotLane || used < autoHandoffTokens ||
+        (compactSupported && labels[COMPACT_STATUS_LABEL] === "compact-unsupported"))) {
       await setCompactStatus("");
     }
     if (pilotLane && canTryCompact && !handoffUnderway()) {
@@ -3884,16 +3912,18 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
     // Turn-count lead rotation is retired; leads compact in place at 150k and 250k.
-    // idea-3849: all leads (pilot and non-pilot) have no compaction life cap (150k and 250k both compact indefinitely while
-    // healthy; crossing hysteresis still guards against repeat-every-turn loops, and failed/still-over/300k/dead/capped still hand off).
+    // Successful compactions have no life cap. Failed attempts have a
+    // threshold-specific cooldown and a bounded retry at the handoff stage.
     if (typeof deps.compactStep === "function" && canTryCompact && !handoffUnderway()) {
       const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() });
-      if (plan.action === "compact" && retryCoolingDownFor(plan.cap)) {
-        // One simple rule: retry only after 10 minutes have passed since the last attempt at this threshold.
+      if (plan.action === "compact" && (retryCoolingDownFor(plan.cap) ||
+          ((pilotLane || plan.cap === autoHandoffTokens) && compactFailures(labels, plan.cap, flagTokens) > COMPACT_RETRY_LIMIT))) {
+        // Keep walking to the single Stage 3 decision below.
       } else if (plan.action === "rearm") {
         compactCrossing.rearm(lead.id, plan.count);
         const patch = {
           ...plan.labels,
+          ...resetCompactFailures(labels),
           ...(labels[COMPACT_ATTEMPT_AT_LABEL] ? { [COMPACT_ATTEMPT_AT_LABEL]: "" } : {}),
           ...(labels[COMPACT_OUTCOME_LABEL] && labels[COMPACT_OUTCOME_LABEL] !== "cleared" ? { [COMPACT_OUTCOME_LABEL]: "cleared" } : {}),
           ...(await softFlagClear("compact re-arm token-flag clear")),
@@ -3915,6 +3945,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (compactPending.has(lead.id) || autoCompactPending.has(lead.id)) {
           return { stage: "compact-deferred", triggered: false, usedTokens: used };
         }
+        const failureCount = nextCompactFailure(labels, plan.cap, flagTokens);
         const attemptIso = new Date(nowMs()).toISOString();
         const attemptAt = formatCompactAttempt(attemptIso, plan.cap);
         const res = await deps
@@ -3935,6 +3966,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
           compactCrossing.record(lead.id, plan.cap, plan.count);
           labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptIso };
           const patch = {
+            ...resetCompactFailures(labels),
             ...(await softFlagClear("compact soft-flag clear")),
             ...(labels[COMPACT_OUTCOME_LABEL] !== "ok" ? { [COMPACT_OUTCOME_LABEL]: "ok" } : {}),
           };
@@ -3980,8 +4012,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
           if (Number.isFinite(res.rawUsed)) rawUsed = Math.max(rawUsed, res.rawUsed);
         } else if (!compactNotAttempted(res) && res?.outcome === "still-over") {
           compactCrossing.record(lead.id, plan.cap, plan.count);
-          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptIso, [COMPACT_OUTCOME_LABEL]: "still-over" };
-          await patchLeadLabels(lead, { [COMPACT_OUTCOME_LABEL]: "still-over" }, { what: "compact outcome stamp" })
+          const failurePatch = { [COMPACT_OUTCOME_LABEL]: "still-over", [COMPACT_FAILURES_LABEL]: failureCount };
+          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptIso, ...failurePatch };
+          await patchLeadLabels(lead, failurePatch, { what: "compact outcome stamp" })
             .catch((e) => console.warn(`[vibesquad] compact outcome stamp ${lead.id}: ${e?.message ?? e}`));
         } else if (!compactNotAttempted(res)) {
           const nextCount = res?.uncounted ? Math.max(0, plan.count - 1) : plan.count;
@@ -3992,6 +4025,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
             [COMPACT_ATTEMPT_AT_LABEL]: attemptAt,
             ...(res?.uncounted && res?.rollback ? res.rollback : {}),
             [COMPACT_OUTCOME_LABEL]: savedOutcome,
+            [COMPACT_FAILURES_LABEL]: failureCount,
           };
           labels = { ...labels, ...retryPatch };
           await patchLeadLabels(lead, retryPatch, { what: "compact retry clear" })
@@ -3999,7 +4033,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         }
       } else if (used < flagTokens * 0.9 && labels[COMPACT_OUTCOME_LABEL] && labels[COMPACT_OUTCOME_LABEL] !== "cleared") {
         // After a failed/timed-out attempt already cleared vs.compact-stage for later retry, still mark outcome cleared once back under re-arm.
-        const patch = { [COMPACT_OUTCOME_LABEL]: "cleared" };
+        const patch = { ...resetCompactFailures(labels), [COMPACT_ATTEMPT_AT_LABEL]: "", [COMPACT_OUTCOME_LABEL]: "cleared" };
         labels = { ...labels, ...patch };
         await patchLeadLabels(lead, patch, { what: "compact outcome clear" })
           .catch((e) => console.warn(`[vibesquad] compact outcome clear ${lead.id}: ${e?.message ?? e}`));
@@ -4142,8 +4176,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
           await setCompactStatus("compact-unsupported");
           return { stage: "compact-unsupported", triggered: false, usedTokens: used };
         }
-        if (compactSupported && !compactFailed) {
-          return { stage: "compact-pending", triggered: false, usedTokens: used };
+        if (compactSupported) {
+          const failures = compactFailures(labels, autoHandoffTokens, flagTokens);
+          if (!failures) return { stage: "compact-pending", triggered: false, usedTokens: used };
+          if (failures <= COMPACT_RETRY_LIMIT) return { stage: "compact-cooling", triggered: false, usedTokens: used };
+          if (pilotLane) {
+            await setCompactStatus("compact-exhausted");
+            return { stage: "compact-exhausted", triggered: false, usedTokens: used };
+          }
         }
       }
       const isRunning = lead.status === "running";
@@ -4257,7 +4297,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     if (failed) {
       const reason = error ? `auto-${String(error).replace(/\s+/g, "_").slice(0, 40)}` : "auto-failed";
-      const patch = { [COMPACT_OUTCOME_LABEL]: "failed" };
+      const patch = {
+        [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(new Date(nowMs()).toISOString(), cap),
+        [COMPACT_FAILURES_LABEL]: nextCompactFailure(labels, cap, flagTokens),
+        [COMPACT_OUTCOME_LABEL]: "failed",
+      };
       labels = { ...labels, ...patch };
       await patchLeadLabels(lead, patch, { what: "auto-compact failed outcome" })
         .catch((e) => console.warn(`[vibesquad] auto-compact failed outcome ${lead.id}: ${e?.message ?? e}`));
@@ -4280,6 +4324,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const nowIso = new Date(nowMs()).toISOString();
     const patch = {
       [COMPACTED_AT]: nowIso,
+      [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(nowIso, cap),
+      ...(outcome === "still-over" ? { [COMPACT_FAILURES_LABEL]: nextCompactFailure(labels, cap, flagTokens) } : resetCompactFailures(labels)),
       [COMPACT_STAGE_LABEL]: String(cap),
       [COMPACT_COUNT_LABEL]: String(nextCount),
       [COMPACT_OUTCOME_LABEL]: outcome,

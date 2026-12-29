@@ -1,3 +1,4 @@
+import { failedCompactRetry } from "./helpers/compact-retry.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,7 +43,7 @@ test("idea-3054 M1: at 250k an idle lead with a predecessor's stale packet promp
   const lead = {
     id: "lead-ord1", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: dir, status: "idle",
     createdAt: new Date(Date.now() - 600_000).toISOString(),
-    labels: { "vs.compact-outcome": "failed", team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
+    labels: { ...failedCompactRetry, team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
   };
   const agents = new Map([[lead.id, lead]]);
   const messages = [];
