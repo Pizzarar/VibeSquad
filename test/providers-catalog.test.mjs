@@ -603,7 +603,7 @@ test('usage v2: idea-300 M2 — reviewer row reviewRounds/fixAfterMergeCount sta
   assert.equal(rev.fixAfterMergeRate, 0.5);
 });
 
-test('usa-12: lead and Buddy report null / no-signal; reviewer uses PASS lines; implementer with no merged unit is no-signal', () => {
+test('usa-12: lead, Buddy and reviewer without adjudicated FAILs report no signal', () => {
   const home = tmp();
   clearUsageCache();
   const T0 = Date.UTC(2026, 10, 3, 12);
@@ -624,8 +624,112 @@ test('usa-12: lead and Buddy report null / no-signal; reviewer uses PASS lines; 
     assert.equal(p.successBasis, 'no-signal', profile);
   }
   assert.deepEqual([byProfileOf(u, 'Implement - Sonnet').successRate, byProfileOf(u, 'Implement - Sonnet').successBasis], [null, 'no-signal']);
-  assert.equal(byProfileOf(u, 'Review - Gemini').successBasis, 'reviewer-pass-lines');
+  const reviewer = byProfileOf(u, 'Review - Gemini');
+  assert.deepEqual([reviewer.successRate, reviewer.successBasis, reviewer.passShare], [null, 'no-signal', 1]);
   assert.equal(u.byRole.find((r) => r.role === 'lead').successBasis, 'no-signal');
+});
+
+test('idea-4306: reviewer FAIL precision uses the first intervening tip and an independent exact-tip PASS', () => {
+  const home = tmp();
+  const T0 = Date.UTC(2026, 11, 20, 12);
+  const sha = (n) => (256 + n).toString(16).padEnd(40, '0');
+  const results = new Map([
+    [sha(20), [sha(10), 'server/cited.mjs']],
+    [sha(21), [sha(11), 'server/other.mjs']],
+    [sha(22), [sha(11), 'server/cited.mjs']],
+    [sha(23), [sha(13), 'server/cited.mjs']],
+    [sha(24), [sha(24), 'server/cited.mjs']],
+  ]);
+  const git = (args) => {
+    if (args[0] === 'merge-base') return results.get(args[2])?.[0] ?? '';
+    if (args[0] === 'diff') return (results.get(args.at(-2))?.[1] ?? '') + '\0';
+    if (args[0] === 'rev-parse' && args[1] === '--verify') {
+      const prefix = args[2].split('^')[0];
+      return Array.from({ length: 30 }, (_, n) => sha(n)).find((h) => h.startsWith(prefix)) ?? '';
+    }
+    return '';
+  };
+  const record = (branch, tip, verdict, order, { provider = 'codex', cite = true, reviewedTip = sha(tip), id = branch + order } = {}) => {
+    const ts = T0 + order * 1000;
+    writeAgent(home, id, [
+      { ts, type: 'created', provider, model: provider === 'codex' ? 'gpt-6.2-sol' : 'claude-opus-5-5', meta: {
+        lane: 'usage', role: 'worker', profile: 'Review', stakes: 'tierA-security', labels: { 'vs.review-branch': branch },
+      } },
+      { ts: ts + 100, type: 'output', text: `${verdict} ${verdict === 'PASS' ? '0/0/0' : '1/0/0'} ${reviewedTip}\n` },
+      ...(verdict === 'FAIL' && cite ? [{ ts: ts + 150, type: 'output', text: 'H1 [finding](server/cited.mjs:10)\n' }] : []),
+      { ts: ts + 200, type: 'turn_done' },
+    ]);
+  };
+  record('confirmed', 10, 'FAIL', 1);
+  record('confirmed', 20, 'PASS', 3, { provider: 'claude' });
+  record('confirmed', 10, 'PASS', 4, { provider: 'claude' });
+  record('uncited-change', 11, 'FAIL', 1);
+  record('uncited-change', 21, 'PASS', 2, { provider: 'claude' });
+  record('uncited-change', 22, 'PASS', 3, { provider: 'claude' });
+  record('uncited-change', 11, 'PASS', 4, { provider: 'claude' });
+  record('false', 12, 'FAIL', 1);
+  record('false', 12, 'PASS', 2, { provider: 'claude', reviewedTip: sha(12).slice(0, 9) });
+  record('false', 22, 'PASS', 3, { provider: 'claude' });
+  record('no-citation', 13, 'FAIL', 1, { cite: false });
+  record('no-citation', 23, 'PASS', 3, { provider: 'claude' });
+  record('rewrite', 14, 'FAIL', 1);
+  record('rewrite', 24, 'PASS', 3, { provider: 'claude' });
+  record('no-independent-pass', 15, 'FAIL', 1);
+  record('no-independent-pass', 15, 'PASS', 2);
+  record('other-branch', 15, 'PASS', 3, { provider: 'claude' });
+  record('early-or-tied-pass', 16, 'PASS', 1, { provider: 'claude' });
+  record('early-or-tied-pass', 16, 'PASS', 2, { provider: 'claude', id: 'tie' });
+  record('early-or-tied-pass', 16, 'FAIL', 2);
+  const u = getUsage({ home, git });
+  const p = u.byProfile.find((row) => row.model === 'gpt-6.2-sol');
+  assert.deepEqual([p.successRate, p.successBasis, p.passShare], [0.5, 'reviewer-fail-precision', 0.125]);
+  assert.deepEqual([p.failsConfirmed, p.failsFalse, p.failsUnknown], [1, 1, 5]);
+  assert.equal(u.byRole.find((r) => r.role === 'worker').successRate, 0.5);
+  assert.match(buildUsageReviewPrompt(u, { home }), /FAIL precision 0\.5.*1 confirmed, 1 false, 5 unknown/);
+  assert.match(usageToMarkdown(u), /FAIL precision 0\.5.*1 confirmed, 1 false, 5 unknown/);
+});
+
+test('idea-4306: async export resolves a real Git descendant and deduplicates attested FAILs', async () => {
+  const home = tmp();
+  const repo = tmp();
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'cited.js'), 'before\n');
+  git('add', 'cited.js');
+  git('commit', '-qm', 'before');
+  const before = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'cited.js'), 'after\n');
+  git('commit', '-qam', 'after');
+  const after = git('rev-parse', 'HEAD');
+  const record = (id, ts, tip, line) => writeAgent(home, id, [
+    { ts, type: 'created', provider: 'codex', model: 'gpt-6.2-sol', cwd: repo, meta: {
+      team: 'vibesquad', role: 'worker', profile: 'Review', stakes: 'tierA-security', labels: { 'vs.review-branch': 'unit-usage', 'vs.review-tip': tip },
+    } },
+    { ts: ts + 5, type: 'output', text: line },
+    { ts: ts + 10, type: 'turn_done' },
+  ]);
+  const first = Date.UTC(2026, 11, 20);
+  const second = Date.UTC(2026, 11, 21);
+  record('rn-first', first, before, `FAIL 1/0/0 ${before.slice(0, 9)}\nH1 [finding](${repo}/cited.js:1)`);
+  record('rn-second', second, after, `PASS 0/0/0 ${after}`);
+  const team = path.join(home, 'teams', 'vibesquad');
+  fs.mkdirSync(team, { recursive: true });
+  fs.writeFileSync(path.join(team, 'log.jsonl'), JSON.stringify({
+    ts: new Date(second + 100).toISOString(), type: 'done',
+    verdict: { line: `FAIL 1/0/0 ${before}`, reviewer: 'rn-first', branch: 'unit-usage', assigned_tip: before },
+  }) + '\n');
+  const old = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_ROOT = repo;
+  try {
+    const read = async (until) => (await getUsageAsync({ home, since: '2026-12-20', until, forExport: true })).byProfile[0];
+    const terminal = await read('2026-12-20');
+    assert.deepEqual([terminal.successRate, terminal.failsConfirmed, terminal.failsFalse, terminal.failsUnknown], [null, 0, 0, 1]);
+    const resolved = await read('2026-12-21');
+    assert.deepEqual([resolved.successRate, resolved.failsConfirmed, resolved.failsFalse, resolved.failsUnknown], [1, 1, 0, 0]);
+  } finally {
+    if (old === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = old;
+  }
 });
 
 test('usage v2: byProfile falls back to the single worker in the lane when cwd does not match', () => {
@@ -3973,7 +4077,7 @@ test('usa-29: jobKind + stakes fold onto agents; byProfile collapses legacy prof
   assert.equal(row('claude-sonnet-5-5', 'normal', 'lead').runs, 1);
   assert.equal(row('claude-sonnet-5-5', 'normal', 'brainstorm').runs, 1, 'former-brainstorm keeps its kind');
   assert.equal(u.byProfile.length, 8);
-  assert.equal(row('claude-sonnet-5-5', 'normal', 'reviewer').successBasis, 'reviewer-pass-lines');
+  assert.equal(row('claude-sonnet-5-5', 'normal', 'reviewer').successBasis, 'no-signal');
   assert.equal(row('claude-sonnet-5-5', 'normal', 'lead').successBasis, 'no-signal');
   assert.equal(row('claude-sonnet-5-5', 'normal', 'digest').successBasis, 'no-signal');
 });
@@ -4402,10 +4506,11 @@ test('idea-655: environment stops (missing lupa, GPU golden mismatch) are BLOCKE
   assert.equal(p.runs, 5);
   assert.equal(p.passCount, 1);
   assert.equal(p.blockedCount, 2, 'only the two environment stops are BLOCKED');
-  assert.equal(p.successRate, 0.333, '1 pass / (5 runs - 2 blocked); the real FAILs still count');
+  assert.equal(p.passShare, 0.333, '1 pass / (5 runs - 2 blocked)');
+  assert.equal(p.successRate, null, 'no tip evidence for the real FAILs');
 });
 
-test('idea-655 review: all-blocked is no-signal; byRole excludes blocked; narrow lupa; BLOCKED latches across verdict-less follow-ups', () => {
+test('idea-655 review: all-blocked is no-signal; narrow lupa; BLOCKED latches across verdict-less follow-ups', () => {
   const home = tmp();
   clearUsageCache();
   const T0 = Date.UTC(2026, 10, 8, 12);
@@ -4423,8 +4528,8 @@ test('idea-655 review: all-blocked is no-signal; byRole excludes blocked; narrow
   let p = byProfileOf(u, 'Review - Gemini');
   assert.equal(p.runs, 4);
   assert.equal(p.blockedCount, 3, 'b1, b2, and b3 (latched across the verdict-less follow-up); the lupa/missing review FAIL f1 stays FAIL');
-  assert.equal(p.successRate, 0, '0 pass / (4 - 3 blocked)');
-  assert.equal(u.byRole.find((r) => r.role === 'worker').successRate, 0, 'byRole denominator excludes blocked');
+  assert.equal(p.passShare, 0, '0 pass / (4 - 3 blocked)');
+  assert.equal(u.byRole.find((r) => r.role === 'worker').successRate, null, 'no adjudicated FAILs');
   // all-blocked: no signal
   const home2 = tmp();
   clearUsageCache();
@@ -4432,6 +4537,7 @@ test('idea-655 review: all-blocked is no-signal; byRole excludes blocked; narrow
   u = getUsage({ home: home2, git: noGit });
   p = byProfileOf(u, 'Review - Gemini');
   assert.deepEqual([p.successRate, p.successBasis], [null, 'no-signal']);
+  assert.equal(p.passShare, null);
 });
 
 // ---------------------------------------------------------------- usa-74: routeChangedAt in usage payload + review prompt

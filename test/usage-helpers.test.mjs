@@ -360,12 +360,14 @@ test("usa-14: providerLabel names the Antigravity 3rd-party pool; limitTooltip e
   assert.match(limitTooltip({ provider: "antigravity-cli/claude-gpt", poolAgents: { count: 2, agentIds: [], text: "2 VibeSquad agents" } }), /2 VibeSquad agents/);
 });
 
-test("usa-12 fix1: buildProfiles carries successRate/basis; no-signal renders — not 0%; old servers fall back to passRate", () => {
+test("idea-4306: profile success shows FAIL precision and keeps legacy PASS share informational", () => {
   const base = { provider: "claude", runs: 2, turns: 4, avgTurnsPerRun: 2, workingMs: 0, idleMs: 0, passRate: 0, avgReviewRounds: 0, costPerMergedUnit: null, mergedUnits: 0, fixAfterMergeRate: 0 };
   const d = { limits: [], lanes: [], byRole: [], byProfile: [
     { ...base, profile: "Lead", role: "lead", successRate: null, successBasis: "no-signal" },
     { ...base, profile: "Implement - Sonnet", role: "worker", mergedUnits: 4, successRate: 0.75, successBasis: "implementer-first-try-pass" },
     { ...base, profile: "Review - Old", role: "worker", passRate: 0.5 },
+    { ...base, profile: "Review - Sol", role: "worker", jobKind: "reviewer", successRate: 0.75, successBasis: "reviewer-fail-precision", failsConfirmed: 3, failsFalse: 1, failsUnknown: 2 },
+    { ...base, profile: "Review - Unknown", role: "worker", jobKind: "reviewer", successRate: null, successBasis: "no-signal", failsConfirmed: 0, failsFalse: 0, failsUnknown: 4 },
   ] };
   const by = Object.fromEntries(buildProfiles(d).map((p) => [p.profile, p]));
   assert.equal(by["Lead"].successRate, null);
@@ -373,7 +375,10 @@ test("usa-12 fix1: buildProfiles carries successRate/basis; no-signal renders �
   assert.match(successTooltip(by["Lead"]), /No reliable log signal/);
   assert.equal(successText(by["Implement - Sonnet"]), "75%");
   assert.match(successTooltip(by["Implement - Sonnet"]), /first try/);
-  assert.equal(successText(by["Review - Old"]), "50%", "older server: passRate fallback");
+  assert.equal(successText(by["Review - Old"]), "—");
+  assert.equal(successText(by["Review - Sol"]), "75%");
+  assert.match(successTooltip(by["Review - Sol"]), /FAIL precision.*3 confirmed, 1 false, 2 unknown/);
+  assert.match(successTooltip(by["Review - Unknown"]), /FAIL precision.*0 confirmed, 0 false, 4 unknown/);
 });
 
 const au = {

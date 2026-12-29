@@ -47,6 +47,7 @@ import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { normalizeUsageSubscriptions, readJsonFileWithBom, SUBSCRIPTION_POOL_IDS, vibesquadHome, writeSettingsAtomic } from "./user-settings.mjs";
 import { normalizeWfLabel } from "./wf-label.mjs";
 import { entryVerdict, isDocsTarget, isUnitMergeSubject, parseVerdictLine } from "./verdict.mjs"; // usa-60: read-only reuse of the idea-883 verdict parsers
+import { reviewFamilyOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { WRITE_HANDOFF_PROMPT } from "./lead-handoff.mjs";
 import { DONE_TEXT } from "./restart-coord.mjs";
 
@@ -707,6 +708,8 @@ function foldEvent(st, ev) {
     st.firstLineDone = false;
     st.lastLine = "";
     st.curLine = "";
+    st.reviewCitations = undefined;
+    st.turnReviewVerdicts = undefined;
     st.msgVerdict = null;
     st.pass = st.priorPass;
     if (typeof ev.text === "string" && COMPACT_INPUT_RE.test(ev.text)) st.compactPending = { costUsd: 0, inputTokens: 0, outputTokens: 0 };
@@ -777,7 +780,14 @@ function foldEvent(st, ev) {
       st.pendingMeter = { id: ev.meterId, bucket, key };
     }
   } else if (ev.type === "turn_done" || ev.type === "meter_interrupted") {
-    if (st.curLine && st.curLine.trim()) noteVerdictLine(st, st.curLine.trim(), t); // usa-60: a final verdict line often has no trailing newline
+    if (st.curLine && st.curLine.trim()) {
+      noteVerdictLine(st, st.curLine.trim(), t); // usa-60: a final verdict line often has no trailing newline
+      if (classifyJobKind(st) === "reviewer") noteReviewCitations(st, st.curLine);
+    }
+    const citedVerdict = st.turnReviewVerdicts?.size === 1 ? st.turnReviewVerdicts.values().next().value : null;
+    if (citedVerdict?.verdict === "FAIL" && st.reviewCitations?.size) citedVerdict.files ??= [...st.reviewCitations];
+    st.reviewCitations = undefined;
+    st.turnReviewVerdicts = undefined;
     // claude reports a session-cumulative total_cost_usd; a lower value means a fresh process, so count it whole.
     if (st.freshMeter && ev.costEstimated) st.prevCost = 0;
     st.freshMeter = false;
@@ -893,6 +903,10 @@ function foldIdentity(st, m) {
   if (typeof m.labels?.["vs.handoff-from"] === "string") st.handoff = true;
   if (typeof m.labels?.["handoff-successor"] === "string" && m.labels["handoff-successor"]) st.handedOff = true;
   const title = m.title ?? m.labels?.job;
+  const reviewBranch = m.labels?.["vs.review-branch"] ?? m.labels?.branch;
+  if (typeof reviewBranch === "string" && reviewBranch.trim()) st.reviewBranch = reviewBranch.trim();
+  const reviewTip = m.labels?.["vs.review-tip"];
+  if (typeof reviewTip === "string" && /^[0-9a-f]{40}$/i.test(reviewTip)) st.reviewTip = reviewTip.toLowerCase();
   if (typeof title === "string" && title) st.title = title;
   const rawProfile = typeof m.profile === "string" && m.profile ? m.profile : (typeof m.labels?.profile === "string" && m.labels.profile ? m.labels.profile : undefined);
   if (rawProfile) st.profile = PROFILE_NAME_BY_ID.get(rawProfile) ?? rawProfile;
@@ -982,8 +996,28 @@ function noteVerdictLine(st, line, ts) {
   if (!v || isDocsTarget(v.hash) || !/^[0-9a-f]{7,40}$/i.test(v.hash)) return;
   const list = (st.verdictLines ??= []);
   const hash = v.hash.toLowerCase();
-  if (list.length >= MAX_VERDICT_LINES || list.some((x) => x.hash === hash && x.verdict === v.verdict)) return;
-  list.push({ verdict: v.verdict, hash, ts: ts ?? null });
+  let entry = list.find((x) => x.hash === hash && x.verdict === v.verdict);
+  if (!entry) {
+    if (list.length >= MAX_VERDICT_LINES) return;
+    entry = { verdict: v.verdict, hash, ts: ts ?? null };
+    list.push(entry);
+  }
+  (st.turnReviewVerdicts ??= new Set()).add(entry);
+}
+
+// Accept path:line references and explicit code-span paths. Save paths only, scoped to a single review turn.
+function noteReviewCitations(st, line) {
+  if (!line.includes(":") && !line.includes("`")) return;
+  const cwd = String(st.cwd ?? "").replaceAll("\\", "/").replace(/\/$/, "");
+  const citations = /(?:^|[\s(`\[])((?:[A-Za-z]:)?[\w./@+~\\-]+):\d+|\x60((?:[\w.@+~-]+\/)*[\w@+~-]+\.[\w.-]+)\x60/g;
+  for (const match of line.matchAll(citations)) {
+    let file = (match[1] ?? match[2]).replaceAll("\\", "/");
+    if (cwd && file.startsWith(cwd + "/")) file = file.slice(cwd.length + 1);
+    file = file.replace(/^\.\//, "");
+    if (/^(?:\/|[A-Za-z]:)|(?:^|\/)\.\.(?:\/|$)/.test(file)) continue;
+    const files = (st.reviewCitations ??= new Set());
+    if (files.size < 60) files.add(file);
+  }
 }
 
 /** Incrementally track the first and last non-empty (non-warning) lines of the current assistant message. */
@@ -1000,6 +1034,7 @@ function foldOutputLines(st, chunk, ts = null) {
     st.curLine = "";
     if (line && !line.startsWith("⚠")) {
       noteVerdictLine(st, line, ts);
+      if (classifyJobKind(st) === "reviewer") noteReviewCitations(st, line);
       if (!st.firstLineDone) { st.firstLine = line.slice(0, 1000); st.firstLineDone = true; }
       st.lastLine = line.slice(0, 1000);
     }
@@ -1058,13 +1093,14 @@ let logView = null; // path -> recs as they were when the running rollup started
  * reads as empty. The view is set only while a step runs, so a request that runs during a pause reads the live cache. */
 function* withLogView(files, it) {
   const view = new Map(files.map((f) => [f, readLogLines(f).slice()])); // the cache grows its arrays in place
+  let value;
   for (;;) {
     const outer = logView;
     let r;
     logView = view;
-    try { r = it.next(); } finally { logView = outer; }
+    try { r = it.next(value); } finally { logView = outer; }
     if (r.done) return r.value;
-    yield r.value;
+    value = yield r.value;
   }
 }
 function readLogLines(file, maxBytes = Infinity) {
@@ -2524,12 +2560,12 @@ function buildReviewVerdictIndex(home, reviewerRuns) {
           if (e.type !== "done" || !e.verdict) continue;
           const v = entryVerdict({ type: "done", verdict: e.verdict });
           if (!v || isDocsTarget(v.hash) || !/^[0-9a-f]{7,40}$/.test(v.hash)) continue;
-          add({ verdict: v.verdict, hash: v.hash, tsMs: e.t ?? null, atMs: tsMs(e.ts), reviewer: v.reviewer, origin: "attested" }); // usa-128 r2: team-log entries stamp `ts` (ISO), not `t`: tsMs stays as legacy, atMs is the real order key for the tip verdict
+          add({ verdict: v.verdict, hash: v.hash, tsMs: e.t ?? null, atMs: tsMs(e.ts), reviewer: v.reviewer, branch: v.branch, assignedTip: v.assignedTip, origin: "attested" }); // usa-128 r2: team-log entries stamp `ts` (ISO), not `t`: tsMs stays as legacy, atMs is the real order key for the tip verdict
         }
       }
     } catch { /* no team logs */ }
   }
-  for (const a of reviewerRuns) for (const l of a.verdictLines ?? []) add({ verdict: l.verdict, hash: l.hash, tsMs: l.ts ?? null, reviewer: a.agentId, origin: "runner-record" });
+  for (const a of reviewerRuns) for (const l of a.st.verdictLines ?? []) add({ verdict: l.verdict, hash: l.hash, tsMs: l.ts ?? null, reviewer: a.agentId, files: l.files, assignedTip: a.st.reviewTip, origin: "runner-record" });
   return byPrefix;
 }
 
@@ -2549,6 +2585,109 @@ function unitReviewVerdicts(index, branchShas) {
     }
   }
   return [...seen.values()].sort((a, b) => ((a.tsMs ?? Infinity) - (b.tsMs ?? Infinity)) || (a.verdict === b.verdict ? 0 : a.verdict === "FAIL" ? -1 : 1));
+}
+
+const FAIL_PRECISION_BASIS = "reviewer-fail-precision";
+const emptyFailCounts = () => ({ failsConfirmed: 0, failsFalse: 0, failsUnknown: 0 });
+const compatibleTips = (a, b) => a.startsWith(b) || b.startsWith(a);
+
+/** Judge the recorded review sequence, including open branches. A same-tip PASS can overturn a FAIL only
+ * before the first observed change of tip. A change of tip is evaluated once, even if later rounds fix more files. */
+function* reviewerFailCounts(index, runs, scoredIds, { home, since, until, git, noSyncGit, now }) {
+  const byReviewer = new Map(runs.map((a) => [a.agentId, a]));
+  const repos = git ? [] : readSquadRepos(home, now);
+  const byBranch = new Map();
+  const byRun = new Map();
+  for (const entries of index.values()) for (const entry of entries) {
+    const a = byReviewer.get(entry.reviewer);
+    if (!a) continue;
+    const branch = entry.branch;
+    const verdicts = getOrSet(byRun, entry.reviewer, () => []);
+    const old = verdicts.find((v) => v.verdict === entry.verdict && compatibleTips(v.hash, entry.hash)
+      && (!v.branch || !branch || v.branch === branch));
+    const hash = entry.assignedTip?.length === 40 && entry.assignedTip.startsWith(entry.hash) ? entry.assignedTip : entry.hash;
+    const at = entry.atMs ?? entry.tsMs;
+    if (!old) verdicts.push({ ...entry, hash, branch, at, family: reviewFamilyOf(a.st.provider, a.st.model) });
+    else {
+      if (hash.length > old.hash.length) old.hash = hash;
+      if (!old.branch) old.branch = branch;
+      if (entry.files?.length) old.files = entry.files;
+      // Prefer the original verdict time over a digest recorded after the reviewer finished.
+      if (at != null && (old.at == null || at < old.at)) old.at = at;
+    }
+  }
+  const counts = new Map();
+  const failures = [];
+  for (const [id, verdicts] of byRun) {
+    const a = byReviewer.get(id);
+    const cwdRepo = !git && a.st.cwd ? repoToplevel(a.st.cwd) : null;
+    const laneRepos = repos.filter((r) => a.squad && r.laneTeam.get(a.st.lane) === a.squad);
+    const squadRepos = repos.filter((r) => r.teams.includes(a.squad));
+    const candidates = laneRepos.length ? laneRepos : squadRepos.length ? squadRepos : repos;
+    const root = git ? "" : cwdRepo ?? (candidates.length === 1 ? candidates[0].root : null);
+    for (const v of verdicts) {
+      v.branch ??= a.st.reviewBranch ?? worktreeNameOfCwd(a.st.cwd);
+      const day = v.at == null ? null : dayOf(v.at);
+      if (until && day && day > until) continue;
+      if (root !== null && v.branch && v.at != null) {
+        v.root = root;
+        v.history = getOrSet(byBranch, JSON.stringify([root, v.branch]), () => []);
+        v.history.push(v);
+      }
+      if (v.verdict === "FAIL" && scoredIds.has(id) && (!since || (day && day >= since)) && (!until || day)) failures.push(v);
+    }
+  }
+  for (const history of byBranch.values()) history.sort((a, b) => a.at - b.at);
+  const results = new Map();
+  function* readGit(root, args) {
+    const key = JSON.stringify([root, args]);
+    if (!results.has(key)) {
+      let value;
+      try {
+        value = !git && noSyncGit ? yield gitAsyncIn(root)(args).catch(() => "") : (git ?? gitIn(root))(args);
+      } catch { value = ""; }
+      results.set(key, value);
+    }
+    return results.get(key);
+  }
+  for (const fail of failures) {
+    const tally = getOrSet(counts, fail.reviewer, emptyFailCounts);
+    let result = "failsUnknown";
+    const history = fail.history ?? [];
+    for (let i = 0; i < history.length;) {
+      const start = i++;
+      const at = history[start].at;
+      while (i < history.length && history[i].at === at) i++;
+      if (at < fail.at) continue;
+      const batch = history.slice(start, i);
+      const changes = batch.filter((v) => !compatibleTips(v.hash, fail.hash));
+      if (changes.length) {
+        const next = changes[0];
+        if (at === fail.at || !batch.every((v) => compatibleTips(v.hash, next.hash)) || !fail.files?.length) break;
+        const ancestor = (yield* readGit(fail.root, ["merge-base", fail.hash, next.hash])).trim();
+        if (!SHA_RE.test(ancestor) || !ancestor.startsWith(fail.hash)) break;
+        const changed = new Set((yield* readGit(fail.root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", fail.hash, next.hash, "--"])).split("\0"));
+        if (fail.files.some((file) => changed.has(file))) result = "failsConfirmed";
+        break;
+      }
+      if (at === fail.at || !fail.family) continue;
+      for (const pass of batch) {
+        if (pass.verdict !== "PASS" || pass.reviewer === fail.reviewer || !pass.family || pass.family === fail.family) continue;
+        const resolveTip = function* (hash) {
+          return SHA_RE.test(hash) ? hash : (yield* readGit(fail.root, ["rev-parse", "--verify", hash + "^{commit}"])).trim();
+        };
+        const failTip = yield* resolveTip(fail.hash);
+        if (SHA_RE.test(failTip) && failTip === (yield* resolveTip(pass.hash))) {
+          result = "failsFalse";
+          break;
+        }
+      }
+      if (result === "failsFalse") break;
+    }
+    tally[result] += 1;
+    yield;
+  }
+  return counts;
 }
 
 /** usa-60 (idea-988): worker spawns on the unit after its first FAIL verdict (implementer/fixer kind, never reviewer/digest;
@@ -4708,6 +4847,12 @@ function formatRouteChangedLine(rc) {
   return `Routing last changed: ${parts.join(", ")} (window routing findings from latest; do not run git).`;
 }
 
+function reviewerPrecisionText(row) {
+  const precision = row.successBasis === FAIL_PRECISION_BASIS ? row.successRate : "no signal";
+  if (row.failsConfirmed === undefined) return "FAIL precision no signal (counts unavailable)";
+  return `FAIL precision ${precision} (${row.failsConfirmed} confirmed, ${row.failsFalse} false, ${row.failsUnknown} unknown)`;
+}
+
 /** Compact prompt from the usage payload: totals, limits, loops, spawn storms, by-profile and per-lane review rounds, plus
  * usa-9 context — recent @usa/usage-lane notes, friction signals, mcp-alias counts, recent agent errors, the active
  * profile catalog and runner turn caps — so Opus and Gemini see *why* friction happened. `home` + `sinceMs` scope the
@@ -4733,8 +4878,14 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     out.push(`Parallel dispatch fan-out (normal, not storms — do not recommend a storm cap for these): ${fanOut.length} burst${fanOut.length === 1 ? "" : "s"} (${totalSpawns} spawns).`);
   }
   const bp = u.byProfile ?? [];
+  out.push("Assess reviewer quality using FAIL precision (confirmed / (confirmed + false)) and cite all three counts. Unknown FAILs are outside the denominator. PASS share and PASS-line rates are informational only and cannot support reviewer quality or routing recommendations.");
   out.push("By provider/profile/role (runs | turns | costUsd | successRate (basis) | costPerMergedUnit | avgReviewRounds | fixAfterMergeRate):");
-  for (const g of bp.slice(0, 30)) out.push(`- ${g.provider} | ${g.profile} | ${g.role} | ${g.runs} | ${g.turns} | ${round2(g.costUsd)} | ${g.successRate === null || g.successRate === undefined ? "-" : g.successRate} (${g.successBasis ?? "no-signal"}) | ${g.costPerMergedUnit ?? "-"} | ${g.avgReviewRounds} | ${g.fixAfterMergeRate}`);
+  for (const g of bp.slice(0, 30)) {
+    const success = g.jobKind === "reviewer" || g.successBasis === "reviewer-pass-lines" || g.successBasis === FAIL_PRECISION_BASIS
+      ? reviewerPrecisionText(g)
+      : `${g.successRate ?? "-"} (${g.successBasis ?? "no-signal"})`;
+    out.push(`- ${g.provider} | ${g.profile} | ${g.role} | ${g.runs} | ${g.turns} | ${round2(g.costUsd)} | ${success} | ${g.costPerMergedUnit ?? "-"} | ${g.avgReviewRounds} | ${g.fixAfterMergeRate}`);
+  }
   const perLane = u.merged?.perLane ?? [];
   const lanes = u.lanes ?? [];
   const handoffByLane = new Map(lanes.map((l) => [l.lane, l.handoffs ?? 0]));
@@ -5502,9 +5653,11 @@ function drainSync(it) {
 /** Drives a usage step generator, yielding the event loop once a slice has run USAGE_SLICE_MS. */
 async function drainSliced(it) {
   let sliceStart = performance.now();
+  let value;
   for (;;) {
-    const r = it.next();
+    const r = it.next(value);
     if (r.done) return r.value;
+    value = r.value === undefined ? undefined : await r.value;
     if (performance.now() - sliceStart > USAGE_SLICE_MS) { await yieldLoop(); sliceStart = performance.now(); }
   }
 }
@@ -6190,7 +6343,8 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   yield;
   const dispatchIndex = buildDispatchBurstIndex(agents);
   yield;
-  const verdictIndex = buildReviewVerdictIndex(home, allAgentSquads.filter((a) => classifyJobKind(a.st) === "reviewer").map((a) => ({ agentId: a.agentId, verdictLines: a.st.verdictLines ?? [] }))); // usa-60
+  const reviewerRuns = allAgentSquads.filter((a) => classifyJobKind(a.st) === "reviewer");
+  const verdictIndex = buildReviewVerdictIndex(home, reviewerRuns); // usa-60
   /** usa-60: a unit's review outcome (shared by merged.units and the unfiltered autonomy.bySquad rows). */
   const reviewOutcomeOf = (u) => {
     const verdicts = unitReviewVerdicts(verdictIndex, u.branchShas);
@@ -6327,12 +6481,12 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   for (const u of merged) if (u.lane) getOrSet(mergedByLane, u.lane, () => []).push(u);
   const attributionCoverage = buildAttributionCoverage(merged);
 
-  // Role-specific success (passRate is reviewer-style PASS lines, so 0% for everyone else). implementer = first-try review PASS
-  // of its merged units; reviewer = PASS-line rate; lead (plan done) and Buddy (handoff accepted) leave no reliable log signal
-  // (vs.handoff-from only marks a carrier, nothing records acceptance or plan completion), so they report null / no-signal.
+  const failCounts = yield* reviewerFailCounts(verdictIndex, reviewerRuns,
+    new Set(agents.filter((a) => a.jobKind === "reviewer").map((a) => a.agentId)), { home, since, until, git, noSyncGit, now });
   const roleSuccess = (g) => {
     const rate = (n, d) => Math.round((n / d) * 1000) / 1000;
-    if (g.jobKind === "reviewer") return g.runs - g.blockedCount > 0 ? { successRate: rate(g.passCount, g.runs - g.blockedCount), successBasis: "reviewer-pass-lines" } : { successRate: null, successBasis: "no-signal" };
+    const judged = g.failsConfirmed + g.failsFalse;
+    if (g.jobKind === "reviewer" && judged) return { successRate: rate(g.failsConfirmed, judged), successBasis: FAIL_PRECISION_BASIS };
     if (g.jobKind === "implementer") return g.firstTryKnown ? { successRate: rate(g.firstTryCount, g.firstTryKnown), successBasis: "implementer-first-try-pass" } : { successRate: null, successBasis: "no-signal" };
     return { successRate: null, successBasis: "no-signal" };
   };
@@ -6343,6 +6497,11 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const profileMap = new Map();
   for (const a of agents) {
     const g = getOrSet(profileMap, profileKey(a), () => ({ provider: a.provider, model: baseModel(a.model), stakes: a.stakes, jobKind: a.jobKind, profile: `${baseModel(a.model)} · ${a.stakes} (${a.jobKind})`, role: a.role, runs: 0, turns: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, workingMs: 0, idleMs: 0, passCount: 0, blockedCount: 0, loopCount: 0, errorCount: 0, mergedUnits: 0, firstTryCount: 0, firstTryKnown: 0, fixRounds: 0, fixPassN: 0, reviewRounds: 0, unitCycleSum: 0, unitCycleCount: 0, fixAfterMergeCount: 0, reviewedUnits: 0, reviewedReviewRounds: 0, reviewedFixAfterMergeCount: 0, families: new Map() }));
+    if (a.jobKind === "reviewer") {
+      const counts = (g.failCounts ??= emptyFailCounts());
+      const run = failCounts.get(a.agentId);
+      if (run) for (const key of Object.keys(counts)) counts[key] += run[key];
+    }
     g.runs += 1;
     g.turns += a.turns;
     g.inputTokens += a.inputTokens;
@@ -6421,7 +6580,11 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
       inputTokens: g.inputTokens, outputTokens: g.outputTokens, costUsd: g.costUsd,
       workingMs: g.workingMs, idleMs: g.idleMs,
       passCount: g.passCount, blockedCount: g.blockedCount, passRate: g.runs ? Math.round((g.passCount / g.runs) * 1000) / 1000 : 0,
-      ...roleSuccess(g),
+      ...roleSuccess({ ...g, ...g.failCounts }),
+      ...(isReviewer && {
+        ...g.failCounts,
+        passShare: g.runs > g.blockedCount ? Math.round((g.passCount / (g.runs - g.blockedCount)) * 1000) / 1000 : null,
+      }),
       loopCount: g.loopCount,
       errorCount: g.errorCount,
       reviewedUnits: isReviewer ? g.reviewedUnits : 0,
@@ -6721,12 +6884,12 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
     creditThresholdUsd,
     quotaAlerts: activeQuotaAlerts(limitRows, home, { now: now() }),
     byRole: [...roleMap.values()].map(withAvg).sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role)).map((r) => {
-      // pool the role's profile groups on the one basis that applies (implementer first-try over merged units, else reviewer PASS lines)
+      // Pool on the same evidence denominator as the selected profile basis.
       const gs = byProfile.filter((p) => p.role === r.role && p.successRate !== null);
       const basis = gs.find((p) => p.successBasis === "implementer-first-try-pass") ? "implementer-first-try-pass" : gs[0]?.successBasis;
       const use = gs.filter((p) => p.successBasis === basis);
-      const num = basis === "implementer-first-try-pass" ? use.reduce((t, p) => t + p.firstTryCount, 0) : use.reduce((t, p) => t + p.passCount, 0);
-      const den = basis === "implementer-first-try-pass" ? use.reduce((t, p) => t + p.firstTryKnown, 0) : use.reduce((t, p) => t + p.runs - (p.blockedCount ?? 0), 0);
+      const num = basis === "implementer-first-try-pass" ? use.reduce((t, p) => t + p.firstTryCount, 0) : use.reduce((t, p) => t + p.failsConfirmed, 0);
+      const den = basis === "implementer-first-try-pass" ? use.reduce((t, p) => t + p.firstTryKnown, 0) : use.reduce((t, p) => t + p.failsConfirmed + p.failsFalse, 0);
       return { ...r, successRate: den ? Math.round((num / den) * 1000) / 1000 : null, successBasis: den ? basis : "no-signal" };
     }),
     lanes: lanes.map((l) => ({ ...l, ...(laneV2.get(l.lane) ?? {}) })),
@@ -6926,6 +7089,11 @@ export function usageToMarkdown(u) {
   if (u[EXPORT_SCOPE]) {
     lines.push("", TOTALS_NOTE);
     if (!since) lines.push("", HISTORICAL_EXPORT_NOTE);
+  }
+  const reviewers = (u.byProfile ?? []).filter((row) => row.failsConfirmed !== undefined);
+  if (reviewers.length) {
+    lines.push("", `## Reviewer FAIL precision — ${scope}`);
+    for (const row of reviewers) lines.push(`- ${markdownHeadingText(row.profile)} (${markdownHeadingText(row.provider)}): ${reviewerPrecisionText(row)}`);
   }
   if (u.ledgerCoverage?.hasGap) {
     lines.push("", "## Coverage gaps");

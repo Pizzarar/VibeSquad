@@ -133,7 +133,9 @@ export function formatFamilySuffix(byFamily?: FamilySplitRow[]): string {
   return byFamily.map((f) => `${f.family} ${f.units > 0 ? f.units : (f.runs ?? 0)}`).join(" · ");
 }
 
-export type ProfileRow = {
+type ReviewerFailCounts = { failsConfirmed: number; failsFalse: number; failsUnknown: number };
+
+export type ProfileRow = Partial<ReviewerFailCounts> & {
   provider: string;
   profile: string;
   role: string;
@@ -441,6 +443,7 @@ export type ProfileView = {
   passRate: number;
   successRate: number | null;
   successBasis: string;
+  reviewerFails?: ReviewerFailCounts;
   mergedUnits: number;
   avgReviewRounds: number;
   costPerMergedUnit: number | null;
@@ -460,8 +463,17 @@ export function humanizeProfile(profile: string): string {
   return RAW_PROFILE_ID.test(profile || "") ? ORPHAN_PROFILE_LABEL : profile;
 }
 
-/** Combine two folded rows' success scores: weight by merged units (implementer basis) or runs (otherwise); null only if both are. */
-function mergeSuccess(a: ProfileView, b: ProfileView): { successRate: number | null; successBasis: string } {
+/** Fold reviewer evidence by count and implementer success by merged units. */
+function mergeSuccess(a: ProfileView, b: ProfileView): Pick<ProfileView, "successRate" | "successBasis" | "reviewerFails"> {
+  if (a.reviewerFails || b.reviewerFails) {
+    const reviewerFails = {
+      failsConfirmed: (a.reviewerFails?.failsConfirmed ?? 0) + (b.reviewerFails?.failsConfirmed ?? 0),
+      failsFalse: (a.reviewerFails?.failsFalse ?? 0) + (b.reviewerFails?.failsFalse ?? 0),
+      failsUnknown: (a.reviewerFails?.failsUnknown ?? 0) + (b.reviewerFails?.failsUnknown ?? 0),
+    };
+    const judged = reviewerFails.failsConfirmed + reviewerFails.failsFalse;
+    return { reviewerFails, successRate: judged ? reviewerFails.failsConfirmed / judged : null, successBasis: judged ? "reviewer-fail-precision" : "no-signal" };
+  }
   if (a.successRate === null || b.successRate === null) {
     const keep = a.successRate !== null ? a : b;
     return { successRate: keep.successRate, successBasis: keep.successRate === null ? a.successBasis : keep.successBasis };
@@ -474,18 +486,23 @@ function mergeSuccess(a: ProfileView, b: ProfileView): { successRate: number | n
 
 const SUCCESS_BASIS_LABEL: Record<string, string> = {
   "implementer-first-try-pass": "Implementer: merged units that passed review on the first try",
-  "reviewer-pass-lines": "Reviewer: runs that ended with a PASS verdict",
+  "reviewer-fail-precision": "Reviewer FAIL precision",
   "no-signal": "No reliable log signal for this role (plan done / handoff accepted are not recorded)",
 };
 /** Success cell text: percent, or `—` when the role has no signal. */
 export const successText = (p: Pick<ProfileView, "successRate">): string => pctText(p.successRate);
-export const successTooltip = (p: Pick<ProfileView, "successBasis">): string => SUCCESS_BASIS_LABEL[p.successBasis] ?? p.successBasis;
+export function successTooltip(p: Pick<ProfileView, "successBasis" | "reviewerFails">): string {
+  const counts = p.reviewerFails;
+  if (counts) return `Reviewer FAIL precision (${counts.failsConfirmed} confirmed, ${counts.failsFalse} false, ${counts.failsUnknown} unknown)`;
+  return SUCCESS_BASIS_LABEL[p.successBasis] ?? p.successBasis;
+}
 
 export function buildProfiles(d: UsageData): ProfileView[] {
   const out = new Map<string, ProfileView>();
   const msByKey = new Map<string, { work: number; idle: number }>();
   for (const p of d.byProfile ?? []) {
     const total = (p.workingMs ?? 0) + (p.idleMs ?? 0);
+    const successBasis = !p.successBasis || p.successBasis === "reviewer-pass-lines" ? "no-signal" : p.successBasis;
     const view: ProfileView = {
       key: p.model ? `${p.provider}|${p.model}|${p.stakes ?? ""}|${p.jobKind ?? ""}` : `${p.provider}|${humanizeProfile(p.profile)}|${p.role}`,
       profile: humanizeProfile(p.profile),
@@ -498,9 +515,11 @@ export function buildProfiles(d: UsageData): ProfileView[] {
       turns: p.turns ?? 0,
       avgTurnsPerRun: p.avgTurnsPerRun ?? 0,
       passRate: p.passRate ?? 0,
-      // role-specific success; rows from an older server (no successRate) fall back to passRate
-      successRate: p.successBasis === undefined ? (p.passRate ?? 0) : (p.successRate ?? null),
-      successBasis: p.successBasis ?? "reviewer-pass-lines",
+      successRate: successBasis === "no-signal" ? null : (p.successRate ?? null),
+      successBasis,
+      reviewerFails: p.failsConfirmed === undefined ? undefined : {
+        failsConfirmed: p.failsConfirmed, failsFalse: p.failsFalse ?? 0, failsUnknown: p.failsUnknown ?? 0,
+      },
       mergedUnits: p.mergedUnits ?? 0,
       avgReviewRounds: p.avgReviewRounds ?? 0,
       costPerMergedUnit: p.costPerMergedUnit ?? null,
