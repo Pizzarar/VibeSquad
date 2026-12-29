@@ -1,24 +1,12 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { registerHooks } from "node:module";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
-
-// Model the Hub's capability before the frozen registry is built, in this process only.
-const fixture = registerHooks({
-  load(url, context, nextLoad) {
-    const result = nextLoad(url, context);
-    if (!url.endsWith("/server/provider-registry.mjs")) return result;
-    return { ...result, source: String(result.source).replace("export const PROVIDERS = deepFreeze(",
-      "providerEntries.codex.compact = { focus: false, runtime: true };\n$&") };
-  },
-});
-const { startTokenWatcher } = await import("../server/token-watch.mjs");
-const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
-const { PROVIDERS } = await import("../server/provider-registry.mjs");
-const { compactNotAttempted, createCrossingTracker, parseCompactAttempt } = await import("../server/compact-crossing.mjs");
-fixture.deregister();
+import { startTokenWatcher } from "../server/token-watch.mjs";
+import { SOFT_FLAG_REASON } from "../server/token-flag.mjs";
+import { PROVIDERS } from "../server/provider-registry.mjs";
+import { compactNotAttempted, createCrossingTracker, parseCompactAttempt } from "../server/compact-crossing.mjs";
 
 const newer = {
   "vs.compact-count": "8", "vs.compacted-at": "2026-12-28T00:00:00.000Z",
@@ -26,14 +14,23 @@ const newer = {
 };
 const COMPACT_ATTEMPT_ID_LABEL = "vs.compact-attempt-id";
 let seq = 0;
-async function run(t, role, { ownership = "owned", outcome = "failed", reason, change = {}, cas, pin, extraPin, tokenFlag, concurrent, tokens = 200_000, provider = "codex" } = {}) {
+async function run(t, role, opts = {}) {
+  const {
+    ownership = "owned", outcome = "failed", reason, change = {}, cas, pin, extraPin,
+    tokenFlag, concurrent, tokens = 200_000, provider = "codex", expectCompact = true,
+  } = opts;
+  const runtimeCap = PROVIDERS[provider]?.compact?.runtime === true;
+  const compactSupported = "compactSupported" in opts ? opts.compactSupported : (runtimeCap ? true : undefined);
   const id = "rn-pin-" + ++seq;
   const original = { role, team: "t", squad: "t", lane: "l", "vs.needs-you": "owner question", custom: "keep", "handoff-nudged": "1" };
   if (tokenFlag) Object.assign(original, { "needs-you": SOFT_FLAG_REASON, "needs-you-at": "stamp" });
-  const agent = { id, provider, status: "idle", labels: original, lastUsage: { contextWindowUsedTokens: tokens } };
+  const agent = {
+    id, provider, status: "idle", labels: original, lastUsage: { contextWindowUsedTokens: tokens },
+    ...(compactSupported !== undefined ? { compactSupported } : {}),
+  };
   const live = structuredClone(agent);
   const reads = [], calls = [], writes = [], plain = [], crossings = [], seen = [];
-  let emit, expected, before, result;
+  let emit, expected, before = { ...live.labels }, result;
   const matches = ({ ifArchived, ifLabels }) =>
     (ifArchived === undefined || ifArchived === Boolean(live.archivedAt)) &&
     Object.entries(ifLabels).every(([k, allowed]) => allowed.includes(String(live.labels[k] ?? "").trim()));
@@ -134,7 +131,8 @@ async function run(t, role, { ownership = "owned", outcome = "failed", reason, c
     await setImmediate();
   } else if (role === "lead") result = await watcher.coordinator.evaluateLead(agent);
   else await watcher.evaluate(agent);
-  assert.ok(seen.length, "must reach compact step");
+  if (expectCompact) assert.ok(seen.length, "must reach compact step");
+  else assert.equal(seen.length, 0, "must not reach compact step");
   const idle = () => role === "lead" ? watcher.coordinator.evaluateLead(structuredClone(live)) : watcher.evaluate(structuredClone(live));
   return { reads, calls, writes, plain, crossings, seen, results, expected, before, labels: live.labels, result, idle };
 }
@@ -216,6 +214,16 @@ for (const role of ["brainstorm", "lead"]) {
   for (const ownership of ["missing", "none"]) {
     test(role + " managed " + ownership, async t => unchanged(await run(t, role, { ownership })));
   }
+  test(role + " skips compact when runtime or explicit capability is unsupported", async t => {
+    for (const opts of [
+      { provider: "codex", compactSupported: undefined },
+      { provider: "codex", compactSupported: false },
+      { provider: "claude", compactSupported: false },
+      { provider: "antigravity-cli", compactSupported: false },
+    ]) {
+      unchanged(await run(t, role, { ...opts, expectCompact: false }));
+    }
+  });
 }
 
 test("lead clears a token flag only after successful outcome CAS", async t => {
