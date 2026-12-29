@@ -21,9 +21,12 @@ const root = realpathSync(mkdtempSync(join(testTmp, "rg-")));
 after(() => rmSync(root, { recursive: true, force: true }));
 const home = join(root, "home");
 const tmp = join(root, "tmp");
+const systemTmp = join(root, "system-tmp");
 const repo = join(home, "repo");
 mkdirSync(join(repo, ".git"), { recursive: true });
+writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
 mkdirSync(tmp);
+mkdirSync(join(systemTmp, ".git"), { recursive: true });
 
 const base = { ...process.env, HOME: home, TMPDIR: tmp, VIBESQUAD_WORKTREES_DIR: join(root, "base", "worktrees") };
 for (const k of ["VS_AGENT_ID", "VS_ROLE", "VS_LANE", "VS_TEAM"]) delete base[k];
@@ -80,8 +83,8 @@ test("R19 scratch: a loose dir is refused for the claude hook and the ACP PATH g
   const scratchUnit = join(root, "base", "scratch", "proj", "unit-new", "deep");
   const tt = join(home, ".cache", "vs-test-tmp", "bug-2949", "x");
   for (const d of [scratchUnit, tt]) { claudeAllows(`mkdir -p ${d}`); acpAllows(`mkdir -p ${d}`); }
-  claudeRefuses("mkdir -p /tmp/vs-gate-2949-loose", /outside the managed roots/);
-  acpRefuses("mkdir -p /tmp/vs-gate-2949-loose2", /outside the managed roots/);
+  claudeRefuses(`mkdir -p ${join(systemTmp, "vs-gate-2949-loose")}`, /outside the managed roots/);
+  acpRefuses(`mkdir -p ${join(systemTmp, "vs-gate-2949-loose2")}`, /outside the managed roots/);
   assert.equal(acp(`test -e ${loose2}`).status, 1);
 });
 

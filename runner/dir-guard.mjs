@@ -7,8 +7,8 @@
 // the internal-state refusal protects R0's hard gates for secrets (auth tokens/credentials) and Tier A security review independence
 // (agent/review/verdict state). Dynamic shell paths are ignored. Allowed dir roots: managed worktree / scratch / cache roots, test temp root ~/.cache/vs-test-tmp
 // (and a $TMPDIR/$VS_TEST_TMPDIR that resolves under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git
-// checkout not under the temp dir.
-import { accessSync, constants, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+// checkout.
+import { accessSync, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
@@ -1933,6 +1933,26 @@ function real(p, maxHops = MAX_SYMLINK_HOPS) {
   }
 }
 
+function hasCheckout(dir) {
+  const dotGit = path.join(dir, '.git');
+  try {
+    const entry = statSync(dotGit);
+    let gitDir = dotGit;
+    if (entry.isFile()) {
+      // Linked worktrees and separate Git directories use a gitfile.
+      const match = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(readFileSync(dotGit, 'utf8'));
+      if (!match) return false;
+      gitDir = path.resolve(dir, match[1]);
+    } else if (!entry.isDirectory()) {
+      return false;
+    }
+    // Codex can leave an empty .git directory at a shared temp root.
+    return statSync(path.join(gitDir, 'HEAD')).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** True when a new dir at `target` is in a place scratch or project work belongs. Every comparison is on resolved paths. */
 export function isManagedDir(target, { env = process.env } = {}) {
   const at = real(target);
@@ -1943,7 +1963,7 @@ export function isManagedDir(target, { env = process.env } = {}) {
   if (scratchRootsOf(env).map((r) => real(r)).filter((r) => path.dirname(r) !== r).some((r) => within(at, r) && (path.basename(r).startsWith('vs-') || path.relative(r, at).split(path.sep)[0].startsWith('vs-')))) return true;
   const realHome = real(home);
   for (let d = path.dirname(at); path.dirname(d) !== d; d = path.dirname(d)) {
-    if (d !== realHome && exists(path.join(d, '.git'))) return true;
+    if (d !== realHome && hasCheckout(d)) return true;
   }
   return false;
 }
