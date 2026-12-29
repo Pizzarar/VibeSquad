@@ -719,6 +719,79 @@ test('idea-4306/4328: reviewer FAIL precision uses the first changed tip and an 
   assert.match(usageToMarkdown(u), precisionLine);
 });
 
+test('idea-4337: exact Review stamps recover missing ancestry only with independent path evidence', () => {
+  const before = 'a'.repeat(40);
+  const after = 'b'.repeat(40);
+  const other = 'c'.repeat(40);
+  const repo = tmp();
+  const foreignRepo = tmp();
+  for (const dir of [repo, foreignRepo]) execFileSync('git', ['init', '-q', dir]);
+  const baseTime = Date.UTC(2026, 11, 20);
+  const stamp = (base, tip) => ({
+    'vs.review-base': base, 'vs.review-tip': tip, 'vs.review-branch': 'unit-usage', 'vs.review-writers': 'claude',
+  });
+  const cases = [
+    { name: 'confirmed', paths: 'cited.js\0', expected: [1, 0, 0] },
+    { name: 'protected stamp with request stripped at dispatch', labels: { reviewRange: undefined }, attestedBase: before, expected: [1, 0, 0] },
+    { name: 'false with full disjoint diff', paths: 'other.js\0', expected: [0, 1, 0] },
+    { name: 'risk matches alone', paths: null, expected: [0, 0, 1] },
+    { name: 'positive literal path probe', paths: null, partial: 'cited.js\0', expected: [1, 0, 0] },
+    { name: 'partial disjoint path probe', paths: null, partial: 'another.js\0', expected: [0, 0, 1] },
+    { name: 'unterminated path data', paths: 'cited.js', expected: [0, 0, 1] },
+    { name: 'wrong resolved base', labels: stamp(other, after), expected: [0, 0, 1] },
+    { name: 'wrong requested tip', labels: { reviewRange: `${before}..${other}` }, expected: [0, 0, 1] },
+    { name: 'unresolved short requested tip', labels: { reviewRange: `${before}..${after.slice(0, 9)}` }, expected: [0, 0, 1] },
+    { name: 'conflicting range aliases', labels: { reviewBase: other }, expected: [0, 0, 1] },
+    { name: 'range without a resolved stamp', labels: { 'vs.review-base': undefined }, expected: [0, 0, 1] },
+    { name: 'conflicting attestation', attestedBase: other, expected: [0, 0, 1] },
+    { name: 'conflicting attested branch', attestedBase: before, attestedBranch: 'another-branch', expected: [0, 0, 1] },
+    { name: 'range changed after dispatch', patch: { reviewRange: `${other}..${after}` }, expected: [0, 0, 1] },
+    { name: 'conflicting branch', labels: { branch: 'another-branch' }, expected: [0, 0, 1] },
+    { name: 'different repo', cwd: foreignRepo, expected: [0, 0, 1] },
+    { name: 'unverified repo', cwd: tmp(), expected: [0, 0, 1] },
+    { name: 'observed nonancestor', ancestor: other, expected: [0, 0, 1] },
+    { name: 'Git found no common ancestor', ancestor: false, expected: [0, 0, 1] },
+    { name: 'no later-tip substitution', intermediate: true, expected: [0, 0, 1] },
+  ];
+  for (const scenario of cases) {
+    const { name, paths = 'cited.js\0', partial = null, labels, cwd = repo, ancestor = null, patch,
+      attestedBase, attestedBranch = 'unit-usage', intermediate, expected } = scenario;
+    const home = tmp();
+    const record = (id, ts, workingDir, reviewLabels, text, patchLabels) => writeAgent(home, id, [
+      { type: 'created', ts, provider: 'codex', model: 'gpt-6.2-sol', cwd: workingDir, meta: {
+        team: 'vibesquad', role: 'worker', profile: 'Review', stakes: 'tierA-security', labels: reviewLabels,
+      } },
+      ...(patchLabels ? [{ type: 'meta', ts: ts + 1, patch: { labels: patchLabels } }] : []),
+      { type: 'output', ts: ts + 5, text },
+      { type: 'turn_done', ts: ts + 10 },
+    ]);
+    record('rn-first', baseTime, repo, stamp(other, before), `FAIL 1/0/0 ${before.slice(0, 9)}\nH1 [finding](cited.js:1)\n`);
+    if (intermediate) record('rn-intermediate', baseTime + 50, repo, stamp(before, other), `PASS 0/0/0 ${other}\n`);
+    record('rn-next', baseTime + 100, cwd, {
+      ...stamp(before, after), reviewRange: `${before}..${after}`, 'vs.risk': '[{"path":"cited.js","capability":"security"}]', ...labels,
+    }, `PASS 0/0/0 ${after}\n`, patch);
+    if (attestedBase) {
+      const dir = path.join(home, 'teams', 'vibesquad');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'log.jsonl'), JSON.stringify({
+        type: 'done', ts: new Date(baseTime + 200).toISOString(),
+        verdict: { reviewer: 'rn-next', line: `PASS 0/0/0 ${after}`, branch: attestedBranch, assigned_tip: after, review_base: attestedBase },
+      }) + '\n');
+    }
+    const git = (args) => {
+      if (args[0] === 'merge-base' && ancestor === false) throw Object.assign(new Error('no common ancestor'), { status: 1 });
+      if (args[0] === 'merge-base') return ancestor;
+      if (args[0] === 'diff' && args[5] === before && args[6] === after) {
+        return args.at(-1) === '--' ? paths : partial;
+      }
+      if (args[0] === 'diff') return null;
+      return '';
+    };
+    const row = getUsage({ home, git }).byProfile[0];
+    assert.deepEqual([row.failsConfirmed, row.failsFalse, row.failsUnknown], expected, name);
+  }
+});
+
 test('idea-4328: async export verifies uncited changes on a real Git descendant and deduplicates attested FAILs', async () => {
   const { gitSpawnStats } = await import('../server/git-spawn.mjs');
   const home = tmp();

@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, mkdtempSync, writeFileSync, statSync } from "node:fs";
 import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
@@ -47,7 +47,8 @@ import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { normalizeUsageSubscriptions, readJsonFileWithBom, SUBSCRIPTION_POOL_IDS, vibesquadHome, writeSettingsAtomic } from "./user-settings.mjs";
 import { normalizeWfLabel } from "./wf-label.mjs";
 import { entryVerdict, isDocsTarget, isUnitMergeSubject, parseVerdictLine } from "./verdict.mjs"; // usa-60: read-only reuse of the idea-883 verdict parsers
-import { reviewFamilyOf, worktreeNameOfCwd } from "./review-writer.mjs";
+import { REVIEW_RANGE_LABEL_KEYS, reviewFamilyOf, worktreeNameOfCwd } from "./review-writer.mjs";
+import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
 import { WRITE_HANDOFF_PROMPT } from "./lead-handoff.mjs";
 import { DONE_TEXT } from "./restart-coord.mjs";
 
@@ -571,7 +572,7 @@ function foldEvent(st, ev) {
     st.lane = ev.meta?.lane ?? ev.meta?.labels?.lane ?? st.lane;
     if (ev.cwd !== undefined) st.cwd = ev.cwd;
     if (st.createdAt === undefined && t !== null) st.createdAt = t;
-    foldIdentity(st, ev.meta);
+    foldIdentity(st, ev.meta, true);
     foldUnitLabel(st, ev.meta);
     if (ev.meta?.labels?.["vs.restarted-from"]) st.restartedOrResumed = true;
   } else if (ev.type === "resume") {
@@ -902,7 +903,7 @@ export function parseLoggedStakes(explicit, rawRoute) {
 }
 
 /** Role (brainstorm|lead|worker), handoff marker, title and profile ride on created.meta / meta.patch. */
-function foldIdentity(st, m) {
+function foldIdentity(st, m, created = false) {
   if (!m) return;
   if (typeof m.role === "string" && m.role) st.role = m.role.replace(/^(?:former|old|retired)-/i, ""); // usa-56: retired roles ("former-lead") fold into the live role at the source
   if (typeof m.labels?.["vs.handoff-from"] === "string") st.handoff = true;
@@ -912,6 +913,24 @@ function foldIdentity(st, m) {
   if (typeof reviewBranch === "string" && reviewBranch.trim()) st.reviewBranch = reviewBranch.trim();
   const reviewTip = m.labels?.["vs.review-tip"];
   if (typeof reviewTip === "string" && /^[0-9a-f]{40}$/i.test(reviewTip)) st.reviewTip = reviewTip.toLowerCase();
+  const labels = m.labels;
+  if (labels) {
+    const stamp = st.reviewStamp;
+    const base = labels["vs.review-base"];
+    const branch = labels["vs.review-branch"];
+    const labelBranch = typeof labels.branch === "string" ? labels.branch.replace(/^origin\//, "") : undefined;
+    const requests = REVIEW_RANGE_LABEL_KEYS.map((key) => labels[key]).filter((value) => value !== undefined);
+    if (stamp) {
+      if ((base !== undefined && base !== stamp.base) || (reviewTip !== undefined && reviewTip !== stamp.tip)
+        || (branch !== undefined && branch !== stamp.branch) || (labels.branch !== undefined && labelBranch !== stamp.branch)
+        || requests.some((value) => value !== stamp.request)) stamp.conflict = true;
+    } else if (created && typeof base === "string" && SHA_RE.test(base) && typeof reviewTip === "string" && SHA_RE.test(reviewTip)
+      && typeof branch === "string" && branch) {
+      // The runner's protected spawn labels are the resolved endpoints. Caller-supplied range aliases can only corroborate them.
+      st.reviewStamp = { base, tip: reviewTip, branch, request: requests[0],
+        conflict: (labels.branch !== undefined && labelBranch !== branch) || new Set(requests).size > 1 };
+    }
+  }
   if (typeof title === "string" && title) st.title = title;
   const rawProfile = typeof m.profile === "string" && m.profile ? m.profile : (typeof m.labels?.profile === "string" && m.labels.profile ? m.labels.profile : undefined);
   if (rawProfile) st.profile = PROFILE_NAME_BY_ID.get(rawProfile) ?? rawProfile;
@@ -1767,7 +1786,7 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true, lan
 // CreateProcess on the server loop (loop-lag 11-22: 15 stalls, max 2.8s). Same contract: stdout on exit 0, else a rejection.
 const gitAsyncIn = (root) => async (args) => {
   const r = await gitExecOffLoop(root, args, 15_000, { maxBuffer: 64 * 1024 * 1024 });
-  if (!r.ok) throw new Error(`git ${args[0] ?? ""} failed in ${root} (exit ${r.code ?? "none"})`);
+  if (!r.ok) throw Object.assign(new Error(`git ${args[0] ?? ""} failed in ${root} (exit ${r.code ?? "none"})`), { status: r.code });
   return r.out;
 };
 
@@ -2565,7 +2584,7 @@ function buildReviewVerdictIndex(home, reviewerRuns) {
           if (e.type !== "done" || !e.verdict) continue;
           const v = entryVerdict({ type: "done", verdict: e.verdict });
           if (!v || isDocsTarget(v.hash) || !/^[0-9a-f]{7,40}$/.test(v.hash)) continue;
-          add({ verdict: v.verdict, hash: v.hash, tsMs: e.t ?? null, atMs: tsMs(e.ts), reviewer: v.reviewer, branch: v.branch, assignedTip: v.assignedTip, origin: "attested" }); // usa-128 r2: team-log entries stamp `ts` (ISO), not `t`: tsMs stays as legacy, atMs is the real order key for the tip verdict
+          add({ verdict: v.verdict, hash: v.hash, tsMs: e.t ?? null, atMs: tsMs(e.ts), reviewer: v.reviewer, branch: v.branch, assignedTip: v.assignedTip, reviewBase: v.reviewBase, reviewTip: v.reviewTip, origin: "attested" }); // usa-128 r2: team-log entries stamp `ts` (ISO), not `t`: tsMs stays as legacy, atMs is the real order key for the tip verdict
         }
       }
     } catch { /* no team logs */ }
@@ -2599,24 +2618,46 @@ const reviewerGitEvidence = new Map(); // [repo, full FAIL tip, full next tip] -
 const MAX_REVIEWER_GIT_PAIRS = 4096;
 const MAX_REVIEWER_DIFF_CHARS = 4096;
 
+function reviewerRepo(cwd, repos) {
+  if (typeof cwd !== "string" || !isAbsolute(cwd)) return null;
+  const root = repoToplevel(cwd);
+  if (root) {
+    try { return realpathSync(root); } catch { return null; }
+  }
+  try { lstatSync(cwd); } catch (error) {
+    if (error.code !== "ENOENT") return null;
+    // Match the writer-evidence rule for swept worktrees. A Squad's default repo alone is not provenance.
+    const matches = repos.filter(({ root }) => resolve(cwd) === resolveManagedWorktreePath(root, basename(cwd)));
+    if (matches.length === 1) return matches[0].root;
+  }
+  return null;
+}
+
 /** Judge the recorded review sequence, including open branches. An independent same-tip PASS can overturn a FAIL
- * before the first observed change of tip. A PASS on that changed tip can also overturn it if Git verifies a
- * descendant comparison and all cited paths are unchanged. Only the first changed tip is evaluated. */
+ * before the first observed change of tip. A PASS on that changed tip can also overturn it given verified descent
+ * and a complete diff disjoint from the citations. Only the first changed tip is evaluated. */
 function* reviewerFailCounts(index, runs, scoredIds, { home, since, until, git, noSyncGit, now }) {
   const byReviewer = new Map(runs.map((a) => [a.agentId, a]));
   const repos = git ? [] : readSquadRepos(home, now);
   const byBranch = new Map();
   const byRun = new Map();
+  const conflictedStamps = new Set();
   for (const entries of index.values()) for (const entry of entries) {
     const a = byReviewer.get(entry.reviewer);
     if (!a) continue;
     const branch = entry.branch;
     const verdicts = getOrSet(byRun, entry.reviewer, () => []);
+    const stamp = a.st.reviewStamp;
+    const stampConflict = stamp && (
+      (branch && branch !== stamp.branch) || (entry.assignedTip && entry.assignedTip !== stamp.tip)
+      || (entry.reviewBase && entry.reviewBase !== stamp.base) || (entry.reviewTip && entry.reviewTip !== stamp.tip)
+    );
+    if (stampConflict && (stamp.tip.startsWith(entry.hash) || entry.assignedTip === stamp.tip)) conflictedStamps.add(entry.reviewer);
     const old = verdicts.find((v) => v.verdict === entry.verdict && compatibleTips(v.hash, entry.hash)
       && (!v.branch || !branch || v.branch === branch));
     const hash = entry.assignedTip?.length === 40 && entry.assignedTip.startsWith(entry.hash) ? entry.assignedTip : entry.hash;
     const at = entry.atMs ?? entry.tsMs;
-    if (!old) verdicts.push({ ...entry, hash, branch, at, family: reviewFamilyOf(a.st.provider, a.st.model) });
+    if (!old) verdicts.push({ ...entry, hash, branch, at, stamp, family: reviewFamilyOf(a.st.provider, a.st.model) });
     else {
       if (hash.length > old.hash.length) old.hash = hash;
       if (!old.branch) old.branch = branch;
@@ -2627,6 +2668,7 @@ function* reviewerFailCounts(index, runs, scoredIds, { home, since, until, git, 
   }
   const counts = new Map();
   const failures = [];
+  const reposByCwd = new Map();
   for (const [id, verdicts] of byRun) {
     const a = byReviewer.get(id);
     const cwdRepo = !git && a.st.cwd ? repoToplevel(a.st.cwd) : null;
@@ -2652,9 +2694,10 @@ function* reviewerFailCounts(index, runs, scoredIds, { home, since, until, git, 
     const key = JSON.stringify([root, args]);
     if (!results.has(key)) {
       let value;
+      const failed = (error) => args[0] === "merge-base" && error?.status === 1 ? false : null;
       try {
-        value = !git && noSyncGit ? yield gitAsyncIn(root)(args).catch(() => null) : (git ?? gitIn(root))(args);
-      } catch { value = null; }
+        value = !git && noSyncGit ? yield gitAsyncIn(root)(args).catch(failed) : (git ?? gitIn(root))(args);
+      } catch (error) { value = failed(error); }
       results.set(key, value);
     }
     return results.get(key);
@@ -2663,18 +2706,56 @@ function* reviewerFailCounts(index, runs, scoredIds, { home, since, until, git, 
     // A short prefix can become ambiguous when Git objects are added. Resolve it per request.
     return SHA_RE.test(hash) ? hash : (yield* readGit(root, ["rev-parse", "--verify", hash + "^{commit}"]))?.trim();
   }
-  function* changedPaths(root, before, after) {
+  function verifiedRepo(v) {
+    const { cwd } = byReviewer.get(v.reviewer).st;
+    return getOrSet(reposByCwd, cwd, () => reviewerRepo(cwd, repos));
+  }
+  function* loggedDescent(fail, batch, before, after) {
+    const stamp = fail.stamp;
+    if (!stamp || stamp.conflict || conflictedStamps.has(fail.reviewer)
+      || stamp.tip !== before || stamp.branch !== fail.branch) return false;
+    const repo = verifiedRepo(fail);
+    if (!repo || (!git && normRepoKey(fail.root) !== normRepoKey(repo))) return false;
+    let found = false;
+    for (const v of batch) {
+      if (verifiedRepo(v) !== repo) return false;
+      const stamp = v.stamp;
+      if (!stamp) continue;
+      if (stamp.conflict || conflictedStamps.has(v.reviewer)
+        || stamp.branch !== fail.branch || stamp.base !== before || stamp.tip !== after || v.hash !== after) return false;
+      if (stamp.request !== undefined) {
+        if (typeof stamp.request !== "string") return false;
+        const refs = stamp.request.split("..").map((ref) => ref.trim().toLowerCase());
+        if (refs.length !== 2 || !refs.every((ref) => /^[0-9a-f]{7,40}$/.test(ref))
+          || (yield* resolveTip(fail.root, refs[0])) !== before || (yield* resolveTip(fail.root, refs[1])) !== after) return false;
+      }
+      found = true;
+    }
+    return found;
+  }
+  function* changedPaths(fail, batch, before, after) {
+    const { root } = fail;
     const key = JSON.stringify([normRepoKey(root), before, after]);
-    if (!git && reviewerGitEvidence.has(key)) return reviewerGitEvidence.get(key);
-    const ancestor = (yield* readGit(root, ["merge-base", before, after]))?.trim();
-    if (ancestor !== before) return null;
-    const paths = yield* readGit(root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", before, after, "--"]);
-    // Cache successful descendant comparisons, including empty diffs. Retry missing Git evidence on the next request.
-    if (!git && typeof paths === "string" && paths.length <= MAX_REVIEWER_DIFF_CHARS) {
+    if (!git && reviewerGitEvidence.has(key)) return { paths: reviewerGitEvidence.get(key), complete: true };
+    const mergeBase = yield* readGit(root, ["merge-base", before, after]);
+    // Exit 1 means Git found no common ancestor. A read error leaves ancestry open to the recorded stamp.
+    if (mergeBase === false) return null;
+    const ancestor = mergeBase?.trim();
+    if ((ancestor && ancestor !== before) || (ancestor !== before && !(yield* loggedDescent(fail, batch, before, after)))) return null;
+    // Risk matches can cover the whole branch and omit ordinary files. Read the endpoint diff for path evidence.
+    const args = ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", before, after, "--"];
+    const paths = yield* readGit(root, args);
+    if (paths !== "" && (typeof paths !== "string" || !paths.endsWith("\0"))) {
+      // A literal-path retry can verify a cited change when the full diff is unavailable.
+      const partial = yield* readGit(root, [...args, ...fail.files.map((file) => `:(top,literal)${file}`)]);
+      return typeof partial === "string" && partial.endsWith("\0") ? { paths: partial, complete: false } : null;
+    }
+    // Cache only Git-verified ancestry. A later attestation may contradict a logged range.
+    if (!git && ancestor === before && paths.length <= MAX_REVIEWER_DIFF_CHARS) {
       if (reviewerGitEvidence.size >= MAX_REVIEWER_GIT_PAIRS) reviewerGitEvidence.delete(reviewerGitEvidence.keys().next().value);
       reviewerGitEvidence.set(key, paths);
     }
-    return paths;
+    return { paths, complete: true };
   }
   for (const fail of failures) {
     const tally = getOrSet(counts, fail.reviewer, emptyFailCounts);
@@ -2693,11 +2774,11 @@ function* reviewerFailCounts(index, runs, scoredIds, { home, since, until, git, 
         const before = yield* resolveTip(fail.root, fail.hash);
         const after = yield* resolveTip(fail.root, next.hash);
         if (!SHA_RE.test(before) || !SHA_RE.test(after) || before === after) break;
-        const paths = yield* changedPaths(fail.root, before, after);
-        if (typeof paths !== "string") break;
-        const changed = new Set(paths.split("\0"));
+        const evidence = yield* changedPaths(fail, batch, before, after);
+        if (!evidence) break;
+        const changed = new Set(evidence.paths.split("\0"));
         if (fail.files.some((file) => changed.has(file))) result = "failsConfirmed";
-        else for (const pass of batch) {
+        else if (evidence.complete) for (const pass of batch) {
           if (pass.verdict === "PASS" && (yield* resolveTip(fail.root, pass.hash)) === after) {
             result = "failsFalse";
             break;
