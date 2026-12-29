@@ -1814,7 +1814,7 @@ export class Runner {
         if (canonical === CODEX_LIMITS_PROVIDER) this._pollCodex?.onTurnEnd();
       }
       if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
-      const stamped = activeCompactSeq !== null && (type === 'status' || type === 'compacting' || type === 'compacted' || type === 'usage' || type === 'turn_done')
+      const stamped = activeCompactSeq !== null && (type === 'status' || type === 'compacting' || type === 'compacted' || type === 'usage' || type === 'turn_done' || type === 'error')
         ? { ...data, compactInputSeq: activeCompactSeq }
         : data;
       this.store.append(id, type === 'status' ? 'status' : type, stamped);
@@ -1875,7 +1875,9 @@ export class Runner {
               ...info,
               ...(entry.stopCause ? { stoppedBy: entry.stopCause } : {}),
               ...(isNotableExit && entry.profile ? { profile: entry.profile } : {}),
+              ...(Number.isSafeInteger(entry.activeCompactInputSeq) ? { compactInputSeq: entry.activeCompactInputSeq } : {}),
             };
+            entry.activeCompactInputSeq = null;
             this.store.append(id, 'exit', exitEvent);
           }
           if (this.live.get(id) === entry) this.live.delete(id);
@@ -3394,7 +3396,9 @@ export class Runner {
     } : null;
     const finish = (inputSeq) => {
       const pos = this.queuePosition(id);
-      const withSeq = Number.isSafeInteger(inputSeq) ? { ...pos, inputSeq } : pos;
+      // M3: omit inputSeq on ordinary receipts to preserve the exact legacy response contract;
+      // attach it only for guarded server-managed compaction invocations.
+      const withSeq = opts.compactGuard && Number.isSafeInteger(inputSeq) ? { ...pos, inputSeq } : pos;
       return preDelivery ? { ...withSeq, ...this._deliveryMeta(preDelivery, pos) } : withSeq;
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
@@ -3532,7 +3536,11 @@ export class Runner {
       const sidOk = !job.compactGuard.expectedSessionId || (live?.sessionId && live.sessionId === job.compactGuard.expectedSessionId);
       const capOk = job.compactGuard.requireCompactSupported !== true || fold?.compactSupported === true;
       if (!live?.handle || live.configStale || !sidOk || !capOk) {
-        this._consumed(job, 'dropped');
+        if (Number.isSafeInteger(job.compactInputSeq)) {
+          try { this.store.append(job.id, 'inputs-consumed', { seqs: [job.compactInputSeq], how: 'dropped' }); } catch { /* log gone */ }
+        } else {
+          this._consumed(job, 'dropped');
+        }
         this.store.append(job.id, 'compacting', {
           active: false,
           result: 'cancelled',
@@ -3540,6 +3548,14 @@ export class Runner {
           ...(Number.isSafeInteger(job.compactInputSeq) ? { compactInputSeq: job.compactInputSeq } : {}),
           ...(job.compactGuard.expectedSessionId ? { sessionId: job.compactGuard.expectedSessionId } : {}),
         });
+        // Restore visible status when no queued job remains for this agent (ordinary queued jobs are pumped next untouched).
+        if (!this.queue.some((j) => j.id === job.id) && this._fold(job.id)?.lastStatus?.status === 'queued') {
+          if (live?.handle && !live.parked && live.status !== 'exited') {
+            this.store.append(job.id, 'status', { status: live.status === 'running' ? 'running' : 'idle' });
+          } else if (fold?.park) {
+            this.store.append(job.id, 'status', { status: 'parked' });
+          }
+        }
         return;
       }
     }

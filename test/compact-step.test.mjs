@@ -1166,24 +1166,24 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     assert.equal(a.labels[COMPACTED_AT_LABEL], "", `${rejectReason}: stamped label must be rolled back`);
   }
 
-  // H2 (r2): valid manual boundary arriving before queued turn_started settles via authoritative inputSeq correlation.
+  // H2 (r2): valid manual boundary arriving before queued turn_started settles via authoritative inputSeq + compactInputSeq correlation.
   {
     const a = { ...K("rn-codex-h2-early"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
     const s = scripted(a, {
       onSend: (_n, later) => {
-        // Boundary (seq 10 > inputSeq 9) arrives before turn_started.
-        later(5, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 10 });
-        later(15, STARTED);
+        // Boundary (seq 10, compactInputSeq 9) arrives before turn_started.
+        later(5, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 10, compactInputSeq: 9 });
+        later(15, { kind: "turn_started", seq: 11, compactInputSeq: 9 });
         return { ok: true, queued: true, ahead: 1, inputSeq: 9 };
       },
       fresh: (n) => (n === 1
         ? { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }
         : { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 45_000, lastSeq: 11 }),
       events: () => [
-        ev("input", { seq: 9, text: "/compact" }),
-        ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }),
-        ev("usage", { seq: 11, contextTokens: 45_000, sessionId: "S1" }),
-        ev("turn_done", { seq: 12 }),
+        ev("input", { seq: 9, text: "/compact", compactManaged: true }),
+        ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1", compactInputSeq: 9 }),
+        ev("usage", { seq: 11, contextTokens: 45_000, sessionId: "S1", compactInputSeq: 9 }),
+        ev("turn_done", { seq: 12, compactInputSeq: 9 }),
       ],
     });
     const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
@@ -1191,14 +1191,40 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     assert.equal(res.after, 45_000);
   }
 
+  // H2+M2 (r4): managed runtime attempt with returned inputSeq fails closed on untagged boundary/usage (incomplete log).
+  {
+    const a = { ...K("rn-codex-m2-untagged"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
+    const s = scripted(a, {
+      onSend: (_n, later) => {
+        later(5, { kind: "turn_started", seq: 10, compactInputSeq: 9 });
+        later(10, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 11, compactInputSeq: 9 });
+        return { ok: true, queued: false, inputSeq: 9 };
+      },
+      fresh: (n) => (n === 1
+        ? { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }
+        : { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 42_000, lastSeq: 12 }),
+      // Incomplete log: boundary is tagged, but usage is UNTAGGED (missing compactInputSeq) -> must fail closed as unmeasured.
+      events: () => [
+        ev("input", { seq: 9, text: "/compact", compactManaged: true }),
+        ev("compacted", { seq: 11, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1", compactInputSeq: 9 }),
+        ev("usage", { seq: 12, contextTokens: 42_000, sessionId: "S1" }),
+        ev("turn_done", { seq: 13, compactInputSeq: 9 }),
+      ],
+    });
+    const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    assert.equal(res.outcome, "failed");
+    assert.equal(res.reason, "unmeasured");
+    assert.equal(res.uncounted, true);
+  }
+
   // H3 (r2): later turn's or later auto-compaction's meter cannot satisfy an unmeasured /compact attempt.
   for (const [label, logEvents] of [
     [
       "later-turn-usage",
       [
-        ev("input", { seq: 9, text: "/compact" }),
-        ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }),
-        ev("turn_done", { seq: 11 }),
+        ev("input", { seq: 9, text: "/compact", compactManaged: true }),
+        ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1", compactInputSeq: 9 }),
+        ev("turn_done", { seq: 11, compactInputSeq: 9 }),
         ev("input", { seq: 12, text: "next turn" }),
         ev("usage", { seq: 13, contextTokens: 40_000, sessionId: "S1" }),
       ],
@@ -1206,8 +1232,8 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     [
       "later-auto-compact-usage",
       [
-        ev("input", { seq: 9, text: "/compact" }),
-        ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }),
+        ev("input", { seq: 9, text: "/compact", compactManaged: true }),
+        ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1", compactInputSeq: 9 }),
         ev("compacted", { seq: 11, before: 220_000, trigger: "auto", unmeasured: true, sessionId: "S1" }),
         ev("usage", { seq: 12, contextTokens: 40_000, sessionId: "S1" }),
       ],
@@ -1216,8 +1242,8 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     const a = { ...K(`rn-codex-h3-r2-${label}`), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
     const s = scripted(a, {
       onSend: (_n, later) => {
-        later(5, STARTED);
-        later(10, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 10 });
+        later(5, { kind: "turn_started", seq: 10, compactInputSeq: 9 });
+        later(10, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 10, compactInputSeq: 9 });
         return { ok: true, queued: false, inputSeq: 9 };
       },
       // Even if fetchAgent now shows 40k from the later turn/auto-compact, this attempt had no usage of its own.
@@ -1258,10 +1284,10 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     assert.equal(res.after, 46_000);
   }
 
-  // M1 (r3): rejected admission restores ALL written attempt/stage/count/timestamp labels via CAS pin without undoing newer attempt state.
-  for (const newerRaced of [false, true]) {
+  // M1 (r4): initial stamp CAS-checks current labels (before-stamp race), snapshots replaced values, and rolls back only those if still owner (after-stamp race).
+  for (const raceMode of ["none", "before-stamp", "after-stamp"]) {
     const a = {
-      ...K(`rn-codex-m1-cas-${newerRaced}`),
+      ...K(`rn-codex-m1-cas-${raceMode}`),
       provider: "codex",
       sessionId: "S1",
       compactSupported: true,
@@ -1270,28 +1296,31 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       labels: { role: "lead", "vs.compact-stage": "100000", "vs.compact-count": "1", "vs.compact-attempt-at": "2026-12-29T01:00:00.000Z", [COMPACTED_AT_LABEL]: "2026-12-29T01:00:00.000Z" },
     };
     const casOps = [];
+    let sends = 0;
     const runner = {
       subscribeEvents: () => () => {},
-      async fetchAgent() { return { agent: a }; },
+      async fetchAgent() {
+        const snap = { ...a, labels: { ...a.labels } };
+        if (raceMode === "before-stamp" && casOps.length === 0) {
+          // Concurrent attempt mutates labels AFTER fetchAgent snapshot and BEFORE our initial stamp CAS runs.
+          a.labels["vs.compact-stage"] = "250000";
+          a.labels["vs.compact-attempt-at"] = "2026-12-29T02:55:00.000Z";
+        }
+        return { agent: snap };
+      },
       async updateAgent() { throw new Error("unexpected unpinned updateAgent"); },
       async updateLabelsIf(_id, op) {
         casOps.push(op);
-        if (casOps.length === 1) {
-          a.labels = { ...a.labels, ...op.labels };
-          if (newerRaced) {
-            // Simulate a newer attempt overwriting labels before our rollback runs.
-            a.labels["vs.compact-attempt-at"] = "2026-12-29T02:59:00.000Z";
-            a.labels["vs.compact-stage"] = "250000";
-          }
-          return { applied: true };
-        }
-        // Check CAS precondition against current labels.
-        const match = Object.entries(op.ifLabels ?? {}).every(([k, vals]) => vals.includes(String(a.labels[k] ?? "")));
+        const match = Object.entries(op.ifLabels ?? {}).every(([k, vals]) => vals.includes(String(a.labels[k] ?? "").trim()));
         if (!match) return { applied: false };
         a.labels = { ...a.labels, ...op.labels };
+        if (casOps.length === 1 && raceMode === "after-stamp") {
+          a.labels["vs.compact-attempt-at"] = "2026-12-29T02:59:00.000Z";
+          a.labels["vs.compact-stage"] = "250000";
+        }
         return { applied: true };
       },
-      async sendAgentPrompt() { return { ok: true, queued: false, rejected: true, reason: "busy" }; },
+      async sendAgentPrompt() { sends++; return { ok: true, queued: false, rejected: true, reason: "busy" }; },
     };
     const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20 });
     const res = await c.run(a, {
@@ -1300,14 +1329,20 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       armed: true,
       labels: { "vs.compact-stage": "150000", "vs.compact-count": "2", "vs.compact-attempt-at": "2026-12-29T02:30:00.000Z" },
     });
-    assert.deepEqual(res, { outcome: "skipped", reason: "busy" });
-    assert.equal(casOps.length, 2, "must perform CAS-pinned rollback");
-    if (!newerRaced) {
+    assert.deepEqual(res, { outcome: "skipped", reason: "busy" }, raceMode);
+    if (raceMode === "before-stamp") {
+      assert.equal(casOps.length, 1, "before-stamp race rejects on initial CAS");
+      assert.equal(sends, 0, "before-stamp race never dispatches /compact");
+      assert.equal(a.labels["vs.compact-stage"], "250000", "before-stamp race preserves concurrent attempt stage");
+      assert.equal(a.labels["vs.compact-attempt-at"], "2026-12-29T02:55:00.000Z", "before-stamp race preserves concurrent attempt timestamp");
+    } else if (raceMode === "none") {
+      assert.equal(casOps.length, 2, "must perform CAS-pinned rollback");
       assert.equal(a.labels["vs.compact-stage"], "100000", "stage restored for immediate next-idle eligibility");
       assert.equal(a.labels["vs.compact-count"], "1", "count restored");
       assert.equal(a.labels["vs.compact-attempt-at"], "2026-12-29T01:00:00.000Z", "attempt-at restored");
       assert.equal(a.labels[COMPACTED_AT_LABEL], "2026-12-29T01:00:00.000Z", "compacted-at restored");
     } else {
+      assert.equal(casOps.length, 2, "after-stamp race attempts CAS rollback");
       assert.equal(a.labels["vs.compact-stage"], "250000", "CAS rollback must never undo newer attempt stage");
       assert.equal(a.labels["vs.compact-attempt-at"], "2026-12-29T02:59:00.000Z", "CAS rollback must never undo newer attempt timestamp");
     }

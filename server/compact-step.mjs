@@ -68,7 +68,7 @@ export function compactSpendFromLog(events) {
  * a second `compacted` event, or the `turn_done` / `status: "idle"` closing this attempt's turn.
  * Returns { boundary, postUsage, turnDone, sessionChanged } strictly within this attempt's turn and session.
  */
-function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, sessionId = null, boundarySeq = null, runtimeCap = false } = {}) {
+function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, sessionId = null, boundarySeq = null, runtimeCap = false, strictManaged = false } = {}) {
   if (!Array.isArray(events) || !events.length) return null;
   let inputIdx = -1;
   if (Number.isSafeInteger(inputSeq)) {
@@ -92,7 +92,10 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
   let turnDone = false;
   let sessionChanged = false;
   let bSid = sessionId;
-  const hasTaggedTurn = Number.isSafeInteger(inputSeq) && events.slice(inputIdx + 1).some((e) => e?.compactInputSeq === inputSeq);
+  // H2+M2: for managed runtime attempts with returned inputSeq, require explicit exact compactInputSeq on all
+  // boundary/usage/terminal evidence; untagged events never settle or satisfy the attempt.
+  const requireTag = Boolean(strictManaged && Number.isSafeInteger(inputSeq));
+  const hasTaggedTurn = requireTag || (Number.isSafeInteger(inputSeq) && events.slice(inputIdx + 1).some((e) => e?.compactInputSeq === inputSeq));
 
   for (let i = inputIdx + 1; i < events.length; i++) {
     const e = events[i];
@@ -103,7 +106,9 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
     }
     // If another managed compaction attempt's events appear, never borrow them.
     if (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(e.compactInputSeq) && e.compactInputSeq !== inputSeq) continue;
-    const isThisAttemptEvent = !hasTaggedTurn || e.compactInputSeq === inputSeq;
+    const isThisAttemptEvent = requireTag
+      ? e.compactInputSeq === inputSeq
+      : (!hasTaggedTurn || e.compactInputSeq === inputSeq);
     if (e.type === "compacted") {
       if (boundary) break; // later compaction: never borrow its usage
       if (!isThisAttemptEvent) continue;
@@ -307,6 +312,7 @@ export function createCompactor({
    * tripped it is reported, so the caller's forced handoff is not held behind the compaction).
    */
   async function awaitCompact(w, queued, id, hardCap, { runtimeCap = false, inputSeq = null, minSeq = null, startSessionId = null } = {}) {
+    const strictManaged = Boolean(runtimeCap && Number.isSafeInteger(inputSeq));
     let started = !queued; // a direct delivery opened a turn at send time
     let sawStarted = false; // avoids treating a direct delivery's own turn_started as a foreign turn
     let deadline = Date.now() + (started ? timeoutMs : queueTimeoutMs);
@@ -325,15 +331,16 @@ export function createCompactor({
         }
         continue;
       }
-      // H2: filter out any delayed lifecycle/boundary event predating our admitted attempt or tagged for another attempt.
+      // H2+M2: filter out delayed lifecycle/boundary events predating our admitted attempt or tagged for another attempt.
       if (Number.isSafeInteger(minSeq) && Number.isSafeInteger(s.seq) && s.seq <= minSeq) continue;
       if (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(s.compactInputSeq) && s.compactInputSeq !== inputSeq) continue;
+      // For managed runtime attempts with returned inputSeq, require explicit exact compactInputSeq on ALL lifecycle
+      // and boundary events: untagged background failures/turns cannot settle or abort our managed attempt.
+      if (strictManaged && s.compactInputSeq !== inputSeq) continue;
       const matchesOwnAttempt = Number.isSafeInteger(inputSeq) && s.compactInputSeq === inputSeq;
       if (s.type === "compacted") {
         if (!started) {
-          // H2: before queued turn_started, accept only when authoritative runner inputSeq proves this manual
-          // boundary belongs to our exact admitted attempt; otherwise ignore prior-turn boundaries.
-          if (matchesOwnAttempt || (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(s.seq) && s.seq > inputSeq)) {
+          if (matchesOwnAttempt) {
             return { status: "compacted", seq: s.seq, sessionId: s.sessionId };
           }
           continue;
@@ -343,7 +350,7 @@ export function createCompactor({
       }
       if (s.type === "compact-failed") {
         if (!started) {
-          if (matchesOwnAttempt || (Number.isSafeInteger(inputSeq) && Number.isSafeInteger(s.seq) && s.seq > inputSeq)) return "compact-failed";
+          if (matchesOwnAttempt) return "compact-failed";
           continue;
         }
         if (matchesOwnAttempt || (!sawNoBoundary && !foreignTurn)) return "compact-failed";
@@ -357,13 +364,13 @@ export function createCompactor({
         continue;
       }
       // C2-shaped (was waited through): a turn end before the queued /compact's own turn started fails closed.
-      // Delayed earlier turn ends with seq <= minSeq were already filtered above (H2).
+      // Delayed earlier turn ends with seq <= minSeq (and untagged events under strictManaged) were already filtered above.
       if (!started) return "ended-before-start";
       if (s.type === "failed" && (matchesOwnAttempt || (!sawNoBoundary && !foreignTurn))) return "turn-failed";
-      // H2: for runtimeCap, consult authoritative runner log order before waiting out timeout on a no-boundary turn_ended.
+      // H2+M2: for runtimeCap, consult authoritative runner log order before waiting out timeout on a no-boundary turn_ended.
       if (runtimeCap && (matchesOwnAttempt || !foreignTurn)) {
         try {
-          const attempt = attemptOutcomeFromLog(await readEvents(id), { inputSeq, minSeq, sessionId: startSessionId, runtimeCap: true });
+          const attempt = attemptOutcomeFromLog(await readEvents(id), { inputSeq, minSeq, sessionId: startSessionId, runtimeCap: true, strictManaged });
           if (attempt?.boundary) {
             return {
               status: "compacted",
@@ -413,7 +420,7 @@ export function createCompactor({
   }
 
   /** The /compact turn's spend + summary off the log; waits up to settleMs for its turn_done to land (compacted fires just before it). */
-  async function spendOf(id, { startSessionId = null, inputSeq = null, minSeq = null, boundarySeq = null, runtimeCap = false } = {}) {
+  async function spendOf(id, { startSessionId = null, inputSeq = null, minSeq = null, boundarySeq = null, runtimeCap = false, strictManaged = false } = {}) {
     const t0 = Date.now();
     for (;;) {
       let r = null;
@@ -423,7 +430,7 @@ export function createCompactor({
         const events = await readEvents(id);
         r = compactSpendFromLog(events);
         summary = compactSummaryFromLog(events);
-        if (runtimeCap) attempt = attemptOutcomeFromLog(events, { inputSeq, minSeq, sessionId: startSessionId, boundarySeq, runtimeCap: true });
+        if (runtimeCap) attempt = attemptOutcomeFromLog(events, { inputSeq, minSeq, sessionId: startSessionId, boundarySeq, runtimeCap: true, strictManaged });
       } catch { /* unreadable log: no spend figure */ }
       const ready = runtimeCap
         ? Boolean(attempt?.turnDone || (attempt?.boundary && attempt?.postUsage !== null))
@@ -530,15 +537,25 @@ export function createCompactor({
       return { applied: r?.applied === true };
     };
     let writtenLabels = null;
+    const baseLabels = (now?.labels && typeof now.labels === "object") ? now.labels : labels;
+    const replacedValues = {};
     try {
       const attemptRaw = patch?.[COMPACT_ATTEMPT_AT_LABEL];
       const attemptMs = attemptRaw ? parseCompactAttempt(attemptRaw).ms : 0;
       const compactedAt = new Date(attemptMs > 0 ? attemptMs : Date.now()).toISOString();
       writtenLabels = { ...(patch ?? {}), [COMPACTED_AT_LABEL]: compactedAt };
-      const wrote = await writeLabels(writtenLabels);
+      // M1: snapshot actual values replaced from the fresh label state and CAS-pin initial stamp for runtimeCap
+      // so a concurrent before-stamp race cannot be overwritten.
+      const initialIf = {};
+      for (const k of Object.keys(writtenLabels)) {
+        const prev = String(baseLabels[k] ?? "").trim();
+        replacedValues[k] = prev;
+        initialIf[k] = [prev];
+      }
+      const wrote = await writeLabels(writtenLabels, runtimeCap ? initialIf : null);
       if (!wrote.applied) {
         tried.delete(id);
-        return { outcome: "skipped", reason: "role-changed" };
+        return { outcome: "skipped", reason: runtimeCap ? "busy" : "role-changed" };
       }
     } catch {
       return finish("failed", { reason: "label-write" }); // without the label a replay could loop: do not compact
@@ -583,14 +600,13 @@ export function createCompactor({
       }
       if (sent?.rejected === true) {
         // H1 + M1: runner-side admission precondition failed (busy, session changed, or capability withdrawn).
-        // Restore every written attempt/stage/count/timestamp label atomically via CAS pin so next idle is
-        // immediately eligible without undoing any newer attempt's labels.
+        // Restore only the exact values this attempt replaced via CAS pin if still the attempt owner.
         tried.delete(id);
         if (writtenLabels) {
           const rollback = {};
           const expected = {};
           for (const [k, v] of Object.entries(writtenLabels)) {
-            rollback[k] = String(labels[k] ?? "");
+            rollback[k] = replacedValues[k] ?? "";
             expected[k] = [String(v)];
           }
           try {
@@ -623,10 +639,11 @@ export function createCompactor({
     if (got?.status !== "compacted") return await failNotCounted(got);
     const boundarySeq = got.seq ?? null;
     const boundarySessionId = got.sessionId ?? startSessionId;
+    const strictManaged = Boolean(runtimeCap && Number.isSafeInteger(inputSeq));
     if (runtimeCap) {
-      // H3: measure strictly within this dispatched attempt's boundary, turn, and session from the authoritative log.
-      // No later turn or later auto-compaction meter can satisfy it; fail closed on missing exact data.
-      const spend = await spendOf(id, { startSessionId: boundarySessionId, inputSeq, minSeq, boundarySeq, runtimeCap: true });
+      // H3 + M2: measure strictly within this dispatched attempt's boundary, turn, and session from the authoritative log.
+      // No later turn, later auto-compaction, or untagged event can satisfy it; fail closed on missing exact data.
+      const spend = await spendOf(id, { startSessionId: boundarySessionId, inputSeq, minSeq, boundarySeq, runtimeCap: true, strictManaged });
       const costUsd = spend?.costUsd, tokens = spend ? spend.tokens : undefined;
       const attempt = spend?.attempt ?? null;
       const attemptAfter = Number.isFinite(attempt?.postUsage) && attempt.postUsage > 0 ? attempt.postUsage : null;
