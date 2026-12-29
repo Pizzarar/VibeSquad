@@ -1022,26 +1022,37 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     assert.equal(s.sends.length + s.labelWrites.length, 0);
   }
 
-  // Fresh runner snapshot downgrading compactSupported to false skips before label write or send.
-  {
-    const a = { ...K("rn-codex-downgrade"), provider: "codex", compactSupported: true };
-    const s = scripted(a, { fresh: () => ({ status: "idle", compactSupported: false }) });
+  // Fresh runner snapshot downgrading compactSupported to false or omitting it on a changed/unknown session skips before label write or send.
+  for (const freshSnap of [
+    { status: "idle", sessionId: "S1", compactSupported: false },
+    { status: "idle", sessionId: "S2", compactSupported: undefined }, // H1: changed session with unknown/omitted capability
+    { status: "idle", compactSupported: undefined }, // H1: unknown legacy snapshot omitting compactSupported
+  ]) {
+    const a = { ...K("rn-codex-downgrade"), provider: "codex", sessionId: "S1", compactSupported: true };
+    const s = scripted(a, { fresh: () => freshSnap });
     const res = await s.c.run(a, { focus: "x", cap: 150_000, armed: true, labels: {} });
     assert.deepEqual(res, { outcome: "skipped", reason: "no-compact" });
     assert.equal(s.sends.length + s.labelWrites.length, 0);
   }
 
-  // Confirmed Codex with real post-compact drop -> ok with bare /compact.
+  // Confirmed Codex with real post-compact drop in same session strictly after boundary -> ok with bare /compact.
   {
-    const a = { ...K("rn-codex-ok"), provider: "codex", compactSupported: true, usedTokens: 220_000 };
+    const a = { ...K("rn-codex-ok"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
     const s = scripted(a, {
       onSend: (_n, later) => {
         later(5, STARTED);
-        later(10, COMPACTED);
+        later(10, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 10 });
         return { ok: true, queued: false };
       },
-      fresh: (n) => (n === 1 ? { status: "idle", compactSupported: true } : { status: "idle", compactSupported: true, usedTokens: 42_000 }),
-      events: () => [ev("input", { text: "/compact" }), ev("compacted", { before: 220_000, trigger: "manual", unmeasured: true }), ev("usage", { contextTokens: 42_000 }), ev("turn_done", {})],
+      fresh: (n) => (n === 1
+        ? { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }
+        : { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 42_000, lastSeq: 11 }),
+      events: () => [
+        ev("input", { seq: 9, text: "/compact" }),
+        ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }),
+        ev("usage", { seq: 11, contextTokens: 42_000, sessionId: "S1" }),
+        ev("turn_done", { seq: 12 }),
+      ],
     });
     const res = await s.c.run(a, { focus: "keep plan", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
     assert.equal(res.outcome, "ok");
@@ -1049,34 +1060,89 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     assert.deepEqual(s.sends.map((x) => x.text), ["/compact"]);
   }
 
-  // Confirmed Codex with unmeasured boundary and no meter drop -> fails closed (unmeasured, uncounted).
+  // H2: concurrent auto-compaction, foreign-session boundary, or events prior to queued manual start never score as own manual compaction or failure.
   {
-    const a = { ...K("rn-codex-unmeasured"), provider: "codex", compactSupported: true, usedTokens: 220_000 };
+    const a = { ...K("rn-codex-h2"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
     const s = scripted(a, {
       onSend: (_n, later) => {
-        later(5, STARTED);
-        later(10, COMPACTED);
-        return { ok: true, queued: false };
+        // Prior to queued manual start: stale/early manual boundary & auto failure must both be ignored.
+        later(5, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 9 });
+        later(8, { kind: "timeline", type: "compacting", active: false, result: "failed", trigger: "auto", sessionId: "S1", seq: 10 });
+        later(12, STARTED);
+        // After manual start: concurrent auto boundary, foreign session boundary, and auto failure must be ignored.
+        later(16, { kind: "timeline", type: "compacted", trigger: "auto", sessionId: "S1", seq: 11 });
+        later(18, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S-other", seq: 12 });
+        later(20, { kind: "timeline", type: "compacting", active: false, result: "failed", trigger: "auto", sessionId: "S1", seq: 13 });
+        // Own correlated manual boundary finally arrives.
+        later(28, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 14 });
+        return { ok: true, queued: true, ahead: 1 };
       },
-      fresh: () => ({ status: "idle", compactSupported: true, usedTokens: 220_000 }),
-      events: () => [ev("input", { text: "/compact" }), ev("compacted", { before: 220_000, trigger: "manual", unmeasured: true }), ev("turn_done", {})],
+      fresh: (n) => (n === 1
+        ? { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }
+        : { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 48_000, lastSeq: 15 }),
+      events: () => [
+        ev("input", { seq: 13, text: "/compact" }),
+        ev("compacted", { seq: 14, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }),
+        ev("usage", { seq: 15, contextTokens: 48_000, sessionId: "S1" }),
+        ev("turn_done", { seq: 16 }),
+      ],
+      opts: { timeoutMs: 250, queueTimeoutMs: 250 },
     });
     const res = await s.c.run(a, { focus: "keep plan", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
-    assert.equal(res.outcome, "failed");
-    assert.equal(res.reason, "unmeasured");
-    assert.equal(res.uncounted, true);
+    assert.equal(res.outcome, "ok");
+    assert.equal(res.after, 48_000);
   }
 
-  // Explicit compacting(active:false, result:"failed"|"cancelled") fails closed promptly without waiting for timeoutMs.
-  for (const result of ["failed", "cancelled"]) {
-    const a = { ...K(`rn-codex-${result}`), provider: "codex", compactSupported: true, usedTokens: 220_000 };
+  // H3: unmeasured, missing post-boundary usage, stale lastSeq, zero meter, or changed session after boundary cannot pass.
+  for (const [label, freshAfter, logEvents] of [
+    [
+      "no-drop",
+      { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 11 },
+      [ev("input", { seq: 9, text: "/compact" }), ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }), ev("turn_done", { seq: 11 })],
+    ],
+    [
+      "stale-pre-boundary-only",
+      { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 42_000, lastSeq: 10 },
+      [ev("input", { seq: 9, text: "/compact" }), ev("usage", { seq: 9, contextTokens: 42_000, sessionId: "S1" }), ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }), ev("turn_done", { seq: 11 })],
+    ],
+    [
+      "changed-session-after-boundary",
+      { status: "idle", sessionId: "S2", compactSupported: true, usedTokens: 42_000, lastSeq: 12 },
+      [ev("input", { seq: 9, text: "/compact" }), ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }), ev("session", { seq: 11, sessionId: "S2" }), ev("usage", { seq: 12, contextTokens: 42_000, sessionId: "S2" })],
+    ],
+    [
+      "zero-meter",
+      { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 0, lastSeq: 11 },
+      [ev("input", { seq: 9, text: "/compact" }), ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }), ev("usage", { seq: 11, contextTokens: 0, sessionId: "S1" })],
+    ],
+  ]) {
+    const a = { ...K(`rn-codex-h3-${label}`), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
     const s = scripted(a, {
       onSend: (_n, later) => {
         later(5, STARTED);
-        later(15, { kind: "timeline", type: "compacting", active: false, result });
+        later(10, { kind: "timeline", type: "compacted", trigger: "manual", sessionId: "S1", seq: 10 });
+        return { ok: true, queued: false };
+      },
+      fresh: (n) => (n === 1 ? { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 } : freshAfter),
+      events: () => logEvents,
+    });
+    const res = await s.c.run(a, { focus: "keep plan", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+    assert.equal(res.outcome, "failed", label);
+    assert.equal(res.reason, "unmeasured", label);
+    assert.equal(res.uncounted, true, label);
+  }
+
+  // Explicit manual compacting(active:false, result:"failed"|"cancelled") fails closed promptly without waiting for timeoutMs.
+  for (const result of ["failed", "cancelled"]) {
+    const a = { ...K(`rn-codex-${result}`), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 };
+    const s = scripted(a, {
+      onSend: (_n, later) => {
+        later(5, STARTED);
+        later(15, { kind: "timeline", type: "compacting", active: false, result, trigger: "manual", sessionId: "S1", seq: 10 });
         later(20, { kind: "turn_ended", outcome: { kind: "completed" } });
         return { ok: true, queued: false };
       },
+      fresh: () => ({ status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }),
       opts: { timeoutMs: 400 },
     });
     const t0 = Date.now();

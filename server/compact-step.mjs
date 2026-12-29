@@ -61,6 +61,38 @@ export function compactSpendFromLog(events) {
 }
 
 /**
+ * Positive, non-estimated context usage recorded in the runner log strictly after the matched manual
+ * `compacted` boundary (and in the same session, if tagged). Returns the latest positive `contextTokens`
+ * or null when absent, unmeasured, or from another session.
+ */
+function postBoundaryUsageFromLog(events, { sessionId = null, boundarySeq = null } = {}) {
+  if (!Array.isArray(events) || !events.length) return null;
+  let c = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e?.type !== "compacted") continue;
+    if (e.trigger === "auto") continue;
+    if (Number.isSafeInteger(boundarySeq) && Number.isSafeInteger(e.seq) && e.seq !== boundarySeq) continue;
+    if (sessionId && typeof e.sessionId === "string" && e.sessionId && e.sessionId !== sessionId) continue;
+    c = i;
+    break;
+  }
+  if (c < 0) return null;
+  const bSid = (typeof events[c].sessionId === "string" && events[c].sessionId) || sessionId;
+  let found = null;
+  for (let i = c + 1; i < events.length; i++) {
+    const e = events[i];
+    if (e?.type === "session" && typeof e.sessionId === "string" && e.sessionId && bSid && e.sessionId !== bSid) break;
+    if (e?.type !== "usage") continue;
+    if (e.compacted === true || e.estimated === true) continue;
+    if (bSid && typeof e.sessionId === "string" && e.sessionId && e.sessionId !== bSid) continue;
+    const ctx = num(e.contextTokens);
+    if (ctx > 0) found = ctx;
+  }
+  return found;
+}
+
+/**
  * One Chat N3: extract the compacted summary text from the agent's runner-log events for the latest `/compact` turn.
  * Prefers an explicit `compacted.summary` field when present, else joins assistant `output` text emitted during that
  * `/compact` turn (after any prior turn_done). Returns null when the provider did not emit summary text.
@@ -113,7 +145,7 @@ export const COMPACT_PROVIDERS = Object.freeze(Object.fromEntries(
     .map(([id, { compact }]) => [id, { focus: compact.focus }]),
 ));
 
-function compactProvider(agent, registry) {
+function compactProvider(agent, registry = PROVIDERS) {
   const id = String(agent?.provider ?? "").toLowerCase();
   return (Object.hasOwn(registry, id) ? registry[id].compact : undefined)
     ?? Object.values(registry).find(p => p.compact?.aliases?.includes(id))?.compact;
@@ -182,14 +214,26 @@ export function createCompactor({
   }
 
   /** The agent's turn signals for this run. next(ms) -> signal | "tick". */
-  function watchAgent(id) {
+  function watchAgent(id, { startSessionId = null, runtimeCap = false, preDispatchSeq = null } = {}) {
     const signals = [];
     let wake = null;
     const off = runner.subscribeEvents((ev) => {
       if (ev?.agentId !== id) return;
       let s = null;
-      if (ev.kind === "timeline" && ev.type === "compacted") s = "compacted";
-      else if (ev.kind === "timeline" && ev.type === "compacting" && ev.active === false && (ev.result === "failed" || ev.result === "cancelled")) s = "compact-failed";
+      if (ev.kind === "timeline" && ev.type === "compacted") {
+        // H2: never score concurrent auto-compaction, foreign sessions, or events predating our dispatch.
+        if (ev.trigger === "auto") return;
+        if (runtimeCap && ev.trigger !== "manual") return;
+        if (startSessionId && typeof ev.sessionId === "string" && ev.sessionId && ev.sessionId !== startSessionId) return;
+        if (Number.isSafeInteger(preDispatchSeq) && Number.isSafeInteger(ev.seq) && ev.seq <= preDispatchSeq) return;
+        s = { type: "compacted", seq: Number.isSafeInteger(ev.seq) ? ev.seq : null, sessionId: typeof ev.sessionId === "string" && ev.sessionId ? ev.sessionId : null };
+      } else if (ev.kind === "timeline" && ev.type === "compacting" && ev.active === false && (ev.result === "failed" || ev.result === "cancelled")) {
+        if (ev.trigger === "auto") return;
+        if (runtimeCap && ev.trigger !== "manual") return;
+        if (startSessionId && typeof ev.sessionId === "string" && ev.sessionId && ev.sessionId !== startSessionId) return;
+        if (Number.isSafeInteger(preDispatchSeq) && Number.isSafeInteger(ev.seq) && ev.seq <= preDispatchSeq) return;
+        s = "compact-failed";
+      }
       else if (ev.kind === "turn_started") s = "started";
       else if (ev.kind === "turn_ended") s = ev.outcome?.kind === "failed" || ev.outcome?.kind === "cancelled" ? "failed" : "ended";
       if (!s) return;
@@ -210,11 +254,12 @@ export function createCompactor({
   }
 
   /**
-   * Waits for the /compact's outcome: compacted | no-boundary | ended-before-start | turn-failed | turn-timeout | queue-timeout, or
-   * { stop: "hard-cap", raw } once the turn has started and the fresh raw meter reaches hardCap (polled every idlePollMs; a running
-   * turn can grow it; K2c: the reading that tripped it is reported, so the caller's forced handoff is not held behind the compaction).
+   * Waits for the /compact's outcome: { status: "compacted", seq, sessionId } | no-boundary | ended-before-start |
+   * compact-failed | turn-failed | turn-timeout | queue-timeout, or { stop: "hard-cap", raw } once the turn has started
+   * and the fresh raw meter reaches hardCap (polled every idlePollMs; a running turn can grow it; K2c: the reading that
+   * tripped it is reported, so the caller's forced handoff is not held behind the compaction).
    */
-  async function awaitCompact(w, queued, id, hardCap) {
+  async function awaitCompact(w, queued, id, hardCap, { runtimeCap = false } = {}) {
     let started = !queued; // a direct delivery opened a turn at send time
     let sawStarted = false; // avoids treating a direct delivery's own turn_started as a foreign turn
     let deadline = Date.now() + (started ? timeoutMs : queueTimeoutMs);
@@ -225,7 +270,12 @@ export function createCompactor({
       const left = deadline - Date.now();
       if (left <= 0) return sawNoBoundary ? "no-boundary" : started ? "turn-timeout" : "queue-timeout";
       const s = await w.next(started && poll ? Math.min(left, idlePollMs) : left);
-      if (s === "compacted") return "compacted";
+      if (s && typeof s === "object" && s.type === "compacted") {
+        // H2: ignore boundaries that arrived before our queued manual /compact turn started, or on a foreign turn for runtimeCap.
+        if (!started) continue;
+        if (runtimeCap && foreignTurn) continue;
+        return { status: "compacted", seq: s.seq, sessionId: s.sessionId };
+      }
       if (s === "cancelled") return "turn-failed";
       if (s === "tick") {
         if (started && poll) {
@@ -260,30 +310,53 @@ export function createCompactor({
     }
   }
 
-  async function usedNow(id, before) {
+  async function usedNow(id, before, { startSessionId = null, runtimeCap = false, boundarySeq = null } = {}) {
     const t0 = Date.now();
     let used = before;
+    let freshSample = false;
+    let sessionChanged = false;
     for (;;) {
       const fresh = (await runner.fetchAgent(id).catch(() => null))?.agent;
-      if (fresh) used = leadUsedTokens(fresh);
-      if (used < before || Date.now() - t0 >= settleMs) return used;
+      if (fresh) {
+        if (startSessionId && typeof fresh.sessionId === "string" && fresh.sessionId && fresh.sessionId !== startSessionId) {
+          sessionChanged = true;
+        } else {
+          const u = leadUsedTokens(fresh);
+          const seqFresh = !Number.isSafeInteger(boundarySeq) || !Number.isSafeInteger(fresh.lastSeq) || fresh.lastSeq > boundarySeq;
+          if (!runtimeCap) {
+            used = u;
+            if (used < before) return { after: used, freshSample: true, sessionChanged: false };
+          } else if (u > 0 && seqFresh) {
+            used = u;
+            freshSample = true;
+            if (used < before) return { after: used, freshSample: true, sessionChanged: false };
+          }
+        }
+      }
+      if (Date.now() - t0 >= settleMs) return { after: freshSample || !runtimeCap ? used : null, freshSample, sessionChanged };
       await new Promise((r) => setTimeout(r, 100));
     }
   }
 
   /** The /compact turn's spend + summary off the log; waits up to settleMs for its turn_done to land (compacted fires just before it). */
-  async function spendOf(id) {
+  async function spendOf(id, { startSessionId = null, boundarySeq = null, runtimeCap = false } = {}) {
     const t0 = Date.now();
     for (;;) {
       let r = null;
       let summary = null;
+      let postUsage = null;
       try {
         const events = await readEvents(id);
         r = compactSpendFromLog(events);
         summary = compactSummaryFromLog(events);
+        if (runtimeCap) postUsage = postBoundaryUsageFromLog(events, { sessionId: startSessionId, boundarySeq });
       } catch { /* unreadable log: no spend figure */ }
-      if (r?.costUsd !== undefined || Date.now() - t0 >= settleMs) {
-        return r ? { ...r, ...(summary ? { summary } : {}) } : (summary ? { summary } : null);
+      const ready = runtimeCap
+        ? (postUsage !== null && (r?.costUsd !== undefined || r !== null))
+        : (r?.costUsd !== undefined);
+      if (ready || Date.now() - t0 >= settleMs) {
+        const base = r ? { ...r, ...(summary ? { summary } : {}) } : (summary ? { summary } : null);
+        return runtimeCap ? { ...(base ?? {}), postUsage } : base;
       }
       await new Promise((res) => setTimeout(res, 50));
     }
@@ -313,11 +386,26 @@ export function createCompactor({
     if (!armed && (labels[COMPACTED_AT_LABEL] || tried.has(id))) return { outcome: "skipped", reason: "already-compacted" };
     if (busyForCompact(agent)) return { outcome: "skipped", reason: "busy" };
     // C1: the snapshot that triggered this can be stale (the turn a wake started is already running): the runner decides.
+    const runtimeCap = compactProvider(agent)?.runtime === true;
     const now = await freshAgent(id);
     if (now?.compactSupported === false) return { outcome: "skipped", reason: "no-compact" };
+    if (runtimeCap) {
+      // H1: require positive capability on the fresh session snapshot (fails closed on changed session or unknown legacy).
+      const freshOk = now
+        ? (now.compactSupported === true && (!now.provider || canCompact(now)))
+        : (typeof runner.fetchAgent !== "function" && agent.compactSupported === true);
+      if (!freshOk) return { outcome: "skipped", reason: "no-compact" };
+    }
     if (now && busyForCompact(now)) return { outcome: "skipped", reason: "busy" };
 
-    const before = leadUsedTokens(agent);
+    const startSessionId = (typeof now?.sessionId === "string" && now.sessionId)
+      || (typeof agent.sessionId === "string" && agent.sessionId)
+      || null;
+    const preDispatchSeq = Number.isSafeInteger(now?.lastSeq)
+      ? now.lastSeq
+      : (Number.isSafeInteger(agent?.lastSeq) ? agent.lastSeq : null);
+    const freshBefore = now ? leadUsedTokens(now) : 0;
+    const before = freshBefore > 0 ? freshBefore : leadUsedTokens(agent);
     tried.add(id);
     const startedAt = Date.now();
     let attempts = 0;
@@ -397,7 +485,7 @@ export function createCompactor({
       return finish("failed", { reason, ...extra, ...(rolledBack ? { uncounted: true, rollback } : {}) });
     };
 
-    const w = watchAgent(id);
+    const w = watchAgent(id, { startSessionId, runtimeCap, preDispatchSeq });
     let got;
     try {
       attempts = 1;
@@ -407,7 +495,7 @@ export function createCompactor({
       } catch {
         return await failNotCounted("send");
       }
-      got = await awaitCompact(w, sent?.queued === true, id, hardCap);
+      got = await awaitCompact(w, sent?.queued === true, id, hardCap, { runtimeCap });
     } finally {
       w.off();
     }
@@ -415,10 +503,24 @@ export function createCompactor({
     if (got?.stop === "hard-cap") return finish("failed", { reason: "hard-cap", rawUsed: got.raw });
     if (got === "turn-timeout") return finish("timeout", { reason: "turn" });
     if (got === "queue-timeout") return finish("timeout", { reason: "queue" });
-    if (got !== "compacted") return await failNotCounted(got);
-    const after = await usedNow(id, before);
-    const spend = await spendOf(id);
+    if (got?.status !== "compacted") return await failNotCounted(got);
+    const boundarySeq = got.seq ?? null;
+    const boundarySessionId = got.sessionId ?? startSessionId;
+    const meter = await usedNow(id, before, { startSessionId: boundarySessionId, runtimeCap, boundarySeq });
+    const after = meter.after;
+    const spend = await spendOf(id, { startSessionId: boundarySessionId, boundarySeq, runtimeCap });
     const costUsd = spend?.costUsd, tokens = spend ? spend.tokens : undefined;
+    if (runtimeCap) {
+      // H3: require a positive fresh usage sample in the same session and strictly after the boundary,
+      // plus a measured drop from the pre-dispatch baseline; unmeasured/missing/stale meter cannot pass.
+      const measuredAfter = Number.isFinite(after) && after > 0 ? after : null;
+      const postLogOk = Number.isFinite(spend?.postUsage) && spend.postUsage > 0 && spend.postUsage < before;
+      if (meter.sessionChanged || !meter.freshSample || !postLogOk || !(before > 0) || measuredAfter === null || measuredAfter >= before) {
+        return await failNotCounted("unmeasured", { after: measuredAfter ?? before, costUsd, tokens });
+      }
+      if (Number.isFinite(cap) && measuredAfter >= cap) return finish("still-over", { after: measuredAfter, costUsd, tokens });
+      return finish("ok", { after: measuredAfter, costUsd, tokens, ...(spend?.summary ? { summary: spend.summary } : {}) });
+    }
     // idea-2912: a boundary with no measure whose meter did not drop is not a compaction (rn-e294498aae33: "Individual quota
     // reached" ended the /compact turn, the adapter synthesized `compacted` unmeasured, the meter stayed at 185,610).
     if (spend?.unmeasured === true && after >= before) return await failNotCounted("unmeasured", { after, costUsd, tokens });

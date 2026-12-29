@@ -734,8 +734,22 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let codexAgentSupportsCompact = false; // initialize agentInfo proves @agentclientprotocol/codex-acp >= 2.18.0
       let codexHasCompactCommand = false; // available_commands_update for this session includes { name: "compact" }
       let lastCompactSupported = false; // latest compactSupported published on session events (codex only)
+      const pendingCodexCommandsBySession = new Map(); // M1: sessionId -> hasCompact buffered before sessionId is bound
       let activeCompactionId = null; // correlated compactionId currently in_progress (codex)
-      const completedCompactionIds = new Set(); // terminal compactionIds already handled (ignore duplicates/replays)
+      const MAX_COMPLETED_COMPACTION_IDS = 128; // M3: bounded per-session replay retention
+      const completedCompactionIds = new Set(); // bounded FIFO of `${sessionId}:${compactionId}`
+      function rememberCompletedCompaction(sid, cid) {
+        if (!sid || !cid) return;
+        const key = `${sid}:${cid}`;
+        completedCompactionIds.delete(key);
+        completedCompactionIds.add(key);
+        while (completedCompactionIds.size > MAX_COMPLETED_COMPACTION_IDS) {
+          completedCompactionIds.delete(completedCompactionIds.values().next().value);
+        }
+      }
+      function hasCompletedCompaction(sid, cid) {
+        return Boolean(sid && cid && completedCompactionIds.has(`${sid}:${cid}`));
+      }
       let compactPostUsageSeen = false; // real post-compaction usage_update observed after compaction_update(completed)
       let compactFailedInTurn = false; // compaction_update(failed|cancelled) observed in the running turn
       function publishCompactSupport() {
@@ -743,7 +757,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const next = Boolean(codexAgentSupportsCompact && codexHasCompactCommand);
         if (next === lastCompactSupported) return;
         lastCompactSupported = next;
-        emit('session', { compactSupported: next });
+        emit('session', { compactSupported: next, ...(sessionId ? { compactSessionId: sessionId } : {}) });
       }
       const synthCompact = SYNTH_COMPACT_PROVIDERS.has(PROVIDER_ALIASES[provider] ?? provider);
       // idea-3850: after a synthesized /compact (same process or resumed across a park), agy can emit a cached pre-compaction
@@ -787,17 +801,29 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 publishEffortUpdate();
               }
               break;
-            case 'available_commands_update':
-              if (!codex || !sessionId || m.params?.sessionId !== sessionId) break;
-              if (Array.isArray(u.availableCommands)) {
-                codexHasCompactCommand = u.availableCommands.some((c) => c?.name === 'compact');
-                publishCompactSupport();
+            case 'available_commands_update': {
+              if (!codex || !Array.isArray(u.availableCommands)) break;
+              const updSid = typeof m.params?.sessionId === 'string' && m.params.sessionId ? m.params.sessionId : null;
+              if (!updSid) break;
+              const hasCompact = u.availableCommands.some((c) => c?.name === 'compact');
+              if (!sessionId) {
+                // M1: same-chunk setup response + command offer or reversed ordering before sessionId is bound.
+                if (pendingCodexCommandsBySession.size >= 8 && !pendingCodexCommandsBySession.has(updSid)) {
+                  pendingCodexCommandsBySession.delete(pendingCodexCommandsBySession.keys().next().value);
+                }
+                pendingCodexCommandsBySession.set(updSid, hasCompact);
+                break;
               }
+              if (updSid !== sessionId) break;
+              codexHasCompactCommand = hasCompact;
+              publishCompactSupport();
               break;
+            }
             case 'compaction_update': {
               if (!codex || !sessionId || m.params?.sessionId !== sessionId) break;
               const cid = typeof u.compactionId === 'string' && u.compactionId.trim() ? u.compactionId.trim() : null;
-              if (!cid || completedCompactionIds.has(cid)) break;
+              if (!cid || hasCompletedCompaction(sessionId, cid)) break;
+              const trigger = compacting ? 'manual' : 'auto';
               if (u.status === 'in_progress') {
                 if (!promptInFlight || cancelling || stopped || activeCompactionId !== null) break;
                 activeCompactionId = cid;
@@ -805,32 +831,32 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 compactReArmed = false;
                 if (!compacting) compactSeen = false;
                 compactHeld = null;
-                emit('compacting', { active: true });
+                emit('compacting', { active: true, trigger, sessionId });
               } else if (u.status === 'completed') {
                 if (!promptInFlight || activeCompactionId === null || cid !== activeCompactionId || compactSeen) break;
-                completedCompactionIds.add(cid);
+                rememberCompletedCompaction(sessionId, cid);
                 activeCompactionId = null;
                 compactStarted = false;
                 compactHeld = null;
                 if (cancelling || stopped) {
-                  emit('compacting', { active: false, result: 'cancelled' });
+                  emit('compacting', { active: false, result: 'cancelled', trigger, sessionId });
                   break;
                 }
                 compactSeen = true;
                 compactReArmed = true;
                 compactPostUsageSeen = false;
                 if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
-                emit('compacting', { active: false });
-                emit('compacted', { before: ctxNow || undefined, trigger: compacting ? 'manual' : 'auto', unmeasured: true });
+                emit('compacting', { active: false, trigger, sessionId });
+                emit('compacted', { before: ctxNow || undefined, trigger, unmeasured: true, sessionId });
               } else if (u.status === 'failed' || u.status === 'cancelled') {
                 if (activeCompactionId === null || cid !== activeCompactionId) break;
-                completedCompactionIds.add(cid);
+                rememberCompletedCompaction(sessionId, cid);
                 activeCompactionId = null;
                 compactStarted = false;
                 compactHeld = null;
                 compactFailedInTurn = true;
                 // Never log raw provider error text (u.error): emit bounded status enum only.
-                emit('compacting', { active: false, result: u.status });
+                emit('compacting', { active: false, result: u.status, trigger, sessionId });
               }
               break;
             }
@@ -864,12 +890,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               break;
             }
             case 'usage_update': {
-              if (codex && ((compacting && (!sessionId || m.params?.sessionId !== sessionId)) || (m.params?.sessionId !== undefined && (!sessionId || m.params.sessionId !== sessionId)))) break;
+              const codexInCompact = codex && (activeCompactionId !== null || compacting);
+              if (codex && ((codexInCompact && (!sessionId || m.params?.sessionId !== sessionId)) || (m.params?.sessionId !== undefined && (!sessionId || m.params.sessionId !== sessionId)))) break;
               // K2b: during a /compact turn the reading is the summarizer call (agy: above the pre-compact size), never the new context.
-              // For Codex, once compaction_update(completed) has been observed (compactSeen === true), a subsequent usage_update
+              // M2: for Codex, also hold/discard summarizer usage while an auto-compaction is in_progress (activeCompactionId !== null).
+              // Once manual compaction_update(completed) has been observed (compactSeen === true), a subsequent usage_update
               // for this session is the real post-compaction context reading.
               let heldUsage = false;
-              if (Number.isFinite(u.used) && compacting && !(codex && compactSeen)) { compactHeld = u; heldUsage = true; }
+              const holdCodexSummarizer = codex && (activeCompactionId !== null || (compacting && !compactSeen));
+              if (Number.isFinite(u.used) && (holdCodexSummarizer || (!codex && compacting))) { compactHeld = u; heldUsage = true; }
               else if (Number.isFinite(u.used) && postCompact && !turnHasModelOutput) {
                 if (postCompactHeld) {
                   // Second usage_update in the same post-compact turn (stale pre-call reading followed by real LLM-call reading
@@ -891,11 +920,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   if (u.used > 0) {
                     compactPostUsageSeen = true;
                     ctxNow = u.used;
-                    emit('usage', { contextTokens: u.used, contextMax: u.size });
+                    emit('usage', { contextTokens: u.used, contextMax: u.size, sessionId });
                   }
                 } else {
                   ctxNow = u.used;
-                  emit('usage', { contextTokens: u.used, contextMax: u.size });
+                  emit('usage', { contextTokens: u.used, contextMax: u.size, ...(codex && sessionId ? { sessionId } : {}) });
                 }
               }
               // some agents report a cumulative session cost here; it beats our price-table estimate
@@ -1269,6 +1298,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (grok && isExplicitLead && registryRow(`${GROK_SUB_PREFIX}${grokBuildModelId(activeModel)}`)?.status !== 'active') {
           throw new Error('Grok Lead requires an active Grok subscription model');
         }
+        if (codex && sessionId && pendingCodexCommandsBySession.has(sessionId)) {
+          codexHasCompactCommand = pendingCodexCommandsBySession.get(sessionId);
+        }
+        pendingCodexCommandsBySession.clear();
         sessionReady = true;
         lastOfferedEfforts = offeredEfforts();
         lastCompactSupported = codex ? Boolean(codexAgentSupportsCompact && codexHasCompactCommand) : false;
@@ -1392,14 +1425,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             r = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text: text2 }] });
           }
           const cancelledByRefusal = r?.stopReason === 'cancelled' && !cancelling && !stopped && turnRefusal ? turnRefusal.cmd : null;
+          const wasManualCompact = compacting;
           compacting = false;
           if (codex && activeCompactionId !== null) {
-            completedCompactionIds.add(activeCompactionId);
+            rememberCompletedCompaction(sessionId, activeCompactionId);
             activeCompactionId = null;
             compactStarted = false;
             compactHeld = null;
             compactFailedInTurn = true;
-            emit('compacting', { active: false, result: (cancelling || stopped || r?.stopReason === 'cancelled') ? 'cancelled' : 'failed' });
+            emit('compacting', { active: false, result: (cancelling || stopped || r?.stopReason === 'cancelled') ? 'cancelled' : 'failed', trigger: wasManualCompact ? 'manual' : 'auto', ...(sessionId ? { sessionId } : {}) });
           }
           if (pool && (cancelling || stopped || r?.stopReason === 'cancelled')) {
             interruptMeter();
@@ -1448,7 +1482,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             postCompactHeld = null;
             if (compactPrompt) compactStarted = false;
             else if (!compactSeen && !compactStarted) compactReArmed = false;
-            if (codex && (compactPrompt || compactFailedInTurn)) {
+            if (codex && compactPrompt) {
               // Failed, cancelled, or non-compacted Codex /compact: discard any held summarizer usage and never emit
               // summarizer PromptResponse.usage as the session context meter.
               compactHeld = null;
@@ -1502,14 +1536,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           emit('turn_done', done);
         } catch (e) {
           interruptMeter();
+          const wasManualCompact = compacting;
           compacting = false;
           compactStarted = false;
           compactHeld = null;
           compactPostUsageSeen = false;
           if (codex && activeCompactionId !== null) {
-            completedCompactionIds.add(activeCompactionId);
+            rememberCompletedCompaction(sessionId, activeCompactionId);
             activeCompactionId = null;
-            emit('compacting', { active: false, result: (cancelling || stopped) ? 'cancelled' : 'failed' });
+            emit('compacting', { active: false, result: (cancelling || stopped) ? 'cancelled' : 'failed', trigger: wasManualCompact ? 'manual' : 'auto', ...(sessionId ? { sessionId } : {}) });
           }
           postCompactHeld = null;
           if (sentSystem && !pendingSystem) { pendingSystem = sentSystem; if (sentPrimer) primerPending = true; }

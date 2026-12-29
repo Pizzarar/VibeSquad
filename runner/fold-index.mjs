@@ -158,10 +158,15 @@ export function foldEvent(st, e) {
     Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
   }
   else if (e.type === 'session') {
-    if (e.sessionId) st.sessionId = e.sessionId;
+    if (e.sessionId) {
+      st.sessionId = e.sessionId;
+      // Replacement/new session resets session-scoped compactSupported unless explicitly set on this event.
+      st.compactSupported = typeof e.compactSupported === 'boolean' ? e.compactSupported : undefined;
+    } else if (typeof e.compactSupported === 'boolean') {
+      if (!e.compactSessionId || e.compactSessionId === st.sessionId) st.compactSupported = e.compactSupported;
+    }
     if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: Array.isArray(e.models) ? e.models : [] };
     if (Array.isArray(e.efforts)) st.offered = { ...(st.offered ?? { modes: [], models: [] }), efforts: e.efforts };
-    if (typeof e.compactSupported === 'boolean') st.compactSupported = e.compactSupported;
   }
   else if (e.type === 'archive') { st.archivedAt = e.ts; st.archived = true; }
   else if (e.type === 'unarchive') { st.archivedAt = null; st.archived = false; }
