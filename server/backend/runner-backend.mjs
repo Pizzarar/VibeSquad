@@ -2509,11 +2509,11 @@ export class RunnerBackend {
    * matches), in the same step as the
    * write. Resolves { applied }. A runner without the route answers 404 and nothing is written.
    */
-  async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
+  async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed, returnReplaced } = {}) {
     const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, {
-      labels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}),
+      labels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}), ...(returnReplaced === true ? { returnReplaced: true } : {}),
     });
-    return { applied: r?.applied === true };
+    return { applied: r?.applied === true, ...(r?.replaced && typeof r.replaced === "object" ? { replaced: r.replaced } : {}) };
   }
 
   /** opts.caller: an agent caller may not set protected keys (role/lane/team/ord/profile, digestFor, vs.parent, ...): 403 before any request. */

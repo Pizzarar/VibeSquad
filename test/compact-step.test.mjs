@@ -1746,5 +1746,25 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
       assert.equal(res.uncounted, undefined);
       assert.equal(res.attemptPin, undefined);
     }
+
+    // 9. H3: exact tagged pre-delivery drop appearing AFTER a replacement session event in durable log is still reconciled on valid-ack path before timeout!
+    {
+      const a = { ...K("rn-codex-h3-drop-after-session"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8, labels: { role: "lead", team: "t1", lane: "l1" } };
+      const s = scripted(a, {
+        // No SSE event emitted (simulating missed SSE); only durable log has replacement session followed by exact tagged pre-delivery drop.
+        onSend: () => ({ ok: true, queued: true, ahead: 1, inputSeq: 9 }),
+        fresh: () => ({ status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8, labels: { ...a.labels } }),
+        events: () => [
+          ev("input", { seq: 9, text: "/compact", compactManaged: true }),
+          ev("session", { seq: 10, sessionId: "S2" }),
+          ev("compacting", { seq: 11, active: false, result: "cancelled", trigger: "manual", preDelivery: true, reason: "session-changed", compactInputSeq: 9 }),
+        ],
+        opts: { timeoutMs: 80, queueTimeoutMs: 80 },
+      });
+      const res = await s.c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+      assert.deepEqual(res, { outcome: "skipped", reason: "no-compact", labelOwnership: "rolled-back" });
+      assert.equal(a.labels["vs.compact-stage"], "");
+      assert.equal(a.labels[COMPACT_ATTEMPT_ID_LABEL], "");
+    }
   }
 });

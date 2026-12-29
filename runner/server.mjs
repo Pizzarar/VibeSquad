@@ -22,7 +22,7 @@ import { admitPilotInput, liveReplyLead } from '../server/owner-replies.mjs';
 import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { RUNNER_ENTRY, readDiskFilesBatch, runnerImportClosure } from '../server/runner-closure.mjs';
-import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
+import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent, validateCompactGuard } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
 import { SEAT_PROMPT_FIELD, SEAT_SECURITY, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
 import { isTextOnlyAgent } from './adapters/claude.mjs';
@@ -445,17 +445,15 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const serverPing = !isAgent && b.serverPing === true;
         let activeTurnBehavior = b.activeTurnBehavior;
         if (isAgent && activeTurnBehavior === 'interrupt' && !agentMay(caller, 'cancel', target)) activeTurnBehavior = 'steer';
-        const compactGuard = !isAgent && !b.steerOnly && b.compactGuard && typeof b.compactGuard === 'object' && !Array.isArray(b.compactGuard)
-          ? {
-              ...(b.compactGuard.requireIdle === true ? { requireIdle: true } : {}),
-              ...(b.compactGuard.requireCompactSupported === true ? { requireCompactSupported: true } : {}),
-              ...(typeof b.compactGuard.expectedSessionId === 'string' && b.compactGuard.expectedSessionId ? { expectedSessionId: b.compactGuard.expectedSessionId } : {}),
-              ...(typeof b.compactGuard.expectedRole === 'string' ? { expectedRole: b.compactGuard.expectedRole } : {}),
-              ...(typeof b.compactGuard.expectedTeam === 'string' ? { expectedTeam: b.compactGuard.expectedTeam } : {}),
-              ...(typeof b.compactGuard.expectedLane === 'string' ? { expectedLane: b.compactGuard.expectedLane } : {}),
-              ...(typeof b.compactGuard.expectedArchived === 'boolean' ? { expectedArchived: b.compactGuard.expectedArchived } : {}),
-            }
-          : null;
+        // M2: reject malformed or unauthorized explicitly supplied compactGuard before dispatch; preserve unguarded ordinary sends.
+        let compactGuard = null;
+        if (Object.hasOwn(b, 'compactGuard') && b.compactGuard !== undefined) {
+          if (isAgent) return forbid(res, 'compactGuard is server-only');
+          if (b.steerOnly === true) return json(res, 400, { error: 'compactGuard cannot be combined with steerOnly' });
+          const checked = validateCompactGuard(b.compactGuard);
+          if (!checked.ok) return json(res, 400, { error: checked.error });
+          compactGuard = checked.guard;
+        }
         // steerOnly (idea-169): join the open turn or drop ({ delivered: false, reason }); never starts a turn. Any caller may ask: it is strictly weaker.
         const send = pilotReceipt => runner.send(id, b.text, { images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
           ...(pilotReceipt ? { pilotReceipt } : {}), ...(b.steerOnly === true ? { steerOnly: true } : {}),
@@ -523,7 +521,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (isAgent) return forbid(res, 'labels-if is admin only');
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
         const b = await readBody(req);
-        return json(res, 200, { ok: true, ...runner.updateLabelsIf(id, { labels: b?.labels, ifLabels: b?.ifLabels, ifArchived: b?.ifArchived, ifClosed: b?.ifClosed }) });
+        return json(res, 200, { ok: true, ...runner.updateLabelsIf(id, { labels: b?.labels, ifLabels: b?.ifLabels, ifArchived: b?.ifArchived, ifClosed: b?.ifClosed, ...(b?.returnReplaced === true ? { returnReplaced: true } : {}) }) });
       }
       if (parts[2] === 'config' && req.method === 'POST') {
         const b = await readBody(req);

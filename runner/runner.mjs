@@ -46,6 +46,77 @@ export function isClientMsgId(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 64 && !/[^\w-]/.test(value);
 }
 
+const COMPACT_GUARD_KEYS = new Set([
+  'requireIdle',
+  'requireCompactSupported',
+  'expectedSessionId',
+  'expectedRole',
+  'expectedTeam',
+  'expectedLane',
+  'expectedArchived',
+]);
+
+/**
+ * M2: strictly validate an explicitly supplied compactGuard before dispatch.
+ * Accepts string | null for expectedRole/expectedTeam/expectedLane (null or "" explicitly means expected absence).
+ * When requireCompactSupported === true, requires non-empty expectedSessionId and explicit expectedRole/expectedTeam/expectedLane/expectedArchived.
+ */
+export function validateCompactGuard(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'compactGuard must be a plain object' };
+  }
+  const keys = Object.keys(raw);
+  if (!keys.length) return { ok: false, error: 'compactGuard must not be empty' };
+  for (const k of keys) {
+    if (!COMPACT_GUARD_KEYS.has(k)) return { ok: false, error: `compactGuard has unknown field: ${k}` };
+  }
+  if (raw.requireIdle !== undefined && typeof raw.requireIdle !== 'boolean') {
+    return { ok: false, error: 'compactGuard.requireIdle must be a boolean' };
+  }
+  if (raw.requireCompactSupported !== undefined && typeof raw.requireCompactSupported !== 'boolean') {
+    return { ok: false, error: 'compactGuard.requireCompactSupported must be a boolean' };
+  }
+  if (raw.expectedSessionId !== undefined && (typeof raw.expectedSessionId !== 'string' || !raw.expectedSessionId.trim())) {
+    return { ok: false, error: 'compactGuard.expectedSessionId must be a non-empty string' };
+  }
+  for (const k of ['expectedRole', 'expectedTeam', 'expectedLane']) {
+    if (raw[k] !== undefined && raw[k] !== null && typeof raw[k] !== 'string') {
+      return { ok: false, error: `compactGuard.${k} must be a string or null` };
+    }
+  }
+  if (raw.expectedArchived !== undefined && typeof raw.expectedArchived !== 'boolean') {
+    return { ok: false, error: 'compactGuard.expectedArchived must be a boolean' };
+  }
+  const managed = raw.requireCompactSupported === true;
+  if (managed) {
+    if (typeof raw.expectedSessionId !== 'string' || !raw.expectedSessionId.trim()) {
+      return { ok: false, error: 'compactGuard requires non-empty expectedSessionId' };
+    }
+    if (!Object.hasOwn(raw, 'expectedRole') || raw.expectedRole === undefined) {
+      return { ok: false, error: 'compactGuard requires explicit expectedRole (string or null)' };
+    }
+    if (!Object.hasOwn(raw, 'expectedTeam') || raw.expectedTeam === undefined) {
+      return { ok: false, error: 'compactGuard requires explicit expectedTeam (string or null)' };
+    }
+    if (!Object.hasOwn(raw, 'expectedLane') || raw.expectedLane === undefined) {
+      return { ok: false, error: 'compactGuard requires explicit expectedLane (string or null)' };
+    }
+    if (typeof raw.expectedArchived !== 'boolean') {
+      return { ok: false, error: 'compactGuard requires boolean expectedArchived' };
+    }
+  }
+  const guard = {
+    ...(raw.requireIdle === true ? { requireIdle: true } : {}),
+    ...(raw.requireCompactSupported === true ? { requireCompactSupported: true } : {}),
+    ...(typeof raw.expectedSessionId === 'string' && raw.expectedSessionId.trim() ? { expectedSessionId: raw.expectedSessionId.trim() } : {}),
+    ...(Object.hasOwn(raw, 'expectedRole') && raw.expectedRole !== undefined ? { expectedRole: raw.expectedRole === null ? '' : raw.expectedRole } : {}),
+    ...(Object.hasOwn(raw, 'expectedTeam') && raw.expectedTeam !== undefined ? { expectedTeam: raw.expectedTeam === null ? '' : raw.expectedTeam } : {}),
+    ...(Object.hasOwn(raw, 'expectedLane') && raw.expectedLane !== undefined ? { expectedLane: raw.expectedLane === null ? '' : raw.expectedLane } : {}),
+    ...(typeof raw.expectedArchived === 'boolean' ? { expectedArchived: raw.expectedArchived } : {}),
+  };
+  return { ok: true, guard };
+}
+
 // Child/provider noise that is not turn progress: it must not refresh `lastEvent` or clear `quiet` (only assistant
 // output, tool activity, status and the like count as a turn still making progress).
 const NON_PROGRESS_EVENTS = new Set(['stderr', 'raw', 'limit', 'steer_dropped']);
@@ -3347,9 +3418,12 @@ export class Runner {
     // Persist the validated retry key so clients reconcile by exact identity even across restarts/chip rewrites.
     if (isClientMsgId(opts.clientMsgId)) provenance.clientMsgId = opts.clientMsgId;
     if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, provenance);
-    // H1: runner-side synchronous admission precondition for managed /compact sends (idle, exact sessionId, capability).
-    if (opts.compactGuard) {
-      const deny = this._checkCompactGuard(id, opts.compactGuard);
+    // H1 + M2: validate explicitly supplied compactGuard and enforce runner-side synchronous admission preconditions.
+    if (Object.hasOwn(opts, 'compactGuard') && opts.compactGuard !== undefined) {
+      const checked = validateCompactGuard(opts.compactGuard);
+      if (!checked.ok) throw new Error(checked.error);
+      opts = { ...opts, compactGuard: checked.guard };
+      const deny = this._checkCompactGuard(id, checked.guard);
       if (deny) return { queued: false, rejected: true, reason: deny.reason };
     }
     // Persist the receipt in the very same event as the accepted input.
@@ -3698,7 +3772,7 @@ export class Runner {
    * state at write time (status exited/lost with no resumable session: what the server lists as closed and isRetiredAgent
    * counts retired), so a queued or lost agent that came back since the listing is never treated as retired.
    */
-  updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
+  updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed, returnReplaced } = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const isMap = (v) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length > 0;
     if (!isMap(labels)) throw new Error('labels required');
@@ -3714,8 +3788,13 @@ export class Runner {
     for (const [k, allowed] of Object.entries(ifLabels)) {
       if (!allowed.map(String).includes(String(cur[k] ?? '').trim())) return { applied: false };
     }
+    // L1: when requested, atomically capture exact raw stored values (including whitespace; absent -> "") before appending the patch.
+    const prevLabels = fold?.meta?.labels && typeof fold.meta.labels === 'object' ? fold.meta.labels : {};
+    const replaced = returnReplaced === true
+      ? Object.fromEntries(Object.keys(labels).map((k) => [k, prevLabels[k] === undefined || prevLabels[k] === null ? '' : String(prevLabels[k])]))
+      : undefined;
     this.store.append(id, 'meta', { patch: { labels: Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, String(v)])) } });
-    return { applied: true };
+    return replaced ? { applied: true, replaced } : { applied: true };
   }
 
   // Only metered models need an asynchronous usage fold. Keep ordinary runner

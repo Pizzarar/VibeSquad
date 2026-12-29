@@ -1661,14 +1661,14 @@ test("idea-4285 H1 (r2): runner-side compactGuard enforces idle/session/capabili
 
   // Wrong expectedSessionId refused synchronously before logging input.
   const beforeInputs = runner.timeline(id).filter((e) => e.type === "input").length;
-  const badSid = runner.send(id, "/compact", { serverPing: true, compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-stale" } });
+  const badSid = runner.send(id, "/compact", { serverPing: true, compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-stale", expectedRole: null, expectedTeam: null, expectedLane: null, expectedArchived: false } });
   assert.deepEqual(badSid, { queued: false, rejected: true, reason: "session-changed" });
   assert.equal(runner.timeline(id).filter((e) => e.type === "input").length, beforeInputs);
 
   // Busy turn refused synchronously before logging input.
   runner.send(id, "long turn");
   await settle(2);
-  const busyRes = runner.send(id, "/compact", { serverPing: true, compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-codex" } });
+  const busyRes = runner.send(id, "/compact", { serverPing: true, compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-codex", expectedRole: null, expectedTeam: null, expectedLane: null, expectedArchived: false } });
   assert.deepEqual(busyRes, { queued: false, rejected: true, reason: "busy" });
   assert.equal(runner.timeline(id).filter((e) => e.type === "input").length, beforeInputs + 1);
   holdResolve?.();
@@ -1678,7 +1678,7 @@ test("idea-4285 H1 (r2): runner-side compactGuard enforces idle/session/capabili
   upd(getChild(), { sessionUpdate: "available_commands_update", availableCommands: [] }, "S-codex");
   await settle(2);
   assert.equal(runner.status(id).compactSupported, false);
-  const noCapRes = runner.send(id, "/compact", { serverPing: true, compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-codex" } });
+  const noCapRes = runner.send(id, "/compact", { serverPing: true, compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-codex", expectedRole: null, expectedTeam: null, expectedLane: null, expectedArchived: false } });
   assert.deepEqual(noCapRes, { queued: false, rejected: true, reason: "no-compact" });
 
   // Re-offer compact, then simulate a queued compact job crossing session replacement in _deliverJob.
@@ -1923,7 +1923,7 @@ test("idea-4285 H1 (r4): guarded queued /compact rejected at delivery consumes e
     // Queue guarded /compact on idle target (queued behind family cap).
     const compactReceipt = runner.send(targetId, "/compact", {
       serverPing: true,
-      compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-target" },
+      compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-target", expectedRole: null, expectedTeam: null, expectedLane: null, expectedArchived: false },
     });
     assert.equal(compactReceipt.queued, true);
     assert.ok(Number.isSafeInteger(compactReceipt.inputSeq), "guarded receipt returns inputSeq");
@@ -1963,7 +1963,7 @@ test("idea-4285 H1 (r4): guarded queued /compact rejected at delivery consumes e
     assert.equal(runner.status(targetId).compactSupported, true);
     const retryReceipt = runner.send(targetId, "/compact", {
       serverPing: true,
-      compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-target" },
+      compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-target", expectedRole: null, expectedTeam: null, expectedLane: null, expectedArchived: false },
     });
     assert.equal(retryReceipt.rejected, undefined);
     await settle(6);
@@ -2134,7 +2134,7 @@ test("idea-4285 H2 (r5): actual HTTP -> RunnerBackend -> Runner revalidates role
     runner.updateMeta(plainId, { role: "lead", labels: { role: "lead" } });
     const rejAbsent = await backend.sendAgentPrompt(plainId, "/compact", {
       serverPing: true,
-      compactGuard: { requireIdle: true, requireCompactSupported: true, expectedRole: "", expectedTeam: "", expectedLane: "", expectedArchived: false },
+      compactGuard: { requireIdle: true, requireCompactSupported: true, expectedSessionId: "S-lead-h2", expectedRole: null, expectedTeam: null, expectedLane: null, expectedArchived: false },
     });
     assert.equal(rejAbsent.rejected, true);
     assert.equal(rejAbsent.reason, "role-changed");
@@ -2443,6 +2443,214 @@ test("idea-4285 M1+M3 (r7): real HTTP Buddy alias + squad fallback admitted/pinn
     assert.equal(after.labels["vs.compacted-at"] ?? "", "", "compacted-at restored to absence on pre-delivery drop");
     const dropEv = runner.timeline(buddyId).find((e) => e.type === "compacting" && e.preDelivery === true && e.reason === "no-compact");
     assert.ok(dropEv, "M1: durable distinct preDelivery: true event recorded in runner timeline");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("idea-4285 H1+H2+H3+M1+M2+L1 (r8): true HTTP loopback transaction permutations (lost stamp ack + whitespace L1, 4xx/5xx ambiguity, stale inputSeq, pre-delivery drop after replacement session, malformed compactGuard)", async () => {
+  const { home, runner, prompts } = makeCodexHarness([
+    // Turn 1: initial usage at 220k
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Turn 2: /compact admitted even though HTTP proxy rewrites response to 409 (H1)
+    (c, m) => {
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-409", status: "in_progress" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-409", status: "completed" }, "S-codex");
+      upd(c, { sessionUpdate: "usage_update", used: 42_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Turn 3: raise back to 220k for M1 stale inputSeq test
+    (c, m) => {
+      upd(c, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+    // Turn 4: /compact with stale inputSeq in HTTP response (M1 reconciles by clientMsgId)
+    (c, m) => {
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-stale-seq", status: "in_progress" }, "S-codex");
+      upd(c, { sessionUpdate: "compaction_update", compactionId: "cmp-stale-seq", status: "completed" }, "S-codex");
+      upd(c, { sessionUpdate: "usage_update", used: 41_000, size: 258_400 }, "S-codex");
+      c.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    },
+  ]);
+
+  const token = "test-tok-r8";
+  const server = createServer(runner, { token });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  writeDiscovery(home, { port, token });
+
+  let intercept = "none";
+  let onStampAfterApply = null;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (init?.method === "POST" && /\/labels-if$/.test(u)) {
+      if (intercept === "stamp-drop-before-apply") {
+        intercept = "none";
+        const err = new Error("socket closed before apply");
+        err.cause = { code: "UND_ERR_SOCKET" };
+        throw err;
+      }
+      const res = await fetch(url, init);
+      if (intercept === "stamp-drop-after-apply") {
+        intercept = "none";
+        if (onStampAfterApply) onStampAfterApply();
+        const err = new Error("socket closed after apply");
+        err.cause = { code: "UND_ERR_SOCKET" };
+        throw err;
+      }
+      return res;
+    }
+    if (init?.method === "POST" && /\/input$/.test(u)) {
+      const res = await fetch(url, init);
+      if (intercept === "input-409-after-admit") {
+        return new Response(JSON.stringify({ error: "proxy conflict" }), { status: 409, headers: { "content-type": "application/json" } });
+      }
+      if (intercept === "input-stale-seq") {
+        const data = await res.json();
+        data.inputSeq = 1; // <= preDispatchSeq
+        return new Response(JSON.stringify(data), { status: res.status, headers: { "content-type": "application/json" } });
+      }
+      return res;
+    }
+    return fetch(url, init);
+  };
+
+  const client = new RunnerClient({ home, env: {}, fetchImpl });
+  const backend = new RunnerBackend({ client });
+  const compactor = createCompactor({
+    runner: backend,
+    timeoutMs: 1200,
+    settleMs: 150,
+    idlePollMs: 20,
+    readEvents: (agentId) => runner.timeline(agentId),
+  });
+
+  try {
+    const id = runner.create({
+      provider: "codex",
+      cwd: ".",
+      model: "gpt-6.2-sol",
+      prompt: "t1",
+      systemPrompt: RULES,
+      meta: { role: "lead", team: "t1", lane: "l1", labels: { "vs.compact-count": "  1  " } },
+    });
+    await settle(6);
+
+    // 1. M2: malformed or incomplete explicitly supplied compactGuard is rejected with 400/403 before dispatch;
+    // ordinary unguarded sends preserve exact legacy receipts (no inputSeq).
+    for (const badGuard of [
+      "not-an-object",
+      [],
+      {},
+      { requireCompactSupported: true, expectedSessionId: "S-codex" },
+      { requireCompactSupported: true, expectedSessionId: "", expectedRole: "lead", expectedTeam: "t1", expectedLane: "l1", expectedArchived: false },
+      { requireCompactSupported: true, expectedSessionId: "S-codex", expectedRole: "lead", expectedTeam: "t1", expectedLane: "l1", expectedArchived: false, extraKey: true },
+    ]) {
+      const rBad = await fetch(`http://127.0.0.1:${port}/agents/${encodeURIComponent(id)}/input`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ text: "/compact", compactGuard: badGuard }),
+      });
+      assert.equal(rBad.status, 400, `malformed compactGuard must be 400: ${JSON.stringify(badGuard)}`);
+    }
+    const agentTok = runner.tokensById.get(id);
+    const rAgentGuard = await fetch(`http://127.0.0.1:${port}/agents/${encodeURIComponent(id)}/input`, {
+      method: "POST",
+      headers: { "x-vs-agent-id": id, "x-vs-agent-token": agentTok, "content-type": "application/json" },
+      body: JSON.stringify({ text: "/compact", compactGuard: { requireCompactSupported: true, expectedSessionId: "S-codex", expectedRole: "lead", expectedTeam: "t1", expectedLane: "l1", expectedArchived: false } }),
+    });
+    assert.equal(rAgentGuard.status, 403, "agent caller must not supply compactGuard");
+    assert.equal(prompts.filter((p) => p.includes("/compact")).length, 0, "rejected malformed guards dispatched zero /compact");
+
+    // 2. H2 + L1: lost stamp ack AFTER apply -> NEVER sends /compact, reconciles unique durable stamp, rolls back own stamp restoring exact raw whitespace "  1  "!
+    intercept = "stamp-drop-after-apply";
+    const snapStamp1 = (await backend.fetchAgent(id)).agent;
+    const resStamp1 = await compactor.run(snapStamp1, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" },
+    });
+    intercept = "none";
+    assert.equal(resStamp1.outcome, "failed");
+    assert.equal(resStamp1.reason, "label-write");
+    assert.equal(resStamp1.labelOwnership, "rolled-back", "H2: lost stamp ack after apply rolls back own stamp");
+    assert.equal(prompts.filter((p) => p.includes("/compact")).length, 0, "H2: lost stamp ack must NEVER send /compact");
+    const afterStamp1 = (await backend.fetchAgent(id)).agent;
+    assert.equal(afterStamp1.labels["vs.compact-count"], "  1  ", "L1: lost-ack recovery restores exact raw whitespace value");
+    assert.equal(afterStamp1.labels["vs.compact-stage"] ?? "", "", "H2: stage rolled back to absence");
+    assert.equal(afterStamp1.labels["vs.compact-attempt-id"] ?? "", "", "H2: unique attempt-id rolled back to absence");
+
+    // 3. H2: lost stamp ack AFTER apply when a newer writer overwrites before recovery -> labelOwnership: "lost", newer state untouched!
+    intercept = "stamp-drop-after-apply";
+    onStampAfterApply = () => {
+      runner.updateMeta(id, { labels: { "vs.compact-count": "99", "vs.compact-attempt-id": "newer-winner-id" } });
+    };
+    const snapStamp2 = (await backend.fetchAgent(id)).agent;
+    const resStamp2 = await compactor.run(snapStamp2, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" },
+    });
+    intercept = "none";
+    onStampAfterApply = null;
+    assert.equal(resStamp2.outcome, "failed");
+    assert.equal(resStamp2.reason, "label-write");
+    assert.equal(resStamp2.labelOwnership, "lost", "H2: overwritten lost stamp ack must report lost");
+    assert.equal(prompts.filter((p) => p.includes("/compact")).length, 0);
+    const afterStamp2 = (await backend.fetchAgent(id)).agent;
+    assert.equal(afterStamp2.labels["vs.compact-count"], "99", "H2: must never erase newer writer state");
+    assert.equal(afterStamp2.labels["vs.compact-attempt-id"], "newer-winner-id");
+
+    // 4. H2: lost stamp ack BEFORE apply (nothing landed) -> reconciles as labelOwnership: "none"!
+    intercept = "stamp-drop-before-apply";
+    const snapStamp3 = (await backend.fetchAgent(id)).agent;
+    const resStamp3 = await compactor.run(snapStamp3, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "100" },
+    });
+    intercept = "none";
+    assert.equal(resStamp3.outcome, "failed");
+    assert.equal(resStamp3.reason, "label-write");
+    assert.equal(resStamp3.labelOwnership, "none", "H2: unapplied stamp error reconciles to none");
+    assert.equal(prompts.filter((p) => p.includes("/compact")).length, 0);
+
+    // 5. H1: generic HTTP 409 after runner admission is treated as ambiguous (NOT rolled back), reconciles exact durable clientMsgId -> ok!
+    intercept = "input-409-after-admit";
+    const snap409 = (await backend.fetchAgent(id)).agent;
+    const res409 = await compactor.run(snap409, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "100" },
+    });
+    intercept = "none";
+    assert.equal(res409.outcome, "ok", "H1: 409 after admission reconciles durable input and settles ok");
+    assert.equal(res409.after, 42_000);
+    assert.equal(res409.labelOwnership, "owned");
+    assert.equal(prompts.filter((p) => p.includes("/compact")).length, 1);
+
+    // 6. M1: stale inputSeq (<= preDispatchSeq) in 2xx HTTP ack reconciles by durable clientMsgId -> ok!
+    runner.send(id, "raise again");
+    await settle(6);
+    intercept = "input-stale-seq";
+    const snapStale = (await backend.fetchAgent(id)).agent;
+    const resStale = await compactor.run(snapStale, {
+      focus: "keep",
+      cap: 150_000,
+      armed: true,
+      labels: { "vs.compact-stage": "150000", "vs.compact-count": "101" },
+    });
+    intercept = "none";
+    assert.equal(resStale.outcome, "ok", "M1: stale inputSeq ack reconciles by durable clientMsgId");
+    assert.equal(resStale.after, 41_000);
+    assert.equal(resStale.labelOwnership, "owned");
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
