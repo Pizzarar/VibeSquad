@@ -2743,3 +2743,55 @@ test("N1 watcher: only auto success resets an existing failure", async t => {
   assert.equal(a.labels["vs.compact-failures"], "");
   assert.equal(a.labels[COMPACT_OUTCOME_LABEL], "ok");
 });
+
+async function emitNativeOutcome(r, a, seq, outcome) {
+  const event = { kind: "timeline", agentId: a.id, seq, trigger: "auto", before: 260_000 };
+  r.emit(outcome === "failed"
+    ? { ...event, type: "compacting", active: false, result: "failed" }
+    : { ...event, type: "compacted", after: 255_000 });
+  await new Promise(resolve => setImmediate(resolve));
+}
+
+for (const oneChat of [false, true]) {
+  for (const outcome of ["failed", "still-over"]) {
+    test(`N1 H1: ${oneChat ? "One Chat" : "Classic"} repeated native ${outcome} preserves retry deadline`, async t => {
+      const { r, w } = setup("fail", { oneChat });
+      t.after(() => w.stop());
+      writeCurrentPacket();
+      const a = { ...lead(`rn-anchor-${oneChat}-${outcome}`), lastUsage: { contextWindowUsedTokens: 260_000 } };
+      r.agents.set(a.id, a);
+      const start = Date.now();
+      let now = start;
+      t.mock.method(Date, "now", () => now);
+      for (const minute of [0, 4, 9]) {
+        now = start + minute * 60_000;
+        await emitNativeOutcome(r, a, minute + 1, outcome);
+        assert.equal(a.labels["vs.compact-failures"], "1");
+        assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
+        assert.equal(compacts(r).length, 0);
+      }
+      assert.equal(a.labels[COMPACT_ATTEMPT_AT_LABEL], new Date(start).toISOString() + "|" + AUTO);
+      if (outcome === "still-over") assert.equal(a.labels[COMPACTED_AT], new Date(now).toISOString());
+      now = start + 10 * 60_000;
+      assert.equal((await w.evaluate({ ...a })).result.stage, oneChat ? "compact-exhausted" : "auto-250");
+      assert.equal(compacts(r).length, 1);
+      assert.equal(r.created.length, oneChat ? 0 : 1);
+      if (oneChat) assert.equal(a.labels["vs.compact-status"], "compact-exhausted");
+      else assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
+    });
+  }
+}
+
+test("N1 M1: native 250k failure cools despite an earlier 150k stage", async t => {
+  const { r, w } = setup();
+  t.after(() => w.stop());
+  const a = { ...lead("rn-earlier-stage"), lastUsage: { contextWindowUsedTokens: 260_000 } };
+  r.agents.set(a.id, a);
+  r.emit({ kind: "timeline", agentId: a.id, seq: 1, type: "compacted", trigger: "auto", before: 155_000, after: 140_000 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(a.labels[COMPACT_STAGE_LABEL], String(FLAG));
+  await emitNativeOutcome(r, a, 2, "failed");
+  assert.equal(compacts(r).length, 0);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
+  assert.equal(r.created.length, 0);
+});

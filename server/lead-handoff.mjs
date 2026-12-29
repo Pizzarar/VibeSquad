@@ -45,7 +45,7 @@ import { listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync } from "./backend/index.mjs";
 import { sharedSchedules } from "./schedules.mjs";
 import { reownWatchesAsync } from "./watch-sets.mjs";
-import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, autoCompactPending, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_FAILURES_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, autoCompactPending, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt, lifeCapMetric } from "./compact-crossing.mjs";
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
@@ -77,7 +77,6 @@ export const LEAD_COMPACT_LIFE_CAP = Infinity;
 export const HARD_CAP_COMPACT_WAIT_MS = 240_000;
 export { COMPACT_OUTCOME_LABEL };
 const COMPACT_STATUS_LABEL = "vs.compact-status";
-const COMPACT_FAILURES_LABEL = "vs.compact-failures";
 const COMPACT_RETRY_LIMIT = 1;
 
 // The lifetime count rolls back failed sends. Track consecutive failures
@@ -93,12 +92,13 @@ function compactFailures(labels, cap, flagTokens) {
 
 function nextCompactFailure(labels, cap, flagTokens, now) {
   const failures = compactFailures(labels, cap, flagTokens);
-  // Provider-native events can arrive during cooldown. They cannot spend
-  // the retry until the same interval as an explicit attempt has elapsed.
-  if (failures && now - latestCompactAttempt(labels, flagTokens).ms <= COMPACT_RETRY_COOLDOWN_MS) {
-    return String(failures);
-  }
-  return String(Math.min(COMPACT_RETRY_LIMIT + 1, failures + 1));
+  const attempt = latestCompactAttempt(labels, flagTokens);
+  // Native events inside cooldown neither spend the retry nor move its deadline.
+  const cooling = failures > 0 && now - attempt.ms < COMPACT_RETRY_COOLDOWN_MS;
+  return {
+    [COMPACT_FAILURES_LABEL]: String(cooling ? failures : Math.min(COMPACT_RETRY_LIMIT + 1, failures + 1)),
+    [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(new Date(cooling ? attempt.ms : now).toISOString(), cap),
+  };
 }
 
 function resetCompactFailures(labels) {
@@ -3919,7 +3919,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     const attempt = latestCompactAttempt(labels, flagTokens);
     const retryCoolingDownFor = (cap) =>
-      !(Number(labels[COMPACT_STAGE_LABEL]) > 0) && attempt.threshold === cap && attempt.ms > 0 && nowMs() - attempt.ms <= COMPACT_RETRY_COOLDOWN_MS;
+      attempt.threshold === cap && attempt.ms > 0 && nowMs() - attempt.ms < COMPACT_RETRY_COOLDOWN_MS;
 
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
@@ -3957,8 +3957,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (compactPending.has(lead.id) || autoCompactPending.has(lead.id)) {
           return { stage: "compact-deferred", triggered: false, usedTokens: used };
         }
-        const failureCount = nextCompactFailure(labels, plan.cap, flagTokens, nowMs());
-        const attemptIso = new Date(nowMs()).toISOString();
+        const started = nowMs();
+        const failureCount = nextCompactFailure(labels, plan.cap, flagTokens, started)[COMPACT_FAILURES_LABEL];
+        const attemptIso = new Date(started).toISOString();
         const attemptAt = formatCompactAttempt(attemptIso, plan.cap);
         const res = await deps
           .compactStep(lead, {
@@ -4316,8 +4317,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     if (failed) {
       const reason = error ? `auto-${String(error).replace(/\s+/g, "_").slice(0, 40)}` : "auto-failed";
       const patch = {
-        [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(new Date(nowMs()).toISOString(), cap),
-        [COMPACT_FAILURES_LABEL]: nextCompactFailure(labels, cap, flagTokens, nowMs()),
+        ...nextCompactFailure(labels, cap, flagTokens, nowMs()),
         [COMPACT_OUTCOME_LABEL]: "failed",
       };
       labels = { ...labels, ...patch };
@@ -4339,11 +4339,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const st = compactCrossing.state(lead, stages);
     const nextCount = st.count + 1;
     compactCrossing.record(lead.id, cap, nextCount);
-    const nowIso = new Date(nowMs()).toISOString();
+    const completed = nowMs();
+    const nowIso = new Date(completed).toISOString();
     const patch = {
       [COMPACTED_AT]: nowIso,
-      [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(nowIso, cap),
-      ...(outcome === "still-over" ? { [COMPACT_FAILURES_LABEL]: nextCompactFailure(labels, cap, flagTokens, nowMs()) } : resetCompactFailures(labels)),
+      ...(outcome === "still-over" ? nextCompactFailure(labels, cap, flagTokens, completed) : {
+        [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(nowIso, cap),
+        ...resetCompactFailures(labels),
+      }),
       [COMPACT_STAGE_LABEL]: String(cap),
       [COMPACT_COUNT_LABEL]: String(nextCount),
       [COMPACT_OUTCOME_LABEL]: outcome,
