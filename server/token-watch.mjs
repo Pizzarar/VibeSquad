@@ -311,7 +311,7 @@ export function startTokenWatcher({
 
   // source "roster": a startup / reconnect seed. Leads and Buddies evaluate it as before; workers only observe it (old usage, idea-162 P0).
   async function evaluate(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false, planRetry = false } = {}) {
-    if (planRetry) {
+    if (planRetry && !isRecheck) {
       const id = agent.id;
       agent = await readFreshAgent(id);
       if (stopped || !live.has(id)) return { role: "skip" };
@@ -364,7 +364,8 @@ export function startTokenWatcher({
         if (!cur) return;
         if (retry) { runEvaluate(cur, "agent", { planRetry }); return; }
         if (isLiveBuddy(cur) && !restarted.has(cur.id) && !cooldownTimers.has(cur.id) && !retryTimers.has(cur.id)) {
-          runEvaluate(cur, "agent", { planRetry, recheck: !planRetry, afterCompactBelowCap: compactedBelowCap });
+          // Only a newer Buddy upsert may stand in for a failed plan refresh.
+          runEvaluate(cur, "agent", { planRetry, recheck: !planRetry || cur !== agent, afterCompactBelowCap: compactedBelowCap });
         }
       });
   }
