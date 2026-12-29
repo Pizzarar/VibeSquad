@@ -2687,3 +2687,59 @@ test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE;
     w.stop();
   }
 });
+
+function nativeCompactWatcher(t) {
+  const { r, w } = setup();
+  t.after(() => w.stop());
+  writeCurrentPacket();
+  const a = { ...lead("rn-native-trigger"), lastUsage: { contextWindowUsedTokens: 260_000 } };
+  r.agents.set(a.id, a);
+  let seq = 0;
+  async function finish(trigger, failed) {
+    const emit = fields => r.emit({ kind: "timeline", agentId: a.id, seq: ++seq, ...fields });
+    emit({ type: "compacting", active: true });
+    emit({ type: "compacting", active: false, result: failed ? "failed" : "success", trigger });
+    if (!failed) emit({ type: "compacted", before: 260_000, after: 40_000, trigger });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  return { r, a, finish, recorded: () => w.coordinator.state.recordedAutoCompactSeq.get(a.id),
+    stage: async () => (await w.evaluate({ ...a })).result.stage };
+}
+
+for (const [trigger, failed] of [["manual", false], ["manual", true], [undefined, true], ["unknown", true]]) {
+  test(`N1 watcher: ${trigger ?? "untagged"} ${failed ? "failure" : "success"} leaves Classic retry available`, async t => {
+    const { r, a, finish, recorded, stage } = nativeCompactWatcher(t);
+    await finish(trigger, failed);
+    assert.equal(recorded(), undefined);
+    assert.equal(a.labels["vs.compact-failures"], undefined);
+    assert.equal(a.labels[COMPACT_ATTEMPT_AT_LABEL], undefined);
+    assert.equal(await stage(), "compact");
+    assert.equal(compacts(r).length, 1);
+    assert.equal(r.created.length, 0);
+  });
+}
+
+test("N1 watcher: auto failure cools then retries in place", async t => {
+  const { r, a, finish, recorded, stage } = nativeCompactWatcher(t);
+  await finish("auto", true);
+  assert.equal(recorded(), 2);
+  assert.equal(a.labels["vs.compact-failures"], "1");
+  assert.equal(await stage(), "compact-cooling");
+  assert.equal(compacts(r).length, 0);
+  expireCooldown(a);
+  assert.equal(await stage(), "compact");
+  assert.equal(compacts(r).length, 1);
+  assert.equal(r.created.length, 0);
+});
+
+test("N1 watcher: only auto success resets an existing failure", async t => {
+  const { a, finish, recorded } = nativeCompactWatcher(t);
+  await finish("auto", true);
+  await finish("manual", false);
+  assert.equal(recorded(), 2);
+  assert.equal(a.labels["vs.compact-failures"], "1");
+  await finish("auto", false);
+  assert.equal(recorded(), 8);
+  assert.equal(a.labels["vs.compact-failures"], "");
+  assert.equal(a.labels[COMPACT_OUTCOME_LABEL], "ok");
+});

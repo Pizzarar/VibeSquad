@@ -374,18 +374,23 @@ export function startTokenWatcher({
       hardCapTimers.delete(id);
     }
   }
+  function recheckHardCap(id) {
+    const a = live.get(id);
+    if (!a || a.archivedAt) return;
+    if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); } else runEvaluate(a, "agent");
+  }
   function armHardCapTimer(id, ms) {
     if (hardCapTimers.has(id)) return;
     const t = setTimeout(() => {
       hardCapTimers.delete(id);
-      const a = live.get(id);
-      if (!a || a.archivedAt) return;
-      if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); } else runEvaluate(a, "agent");
+      recheckHardCap(id);
     }, Math.max(10, ms));
     t.unref?.();
     hardCapTimers.set(id, t);
   }
   const recordedBuddyAutoCompactSeq = new Map();
+  // A manual /compact can run outside compactPending or replay after its timeout.
+  const isNativeAuto = ev => !compactPending.has(ev.agentId) && typeof ev.trigger === "string" && ev.trigger.trim().toLowerCase() === "auto";
   async function onAutoCompactEvent(id, ev, { failed = false } = {}) {
     const seen = live.get(id);
     const fresh = seen ?? (typeof runner.fetchAgent === "function" ? (await runner.fetchAgent(id).catch(() => null))?.agent : null);
@@ -536,18 +541,29 @@ export function startTokenWatcher({
         autoCompactPending.set(ev.agentId, Date.now());
       } else {
         autoCompactPending.delete(ev.agentId);
+        const waiting = hardCapTimers.has(ev.agentId);
         clearHardCapTimer(ev.agentId);
-        if (ev.result === "failed" && !compactPending.has(ev.agentId)) {
+        if (ev.result === "failed" && isNativeAuto(ev)) {
           onAutoCompactEvent(ev.agentId, ev, { failed: true }).catch((e) => console.warn(`[vibesquad] auto-compact failed ${ev.agentId}: ${e?.message ?? e}`));
+        } else if (ev.result === "failed" && waiting && !compactPending.has(ev.agentId)) {
+          // Claude status failures can lack a trigger. Release the hard-cap wait
+          // and retain its diagnostic without charging the auto retry budget.
+          const lead = live.get(ev.agentId);
+          if (lead) {
+            const { teamId, laneId } = resolveTeamAndLane(lead, rootDir);
+            try {
+              appendVsLogEntry({ teamId, laneId, agent: lead.id, type: "metric",
+                text: `compact-step lead agent=${lead.id} outcome=failed reason=hard-cap-wait-ended` }, baseHome);
+            } catch { /* logging never blocks */ }
+          }
+          recheckHardCap(ev.agentId);
         }
       }
     }
     if (ev.kind === "timeline" && ev.type === "compacted" && ev.agentId) {
       autoCompactPending.delete(ev.agentId);
       clearHardCapTimer(ev.agentId);
-      // L2 (bug-3849f): distinguish CLI auto-compaction (trigger="auto") from VS's own /compact (trigger="manual")
-      // so a manual compacted event replayed after a reconnect + compact-step timeout is not counted twice.
-      if (!compactPending.has(ev.agentId) && String(ev.trigger ?? "").trim().toLowerCase() === "auto") {
+      if (isNativeAuto(ev)) {
         onAutoCompactEvent(ev.agentId, ev).catch((e) => console.warn(`[vibesquad] auto-compact record ${ev.agentId}: ${e?.message ?? e}`));
       }
     }
