@@ -3455,7 +3455,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
       return { stage: "retired", triggered: false };
     }
     // idea-2821: a live lead still carrying an older build's token-flag needs-you loses it (the flag is a lead nudge, not an owner card).
-    if (tokenFlagClearOps(labels).length) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels)) };
+    // A managed attempt must win its outcome CAS before this sweep can clear the flag.
+    const hasTokenFlag = tokenFlagClearOps(labels).length > 0;
+    const deferFlagSweep = hasTokenFlag && typeof deps.compactStep === "function" &&
+      canCompact(lead) && isManagedCompactResult(lead);
+    if (hasTokenFlag && !deferFlagSweep) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels)) };
 
     const { teamId, laneId, teamDef } = resolveTeamAndLane(lead, rootDir);
     const thresholds =
@@ -3917,6 +3921,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       attempt.threshold === cap && attempt.ms > 0 && nowMs() - attempt.ms < COMPACT_RETRY_COOLDOWN_MS;
     const compactDueNow = plan?.action === "compact" && compactSupported && !retryCoolingDownFor(plan.cap) &&
       (!(pilotLane || plan.cap === autoHandoffTokens) || compactFailures(labels, plan.cap, flagTokens) <= COMPACT_RETRY_LIMIT);
+    if (deferFlagSweep && !compactDueNow) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels)) };
     if (pilotLane && canTryCompact && !handoffUnderway()) {
       const pendingCompactCount = Number(labels[COMPACT_COUNT_LABEL]) || 0;
       const sentNoteCount = Number(labels[COMPACT_NOTE_COUNT_LABEL]) || 0;

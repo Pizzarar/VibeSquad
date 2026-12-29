@@ -14,6 +14,7 @@ const fixture = registerHooks({
   },
 });
 const { startTokenWatcher } = await import("../server/token-watch.mjs");
+const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
 const { compactNotAttempted, createCrossingTracker } = await import("../server/compact-crossing.mjs");
 fixture.deregister();
 
@@ -23,9 +24,10 @@ const newer = {
 };
 const rollback = { "vs.compact-count": "0", "vs.compacted-at": "" };
 let seq = 0;
-async function run(t, role, { ownership = "owned", outcome = "failed", reason, change = {}, cas, pin, provider = "codex" } = {}) {
+async function run(t, role, { ownership = "owned", outcome = "failed", reason, change = {}, cas, pin, tokenFlag, provider = "codex" } = {}) {
   const id = "rn-pin-" + ++seq;
   const original = { role, team: "t", lane: "l", "vs.needs-you": "owner question", custom: "keep", "handoff-nudged": "1" };
+  if (tokenFlag) Object.assign(original, { "needs-you": SOFT_FLAG_REASON, "needs-you-at": "stamp" });
   const agent = { id, provider, status: "idle", labels: original, lastUsage: { contextWindowUsedTokens: 200_000 } };
   const live = structuredClone(agent);
   const calls = [], writes = [], plain = [], crossings = [], seen = [];
@@ -37,7 +39,7 @@ async function run(t, role, { ownership = "owned", outcome = "failed", reason, c
     async updateLabelsIf(_, op) {
       calls.push(op);
       if (cas === "throw") throw Object.assign(new Error("unsupported"), { status: 404 });
-      if (cas === "false" || op.ifArchived !== Boolean(live.archivedAt) ||
+      if (cas === "false" || (op.ifArchived !== undefined && op.ifArchived !== Boolean(live.archivedAt)) ||
           Object.entries(op.ifLabels).some(([k, allowed]) => !allowed.includes(String(live.labels[k] ?? "").trim()))) {
         return { applied: false };
       }
@@ -155,3 +157,12 @@ for (const role of ["brainstorm", "lead"]) {
     test(role + " managed " + ownership, async t => unchanged(await run(t, role, { ownership })));
   }
 }
+
+test("lead clears a token flag only after successful outcome CAS", async t => {
+  const refused = await run(t, "lead", { outcome: "ok", tokenFlag: true, change: { lane: "other" } });
+  unchanged(refused, 1);
+  const accepted = await run(t, "lead", { outcome: "ok", tokenFlag: true });
+  assertPin(accepted);
+  assert.equal(accepted.writes[0]["vs.compact-outcome"], "ok");
+  assert.equal(accepted.writes[1]["needs-you"], "");
+});
