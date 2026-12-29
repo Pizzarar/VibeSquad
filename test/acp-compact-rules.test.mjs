@@ -1827,6 +1827,7 @@ test("idea-4285 H2+H3+cancel (r3): real Runner + ACP + reduceTurn + createCompac
     subscribeEvents(l) { listeners.add(l); return () => listeners.delete(l); },
     async fetchAgent(agentId) { return { agent: toAgent(runner.status(agentId)) }; },
     async updateAgent(agentId, body) { runner.updateMeta(agentId, { labels: body.labels }); },
+    async updateLabelsIf(agentId, body) { return runner.updateLabelsIf(agentId, body); },
     async sendAgentPrompt(agentId, text, opts) { return { ok: true, ...runner.send(agentId, text, opts) }; },
   };
   const compactor = createCompactor({ runner: backend, timeoutMs: 800, settleMs: 120, idlePollMs: 20, readEvents: (agentId) => runner.timeline(agentId) });

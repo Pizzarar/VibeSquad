@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { startTokenWatcher } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
-import { createCompactor, compactSpendFromLog, compactSummaryFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
+import { createCompactor, compactSpendFromLog, compactSummaryFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_ATTEMPT_ID_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
 import { COMPACT_COUNT_LABEL, compactNotAttempted, createCrossingTracker } from "../server/compact-crossing.mjs";
 import { LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "../server/lead-handoff.mjs";
 
@@ -470,7 +470,7 @@ test("compactSpendFromLog does not match /compact mentioned mid-sentence", () =>
  * Scripted runner for one agent. onSend(n, emit) runs on the n-th send and returns the runner's answer ({ queued }); emit pushes a
  * backend event for the agent (turn_started / turn_ended / timeline compacted). fresh(fetchCount) is the runner's status now.
  */
-function scripted(agent, { onSend = () => ({ ok: true, queued: false }), fresh, events = () => [], opts = {} } = {}) {
+function scripted(agent, { onSend = () => ({ ok: true, queued: false }), fresh, events = () => [], opts = {}, cas = true } = {}) {
   const listeners = new Set();
   const sends = [];
   const labelWrites = [];
@@ -480,6 +480,18 @@ function scripted(agent, { onSend = () => ({ ok: true, queued: false }), fresh, 
   const runner = {
     subscribeEvents(l) { listeners.add(l); return () => listeners.delete(l); },
     async updateAgent(_id, { labels }) { labelWrites.push(labels); agent.labels = { ...agent.labels, ...labels }; },
+    ...(cas ? {
+      async updateLabelsIf(_id, op) {
+        if (op.ifArchived !== undefined && Boolean(agent.archivedAt) !== op.ifArchived) return { applied: false };
+        const cur = agent.labels ?? {};
+        for (const [k, allowed] of Object.entries(op.ifLabels ?? {})) {
+          if (!allowed.map(String).includes(String(cur[k] ?? "").trim())) return { applied: false };
+        }
+        labelWrites.push(op.labels);
+        agent.labels = { ...cur, ...op.labels };
+        return { applied: true };
+      },
+    } : {}),
     async sendAgentPrompt(_id, text) { sends.push({ text, at: Date.now() }); return onSend(sends.length, later); },
     async fetchAgent() { fetches++; return { agent: fresh ? { ...agent, ...fresh(fetches, emit) } : agent }; },
   };
@@ -670,7 +682,7 @@ test("K2b compact-step: agy gets a bare /compact (focus dropped); codex / openco
     const o = { ...K(`rn-${provider}`), provider };
     const s2 = scripted(o);
     const r2 = await s2.c.run(o, { focus: "x", cap: 1, armed: true });
-    assert.deepEqual(r2, { outcome: "skipped", reason: "no-compact" });
+    assert.deepEqual(r2, { outcome: "skipped", reason: "no-compact", ...(provider === "codex" ? { labelOwnership: "none" } : {}) });
     assert.equal(compactNotAttempted(r2), true);
     assert.equal(s2.sends.length + s2.labelWrites.length, 0);
   }
@@ -1012,12 +1024,12 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
   assert.equal(canCompact({ provider: "claude", compactSupported: false }), false);
   assert.equal(compactCommand({ provider: "codex", compactSupported: true }, "keep everything"), "/compact");
 
-  // Unknown/legacy skips with no sends and no label writes.
+  // Unknown/legacy skips with no sends and no label writes (explicit labelOwnership: "none").
   for (const extra of [{}, { compactSupported: false }]) {
     const a = { ...K("rn-codex-nocap"), provider: "codex", ...extra };
     const s = scripted(a);
     const res = await s.c.run(a, { focus: "x", cap: 150_000, armed: true, labels: {} });
-    assert.deepEqual(res, { outcome: "skipped", reason: "no-compact" });
+    assert.deepEqual(res, { outcome: "skipped", reason: "no-compact", labelOwnership: "none" });
     assert.equal(compactNotAttempted(res), true);
     assert.equal(s.sends.length + s.labelWrites.length, 0);
   }
@@ -1460,5 +1472,129 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     assert.equal(res.costUsd, 0.12, "spend must come from exact managed attempt, not later turn");
     assert.equal(res.tokens, 1200, "tokens must come from exact managed attempt");
     assert.equal(res.summary, undefined, "must not borrow later unrelated summary");
+    assert.equal(res.labelOwnership, "owned");
+    assert.ok(res.attemptPin?.ifLabels?.[COMPACT_ATTEMPT_ID_LABEL]?.[0], "owned attempt supplies unique attempt id pin");
+    assert.deepEqual(res.attemptPin.ifLabels.role, [""], "absent projected role pins to ['']");
+    assert.deepEqual(res.attemptPin.ifLabels.team, [""], "absent projected team pins to ['']");
+    assert.deepEqual(res.attemptPin.ifLabels.lane, [""], "absent projected lane pins to ['']");
+    assert.equal(res.attemptPin.ifArchived, false);
+  }
+
+  // Ownership contract: unique attempt-id prevents ABA across identical timestamp/stage/count; no unguarded fallback without CAS;
+  // explicit none for all pre-stamp skips; rolled-back vs lost on CAS miss/error.
+  {
+    // 1. No managed unguarded fallback when atomic CAS is unavailable (missing updateLabelsIf or 404 unsupported).
+    for (const mode of ["missing", "404"]) {
+      let unguardedWrites = 0;
+      let sends = 0;
+      const a = { ...K(`rn-codex-nocas-${mode}`), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, labels: { role: "lead", team: "t1", lane: "l1" } };
+      const runner = {
+        subscribeEvents: () => () => {},
+        async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
+        async updateAgent() { unguardedWrites++; },
+        ...(mode === "404" ? { async updateLabelsIf() { const err = new Error("not found"); err.status = 404; throw err; } } : {}),
+        async sendAgentPrompt() { sends++; return { ok: true, queued: false }; },
+      };
+      const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20 });
+      const res = await c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+      assert.equal(res.outcome, "failed", mode);
+      assert.equal(res.reason, "label-write", mode);
+      assert.equal(res.labelOwnership, "none", mode);
+      assert.equal(res.attemptPin, undefined, mode);
+      assert.equal(unguardedWrites, 0, `${mode}: managed attempt must never fall back to unguarded updateAgent`);
+      assert.equal(sends, 0, `${mode}: must not dispatch /compact without atomic CAS`);
+    }
+
+    // 2. Explicit labelOwnership: "none" on pre-stamp busy / already-compacted skips.
+    {
+      const busyAgent = { ...K("rn-codex-pre-busy"), provider: "codex", sessionId: "S1", compactSupported: true, status: "running" };
+      const sBusy = scripted(busyAgent);
+      assert.deepEqual(await sBusy.c.run(busyAgent, { focus: "x", cap: 150_000, armed: true, labels: {} }), { outcome: "skipped", reason: "busy", labelOwnership: "none" });
+      const alreadyAgent = { ...K("rn-codex-pre-already"), provider: "codex", sessionId: "S1", compactSupported: true, labels: { [COMPACTED_AT_LABEL]: "2026-12-29T00:00:00.000Z" } };
+      const sAlready = scripted(alreadyAgent);
+      assert.deepEqual(await sAlready.c.run(alreadyAgent, { focus: "x", cap: 150_000, armed: false }), { outcome: "skipped", reason: "already-compacted", labelOwnership: "none" });
+    }
+
+    // 3. Anti-ABA: two attempts with identical timestamp/stage/count get distinct vs.compact-attempt-id;
+    // rollback of attempt 1 after attempt 2 replaces it with identical timestamp/stage/count misses CAS -> labelOwnership: "lost".
+    {
+      const sameTs = "2026-12-29T02:00:00.000Z";
+      const a = {
+        ...K("rn-codex-aba"),
+        provider: "codex",
+        sessionId: "S1",
+        compactSupported: true,
+        usedTokens: 220_000,
+        lastSeq: 8,
+        labels: { role: "lead", team: "t1", lane: "l1" },
+      };
+      const seenIf = [];
+      const listeners = new Set();
+      const runner = {
+        subscribeEvents: (l) => { listeners.add(l); return () => listeners.delete(l); },
+        async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
+        async updateLabelsIf(_id, op) {
+          seenIf.push(op.ifLabels);
+          const match = Object.entries(op.ifLabels ?? {}).every(([k, vals]) => vals.includes(String(a.labels[k] ?? "").trim()));
+          if (!match) return { applied: false };
+          a.labels = { ...a.labels, ...op.labels };
+          return { applied: true };
+        },
+        async sendAgentPrompt() {
+          // Simulate a newer attempt with the EXACT same timestamp/stage/count but a different unique attempt-id.
+          a.labels = {
+            ...a.labels,
+            "vs.compact-stage": "150000",
+            "vs.compact-count": "1",
+            "vs.compact-attempt-at": sameTs,
+            [COMPACTED_AT_LABEL]: sameTs,
+            [COMPACT_ATTEMPT_ID_LABEL]: "newer-attempt-uuid",
+          };
+          setTimeout(() => {
+            for (const l of listeners) l({ agentId: a.id, kind: "timeline", type: "compacting", active: false, result: "failed", trigger: "manual", sessionId: "S1", seq: 10, compactInputSeq: 9 });
+          }, 10);
+          return { ok: true, queued: false, inputSeq: 9 };
+        },
+      };
+      const c = createCompactor({ runner, timeoutMs: 200, settleMs: 20 });
+      const res = await c.run(a, {
+        focus: "keep",
+        cap: 150_000,
+        armed: true,
+        labels: { "vs.compact-stage": "150000", "vs.compact-count": "1", "vs.compact-attempt-at": sameTs },
+      });
+      assert.equal(res.outcome, "failed");
+      assert.equal(res.labelOwnership, "lost", "ABA replacement with identical timestamp/stage/count must fail CAS rollback -> lost");
+      assert.equal(res.attemptPin, undefined);
+      assert.equal(a.labels[COMPACT_ATTEMPT_ID_LABEL], "newer-attempt-uuid", "newer attempt ownership must remain intact");
+      assert.deepEqual(seenIf[0].role, ["lead"]);
+      assert.deepEqual(seenIf[0].team, ["t1"]);
+      assert.deepEqual(seenIf[0].lane, ["l1"]);
+      assert.ok(seenIf[1][COMPACT_ATTEMPT_ID_LABEL]?.[0] && seenIf[1][COMPACT_ATTEMPT_ID_LABEL][0] !== "newer-attempt-uuid");
+    }
+
+    // 4. Rollback error (updateLabelsIf throws on rollback) -> labelOwnership: "lost" (distinct from "rolled-back").
+    {
+      let calls = 0;
+      const a = { ...K("rn-codex-rb-err"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, labels: { role: "brainstorm", team: "t1", lane: "l1" } };
+      const runner = {
+        subscribeEvents: () => () => {},
+        async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
+        async updateLabelsIf(_id, op) {
+          calls++;
+          if (calls === 2) throw new Error("runner 500 on rollback");
+          a.labels = { ...a.labels, ...op.labels };
+          return { applied: true };
+        },
+        async sendAgentPrompt() { throw new Error("send failed"); },
+      };
+      const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20 });
+      const res = await c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
+      assert.equal(res.outcome, "failed");
+      assert.equal(res.reason, "send");
+      assert.equal(res.labelOwnership, "lost", "rollback error must report lost, never rolled-back");
+      assert.equal(res.uncounted, undefined);
+      assert.equal(res.attemptPin, undefined);
+    }
   }
 });

@@ -4,6 +4,7 @@
 // docs/lanes/perfection/K2B.md) gets a bare `/compact` and its ACP adapter synthesizes the `compacted` boundary on that turn's end.
 // Anything else -- other providers, busy, already tried, failed, timed out, still over the cap -- returns a non-"ok" outcome and the
 // caller runs its existing handoff ladder unchanged. Reuses runner.sendAgentPrompt; no new route.
+import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { LEAD_COMPACT_FOCUS, leadUsedTokens } from "./lead-handoff.mjs";
@@ -12,6 +13,7 @@ import { PROVIDERS } from "./provider-registry.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 
 export const COMPACTED_AT_LABEL = "vs.compacted-at";
+export const COMPACT_ATTEMPT_ID_LABEL = "vs.compact-attempt-id";
 // K2a (docs/lanes/perfection/K2A.md): the /compact turn's budget from the moment the /compact turn STARTS (queue time excluded). 120s
 // timed out 4 compactions that all finished (claude compact durationMs 126-136s); ok compactions ran up to 110s.
 export const COMPACT_TIMEOUT_MS = 240_000;
@@ -493,8 +495,10 @@ export function createCompactor({
    */
   async function run(agent, opts = {}) {
     const id = agent?.id;
-    if (!id || !canCompact(agent)) return { outcome: "skipped", reason: "no-compact" };
-    if (pending.has(id)) return { outcome: "skipped", reason: "busy" }; // a run for this agent is already in flight
+    const runtimeCap = compactProvider(agent)?.runtime === true;
+    const none = runtimeCap ? { labelOwnership: "none" } : {};
+    if (!id || !canCompact(agent)) return { outcome: "skipped", reason: "no-compact", ...none };
+    if (pending.has(id)) return { outcome: "skipped", reason: "busy", ...none }; // a run for this agent is already in flight
     pending.add(id);
     try {
       return await runOnce(agent, opts);
@@ -506,12 +510,13 @@ export function createCompactor({
   async function runOnce(agent, { focus, cap, kind = "agent", teamId, laneId, armed = false, labels: patch, hardCap } = {}) {
     const id = agent.id;
     const labels = agent.labels ?? {};
-    if (!armed && (labels[COMPACTED_AT_LABEL] || tried.has(id))) return { outcome: "skipped", reason: "already-compacted" };
-    if (busyForCompact(agent)) return { outcome: "skipped", reason: "busy" };
-    // C1: the snapshot that triggered this can be stale (the turn a wake started is already running): the runner decides.
     const runtimeCap = compactProvider(agent)?.runtime === true;
+    const none = runtimeCap ? { labelOwnership: "none" } : {};
+    if (!armed && (labels[COMPACTED_AT_LABEL] || tried.has(id))) return { outcome: "skipped", reason: "already-compacted", ...none };
+    if (busyForCompact(agent)) return { outcome: "skipped", reason: "busy", ...none };
+    // C1: the snapshot that triggered this can be stale (the turn a wake started is already running): the runner decides.
     const now = await freshAgent(id);
-    if (now?.compactSupported === false) return { outcome: "skipped", reason: "no-compact", ...(runtimeCap ? { labelOwnership: "none" } : {}) };
+    if (now?.compactSupported === false) return { outcome: "skipped", reason: "no-compact", ...none };
     if (runtimeCap) {
       // H1: require positive capability on the fresh session snapshot (fails closed on changed session or unknown legacy).
       const freshOk = now
@@ -519,7 +524,7 @@ export function createCompactor({
         : (typeof runner.fetchAgent !== "function" && agent.compactSupported === true);
       if (!freshOk) return { outcome: "skipped", reason: "no-compact", labelOwnership: "none" };
     }
-    if (now && busyForCompact(now)) return { outcome: "skipped", reason: "busy", ...(runtimeCap ? { labelOwnership: "none" } : {}) };
+    if (now && busyForCompact(now)) return { outcome: "skipped", reason: "busy", ...none };
 
     // M1: runtime plan must match expected live session and fresh usable context must still warrant the planned
     // crossing (e.g. never send a 220k plan at 41k or onto a replacement session). Non-mutating before tried/labels.
@@ -545,21 +550,32 @@ export function createCompactor({
     const attemptRaw = patch?.[COMPACT_ATTEMPT_AT_LABEL];
     const attemptMs = attemptRaw ? parseCompactAttempt(attemptRaw).ms : 0;
     const compactedAt = new Date(attemptMs > 0 ? attemptMs : Date.now()).toISOString();
-    const writtenLabels = { ...(patch ?? {}), [COMPACTED_AT_LABEL]: compactedAt };
-    // M1: fail closed before mutating tried/labels if the fresh snapshot's stage/count/cooldown labels already diverged
-    // from the caller's plan-basis labels (never stamp a stale plan merely by matching fresh values).
+    const attemptId = runtimeCap ? randomUUID() : null;
+    const writtenLabels = {
+      ...(patch ?? {}),
+      [COMPACTED_AT_LABEL]: compactedAt,
+      ...(attemptId ? { [COMPACT_ATTEMPT_ID_LABEL]: attemptId } : {}),
+    };
+    // M1: fail closed before mutating tried/labels if the fresh snapshot's stage/count/cooldown/ownership labels already
+    // diverged from the caller's plan-basis labels (never stamp a stale plan merely by matching fresh values).
     if (runtimeCap && now?.labels && typeof now.labels === "object") {
-      const checkKeys = new Set([...Object.keys(writtenLabels), COMPACTED_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_ATTEMPT_AT_LABEL, "vs.compact-stage"]);
+      const checkKeys = new Set([...Object.keys(writtenLabels), COMPACTED_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_ATTEMPT_AT_LABEL, COMPACT_ATTEMPT_ID_LABEL, "vs.compact-stage"]);
       for (const k of checkKeys) {
         if (String(now.labels[k] ?? "").trim() !== String(labels[k] ?? "").trim()) {
           return { outcome: "skipped", reason: "stale-plan", labelOwnership: "none" };
         }
       }
     }
+    // Pin projected role/team/lane (absent -> [""]) and archive state alongside exact attempt labels (incl. unique attemptId).
+    const authorityIfLabels = {
+      role: [String(labels.role ?? "").trim()],
+      team: [String(labels.team ?? "").trim()],
+      lane: [String(labels.lane ?? "").trim()],
+    };
     const attemptPin = runtimeCap
       ? {
           ifLabels: {
-            role: [String(labels.role ?? "").trim()],
+            ...authorityIfLabels,
             ...Object.fromEntries(Object.entries(writtenLabels).map(([k, v]) => [k, [String(v)]])),
           },
           ifArchived: Boolean(agent.archivedAt),
@@ -593,10 +609,12 @@ export function createCompactor({
       } catch { /* logging never blocks the ladder */ }
       return res;
     };
-    // idea-2845: pin compaction label writes (and rollbacks) to the snapshot's role and archived state via labels-if,
+    // idea-2845: pin compaction label writes (and rollbacks) to the snapshot's authority and archived state via labels-if,
     // so a lead retired while compaction is starting never gets compacted or overwritten.
+    // Managed runtime attempts fail closed when atomic CAS (updateLabelsIf) is unavailable — never fall back to unguarded writes.
     const writeLabels = async (labelPatch, extraIfLabels = null) => {
       if (typeof runner.updateLabelsIf !== "function") {
+        if (runtimeCap) return { applied: false, unsupported: true };
         await runner.updateAgent(id, { labels: labelPatch });
         return { applied: true };
       }
@@ -604,7 +622,7 @@ export function createCompactor({
       try {
         r = await runner.updateLabelsIf(id, {
           labels: labelPatch,
-          ifLabels: { role: [String(labels.role ?? "").trim()], ...(extraIfLabels ?? {}) },
+          ifLabels: { ...(runtimeCap ? authorityIfLabels : { role: [String(labels.role ?? "").trim()] }), ...(extraIfLabels ?? {}) },
           ifArchived: Boolean(agent.archivedAt),
         });
       } catch (e) {
@@ -612,6 +630,7 @@ export function createCompactor({
         r = { applied: false, unsupported: true };
       }
       if (r?.unsupported === true) {
+        if (runtimeCap) return { applied: false, unsupported: true };
         await runner.updateAgent(id, { labels: labelPatch });
         return { applied: true };
       }
@@ -626,12 +645,15 @@ export function createCompactor({
         initialIf[k] = [prev];
       }
       const wrote = await writeLabels(writtenLabels, runtimeCap ? initialIf : null);
+      if (wrote.unsupported) {
+        return finish("failed", { reason: "label-write", ...none });
+      }
       if (!wrote.applied) {
         tried.delete(id);
-        return { outcome: "skipped", reason: runtimeCap ? "busy" : "role-changed", ...(runtimeCap ? { labelOwnership: "none" } : {}) };
+        return { outcome: "skipped", reason: runtimeCap ? "busy" : "role-changed", ...none };
       }
     } catch {
-      return finish("failed", { reason: "label-write", ...(runtimeCap ? { labelOwnership: "none" } : {}) }); // without the label a replay could loop: do not compact
+      return finish("failed", { reason: "label-write", ...none }); // without the label a replay could loop: do not compact
     }
     const casRollback = async (rollback) => {
       if (!writtenLabels) return false;
@@ -641,6 +663,7 @@ export function createCompactor({
         if (typeof runner.updateLabelsIf === "function") {
           return (await writeLabels(rollback, expected)).applied;
         }
+        if (runtimeCap) return false;
         const cur = await freshAgent(id);
         const curLabels = cur?.labels;
         const unchanged = !curLabels || Object.entries(writtenLabels).every(([k, v]) => curLabels[k] === undefined || String(curLabels[k]) === String(v));
@@ -663,6 +686,7 @@ export function createCompactor({
         ...(Number.isFinite(n) && n > 0
           ? { [COMPACT_COUNT_LABEL]: Object.hasOwn(replacedValues, COMPACT_COUNT_LABEL) ? replacedValues[COMPACT_COUNT_LABEL] : (n > 1 ? String(n - 1) : "") }
           : {}),
+        ...(runtimeCap ? { [COMPACT_ATTEMPT_ID_LABEL]: replacedValues[COMPACT_ATTEMPT_ID_LABEL] ?? "" } : {}),
       };
       // H1: for managed runtime attempts, use attempt-owned CAS rollback so queue cancellation or failure
       // can never overwrite a newer attempt's labels.
