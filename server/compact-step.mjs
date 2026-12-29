@@ -8,7 +8,7 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { LEAD_COMPACT_FOCUS, leadUsedTokens } from "./lead-handoff.mjs";
 import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, compactPending, parseCompactAttempt } from "./compact-crossing.mjs";
-import { PROVIDERS, canCompact, compactProvider } from "./provider-registry.mjs";
+import { PROVIDERS } from "./provider-registry.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 
 export const COMPACTED_AT_LABEL = "vs.compacted-at";
@@ -113,7 +113,16 @@ export const COMPACT_PROVIDERS = Object.freeze(Object.fromEntries(
     .map(([id, { compact }]) => [id, { focus: compact.focus }]),
 ));
 
-export { canCompact };
+function compactProvider(agent, registry) {
+  const id = String(agent?.provider ?? "").toLowerCase();
+  return (Object.hasOwn(registry, id) ? registry[id].compact : undefined)
+    ?? Object.values(registry).find(p => p.compact?.aliases?.includes(id))?.compact;
+}
+
+/** True when the agent's provider has a working /compact (the callers' crossing trackers only arm for these). */
+export function canCompact(agent, registry = PROVIDERS) {
+  return !!compactProvider(agent, registry);
+}
 
 /** The /compact line for this agent: with the focus where the provider takes one. */
 export function compactCommand(agent, focus, registry = PROVIDERS) {

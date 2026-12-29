@@ -55,7 +55,8 @@ import { roleSpawnConfig } from "./spawn-route.mjs";
 import { createDispatchSlots } from "./dispatch-slots.mjs";
 import { FAILOVER_FROM_LABEL, availableSpawnModel, effectiveModelMode, defaultCoordinatorProfile, customCoordinatorProfiles, isModelCapUsage, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
-import { PROVIDERS, canCompact, capBlocksModel, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
+import { canCompact } from "./compact-step.mjs";
+import { PROVIDERS, capBlocksModel, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
@@ -78,12 +79,6 @@ export { COMPACT_OUTCOME_LABEL };
 const COMPACT_STATUS_LABEL = "vs.compact-status";
 const COMPACT_FAILURES_LABEL = "vs.compact-failures";
 const COMPACT_RETRY_LIMIT = 1;
-
-// Resolve once per evaluation so dispatch, cooldown and Stage 3 use the
-// same capability. The runtime capability check plugs in here.
-function canCompactLead(lead) {
-  return canCompact(lead);
-}
 
 // The lifetime count rolls back failed sends. Track consecutive failures
 // separately so the retry budget survives a watcher restart. A legacy failure
@@ -3891,7 +3886,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // (including 150k-249k after a 250k compaction), keeping the idle / not dead / no handoff / under hard cap guards.
     // If a new compaction is due right now, let it run first so compaction/handoff is never delayed and the fresh note covers it.
     const canTryCompact = rawUsed < hardCapTokens && !isDeadForCompact(lead) && !isStalePredecessor(lead);
-    const compactSupported = canCompactLead(lead);
+    // Resolve once so dispatch and Stage 3 use the same adapter capability.
+    const compactSupported = canCompact(lead);
     // The watcher consumes the stage, while the UI reads the same status
     // on the lead. Avoid a write/upsert loop on repeated idle snapshots.
     const setCompactStatus = async (status) => {
