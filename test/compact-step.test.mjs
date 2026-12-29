@@ -475,6 +475,8 @@ function scripted(agent, { onSend = () => ({ ok: true, queued: false }), fresh, 
   const sends = [];
   const labelWrites = [];
   let fetches = 0;
+  let lastSendOpts = null;
+  let lastSendRes = null;
   const emit = (ev) => { for (const l of listeners) l({ agentId: agent.id, ...ev }); };
   const later = (ms, ev) => setTimeout(() => emit(ev), ms);
   const runner = {
@@ -492,13 +494,42 @@ function scripted(agent, { onSend = () => ({ ok: true, queued: false }), fresh, 
         return { applied: true };
       },
     } : {}),
-    async sendAgentPrompt(_id, text) { sends.push({ text, at: Date.now() }); return onSend(sends.length, later); },
+    async sendAgentPrompt(_id, text, sendOpts) {
+      lastSendOpts = sendOpts ?? null;
+      sends.push({ text, at: Date.now(), opts: sendOpts });
+      const res = await onSend(sends.length, later, sendOpts);
+      lastSendRes = res;
+      return res;
+    },
     async fetchAgent() { fetches++; return { agent: fresh ? { ...agent, ...fresh(fetches, emit) } : agent }; },
   };
   const lines = [];
   const c = createCompactor({
     runner, timeoutMs: 150, queueTimeoutMs: 600, settleMs: 20, idlePollMs: 10,
-    log: (e) => lines.push(e.text), readEvents: () => events(), ...opts,
+    log: (e) => lines.push(e.text),
+    readEvents: () => {
+      const raw = events();
+      if (!Array.isArray(raw)) return raw;
+      const cid = lastSendOpts?.clientMsgId;
+      const sid = lastSendOpts?.compactGuard?.expectedSessionId;
+      let hasMatchedInput = false;
+      const mapped = raw.map((e) => {
+        if (e?.type === "input" && e.compactManaged === true) {
+          hasMatchedInput = true;
+          return {
+            ...e,
+            ...(cid && !Object.hasOwn(e, "clientMsgId") ? { clientMsgId: cid } : {}),
+            ...(sid && !Object.hasOwn(e, "compactSessionId") ? { compactSessionId: sid } : {}),
+          };
+        }
+        return e;
+      });
+      if (!hasMatchedInput && cid && Number.isSafeInteger(lastSendRes?.inputSeq)) {
+        mapped.unshift({ type: "input", seq: lastSendRes.inputSeq, text: "/compact", compactManaged: true, clientMsgId: cid, ...(sid ? { compactSessionId: sid } : {}) });
+      }
+      return mapped;
+    },
+    ...opts,
   });
   return { c, sends, labelWrites, lines, emit };
 }
@@ -1425,6 +1456,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     };
     const listeners = new Set();
     let casCount = 0;
+    let sentClientMsgId = null;
     const runner = {
       subscribeEvents: (l) => { listeners.add(l); return () => listeners.delete(l); },
       async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
@@ -1435,7 +1467,8 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
         a.labels = { ...a.labels, ...op.labels };
         return { applied: true };
       },
-      async sendAgentPrompt() {
+      async sendAgentPrompt(_id, _text, opts) {
+        sentClientMsgId = opts?.clientMsgId ?? null;
         // Newer attempt overwrites labels before queued cancellation arrives.
         a.labels["vs.compact-count"] = "5";
         a.labels[COMPACTED_AT_LABEL] = "2026-12-29T02:59:59.000Z";
@@ -1446,7 +1479,10 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
         return { ok: true, queued: true, ahead: 1, inputSeq: 9 };
       },
     };
-    const c = createCompactor({ runner, timeoutMs: 200, queueTimeoutMs: 200, settleMs: 20 });
+    const c = createCompactor({
+      runner, timeoutMs: 200, queueTimeoutMs: 200, settleMs: 20,
+      readEvents: () => (sentClientMsgId ? [ev("input", { seq: 9, text: "/compact", compactManaged: true, clientMsgId: sentClientMsgId, compactSessionId: "S1" })] : []),
+    });
     const res = await c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" } });
     assert.equal(res.outcome, "failed");
     assert.equal(res.reason, "compact-failed");
@@ -1505,23 +1541,23 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
   // Ownership contract: unique attempt-id prevents ABA across identical timestamp/stage/count; no unguarded fallback without CAS;
   // explicit none for all pre-stamp skips; rolled-back vs lost on CAS miss/error; H1/H2/M1/M2/M3/L1 invariants.
   {
-    // 1. No managed unguarded fallback when atomic CAS is unavailable (missing updateLabelsIf or 404 unsupported).
-    for (const mode of ["missing", "404"]) {
+    // 1. No managed unguarded fallback when atomic CAS is unavailable (missing updateLabelsIf -> none; generic 404 -> reconciles unapplied via lastSeq -> none, or ambiguous -> lost).
+    for (const [mode, lastSeq, expectedOwnership] of [["missing", 8, "none"], ["404-unapplied", 8, "none"], ["404-ambiguous", undefined, "lost"]]) {
       let unguardedWrites = 0;
       let sends = 0;
-      const a = { ...K(`rn-codex-nocas-${mode}`), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, labels: { role: "lead", team: "t1", lane: "l1" } };
+      const a = { ...K(`rn-codex-nocas-${mode}`), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, ...(lastSeq !== undefined ? { lastSeq } : {}), labels: { role: "lead", team: "t1", lane: "l1" } };
       const runner = {
         subscribeEvents: () => () => {},
         async fetchAgent() { return { agent: { ...a, labels: { ...a.labels } } }; },
         async updateAgent() { unguardedWrites++; },
-        ...(mode === "404" ? { async updateLabelsIf() { const err = new Error("not found"); err.status = 404; throw err; } } : {}),
+        ...(mode.startsWith("404") ? { async updateLabelsIf() { const err = new Error("not found"); err.status = 404; throw err; } } : {}),
         async sendAgentPrompt() { sends++; return { ok: true, queued: false, inputSeq: 9 }; },
       };
-      const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20 });
+      const c = createCompactor({ runner, timeoutMs: 120, settleMs: 20, readEvents: () => [] });
       const res = await c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" } });
       assert.equal(res.outcome, "failed", mode);
       assert.equal(res.reason, "label-write", mode);
-      assert.equal(res.labelOwnership, "none", mode);
+      assert.equal(res.labelOwnership, expectedOwnership, mode);
       assert.equal(res.attemptPin, undefined, mode);
       assert.equal(unguardedWrites, 0, `${mode}: managed attempt must never fall back to unguarded updateAgent`);
       assert.equal(sends, 0, `${mode}: must not dispatch /compact without atomic CAS`);
@@ -1610,7 +1646,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
           ? { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8 }
           : { status: "idle", sessionId: "S1", compactSupported: true, usedTokens: 40_000, lastSeq: 12 }),
         events: () => [
-          ev("input", { seq: 9, text: "/compact", compactManaged: true }),
+          ev("input", { seq: 9, text: "/compact", compactManaged: true, clientMsgId: "other-attempt-id" }),
           ev("compacted", { seq: 10, before: 220_000, trigger: "manual", unmeasured: true, sessionId: "S1" }),
           ev("usage", { seq: 11, contextTokens: 40_000, sessionId: "S1" }),
         ],
@@ -1627,6 +1663,7 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
     {
       const a = { ...K("rn-codex-m1-predelivery"), provider: "codex", sessionId: "S1", compactSupported: true, usedTokens: 220_000, lastSeq: 8, labels: { role: "Buddy", squad: "sq-1", lane: "l1" } };
       let capturedGuard = null;
+      let sentClientMsgId = null;
       const listeners = new Set();
       const labelWrites = [];
       const runner = {
@@ -1641,13 +1678,17 @@ test("idea-4285: Codex runtime capability gating, bare /compact, real drop vs un
         },
         async sendAgentPrompt(_id, _text, opts) {
           capturedGuard = opts.compactGuard;
+          sentClientMsgId = opts.clientMsgId ?? null;
           setTimeout(() => {
             for (const l of listeners) l({ agentId: a.id, kind: "timeline", type: "compacting", active: false, result: "cancelled", trigger: "manual", preDelivery: true, reason: "no-compact", sessionId: "S1", seq: 10, compactInputSeq: 9 });
           }, 10);
           return { ok: true, queued: true, ahead: 1, inputSeq: 9 };
         },
       };
-      const c = createCompactor({ runner, timeoutMs: 200, queueTimeoutMs: 200, settleMs: 20 });
+      const c = createCompactor({
+        runner, timeoutMs: 200, queueTimeoutMs: 200, settleMs: 20,
+        readEvents: () => (sentClientMsgId ? [ev("input", { seq: 9, text: "/compact", compactManaged: true, clientMsgId: sentClientMsgId, compactSessionId: "S1" })] : []),
+      });
       const res = await c.run(a, { focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1", "vs.compact-attempt-at": "2026-12-29T02:00:00.000Z" } });
       // M3: canonical role alias Buddy -> brainstorm + squad fallback + raw projected inputs pinned.
       assert.equal(capturedGuard.expectedRole, "brainstorm");

@@ -788,8 +788,29 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             p.reject(error);
           } else if (p) p.resolve(m.result);
         } else if (m.method === 'session/update') {
-          if (replaying) return;
           const u = m.params?.update ?? {};
+          // M3: during session/load replay, suppress replayed transcript and foreign updates,
+          // but preserve current-session available_commands_update offers for the session being loaded.
+          if (replaying) {
+            if (codex && u.sessionUpdate === 'available_commands_update' && Array.isArray(u.availableCommands)) {
+              const updSid = typeof m.params?.sessionId === 'string' && m.params.sessionId ? m.params.sessionId : null;
+              const expectedSid = sessionId || resume;
+              if (updSid && expectedSid && updSid === expectedSid) {
+                const hasCompact = u.availableCommands.some((c) => c?.name === 'compact');
+                if (!sessionId) {
+                  if (pendingCodexCommandsBySession.size >= 8 && !pendingCodexCommandsBySession.has(updSid)) {
+                    pendingCodexCommandsBySession.delete(pendingCodexCommandsBySession.keys().next().value);
+                  }
+                  pendingCodexCommandsBySession.set(updSid, hasCompact);
+                } else {
+                  pendingCodexCommandsBySession.delete(updSid);
+                  codexHasCompactCommand = hasCompact;
+                  publishCompactSupport();
+                }
+              }
+            }
+            return;
+          }
           switch (u.sessionUpdate) {
             case 'current_mode_update':
               if (!strictMode || !sessionId || m.params.sessionId !== sessionId) break;

@@ -115,6 +115,10 @@ export function foldEvent(st, e) {
   }
   // idea-869: untagged inputs (an older runner's coalesced queue) re-admitted as a later turn of their own: owed until consumed.
   else if (e.type === 'inputs-held') { const seqs = new Set(Array.isArray(e.seqs) ? e.seqs : []); st.pending = st.pending.map((p) => (seqs.has(p.seq) ? { ...p, own: true } : p)); }
+  else if (e.type === 'compacting' && e.active === false && e.result === 'cancelled' && e.preDelivery === true && Number.isSafeInteger(e.compactInputSeq)) {
+    // H2: single atomic durable operation consumes exact managed input seq while preserving ordinary queued inputs.
+    st.pending = st.pending.filter((p) => p.seq !== e.compactInputSeq);
+  }
   else if (e.type === 'parked') st.park = {
     seq: e.seq, ts: e.ts, sessionId: e.sessionId, prompt: e.systemPrompt != null,
     ...(typeof e.resendRules === 'boolean' ? { resendRules: e.resendRules } : {}),

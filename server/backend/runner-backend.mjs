@@ -11,7 +11,7 @@ import { getProfilesPath, loadProfiles, profileMcpExtras } from "../profiles.mjs
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { lookupRole } from "../role-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
-import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
+import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn, validateCompactGuard } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { inputSender } from "../input-provenance.mjs";
@@ -2214,7 +2214,13 @@ export class RunnerBackend {
     if (opts.senderId) body.senderId = opts.senderId;
     if (opts.redirectGuard) body.redirectGuard = opts.redirectGuard;
     if (opts.serverPing === true) body.serverPing = true;
-    if (opts.compactGuard && typeof opts.compactGuard === "object" && !Array.isArray(opts.compactGuard)) body.compactGuard = opts.compactGuard;
+    // M2: reuse canonical guard validation before steer/send; never coerce truthiness or silently drop malformed explicit values.
+    if (Object.hasOwn(opts, "compactGuard") && opts.compactGuard !== undefined) {
+      if (opts.steerOnly === true) throw Object.assign(new Error("compactGuard cannot be combined with steerOnly"), { status: 400 });
+      const checked = validateCompactGuard(opts.compactGuard);
+      if (!checked.ok) throw Object.assign(new Error(checked.error), { status: 400 });
+      body.compactGuard = opts.compactGuard;
+    }
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
       body.steerOnly = true;
@@ -2509,11 +2515,11 @@ export class RunnerBackend {
    * matches), in the same step as the
    * write. Resolves { applied }. A runner without the route answers 404 and nothing is written.
    */
-  async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed, returnReplaced } = {}) {
+  async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
     const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, {
-      labels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}), ...(returnReplaced === true ? { returnReplaced: true } : {}),
+      labels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}),
     });
-    return { applied: r?.applied === true, ...(r?.replaced && typeof r.replaced === "object" ? { replaced: r.replaced } : {}) };
+    return { applied: r?.applied === true };
   }
 
   /** opts.caller: an agent caller may not set protected keys (role/lane/team/ord/profile, digestFor, vs.parent, ...): 403 before any request. */
@@ -3152,6 +3158,10 @@ export class RunnerBackend {
     if (from !== undefined && from !== to) this.emitEvent({ kind: "status", agentId: id, from, to, agent: shown });
     if (e.type === "permission" && e.phase === "request") this.emitEvent({ kind: "permission", agentId: id, agent: shown, request: { id: e.id, toolName: e.toolName } }); // snapshot lets watch-sets see an already auto-resolved request (ACP) is not pending
     if (e.type === "exit") {
+      if (Number.isSafeInteger(e.compactInputSeq)) {
+        // H3: emit exact tagged process exit on the timeline stream so managed compaction settles without borrowing another turn.
+        this.emitEvent({ kind: "timeline", agentId: id, seq: e.seq, type: "exit", compactInputSeq: e.compactInputSeq, ...(Number.isFinite(e.ts) ? { ts: e.ts } : {}) });
+      }
       const fam = pool;
       if (fam === OPENCODE_GO_POOL) noteGoRunEnded();
       if (fam === GROK_SUB_POOL) void noteGrokRunEnded();

@@ -55,6 +55,14 @@ const COMPACT_GUARD_KEYS = new Set([
   'expectedLane',
   'expectedArchived',
 ]);
+const COMPACT_OWNED_LABEL_KEYS = new Set([
+  'vs.compacted-at',
+  'vs.compact-attempt-id',
+  'vs.compact-attempt-at',
+  'vs.compact-count',
+  'vs.compact-stage',
+  'vs.compact-outcome',
+]);
 
 /**
  * M2: strictly validate an explicitly supplied compactGuard before dispatch.
@@ -2735,25 +2743,31 @@ export class Runner {
     return { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: this._createdPrompt(id) ?? undefined, resume: sessionId };
   }
 
+  // H2: single atomic durable event that both consumes the exact managed input seq in foldEvent and settles pre-delivery cancellation.
+  _dropManagedCompactPreDelivery(id, { seq, sessionId = null, reason = 'pre-delivery-drop' }) {
+    if (!Number.isSafeInteger(seq)) return false;
+    this.store.append(id, 'compacting', {
+      active: false,
+      result: 'cancelled',
+      trigger: 'manual',
+      preDelivery: true,
+      reason,
+      compactInputSeq: seq,
+      ...(sessionId ? { sessionId } : {}),
+    });
+    return true;
+  }
+
   // H1 (idea-4285): transient server-managed /compact inputs never replay unguarded across a runner restart.
-  // Drop only `compactManaged: true` pending entries with explicit clean settlement while leaving ordinary queued work untouched.
+  // Drop only `compactManaged: true` pending entries with a single atomic durable event while leaving ordinary queued work untouched.
   _cancelManagedCompactsOnRecovery(id) {
     if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return 0;
     const f = this._fold(id);
     const managed = (f?.pending ?? []).filter((p) => p.compactManaged === true && Number.isSafeInteger(p.seq));
     if (!managed.length) return 0;
     for (const p of managed) {
-      this.store.append(id, 'compacting', {
-        active: false,
-        result: 'cancelled',
-        trigger: 'manual',
-        preDelivery: true,
-        reason: 'runner-recovery',
-        compactInputSeq: p.seq,
-        ...(p.compactSessionId ? { sessionId: p.compactSessionId } : {}),
-      });
+      this._dropManagedCompactPreDelivery(id, { seq: p.seq, sessionId: p.compactSessionId, reason: 'runner-recovery' });
     }
-    this.store.append(id, 'inputs-consumed', { seqs: managed.map((p) => p.seq), how: 'dropped-recovery' });
     return managed.length;
   }
 
@@ -3417,15 +3431,16 @@ export class Runner {
     if (opts.serverPing === true) provenance.serverPing = true;
     // Persist the validated retry key so clients reconcile by exact identity even across restarts/chip rewrites.
     if (isClientMsgId(opts.clientMsgId)) provenance.clientMsgId = opts.clientMsgId;
-    if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, provenance);
-    // H1 + M2: validate explicitly supplied compactGuard and enforce runner-side synchronous admission preconditions.
+    // M2: validate explicitly supplied compactGuard BEFORE steerOnly or admission; no silent drop.
     if (Object.hasOwn(opts, 'compactGuard') && opts.compactGuard !== undefined) {
+      if (opts.steerOnly === true) throw new Error('compactGuard cannot be combined with steerOnly');
       const checked = validateCompactGuard(opts.compactGuard);
       if (!checked.ok) throw new Error(checked.error);
       opts = { ...opts, compactGuard: checked.guard };
       const deny = this._checkCompactGuard(id, checked.guard);
       if (deny) return { queued: false, rejected: true, reason: deny.reason };
     }
+    if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, provenance);
     // Persist the receipt in the very same event as the accepted input.
     if (opts.pilotReceipt) provenance.pilotReceipt = opts.pilotReceipt;
     let live = this.live.get(id);
@@ -3636,21 +3651,22 @@ export class Runner {
       const capOk = job.compactGuard.requireCompactSupported !== true || fold?.compactSupported === true;
       const authOk = this._compactGuardAuthorityOk(fold, job.compactGuard);
       if (!live?.handle || live.configStale || !sidOk || !capOk || !authOk) {
+        const dropReason = !authOk ? 'role-changed' : !sidOk ? 'session-changed' : !capOk ? 'no-compact' : 'pre-delivery-drop';
         if (Number.isSafeInteger(job.compactInputSeq)) {
-          try { this.store.append(job.id, 'inputs-consumed', { seqs: [job.compactInputSeq], how: 'dropped' }); } catch { /* log gone */ }
+          try {
+            this._dropManagedCompactPreDelivery(job.id, { seq: job.compactInputSeq, sessionId: job.compactGuard.expectedSessionId, reason: dropReason });
+          } catch { /* log gone */ }
         } else {
           this._consumed(job, 'dropped');
+          this.store.append(job.id, 'compacting', {
+            active: false,
+            result: 'cancelled',
+            trigger: 'manual',
+            preDelivery: true,
+            reason: dropReason,
+            ...(job.compactGuard.expectedSessionId ? { sessionId: job.compactGuard.expectedSessionId } : {}),
+          });
         }
-        const dropReason = !authOk ? 'role-changed' : !sidOk ? 'session-changed' : !capOk ? 'no-compact' : 'pre-delivery-drop';
-        this.store.append(job.id, 'compacting', {
-          active: false,
-          result: 'cancelled',
-          trigger: 'manual',
-          preDelivery: true,
-          reason: dropReason,
-          ...(Number.isSafeInteger(job.compactInputSeq) ? { compactInputSeq: job.compactInputSeq } : {}),
-          ...(job.compactGuard.expectedSessionId ? { sessionId: job.compactGuard.expectedSessionId } : {}),
-        });
         // Restore visible status when no queued job remains for this agent (ordinary queued jobs are pumped next untouched).
         if (!this.queue.some((j) => j.id === job.id) && this._fold(job.id)?.lastStatus?.status === 'queued') {
           if (live?.handle && !live.parked && live.status !== 'exited') {
@@ -3772,7 +3788,7 @@ export class Runner {
    * state at write time (status exited/lost with no resumable session: what the server lists as closed and isRetiredAgent
    * counts retired), so a queued or lost agent that came back since the listing is never treated as retired.
    */
-  updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed, returnReplaced } = {}) {
+  updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const isMap = (v) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length > 0;
     if (!isMap(labels)) throw new Error('labels required');
@@ -3788,13 +3804,24 @@ export class Runner {
     for (const [k, allowed] of Object.entries(ifLabels)) {
       if (!allowed.map(String).includes(String(cur[k] ?? '').trim())) return { applied: false };
     }
-    // L1: when requested, atomically capture exact raw stored values (including whitespace; absent -> "") before appending the patch.
+    // H1: for managed compaction attempt stamps (non-empty vs.compact-attempt-id), atomically persist exact raw prior values
+    // ONLY for compact-owned keys on the durable meta event itself; preserve exact legacy CAS return shape { applied: true }.
     const prevLabels = fold?.meta?.labels && typeof fold.meta.labels === 'object' ? fold.meta.labels : {};
-    const replaced = returnReplaced === true
-      ? Object.fromEntries(Object.keys(labels).map((k) => [k, prevLabels[k] === undefined || prevLabels[k] === null ? '' : String(prevLabels[k])]))
-      : undefined;
-    this.store.append(id, 'meta', { patch: { labels: Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, String(v)])) } });
-    return replaced ? { applied: true, replaced } : { applied: true };
+    const stampAttemptId = typeof labels['vs.compact-attempt-id'] === 'string' && labels['vs.compact-attempt-id'].trim()
+      ? labels['vs.compact-attempt-id'].trim()
+      : null;
+    const compactReplaced = stampAttemptId
+      ? Object.fromEntries(
+          Object.keys(labels)
+            .filter((k) => COMPACT_OWNED_LABEL_KEYS.has(k))
+            .map((k) => [k, prevLabels[k] === undefined || prevLabels[k] === null ? '' : String(prevLabels[k])])
+        )
+      : null;
+    this.store.append(id, 'meta', {
+      patch: { labels: Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, String(v)])) },
+      ...(compactReplaced ? { compactReplaced } : {}),
+    });
+    return { applied: true };
   }
 
   // Only metered models need an asynchronous usage fold. Keep ordinary runner
@@ -3913,13 +3940,30 @@ export class Runner {
         return { applied: false };
       }
     }
-    for (const j of this.queue) if (j.id === id) this._consumed(j, 'dropped'); // idea-869: never replayed after an unarchive + restart
+    const droppedManagedSeqs = new Set();
+    for (const j of this.queue) {
+      if (j.id !== id) continue;
+      if (j.compactGuard && Number.isSafeInteger(j.compactInputSeq)) {
+        // H2: single atomic durable event consumes the managed input and settles pre-delivery cancellation on archive.
+        try { this._dropManagedCompactPreDelivery(id, { seq: j.compactInputSeq, sessionId: j.compactGuard.expectedSessionId, reason: 'archived' }); } catch { /* log gone */ }
+        droppedManagedSeqs.add(j.compactInputSeq);
+      } else {
+        this._consumed(j, 'dropped'); // idea-869: never replayed after an unarchive + restart
+      }
+    }
     this.queue = this.queue.filter((j) => j.id !== id); // an archived agent's waiting prompts are dropped
     // idea-869: so are the inputs no job of this runner carries (owed `own` inputs a restart left behind a cut turn, a queued
-    // log's unstarted ones): one marker with no upTo empties the fold's pending, so an unarchive + send/resume never replays them.
+    // log's unstarted ones): drop any remaining managed compact entries via single durable event first, then clear ordinary pending.
     let left = [];
     try { left = this._fold(id)?.pending ?? []; } catch { /* unreadable log */ }
-    if (left.length) { try { this.store.append(id, 'inputs-consumed', { how: 'dropped' }); } catch { /* log gone */ } }
+    for (const p of left) {
+      if (p.compactManaged === true && Number.isSafeInteger(p.seq) && !droppedManagedSeqs.has(p.seq)) {
+        try { this._dropManagedCompactPreDelivery(id, { seq: p.seq, sessionId: p.compactSessionId, reason: 'archived' }); } catch { /* log gone */ }
+        droppedManagedSeqs.add(p.seq);
+      }
+    }
+    const leftOrdinary = left.filter((p) => !droppedManagedSeqs.has(p.seq));
+    if (leftOrdinary.length) { try { this.store.append(id, 'inputs-consumed', { how: 'dropped' }); } catch { /* log gone */ } }
     this._announceQueue();
     const e = this.live.get(id);
     if (e?.handle) {

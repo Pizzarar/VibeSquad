@@ -158,6 +158,12 @@ function attemptOutcomeFromLog(events, { inputSeq = null, minSeq = null, session
       if (!sessionChanged) compactFailed = true;
       continue;
     }
+    // H3: exact tagged process exit terminates this managed attempt without borrowing another turn.
+    if (e.type === "exit") {
+      if (!isThisAttemptEvent) continue;
+      compactFailed = true;
+      break;
+    }
     if (sessionChanged) continue;
     if (e.type === "compacted") {
       if (boundary) break; // later compaction: never borrow its usage/spend/summary
@@ -361,6 +367,11 @@ export function createCompactor({
           preDelivery: ev.preDelivery === true,
           reason: typeof ev.reason === "string" && ev.reason ? ev.reason : null,
         };
+      }
+      else if (ev.kind === "timeline" && ev.type === "exit" && Number.isSafeInteger(evCompactSeq)) {
+        if (Number.isSafeInteger(dispatch.seq) && evSeq !== null && evSeq <= dispatch.seq) return;
+        if (Number.isSafeInteger(dispatch.inputSeq) && evCompactSeq !== dispatch.inputSeq) return;
+        s = { type: "failed", seq: evSeq, compactInputSeq: evCompactSeq };
       }
       else if (ev.kind === "turn_started") s = { type: "started", seq: evSeq, compactInputSeq: evCompactSeq };
       else if (ev.kind === "turn_ended") s = { type: ev.outcome?.kind === "failed" || ev.outcome?.kind === "cancelled" ? "failed" : "ended", seq: evSeq, compactInputSeq: evCompactSeq };
@@ -707,10 +718,11 @@ export function createCompactor({
           labels: labelPatch,
           ifLabels: { ...(runtimeCap ? authorityIfLabels : { role: [String(labels.role ?? "").trim()] }), ...(extraIfLabels ?? {}) },
           ifArchived: Boolean(agent.archivedAt),
-          ...(runtimeCap ? { returnReplaced: true } : {}),
         });
       } catch (e) {
-        if (e?.status !== 404) throw e;
+        // H1: for managed runtime attempts, never blindly treat a generic HTTP 404 as unapplied/unsupported;
+        // rethrow into durable stamp reconciliation so lost/generic 404s resolve against the durable log or fail closed.
+        if (runtimeCap || e?.status !== 404) throw e;
         r = { applied: false, unsupported: true };
       }
       if (r?.unsupported === true) {
@@ -718,7 +730,7 @@ export function createCompactor({
         await runner.updateAgent(id, { labels: labelPatch });
         return { applied: true };
       }
-      return { applied: r?.applied === true, ...(r?.replaced && typeof r.replaced === "object" ? { replaced: r.replaced } : {}) };
+      return { applied: r?.applied === true };
     };
     // L1: preserve exact raw original rollback values separately from trimmed CAS comparison values.
     const rawReplacedValues = {};
@@ -752,6 +764,45 @@ export function createCompactor({
       for (const k of Object.keys(writtenLabels)) rb[k] = source[k] ?? "";
       return rb;
     };
+    // H1: look up our exact durable meta stamp event and its atomically persisted compactReplaced map.
+    const findDurableStampRecord = async () => {
+      try {
+        const events = await readEvents(id);
+        if (!Array.isArray(events)) return { found: false, complete: false, replaced: null, logHasMeta: false };
+        let logHasMeta = false;
+        for (let i = events.length - 1; i >= 0; i--) {
+          const e = events[i];
+          if (e?.type === "meta") logHasMeta = true;
+          if (e?.type === "meta" && e.patch?.labels?.[COMPACT_ATTEMPT_ID_LABEL] === attemptId) {
+            const cr = e.compactReplaced;
+            const complete = Boolean(
+              cr && typeof cr === "object" && !Array.isArray(cr) &&
+              Object.keys(writtenLabels).every((k) => Object.hasOwn(cr, k) && typeof cr[k] === "string")
+            );
+            return { found: true, complete, replaced: complete ? cr : null, logHasMeta: true };
+          }
+        }
+        return { found: false, complete: false, replaced: null, logHasMeta };
+      } catch {
+        return { found: false, complete: false, replaced: null, logHasMeta: false };
+      }
+    };
+    // H1: rollback strictly from exact durable compactReplaced record when meta history exists; fail closed on truncated/incomplete record.
+    const rollbackOwnStamp = async () => {
+      if (!runtimeCap) {
+        const rb = fullRollback(rawReplacedValues);
+        return { rolledBack: await casRollback(rb), rollback: rb };
+      }
+      const rec = await findDurableStampRecord();
+      if (rec.found) {
+        if (!rec.complete) return { rolledBack: false, rollback: null };
+        const rb = fullRollback(rec.replaced);
+        return { rolledBack: await casRollback(rb), rollback: rb };
+      }
+      if (rec.logHasMeta) return { rolledBack: false, rollback: null }; // real meta log exists, but our stamp was truncated out -> fail closed without guessed values
+      const rb = fullRollback(rawReplacedValues);
+      return { rolledBack: await casRollback(rb), rollback: rb };
+    };
     try {
       const wrote = await writeLabels(writtenLabels, runtimeCap ? initialIf : null);
       if (wrote.unsupported) {
@@ -761,60 +812,34 @@ export function createCompactor({
         tried.delete(id);
         return { outcome: "skipped", reason: runtimeCap ? "busy" : "role-changed", ...none };
       }
-      // L1: prefer exact raw stored values atomically returned by runner.updateLabelsIf.
-      if (wrote.replaced && typeof wrote.replaced === "object") {
-        for (const k of Object.keys(writtenLabels)) {
-          if (Object.hasOwn(wrote.replaced, k)) {
-            rawReplacedValues[k] = wrote.replaced[k] === undefined || wrote.replaced[k] === null ? "" : String(wrote.replaced[k]);
-          }
-        }
-      }
     } catch (stampErr) {
       if (!runtimeCap) return finish("failed", { reason: "label-write" });
-      // H2: on lost stamp ack, NEVER send input; reconcile unique durable stamp and roll back only own stamp using exact raw replaced values.
+      // H1 + H2: on lost stamp ack or generic 404, NEVER send input; reconcile exact durable stamp record
+      // and roll back only own live stamp using exact persisted compactReplaced values (never guessed values).
       if (isLocalPreDispatchError(stampErr)) {
         tried.delete(id);
         return finish("failed", { reason: "label-write", labelOwnership: "none" });
       }
-      let foundInLog = false;
-      let logReadable = false;
-      let recoveredReplaced = null;
-      try {
-        const events = await readEvents(id);
-        if (Array.isArray(events)) {
-          logReadable = events.length > 0;
-          const foldedRaw = {};
-          for (let i = 0; i < events.length; i++) {
-            const e = events[i];
-            if (e?.type === "created" && e.meta?.labels && typeof e.meta.labels === "object") {
-              for (const [k, v] of Object.entries(e.meta.labels)) foldedRaw[k] = v === undefined || v === null ? "" : String(v);
-            } else if (e?.type === "meta" && e.patch?.labels && typeof e.patch.labels === "object") {
-              if (e.patch.labels[COMPACT_ATTEMPT_ID_LABEL] === attemptId) {
-                foundInLog = true;
-                recoveredReplaced = {};
-                for (const k of Object.keys(writtenLabels)) recoveredReplaced[k] = foldedRaw[k] ?? "";
-                break;
-              }
-              for (const [k, v] of Object.entries(e.patch.labels)) foldedRaw[k] = v === undefined || v === null ? "" : String(v);
-            }
-          }
-        }
-      } catch { /* unreadable log */ }
+      const stampRec = await findDurableStampRecord();
       const curSnap = await freshAgent(id);
       const stillOwn = Boolean(curSnap?.labels && curSnap.labels[COMPACT_ATTEMPT_ID_LABEL] === attemptId);
       if (stillOwn) {
-        const rbSource = recoveredReplaced ?? rawReplacedValues;
-        const rolledBack = await casRollback(fullRollback(rbSource));
+        if (!stampRec.found || !stampRec.complete) {
+          // Truncated history or missing exact durable compactReplaced -> fail closed without restoring guessed values.
+          return finish("failed", { reason: "label-write", labelOwnership: "lost" });
+        }
+        const rolledBack = await casRollback(fullRollback(stampRec.replaced));
         return finish("failed", { reason: "label-write", labelOwnership: rolledBack ? "rolled-back" : "lost" });
       }
-      if (foundInLog) {
+      if (stampRec.found) {
         // Our stamp landed earlier and a newer writer already replaced it -> never erase newer state.
         return finish("failed", { reason: "label-write", labelOwnership: "lost" });
       }
-      // Proven not applied only if fresh snapshot succeeded and no event landed since preDispatchSeq (or readable log lacks our attemptId).
       const provenUnapplied = Boolean(
         curSnap &&
-        (logReadable || (Number.isSafeInteger(preDispatchSeq) && Number.isSafeInteger(curSnap.lastSeq) && curSnap.lastSeq === preDispatchSeq))
+        Number.isSafeInteger(preDispatchSeq) &&
+        Number.isSafeInteger(curSnap.lastSeq) &&
+        curSnap.lastSeq === preDispatchSeq
       );
       if (provenUnapplied) {
         tried.delete(id);
@@ -822,25 +847,28 @@ export function createCompactor({
       }
       return finish("failed", { reason: "label-write", labelOwnership: "lost" });
     }
-    // H1: reconcile exact durable managed input by clientMsgId === attemptId when POST response is lost or lacks inputSeq.
-    const reconcileManagedInputSeq = async () => {
+    // M1 + H1: confirm durable input clientMsgId + compactSessionId + compactManaged + seq > preDispatchSeq
+    // for BOTH accepted acks and lost-ack recovery; a wrong-but-newer seq can never bind.
+    const matchesManagedInput = (e) => (
+      e?.type === "input" &&
+      e.compactManaged === true &&
+      e.clientMsgId === attemptId &&
+      (!startSessionId || e.compactSessionId === startSessionId) &&
+      isValidManagedInputSeq(e.seq, preDispatchSeq)
+    );
+    const confirmOrReconcileManagedInputSeq = async (ackSeq = null) => {
       if (!attemptId) return null;
       const deadline = Date.now() + Math.min(settleMs, 300);
       for (;;) {
         try {
           const events = await readEvents(id);
           if (Array.isArray(events)) {
+            if (isValidManagedInputSeq(ackSeq, preDispatchSeq)) {
+              const exact = events.find((e) => e?.seq === ackSeq);
+              if (exact && matchesManagedInput(exact)) return ackSeq;
+            }
             for (let i = events.length - 1; i >= 0; i--) {
-              const e = events[i];
-              if (
-                e?.type === "input" &&
-                e.compactManaged === true &&
-                e.clientMsgId === attemptId &&
-                Number.isSafeInteger(e.seq) &&
-                (!Number.isSafeInteger(preDispatchSeq) || e.seq > preDispatchSeq)
-              ) {
-                return e.seq;
-              }
+              if (matchesManagedInput(events[i])) return events[i].seq;
             }
           }
         } catch { /* unreadable log */ }
@@ -911,15 +939,14 @@ export function createCompactor({
         // ambiguous and must reconcile exact durable input by clientMsgId.
         if (isLocalPreDispatchError(sendErr)) {
           if (!armed) return finish("failed", { reason: "send", labelOwnership: "owned" });
-          const rollback = fullRollback();
-          const rolledBack = await casRollback(rollback);
+          const { rolledBack, rollback } = await rollbackOwnStamp();
           return finish("failed", {
             reason: "send",
             ...(rolledBack ? { uncounted: true, rollback } : {}),
             labelOwnership: rolledBack ? "rolled-back" : "lost",
           });
         }
-        const recoveredSeq = await reconcileManagedInputSeq();
+        const recoveredSeq = await confirmOrReconcileManagedInputSeq(null);
         if (!isValidManagedInputSeq(recoveredSeq, preDispatchSeq)) {
           return finish("failed", { reason: "send", labelOwnership: "owned" });
         }
@@ -937,18 +964,14 @@ export function createCompactor({
           // H1 + M1: explicit authenticated runner-side admission precondition rejection.
           // Restore every stamped key atomically under exact CAS if still the attempt owner.
           tried.delete(id);
-          const rollback = fullRollback();
-          const rolledBack = await casRollback(rollback);
+          const { rolledBack } = await rollbackOwnStamp();
           const skipReason = sent.reason === "busy" ? "busy" : sent.reason === "role-changed" ? "role-changed" : "no-compact";
           return { outcome: "skipped", reason: skipReason, ...(runtimeCap ? { labelOwnership: rolledBack ? "rolled-back" : "lost" } : {}) };
         }
         if (runtimeCap) {
-          // M1: inputSeq must be strictly after preDispatchSeq; invalid/missing ack reconciles by durable clientMsgId.
-          if (isValidManagedInputSeq(sent?.inputSeq, preDispatchSeq)) {
-            inputSeq = sent.inputSeq;
-          } else {
-            inputSeq = await reconcileManagedInputSeq();
-          }
+          // M1: ALWAYS confirm durable input clientMsgId + session + managed + seq > preDispatchSeq;
+          // wrong-but-newer ack seq can never bind.
+          inputSeq = await confirmOrReconcileManagedInputSeq(sent?.inputSeq);
           if (!isValidManagedInputSeq(inputSeq, preDispatchSeq)) {
             // H2: fail closed without falling through to legacy untagged paths when managed input identity is missing/invalid.
             return finish("failed", { reason: "missing-identity", labelOwnership: "owned" });
@@ -974,8 +997,7 @@ export function createCompactor({
     if (got?.status === "dropped-pre-delivery") {
       // M1: proven not-executed pre-delivery drop -> full atomic CAS rollback -> rolled-back | lost (no pin).
       tried.delete(id);
-      const rollback = fullRollback();
-      const rolledBack = await casRollback(rollback);
+      const { rolledBack } = await rollbackOwnStamp();
       const skipReason = got.reason === "busy"
         ? "busy"
         : got.reason === "role-changed"

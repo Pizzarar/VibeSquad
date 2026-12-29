@@ -1760,9 +1760,9 @@ test("idea-4285 H1 (r3): runner recovery drops transient server-managed /compact
   assert.equal(prompts2.some((p) => p.includes("/compact")), false, "transient managed /compact must never replay unguarded on recovery");
   assert.equal(prompts2.some((p) => p.includes("ordinary follow-up after restart")), true, "ordinary queued work must replay unchanged");
   const tl = runner2.timeline(id);
-  const settled = tl.find((e) => e.type === "compacting" && e.result === "cancelled" && e.reason === "runner-recovery" && e.compactInputSeq === cEv.seq);
-  assert.ok(settled, "dropped managed compaction must emit explicit clean settlement with durable attribution");
-  assert.ok(tl.some((e) => e.type === "inputs-consumed" && Array.isArray(e.seqs) && e.seqs.includes(cEv.seq)), "inputs-consumed drops only managed seq");
+  const settled = tl.find((e) => e.type === "compacting" && e.preDelivery === true && e.result === "cancelled" && e.reason === "runner-recovery" && e.compactInputSeq === cEv.seq);
+  assert.ok(settled, "H2: dropped managed compaction emits single atomic durable preDelivery event");
+  assert.equal(runner2._fold(id).pending.some((p) => p.seq === cEv.seq), false, "H2: single durable event atomically consumes managed input seq from fold pending");
 });
 
 test("idea-4285 H2+H3+cancel (r3): real Runner + ACP + reduceTurn + createCompactor survives ordinary input queued during compaction and handles normal cancellation", async () => {
@@ -1945,12 +1945,13 @@ test("idea-4285 H1 (r4): guarded queued /compact rejected at delivery consumes e
     assert.equal(promptsByAgent.target.includes("/compact"), false, "withdrawn /compact must not be delivered");
     const tl = runner.timeline(targetId);
     assert.ok(
-      tl.some((e) => e.type === "inputs-consumed" && Array.isArray(e.seqs) && e.seqs.includes(compactReceipt.inputSeq)),
-      `exact inputSeq ${compactReceipt.inputSeq} must be consumed`,
+      tl.some((e) => e.type === "compacting" && e.preDelivery === true && e.result === "cancelled" && e.compactInputSeq === compactReceipt.inputSeq),
+      "H2: delivery rejection emits single atomic durable preDelivery cancelled event",
     );
-    assert.ok(
-      tl.some((e) => e.type === "compacting" && e.result === "cancelled" && e.compactInputSeq === compactReceipt.inputSeq),
-      "delivery rejection emits correlated cancelled compacting event",
+    assert.equal(
+      runner._fold(targetId).pending.some((p) => p.seq === compactReceipt.inputSeq),
+      false,
+      `H2: exact inputSeq ${compactReceipt.inputSeq} atomically consumed from fold pending`,
     );
     assert.equal(runner.status(targetId).status, "idle", "visible status must be restored to idle (never stuck queued)");
     if (withOrdinaryJob) {
@@ -2117,8 +2118,8 @@ test("idea-4285 H2 (r5): actual HTTP -> RunnerBackend -> Runner revalidates role
     assert.equal(promptsByRole.lead.includes("/compact"), false, "retired lead must never receive queued /compact even with unchanged session");
     assert.equal(runner.status(leadId).status, "idle", "visible status restored to idle after queued drop");
     const tl = runner.timeline(leadId);
-    assert.ok(tl.some((e) => e.type === "inputs-consumed" && Array.isArray(e.seqs) && e.seqs.includes(queued.inputSeq)));
-    assert.ok(tl.some((e) => e.type === "compacting" && e.result === "cancelled" && e.compactInputSeq === queued.inputSeq));
+    assert.ok(tl.some((e) => e.type === "compacting" && e.preDelivery === true && e.result === "cancelled" && e.compactInputSeq === queued.inputSeq));
+    assert.equal(runner._fold(leadId).pending.some((p) => p.seq === queued.inputSeq), false);
 
     // Ordinary input (no compactGuard) still works without any new gate.
     const ord = await backend.sendAgentPrompt(leadId, "ordinary question", { owner: true });
@@ -2651,6 +2652,204 @@ test("idea-4285 H1+H2+H3+M1+M2+L1 (r8): true HTTP loopback transaction permutati
     assert.equal(resStale.outcome, "ok", "M1: stale inputSeq ack reconciles by durable clientMsgId");
     assert.equal(resStale.after, 41_000);
     assert.equal(resStale.labelOwnership, "owned");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("idea-4285 H1-H3+M1-M3 (r9): durable compactReplaced & truncated-history fail-closed, archive single-event drop, exact tagged process exit (with/without stream), wrong-but-newer inputSeq, backend/runner guard validation, session/load command offer preservation", async () => {
+  // 1. M3: session/load replay preserves current-session available_commands_update while suppressing replayed transcript & foreign updates.
+  {
+    const emitted = [];
+    const spawnImpl = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => child.emit("exit", null, "SIGTERM");
+      child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+      child.stdin.on("data", (d) => {
+        for (const l of String(d).split("\n").filter(Boolean)) {
+          const m = JSON.parse(l);
+          if (m.method === "initialize") {
+            child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, agentCapabilities: { loadSession: true } } });
+          } else if (m.method === "_codex/hooks/list") {
+            child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "not found" } });
+          } else if (m.method === "session/load") {
+            // While replaying === true: emit replayed transcript (must be suppressed), foreign command withdrawal (suppressed),
+            // and current-session command offer (must be preserved!).
+            upd(child, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "REPLAYED_OLD_TRANSCRIPT" } }, "S-loaded");
+            upd(child, { sessionUpdate: "available_commands_update", availableCommands: [] }, "S-foreign");
+            upd(child, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", input: null }] }, "S-loaded");
+            setImmediate(() => child.push({ jsonrpc: "2.0", id: m.id, result: { configOptions: [{ id: "model", category: "model", currentValue: "gpt-6.2-sol", options: [{ value: "gpt-6.2-sol" }] }] } }));
+          }
+        }
+      });
+      return child;
+    };
+    const adapter = createAcpAdapter({ spawnImpl, provider: "codex", mcp: false, resolved: { file: "/bin/fake", args: [] } });
+    const h = adapter.start({ cwd: ".", model: "gpt-6.2-sol", resume: "S-loaded", emit: (type, data) => emitted.push({ type, data }) });
+    await h.ready;
+    h.kill();
+    assert.equal(emitted.some((e) => e.type === "output" && e.data?.text?.includes("REPLAYED_OLD_TRANSCRIPT")), false, "M3: replayed transcript must stay suppressed");
+    const sessEv = emitted.findLast((e) => e.type === "session" && e.data?.sessionId === "S-loaded");
+    assert.equal(sessEv?.data?.compactSupported, true, "M3: current-session command offer preserved during session/load replay");
+  }
+
+  // 2. H1 (truncated history + exact compactReplaced), H2 (archive single-event drop), H3 (exact tagged process exit with & without stream),
+  // M1 (wrong-but-newer inputSeq), M2 (backend/runner guard validation before steer/send).
+  let childToCrash = null;
+  let releaseBlocker = null;
+  let spawnIdx = 0;
+  const spawnImpl = () => {
+    const role = spawnIdx++ === 0 ? "main" : spawnIdx === 2 ? "blocker" : "archTarget";
+    const sid = role === "main" ? "S-main" : role === "blocker" ? "S-block" : "S-arch";
+    const child = new EventEmitter();
+    if (role === "main") childToCrash = child;
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit("exit", null, "SIGTERM");
+    child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
+    child.stdin.on("data", (d) => {
+      for (const l of String(d).split("\n").filter(Boolean)) {
+        const m = JSON.parse(l);
+        if (m.method === "initialize") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, agentCapabilities: {} } });
+        } else if (m.method === "_codex/hooks/list") {
+          child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "not found" } });
+        } else if (m.method === "session/new") {
+          child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: sid, configOptions: [{ id: "model", category: "model", currentValue: "gpt-6.2-sol", options: [{ value: "gpt-6.2-sol" }] }] } });
+          setImmediate(() => upd(child, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", input: null }] }, sid));
+        } else if (m.method === "session/prompt") {
+          const text = m.params.prompt.map((p) => p.text ?? "").join("");
+          if (role === "blocker" && text === "hold slot") {
+            releaseBlocker = () => child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          } else if (role === "main" && text === "/compact") {
+            // H3: crash process mid-managed-compaction!
+            setTimeout(() => child.emit("exit", 1, null), 20);
+          } else {
+            upd(child, { sessionUpdate: "usage_update", used: 220_000, size: 258_400 }, sid);
+            child.push({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      }
+    });
+    return child;
+  };
+
+  const home = tmp();
+  const runner = new Runner({
+    dir: path.join(home, "runner"),
+    adapters: { codex: createAcpAdapter({ spawnImpl, provider: "codex", mcp: false, resolved: { file: "/bin/fake", args: [] } }) },
+    turnCaps: { codex: 1, other: 1 },
+  });
+  const token = "test-tok-r9";
+  const server = createServer(runner, { token });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  writeDiscovery(home, { port, token });
+
+  let intercept = "none";
+  let wrongSeqValue = null;
+  const fetchImpl = async (url, init) => {
+    const u = String(url);
+    if (init?.method === "POST" && /\/labels-if$/.test(u) && intercept === "drop-stamp-ack") {
+      intercept = "none";
+      await fetch(url, init);
+      const err = new Error("socket closed after stamp");
+      err.cause = { code: "UND_ERR_SOCKET" };
+      throw err;
+    }
+    if (init?.method === "POST" && /\/input$/.test(u) && intercept === "wrong-newer-seq") {
+      intercept = "none";
+      const res = await fetch(url, init);
+      const data = await res.json();
+      data.inputSeq = wrongSeqValue;
+      return new Response(JSON.stringify(data), { status: res.status, headers: { "content-type": "application/json" } });
+    }
+    return fetch(url, init);
+  };
+  const client = new RunnerClient({ home, env: {}, fetchImpl });
+  const backend = new RunnerBackend({ client });
+  let truncateLog = false;
+  const compactor = createCompactor({
+    runner: backend,
+    timeoutMs: 800,
+    queueTimeoutMs: 800,
+    settleMs: 120,
+    idlePollMs: 20,
+    readEvents: (agentId) => (truncateLog ? [] : runner.timeline(agentId)),
+  });
+
+  try {
+    const mainId = runner.create({
+      provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "init main",
+      meta: { role: "lead", team: "t1", lane: "l1", labels: { "vs.compact-count": "  1  ", "custom.secret": "keep-private" } },
+    });
+    await settle(6);
+
+    // M2: RunnerBackend.sendAgentPrompt & Runner.send reject malformed / falsy / steerOnly compactGuard before dispatch.
+    for (const bad of [false, null, "", "bad", [], {}]) {
+      await assert.rejects(() => backend.sendAgentPrompt(mainId, "/compact", { compactGuard: bad }), /compactGuard/);
+    }
+    await assert.rejects(() => backend.sendAgentPrompt(mainId, "/compact", { steerOnly: true, compactGuard: { requireCompactSupported: true, expectedSessionId: "S-main", expectedRole: "lead", expectedTeam: "t1", expectedLane: "l1", expectedArchived: false } }), /steerOnly/);
+    assert.throws(() => runner.send(mainId, "/compact", { steerOnly: true, compactGuard: { requireCompactSupported: true, expectedSessionId: "S-main", expectedRole: "lead", expectedTeam: "t1", expectedLane: "l1", expectedArchived: false } }), /steerOnly/);
+
+    // H1: lost stamp ack with TRUNCATED log history fails closed as "lost" without restoring guessed values;
+    // durable meta event persists compactReplaced ONLY for compact-owned keys (never custom.secret).
+    intercept = "drop-stamp-ack";
+    truncateLog = true;
+    const snapTrunc = (await backend.fetchAgent(mainId)).agent;
+    const resTrunc = await compactor.run(snapTrunc, {
+      focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "2" },
+    });
+    truncateLog = false;
+    assert.equal(resTrunc.outcome, "failed");
+    assert.equal(resTrunc.reason, "label-write");
+    assert.equal(resTrunc.labelOwnership, "lost", "H1: truncated history on lost stamp ack must fail closed without guessed rollback");
+    const stampMeta = runner.timeline(mainId).findLast((e) => e.type === "meta" && e.patch?.labels?.["vs.compact-attempt-id"]);
+    assert.equal(stampMeta?.compactReplaced?.["vs.compact-count"], "  1  ", "H1: durable compactReplaced stores exact raw prior whitespace");
+    assert.equal("custom.secret" in (stampMeta?.compactReplaced ?? {}), false, "H1: compactReplaced never leaks non-compact metadata");
+
+    // H3 + M1: wrong-but-newer inputSeq cannot bind (reconciles by exact clientMsgId+session+managed) AND exact tagged process exit settles promptly!
+    const ord = runner.send(mainId, "ordinary ping");
+    await settle(6);
+    const ordEv = runner.timeline(mainId).findLast((e) => e.type === "input" && e.text === "ordinary ping");
+    wrongSeqValue = ordEv.seq; // newer than pre-existing, but NOT our managed input!
+    intercept = "wrong-newer-seq";
+    const snapCrash = (await backend.fetchAgent(mainId)).agent;
+    const t0 = Date.now();
+    const resCrash = await compactor.run(snapCrash, {
+      focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "3" },
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(resCrash.outcome, "failed", "H3: exact tagged process exit settles managed compaction as failed");
+    assert.equal(resCrash.labelOwnership, "owned");
+    assert.ok(elapsed < 500, `H3: tagged process exit must settle promptly without waiting for timeoutMs (got ${elapsed}ms)`);
+    assert.ok(runner.timeline(mainId).some((e) => e.type === "exit" && Number.isSafeInteger(e.compactInputSeq)), "H3: durable exit carries exact compactInputSeq");
+
+    // H2: archive() drops queued managed /compact via ONE atomic durable preDelivery event without leaving it pending.
+    const blockerId = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "init block" });
+    await settle(6);
+    const archId = runner.create({ provider: "codex", cwd: ".", model: "gpt-6.2-sol", prompt: "init arch", meta: { role: "lead", team: "t1", lane: "l1" } });
+    await settle(6);
+    runner.send(blockerId, "hold slot");
+    await settle(4);
+    assert.ok(releaseBlocker);
+    const snapArch = (await backend.fetchAgent(archId)).agent;
+    const archRunP = compactor.run(snapArch, {
+      focus: "keep", cap: 150_000, armed: true, labels: { "vs.compact-stage": "150000", "vs.compact-count": "1" },
+    });
+    await settle(6);
+    runner.archive(archId);
+    const resArch = await archRunP;
+    releaseBlocker();
+    const archDropEv = runner.timeline(archId).find((e) => e.type === "compacting" && e.preDelivery === true && e.reason === "archived");
+    assert.ok(archDropEv, "H2: archive emits single atomic durable preDelivery drop event");
+    assert.equal(runner._fold(archId).pending.length, 0, "H2: durable preDelivery event atomically consumes managed input on archive");
+    assert.equal(resArch.outcome, "skipped");
+    assert.equal(resArch.labelOwnership, "lost", "H2: archive changes ifArchived so CAS rollback fails closed as lost without mutating archived agent");
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
