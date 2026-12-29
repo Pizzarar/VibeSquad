@@ -685,8 +685,12 @@ test('idea-4306: reviewer FAIL precision uses the first intervening tip and an i
   assert.deepEqual([p.successRate, p.successBasis, p.passShare], [0.5, 'reviewer-fail-precision', 0.125]);
   assert.deepEqual([p.failsConfirmed, p.failsFalse, p.failsUnknown], [1, 1, 5]);
   assert.equal(u.byRole.find((r) => r.role === 'worker').successRate, 0.5);
-  assert.match(buildUsageReviewPrompt(u, { home }), /FAIL precision 0\.5.*1 confirmed, 1 false, 5 unknown/);
-  assert.match(usageToMarkdown(u), /FAIL precision 0\.5.*1 confirmed, 1 false, 5 unknown/);
+  const prompt = buildUsageReviewPrompt(u, { home });
+  const precisionLine = /FAIL precision 0\.5 \(n = 2, 1 confirmed, 1 false\)\. Unknown FAILs = 5/;
+  assert.match(prompt, precisionLine);
+  assert.match(prompt, /Never rank reviewers on FAIL precision alone/);
+  assert.match(prompt, /Writers may edit cited files even when a finding was unwarranted/);
+  assert.match(usageToMarkdown(u), precisionLine);
 });
 
 test('idea-4306: async export resolves a real Git descendant and deduplicates attested FAILs', async () => {
@@ -725,6 +729,8 @@ test('idea-4306: async export resolves a real Git descendant and deduplicates at
     const read = async (until) => (await getUsageAsync({ home, since: '2026-12-20', until, forExport: true })).byProfile[0];
     const terminal = await read('2026-12-20');
     assert.deepEqual([terminal.successRate, terminal.failsConfirmed, terminal.failsFalse, terminal.failsUnknown], [null, 0, 0, 1]);
+    assert.match(buildUsageReviewPrompt({ byProfile: [terminal] }, { home }),
+      /FAIL precision no signal \(n = 0, 0 confirmed, 0 false\)\. Unknown FAILs = 1/);
     const resolved = await read('2026-12-21');
     assert.deepEqual([resolved.successRate, resolved.failsConfirmed, resolved.failsFalse, resolved.failsUnknown], [1, 1, 0, 0]);
   } finally {

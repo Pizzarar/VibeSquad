@@ -377,8 +377,8 @@ test("idea-4306: profile success shows FAIL precision and keeps legacy PASS shar
   assert.match(successTooltip(by["Implement - Sonnet"]), /first try/);
   assert.equal(successText(by["Review - Old"]), "—");
   assert.equal(successText(by["Review - Sol"]), "75%");
-  assert.match(successTooltip(by["Review - Sol"]), /FAIL precision.*3 confirmed, 1 false, 2 unknown/);
-  assert.match(successTooltip(by["Review - Unknown"]), /FAIL precision.*0 confirmed, 0 false, 4 unknown/);
+  assert.match(successTooltip(by["Review - Sol"]), /FAIL precision \(n = 4, 3 confirmed, 1 false\)\. Unknown FAILs = 2/);
+  assert.match(successTooltip(by["Review - Unknown"]), /FAIL precision \(n = 0, 0 confirmed, 0 false\)\. Unknown FAILs = 4/);
 });
 
 const au = {

@@ -493,7 +493,10 @@ const SUCCESS_BASIS_LABEL: Record<string, string> = {
 export const successText = (p: Pick<ProfileView, "successRate">): string => pctText(p.successRate);
 export function successTooltip(p: Pick<ProfileView, "successBasis" | "reviewerFails">): string {
   const counts = p.reviewerFails;
-  if (counts) return `Reviewer FAIL precision (${counts.failsConfirmed} confirmed, ${counts.failsFalse} false, ${counts.failsUnknown} unknown)`;
+  if (counts) {
+    const n = counts.failsConfirmed + counts.failsFalse;
+    return `Reviewer FAIL precision (n = ${n}, ${counts.failsConfirmed} confirmed, ${counts.failsFalse} false). Unknown FAILs = ${counts.failsUnknown}`;
+  }
   return SUCCESS_BASIS_LABEL[p.successBasis] ?? p.successBasis;
 }
 

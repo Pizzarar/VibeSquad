@@ -4850,7 +4850,8 @@ function formatRouteChangedLine(rc) {
 function reviewerPrecisionText(row) {
   const precision = row.successBasis === FAIL_PRECISION_BASIS ? row.successRate : "no signal";
   if (row.failsConfirmed === undefined) return "FAIL precision no signal (counts unavailable)";
-  return `FAIL precision ${precision} (${row.failsConfirmed} confirmed, ${row.failsFalse} false, ${row.failsUnknown} unknown)`;
+  const n = row.failsConfirmed + row.failsFalse;
+  return `FAIL precision ${precision} (n = ${n}, ${row.failsConfirmed} confirmed, ${row.failsFalse} false). Unknown FAILs = ${row.failsUnknown}`;
 }
 
 /** Compact prompt from the usage payload: totals, limits, loops, spawn storms, by-profile and per-lane review rounds, plus
@@ -4878,7 +4879,7 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     out.push(`Parallel dispatch fan-out (normal, not storms — do not recommend a storm cap for these): ${fanOut.length} burst${fanOut.length === 1 ? "" : "s"} (${totalSpawns} spawns).`);
   }
   const bp = u.byProfile ?? [];
-  out.push("Assess reviewer quality using FAIL precision (confirmed / (confirmed + false)) and cite all three counts. Unknown FAILs are outside the denominator. PASS share and PASS-line rates are informational only and cannot support reviewer quality or routing recommendations.");
+  out.push("Never rank reviewers on FAIL precision alone. Writers may edit cited files even when a finding was unwarranted. Report FAIL precision (confirmed / n) with n = confirmed + false. Report unknown FAILs separately. PASS share and legacy PASS-line rates are informational only.");
   out.push("By provider/profile/role (runs | turns | costUsd | successRate (basis) | costPerMergedUnit | avgReviewRounds | fixAfterMergeRate):");
   for (const g of bp.slice(0, 30)) {
     const success = g.jobKind === "reviewer" || g.successBasis === "reviewer-pass-lines" || g.successBasis === FAIL_PRECISION_BASIS
