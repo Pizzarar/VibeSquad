@@ -573,10 +573,11 @@ export function startTokenWatcher({
     const source = ev.kind === "roster" ? "roster" : "agent";
     // idea-2910 r2: a roster replay (server restart) lands whole before any evaluation reads `live`: a capped lead evaluated ahead
     // of its successor's row would read its stamp as orphaned and hand off a second time.
+    const previousLive = source === "roster" ? new Map(live) : live;
     if (source === "roster") for (const agent of agents) if (agent?.id) live.set(agent.id, agent);
     for (const agent of agents) {
       if (!agent?.id) continue;
-      const previous = live.get(agent.id);
+      const previous = previousLive.get(agent.id);
       live.set(agent.id, agent);
       if (!isLiveBuddy(agent)) {
         clearCooldownTimer(agent.id);

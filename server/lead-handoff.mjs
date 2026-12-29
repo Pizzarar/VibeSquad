@@ -3904,11 +3904,18 @@ export function createLeadHandoffCoordinator(deps = {}) {
         : compactSupported && used >= flagTokens && compactFailures(labels, currentCap, flagTokens) > COMPACT_RETRY_LIMIT;
       if (!pilotLane || !stillHeld) await setCompactStatus("");
     }
+    // Use one dispatch decision so a held retry cannot suppress a pending note.
+    const plan = typeof deps.compactStep === "function" && canTryCompact && !handoffUnderway()
+      ? compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() })
+      : null;
+    const attempt = latestCompactAttempt(labels, flagTokens);
+    const retryCoolingDownFor = (cap) =>
+      attempt.threshold === cap && attempt.ms > 0 && nowMs() - attempt.ms < COMPACT_RETRY_COOLDOWN_MS;
+    const compactDueNow = plan?.action === "compact" && compactSupported && !retryCoolingDownFor(plan.cap) &&
+      (!(pilotLane || plan.cap === autoHandoffTokens) || compactFailures(labels, plan.cap, flagTokens) <= COMPACT_RETRY_LIMIT);
     if (pilotLane && canTryCompact && !handoffUnderway()) {
       const pendingCompactCount = Number(labels[COMPACT_COUNT_LABEL]) || 0;
       const sentNoteCount = Number(labels[COMPACT_NOTE_COUNT_LABEL]) || 0;
-      const compactDueNow = compactSupported && typeof deps.compactStep === "function" &&
-        compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() }).action === "compact";
       if (pendingCompactCount > 0 && pendingCompactCount > sentNoteCount && !compactDueNow) {
         const flushed = await deliverPostCompactNote(pendingCompactCount);
         if (flushed.sent && used < autoHandoffTokens) {
@@ -3917,19 +3924,13 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    const attempt = latestCompactAttempt(labels, flagTokens);
-    const retryCoolingDownFor = (cap) =>
-      attempt.threshold === cap && attempt.ms > 0 && nowMs() - attempt.ms < COMPACT_RETRY_COOLDOWN_MS;
-
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
     // Turn-count lead rotation is retired; leads compact in place at 150k and 250k.
     // Successful compactions have no life cap. Failed attempts have a
     // threshold-specific cooldown and a bounded retry at the handoff stage.
-    if (typeof deps.compactStep === "function" && canTryCompact && !handoffUnderway()) {
-      const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() });
-      if (plan.action === "compact" && (!compactSupported || retryCoolingDownFor(plan.cap) ||
-          ((pilotLane || plan.cap === autoHandoffTokens) && compactFailures(labels, plan.cap, flagTokens) > COMPACT_RETRY_LIMIT))) {
+    if (plan && !handoffUnderway()) {
+      if (plan.action === "compact" && !compactDueNow) {
         // Keep walking to the single Stage 3 decision below.
       } else if (plan.action === "rearm") {
         compactCrossing.rearm(lead.id, plan.count);

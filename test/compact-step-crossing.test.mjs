@@ -2795,3 +2795,41 @@ test("N1 M1: native 250k failure cools despite an earlier 150k stage", async t =
   assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
   assert.equal(r.created.length, 0);
 });
+
+for (const [status, tokens] of [["running", 260_000], ["idle", 120_000]]) {
+  test(`N1 L1: busy roster replay catches ${status === "running" ? "idle edge" : "token jump"}`, async t => {
+    const { r, w } = setupOneChat();
+    t.after(() => w.stop());
+    const a = { ...lead("rn-roster-" + status), status };
+    r.agents.set(a.id, a);
+    r.usage(a.id, tokens);
+    a.status = "idle";
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    r.emit({ kind: "roster", agents: [{ ...a }] });
+    assert.ok(await until(() => a.labels[COMPACT_OUTCOME_LABEL] === "ok", 1500));
+    assert.equal(compacts(r).length, 1);
+    assert.equal(r.created.length, 0);
+  });
+}
+
+for (const [failures, expected] of [["1", "compact-cooling"], ["2", "compact-exhausted"]]) {
+  test(`N1 L2: One Chat flushes a deferred note once during ${expected}`, async t => {
+    const { r, w } = setupOneChat();
+    t.after(() => w.stop());
+    const a = { ...lead("rn-held-note-" + failures, {
+      [COMPACT_COUNT_LABEL]: "1",
+      [COMPACT_STAGE_LABEL]: String(FLAG),
+      [COMPACT_OUTCOME_LABEL]: "failed",
+      [COMPACT_ATTEMPT_AT_LABEL]: new Date(Date.now() - (failures === "2" ? 660_000 : 0)).toISOString() + "|" + AUTO,
+      "vs.compact-failures": failures,
+    }), lastUsage: { contextWindowUsedTokens: 260_000 } };
+    r.agents.set(a.id, a);
+    assert.equal((await w.evaluate({ ...a })).result.stage, expected);
+    assert.equal(recallNotes(r).length, 1);
+    assert.equal(a.labels[COMPACT_NOTE_COUNT_LABEL], "1");
+    assert.equal((await w.evaluate({ ...a })).result.stage, expected);
+    assert.equal(recallNotes(r).length, 1);
+    assert.equal(compacts(r).length, 0);
+    assert.equal(r.created.length, 0);
+  });
+}
