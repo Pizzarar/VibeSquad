@@ -6422,10 +6422,14 @@ async function commandScratch(flags) {
     return 0;
   }
   if (sub === "list" || sub === "ls") {
-    let creatorCwds = null;
-    if (isLocal) {
-      try { creatorCwds = scratchCreatorCwds(listRunnerAgentsSync()); } catch {}
-    }
+    // Only legacy review rows need the creator's cwd. Resolve it on demand within the listing budget.
+    const creatorCwds = { get: (id) => {
+      if (!id) return undefined;
+      try {
+        const agent = readRunnerAgentSync(id);
+        return agent?.cwd ?? agent?.config?.cwd;
+      } catch { return undefined; }
+    } };
     const rows = isLocal ? listLocalScratch({ root, creatorCwds }) : await listRemoteScratch({ root, host });
     process.stdout.write(flags.json ? JSON.stringify(rows, null, 2) + "\n" : formatScratchList(rows));
     return 0;

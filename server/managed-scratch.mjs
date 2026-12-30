@@ -36,6 +36,7 @@ import {
   removeTreeNoFollow,
   resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
+  stepGit,
   sweepBases,
   sweepIdleWorkerMs,
   sweepLiveAgentIds,
@@ -697,7 +698,7 @@ export function scratchDirt(dir, { git = defaultGit, maxDirs = SCRATCH_DIRT_MAX_
 
 // ── merged state ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
-function repoContext(cache, repoRoot, git) {
+function repoContext(cache, repoRoot, git, fetch = true) {
   const key = keyOf(repoRoot);
   if (cache.has(key)) return cache.get(key);
   let ctx;
@@ -705,7 +706,7 @@ function repoContext(cache, repoRoot, git) {
   else {
     let def;
     try {
-      def = detectDefaultBranch(repoRoot, { git });
+      def = detectDefaultBranch(repoRoot, { git, fetch });
     } catch {
       def = { name: null, refs: [] };
     }
@@ -733,9 +734,9 @@ function branchTip(repoRoot, branch, git) {
  * Forge-side merged judgement of a record: { merged: true | false | null, how, tip, reason }. null = unknown (kept): repo
  * gone, no default branch, the default branch itself, branch missing (deleted after merge counts as unknown: fail closed).
  */
-export function scratchMergedState(rec, { git = defaultGit, cache = new Map() } = {}) {
+export function scratchMergedState(rec, { git = defaultGit, cache = new Map(), fetch = true } = {}) {
   if (!rec?.repoRoot || !rec?.branch) return { merged: null, reason: "merged-unknown" };
-  const ctx = repoContext(cache, rec.repoRoot, git);
+  const ctx = repoContext(cache, rec.repoRoot, git, fetch);
   if (ctx.error) return { merged: null, reason: ctx.error };
   if (!ctx.def.refs.length) return { merged: null, reason: "no-default-branch" };
   if (PROTECTED.has(rec.branch.toLowerCase()) || rec.branch === ctx.def.name) return { merged: null, reason: "default-branch" };
@@ -788,11 +789,11 @@ function legacyReviewSources(rec, creatorCwds, worktreeRoot) {
   return candidates;
 }
 
-function reviewState(rec, { git, cache, creatorCwds, worktreeRoot }) {
+function reviewState(rec, { git, cache, creatorCwds, worktreeRoot, fetch = true }) {
   const unknown = { reason: "review-unknown" };
   const { repoRoot, unit } = rec;
   if (!repoRoot || !rec.branch) return unknown;
-  const ctx = repoContext(cache, repoRoot, git);
+  const ctx = repoContext(cache, repoRoot, git, fetch);
   if (!ctx.def?.refs.length) return unknown;
   try {
     if (keyOf(git(["rev-parse", "--show-toplevel"], repoRoot).trim()) !== keyOf(repoRoot)) return unknown;
@@ -1702,14 +1703,48 @@ export async function sweepRemoteScratchPhase({
 
 // ── list ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
+export const SCRATCH_LIST_BUDGET_MS = 30_000;
+
+function scratchListBudget(git, clock, deadline) {
+  const step = { deadline, timedOut: false };
+  const boundedGit = stepGit(
+    (args, cwd, opts) => git(args, cwd, { ...opts, env: { ...opts.env, GIT_NO_LAZY_FETCH: "1" } }),
+    step,
+    clock,
+  );
+  return {
+    git: boundedGit,
+    get expired() { return step.timedOut || clock() >= deadline; },
+  };
+}
+
+function setListMergedState(row, budget, lookup) {
+  const state = budget.expired ? null : lookup();
+  Object.assign(row, budget.expired ? { merged: null, mergedNote: "list-timeout" } : state);
+}
+
+function listMergedState(rec, git, cache) {
+  const m = scratchMergedState(rec, { git, cache, fetch: false });
+  return { merged: m.merged, mergedBy: m.how ?? null, ...(m.merged === null ? { mergedNote: m.reason } : {}) };
+}
+
 /**
  * `vs scratch list` (forge): every record plus unregistered unit dirs of marked projects, with size (capped walk) and
  * merged state (true | false | null = unknown). Sorted biggest first.
  */
-export function listLocalScratch({ root = resolveManagedScratchRoot(), creatorCwds = null, worktreeRoot = resolveManagedWorktreeRoot(), git = defaultGit, sizeOf = (d) => scratchDirBytes(d), merged = true } = {}) {
+export function listLocalScratch({
+  root = resolveManagedScratchRoot(), creatorCwds = null, worktreeRoot = resolveManagedWorktreeRoot(),
+  git = defaultGit, sizeOf = scratchDirBytes, merged = true, clock = () => performance.now(),
+  deadline = clock() + SCRATCH_LIST_BUDGET_MS,
+} = {}) {
   const rootAbs = resolve(root);
   if (!existsSync(rootAbs)) return [];
   const rootR = realpathSync.native(rootAbs);
+  const budget = scratchListBudget(git, clock, deadline);
+  const size = (path) => budget.expired ? { capped: true } : sizeOf(path, {
+    maxMs: Math.min(SCRATCH_SIZE_MAX_MS, deadline - clock()),
+    clock,
+  });
   const cache = new Map();
   const rows = [];
   const seen = new Set();
@@ -1719,17 +1754,18 @@ export function listLocalScratch({ root = resolveManagedScratchRoot(), creatorCw
     seen.add(`${rec.project}/${rec.unit}`);
     try {
       row.path = assertManagedScratchPath(row.path, rootR).real;
-      Object.assign(row, sizeOf(row.path));
+      Object.assign(row, size(row.path));
     } catch (e) {
       row.state = e?.code === "ENOENT" ? "missing" : "escape";
     }
     if (rec.error) row.state = "record-unreadable";
     else if (merged && isReviewScratch(rec.unit)) {
-      const state = reviewState(rec, { git, cache, creatorCwds, worktreeRoot });
-      Object.assign(row, { source: state.source, merged: null, mergedNote: state.reason });
+      setListMergedState(row, budget, () => {
+        const state = reviewState(rec, { git: budget.git, cache, creatorCwds, worktreeRoot, fetch: false });
+        return { source: state.source, merged: null, mergedNote: state.reason };
+      });
     } else if (merged) {
-      const m = scratchMergedState(rec, { git, cache });
-      Object.assign(row, { merged: m.merged, mergedBy: m.how ?? null, ...(m.merged === null ? { mergedNote: m.reason } : {}) });
+      setListMergedState(row, budget, () => listMergedState(rec, budget.git, cache));
     }
     rows.push(row);
   }
@@ -1748,7 +1784,7 @@ export function listLocalScratch({ root = resolveManagedScratchRoot(), creatorCw
       const path = join(rootR, p.name, u.name);
       const row = { host: LOCAL_HOST, project: p.name, unit: u.name, branch: null, registered: false, path, merged: null, mergedNote: "unregistered" };
       if (u.isSymbolicLink()) row.state = "escape";
-      else Object.assign(row, sizeOf(path));
+      else Object.assign(row, size(path));
       rows.push(row);
     }
   }
@@ -1781,10 +1817,17 @@ export function buildRemoteScratchListScript() {
 }
 
 /** `vs scratch list --host <h>`: the host's unit dirs joined with forge records (branch, merged state). Async. */
-export async function listRemoteScratch({ root = resolveManagedScratchRoot(), host, git = defaultGit, runPs = defaultRunRemotePs, merged = true } = {}) {
+export async function listRemoteScratch({
+  root = resolveManagedScratchRoot(), host, git = defaultGit, runPs = defaultRunRemotePs,
+  merged = true, clock = () => performance.now(), deadline = clock() + SCRATCH_LIST_BUDGET_MS,
+} = {}) {
   const h = hostKey(host);
-  const res = await runPs(h, buildRemoteScratchListScript(), { timeoutSec: REMOTE_SCRATCH_TIMEOUT_SEC });
-  if (res?.exitCode !== 0) throw new Error(`vs scratch list on ${h} failed: ${res?.exitCode === 75 ? "host busy (exit 75)" : `exit ${res?.exitCode}`}`);
+  const budget = scratchListBudget(git, clock, deadline);
+  const res = budget.expired ? { exitCode: 124, stdout: "" } : await runPs(
+    h, buildRemoteScratchListScript(), { timeoutSec: (deadline - clock()) / 1000 },
+  );
+  const remoteTimedOut = res?.exitCode === 124;
+  if (res?.exitCode !== 0 && !remoteTimedOut) throw new Error(`vs scratch list on ${h} failed: ${res?.exitCode === 75 ? "host busy (exit 75)" : `exit ${res?.exitCode}`}`);
   const rows = parseRemoteScratchLines(res.stdout);
   const recs = existsSync(resolve(root)) ? readScratchRecords(resolve(root)).filter((r) => r.host === h) : [];
   const cache = new Map();
@@ -1795,11 +1838,11 @@ export async function listRemoteScratch({ root = resolveManagedScratchRoot(), ho
     seen.add(key);
     const row = rows.get(key);
     const o = { host: h, project: rec.project, unit: rec.unit, branch: rec.branch ?? null, registered: !rec.error, path: rec.path ?? null, bytes: Number(row?.bytes) || 0, capped: Boolean(row?.capped) };
-    if (!row) o.state = "missing";
+    if (!row) o.state = remoteTimedOut ? "unchecked" : "missing";
     else if (row.reason) o.state = row.reason;
     if (!rec.error && merged) {
-      const m = scratchMergedState(rec, { git, cache });
-      Object.assign(o, { merged: m.merged, mergedBy: m.how ?? null, ...(m.merged === null ? { mergedNote: m.reason } : {}) });
+      if (remoteTimedOut) Object.assign(o, { merged: null, mergedNote: "list-timeout" });
+      else setListMergedState(o, budget, () => listMergedState(rec, budget.git, cache));
     }
     out.push(o);
   }

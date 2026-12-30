@@ -228,13 +228,15 @@ export function defaultGit(
     }
     return buffer ? out : out.trim();
   }
-  // idea-1210: off win32 git leads its own session/process group (`detached`), and once execFileSync's timeout fires we
-  // SIGKILL that group via proc-tree (the group id survives git's death while any member lives).
+  // idea-1210: git leads its own process group. Node waits for the direct child even after the timeout, so use SIGKILL
+  // there too: a child ignoring SIGTERM could hold execFileSync in a blocked stdin write indefinitely (idea-4417).
   let out;
   try {
-    out = exec("git", args, { ...opts, detached: true, timeout });
+    out = exec("git", args, { ...opts, detached: true, timeout, killSignal: "SIGKILL" });
   } catch (e) {
-    if (e?.code === "ETIMEDOUT" && Number.isInteger(e.pid)) kill([e.pid], { sync: true, platform });
+    if (Number.isInteger(e?.pid) && (e.code === "ETIMEDOUT" || e.code === "ENOBUFS" || e.signal)) {
+      kill([e.pid], { sync: true, platform });
+    }
     throw e;
   }
   return buffer ? out : out.trim();
@@ -3114,14 +3116,14 @@ export const SWEEP_STEP_TIMEOUT_MS = 60_000;
  * Every call through it is a read-only judgement call that a timeout may kill, so it runs with GIT_OPTIONAL_LOCKS=0: git
  * takes no optional lock (the index refresh of status/diff), and a kill leaves no stale index.lock behind (Review-Gemini 1043 r1).
  */
-function stepGit(git, step, clock = Date.now) {
+export function stepGit(git, step, clock = Date.now) {
   const withEnv = (opts) => ({ ...(opts ?? {}), env: { ...(opts?.env ?? {}), GIT_OPTIONAL_LOCKS: "0" } });
   if (!Number.isFinite(step.deadline)) return (args, cwd, opts) => git(args, cwd, withEnv(opts));
   return (args, cwd, opts) => {
     const left = step.deadline - clock();
     if (left <= 0) {
       step.timedOut = true;
-      throw Object.assign(new Error("sweep step timed out"), { code: "ETIMEDOUT" });
+      throw Object.assign(new Error("Git deadline exceeded"), { code: "ETIMEDOUT" });
     }
     try {
       return git(args, cwd, { ...withEnv(opts), timeoutMs: left });
