@@ -167,6 +167,24 @@ html:root .bp-root .bp-node[aria-pressed="true"] {
 .bp-empty { width: fit-content; position: relative; z-index: 1; }
 .bp-notice[role="alert"] { color: var(--bp-issue); }
 
+.bp-empty-state {
+  box-sizing: border-box;
+  position: relative;
+  z-index: 1;
+  width: min(100%, 26rem);
+  margin-inline: auto;
+  padding: 16px;
+  border: 1px solid var(--bp-line);
+  border-radius: 6px;
+  background: var(--bp-panel);
+  color: var(--bp-ink);
+  cursor: default;
+}
+.bp-stage > .bp-empty-state { width: min(calc(100% - 24px), 26rem); margin-block-start: clamp(12px, 6vh, 56px); }
+.bp-empty-state h2 { margin: 0; font-size: 16px; }
+.bp-empty-state p { margin: 4px 0 0; color: var(--bp-muted); }
+.bp-empty-state button { margin-top: 12px; min-height: 44px; }
+
 .bp-inspector {
   box-sizing: border-box;
   flex: 0 0 clamp(220px, 25vw, 350px);
