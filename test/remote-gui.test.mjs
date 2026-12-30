@@ -3,7 +3,9 @@ import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>`
 import assert from "node:assert/strict";
 import { spawn as nodeSpawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -553,6 +555,53 @@ describe("remote --gui flow", () => {
     assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=interrupted"]);
   });
 
+  test("idea-4062: SIGTERM during the metric write records interruption before exit", async () => {
+    const h = harness();
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const exited = Promise.withResolvers();
+    h.deps.logMetric = async (line) => {
+      if (line.endsWith("outcome=ok")) {
+        started.resolve();
+        await pending.promise;
+      }
+      h.metrics.push(line);
+    };
+    h.deps.guiDeps.exitFn = (code) => exited.resolve({ code, metrics: [...h.metrics] });
+
+    const run = runRemote(gui("--", "notepad.exe"), h.deps);
+    await started.promise;
+    h.signal("SIGTERM");
+    h.signal("SIGTERM");
+    pending.resolve();
+    await run;
+    assert.deepEqual(await exited.promise, {
+      code: 143,
+      metrics: [
+        "remote: host=winbox mode=gui outcome=ok",
+        "remote: host=winbox mode=gui outcome=interrupted",
+      ],
+    });
+  });
+
+  test("idea-4062: slot-release EACCES still records a cleanup failure", async (t) => {
+    const h = harness();
+    const remove = fs.rmSync;
+    const denied = Object.assign(new Error("cannot remove slot"), { code: "EACCES" });
+    const mocked = t.mock.method(fs, "rmSync", (file, ...args) => {
+      if (path.dirname(file) === h.deps.lockDir && /^vibesquad-slot-.*-\d+\.lock$/.test(path.basename(file))) throw denied;
+      return remove(file, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(runRemote(gui("--", "notepad.exe"), h.deps), (error) => error === denied);
+      assert.deepEqual(h.metrics, ["remote: host=winbox mode=gui outcome=cleanup-failed"]);
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
   test("signal while the finally-path cleanup ssh is in flight: exit waits for the same delete and emits interrupted once", async () => {
     const order = [];
     let h;
@@ -720,6 +769,22 @@ describe("remote --gui flow", () => {
     const otherMetrics = [];
     await assert.rejects(() => commandRemote(["winbox", "--bogus"], { logMetric: async (m) => otherMetrics.push(m) }), /unknown option/);
     assert.deepEqual(otherMetrics, []);
+  });
+
+  test("idea-4062: malformed GUI timeouts and missing hosts emit invalid-request", async () => {
+    for (const [argv, error, mode] of [
+      [["winbox", "--gui", "--timeout", "bad", "--", "app.exe"], /--timeout must be/, "gui"],
+      [["winbox", "--timeout=bad", "--gui-dry-run", "--", "app.exe"], /--timeout must be/, "gui-dry"],
+      [["winbox", "--gui", "--timeout"], /--timeout needs a value/, "gui"],
+      [["--gui", "--", "app.exe"], /missing <host>/, "gui"],
+      [["--gui-dry-run", "--", "app.exe"], /missing <host>/, "gui-dry"],
+      [["--timeout=bad", "winbox", "app.exe", "--gui"], /--timeout must be/, null],
+      [["--timeout=bad", "winbox", "--", "app.exe", "--gui"], /--timeout must be/, null],
+    ]) {
+      const metrics = [];
+      await assert.rejects(commandRemote(argv, { logMetric: (line) => metrics.push(line) }), error);
+      assert.deepEqual(metrics, mode ? [`remote: host=unknown mode=${mode} outcome=invalid-request`] : [], argv.join(" "));
+    }
   });
 
   test("approval comes before the host lock; a busy host after approval cancels the approval and removes staged folder (exit 75)", async () => {

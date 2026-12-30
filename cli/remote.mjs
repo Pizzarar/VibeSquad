@@ -234,24 +234,7 @@ export function parseRemoteArgs(argv) {
   let psFlag = false;
   let shFlag = false;
 
-  for (; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--") {
-      seenDashDash = true;
-      i++;
-      break;
-    }
-    if (a === "-h" || a === "--help") {
-      return { help: true };
-    }
-    if (!a.startsWith("-")) {
-      if (!out.host) {
-        out.host = a;
-        continue;
-      }
-      // First positional after <host> starts the command if "--" was omitted.
-      break;
-    }
+  const parseOption = (a) => {
     if (!a.startsWith("--")) {
       throw new Error(`unknown option "${a}" for vs remote (put the command after --). ${REMOTE_USAGE}`);
     }
@@ -326,24 +309,59 @@ export function parseRemoteArgs(argv) {
     } else {
       throw new Error(`unknown option "--${key}" for vs remote (put the command after --). ${REMOTE_USAGE}`);
     }
+  };
+
+  let optionError;
+  for (; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      seenDashDash = true;
+      i++;
+      break;
+    }
+    if (a === "-h" || a === "--help") {
+      if (optionError) break;
+      return { help: true };
+    }
+    if (!a.startsWith("-")) {
+      if (!out.host) {
+        out.host = a;
+        continue;
+      }
+      // First positional after <host> starts the command if "--" was omitted.
+      break;
+    }
+    try {
+      parseOption(a);
+    } catch (error) {
+      // Keep the first diagnostic, but finish identifying GUI flags in the option list.
+      optionError ??= error;
+      if (argv[i] === "--") break;
+    }
   }
 
+  const invalidRequest = (error) => {
+    if (out.gui) error.remoteGuiMode = out.guiDryRun ? "gui-dry" : "gui";
+    return error;
+  };
+  if (optionError) throw invalidRequest(optionError);
+
   if (psFlag && shFlag) {
-    throw new Error("cannot combine --ps and --sh");
+    throw invalidRequest(new Error("cannot combine --ps and --sh"));
   }
   if (!out.host) {
-    throw new Error(`missing <host>. ${REMOTE_USAGE}`);
+    throw invalidRequest(new Error(`missing <host>. ${REMOTE_USAGE}`));
   }
   const rest = argv.slice(i);
-  if (out.buildClone && (out.scratch || out.gui)) throw new Error(`--build-clone cannot be combined with --scratch or --gui. ${REMOTE_USAGE}`);
-  if (out.scratchUnit && !out.scratch) throw new Error(`--unit and --project need --scratch. ${REMOTE_USAGE}`);
-  if (out.scratchProject && !out.scratch && !out.buildClone) throw new Error(`--unit and --project need --scratch. ${REMOTE_USAGE}`);
-  if (out.buildClone && !out.status && !out.buildRef) throw new Error(`--build-clone needs --ref <sha|branch>. ${REMOTE_USAGE}`);
-  if (out.buildRef && !out.buildClone) throw new Error(`--ref needs --build-clone. ${REMOTE_USAGE}`);
+  if (out.buildClone && (out.scratch || out.gui)) throw invalidRequest(new Error(`--build-clone cannot be combined with --scratch or --gui. ${REMOTE_USAGE}`));
+  if (out.scratchUnit && !out.scratch) throw invalidRequest(new Error(`--unit and --project need --scratch. ${REMOTE_USAGE}`));
+  if (out.scratchProject && !out.scratch && !out.buildClone) throw invalidRequest(new Error(`--unit and --project need --scratch. ${REMOTE_USAGE}`));
+  if (out.buildClone && !out.status && !out.buildRef) throw invalidRequest(new Error(`--build-clone needs --ref <sha|branch>. ${REMOTE_USAGE}`));
+  if (out.buildRef && !out.buildClone) throw invalidRequest(new Error(`--ref needs --build-clone. ${REMOTE_USAGE}`));
   if (out.gui) {
-    if (out.status) throw new Error(`--gui cannot be combined with --status. ${REMOTE_USAGE}`);
-    if (out.modeExplicit || out.scratch) throw new Error(`--gui runs a program in the owner's session; --ps, --sh and --scratch do not apply. ${REMOTE_USAGE}`);
-    if (rest.length === 0) throw new Error(`missing <program> after --. ${REMOTE_USAGE}`);
+    if (out.status) throw invalidRequest(new Error(`--gui cannot be combined with --status. ${REMOTE_USAGE}`));
+    if (out.modeExplicit || out.scratch) throw invalidRequest(new Error(`--gui runs a program in the owner's session; --ps, --sh and --scratch do not apply. ${REMOTE_USAGE}`));
+    if (rest.length === 0) throw invalidRequest(new Error(`missing <program> after --. ${REMOTE_USAGE}`));
     out.argv = rest;
     out.cmd = rest.join(" ");
     return out;

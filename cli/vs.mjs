@@ -6506,13 +6506,10 @@ export async function commandRemote(argv, { logMetric: logMetricOpt } = {}) {
   try {
     opts = remoteExec.parseRemoteArgs(argv);
   } catch (err) {
-    if (String(err?.message ?? "").startsWith("missing <program> after --")) {
-      const dd = argv.indexOf("--");
-      const before = dd >= 0 ? argv.slice(0, dd) : argv;
-      const mode = before.includes("--gui-dry-run") ? "gui-dry" : "gui";
+    if (err?.remoteGuiMode) {
       try {
         const { formatGuiMetricLine } = await import("./remote-gui.mjs");
-        await logMetric(formatGuiMetricLine({ host: "unknown", mode, outcome: "invalid-request" }));
+        await logMetric(formatGuiMetricLine({ host: "unknown", mode: err.remoteGuiMode, outcome: "invalid-request" }));
       } catch {
         // Best-effort telemetry: never mask the parse error.
       }
