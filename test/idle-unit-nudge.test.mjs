@@ -151,7 +151,7 @@ test("a changed unit list starts the gaps again", async () => {
 });
 
 const inboxOnly = [{ id: "idea-1", title: "Old card", teamId: "vs", laneId: "vs", status: "parked" }];
-test("the hub is never nudged for inbox cards, and its default reader uses the file `vs task list` reads", async () => {
+test("a hub inbox card alone sends no nudge, and the default unit reader uses the file `vs task list` reads", async () => {
   const s = setup({ units: [], deps: { openWork: undefined } });
   assert.equal(path.join(laneArtifactDir("vs", "vs", s.home, s.proj), "TASKS.json"), s.tasks);
   fs.writeFileSync(path.join(s.home, "inbox.json"), JSON.stringify(inboxOnly));
@@ -382,7 +382,7 @@ test("the clock stepping back neither stops the nudges nor turns real work into 
 
 const bugLane = (over = {}) => setup({ lane: "bug", agents: [ag("L", "lead", "bug"), ag("OV", "lead", "vs", { status: "running" })], ...over });
 
-test("units added after a card kick are nudged on the normal gaps; the card is kicked once", async () => {
+test("units added after a card kick use normal gaps and completing them re-arms the pending card", async () => {
   const card = { text: "idea-7 a card" };
   let work = [card];
   const s = bugLane({ deps: { openWork: async () => work } });
@@ -395,7 +395,7 @@ test("units added after a card kick are nudged on the normal gaps; the card is k
   assert.match(s.sent[1].text, /open recorded work: pages/);
   work = [card];
   await s.run(60);
-  assert.equal(s.sent.filter((x) => /idea-7/.test(x.text)).length, 1);
+  assert.deepEqual(s.sent.filter((x) => /idea-7/.test(x.text)).map(({ at }) => at), [10, 84]);
 });
 
 const noLead = () => setup({ lane: "bug", agents: [ag("B", "brainstorm", "bug"), ag("OV", "lead", "vs", { status: "running" })] });
