@@ -138,6 +138,7 @@ test("Blueprint distinguishes an empty scan from filters and recovers in map and
       await page.getByText("Filters ▾", { exact: true }).click();
       await page.getByRole("button", { name: /Duplicates/ }).click();
       await page.keyboard.press("Escape");
+      await page.getByText("Filters (1) ▾", { exact: true }).waitFor();
       await state.getByRole("button", { name: "Show everything", exact: true }).waitFor();
       await search.fill("Billing");
       await state.getByRole("heading", { name: "No matches" }).waitFor();
@@ -146,11 +147,34 @@ test("Blueprint distinguishes an empty scan from filters and recovers in map and
       await capture("filtered");
       await state.getByRole("button", { name: "Clear search and filters" }).click();
       await items.first().waitFor();
+      await page.getByText("Filters ▾", { exact: true }).waitFor();
       assert.equal(await search.inputValue(), "");
       assert.equal(await canvas.evaluate((element) => document.activeElement === element), true);
-      await search.fill("Billing");
-      await state.getByRole("button", { name: "Clear search", exact: true }).click();
-      await items.first().waitFor();
+      const inspector = page.getByRole("complementary", { name: "Inspector" });
+      const viewMode = page.getByRole("group", { name: "View mode" });
+      const narrow = width <= 412;
+      const views = narrow ? ["List", "Map"] : ["Map"];
+      for (const view of views) {
+        if (narrow) await viewMode.getByRole("button", { name: view, exact: true }).click();
+        const viewItems = canvas.locator(view === "List" ? ".bp-list-item" : ".bp-node");
+        await viewItems.first().waitFor();
+        const itemCount = await viewItems.count();
+
+        await search.fill("Billing");
+        const status = state.getByRole("status");
+        await status.getByRole("heading", { name: "No matches" }).waitFor();
+        await status.getByText("Nothing matches your search.", { exact: true }).waitFor();
+        assert.equal(await viewItems.count(), 0);
+        await inspector.getByRole("heading", { name: "Blueprint", exact: true }).waitFor();
+        await inspector.getByText("No matches. Try changing the search or filters.", { exact: true }).waitFor();
+
+        await state.getByRole("button", { name: "Clear search", exact: true }).click();
+        await viewItems.first().waitFor();
+        await state.waitFor({ state: "hidden" });
+        assert.equal(await viewItems.count(), itemCount);
+        assert.equal(await search.inputValue(), "");
+        assert.equal(await canvas.evaluate((element) => document.activeElement === element), true);
+      }
       assert.deepEqual(refreshes, [null, "1"]);
       assert.deepEqual(errors, []);
       await page.close();
@@ -670,12 +694,19 @@ test("Blueprint final-mock skin renders a 40-screen graph cleanly", { skip }, as
     };
     const menuClosed = async () => !(await filters.evaluate((el) => el.open));
     const rewireOff = async () => (await rewire.getAttribute("aria-pressed")) === "false";
-    const openFilters = () => filters.locator("summary").click();
+    const filterSummary = filters.locator("summary");
+    const openFilters = () => filterSummary.click();
     await openFilters();
     await step("Filters menu open", menuClosed);
     await openFilters();
     await filters.getByLabel("Zoom level").click(); // Plain text: the click leaves focus off every button.
     await step("Filters menu open after a click on its text", menuClosed);
+    await openFilters();
+    const zoomIn = filters.getByRole("button", { name: "Zoom in" });
+    await zoomIn.focus();
+    assert.equal(await zoomIn.evaluate((el) => el === document.activeElement), true);
+    await step("Filters menu open with focus inside", menuClosed);
+    assert.equal(await filterSummary.evaluate((el) => el === document.activeElement), true, "Esc returns focus to Filters");
     await openFilters();
     await rewire.click();
     assert.equal(await rewireOff(), false);
@@ -685,6 +716,8 @@ test("Blueprint final-mock skin renders a 40-screen graph cleanly", { skip }, as
     await openFilters();
     await step("Filters menu open during Rewire", menuClosed);
     assert.equal(await rewireOff(), false, "that Esc closes only the menu");
+    assert.equal(await root.getByRole("region", { name: "Blueprint canvas" }).evaluate((el) => el === document.activeElement), true,
+      "Esc returns focus to the canvas during Rewire");
     await step("Rewire after its menu closed", rewireOff);
     await openFilters();
     await rewire.click();
