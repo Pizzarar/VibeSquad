@@ -379,7 +379,7 @@ export function ownUnitFromText(text) {
   return m ? m[1] : null;
 }
 
-// merges = [{ts, branch}] (git merge commits on master).
+// merges = [{ts, branch}] (first-parent merge commits on the selected mainline).
 export function fixerBucket(runs, merges = []) {
   const units = {};
   for (const x of runs) {
@@ -409,34 +409,54 @@ export function fixerBucket(runs, merges = []) {
   return r;
 }
 
-const MERGE_REF_CANDIDATES = ['origin/master', 'origin/main', 'master', 'main', 'HEAD'];
-const BACK_MERGE_RE = /^Merge (?:(?:remote-tracking )?branch '(?:origin\/)?(?:main|master)'|(?:origin\/)?(?:main|master)(?=[\s:,(]|$))/i;
+const MAINLINE_BRANCHES = ['master', 'main'];
+const BACK_MERGE_RE = /^Merge (?:(?:remote-tracking )?branch '(?:[^/'\s]+\/)?(?:main|master)'|(?:origin\/)?(?:main|master)(?=[\s:,(]|$))/i;
+const BATCH_BRANCH_RE = /^Merge ([A-Za-z0-9][A-Za-z0-9._/-]*[-/][A-Za-z0-9._/-]*[A-Za-z0-9])(.*)$/i;
+const BATCH_SUFFIX_RE = /^(?:$|:|\s+into\b|\s+\((?:[0-9a-f]{7,64}|idea-\d+|@[^)]+)\)|\s+(?:\+\s*)?[0-9a-f]{7,64}(?=:|$|\s+(?:into\b|\()))/i;
+const BATCH_FOLLOWUP_RE = /^\s+(?:[\w.-]+\s+)*(?:fix|delta)\s+(?:\([0-9a-f]{7,64}\)|[0-9a-f]{7,64}|\(@[^)]+\))(?=\s|$)/i;
 
 export function parseMergeBranch(subject) {
   let s = String(subject ?? '').trim();
   // Strip leading tags such as `[batch]` or `(@usa usa-108)`.
   s = s.replace(/^(?:(?:\[[^\]]+\]|\(@[^)]+\))\s+)+/, '');
   if (BACK_MERGE_RE.test(s)) return null;
-  return /^Merge branch '([^']+)'/i.exec(s)?.[1]
-    ?? /^Merge remote-tracking branch 'origin\/([^']+)'/i.exec(s)?.[1]
-    ?? /^Merge commit '([^']+)'/i.exec(s)?.[1]
-    ?? /^Merge commit ([0-9a-f]{7,40})(?=[\s:,(]|$)/i.exec(s)?.[1]
+  const batch = BATCH_BRANCH_RE.exec(s);
+  return /^Merge branch '([^']+)'(?=[\s:,(]|$)/i.exec(s)?.[1]
+    ?? /^Merge remote-tracking branch '[^/'\s]+\/([^']+)'(?=[\s:,(]|$)/i.exec(s)?.[1]
+    ?? /^Merge commit '([0-9a-f]{7,64})'(?=[\s:,(]|$)/i.exec(s)?.[1]
+    ?? /^Merge commit ([0-9a-f]{7,64})(?=[\s:,(]|$)/i.exec(s)?.[1]
     ?? /^Merge @[A-Za-z0-9._-]+\s+([A-Za-z0-9][A-Za-z0-9._-]*-[A-Za-z0-9._-]*[A-Za-z0-9])(?=[:\s,]|$)/i.exec(s)?.[1]
     ?? /^Merge @[A-Za-z0-9._-]+(?:\s+[^(\s]+)*\s+\(([A-Za-z0-9][A-Za-z0-9._/-]*)\)(?=[:\s,]|$)/i.exec(s)?.[1]
-    ?? /^Merge (unit-[A-Za-z0-9._-]*[A-Za-z0-9])(?=[:\s,]|$)/.exec(s)?.[1]
-    ?? /^Merge ([A-Za-z0-9][A-Za-z0-9._/-]*-[A-Za-z0-9._/-]*[A-Za-z0-9])(?=:|\s+\(|\s+(?:\+\s*)?[0-9a-f]{7,40}\s+into\b|\s+into\b)/i.exec(s)?.[1]
+    // Batch subjects put the branch before a summary, target, or commit ID.
+    ?? (batch && (BATCH_SUFFIX_RE.test(batch[2]) || BATCH_FOLLOWUP_RE.test(batch[2])) ? batch[1] : null)
     ?? /^Merge pull request #\d+ from [^/\s]+\/(\S*[^\s.,:;)])/.exec(s)?.[1]
     ?? null;
 }
 
 export function resolveMergeRef(repo) {
-  for (const ref of MERGE_REF_CANDIDATES) {
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+  const tip = (ref) => {
     try {
-      execFileSync('git', ['-C', repo, 'rev-parse', '--verify', '--quiet', ref], { stdio: ['ignore', 'ignore', 'ignore'] });
-      return ref;
-    } catch { /* try next local ref */ }
+      return git('rev-parse', '--verify', '--quiet', ref + '^{commit}');
+    } catch { return null; }
+  };
+  for (const branch of MAINLINE_BRANCHES) {
+    const remote = 'refs/remotes/origin/' + branch;
+    const remoteTip = tip(remote);
+    if (!remoteTip) continue;
+    const local = 'refs/heads/' + branch;
+    const localTip = tip(local);
+    if (localTip && localTip !== remoteTip) {
+      try {
+        git('merge-base', '--is-ancestor', remoteTip, localTip);
+        return local;
+      } catch { /* stale or divergent local mainline: use the upstream history */ }
+    }
+    return remote;
   }
-  return null;
+  return ['refs/heads/master', 'refs/heads/main', 'HEAD'].find((ref) => tip(ref)) ?? null;
 }
 
 export function gitMerges(repo) {

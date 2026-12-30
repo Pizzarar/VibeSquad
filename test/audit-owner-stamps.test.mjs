@@ -510,18 +510,51 @@ test('idea-3717: gitMerges reads origin/master ahead of stale local master and m
   g('checkout', '-q', 'master');
   g('merge', '--no-ff', '-q', 'unit-side-a', '-m', 'Merge unit-side-a: test merge (@vibesquad)');
 
-  // Feature branch 2 with slug subject.
+  // Feature branch 2 with the branch, hash, and summary used in batch merges.
   g('checkout', '-q', '-b', 'bug-slug-fix');
   commit('c.txt', 'slug fix');
   g('checkout', '-q', 'master');
-  g('merge', '--no-ff', '-q', 'bug-slug-fix', '-m', 'Merge bug-slug-fix: fix bug (@bug)');
+  g('merge', '--no-ff', '-q', 'bug-slug-fix', '-m', 'Merge bug-slug-fix 35ab5d4a0: fix bug (@vibesquad batch35)');
+
+  g('checkout', '-q', '-b', 'unit-quoted');
+  commit('d.txt', 'quoted branch');
+  g('checkout', '-q', 'master');
+  g('merge', '--no-ff', '-q', 'unit-quoted', '-m', "Merge branch 'unit-quoted'");
+  const branches = () => gitMerges(repo).map((m) => m.branch);
+  const expected = ['unit-quoted', 'bug-slug-fix', 'unit-side-a'];
+
+  assert.deepEqual(branches(), expected, 'local master alone');
+  g('update-ref', 'refs/remotes/origin/master', stale);
+  assert.deepEqual(branches(), expected, 'local master ahead of origin/master');
 
   // Move origin/master to tip and leave local master behind at stale.
   g('update-ref', 'refs/remotes/origin/master', 'HEAD');
   g('reset', '-q', '--hard', stale);
 
-  const merges = gitMerges(repo);
-  assert.deepEqual(merges.map((m) => m.branch), ['bug-slug-fix', 'unit-side-a']);
+  assert.deepEqual(branches(), expected, 'origin/master ahead of local master');
+  g('checkout', '-q', '--detach', 'origin/master');
+  g('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  g('update-ref', '-d', 'refs/remotes/origin/master');
+  assert.deepEqual(branches(), expected, 'origin/main fallback');
+  g('update-ref', '-d', 'refs/remotes/origin/main');
+  g('branch', '-d', 'master');
+  assert.deepEqual(branches(), expected, 'HEAD fallback');
+});
+
+test('idea-3717: parseMergeBranch recognizes batch subjects and skips ambiguous prose', () => {
+  for (const [subject, branch] of [
+    ['Merge per-exp23 (cf704146a): docs-only EXP23 lead handoff audit', 'per-exp23'],
+    ['Merge solid-w50-decide-copy-and-empty-vite-lows 35ab5d4a0: Decide summary names awake projects (@vibesquad batch35)', 'solid-w50-decide-copy-and-empty-vite-lows'],
+    ['Merge solid-w22-routing-pins identity-v2 delta (768cca4e4) into batch 11 (@bug bug-1226-batch11)', 'solid-w22-routing-pins'],
+    ['Merge sb-walk-fix-lows case-clash rename delta (@bug bug-1226-batch9)', 'sb-walk-fix-lows'],
+    ['Merge feature/owner-stamps', 'feature/owner-stamps'],
+    ["Merge remote-tracking branch 'upstream/unit-a' into master", 'unit-a'],
+    ['Merge reviewed F9 screenshot isolation fd973434c into hub-usa-4306-suite', null],
+    ['Merge unit-foo after reviewing the patch', null],
+    ['Merge unit-foo (please review)', null],
+    ['Merge commit \'not-a-hash\' into master', null],
+    ['Merge origin/main (deadbee): sync mainline', null],
+  ]) assert.equal(parseMergeBranch(subject), branch, subject);
 });
 
 test('w18-followups L1: parseMergeBranch recognizes <name> + <sha> into master, @lane-first, leading tags, and Merge commit', () => {
