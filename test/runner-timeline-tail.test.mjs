@@ -1,7 +1,7 @@
 import "./helpers/clean-env.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RunnerBackend, toTimeline } from '../server/backend/runner-backend.mjs';
+import { findCompletedTurnAssistant, RunnerBackend, toTimeline } from '../server/backend/runner-backend.mjs';
 
 // Synthetic log: turns of user input, thoughts, split replies (thought between), tool calls (some results far later), errors.
 function makeLog(turns) {
@@ -56,6 +56,50 @@ test('tail of a large log equals the last N rows of the full timeline, from a sm
   await b.fetchAgentTimeline('a', { direction: 'tail', limit: 20 });
   assert.equal(b.calls.length, 1);
   assert.match(b.calls[0], /\?tail=400$/);
+});
+
+test('idea-4398: queued and parked invalidate turn_done before a later idle without growing the tail', async () => {
+  for (const status of ['queued', 'parked']) {
+    const events = makeLog(400);
+    const add = (type, fields) => events.push({ seq: events.length, ts: 1700000000000 + events.length, type, ...fields });
+    // The initial tail has ownership boundaries but no reducer reset. The reply has no closing idle of its own.
+    add('status', { status: 'running' });
+    add('input', { text: 'review' });
+    add('output', { text: 'review reply' });
+    add('turn_done');
+    add('status', { status, ...(status === 'parked' ? { queued: true } : {}) });
+    const limit = 5;
+    const b = backendFor(events);
+    const incomplete = await b.fetchAgentTimeline('a', { limit });
+    assert.deepEqual(incomplete, full(events, limit), status);
+    assert.equal(incomplete.entries.at(-1).completedIdleSeq, undefined, status);
+    assert.equal(b.rawRead, 400, status);
+
+    const idleSeq = events.length;
+    add('status', { status: 'idle' });
+    const afterIdle = backendFor(events);
+    const page = await afterIdle.fetchAgentTimeline('a', { limit });
+    assert.deepEqual(page, full(events, limit), status);
+    assert.equal(findCompletedTurnAssistant(page, idleSeq), null, status);
+    assert.equal(afterIdle.rawRead, 400, `${status}: ${afterIdle.calls.join(', ')}`);
+  }
+});
+
+test('idea-4398: tail grows to find a reducer reset when idle can confirm the reply', async () => {
+  const events = makeLog(400);
+  const add = (type, fields) => events.push({ seq: events.length, ts: 1700000000000 + events.length, type, ...fields });
+  add('input', { text: 'review' });
+  add('status', { status: 'running' });
+  add('output', { text: 'review reply' });
+  add('turn_done');
+  const idleSeq = events.length;
+  add('status', { status: 'idle' });
+  const limit = 5;
+  const b = backendFor(events);
+  const page = await b.fetchAgentTimeline('a', { limit });
+  assert.deepEqual(page, full(events, limit));
+  assert.equal(findCompletedTurnAssistant(page, idleSeq)?.item.text, 'review reply');
+  assert.ok(b.rawRead > 400);
 });
 
 test('windowed reads recover ownership when the first window starts inside a long backstage turn', async () => {
