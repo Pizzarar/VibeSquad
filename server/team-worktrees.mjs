@@ -138,8 +138,8 @@ export function selectWin32BackstopTargets({
 
 /**
  * Run git. Options (R1 retention): `env` extra environment (e.g. GIT_INDEX_FILE), `input` stdin, `buffer` returns the raw
- * stdout Buffer (untrimmed, for blob bytes). `timeoutMs` lowers the default timeout. `hardTimeout` is for read-only
- * calls that can be sent SIGKILL immediately on POSIX.
+ * stdout Buffer (untrimmed, for blob bytes). `timeoutMs` lowers the default timeout (5 seconds for patch-id).
+ * `hardTimeout` is for read-only calls that can be sent SIGKILL immediately on POSIX.
  */
 export function defaultGit(
   args,
@@ -162,7 +162,8 @@ export function defaultGit(
     backstopExtraMs = WIN_BACKSTOP_EXTRA_MS,
   } = {},
 ) {
-  const base = buffer || input !== undefined ? 300_000 : 30_000;
+  const patchId = args[0] === "patch-id";
+  const base = patchId ? 5_000 : buffer || input !== undefined ? 300_000 : 30_000;
   const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.min(base, Math.ceil(timeoutMs))) : base;
   const opts = {
     cwd,
@@ -236,7 +237,7 @@ export function defaultGit(
   try {
     out = exec("git", args, {
       ...opts, detached: true, timeout,
-      ...(hardTimeout || args[0] === "patch-id" ? { killSignal: "SIGKILL" } : {}),
+      ...(hardTimeout || patchId ? { killSignal: "SIGKILL" } : {}),
     });
   } catch (e) {
     if (Number.isInteger(e?.pid) && (e.code === "ETIMEDOUT" || e.code === "ENOBUFS" || e.signal)) {
