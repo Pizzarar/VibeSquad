@@ -10,7 +10,7 @@ A2 before/after (Dec 5-12 compact-first vs Dec 13-19 handoff-only; window end = 
 - Pooled first-try PASS 73.2% (n=220) before vs 74.3% (n=35) after; 68.5% for inclusive Dec 13-19 (n=73). Fix-after-merge ~0% both. No readable same-model pair (Sonnet leads started Dec 12; after-window Opus n=6-9). No quality difference is demonstrable either way. Confounds: Sonnet lead rollout, 100k nudge, worker mix, merged-only join.
 - Conclusion: handoff-only bought no readable quality and cost more and restarts the chat (one-chat direction). Restoring compact-first is consistent with the data. Cap size: 150k flag stays (see below); raise/tier not readable (150-250k n<=22).
 
-Block 4 (pending, task unit-per-exp20-block4): after @bug ships compact-first, add first `compact-step lead ... outcome=ok` lines and lead handoffs/day over the next 48h.
+See [Block 4](#block-4--after-compact-first-48h--to-date) for the 48h and to-date compact-first read.
 
 Appendix A2: ~/.vibesquad/scratch/VibeSquad/per-exp20/A2.md (a2.py, read.py there).
 
@@ -394,3 +394,115 @@ sha256sum sample.jsonl
 ```
 
 The plan was available in the shared checkout and absent from the worker branch. Its read and all Git operations were read-only.
+
+## Block 4 · after compact-first (48h + to date)
+
+Pooled across local squads. From Dec 19 at 6:42:40 AM ET (`66ce4121`) to Dec 30 at 1:18:55 AM ET. The exact 48h subtotal ends Dec 21 at 6:42:40 AM ET and overlaps the daily rows. Dec 19 and Dec 30 are partial ET dates. Compaction columns show OK / failed / timeout / still-over.
+
+| ET date or window | Flag / threshold | Provider capped | Other | Handoffs | Claude lead | Gemini / Antigravity lead |
+|---|---:|---:|---:|---:|---:|---:|
+| Dec 19 | 0 | 1 | 11 | 12 | 34/1/0/0 | 9/0/0/1 |
+| Dec 20 | 0 | 0 | 16 | 16 | 9/1/0/0 | 30/0/0/0 |
+| Dec 21 | 0 | 2 | 19 | 21 | 33/3/0/0 | 2/0/0/0 |
+| Dec 22 | 0 | 0 | 21 | 21 | 49/5/0/0 | 0/0/0/0 |
+| Dec 23 | 0 | 0 | 9 | 9 | 30/3/1/0 | 0/0/0/0 |
+| Dec 24 | 0 | 0 | 10 | 10 | 42/3/0/0 | 0/0/0/0 |
+| Dec 25 | 0 | 0 | 21 | 21 | 54/0/0/0 | 5/0/0/0 |
+| Dec 26 | 2 | 5 | 12 | 19 | 72/0/0/0 | 18/0/0/0 |
+| Dec 27 | 1 | 0 | 2 | 3 | 64/0/0/0 | 22/0/0/0 |
+| Dec 28 | 4 | 0 | 0 | 4 | 24/0/0/0 | 13/0/0/0 |
+| Dec 29 | 4 | 0 | 1 | 5 | 7/0/0/0 | 1/0/0/0 |
+| Dec 30 | 0 | 0 | 0 | 0 | 0/0/0/0 | 0/0/0/0 |
+| 48h | 0 | 3 | 30 | 33 | 43/2/0/0 | 41/0/0/1 |
+| Full | 11 | 8 | 122 | 141 | 418/16/1/0 | 100/0/0/1 |
+
+- Count `compact-step lead` metric rows from `~/.vibesquad/logs/*.jsonl` and `~/.vibesquad/teams/*/log.jsonl` once per agent and timestamp, following `readCompactStepEvents` in `server/providers-catalog.mjs`. Resolve provider from the first creation row in `~/.vibesquad/runner/{agents,agents-archive}/<agent>.jsonl`. All 536 attempts resolved. The first Claude OK was `rn-0a0345abe3f2` at 7:02:45 AM ET in `logs/vibesquad--drawing-board.jsonl`.
+- Count completed lead replacements from the same logs, including hub successor entries, deduped by lane, timestamp and first 60 text characters. Exclude test refs and plan transfers. Threshold was ten `auto-250` and one `hard-300`. Other was 59 self, 54 turn rotation, four owner, three Overlord and two Buddy. The capped example is `rn-e294498aae33 → rn-e9f1570dec53` at 10:48:50 AM ET in `logs/efi--ui-screens.jsonl`. Its cap metric two seconds earlier flags the attempt, and the successor row supplies the count.
+- Fall-through is a metric marker. All 18 non-OK rows carried it. It records the fallback path rather than completion of a matching handoff. The data cannot establish coverage for rotated or absent logs or isolate the effect of compact-first from changes in lead activity and rotation.
+- A2 reported 6.0 handoffs and 17.9 compactions/day on Dec 5–12, and 27.0 handoffs and zero compactions/day in the handoff-only window. Reapplying the Block 4 filter to those ET dates, through the same deployment cutoff, gives 49 handoffs and 145 attempts over 8 days, then 184 handoffs and zero attempts over 6.28 days. The reported and recounted baselines support the same direction.
+
+**Reading.** Compact-first resolved 518/536 attempts (96.6%) in place. Fall-through was 3/87 (3.4%) at 48h and 18/536 (3.4%) to date, split 17/435 Claude (3.9%) and 1/101 Gemini / Antigravity (1.0%) to date.
+Handoffs fell from the reported 27.0/day to 16.5/day at 48h and 13.1/day to date, still above 6.0/day. Compaction returned at 43.5 and 49.7 attempts/day respectively.
+
+Recount command (Python 3.11+):
+
+```bash
+python3 - <<'PY'
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+import json, re
+
+home = Path.home() / ".vibesquad"
+et = ZoneInfo("America/New_York")
+start, split, end = map(datetime.fromisoformat, (
+    "2026-12-19T11:42:40+00:00", "2026-12-21T11:42:40+00:00",
+    "2026-12-30T06:18:55+00:00"))
+compact, handoff = set(), set()
+counts = defaultdict(Counter)
+markers = Counter()
+triggers = Counter()
+gaps = Counter()
+last = {}
+logs = sorted((home / "logs").glob("*.jsonl")) + sorted((home / "teams").glob("*/log.jsonl"))
+for path in logs:
+    for line in path.open():
+        try:
+            row = json.loads(line)
+            ts = datetime.fromisoformat(row["ts"].replace("Z", "+00:00"))
+        except (ValueError, KeyError, AttributeError, TypeError):
+            gaps["unparseable log rows (all dates)"] += 1
+            continue
+        if not start <= ts < end:
+            continue
+        msg = row.get("text", "")
+        day = ts.astimezone(et).date().isoformat()
+        windows = (day, "Full", "48h") if ts < split else (day, "Full")
+        if row.get("type") == "metric" and msg.startswith("compact-step lead "):
+            agent, outcome = re.search(r"agent=(\S+).*?outcome=(\S+)", msg).groups()
+            if (agent, ts) in compact:
+                continue
+            compact.add((agent, ts))
+            provider = "unknown"
+            for folder in ("agents", "agents-archive"):
+                file = home / "runner" / folder / (agent + ".jsonl")
+                if file.is_file():
+                    with file.open() as source:
+                        creation = json.loads(source.readline())
+                    if creation.get("type") == "created":
+                        provider = creation.get("provider", "unknown")
+                        break
+            if provider in {"agy", "antigravity-cli", "antigravity", "gemini", "gemini-cli"}:
+                provider = "Gemini/agy"
+            markers[(outcome, "falling through to handoff" in msg)] += 1
+            key = (provider, outcome)
+            last["compact"] = max(ts, last.get("compact", ts))
+        elif row.get("type") == "handoff" and (
+            re.match(r"^lead rn-[\w-]+ -> rn-[\w-]+ ", msg)
+            or (row.get("agent") == "Overlord" and "successor spawned (trigger=" in msg)
+        ):
+            if any("/vs-test-tmp/" in str(ref) for ref in row.get("refs", [])):
+                continue
+            identity = (row.get("lane"), ts, msg[:60])
+            if identity in handoff:
+                continue
+            handoff.add(identity)
+            match = re.search(r"\(trigger=([^)]*)\)", msg)
+            trigger = match[1] if match else "unknown"
+            triggers[trigger] += 1
+            key = ("handoff", "capped" if trigger == "capped" else
+                   "threshold" if re.match(r"^(flag|soft|auto|hard)(-|$)", trigger)
+                   else "other")
+            last["handoff"] = max(ts, last.get("handoff", ts))
+        else:
+            continue
+        for window in windows:
+            counts[window][key] += 1
+
+print("files", len(logs), "gaps", gaps, "triggers", triggers, "last", last)
+for period in sorted(counts):
+    print(period, dict(sorted(counts[period].items())))
+print("fall-through markers", markers)
+PY
+```
