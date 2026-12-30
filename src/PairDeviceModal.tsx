@@ -954,6 +954,12 @@ export function PairDeviceModal({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [confirmRevokeId]);
 
+  useLayoutEffect(() => {
+    if (!revokeErr || revokingId !== null || document.activeElement !== document.body) return;
+    // Wait for the confirmation buttons to be enabled again before returning focus.
+    (revokeCancelRef.current ?? closeButtonRef.current)?.focus({ preventScroll: true });
+  }, [revokeErr, revokingId]);
+
   const closeRevokeConfirm = (id: string) => {
     setConfirmRevokeId(null);
     revokeTriggersRef.current.get(id)?.focus();
