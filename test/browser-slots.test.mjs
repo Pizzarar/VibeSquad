@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { acquireBrowserSlot, browserSlotCount, browserSlotsDir, DEFAULT_BROWSER_SLOTS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const mk = () => fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "vs-slots-"));
@@ -37,6 +39,64 @@ test("a slot held by a dead pid is reaped", async () => {
   const s = await acquireBrowserSlot({ env: { VS_BROWSER_SLOTS_DIR: dir, VS_BROWSER_SLOTS: "1" } });
   assert.equal(s.slot, 0);
   s.release();
+});
+
+test("browser slot reaps a recycled PID when macOS reports a different process start", async (t) => {
+  const env = { VS_BROWSER_SLOTS_DIR: mk(), VS_BROWSER_SLOTS: "1" };
+  const file = path.join(env.VS_BROWSER_SLOTS_DIR, "slot-0.lock");
+  const pid = process.pid + 1;
+  const recorded = "Mon Dec 28 12:00:00 2026";
+  let stdout = recorded;
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { ...originalPlatform, value: "darwin" });
+  t.mock.method(process, "kill", (candidate, signal) => {
+    assert.equal(candidate, pid);
+    assert.equal(signal, 0);
+  });
+  t.mock.method(childProcess, "spawnSync", (command, args) => {
+    assert.equal(command, "/bin/ps");
+    if (args[1] === String(process.pid)) return { status: 1, stdout: "" };
+    assert.deepEqual(args, ["-p", String(pid), "-o", "lstart="]);
+    return { status: stdout ? 0 : 1, stdout };
+  });
+  syncBuiltinESMExports();
+  try {
+    const acquire = () => acquireBrowserSlot({ env, waitMs: 0 });
+    fs.writeFileSync(file, JSON.stringify({ pid, startedAt: Date.now(), processStart: recorded }));
+    assert.equal((await acquire()).slot, -1, "matching process still owns the slot");
+    stdout = "";
+    assert.equal((await acquire()).slot, -1, "failed inspection preserves a live PID's slot");
+    stdout = "Mon Dec 28 12:01:00 2026";
+    const replacement = await acquire();
+    assert.equal(replacement.slot, 0, "different process start proves PID reuse");
+    replacement.release();
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    Object.defineProperty(process, "platform", originalPlatform);
+  }
+});
+
+test("Linux slots record and compare /proc start ticks", { skip: process.platform !== "linux" }, async () => {
+  const env = { VS_BROWSER_SLOTS_DIR: mk(), VS_BROWSER_SLOTS: "1" };
+  const file = path.join(env.VS_BROWSER_SLOTS_DIR, "slot-0.lock");
+  const stat = fs.readFileSync("/proc/self/stat", "utf8");
+  const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  const acquire = () => acquireBrowserSlot({ env, waitMs: 0 });
+  const holder = await acquire();
+  const info = JSON.parse(fs.readFileSync(file, "utf8"));
+  try {
+    assert.equal(info.processStart, ticks);
+    assert.equal((await acquire()).slot, -1);
+    fs.writeFileSync(file, JSON.stringify({ ...info, processStart: String(Number(ticks) + 1) }));
+    const replacement = await acquire();
+    assert.equal(replacement.slot, 0);
+    holder.release();
+    assert.ok(fs.existsSync(file));
+    replacement.release();
+  } finally {
+    holder.release();
+  }
 });
 
 test("wait budget exhausted: proceeds without a slot instead of deadlocking", async () => {
@@ -92,13 +152,20 @@ test("withBrowserSession releases its slot on launch throw and on body throw", a
 
 test("browserSlotsDir: default is the shared account-home dir; only VS_BROWSER_SLOTS_DIR overrides", () => {
   const opts = { platform: "linux", home: "/home/acct" };
-  assert.equal(browserSlotsDir({}, opts), "/home/acct/.cache/vibesquad-test-lock/browser-slots");
-  assert.equal(browserSlotsDir({ VIBESQUAD_TEST_LOCK_DIR: "/hermetic/x" }, opts), "/home/acct/.cache/vibesquad-test-lock/browser-slots");
+  const shared = path.join(opts.home, ".cache", "vibesquad-test-lock", "browser-slots");
+  assert.equal(browserSlotsDir({}, opts), shared);
+  assert.equal(browserSlotsDir({ VIBESQUAD_TEST_LOCK_DIR: "/hermetic/x" }, opts), shared);
   assert.equal(
     browserSlotsDir({ LOCALAPPDATA: "C:\\Users\\a\\AppData\\Local", VIBESQUAD_TEST_LOCK_DIR: "D:\\h" }, { platform: "win32", home: "C:\\Users\\a" }),
     "C:\\Users\\a\\AppData\\Local\\vibesquad-test-lock/browser-slots".replace("/", path.sep),
   );
-  assert.equal(browserSlotsDir({ VS_BROWSER_SLOTS_DIR: "/custom", VIBESQUAD_TEST_LOCK_DIR: "/h" }, opts), "/custom");
+  assert.equal(browserSlotsDir({ VS_BROWSER_SLOTS_DIR: "/custom", VIBESQUAD_TEST_LOCK_DIR: "/h" }, opts), path.resolve("/custom"));
+});
+
+test("browserSlotsDir resolves relative and trailing-slash overrides", () => {
+  const dir = path.resolve("browser-slots");
+  assert.equal(browserSlotsDir({ VS_BROWSER_SLOTS_DIR: "  ./other/../browser-slots/  " }), dir);
+  assert.equal(browserSlotsDir({ VS_BROWSER_SLOTS_DIR: dir + path.sep }), dir);
 });
 
 test("browserSlotsDir: two hermetic test processes resolve the same slots dir", async () => {
