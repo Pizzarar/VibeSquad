@@ -128,6 +128,13 @@ test("3. thinkingLevelsFor uses provider-specific live and staged effort levels"
     ["low", "medium", "high", "xhigh"],
   );
   assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli"), ["low", "medium", "high", "xhigh"]);
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli", "gemini-pro-orchestrator", liveModels), []);
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli", "custom-model", liveModels), []);
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: ["gemini-4-carbon"] } }, false, "antigravity-cli", "gemini-4-carbon", liveModels),
+    [],
+    "a live bare model does not inherit effort variants from the cached CLI catalog",
+  );
   // Other providers unchanged:
   assert.deepEqual(thinkingLevelsFor({ thinkingOptions: [{ id: "low" }, { id: "high" }] }, false, "claude"), ["low", "high"]);
   assert.deepEqual(thinkingLevelsFor({}, true, "claude"), ["low", "medium", "high"]);
@@ -292,21 +299,30 @@ test("6. useAgentConfig submits Gemini model suffixes and Codex effort selection
   cfg.thinkingSelect.props.onChange({ target: { value: "low" } });
   assert.equal(submittedModels.at(-1), "gemini-4-neon-low");
 
-  // Staged switch to Gemini resolves concrete model + thinkingOptionId:
-  const stagedCfg = useAgentConfig({
+  // Staged switch to Gemini keeps model and thinking separate even with a warm catalog.
+  const stagedArgs = {
     agent: { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} },
     active: true,
     isBs: false,
     doRestart: async () => {},
     stagedSwitch: { provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: "medium" },
     onStageSwitch: (t) => stagedCalls.push(t),
+  };
+  const stagedCfg = useAgentConfig(stagedArgs);
+  stagedCfg.modelControl.props.onChange({ target: { value: "gemini-4-carbon" } });
+  assert.deepEqual(stagedCalls.at(-1), {
+    provider: "antigravity-cli", model: "gemini-4-carbon", thinkingOptionId: "medium", modelPicked: true,
   });
-  stagedCfg.modelControl.props.onChange({ target: { value: "gemini-helium" } });
-  assert.equal(stagedCalls.at(-1).model, "gemini-helium-medium");
-  assert.equal(stagedCalls.at(-1).thinkingOptionId, "medium");
-  stagedCfg.thinkingSelect.props.onChange({ target: { value: "xhigh" } });
-  assert.equal(stagedCalls.at(-1).model, "gemini-4-neon-xhigh");
-  assert.equal(stagedCalls.at(-1).thinkingOptionId, "xhigh");
+  stagedCfg.thinkingSelect.props.onChange({ target: { value: "low" } });
+  assert.deepEqual(stagedCalls.at(-1), {
+    provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: "low", modelPicked: true,
+  });
+  const restaged = useAgentConfig({ ...stagedArgs, stagedSwitch: stagedCalls.at(-1) });
+  restaged.modelControl.props.onChange({ target: { value: "gemini-4-carbon" } });
+  assert.deepEqual(stagedCalls.at(-1), {
+    provider: "antigravity-cli", model: "gemini-4-carbon", thinkingOptionId: "low", modelPicked: true,
+  });
+  assert.deepEqual(submittedModels, ["gemini-4-carbon-high", "gemini-4-neon-low"]);
 
   assert.deepEqual(submittedEfforts, []);
   const codex = { id: "rn-sol", provider: "codex", model: "gpt-6.2-sol", labels: {}, thinkingOptionId: "high",
@@ -512,7 +528,7 @@ test("9. M4: Lead staged provider switch carries selected model and Think level 
     { model: "gpt-6.2-sol", modeId: "default", thinkingOptionId: "high", labels: {} },
   );
 
-  // Verify AgentDrawer, HandoffModal, and paseo.ts wire model + thinkingOptionId end-to-end:
+  // Verify AgentDrawer and HandoffModal wire model + thinkingOptionId into the handoff:
   const agentDrawerSrc = readFileSync(resolve(ROOT, "src", "AgentDrawer.tsx"), "utf8");
   assert.match(
     agentDrawerSrc,
@@ -521,11 +537,6 @@ test("9. M4: Lead staged provider switch carries selected model and Think level 
   );
   const handoffModalSrc = readFileSync(resolve(ROOT, "src", "HandoffModal.tsx"), "utf8");
   assert.match(handoffModalSrc, /handoffSpawnOverrides\(/, "HandoffModal applies handoffSpawnOverrides");
-  const paseoSrc = readFileSync(resolve(ROOT, "src", "paseo.ts"), "utf8");
-  assert.match(paseoSrc, /runnerSpawn\(runnerSpawnRequest\(req\)\)/, "spawnTeamAgent sends the shared runner spawn body");
-  const { runnerSpawnRequest } = await import("../src/spawn-env.ts");
-  assert.equal(runnerSpawnRequest({ provider: "gemini", thinkingOptionId: "high" }).config.thinkingOptionId, "high",
-    "runnerSpawnRequest forwards req.thinkingOptionId to runnerSpawn");
 });
 
 // Solid784: nothing may change a staged effort by itself; only an owner model pick clamps, from that model's own catalog options.

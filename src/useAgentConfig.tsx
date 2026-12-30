@@ -75,6 +75,13 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const pendingSwitch = effectiveStagedSwitch(stagedSwitch !== undefined ? stagedSwitch : internalStagedSwitch, agent.provider);
   const staged = providerOptions.some(option => option.provider === pendingSwitch?.provider) ? pendingSwitch : null;
   const stageSwitch = (target: ProviderSwitchTarget | null) => {
+    if (target && providerUsesThinkingSuffixes(normalizeProviderId(target.provider))) {
+      const { base, effort } = splitThinkingSuffix(target.model);
+      if (effort) {
+        // The destination session resolves the exact variant from its own catalog.
+        target = { ...target, model: base, thinkingOptionId: target.thinkingOptionId ?? effort };
+      }
+    }
     if (onStageSwitch) onStageSwitch(target);
     else setInternalStagedSwitch(target);
   };
@@ -89,9 +96,14 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
     if (staged) {
       // Staging: pick the model for the *target* provider without touching the old agent.
       setModelValue(next);
+      if (providerUsesThinkingSuffixes(normalizeProviderId(effectiveProvider))) {
+        const { base, effort } = splitThinkingSuffix(next);
+        stageSwitch({ ...staged, model: base, modelPicked: true, thinkingOptionId: effort ?? staged.thinkingOptionId });
+        return;
+      }
       // Only an owner model pick may change the effort, and only when that model's own catalog entry lists options without it.
       const currentThinking = staged.thinkingOptionId ?? agent.thinkingOptionId ?? "";
-      const ownLevels = providerUsesThinkingSuffixes(normalizeProviderId(effectiveProvider)) ? undefined : catalogEntryFor(liveModels, next)?.thinkingOptions?.map((o) => o.id);
+      const ownLevels = catalogEntryFor(liveModels, next)?.thinkingOptions?.map((o) => o.id);
       const baseModel = (id: string) => id.replace(/\[[^\]]*\]$/, "").trim();
       const modelChanged = !staged.model || baseModel(staged.model) !== baseModel(next); // same model re-submitted: effort stays as is
       const clampThinking = modelChanged && Boolean(currentThinking) && !!ownLevels && !ownLevels.includes(currentThinking);
