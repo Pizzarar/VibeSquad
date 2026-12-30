@@ -7459,6 +7459,28 @@ function hasOpenFence(text) {
   return Boolean(fence);
 }
 
+for (const { name, body, closing } of [
+  { name: "unclosed backtick fence", body: "```js\nconst x = 1;", closing: "\n```" },
+  { name: "unclosed tilde fence", body: "   ~~~text\nexample\n```", closing: "\n~~~" },
+  { name: "unclosed longer backtick fence", body: "````js\nconst x = 1;\n```", closing: "\n````" },
+  { name: "balanced fence", body: "```js\nconst x = 1;\n  ````\t\nDone.", closing: "" },
+  { name: "invalid backtick opener", body: "```js`\nconst x = 1;", closing: "" },
+]) {
+  test(`idea-4026: uncut attachment with ${name} keeps the next heading outside code`, () => {
+    const first = `## Existing material\n${body}`;
+    const second = "## Current state\nThe control panel is active.";
+    const { packetText, baselineParts } = buildChangesPacketWithBaseline({
+      title: "Attachment fences",
+      docs: [{ name: "first.md", text: first }, { name: "second.md", text: second }],
+    });
+
+    assert.deepEqual(baselineParts, [first + closing, second]);
+    const nextHeading = "\n\n[Doc baseline: second.md]\n" + second;
+    assert.ok(packetText.includes(first + closing + nextHeading));
+    assert.equal(hasOpenFence(packetText.slice(0, packetText.indexOf(nextHeading))), false);
+  });
+}
+
 test("Conf144 M1: cut parent body never leaves an open fence that swallows a kept child heading", () => {
   const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
   const rootHeading = "## Existing material";
