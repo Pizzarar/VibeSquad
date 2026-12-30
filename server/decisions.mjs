@@ -160,6 +160,7 @@ const decisionRefsOf = (e) => (Array.isArray(e?.refs) ? e.refs.map(String).filte
 export function logItemId(squad, entry) {
   const parts = ["log", String(squad).toLowerCase(), String(entry?.lane ?? "").toLowerCase(), entry?.ts, entry?.agent, entry?.text];
   if (entry?.kind === "action") parts.push(JSON.stringify(entry.action));
+  if (entry?.askNonce) parts.push(entry.askNonce);
   return `ny-${sha(parts)}`;
 }
 
@@ -186,10 +187,8 @@ function typedMetaOf(e) {
   return { cardType: t, payload: p };
 }
 
-function closedByAgent(item, closers, ctx) {
-  const list = closers?.get(item.id);
-  if (!list) return false;
-  return list.some((c) => !(c.ts < item.ts) && mayCloseItem(c.agent, item, ctx));
+function agentCloseOf(item, closers, ctx) {
+  return closers?.get(item.id)?.find((c) => !(c.ts < item.ts) && mayCloseItem(c.agent, item, ctx));
 }
 
 /**
@@ -221,7 +220,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       const lane = String(e.lane ?? "").toLowerCase();
       for (const id of closesOf(e)) {
         if (!closers.has(id)) closers.set(id, []);
-        closers.get(id).push({ agent: String(e.agent ?? ""), ts: tsOf(e.ts) });
+        const supersededBy = typeof e.supersededBy === "string" && DECISION_ID_RE.test(e.supersededBy) ? e.supersededBy : undefined;
+        closers.get(id).push({ agent: String(e.agent ?? ""), ts: tsOf(e.ts), supersededBy });
       }
       if (isOwnerYouEntry(e, ownerCtx)) {
         const refs = decisionRefsOf(e);
@@ -267,6 +267,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         squad,
         lane: String(e.lane ?? ""),
         askerId: String(e.agent ?? ""),
+        ...(typeof e.slot === "string" && e.slot ? { slot: e.slot } : {}),
         ask: structured ? norm(e.summary) : text,
         decides: structured && typeof e.decides === "string" ? norm(e.decides) : "",
         lean: structured && typeof e.do === "string" ? norm(e.do) : "",
@@ -292,14 +293,27 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         candidates.push({ ...transfer.label, id, squad, lane: transfer.lane, source: "label" });
       }
     }
-    for (const c of candidates) {
+    // Persisted supersession edges point forward in the Squad's log. Walk them oldest first so the
+    // newest authorized predecessor supplies both the previous text and its own history length.
+    const candidateOrder = new Map(candidates.map((item, index) => [item.id, index]));
+    const slotUpdates = new Map();
+    for (const [index, c] of candidates.entries()) {
       const owner = owners[c.id];
       if (owner?.askerId && sameText(owner.lane, c.lane)) c.askerId = owner.askerId;
       if (closed.has(c.id) || closedIds.has(c.id)) continue;
-      if (closedByAgent(c, closers, closeCtx)) continue;
+      const close = agentCloseOf(c, closers, closeCtx);
+      if (close) {
+        const nextId = close.supersededBy;
+        if ((candidateOrder.get(nextId) ?? -1) > index) {
+          const count = (slotUpdates.get(c.id)?.count ?? 1) + 1;
+          slotUpdates.set(nextId, { previousText: c.ask, count });
+        }
+        continue;
+      }
       if (!c.buttonOnly && (laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
       if (c.action && startedActions.has(c.id)) c.actionStarted = true;
       if (c.action && failedActions.has(c.id)) c.actionFailed = true;
+      if (slotUpdates.has(c.id)) c.slotUpdate = slotUpdates.get(c.id);
       items.push(c);
     }
   }
@@ -317,7 +331,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     if (info.owners?.[id] || info.closed.has(id) || closedIds.has(id)) continue;
     const raised = tsOf(ny.at);
     const ts = Number.isFinite(raised) ? raised : tsOf(a.updatedAt) || now;
-    if (closedByAgent({ id, squad: who.teamId, lane: who.laneId, askerId: a.id, ts }, info.closers, closeCtx)) continue;
+    if (agentCloseOf({ id, squad: who.teamId, lane: who.laneId, askerId: a.id, ts }, info.closers, closeCtx)) continue;
     if ((info.laneYou.get(String(who.laneId).toLowerCase()) ?? 0) > ts) continue;
     if (logAskText.has(`${a.id}\u0000${ny.reason.toLowerCase()}`)) continue; // the same ask is a log item (open or closed)
     items.push({ id, source: "label", squad: who.teamId, lane: who.laneId, askerId: a.id, ask: ny.reason, decides: "", lean: "", alts: [], kind: "", structured: false, rawText: ny.reason, ts });
@@ -463,12 +477,14 @@ function slimNeedsYouEntry(e) {
     text: String(e.text ?? ""),
     ...(action ? { kind: "action", action } : {}),
     ...(cardType ? { cardType } : {}),
+    ...(typeof e.slot === "string" && e.slot ? { slot: e.slot } : {}),
+    ...(typeof e.askNonce === "string" && e.askNonce ? { askNonce: e.askNonce } : {}),
     ...(buttonOnlyRefs.length ? { refs: buttonOnlyRefs } : {}),
   };
 }
 
 function approxNeedsYouBytes(e) {
-  return 64 + String(e.agent ?? "").length + String(e.lane ?? "").length + String(e.text ?? "").length + (e.action ? JSON.stringify(e.action).length : 0);
+  return 64 + String(e.agent ?? "").length + String(e.lane ?? "").length + String(e.text ?? "").length + (e.slot?.length ?? 0) + (e.askNonce?.length ?? 0) + (e.action ? JSON.stringify(e.action).length : 0);
 }
 
 function isConfirmedOwnerYou(agent, { ownerNames = [], agentIds = new Set() } = {}) {
@@ -1012,6 +1028,7 @@ export async function sweepRetiredDecisions({ teams, agents, teamId, laneId, hom
 
 const closeError = (msg, status = 400) => Object.assign(new Error(msg), { status });
 export const CLOSES_LAST = "last";
+export const LOG_CLOSE_NOT_OPEN = "unknown or already closed decision id";
 
 /** Validates a `closes` value (a decision id or "last"); throws a 400 otherwise. Returns the trimmed value. */
 export function validateClosesValue(closes) {
@@ -1070,7 +1087,7 @@ export async function resolveLogClose({ caller, owner = false, type, closes, dup
   let items;
   try {
     agents = await backend.listAgents();
-    items = await collect({ teams, agents, now, maxItems: Infinity, closedIds: new Set(closedHere.keys()) });
+    items = await collect({ teams, agents, now, homeDir, maxItems: Infinity, closedIds: new Set(closedHere.keys()) });
   } catch (e) {
     console.warn(`[vibesquad] decisions: close check failed: ${e?.message ?? e}`);
     throw closeError("could not read the agent list or the logs to check the close; nothing was logged", 503);
@@ -1089,7 +1106,7 @@ export async function resolveLogClose({ caller, owner = false, type, closes, dup
   if (owner && !caller?.id) {
     if (want === CLOSES_LAST) throw closeError('owner withdrawal requires an explicit decision id (not "last")');
     const item = items.find((i) => i.id === want);
-    if (!item) return { id: want, closed: false, reason: "unknown or already closed decision id" };
+    if (!item) return { id: want, closed: false, reason: LOG_CLOSE_NOT_OPEN };
     if (!inSquad(item)) return { id: want, closed: false, reason: "that decision is in another Squad" };
     await checkDupTarget(item);
     return { id: item.id, closed: true, as: "owner" };
@@ -1102,7 +1119,7 @@ export async function resolveLogClose({ caller, owner = false, type, closes, dup
     if (!item) return { closed: false, reason: "you have no open needs-you" };
   } else {
     item = items.find((i) => i.id === want);
-    if (!item) return { id: want, closed: false, reason: "unknown or already closed decision id" };
+    if (!item) return { id: want, closed: false, reason: LOG_CLOSE_NOT_OPEN };
     if (!inSquad(item)) return { id: want, closed: false, reason: "that decision is in another Squad" };
     if (isButtonOnlyDecision(item)) {
       return { id: item.id, closed: false, reason: "button-only approval cards cannot be closed by decision log; the owner must act on the Decision Desk" };

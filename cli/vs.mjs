@@ -34,7 +34,7 @@ import {
 } from "../server/inbox.mjs";
 import { moveInboxCard } from "../server/inbox-move.mjs";
 import { validatePlanPath } from "../server/plan-log.mjs";
-import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYouFields } from "../server/needs-you-fields.mjs";
+import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYouFields, validateNeedsYouSlot } from "../server/needs-you-fields.mjs";
 
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
@@ -997,10 +997,7 @@ async function commandLog(flags) {
   if ((flags.slot !== undefined || flags.replaces !== undefined) && type !== "needs-you") {
     throw new Error("--slot and --replaces apply to needs-you entries only");
   }
-  const slot = flags.slot;
-  if (slot !== undefined && !/^[a-z0-9._-]{1,64}$/.test(slot)) {
-    throw new Error("--slot needs 1–64 characters from a-z, 0-9, '.', '_' or '-'");
-  }
+  const slot = validateNeedsYouSlot(flags.slot);
   const replaces = flags.replaces?.trim();
   if (flags.replaces !== undefined && !DECISION_ID_SHAPE.test(replaces)) {
     throw new Error("--replaces needs a Decision Desk id (ny-… / nl-…)");
@@ -1050,7 +1047,7 @@ async function commandLog(flags) {
   for (const w of needsYouWarnings(type, text, needsYou)) {
     process.stderr.write(`warning: ${w} (logged anyway)\n`);
   }
-  const log = {
+  const entry = await ctx.writeLog({
     type: who.type,
     text,
     refs: who.refs,
@@ -1060,20 +1057,12 @@ async function commandLog(flags) {
     ...(needsYou ?? {}),
     ...(closes ? { closes } : {}),
     ...(dupOf ? { duplicateOf: dupOf } : {}),
-  };
-  let entry;
-  if (slot || replaces) {
-    // Supersession requires the server's close checks. Send the ask and its replacement fields in one request.
-    if (!agentCallerOf(ctx) && !(await hasOwnerProof(ctx))) throw new Error("vs log: no owner proof");
-    const result = await postToVsServer(ctx, "/__vibesquad/vs-log", {
-      ...log, teamId: ctx.identity.team, laneId: ctx.identity.lane, slot, replaces,
-    });
-    entry = { ...result.entry, ...(result.decisionId ? { decisionId: result.decisionId } : {}) };
-    for (const warning of result.warnings ?? []) process.stderr.write(`warning: ${warning}\n`);
-  } else {
-    entry = await ctx.writeLog(log);
-  }
-  process.stdout.write(JSON.stringify(entry) + "\n");
+    slot,
+    replaces,
+  });
+  const { warnings: serverWarnings, ...logged } = entry ?? {};
+  for (const warning of serverWarnings ?? []) process.stderr.write(`warning: ${warning}\n`);
+  process.stdout.write(JSON.stringify(entry ? logged : entry) + "\n");
   // idea-2958: print the ref only when the server stamped the row with verified owner/Overlord authority; the Review-pin gate
   // refuses any other issuer, so a ref for an ordinary lead's record would only fail later.
   if ((overrideCallerAuth || overrideWindowAuth) && entry?.ts && !isOverrideAuthorityStamped(entry)) {
