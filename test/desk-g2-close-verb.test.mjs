@@ -782,6 +782,35 @@ test("idea-4471: concurrent identical appends in a Squad slot have distinct IDs 
   assert.deepEqual(inLogOrder.filter((id) => open.has(id)), inLogOrder.slice(-1));
 });
 
+test("idea-4471: the newest denied prior remains a separate card and stays out of the slot history", async () => {
+  const slot = "4471-authorized-lineage";
+  const allowed = await slottedAsk(ids.uiLead, "4471 authorized predecessor", slot, { laneId: "ui" });
+  const denied = await slottedAsk(ids.buddy, "4471 newer but independent Art ask", slot, { laneId: "art" });
+  const next = await slottedAsk(ids.uiLead, "4471 replacement from UI", slot, { laneId: "ui" });
+  for (const r of [allowed, denied, next]) assert.equal(r.status, 200, r.text);
+  const allowedId = allowed.body.decisionId;
+  const deniedId = denied.body.decisionId;
+  const nextId = next.body.decisionId;
+  assert.equal(next.body.warnings.length, 1);
+  assert.match(next.body.warnings[0], new RegExp(`^${deniedId} stayed open: only its asker`));
+  assert.deepEqual(teamLog().filter((e) => e.supersededBy === nextId).map((e) => e.closes), [[allowedId]]);
+
+  const feed = await handleDecisionsList({ method: "GET" }, {}, {
+    owner: true, backend, rootDir: ROOT,
+    sendJson: (_res, status, value) => ({ status, value }),
+    contextSource: { attach: async (items) => ({ items, hold: new Set() }) },
+    assistant: { enrich: async (items) => items },
+  });
+  assert.equal(feed.status, 200);
+  assert.deepEqual(feed.value.items.filter((item) => item.slot === slot).map((item) => ({
+    id: item.id, ask: item.ask, slotUpdate: item.slotUpdate,
+  })), [
+    { id: deniedId, ask: "4471 newer but independent Art ask", slotUpdate: undefined },
+    { id: nextId, ask: "4471 replacement from UI", slotUpdate: { previousText: "4471 authorized predecessor", count: 2 } },
+  ]);
+  assert.deepEqual(next.body.entry.slotUpdate, { previousText: "4471 authorized predecessor", count: 2 });
+});
+
 test("idea-4471: MCP reports the new decision ID and warnings, and API validates slot syntax", async () => {
   const prior = await slottedAsk(ids.buddy, "4471 MCP prior in Art", "4471-mcp", { laneId: "art" });
   assert.equal(prior.status, 200, prior.text);
