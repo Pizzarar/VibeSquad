@@ -166,13 +166,14 @@ if (lateRefusal) {
 }
 
 // Pin the human reporter to spec: Node's default is spec on a TTY (and on every stream from Node 23) but tap on a non-TTY
-// under Node 22, which made the output (and tests matching `ℹ pass N`) differ by Node version. The silent summary reporter
-// writes the counts to a side file.
+// under Node 22, which made the output (and tests matching `ℹ pass N`) differ by Node version. Node composes a separate
+// pipeline on the shared TestsStream for each reporter. A third pipeline exceeds its default end-listener limit in Node 22,
+// so one silent reporter writes both the watchdog progress and the final summary.
 const reporter = "spec";
 const summaryFile = path.join(paths.dir, `vibesquad-npm-test-summary-${process.pid}.json`);
-const summaryReporter = pathToFileURL(path.join(root, "scripts", "test-summary-reporter.mjs")).href;
 const progressFile = path.join(paths.dir, `vibesquad-npm-test-progress-${process.pid}.jsonl`);
-const progressReporter = pathToFileURL(path.join(root, "scripts", "test-progress-reporter.mjs")).href;
+const progressReporter = pathToFileURL(path.join(root, "scripts", "test-progress-reporter.mjs"));
+progressReporter.searchParams.set("summary", summaryFile);
 const fileIdleMs = Number(process.env.VS_TEST_FILE_TIMEOUT_MS) || DEFAULT_FILE_IDLE_MS;
 // idea-412: node --test defaults to availableParallelism()-1 files at once (19 on a 20-CPU box). Each file spawns servers, CLIs and
 // browsers, so the full suite ran load-only timeouts (sec-s4 S4-5, identity-v2 #3, file-lock-async, verdict-gate) that pass solo.
@@ -190,8 +191,7 @@ child = spawn(
     `--test-concurrency=${testConcurrency()}`,
     "--import", "./test/setup/hermetic.mjs",
     `--test-reporter=${reporter}`, "--test-reporter-destination=stdout",
-    `--test-reporter=${summaryReporter}`, `--test-reporter-destination=${summaryFile}`,
-    `--test-reporter=${progressReporter}`, `--test-reporter-destination=${progressFile}`,
+    `--test-reporter=${progressReporter.href}`, `--test-reporter-destination=${progressFile}`,
     ...(files.length ? files : DEFAULT_SUITE_GLOBS),
   ],
   // The live runtime (VIBESQUAD_RUNTIME_DIR in agent shells) must never reach test children; hermetic.mjs then sets a temp one.
