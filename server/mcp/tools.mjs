@@ -9,6 +9,7 @@ import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../
 // a claim until then. Calls to the VS server carry x-vs-agent-id + x-vs-agent-token and never the owner's local token.
 // X1d: an agent id without its token is a 403 before any request leaves the process; there is no fallback to the env
 // identity, the disk record or the owner header (the X1a-X1b rollout flag VS_AGENT_TOKEN_REQUIRED is gone).
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
 import { VS_SERVER_SPAWN_ROUTE, VS_SERVER_SPAWN_TIMEOUT_MS, isRunnerId } from "../backend/runner-backend.mjs";
@@ -476,7 +477,7 @@ async function isOwnLaneLead(ctx, id) {
   } catch { return false; }
 }
 
-async function snapshot(ctx, id, { full = false } = {}) {
+async function snapshot(ctx, id, cap) {
   return ctx.withBackend({ id }, async (b) => {
     const agent = agentOf(await b.fetchAgent(id));
     const tl = await (b.fetchAgentTimeline ?? b.getAgentTimeline)?.call(b, id, { direction: "tail", limit: 50, projection: "projected" });
@@ -485,7 +486,7 @@ async function snapshot(ctx, id, { full = false } = {}) {
     // instead of a bare "initializing" for a slow provider (agy) that sits in the queue for a while.
     // idea-783: an archived agent reads "archived", never its last log status (a parked one read "idle" while send answered
     // "not running"): status and send must agree. The runner refuses to resume an archived agent until it is unarchived.
-    return { id, status: agent?.archivedAt ? "archived" : agent?.status ?? "unknown", title: agent?.title ?? "", lastMessage: lastAssistantText(tl, full ? MAX_FULL_LAST_MESSAGE : COMPACT_LAST_MESSAGE), ...(agent?.queued ? { queued: { ahead: agent.queued.ahead } } : {}) };
+    return { id, status: agent?.archivedAt ? "archived" : agent?.status ?? "unknown", title: agent?.title ?? "", lastMessage: lastAssistantText(tl, cap), ...(agent?.queued ? { queued: { ahead: agent.queued.ahead } } : {}) };
   });
 }
 
@@ -1117,12 +1118,43 @@ async function waitTool(ctx, args = {}) {
   const id = need(args, "id", "agentId");
   const sec = Number(pick(args, "timeoutSec", "timeout") ?? 0);
   const res = await ctx.withBackend({ id }, (b) => b.waitForFinish(id, sec > 0 ? Math.round(sec * 1000) : 0));
-  const snap = await snapshot(ctx, id, { full: args.full === true }).catch(() => null);
+  const snap = await snapshot(ctx, id, args.full === true ? MAX_FULL_LAST_MESSAGE : COMPACT_LAST_MESSAGE).catch(() => null);
   return { id, status: res?.status ?? "error", ...(res?.error ? { error: String(res.error) } : {}), lastMessage: snap?.lastMessage ?? "" };
 }
 
+const STATUS_POLL_WINDOW_MS = 60_000;
+const STATUS_POLL_FIRM_AFTER = 5;
+const STATUS_POLL_MAX_PAIRS = 1024;
+const statusPolls = new Map();
+
 async function statusTool(ctx, args = {}) {
-  return snapshot(ctx, need(args, "id", "agentId"), { full: args.full === true });
+  const id = need(args, "id", "agentId");
+  const full = args.full === true;
+  const snap = await snapshot(ctx, id, Infinity);
+  const { status, title, queued, lastMessage } = snap;
+  // Fingerprint the whole reply so a change outside the compact excerpt still resets the streak.
+  const messageHash = createHash("sha256").update(lastMessage, "utf16le").digest("hex");
+  const key = JSON.stringify([callerAgentId(ctx), id]);
+  const now = ctx.now?.() ?? Date.now();
+  const previous = statusPolls.get(key);
+  const repeated = !full && previous && now >= previous.lastAt && now - previous.lastAt < STATUS_POLL_WINDOW_MS
+    && previous.status === status && previous.title === title && previous.ahead === queued?.ahead
+    && previous.wasQueued === Boolean(queued) && previous.messageHash === messageHash;
+  const since = repeated ? previous.since : now;
+  const repeats = repeated ? Math.min(previous.repeats + 1, STATUS_POLL_FIRM_AFTER) : 0;
+  // Refresh the LRU on every read. The short window expires a pair's streak after a gap in polling.
+  statusPolls.delete(key);
+  statusPolls.set(key, { lastAt: now, since, repeats, status, title, ahead: queued?.ahead, wasQueued: Boolean(queued), messageHash });
+  if (statusPolls.size > STATUS_POLL_MAX_PAIRS) statusPolls.delete(statusPolls.keys().next().value);
+
+  const cap = full ? MAX_FULL_LAST_MESSAGE : COMPACT_LAST_MESSAGE;
+  if (lastMessage.length > cap) snap.lastMessage = clipText(lastMessage, cap);
+  if (repeated) {
+    const watch = `watch (vs watch add ${id})`;
+    const advice = repeats >= STATUS_POLL_FIRM_AFTER ? `stop polling and use ${watch}` : `use ${watch} instead of polling`;
+    snap.hint = `unchanged since ${Math.floor((now - since) / 1000)}s ago; ${advice}`;
+  }
+  return snap;
 }
 
 async function cancelTool(ctx, args = {}) {
@@ -1791,7 +1823,7 @@ export const VS_TOOLS = {
   cancel: { description: "Interrupt an agent's current turn; background:true instead stops an idle agent's held background shells (process trees).", inputSchema: obj({ id: S, background: { type: "boolean" } }, ["id"]), run: cancelTool },
 };
 
-/** Paseo-name aliases for prompts written against the Paseo MCP. Every hit is logged as a metric. */
+/** Paseo-name aliases for prompts written against the Paseo MCP. Unchanged status polls skip the alias metric. */
 export const ALIASES = {
   create_agent: "spawn_worker",
   send_agent_prompt: "send",
@@ -1828,18 +1860,19 @@ export const ALL_TOOLS = Object.fromEntries([
   }]),
 ]);
 
-/** Runs a tool by name (canonical or Paseo alias). Alias hits log `mcp-alias: tool=<name> caller=<id> lane=<lane>`. */
+/** Runs a tool by name (canonical or Paseo alias) and logs eligible alias hits. */
 export async function callTool(ctx, name, args = {}) {
   const target = ALIASES[name] ?? name;
   const def = VS_TOOLS[target];
   if (!def) throw new Error(`unknown tool "${name}"`);
-  if (ALIASES[name]) {
-    await verifyCaller(ctx); // R1 M2: the metric is logged as the verified caller (a bad token is a 403 before any log)
+  if (!ALIASES[name]) return def.run(ctx, args ?? {});
+  await verifyCaller(ctx); // R1 M2: the metric is logged as the verified caller (a bad token is a 403 before any log)
+  const status = target === "status" ? await def.run(ctx, args ?? {}) : null;
+  if (!status?.hint) {
     const { agentId, lane } = ctx.identity;
     try {
       await ctx.writeLog({ type: "metric", text: `mcp-alias: tool=${name} caller=${agentId || "unknown"} lane=${lane || "unknown"}` });
     } catch { /* metrics are best effort */ }
   }
-  const result = await def.run(ctx, args ?? {});
-  return ALIASES[name] ? aliasResult(name, result) : result;
+  return aliasResult(name, status ?? await def.run(ctx, args ?? {}));
 }

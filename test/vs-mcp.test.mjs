@@ -438,6 +438,68 @@ test('status / get_agent_status read "archived" for an archived agent, never its
   assert.equal((await callTool(ctx, 'status', { id: 'rn-1' })).status, 'idle');
 });
 
+test('unchanged MCP status polls steer callers to watch without counting as alias hits (idea-3955)', async () => {
+  const id = 'rn-polled';
+  const identity = { agentId: 'rn-poller', team: 'efi', lane: 'own', role: 'lead' };
+  const runnerBackend = fakeBackend('rn');
+  let now = 100_000;
+  let status = 'running';
+  let message = 'x'.repeat(5000);
+  runnerBackend.fetchAgent = async (id) => ({ agent: { id, status, title: 'Worker' } });
+  runnerBackend.fetchAgentTimeline = async () => ({ entries: [{ item: { type: 'assistant_message', text: message } }] });
+  const contextFor = (identity) => Object.assign(fakeCtx({ identity, runnerBackend }), { now: () => now });
+  const ctx = contextFor(identity);
+  const poll = (ctx, options) => callTool(ctx, 'get_agent_status', { agentId: id, ...options });
+  const first = await poll(ctx);
+  assert.equal(first.lastMessage.length, 600);
+
+  now += 2_000;
+  const { hint, ...unchanged } = await poll(ctx);
+  assert.deepEqual(unchanged, first);
+  assert.equal(hint, 'unchanged since 2s ago; use watch (vs watch add rn-polled) instead of polling');
+  for (let repeat = 2; repeat <= 5; repeat++) {
+    now += 1_000;
+    const { hint } = await callTool(ctx, 'status', { id });
+    assert.match(hint, repeat < 5 ? /; use watch/ : /; stop polling/);
+  }
+  assert.match((await poll(contextFor(identity))).hint, /stop polling/, 'same caller across contexts');
+  assert.equal(ctx.logs.length, 1);
+
+  const other = contextFor({ ...identity, agentId: 'rn-other-poller' });
+  assert.deepEqual(await poll(other), first);
+  assert.equal(other.logs.length, 1);
+  assert.equal((await callTool(ctx, 'status', { id: 'rn-another-target' })).hint, undefined);
+
+  message = message.slice(0, 2500) + 'y' + message.slice(2501);
+  assert.deepEqual(await poll(ctx), first, 'change in the clipped middle still resets the streak');
+  assert.equal(ctx.logs.length, 2);
+  assert.match((await poll(ctx)).hint, /; use watch/, 'fresh change starts a new streak');
+
+  status = 'idle';
+  assert.equal((await poll(ctx)).hint, undefined);
+  const full = await poll(ctx, { full: true });
+  assert.equal(full.hint, undefined);
+  assert.equal(full.lastMessage, message);
+  now += 59_999;
+  assert.match((await poll(ctx)).hint, /unchanged since 59s ago/);
+  now += 60_000;
+  assert.equal((await poll(ctx)).hint, undefined, 'a full minute between polls resets the streak');
+});
+
+test('status poll history evicts the least recently used caller/target pair', async () => {
+  const ctx = fakeCtx({
+    identity: { agentId: 'rn-lru-poller', team: 'efi', lane: 'own', role: 'lead' },
+    runnerBackend: { ...fakeBackend('rn'), fetchAgentTimeline: async () => ({ entries: [] }) },
+  });
+  ctx.now = () => 100_000;
+  const poll = (index) => callTool(ctx, 'status', { id: `rn-lru-${index}` });
+  for (let index = 0; index < 1024; index++) await poll(index);
+  assert.ok((await poll(0)).hint, 'reading the oldest pair makes it most recent');
+  await poll(1024);
+  assert.equal((await poll(1)).hint, undefined, 'the next oldest pair was evicted');
+  assert.ok((await poll(0)).hint);
+});
+
 test('report writes as the caller; types are restricted', async () => {
   const ctx = fakeCtx({ runnerBackend: fakeBackend('rn'), paseoBackend: fakeBackend('ps') });
   await callTool(ctx, 'report', { type: 'blocker', text: 'stuck' });
@@ -496,8 +558,8 @@ test('every Paseo-name alias maps to its VS tool and logs a metric with caller +
 
   await callTool(ctx, 'send_agent_prompt', { agentId: 'rn-1', prompt: 'next' });
   assert.deepEqual(runnerBackend.calls.at(-1), ['send', 'rn-1', 'next']);
-  const st = await callTool(ctx, 'get_agent_status', { agentId: 'rn-1' });
-  assert.equal(st.agentId, 'rn-1');
+  const st = await callTool(ctx, 'get_agent_status', { agentId: created.agentId });
+  assert.equal(st.agentId, created.agentId);
   assert.equal(st.status, 'idle');
   const la = await callTool(ctx, 'list_agents', {});
   assert.equal(la.agents[0].agentId, 'rn-1');
