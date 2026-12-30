@@ -257,7 +257,7 @@ export function createCompactor({
     for (;;) {
       const fresh = (await runner.fetchAgent(id).catch(() => null))?.agent;
       if (fresh) used = leadUsedTokens(fresh);
-      if (used < before || Date.now() - t0 >= settleMs) return used;
+      if (used < before || Math.max(0, Date.now() - t0) >= settleMs) return used;
       await new Promise((r) => setTimeout(r, 100));
     }
   }
@@ -273,7 +273,7 @@ export function createCompactor({
         r = compactSpendFromLog(events);
         summary = compactSummaryFromLog(events);
       } catch { /* unreadable log: no spend figure */ }
-      if (r?.costUsd !== undefined || Date.now() - t0 >= settleMs) {
+      if (r?.costUsd !== undefined || Math.max(0, Date.now() - t0) >= settleMs) {
         return r ? { ...r, ...(summary ? { summary } : {}) } : (summary ? { summary } : null);
       }
       await new Promise((res) => setTimeout(res, 50));
@@ -323,13 +323,14 @@ export function createCompactor({
         ...(tokens != null ? { tokens } : {}),
       };
       try {
+        const elapsed = Math.max(0, Date.now() - startedAt);
         // Field order is parsed by providers-catalog readCompactStepEvents: new fields (reason, attempts) go after tokens. Lines
         // written before the K2a cleanup may also end in retries= / c2Ignored=; the parser ignores both.
         log({
           agent: id,
           teamId,
           laneId,
-          text: `compact-step ${kind} agent=${id} outcome=${outcome} before=${before} after=${extra.after ?? "?"} cap=${cap ?? "?"} ms=${Date.now() - startedAt}${extra.costUsd != null ? ` costUsd=${extra.costUsd}` : ""}${extra.tokens != null ? ` tokens=${extra.tokens}` : ""}${extra.reason ? ` reason=${extra.reason}` : ""} attempts=${attempts}${outcome === "ok" ? "" : " -> falling through to handoff"}`,
+          text: `compact-step ${kind} agent=${id} outcome=${outcome} before=${before} after=${extra.after ?? "?"} cap=${cap ?? "?"} ms=${elapsed}${extra.costUsd != null ? ` costUsd=${extra.costUsd}` : ""}${extra.tokens != null ? ` tokens=${extra.tokens}` : ""}${extra.reason ? ` reason=${extra.reason}` : ""} attempts=${attempts}${outcome === "ok" ? "" : " -> falling through to handoff"}`,
         });
       } catch { /* logging never blocks the ladder */ }
       return res;
