@@ -7,6 +7,22 @@ import { posixKillTree } from '../server/proc-tree.mjs';
 
 const EXE_EXTS = ['.exe', '.com'];
 
+// Claude Code's short aliases (https://code.claude.com/docs/en/model-config#model-aliases).
+const CLAUDE_MODEL_ALIASES = new Set(['default', 'best', 'fable', 'sonnet', 'opus', 'haiku', 'opusplan']);
+
+export function validateClaudeSpawnModel(model, env = process.env) {
+  if (model == null || model === '') return;
+  if (typeof model === 'string' && !model.startsWith('-')) {
+    const base = model.toLowerCase().replace(/\[1m\]$/, '');
+    // Accept the Claude ID namespace so newly released models work without a runner update.
+    if (CLAUDE_MODEL_ALIASES.has(base) || /^claude-[a-z0-9][a-z0-9-]*$/.test(base)) return;
+    // Gateways and third-party deployments can choose their own model names.
+    if (env.ANTHROPIC_BASE_URL || [env.CLAUDE_CODE_USE_BEDROCK, env.CLAUDE_CODE_USE_VERTEX, env.CLAUDE_CODE_USE_FOUNDRY]
+      .some(value => /^(1|true|yes|on)$/i.test(value))) return;
+  }
+  throw new Error(`invalid Claude model ${JSON.stringify(model)}: use a Claude alias (e.g. sonnet, opus, haiku) or a claude-* model ID`);
+}
+
 // Off win32 a PATH hit must be a regular file with the execute bit: a directory or a non-executable file that
 // merely shares the binary's name is skipped (audit R19), so the search keeps going down PATH.
 function isExecutableFile(p, fsImpl) {
