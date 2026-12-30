@@ -207,12 +207,14 @@ async function withApp(t, { skin = "off", agents, scheduler, decisions = [], ans
   });
 }
 
-test("idea-3560 (1)(2)(3): Project overview focuses heading, closes on browser Back, reopens on Forward, and exits on station click", { skip, timeout: 90_000 }, async t => {
+// withApp bounds fixture setup and each browser session. Each scenario gets a
+// fresh session budget, with an 8s Playwright timeout per action and wait.
+test("idea-3560 (1)(2)(3): Project overview focuses heading, closes on browser Back, reopens on Forward, and exits on station click", { skip }, async t => {
   const agents = [
     { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
   ];
   for (const skin of ["off", "final-mock"]) {
-    await withApp(t, { skin, agents, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, async page => {
+    await t.test(skin, t => withApp(t, { skin, agents, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, async page => {
       await page.locator("#station-tab-timeline").waitFor();
       if (skin === "off") {
         await page.locator(".shell-v2-cockpit-menu > summary").click();
@@ -222,37 +224,33 @@ test("idea-3560 (1)(2)(3): Project overview focuses heading, closes on browser B
         await page.getByTestId("shell-v2-mock-overview").click();
       }
       const title = page.getByTestId("boring-overview-title");
-      await title.waitFor();
-      await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "boring-overview-title", null, { timeout: 10_000 });
+      await title.and(page.locator(":focus")).waitFor();
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "boring-overview-title", `${skin}: focus lands on overview heading`);
 
       // Browser Back closes overview without leaving VibeSquad.
       await page.goBack();
-      await page.waitForFunction(() => {
-        const t = document.querySelector('[data-testid="boring-overview-title"]');
-        return !t || getComputedStyle(t).display === "none" || !t.checkVisibility?.();
-      }, null, { timeout: 10_000 });
+      await title.waitFor({ state: "hidden" });
       assert.ok(page.url().includes("team=vibesquad"), `${skin}: Back stays in VibeSquad (${page.url()})`);
-      await page.getByTestId("shell-v2-station-panel").waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByTestId("shell-v2-station-panel").waitFor({ state: "visible" });
       assert.equal(await page.getByTestId("shell-v2-station-panel").isVisible(), true, `${skin}: station panel visible again after Back`);
 
       // Forward reopens overview.
       await page.goForward();
-      await title.waitFor({ state: "visible", timeout: 10_000 });
+      await title.waitFor({ state: "visible" });
       assert.equal(await title.isVisible(), true, `${skin}: Forward reopens overview`);
 
       // Clicking a station tab directly exits overview cleanly.
       await page.locator("#station-tab-usage").click();
-      await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-station-panel"]')?.getAttribute("aria-labelledby") === "station-tab-usage", null, { timeout: 10_000 });
-      // Let the overview unmount and the pressed mark settle under load before asserting the (unchanged) end state.
-      await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]') && document.querySelector("#station-tab-usage")?.getAttribute("aria-pressed") === "true", null, { timeout: 10_000 });
+      await page.locator('[data-testid="shell-v2-station-panel"][aria-labelledby="station-tab-usage"]').waitFor();
+      await title.waitFor({ state: "detached" });
+      await page.locator('#station-tab-usage[aria-pressed="true"]').waitFor();
       assert.equal(await page.getByTestId("boring-overview-title").count(), 0, `${skin}: opening station from overview clears overview state`);
       assert.equal(await page.locator("#station-tab-usage").getAttribute("aria-pressed"), "true", `${skin}: station tab marked active after exiting overview`);
-    });
+    }));
   }
 });
 
-test("w26-overview-nav items 1, 3: close by button pops entry so Back leaves timeline, cycles add no dead entries, pushed state is overview-only, and async races stay safe", { skip, timeout: 90_000 }, async t => {
+test("w26-overview-nav items 1, 3: close by button pops entry so Back leaves timeline, cycles add no dead entries, pushed state is overview-only, and async races stay safe", { skip }, async t => {
   const agents = [
     { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
   ];
@@ -272,22 +270,37 @@ test("w26-overview-nav items 1, 3: close by button pops entry so Back leaves tim
     } else {
       await page.getByTestId("boring-overview-back-cockpit").click();
     }
-    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'), null, { timeout: 4000 });
+    await page.getByTestId("boring-overview-title").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.vsOverview);
+  };
+  const raceCloseWith = async (page, next) => {
+    await page.evaluate(next => {
+      window.overviewClosePopSeen = false;
+      window.addEventListener("popstate", () => { window.overviewClosePopSeen = true; }, { once: true });
+      const closeBtn = document.querySelector('[data-testid="boring-overview-back-cockpit"]')
+        ?? [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === "Back to Cockpit");
+      closeBtn.click();
+      const nextBtn = next === "overview"
+        ? document.querySelector('[data-testid="shell-v2-mock-overview"]')
+          ?? [...document.querySelectorAll(".shell-v2-cockpit-menu button")].find(b => b.textContent?.trim() === "Project overview")
+        : document.querySelector("#station-tab-usage");
+      nextBtn.click();
+    }, next);
+    await page.waitForFunction(() => window.overviewClosePopSeen);
   };
   for (const skin of ["off", "final-mock"]) {
-    await withApp(t, { skin, agents, url: "/?team=vibesquad&focus=1&agent=station%3Ausage" }, async page => {
+    await t.test(skin, t => withApp(t, { skin, agents, url: "/?team=vibesquad&focus=1&agent=station%3Ausage" }, async page => {
       await page.locator("#station-tab-timeline").waitFor();
       // Navigate to timeline so there is a real previous station entry behind it.
       if (skin === "final-mock") {
         await page.locator("#station-tab-timeline").click();
-        await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"));
       } else {
         await page.evaluate(() => {
           history.pushState(null, "", "/?team=vibesquad&focus=1&agent=station%3Atimeline");
           dispatchEvent(new PopStateEvent("popstate"));
         });
-        await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"));
       }
+      await page.waitForURL(/agent=station%3Atimeline/);
 
       // Item 3: seed foreign history.state keys before opening overview; overview must push ONLY { vsOverview: true }.
       await page.evaluate(() => {
@@ -301,55 +314,42 @@ test("w26-overview-nav items 1, 3: close by button pops entry so Back leaves tim
 
       // Item 1: multiple open/close cycles must not accumulate dead entries.
       await closeByButton(page, skin);
-      await page.waitForFunction(() => !history.state?.vsOverview, null, { timeout: 4000 });
       assert.equal(await page.evaluate(() => history.length), baseLen + 1, `${skin}: close pops instead of leaving an extra entry on stack`);
       for (let i = 0; i < 3; i++) {
         await openOverview(page, skin);
         await closeByButton(page, skin);
-        await page.waitForFunction(() => !history.state?.vsOverview, null, { timeout: 4000 });
       }
       assert.equal(await page.evaluate(() => history.length), baseLen + 1, `${skin}: repeated open/close cycles must not grow history.length`);
 
       // Item 1: close by button, then browser Back goes directly to station:usage (no dead entry).
       await openOverview(page, skin);
       await closeByButton(page, skin);
-      await page.waitForFunction(() => !history.state?.vsOverview, null, { timeout: 4000 });
       await page.goBack();
-      await page.waitForFunction(() => location.search.includes("agent=station%3Ausage"), null, { timeout: 4000 });
+      await page.waitForURL(/agent=station%3Ausage/);
       assert.ok(page.url().includes("agent=station%3Ausage"), `${skin}: Back after button close lands on previous entry, got ${page.url()}`);
 
       // Move back to timeline for async race tests.
       await page.goForward();
-      await page.waitForFunction(() => location.search.includes("agent=station%3Atimeline"), null, { timeout: 4000 });
+      await page.waitForURL(/agent=station%3Atimeline/);
 
       // Async race A: quick reopen immediately after Back to Cockpit click (before popstate fires).
       await openOverview(page, skin);
-      await page.evaluate(() => {
-        const closeBtn = document.querySelector('[data-testid="boring-overview-back-cockpit"]')
-          ?? [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === "Back to Cockpit");
-        closeBtn.click();
-        const openBtn = document.querySelector('[data-testid="shell-v2-mock-overview"]')
-          ?? [...document.querySelectorAll(".shell-v2-cockpit-menu button")].find(b => b.textContent?.trim() === "Project overview");
-        openBtn.click();
-      });
-      await page.waitForTimeout(250);
+      await raceCloseWith(page, "overview");
+      await page.getByTestId("boring-overview-title").waitFor();
       assert.equal(await page.getByTestId("boring-overview-title").isVisible(), true, `${skin}: quick reopen stays open after pending pop`);
       assert.deepEqual(await page.evaluate(() => history.state), { vsOverview: true }, `${skin}: quick reopen keeps { vsOverview: true } on top`);
 
       // Async race B: open station immediately after Back to Cockpit click (before popstate fires).
-      await page.evaluate(() => {
-        const closeBtn = document.querySelector('[data-testid="boring-overview-back-cockpit"]')
-          ?? [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === "Back to Cockpit");
-        closeBtn.click();
-        document.querySelector("#station-tab-usage").click();
-      });
-      await page.waitForTimeout(250);
+      await raceCloseWith(page, "usage");
+      await page.getByTestId("boring-overview-title").waitFor({ state: "detached" });
+      await page.locator('[data-testid="shell-v2-station-panel"][aria-labelledby="station-tab-usage"]').waitFor();
       assert.equal(await page.getByTestId("boring-overview-title").count(), 0, `${skin}: station opened during close stays out of overview`);
       assert.equal(await page.getByTestId("shell-v2-station-panel").getAttribute("aria-labelledby"), "station-tab-usage", `${skin}: Usage station remains active after pending pop`);
       if (skin === "final-mock") {
+        await page.waitForURL(/agent=station%3Ausage/);
         assert.ok(page.url().includes("agent=station%3Ausage"), `${skin}: URL updates to station:usage after pending pop, got ${page.url()}`);
       }
-    });
+    }));
   }
 });
 
@@ -722,13 +722,13 @@ test("w26-overview-lows item 2: seedPromise preserves fullName for promise and p
   }
 });
 
-test("w26-overview-lows item 1: Forward into older overview history entry restores project and tab, and Back leaves it", { skip, timeout: 90_000 }, async t => {
+test("w26-overview-lows item 1: Forward into older overview history entry restores project and tab, and Back leaves it", { skip }, async t => {
   const agents = [
     { provider: "claude", cwd: "/workspace/project", id: "rn-overlord", title: "Overlord", status: "idle", labels: { team: "vibesquad", lane: "hub", role: "lead" } },
     { provider: "claude", cwd: "/workspace/other", id: "rn-other-lead", title: "Other Lead", status: "idle", labels: { team: "other", lane: "hub", role: "lead" } },
   ];
   // Case A: skin=off without station URL — cross-project overview + tab entries via Back/Forward.
-  await withApp(t, { skin: "off", agents, url: "/?team=vibesquad&focus=1" }, async page => {
+  await t.test("cross-project overview history", t => withApp(t, { skin: "off", agents, url: "/?team=vibesquad&focus=1" }, async page => {
     await page.locator("#station-tab-try").waitFor();
     // Entry 1: vibesquad Build flow (no overview).
     // Entry 2: vibesquad overview (vsOverview: true).
@@ -737,14 +737,14 @@ test("w26-overview-lows item 1: Forward into older overview history entry restor
     await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
     // Entry 3: vibesquad Idea Inbox (?tab=inbox).
     await page.getByTestId("boring-tab-inbox").click();
-    await page.waitForFunction(() => location.search.includes("tab=inbox"));
+    await page.waitForURL(/tab=inbox/);
     // Entry 4: vibesquad Standup Feed (?tab=standup).
     await page.getByTestId("boring-tab-feed").click();
-    await page.waitForFunction(() => location.search.includes("tab=standup"));
+    await page.waitForURL(/tab=standup/);
     // Entry 5: switch to other project (?team=other).
     await page.locator(".shell-v2-cockpit-menu > summary").click();
     await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "OtherProject", exact: true }).click();
-    await page.waitForFunction(() => location.search.includes("team=other") && !location.search.includes("tab="));
+    await page.waitForURL(url => url.searchParams.get("team") === "other" && !url.searchParams.has("tab"));
     // Entry 6: other project overview (vsOverview: true).
     await page.locator(".shell-v2-cockpit-menu > summary").click();
     await page.locator(".shell-v2-cockpit-menu > div").getByRole("button", { name: "Project overview", exact: true }).click();
@@ -753,6 +753,7 @@ test("w26-overview-lows item 1: Forward into older overview history entry restor
     // Walk back to vibesquad Build flow (Entry 1).
     for (let i = 0; i < 5; i++) await page.goBack();
     await page.waitForFunction(() => location.search.includes("team=vibesquad") && !location.search.includes("tab=") && !history.state?.vsOverview);
+    await page.getByTestId("boring-overview-title").waitFor({ state: "detached" });
     assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "Case A: Back to Entry 1 leaves overview");
 
     // Forward -> Entry 2 (vibesquad Overview tab).
@@ -763,17 +764,20 @@ test("w26-overview-lows item 1: Forward into older overview history entry restor
 
     // Forward -> Entry 3 (vibesquad Idea Inbox).
     await page.goForward();
-    await page.waitForFunction(() => location.search.includes("tab=inbox"));
+    await page.waitForURL(/tab=inbox/);
+    await page.locator('[data-testid="boring-tab-inbox"].on').waitFor();
     assert.equal(await page.getByTestId("boring-tab-inbox").evaluate(el => el.classList.contains("on")), true, "Case A Entry 3: Inbox tab active");
 
     // Forward -> Entry 4 (vibesquad Standup Feed).
     await page.goForward();
-    await page.waitForFunction(() => location.search.includes("tab=standup"));
+    await page.waitForURL(/tab=standup/);
+    await page.locator('[data-testid="boring-tab-feed"].on').waitFor();
     assert.equal(await page.getByTestId("boring-tab-feed").evaluate(el => el.classList.contains("on")), true, "Case A Entry 4: Feed tab active");
 
     // Forward -> Entry 5 (other Build flow, no overview).
     await page.goForward();
-    await page.waitForFunction(() => location.search.includes("team=other") && !document.querySelector('[data-testid="boring-overview-title"]'));
+    await page.waitForURL(/team=other/);
+    await page.getByTestId("boring-overview-title").waitFor({ state: "detached" });
     assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "Case A Entry 5: other Build flow has no overview");
 
     // Forward -> Entry 6 (other Overview).
@@ -784,13 +788,13 @@ test("w26-overview-lows item 1: Forward into older overview history entry restor
 
     // Back from Entry 6 leaves overview cleanly.
     await page.goBack();
-    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'));
+    await page.getByTestId("boring-overview-title").waitFor({ state: "detached" });
     assert.ok(page.url().includes("team=other"), "Case A: Back from Entry 6 stays on other");
-  });
+  }));
 
   // Case B: station URL (skin=final-mock and skin=off) — switching tabs inside overview and pressing Back / Forward.
   for (const skin of ["off", "final-mock"]) {
-    await withApp(t, { skin, agents, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, async page => {
+    await t.test(`station history (${skin})`, t => withApp(t, { skin, agents, url: "/?team=vibesquad&focus=1&agent=station%3Atimeline" }, async page => {
       await page.locator("#station-tab-timeline").waitFor();
       if (skin === "off") {
         await page.locator(".shell-v2-cockpit-menu > summary").click();
@@ -801,37 +805,41 @@ test("w26-overview-lows item 1: Forward into older overview history entry restor
       }
       await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
       await page.getByTestId("boring-tab-inbox").click();
-      await page.waitForFunction(() => document.querySelector('[data-testid="boring-tab-inbox"]')?.classList.contains("on"));
+      await page.locator('[data-testid="boring-tab-inbox"].on').waitFor();
 
       // Back must leave overview even if the user switched to Idea Inbox while a station URL was active.
       await page.goBack();
-      await page.waitForFunction(() => !document.querySelector('[data-testid="boring-overview-title"]'), null, { timeout: 4000 });
+      await page.getByTestId("boring-overview-title").waitFor({ state: "detached" });
+      await page.getByTestId("shell-v2-station-panel").waitFor();
       assert.equal(await page.getByTestId("shell-v2-station-panel").isVisible(), true, `${skin}: Back from overview Idea Inbox returns to station panel`);
 
       // Forward reopens the overview entry on its Overview tab.
       await page.goForward();
-      await page.getByTestId("boring-overview-title").waitFor({ state: "visible", timeout: 4000 });
+      await page.getByTestId("boring-overview-title").waitFor({ state: "visible" });
       assert.equal(await page.getByTestId("boring-tab-overview").evaluate(el => el.classList.contains("on")), true, `${skin}: Forward into overview entry shows Overview tab`);
-    });
+    }));
   }
 
   // Case C: skin=off popping from a station URL to an overview ?tab=inbox entry must keep ?tab=inbox and show Idea Inbox.
-  await withApp(t, { skin: "off", agents, url: "/?team=vibesquad&focus=1&tab=inbox" }, async page => {
+  await t.test("Back from a station into Idea Inbox", t => withApp(t, { skin: "off", agents, url: "/?team=vibesquad&focus=1&tab=inbox" }, async page => {
     await page.getByTestId("boring-tab-inbox").waitFor({ state: "visible" });
     await page.evaluate(() => {
       history.pushState(null, "", "/?team=other&focus=1&agent=station%3Atimeline");
       dispatchEvent(new PopStateEvent("popstate"));
     });
     await page.locator("#station-tab-timeline").waitFor();
-    await page.waitForFunction(() => location.search.includes("team=other") && location.search.includes("agent=station%3Atimeline"));
+    const otherTimeline = url => url.searchParams.get("team") === "other" && url.searchParams.get("agent") === "station:timeline";
+    await page.waitForURL(otherTimeline);
     await page.goBack();
-    await page.waitForFunction(() => location.search.includes("team=vibesquad") && location.search.includes("tab=inbox"));
+    await page.waitForURL(url => url.searchParams.get("team") === "vibesquad" && url.searchParams.get("tab") === "inbox");
+    await page.locator('[data-testid="boring-tab-inbox"].on').waitFor();
     assert.equal(await page.getByTestId("boring-tab-inbox").evaluate(el => el.classList.contains("on")), true, "Case C: Back to ?tab=inbox keeps Inbox active");
     assert.equal(page.url().includes("agent="), false, `Case C: Back to ?tab=inbox must not rewrite URL with station agent (${page.url()})`);
     await page.goForward();
-    await page.waitForFunction(() => location.search.includes("team=other") && location.search.includes("agent=station%3Atimeline"));
+    await page.waitForURL(otherTimeline);
+    await page.getByTestId("boring-overview-title").waitFor({ state: "detached" });
     assert.equal(await page.getByTestId("boring-overview-title").count(), 0, "Case C: Forward leaves overview back to other station");
-  });
+  }));
 });
 
 test("idea-3660: send settling while a station covers mounted Decide (skin off) shows notice in visible AnswerNoticeDock", { skip, timeout: 90_000 }, async t => {
