@@ -614,6 +614,16 @@ export function reviewVerdict(text) {
 const isDeltaStamp = (agent) => agent?.labels?.["vs.review-evidence"] === "delta";
 const isNonCodeStamp = (agent) => agent?.labels?.["vs.review-evidence"] === "non-code";
 
+const HEX_COMMIT_RE = /^[0-9a-f]{7,64}$/;
+
+/** idea-3834: two commit SHAs (full or >=7-char hex prefix) agree when both are valid hex and one prefixes the other. */
+function shaPrefixMatch(a, b) {
+  const x = String(a ?? "").trim().toLowerCase();
+  const y = String(b ?? "").trim().toLowerCase();
+  if (!HEX_COMMIT_RE.test(x) || !HEX_COMMIT_RE.test(y)) return false;
+  return x.startsWith(y) || y.startsWith(x);
+}
+
 /** A reviewer stamped for a particular range cannot attest a different one. */
 function matchesStamp(agent, review) {
   if (review.kind === "plan") return true;
@@ -622,8 +632,9 @@ function matchesStamp(agent, review) {
   if (isDeltaStamp(agent) || isNonCodeStamp(agent)) return false;
   const tip = agent.labels?.["vs.review-tip"];
   const base = agent.labels?.["vs.review-base"];
-  return (!tip || String(tip).startsWith(review.sha)) &&
-    (!base || !review.base || String(base).startsWith(review.base));
+  const tipOk = tip == null || tip === "" || shaPrefixMatch(tip, review.sha);
+  const baseOk = base == null || base === "" || (HEX_COMMIT_RE.test(String(base).trim().toLowerCase()) && (!review.base || shaPrefixMatch(base, review.base)));
+  return tipOk && baseOk;
 }
 
 /**
@@ -1267,7 +1278,6 @@ export function formatVerdictOverrides(result, { action = "push", logged = [] } 
 /** The five typed outcomes, in display order. */
 export const VERDICT_STATUS = Object.freeze(["pass", "fail", "unreadable", "stale", "unchecked"]);
 
-const HEX_COMMIT_RE = /^[0-9a-f]{7,64}$/;
 const FULL_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 const lowerOrNull = (v) => (v == null || String(v).trim() === "" ? null : String(v).trim().toLowerCase());

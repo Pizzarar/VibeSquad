@@ -1892,3 +1892,55 @@ test("idea-2719 / idea-3175: vs.review-evidence=non-code refuses code PASS (dige
   assert.equal(evaluateVerdictGate({ agent: nonCode, lastMessage: planPass, planSha }).code, GATE_EXIT.pass);
   assert.ok(attestedVerdict({ worker: nonCode, workerText: planPass }));
 });
+
+test("idea-3834: matchesStamp accepts SHA prefixes in both directions for vs.review-base and vs.review-tip, and fails closed on mismatch or malformed/short stamps", () => {
+  const fullBase = "b6dd1a2be0123456789abcdef0123456789abcde";
+  const shortBase = fullBase.slice(0, 9);
+  const fullTip = "ecba3231f00dfeedbeefcafe0123456789abcdef";
+  const shortTip = fullTip.slice(0, 9);
+  const mkAgent = (extra) => ({ id: "rn-rev-3834", labels: { role: "worker", profile: "Review", ...extra } });
+
+  // Short vs.review-base (9 chars) + full 40-char review.base -> PASS
+  const shortStamp = mkAgent({ "vs.review-base": shortBase, "vs.review-tip": shortTip });
+  const fullRangeMsg = `PASS 0/0/0 ${fullBase}..${fullTip}`;
+  assert.equal(evaluateVerdictGate({ agent: shortStamp, lastMessage: fullRangeMsg, tip: fullTip }).code, GATE_EXIT.pass);
+  assert.ok(attestedVerdict({ worker: shortStamp, workerText: fullRangeMsg }));
+  assert.equal(runnerRecordVerdict({ agent: shortStamp, lastMessage: fullRangeMsg, tip: fullTip })?.verdict, "PASS");
+
+  // Full 40-char vs.review-base + short 9-char review.base -> PASS
+  const fullStamp = mkAgent({ "vs.review-base": fullBase, "vs.review-tip": fullTip });
+  const shortRangeMsg = `PASS 0/0/0 ${shortBase}..${shortTip}`;
+  assert.equal(evaluateVerdictGate({ agent: fullStamp, lastMessage: shortRangeMsg, tip: fullTip }).code, GATE_EXIT.pass);
+  assert.ok(attestedVerdict({ worker: fullStamp, workerText: shortRangeMsg }));
+
+  // Uppercase / whitespace-padded valid hex stamp normalizes cleanly -> PASS
+  const upperStamp = mkAgent({ "vs.review-base": ` ${shortBase.toUpperCase()} `, "vs.review-tip": ` ${shortTip.toUpperCase()} ` });
+  assert.equal(evaluateVerdictGate({ agent: upperStamp, lastMessage: fullRangeMsg, tip: fullTip }).code, GATE_EXIT.pass);
+
+  // Mismatched base -> still fails closed
+  const wrongBaseStamp = mkAgent({ "vs.review-base": "deadbeef0", "vs.review-tip": fullTip });
+  const mismatch = evaluateVerdictGate({ agent: wrongBaseStamp, lastMessage: fullRangeMsg, tip: fullTip });
+  assert.equal(mismatch.code, GATE_EXIT.staleHash);
+  assert.match(mismatch.reason, /assigned review range/);
+  assert.equal(attestedVerdict({ worker: wrongBaseStamp, workerText: fullRangeMsg }), null);
+
+  // Mismatched tip -> fails closed
+  const wrongTipStamp = mkAgent({ "vs.review-base": shortBase, "vs.review-tip": "123456789" });
+  assert.equal(evaluateVerdictGate({ agent: wrongTipStamp, lastMessage: fullRangeMsg, tip: fullTip }).code, GATE_EXIT.staleHash);
+  assert.equal(attestedVerdict({ worker: wrongTipStamp, workerText: fullRangeMsg }), null);
+
+  // Too-short (<7 hex chars), whitespace-only, or non-hex vs.review-base -> fails closed (both ranged and bare-tip verdicts)
+  for (const badBase of ["b", "b6dd1a", "not-a-sha", "zzzzzzzzz", "   "]) {
+    const badAgent = mkAgent({ "vs.review-base": badBase, "vs.review-tip": fullTip });
+    assert.equal(evaluateVerdictGate({ agent: badAgent, lastMessage: fullRangeMsg, tip: fullTip }).code, GATE_EXIT.staleHash, `ranged badBase=${JSON.stringify(badBase)}`);
+    assert.equal(evaluateVerdictGate({ agent: badAgent, lastMessage: `PASS 0/0/0 ${shortTip}`, tip: fullTip }).code, GATE_EXIT.staleHash, `bare badBase=${JSON.stringify(badBase)}`);
+    assert.equal(attestedVerdict({ worker: badAgent, workerText: fullRangeMsg }), null, `attested badBase=${JSON.stringify(badBase)}`);
+  }
+
+  // Too-short or non-hex vs.review-tip -> fails closed
+  for (const badTip of ["e", "ecba32", "not-a-sha", "   "]) {
+    const badAgent = mkAgent({ "vs.review-base": shortBase, "vs.review-tip": badTip });
+    assert.equal(evaluateVerdictGate({ agent: badAgent, lastMessage: fullRangeMsg, tip: fullTip }).code, GATE_EXIT.staleHash, `badTip=${JSON.stringify(badTip)}`);
+    assert.equal(attestedVerdict({ worker: badAgent, workerText: fullRangeMsg }), null, `attested badTip=${JSON.stringify(badTip)}`);
+  }
+});
