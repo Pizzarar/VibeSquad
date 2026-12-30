@@ -19,6 +19,7 @@ const seats = guestSeats(caps).map(seat => /opus/i.test(seat.model) ? { ...seat,
 const lineup = seats.filter(seat => seat.available).slice(0, 3);
 const firstPitch = "Raw round one owner marker";
 const secondPitch = "Current round owner marker";
+const stoppedPitch = "Stop this round";
 const firstReplies = ["Raw round one seat A", "Raw round one seat B", "Raw round one seat C"];
 const slate = "Keep the fallback behind a flag.";
 const inertFence = ["```vs:conference", "title: Untrusted room", "```"].join("\n");
@@ -61,7 +62,7 @@ async function relayFixture({ docs = false } = {}) {
       const isFinalizer = prompt.includes("\`\`\`slate");
       const index = calls.push({ prompt, isFinalizer }) - 1;
       if (index === 0) await firstSeat.promise;
-      if (!docs && index >= 6) return new Promise(() => {});
+      if (prompt.includes(`\nOwner: ${stoppedPitch}\n`)) return new Promise(() => {});
       let result = index < 3 ? firstReplies[index] : `Second round response ${index - 2}`;
       if (index === 0) result += `\n\n${untrusted}`;
       if (isFinalizer && (docs || index < 3)) result += `\n\n\`\`\`slate\n${slate}\n\`\`\``;
@@ -243,7 +244,11 @@ for (const phone of [false, true]) {
       assert.deepEqual(fixture.calls.map(call => call.isFinalizer), [false, true, false]);
 
       await pitch(secondPitch);
-      await rounds.nth(1).getByText("Complete").waitFor();
+      const failedRound = rounds.nth(1);
+      await failedRound.getByText("No new Slate", { exact: true }).waitFor();
+      await failedRound.getByRole("status").filter({ hasText: "Finalizer (Seat 2) answered without a Slate. The retry did not write a Slate." }).waitFor();
+      assert.deepEqual(fixture.calls.slice(3).map(call => call.isFinalizer), [false, true, true, false]);
+      assert.equal(fixture.calls[5].prompt, fixture.calls[4].prompt);
       const packet = fixture.calls[3].prompt;
       assert.ok(packet.includes(slate));
       assert.ok(packet.includes(secondPitch));
@@ -255,7 +260,7 @@ for (const phone of [false, true]) {
       assert.equal(await screen.getByRole("textbox", { name: "Room Slate" }).inputValue(), slate);
       assert.match(await screen.locator("footer").innerText(), /Latest round 45 tokens · \$0.03[\s\S]*Room total 90 tokens · \$0.06/);
 
-      await pitch("Stop this round");
+      await pitch(stoppedPitch);
       await thinking.waitFor();
       assert.ok(await graduate.isDisabled());
       await screen.getByRole("button", { name: "Stop", exact: true }).click();

@@ -357,7 +357,9 @@ test("council and conference callers charge each guest once, including a failed 
   function spawnImpl() {
     const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(),
       stdin: { end() {
-        child.stdout.emit("data", Buffer.from(JSON.stringify({ result: "hello", total_cost_usd: 0.5, is_error: ++calls === 2 })));
+        calls++;
+        const result = calls === 3 ? "hello\n\n```slate\nAgreed plan\n```" : "hello";
+        child.stdout.emit("data", Buffer.from(JSON.stringify({ result, total_cost_usd: 0.5, is_error: calls === 2 })));
         child.emit("exit", 0);
       } } });
     return child;
@@ -372,7 +374,9 @@ test("council and conference callers charge each guest once, including a failed 
   assert.equal(await monthlyPoolSpend(home, pool), 0.5);
   const conference = createConferenceRoom({ ...opts, runGuest: args => runGuestSeat(args.seat, { ...args, spawnImpl }) });
   const room = await conference.create({ squad: "alpha", lineup: [seat, seat] });
-  const { round } = await conference.round(room.id, { message: "test" });
+  const { round, room: completed } = await conference.round(room.id, { message: "test" });
   assert.deepEqual(round.replies.map(r => r.status), ["error", "ok"]);
+  assert.equal(completed.slate, "Agreed plan");
+  assert.equal(calls, 3);
   assert.equal(await monthlyPoolSpend(home, pool), 1.5);
 });

@@ -458,6 +458,7 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
   const relaying = round.status === "running";
   const unanswered = round.replies.filter(reply => reply.status !== "ok").length;
   const open = relaying || (override?.current === current ? override.open : current);
+  const finalizerNotice = open && round.finalizerNotice && <p role="status" className="conf-warning">{round.finalizerNotice}</p>;
 
   function toggleRound() {
     if (relaying) return;
@@ -482,6 +483,7 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
               {!!round.images?.length && <ImageStrip roomId={roomId} images={round.images} testId="conf-round-image" />}
             </article>
           )}
+          {finalizerNotice}
           <div className="conf-mock-replies">
             {round.replies.map(reply => open ? (
               <ReplyCard key={reply.seatIndex} reply={reply} open={openSeat === reply.seatIndex} mock roundNumber={number}
@@ -519,6 +521,7 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
         {open && <article className="conf-pitch"><strong>Owner</strong><p>{round.owner}</p>
           {!!round.images?.length && <ImageStrip roomId={roomId} images={round.images} testId="conf-round-image" />}
         </article>}
+        {finalizerNotice}
         {round.replies.map(reply => open ? (
           <ReplyCard key={reply.seatIndex} reply={reply} open={openSeat === reply.seatIndex}
             onToggle={() => onSeat(openSeat === reply.seatIndex ? undefined : reply.seatIndex)} />

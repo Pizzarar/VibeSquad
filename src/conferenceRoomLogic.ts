@@ -2,7 +2,7 @@
 import { MODEL_FAMILIES } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { cleanSlateItemText, clipAtWord, formatSlateCardTitle, parseSlateItems } from "../server/conference-slate-items.mjs";
-import type { Room, Seat, TraySeat } from "./conferenceRoomClient.ts";
+import { ROUND_STATUS_LABELS, type Room, type Seat, type TraySeat } from "./conferenceRoomClient.ts";
 
 /** A seat's unavailable reason in the owner's words. The server's own text stays available as a tooltip. */
 export function plainSeatReason(reason?: string): string {
@@ -230,7 +230,8 @@ export function roomTranscript(room: Room): string {
       out.push(`### ${modelName(reply.seat)}`, reply.status === "ok" ? reply.text
         : `_No answer: ${reply.status === "timeout" ? plainTimeoutText(reply) : (reply.error || "failed")}_`);
     }
-    if (round.status !== "done") out.push(`_Round ${round.status === "running" ? "still running" : round.status}._`);
+    if (round.status !== "done") out.push(`_${ROUND_STATUS_LABELS[round.status]}._`);
+    if (round.finalizerNotice) out.push(round.finalizerNotice);
   });
   if (room.slate.trim()) out.push("## Outcome", room.slate);
   return out.join("\n\n") + "\n";

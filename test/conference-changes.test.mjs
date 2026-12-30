@@ -3491,7 +3491,7 @@ test("Conf96 M2: running rounds with ok replies do not change sourceRevision or 
   // Give the detached fire-and-forget generateChanges promise a moment to settle.
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(extractCalls, 1, "automatic extraction must run exactly once after the round finishes");
-  assert.deepEqual(extractSnapshots, ["done"]);
+  assert.deepEqual(extractSnapshots, ["error"]);
   const liveDone = liveService.getChanges(liveRoom.id);
   assert.equal(liveDone.changes.final, true);
   assert.equal(liveDone.changes.sourceRoundId, liveService.get(liveRoom.id).rounds[0].roundId);
@@ -3945,10 +3945,10 @@ test("Conf108 M1: round with 0 ok non-empty replies does not advance sourceRevis
   assert.equal(savedMarksBefore.cards[r1Card.id].note, "Preserve this card note");
   assert.equal(savedMarksBefore.roomNote, "Preserve this room note");
 
-  // Round 2 finishes (status: "done") with every seat failing (0 "ok" replies, Slate unchanged).
+  // Round 2 finishes (status: "error") with every seat failing (0 "ok" replies, Slate unchanged).
   roundMode = "fail";
   const r2Result = await m1Service.round(room.id, { message: "Round 2 all seats fail" });
-  assert.equal(r2Result.round.status, "done");
+  assert.equal(r2Result.round.status, "error");
   assert.equal(r2Result.round.replies.filter(isContributingReply).length, 0);
   await new Promise(resolve => setTimeout(resolve, 100));
 
@@ -3973,12 +3973,12 @@ test("Conf108 M1: round with 0 ok non-empty replies does not advance sourceRevis
   assert.deepEqual(afterFallbackStored.changes.marks, savedMarksBefore);
   assert.equal(afterFallbackStored.changesHistory ?? undefined, undefined);
 
-  // Round 3 finishes (status: "done") with only whitespace-only "ok" replies -> still no revision shift or extraction.
+  // Round 3 finishes (status: "error") with only whitespace-only "ok" replies -> still no revision shift or extraction.
   roundMode = "blank";
   extractorMode = "ok";
   const callsBeforeR3 = extractCalls;
   const r3Result = await m1Service.round(room.id, { message: "Round 3 blank ok replies" });
-  assert.equal(r3Result.round.status, "done");
+  assert.equal(r3Result.round.status, "error");
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(extractCalls, callsBeforeR3, "blank-ok round 3 must NOT auto-trigger extraction");
   const afterR3 = m1Service.getChanges(room.id);
@@ -4050,7 +4050,7 @@ test("Conf110 M1: explicit sourceRoundId null from saved Slate after all-failed 
   try {
     const room = await m1Service.create({ title: "Conf110 M1", squad: "efi", lineup });
     const r1 = await m1Service.round(room.id, { message: "All seats fail" });
-    assert.equal(r1.round.status, "done");
+    assert.equal(r1.round.status, "error");
     assert.equal(r1.round.replies.filter(isContributingReply).length, 0);
     assert.equal(extractCalls, 0);
 
