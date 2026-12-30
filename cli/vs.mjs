@@ -2172,7 +2172,8 @@ function roleRungView(key, r, ladder, includeCapabilities) {
   if (!includeCapabilities) return { rungs };
 
   // Apply the same reordering condition as the role walk to the displayed tier and rungs.
-  const ranked = isRegistryOrder(key, r.providers) && [...picks.values()].every(x => x.row)
+  const customOrder = r.providersExplicit ?? !isRegistryOrder(key, r.providers);
+  const ranked = !customOrder && [...picks.values()].every(x => x.row)
     ? rankRoleWalk([...picks.keys()], key, pool => picks.get(pool))
     : [];
   const positions = new Map(ranked.map((pool, index) => [pool, index + 1]));
