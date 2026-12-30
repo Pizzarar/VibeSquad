@@ -130,6 +130,42 @@ test("restoring registry order clears the explicit flag and resumes capability r
   assert.equal(preview.roles.find(r => r.key === "lead").capabilities["claude"].rank, 1);
 });
 
+test("idea-4129: only a marked stored chain suppresses automatic ranking", () => {
+  const gemini = "antigravity-cli";
+  const providers = ["codex", gemini, "claude"];
+  const spawn = opts => roleSpawnConfig("Implement", { profilesPath, ...opts }).spawnCfg.provider;
+  seed({ profiles: [] });
+  assert.equal(spawn(), gemini, "v1 uses automatic ranking");
+
+  seed({ schemaVersion: 2, profiles: [], roles: { implement: { providers } } });
+  assert.equal(spawn(), gemini, "an unmarked stored order still uses automatic ranking");
+  assert.deepEqual(loadRoles(profilesPath).roles.implement.providers, providers);
+
+  seed({ schemaVersion: 2, profiles: [], roles: { implement: { providers, providersExplicit: true } } });
+  assert.equal(spawn(), "codex");
+  assert.equal(spawn({ usageList: [{ id: "codex", status: "exhausted", usedPct: 100 }] }), gemini);
+});
+
+test("idea-4129: Settings records an intentional chain through a forced tier and clears it on reset", () => {
+  seed({ profiles: [] });
+  const defaults = loadRoles(profilesPath).roles.implement.providers;
+  const providers = ["claude", "antigravity-cli", "opencode-go", "codex"];
+  saveRoles({ implement: { providers } }, profilesPath);
+  const spawn = opts => roleSpawnConfig("Implement", { profilesPath, stakes: "mechanical", ...opts }).spawnCfg.provider;
+  assert.equal(JSON.parse(read()).roles.implement.providersExplicit, true);
+  assert.equal(spawn(), "claude");
+  assert.equal(spawn({
+    override: { provider: "codex" },
+    usageList: [{ id: "codex", status: "exhausted", usedPct: 100 }],
+  }), "claude");
+
+  saveRoles({ implement: { prompt: "Keep my chain" } }, profilesPath);
+  assert.equal(JSON.parse(read()).roles.implement.providersExplicit, true);
+  saveRoles({ implement: { providers: defaults } }, profilesPath);
+  assert.equal(JSON.parse(read()).roles.implement.providersExplicit, undefined);
+  assert.equal(spawn(), "antigravity-cli");
+});
+
 test("Claude-only Review warns about missing independent reviewers at all four stakes", async () => {
   seed({ profiles: [] });
   const response = await post({ roles: ["review"], providers: ["claude"] });

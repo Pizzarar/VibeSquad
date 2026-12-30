@@ -34,7 +34,7 @@ export async function assertStudioSpawnLocked(opts) {
 }
 
 import { availableSpawnModel, availableCheapModel, isModelCapUsage } from "./provider-failover.mjs";
-import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
+import { isRegistryOrder, poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 // Spawn routing glue (docs/PLAN_PROFILES_ROLE_ONLY.md P5c, idea-77): how the spawn hook (server/hooks/agent-duties.ts),
 // server/brainstorm.mjs and server/lead-handoff.mjs use the role/tier resolver (server/role-route.mjs resolveRoute).
 //
@@ -141,7 +141,13 @@ export function reviewRouteAvailability(stakes, profilesPath, role = "review") {
  */
 export function liveRoles(profiles, profilesPath) {
   const stored = loadRoles(profilesPath);
-  if (stored.source === "v2") return stored.roles;
+  if (stored.source === "v2") {
+    // Give persisted roles an explicit routing decision. Older unmarked lists
+    // still supply the eligible providers and use automatic ordering.
+    return Object.fromEntries(Object.entries(stored.roles).map(([key, role]) => [
+      key, { ...role, providersExplicit: role.providersExplicit === true || !Object.hasOwn(ROLE_TABLE, key) },
+    ]));
+  }
   return buildRolesFromProfiles(Array.isArray(profiles) ? profiles : []).roles;
 }
 
@@ -289,9 +295,11 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
     tier: stakesTier(stakes) ?? tier ?? found0?.role.tier, requestedModel: override?.model || explicitModel || undefined,
   });
   if (!found0) return null;
+  // Read the saved choice before filtering writers or applying an arm preference.
+  const customOrder = found0.role.providersExplicit ?? !isRegistryOrder(found0.key, found0.role.providers);
   const blockedModel = [override?.model, explicitModel].find(isRegionGated);
   if (blockedModel) {
-    const route = resolveRoute({ role: found0.key, lane, stakes, explicit: { model: blockedModel } }, { roles: table });
+    const route = resolveRoute({ role: found0.key, lane, stakes, explicit: { model: blockedModel } }, { roles: table, customOrder });
     return { profile: null, route, explicitCapped: false, override: null,
       refusal: spillRefusal(found0.key, route.spill.exclusions, "region-blocked") };
   }
@@ -397,9 +405,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   let explicit = null;
   if (ovProvider) explicit = markRouteOverridePrefixStripped({ provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) });
   else if (ovModel && (modeRow(ovModel) || (ovModelFam && rungs[ovModelFam]))) explicit = markRouteOverridePrefixStripped({ model: ovModel });
-  // A writer-filtered default chain is still automatic. An arm preference
-  // or a user order is authoritative even if filtering makes it look default.
-  const routeOptions = { roles: table, originalProviders: preferHit ? undefined : order0 };
+  const routeOptions = { roles: table, customOrder, rankProviders: !preferHit };
   let route = resolveRoute(explicit ? { ...base, explicit } : base, routeOptions);
   const unavailableOverride = route.reason === "model-unavailable";
   if (unavailableOverride) {
@@ -484,7 +490,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
         // The caller's provider is capped: hop along the role's own list, as failover does for any spawn.
         const walk = resolveRoute(base, routeOptions);
         if (walk?.provider && !walk.capped && (walk.provider !== route.provider || isModelCap(ovModel) && walk.model !== route.model)) {
-          route = ovModel && ovModelFam === walk.provider && walk.provider !== route.provider ? resolveRoute({ ...base, explicit: { model: ovModel } }, { roles: table }) : walk;
+          route = ovModel && ovModelFam === walk.provider && walk.provider !== route.provider ? resolveRoute({ ...base, explicit: { model: ovModel } }, routeOptions) : walk;
           applied.hopped = true;
           explicitCapped = true;
         } else if (walk?.spill) {
@@ -495,7 +501,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   } else {
     const exModel = String(explicitModel ?? "").trim();
     if (exModel) {
-      const probe = resolveRoute({ ...base, explicit: { model: exModel } }, { roles: table, automaticPin: true });
+      const probe = resolveRoute({ ...base, explicit: { model: exModel } }, { ...routeOptions, automaticPin: true });
       explicitCapped = Boolean(probe?.reasons?.includes("explicit-capped"));
     }
   }
@@ -522,7 +528,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       reviewWaits = independentReviewWait(route.spill?.exclusions);
     }
     if (reviewWaits && !explicit && pairWriters && Array.isArray(rule.pair) && rule.pair.length && !(studio && normalizeStakes(stakes) === "tierA-security")) {
-      const pairHit = pairRoute({ pair: rule.pair, writers: pairWriters, writersUnresolved, stakes, roleTier: found.role.tier, rungs, base, table, found, caps: capList });
+      const pairHit = pairRoute({ pair: rule.pair, writers: pairWriters, writersUnresolved, stakes, roleTier: found.role.tier, rungs, base, routeOptions, found, caps: capList });
       if (pairHit) {
         route = pairHit;
         reviewWaits = null;
@@ -544,7 +550,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
       const reserved = !explicit && reservedPeerCountsAsUnavailable(stakes) && Array.isArray(reviewWaits.reservedOn) ? reviewWaits.reservedOn : [];
       for (const { family } of rule.self) {
         if (!lineData[family]) continue;
-        const cross = crossLineRoute({ family, data: lineData[family], chain: order0.map(routeProviderFamily), writers, writersUnresolved, caps: capList, reserved, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel, pinCovered });
+        const cross = crossLineRoute({ family, data: lineData[family], chain: order0.map(routeProviderFamily), writers, writersUnresolved, caps: capList, reserved, stakes, roleTier: found.role.tier, rungs, base, routeOptions, found, explicit, ovProvider, ovModel, pinCovered });
         if (cross?.refused) {
           if (!refused || (!refused.startsWith("ambiguous-scope") && cross.refused.startsWith("ambiguous-scope"))) {
             [refused, refusedFamily] = [cross.refused, family];
@@ -653,7 +659,8 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   return { profile, route, explicitCapped, override: applied };
 }
 
-function pairRoute({ pair, writers, writersUnresolved = false, stakes, roleTier, rungs, base, table, found, caps }) {
+function pairRoute({ pair, writers, writersUnresolved = false, stakes, roleTier, rungs, base, routeOptions, found, caps }) {
+  const { roles } = routeOptions;
   const first = stakesTier(stakes) ?? (TIERS.includes(roleTier) ? roleTier : "mid");
   for (const { family, provider } of pair) {
     if (!provider || base.reviewDisabled?.has(provider)) continue;
@@ -669,8 +676,8 @@ function pairRoute({ pair, writers, writersUnresolved = false, stakes, roleTier,
     for (const m of picks) {
       const pre = pairReviewVerdict({ family, reviewerModel: m, writers, writersUnresolved, stakes });
       if (!pre.ok) continue;
-      const pairTable = { ...table, [found.key]: { ...table[found.key], providers: [provider] } };
-      const route = resolveRoute({ ...base, directClaude: true, explicit: { provider, model: m } }, { roles: pairTable, automaticPin: true });
+      const pairTable = { ...roles, [found.key]: { ...found.role, providers: [provider] } };
+      const route = resolveRoute({ ...base, directClaude: true, explicit: { provider, model: m } }, { ...routeOptions, roles: pairTable, automaticPin: true });
       if (!route?.provider || route.capped || route.provider !== provider) continue;
       const v = pairReviewVerdict({ family, reviewerModel: route.model, writers, writersUnresolved, stakes });
       if (!v.ok) continue;
@@ -691,7 +698,7 @@ function pairRoute({ pair, writers, writersUnresolved = false, stakes, roleTier,
  * free, with `reason` for the hint); a pin to any other family never gets here as claude. A capped claude = null.
  * @returns {any} the route, or null; a refused pin returns { refused: <crossLineVerdict reason> }
  */
-function crossLineRoute({ family, data, chain, writers, writersUnresolved = false, caps, reserved = [], stakes, roleTier, rungs, base, table, found, explicit, ovProvider, ovModel, pinCovered = () => false }) {
+function crossLineRoute({ family, data, chain, writers, writersUnresolved = false, caps, reserved = [], stakes, roleTier, rungs, base, routeOptions, found, explicit, ovProvider, ovModel, pinCovered = () => false }) {
   const pre = {
     family,
     writers,
@@ -750,9 +757,9 @@ function crossLineRoute({ family, data, chain, writers, writersUnresolved = fals
     const reason = judged.find((j) => j.v.reason)?.v.reason;
     return reason ? { refused: reason } : null;
   }
-  const crossTable = { ...table, [found.key]: { ...table[found.key], providers: [provider] } };
+  const crossTable = { ...routeOptions.roles, [found.key]: { ...found.role, providers: [provider] } };
   // directClaude: the route is the family's own provider, never a pool walked beside it (a no-op for a family without one).
-  const route = resolveRoute({ ...base, directClaude: true, explicit: { provider, model } }, { roles: crossTable, automaticPin: !explicit });
+  const route = resolveRoute({ ...base, directClaude: true, explicit: { provider, model } }, { ...routeOptions, roles: crossTable, automaticPin: !explicit });
   if (!route?.provider || route.capped || route.provider !== provider) return null;
   const v = crossLineVerdict({ ...pre, reviewerModel: route.model, pinAuthorized: pinAuthorized(route.model) });
   if (!v.ok) return v.reason ? { refused: v.reason } : null;

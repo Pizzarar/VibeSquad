@@ -654,3 +654,9 @@ test("only the implicit pre-Grok Review default gains the subscription pool", ()
   assert.equal(migrated.modes["grok-sub"].modeId, "default");
   assert.deepEqual(normalizeRoles({ review: { providers, providersExplicit: true } }).review.providers, providers);
 });
+
+test("a saved-order marker does not apply to fallback providers", () => {
+  const { review } = normalizeRoles({ review: { providers: [""], providersExplicit: true } });
+  assert.deepEqual(review.providers, ROLE_TABLE.review.providers);
+  assert.equal(review.providersExplicit, undefined);
+});

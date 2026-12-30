@@ -303,6 +303,11 @@ export function saveRoles(patch, profilesPath) {
     // partial API call never wipes a custom prompt. Send mcpExtras: [] / prompt: "" to clear them.
     const role = normalizeRole(stored ? { ...stored, ...patch } : patch, shipped ?? stored);
     if (!role) throw bad(`Role "${rawKey}" needs a name, a tier and at least one provider`);
+    if (Array.isArray(patch.providers) && (!stored || role.providers.some((p, i) => p !== stored.providers[i]) ||
+        role.providers.length !== stored.providers.length)) {
+      if (isRegistryOrder(key, role.providers)) delete role.providersExplicit;
+      else role.providersExplicit = true;
+    }
     next[key] = role;
   }
   writeSettingsAtomic(path, profilesFileBody({ ...parsed, schemaVersion: 2, roleEffortPolicy: ROLE_EFFORT_POLICY, roles: next }, parsed.profiles));
