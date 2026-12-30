@@ -1,4 +1,4 @@
-import "./setup/hermetic.mjs";
+import { HERMETIC_ENV } from "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -31,6 +31,7 @@ import {
 } from "../runner/browser-env.mjs";
 import { applyGitShim, GIT_SHIM_DIR } from "../runner/git-guard.mjs";
 import { agentEnv } from "../runner/runner.mjs";
+import { acquireBrowserSlot } from "../scripts/ui-overlap/browser-slots.mjs";
 import {
   closeBrowser,
   resolvePlaywright,
@@ -1627,9 +1628,23 @@ test("M2 (Solid693): CLI shim never falls back to another snap's TMPDIR when own
   assert.deepEqual(fs.readdirSync(chromRun), [], "other snap's common remains untouched");
 });
 
-test("M1 (Solid726): already-isolated CLI shim refuses launch when argument staging is required and no safe staging dir exists", { skip: process.platform !== "linux" }, () => {
+test("resolveSnapNameFromBinary uses the wrapper header under a nested snap directory", { skip: process.platform !== "linux" }, () => {
+  const fixture = mkTmp("snap-name-");
+  const bin = path.join(fixture, "snap", "other-browser", "common", "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  const wrapper = path.join(bin, "chromium-browser");
+  fs.writeFileSync(wrapper, '#!/bin/sh\nexec snap run chromium_alt "$@"\n');
+  const symlink = path.join(fixture, "chromium-browser");
+  fs.symlinkSync(wrapper, symlink);
+
+  assert.equal(resolveSnapNameFromBinary(wrapper), "chromium_alt");
+  assert.equal(resolveSnapNameFromBinary(symlink), "chromium_alt");
+});
+
+test("M1 (Solid726): already-isolated CLI shim refuses launch when argument staging is required and no safe staging dir exists", { skip: process.platform !== "linux" }, async (t) => {
   const shimExe = path.join(BROWSER_SHIM_DIR, "chromium-browser");
-  const fakeHome = fs.mkdtempSync(path.join(INITIAL_TMPDIR, "vs726m1-"));
+  // Browser admission can move TMPDIR into a real snap's common dir after hermetic setup.
+  const fakeHome = fs.mkdtempSync(path.join(path.dirname(HERMETIC_ENV.VIBESQUAD_HOME), "vs726m1-"));
   tmpDirs.push(fakeHome);
   const binDir = path.join(fakeHome, "bin");
   const chromRun = path.join(fakeHome, "snap", "chromium", "common", "vs-pw-other");
@@ -1664,8 +1679,22 @@ exec snap run chromium_alt "$@"
   };
   delete env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
 
+  const slotsDir = path.join(fakeHome, "browser-slots");
+  const slotOptions = {
+    env: { VS_BROWSER_SLOTS: "1", VS_BROWSER_SLOTS_DIR: slotsDir },
+    waitMs: 0,
+    throwOnTimeout: true,
+  };
+  const slot = await acquireBrowserSlot(slotOptions);
+  t.after(() => {
+    slot.release();
+    assert.deepEqual(fs.readdirSync(slotsDir), [], "admission must leave no locks behind");
+  });
+  assert.equal(slot.slot, 0);
+  await assert.rejects(acquireBrowserSlot(slotOptions), /timed out.*browser slot|browser slot.*timed out/i);
+
   const res = spawnSync(shimExe, [`--user-data-dir=${hiddenProfile}`], { env, encoding: "utf8" });
-  assert.notEqual(res.status, 0, `expected non-zero exit when staging required without safe dir, stdout=${res.stdout} stderr=${res.stderr}`);
+  assert.equal(res.status, 1, `expected staging refusal with a slot held, stdout=${res.stdout} stderr=${res.stderr}`);
   assert.match(res.stderr, /no snap-visible staging directory available/);
   assert.equal(fs.existsSync(startedFile), false, "browser must not start when argument staging cannot be done");
   assert.deepEqual(fs.readdirSync(chromRun), [], "must not create a stage dir in another snap's common");
@@ -1675,4 +1704,5 @@ exec snap run chromium_alt "$@"
   assert.equal(noStage.status, 0, `expected no-staging isolated launch to succeed: stderr=${noStage.stderr}`);
   assert.equal(fs.existsSync(startedFile), true, "no-staging isolated launch should invoke the browser");
   assert.deepEqual(fs.readdirSync(chromRun), [], "other snap's common remains untouched");
+  assert.deepEqual(fs.readdirSync(slotsDir), ["slot-0.lock"], "the original admission remains held");
 });

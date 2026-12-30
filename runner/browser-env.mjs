@@ -174,7 +174,7 @@ const SNAP_RUN_PREFIX_RE = new RegExp(`(?:^|[\\s;&|\`(])${SNAP_CMD_RE}\\s+${SNAP
 const SNAP_RUN_NAME_RE = new RegExp(
   `(?:^|[\\s;&|\`(])${SNAP_CMD_RE}\\s+${SNAP_RUN_WORD_RE}\\s+(?:--[a-z0-9-]+(?:=\\S+)?\\s+)*(?:"(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?"|'(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?'|(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?)(?=[\\s;&|\`)]|$)`,
 );
-const SNAP_PATH_NAME_RE = new RegExp(`\\/snap\\/(?:bin\\/)?(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?(?:\\/|$)`);
+const SNAP_PATH_NAME_RE = new RegExp(`^\\/snap\\/(?:bin\\/)?(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?(?:\\/|$)`);
 const SNAP_BIN_HEAD_RE = new RegExp(`\\/snap\\/bin\\/(${SNAP_NAME_PATTERN})(?:\\.[a-z0-9-]+)?`);
 
 export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
