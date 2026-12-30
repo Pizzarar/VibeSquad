@@ -804,6 +804,10 @@ for (const phone of [false, true]) {
       assert.equal(await toggle.getAttribute("aria-controls"), panelId);
       assert.equal(await drawer.getAttribute("role"), "dialog");
       assert.equal(await drawer.getAttribute("data-placement"), phone ? "sheet" : "popover");
+      if (phone) {
+        assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true,
+          "opening Context on a phone must move focus inside the sheet");
+      }
 
       // Immediate visibility: attached doc and controls are visible without a second nested expand button.
       const shelf = drawer.getByRole("region", { name: "Context", exact: true });
@@ -954,6 +958,28 @@ for (const phone of [false, true]) {
       assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "outside/backdrop click must restore focus to toggle");
 
       if (!phone) {
+        await page.setViewportSize({ width: 1920, height: 1080 });
+        await toggle.click();
+        await drawer.waitFor();
+        const roomMenu = shell.getByTestId("conf-room-menu-btn");
+        await roomMenu.focus();
+        assert.equal(await roomMenu.evaluate(el => el === document.activeElement), true);
+        await page.setViewportSize({ width: 390, height: 844 });
+        await drawer.and(page.locator('[data-placement="sheet"]')).waitFor();
+        assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true,
+          "resizing an open desktop popover into a phone sheet must move focus inside");
+        await page.keyboard.press("Enter");
+        assert.equal(await roomMenu.evaluate(el => el.closest("details").open), false,
+          "Enter must leave the background Room menu closed");
+        await page.setViewportSize({ width: 320, height: 700 });
+        assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true,
+          "focus must stay in the sheet at 320px");
+        await page.keyboard.press("Escape");
+        await drawer.waitFor({ state: "hidden" });
+        assert.equal(await toggle.evaluate(el => el === document.activeElement), true,
+          "Escape after resizing must restore focus to the Context toggle");
+        await page.setViewportSize({ width: 1280, height: 800 });
+
         // M2: Escape closes ONLY the highest-priority overlay (Context before Make Inbox to-dos preview).
         const toInboxBtn = shell.getByTestId("conf-to-inbox-btn");
         await toInboxBtn.waitFor();
