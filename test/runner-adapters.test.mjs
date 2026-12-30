@@ -1036,7 +1036,11 @@ test('K2b agy: a bare /compact ending in end_turn -> synthesized compacted befor
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 150000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
     // the probe: /compact's usage_update reads ABOVE the pre-compact size (it is the summarizer call's prompt)
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 152000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 3000, cachedReadTokens: 147000, outputTokens: 4000 } } }); },
-    (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 41000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
+    (c, m) => {
+      upd(c, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The last number was 152000.' } });
+      upd(c, { sessionUpdate: 'usage_update', used: 41000, size: 1048576 });
+      c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    },
   ]);
   await settle();
   const n0 = runner.timeline(id).length;
@@ -1163,6 +1167,77 @@ test('K2b opencode: the opencode/compaction completed marker -> one compacted (n
 });
 
 // --- idea-3850: stale pre-compaction usage_update on agy's next turn (in-process and across park/resume) ---
+test('idea-3860 agy: a dropped post-compact reading recovers from the current planner response without turn totals', async (t) => {
+  const home = tmp();
+  const dir = path.join(home, '.gemini', 'antigravity-cli', 'brain', 'S', '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  const transcript = path.join(dir, 'transcript.jsonl');
+  const planner = (input, cache, output) => JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: input, cache_read_tokens: cache, output_tokens: output }) + '\n';
+  process.env.VS_AGY_HOME = home;
+  t.after(() => { delete process.env.VS_AGY_HOME; });
+  const { runner, id } = usageHarness('antigravity-cli', 'gemini-4-neon-low', [
+    (c, m) => c.push({ id: m.id, result: { stopReason: 'end_turn' } }),
+    (c, m) => {
+      writeFileSync(transcript, planner(200000, 0, 5000));
+      c.push({ id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 200000, outputTokens: 5000 } } });
+    },
+    (c, m) => {
+      upd(c, { sessionUpdate: 'usage_update', used: 205000, size: 1048576 });
+      upd(c, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Checking context' } });
+      appendFileSync(transcript, planner(2000, 48000, 100));
+      c.push({ id: m.id, result: { stopReason: 'end_turn' } });
+    },
+  ]);
+  t.after(() => runner.shutdown());
+  await settle();
+  runner.send(id, '/compact');
+  await settle();
+  const start = runner.timeline(id).length;
+  runner.send(id, 'resume work');
+  await settle();
+  const usage = runner.timeline(id).slice(start).filter((e) => e.type === 'usage');
+  assert.deepEqual(usage.map((e) => [e.contextTokens, e.inputTokens, e.estimated, e.compacted]), [[50100, undefined, undefined, undefined]]);
+  assert.equal(runner.status(id).usage.compacted, undefined);
+});
+
+for (const toolCall of [false, true]) {
+  test(`idea-3860 agy: a lone unverified reading with ${toolCall ? 'a tool call' : 'an empty turn'} stays hidden`, async (t) => {
+    const home = tmp();
+    const dir = path.join(home, '.gemini', 'antigravity-cli', 'brain', 'S', '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'transcript.jsonl'), '{"type":"PLANNER_RESPONSE","input_tokens":200000,"output_tokens":5000}\n');
+    process.env.VS_AGY_HOME = home;
+    t.after(() => { delete process.env.VS_AGY_HOME; });
+    const { runner, id } = usageHarness('antigravity-cli', 'gemini-4-neon-low', [
+      (c, m) => c.push({ id: m.id, result: { stopReason: 'end_turn' } }),
+      (c, m) => c.push({ id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 200000, outputTokens: 5000 } } }),
+      (c, m) => {
+        upd(c, { sessionUpdate: 'usage_update', used: 205000, size: 1048576 });
+        if (toolCall) upd(c, { sessionUpdate: 'tool_call', toolCallId: 'tc', title: 'read', kind: 'read' });
+        c.push({ id: m.id, result: { stopReason: 'end_turn' } });
+      },
+      (c, m) => {
+        upd(c, { sessionUpdate: 'usage_update', used: 205000, size: 1048576 });
+        upd(c, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Resuming' } });
+        upd(c, { sessionUpdate: 'usage_update', used: 48000, size: 1048576 });
+        c.push({ id: m.id, result: { stopReason: 'end_turn' } });
+      },
+    ]);
+    t.after(() => runner.shutdown());
+    await settle();
+    runner.send(id, '/compact');
+    await settle();
+    const start = runner.timeline(id).length;
+    runner.send(id, 'first post-compact turn');
+    await settle();
+    assert.deepEqual(runner.timeline(id).slice(start).filter((e) => e.type === 'usage'), []);
+    assert.equal(runner.status(id).usage.compacted, true);
+    runner.send(id, 'next turn');
+    await settle();
+    assert.deepEqual(runner.timeline(id).slice(start).filter((e) => e.type === 'usage').map((e) => e.contextTokens), [48000]);
+  });
+}
+
 test('idea-3850 agy: stale pre-compact usage_update before thought is held and dropped; real reading after thought replaces estimate (across park/resume and in-process)', async () => {
   // Production order (rn-1b1b8b8a5d67 seq 2721-2736, rn-0a7e4ff998b1 seq 4173-4189):
   // /compact -> compacted + usage(est,cmp) -> parked -> resumed new process -> usage_update(208193) -> thought -> usage_update(51494) -> tool_call -> end_turn
@@ -1299,7 +1374,7 @@ test('idea-3850 agy: stale pre-compact usage_update followed by errored turn nev
   assert.equal(runner.status(id).usage.compacted, undefined);
 });
 
-test('idea-3850 agy: context really still large after compacting becomes a real reading immediately (including 300k hard cap and direct tool_call)', async () => {
+test('idea-3850 agy: context still large after compacting is reported (including 300k hard cap and direct tool_call)', async (t) => {
   // 1) Compaction freed little (200k -> 185k), then 300k hard cap (310k -> 305k)
   const { runner, id } = usageHarness('antigravity-cli', 'gemini-4-neon-low', [
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 200000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
@@ -1340,7 +1415,12 @@ test('idea-3850 agy: context really still large after compacting becomes a real 
     [[305000, false, false]],
   );
 
-  // 2) Direct tool_call without thought/output: both single real usage_update (seq 1350) and stale+real usage_update (seq 617)
+  // 2) Direct tool_call without thought/output: a single update needs transcript evidence, while a second update is already accepted.
+  const home = tmp();
+  const dir = path.join(home, '.gemini', 'antigravity-cli', 'brain', 'S', '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  process.env.VS_AGY_HOME = home;
+  t.after(() => { delete process.env.VS_AGY_HOME; });
   const { runner: r2, id: id2 } = usageHarness('antigravity-cli', 'gemini-4-neon-low', [
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 190000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
     (c, m) => { c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 191000, outputTokens: 5000 } } }); },
@@ -1348,6 +1428,7 @@ test('idea-3850 agy: context really still large after compacting becomes a real 
     (c, m) => {
       upd(c, { sessionUpdate: 'usage_update', used: 182000, size: 1048576 });
       upd(c, { sessionUpdate: 'tool_call', toolCallId: 'tc1', title: 'bash', kind: 'execute' });
+      appendFileSync(path.join(dir, 'transcript.jsonl'), '{"type":"PLANNER_RESPONSE","input_tokens":181900,"output_tokens":100}\n');
       c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
     },
     (c, m) => { c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 191000, outputTokens: 5000 } } }); },

@@ -42,6 +42,19 @@ function fakeSpawn(onStdin) {
 }
 const resolved = { file: '/bin/fake', args: [] };
 
+test('idea-3860: a failed compaction-state lookup does not strand a resumed runner entry', (t) => {
+  let started;
+  const handle = { kill() {} };
+  const runner = new Runner({ dir: tmp(), adapters: { claude: { start(opts) { started = opts; return handle; } } } });
+  t.after(() => runner.shutdown());
+  const id = 'resume-fold-error';
+  runner._fold = () => { throw new Error('unreadable log'); };
+  const entry = runner._start(id, { provider: 'claude', cwd: '.', meta: {}, resume: 'S' });
+  assert.equal(started.resume, 'S');
+  assert.equal(started.afterCompact, undefined);
+  assert.equal(entry.handle, handle);
+});
+
 test('spawnNoShell never uses a shell and keeps multi-line args intact', () => {
   const spawnImpl = fakeSpawn();
   const arg = 'line one\nline two "quoted"';
