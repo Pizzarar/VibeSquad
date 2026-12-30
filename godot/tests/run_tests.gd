@@ -1840,8 +1840,10 @@ func _test_review() -> void:
 	var review: Control = dock.review
 	on._input(_key_event(KEY_F4))
 	check(dock.visible and dock.tabs.current_tab == 0 and "buildHash=" in mock.calls[0].path, "review: F4 opens Chat and resolves build")
+	check(not dock._intent_toggle.is_visible_in_tree() and not dock._bucket_toggle.is_visible_in_tree(), "chat: reply composer has no report settings")
 	on._input(_key_event(KEY_TAB))
 	check(dock.tabs.current_tab == 1 and review._list.item_count == 3 and review._index == 1, "review: Tab opens saved encounter")
+	check(dock._intent_toggle.is_visible_in_tree() and dock._bucket_toggle.is_visible_in_tree(), "review: report settings are available beside the Flag action")
 	check(review._links.get_child_count() == 1 and review._links.get_child(0).text == "dial-room:coin-reward-step", "review: only library text shown")
 	on._input(_key_event(KEY_UP))
 	check(review._index == 0, "review: Up")
@@ -1877,9 +1879,11 @@ func _test_review() -> void:
 			"teamId": "sample", "objectRef": position.objectRef, "versionId": version, "kind": kind,
 		}, "review: judgment " + kind)
 		check(review._receipt.text == "Saved jdg_sample%d" % i, "review: inline receipt " + kind)
+	dock._intent_toggle.note.pressed.emit()
 	mock.queue.append({"ok": true, "data": {"cardId": "idea-123"}})
 	on._input(_key_event(KEY_4))
 	check(mock.calls.back().path == ReportClient.REPORT_PATH and mock.calls.back().body.telemetry.reviewPosition == position and review._receipt.text == "Saved idea-123", "review: flag files a report")
+	check(mock.calls.back().body.get("intent") == "note", "review: flag uses the selected report mode")
 	on._input(_key_event(KEY_TAB, {"shift": true}))
 	check(dock.tabs.current_tab == 0, "review: Shift+Tab returns to chat")
 	on._input(_key_event(KEY_1))
@@ -1902,6 +1906,15 @@ func _test_review() -> void:
 	on._input(_key_event(KEY_DOWN))
 	on._input(_key_event(KEY_4))
 	check(not dock.visible and review._index == 0 and mock.calls.size() == 7, "review: Esc closes and gameplay keys are inert")
+	on._input(_key_event(KEY_F4))
+	dock.set_intent("note")
+	var reply_index: int = mock.calls.size()
+	mock.queue.append({"ok": false, "status": 403, "error": "forbidden"})
+	on._dock._input.text = "Chat reply"
+	dock._send.pressed.emit()
+	check(mock.calls.size() == reply_index + 1 and mock.calls.back() == {
+		"method": "POST", "path": ReportClient.THREAD_PATH, "body": {"teamId": "other", "text": "Chat reply"},
+	}, "chat: Send posts a thread reply even in Note mode")
 	if current_scene != null:
 		current_scene.queue_free()
 	on.queue_free()

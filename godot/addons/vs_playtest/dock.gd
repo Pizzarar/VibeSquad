@@ -151,10 +151,10 @@ func _init() -> void:
 	chat.add_child(_log)
 
 	_intent_toggle.selected.connect(set_intent)
-	chat.add_child(_intent_toggle)
+	review.report_settings.add_child(_intent_toggle)
 	_update_intent_toggle()
 	_bucket_toggle.selected.connect(set_bucket)
-	chat.add_child(_bucket_toggle)
+	review.report_settings.add_child(_bucket_toggle)
 	_bucket_toggle.display(bucket)
 
 	var row := HBoxContainer.new()
@@ -200,7 +200,6 @@ func intent_color() -> Color:
 
 func _update_intent_toggle() -> void:
 	_intent_toggle.display(intent, intent_color())
-	review.set_intent(intent_label(), intent_color())
 
 
 func apply_scale(s: float) -> void:

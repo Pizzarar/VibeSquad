@@ -11,7 +11,7 @@ var _list := ItemList.new()
 var _build := Label.new()
 var _library := ScrollContainer.new()
 var _links := VBoxContainer.new()
-var _flag_mode := Label.new()
+var report_settings := VBoxContainer.new()
 var _receipt := Label.new()
 var _rows: Array[Dictionary] = []
 var _marks := {}
@@ -34,8 +34,11 @@ func _init() -> void:
 		button.text = "%s %s" % ["Enter" if i == 0 else str(i), ACTIONS[i].capitalize()]
 		button.pressed.connect(_request.bind(ACTIONS[i]))
 		actions.add_child(button)
-	_flag_mode.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	add_child(_flag_mode)
+	var report_label := Label.new()
+	report_label.text = "Report and flag settings"
+	report_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	add_child(report_settings)
+	report_settings.add_child(report_label)
 	_receipt.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_receipt.modulate = Color("8fd3c7")
 	add_child(_receipt)
@@ -46,11 +49,6 @@ func _init() -> void:
 	add_child(_library)
 	_links.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_library.add_child(_links)
-
-
-func set_intent(label: String, color: Color) -> void:
-	_flag_mode.text = "Flag · " + label
-	_flag_mode.modulate = color
 
 
 func focus_list() -> void:
