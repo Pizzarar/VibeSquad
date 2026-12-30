@@ -14,11 +14,19 @@ export async function withComposerAppSession(options, run) {
 
 export async function withComposerPage({ openPage }, options, run) {
   const { context, page } = await openPage(options);
+  let runSucceeded = false;
   try {
-    return await run(page);
+    const result = await run(page);
+    runSucceeded = true;
+    return result;
   } finally {
     // Closing the context also closes its page. Cleanup can run after the test signal aborts.
-    await withStepTimeout(`${options.label}: context.close`, () => context.close(), options.defaultTimeout);
+    try {
+      await withStepTimeout(`${options.label}: context.close`, () => context.close(), options.defaultTimeout);
+    } catch (error) {
+      // Preserve the callback's rejection if cleanup also fails.
+      if (runSucceeded) throw error;
+    }
   }
 }
 
