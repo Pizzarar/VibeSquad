@@ -46,12 +46,25 @@ function linkedCheckout(candidate, project) {
     candidate.gitDir !== candidate.commonDir && candidate.gitDir.replace(/\\/g, "/").includes("/worktrees/");
 }
 
-// idea-932 / idea-1056: use cwd only when it is a linked worktree of the resolved project.
+function artifactProject(teamId, laneId, rootDir, checkout) {
+  const registered = laneWorkingDir(teamId, laneId, rootDir, undefined, { warn: !checkout });
+  if (registered) return { dir: registered, git: gitPaths(registered), fromCheckout: false };
+  if (!checkout) return null;
+
+  // An installed runtime may live outside the projects directory. Resolve the same
+  // registry relative to the caller's checkout, and require it to name that repo.
+  const nearby = laneWorkingDir(teamId, laneId, rootDir, undefined, { projectRoot: checkout.top });
+  const git = gitPaths(nearby);
+  return git?.commonDir === checkout.commonDir ? { dir: nearby, git, fromCheckout: true } : null;
+}
+
+// Prefer the caller's linked worktree of the registered project (idea-932 / idea-1056).
 export function laneArtifactWorktree(teamId, laneId, rootDir, cwd) {
   const here = gitPaths(cwd);
-  if (!here || here.gitDir === here.commonDir) return undefined;
-  const project = gitPaths(laneWorkingDir(teamId, laneId, rootDir) || rootDir);
-  return linkedCheckout(here, project) ? here.top : undefined;
+  if (!here) return undefined;
+  const project = artifactProject(teamId, laneId, rootDir, here);
+  if (linkedCheckout(here, project ? project.git : gitPaths(rootDir))) return here.top;
+  return project?.fromCheckout ? project.dir : undefined;
 }
 
 function realPathWithMissingParents(target) {
@@ -71,19 +84,18 @@ function inside(base, target) {
 }
 
 function artifactWriteDir(teamId, laneId, rootDir = resolve(import.meta.dirname, ".."), baseDir) {
-  const projectDir = laneWorkingDir(teamId, laneId, rootDir);
-  const project = gitPaths(projectDir);
-  if (!project) {
+  const candidate = gitPaths(baseDir);
+  const project = artifactProject(teamId, laneId, rootDir, candidate);
+  if (!project?.git) {
     throw new Error(`Cannot resolve a Git checkout for lane "${laneId}" in team "${teamId}". Configure an existing lane or team project path in teams.json, or pass --team <id> when the lane slug exists in more than one Squad.`);
   }
 
-  const candidate = gitPaths(baseDir);
-  const worktree = linkedCheckout(candidate, project) ? candidate.top : null;
-  const dir = join(worktree || projectDir, "docs", "lanes", safeLaneId(laneId));
+  const worktree = linkedCheckout(candidate, project.git) ? candidate.top : null;
+  const dir = join(worktree || project.dir, "docs", "lanes", safeLaneId(laneId));
   const realDir = realPathWithMissingParents(dir);
   const runtimes = [runtimeDir(), join(homedir(), ".vibesquad", "runtime")];
   const inRuntime = runtimes.some((root) => inside(realPathWithMissingParents(resolve(root)), realDir));
-  if (inRuntime || !inside(worktree || project.top, realDir)) {
+  if (inRuntime || !inside(worktree || project.git.top, realDir)) {
     throw new Error(`Cannot write artifacts for lane "${laneId}" at "${dir}". Choose a project checkout outside the VibeSquad runtime.`);
   }
   return dir;
