@@ -1401,6 +1401,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (sentSystem && !pendingSystem) { pendingSystem = sentSystem; if (sentPrimer) primerPending = true; }
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
+          // Close the failed Codex prompt before pumping queued work. Otherwise its error is
+          // carried into the next prompt and reported against that prompt's idle boundary.
+          if (provider === 'codex' && running && !cancelling && !stopped && !lifetime.signal.aborted) {
+            running = false;
+            emit('status', { status: 'idle' });
+          }
         } finally {
           promptOwnerReceipt = undefined;
           if (real.ownerReceipt?.pending()) real.ownerReceipt.settle(false);
