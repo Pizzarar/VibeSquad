@@ -518,7 +518,10 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const chatReady = useComposer(ONE_CHAT_COMPOSER);
   const compact = !showPanels && !centreComposer;
   useLayoutEffect(() => { if (host) { if (compact) host.dataset.compact = "true"; else delete host.dataset.compact; } }, [host, compact]);
-  useLayoutEffect(() => { if (host) host.dataset.narrowView = expanded ? "chat" : "page"; }, [host, expanded]);
+  // Keep the composer visible until the breakpoint listener can read its focus.
+  useLayoutEffect(() => {
+    if (host) host.dataset.narrowView = wide ? "wide" : expanded ? "chat" : "page";
+  }, [host, wide, expanded]);
   useEffect(() => {
     if (!host) return;
     const show = () => setExpanded(true);
@@ -658,9 +661,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   rowIds.current = new Set([...openChatOffers.map(o => o.id), ...shownDecisions.map(d => d.id), ...otherCards.map(card => card.id)]);
 
   useLayoutEffect(() => {
-    const parent = stack.current?.parentElement;
-    const cockpit = parent?.classList.contains("shell-v2-cockpit-grid") || parent?.dataset.railWide === "1091";
-    const media = window.matchMedia(cockpit ? "(min-width: 1091px)" : "(min-width: 1091px)");
+    const media = window.matchMedia("(min-width: 1091px)");
     const update = () => {
       setWide(media.matches);
       // The window got narrow while the owner was typing in the chat: keep the chat in front.

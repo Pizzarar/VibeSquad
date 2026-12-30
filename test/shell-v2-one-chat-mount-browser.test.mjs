@@ -53,8 +53,9 @@ const options = (viewport, { decisions = [] } = {}) => ({
   ],
 });
 
-async function open(openPage, baseUrl, viewport = { width: 1440, height: 900 }, { narrow = false, decisions = [] } = {}) {
+async function open(openPage, baseUrl, viewport = { width: 1440, height: 900 }, { narrow = false, decisions = [], initScript } = {}) {
   const { page } = await openPage(options(viewport, { decisions }));
+  if (initScript) await page.addInitScript(initScript);
   const loads = [];
   page.on("request", request => { if (request.url().includes(`${OVERLORD}/timeline`)) loads.push(request.url()); });
   await page.goto(`${baseUrl}/?team=vibesquad`);
@@ -201,17 +202,39 @@ for (const width of [1090, 900, 700]) test(`narrow window (${width}px): the page
 
 test("narrow window: Home fits, keeps the draft, and typing in the chat survives the window getting narrow", { skip }, async t => {
   await session(t, async ({ openPage, baseUrl }) => {
-    const { page, go } = await open(openPage, baseUrl);
+    const { page } = await open(openPage, baseUrl, undefined, { initScript: () => {
+      // Hold the resize notification while the browser applies the narrow CSS.
+      const matchMedia = window.matchMedia.bind(window);
+      window.matchMedia = query => {
+        const media = matchMedia(query);
+        if (query === "(min-width: 1091px)") media.addEventListener("change", event => {
+          if (!event.isTrusted || event.matches) return;
+          event.stopImmediatePropagation();
+          window.deliverNarrowChange = () => media.dispatchEvent(new MediaQueryListEvent("change", {
+            media: event.media, matches: event.matches,
+          }));
+        });
+        return media;
+      };
+    } });
     const flip = page.getByTestId("shell-v2-chat-switch");
     const box = page.locator("#shell-v2-overlord-chat textarea");
     assert.equal(await flip.isVisible(), false);
     await box.fill("narrow draft");
     await page.setViewportSize({ width: 1000, height: 800 });
-    await page.waitForTimeout(100);
-    assert.equal(await box.isVisible(), true);
-    await go("home");
-    assert.equal(await box.isVisible(), false);
-    await flip.click();
+    await page.waitForFunction(() => typeof window.deliverNarrowChange === "function");
+    await flip.waitFor({ state: "visible" });
+    assert.equal(await box.isVisible(), true, "narrow CSS keeps the composer visible before the resize callback");
+    assert.equal(await box.evaluate(el => el === document.activeElement), true);
+    await page.evaluate(() => { window.deliverNarrowChange(); });
+    await flip.filter({ hasText: "Back to page" }).waitFor();
+    await box.waitFor({ state: "visible" });
+    assert.equal(await box.evaluate(el => el === document.activeElement), true);
+    await page.getByTestId("shell-v2-wordmark").click();
+    await box.waitFor({ state: "hidden" });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "Home fits");
+    await flip.filter({ hasText: /^Open / }).click();
+    await box.waitFor({ state: "visible" });
     assert.equal(await box.inputValue(), "narrow draft");
     const rect = await box.boundingBox(), bar = await flip.boundingBox();
     assert.ok(rect.y + rect.height < bar.y && bar.y + bar.height <= 800);
