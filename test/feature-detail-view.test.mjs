@@ -912,7 +912,7 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
 });
 
 /** Opens the fixture project in the new look. `scheduler` and `health` answer their routes; `hits` collects this project's scheduler reads. */
-async function openFixture({ openPage, baseUrl }, { search, scheduler, health, pending = [], decisions = [] }) {
+async function openFixture({ openPage, baseUrl }, { search, scheduler, health, pending = [], decisions = [], returnDigest }) {
   const fixture = makeFixture();
   const hits = { scheduler: 0, pending: 0 };
   const status = { ok: true, projects: { vibesquad: { waveNumber: 4 } }, work: fixture.work, laneNext: fixture.laneNext, promises: fixture.promises, history: fixture.history };
@@ -944,6 +944,7 @@ async function openFixture({ openPage, baseUrl }, { search, scheduler, health, p
       ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
       ["**/__vibesquad/health", async r => r.fulfill({ json: { ok: true, lanEnabled: false, allowedTeams: ["vibesquad"], localAccess: health ? await health() : "owner" } })],
       ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
+      ...(returnDigest ? [[/\/__vibesquad\/return(?:\?|$)/, r => r.fulfill({ json: returnDigest })]] : []),
       [/\/__vibesquad\/scheduler\/status(?:\?|$)/, r => {
         if (r.request().url().includes("project=")) hits.scheduler += 1;
         return scheduler ? scheduler(r, status) : r.fulfill({ json: status });
@@ -961,6 +962,31 @@ async function openFixture({ openPage, baseUrl }, { search, scheduler, health, p
   return { page, hits };
 }
 const FEATURE_SEARCH = "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:work:w-layout");
+
+test("Feature page: ready-to-try work keeps its Try it button with no build yet", { skip, timeout: 60_000 }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+    const { page } = await openFixture(session, {
+      search: FEATURE_SEARCH,
+      scheduler: (r, status) => r.fulfill({ json: {
+        ...status,
+        work: status.work.map(w => w.workId === "w-layout"
+          ? { ...w, state: "held", heldAt: iso(DEMO_NOW - 5 * MIN), blockReason: "Ready for you to try." }
+          : w),
+      } }),
+      returnDigest: { projects: [{ projectId: "vibesquad", playable: [] }] },
+    });
+
+    const detail = page.getByTestId("feature-detail");
+    await detail.getByText("Ready for you to try.", { exact: true }).waitFor();
+    assert.equal(await detail.getByTestId("fd-subtitle").textContent(), "Ready for you to try.");
+    await page.waitForLoadState("networkidle");
+    assert.equal(await detail.getByTestId("fd-stages").getAttribute("data-stage"), "try-it");
+    const button = detail.getByRole("button", { name: "Try it", exact: true });
+    assert.equal(await button.isEnabled(), true);
+    await button.click();
+    await page.waitForURL(url => url.searchParams.get("agent") === "station:try");
+  });
+});
 
 test("Feature page: a failed load says so and Retry loads it at once", { skip, timeout: 60_000 }, async t => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
