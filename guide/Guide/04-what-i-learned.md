@@ -32,13 +32,13 @@ If you dump four things in one message, they can blur together. Number them, or 
 
 "It works" is a claim. Ask for the output: the test results, the change summary, a screenshot. If it cannot show you, it should say "unchecked" instead of guessing. See [Proof, not prose](../Concepts/Proof-not-Prose.md).
 
-### When the chat gets long, hand off
+### When the chat gets long
 
-A long chat is slower, costs more, and gets fuzzier. Do not push through it. Ask for a handoff note and start a fresh chat from it. See the next section and [Handoff](../Concepts/Handoff.md).
+If I'm running a team by hand, I ask for a handoff note and start a fresh chat from it. In VibeSquad, I let the chat compact first.
 
 ## Context and handoffs
 
-Long chats cost more and get fuzzier, because every turn re-reads the whole chat. I plan a Lead handoff at about 100k tokens, hand off by 150k at the latest, and never go past 200k.
+I used to plan a Lead handoff at about 100k tokens. Now VibeSquad tries to compact the same chat at 150k where supported. If the context still runs up against the limit, it can hand off to a fresh Lead at 250k by default.
 
 What I learned about this: [Handoff](../Concepts/Handoff.md).
 

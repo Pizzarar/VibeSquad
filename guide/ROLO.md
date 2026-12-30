@@ -10,7 +10,7 @@ Talk to a [Buddy](Concepts/Buddy.md). Say what you want in your own words. Then 
 
 ## Organize
 
-Organizing starts while you talk. The [Buddy](Concepts/Buddy.md) breaks the idea down with you. Then a [Lead](Concepts/Lead.md) turns the plain plan into small jobs for workers. Each job goes to the cheapest model that can do it. The Lead checks their proof.
+Organizing starts while you talk. The [Buddy](Concepts/Buddy.md) breaks the idea down with you. Then a [Lead](Concepts/Lead.md) turns the plain plan into small jobs for workers. The Lead uses the role and stakes to route each job to a capable model. The Lead checks their proof.
 
 ## Loop
 

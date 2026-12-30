@@ -39,13 +39,13 @@ codex --version
 Expected: a version matching `^\d+\.\d+\.\d+` (a `codex` prefix is fine).
 
 ## First run (the human's steps)
-1. Run `codex` once. Choose **Sign in with ChatGPT**. The official page recommends this for the plans listed above.
+1. Run `codex login`. Choose **Sign in with ChatGPT**. The official page recommends this for the plans listed above.
 2. An API key also works but needs extra setup (see the official page). Never paste an API key into the chat or a
    file. Enter it only in the tool's own prompt.
-3. Then in VibeSquad, make a profile for it under **⚙ SETTINGS**, **AGENT PROFILES** (**PROVIDER** and **MODEL**), and pick that profile in **PROFILE** (**+ NEW AGENT**) or **BRAINSTORM PROFILE** (**+ TEAM**) when you start a chat. You cannot change the provider of a chat that is already running. Whether the `PROVIDER` list shows Codex under that name: UNVERIFIED.
+3. In VibeSquad, check **Settings → Models & Providers** for **Codex**. When starting a chat, choose a role first. Use **Model override (optional)** if you want to select a Codex route offered for that role.
 
 ## Gotchas
-- VibeSquad does not drive Codex's own interface. It talks to Codex through the ACP adapter (`codex-acp`, the Agent Client Protocol wrapper; the original adapter came from Zed Industries). The `codex-acp` command is used if it is on your PATH, otherwise it is fetched with `npx`. The model list comes from Codex's own cache at `~/.codex/models_cache.json` (or `$CODEX_HOME/models_cache.json`), so a new model appears after Codex has refreshed that cache.
+- VibeSquad does not drive Codex's own interface. It talks to Codex through the ACP adapter (`codex-acp`, the Agent Client Protocol wrapper; the original adapter came from Zed Industries). VibeSquad runs `codex-acp` from your PATH if present. Otherwise it can launch `@agentclientprotocol/codex-acp` with `npx`. The live model list depends on what the adapter advertises and what the app has in its account cache.
 - Implemented Codex ACP adapter — Thanks to codex-acp by Zed Industries.
 - In PowerShell use `codex.cmd` if a command says "running scripts is disabled".
 - Codex plans and limits change. Check your ChatGPT plan before you rely on it.

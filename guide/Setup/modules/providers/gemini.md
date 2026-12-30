@@ -9,21 +9,24 @@ licence: own
 size: small
 ---
 
-# Google Gemini CLI
+# Google Antigravity and Gemini CLI
 
 ## When you want this
-Pick this if you have a Gemini API key, or a Google Cloud "Gemini Code Assist" licence. Gemini is one provider inside
-VibeSquad. You bring your own account.
+For Gemini models in VibeSquad, install the Antigravity CLI (`agy`). VibeSquad runs `agy acp` and calls
+this provider **Antigravity (Gemini)**. The separate `gemini` CLI instructions below are for using that tool on its own.
 
 **Read this first.** The official page says free individual access and Google AI Pro / Ultra (Google One) moved to
 the **Antigravity CLI** on June 18, 2026, and that Gemini CLI is for Code Assist Standard / Enterprise licences.
 If you have no paid Google licence or API key, pick [opencode](opencode.md) instead. The Antigravity CLI install
 commands (verified: 2026-11-22, read from https://antigravity.google/docs/getting-started?tab=cli):
-- Windows PowerShell: `irm https://antigravity.google/cli/install.ps1 | iex` (binary in `C:\Users\<username>\AppData\Local\agy\bin`)
-- macOS / Linux: `curl -fsSL https://antigravity.google/cli/install.sh | bash` (binary `~/.local/bin/agy`)
+- Windows PowerShell: `irm https://antigravity.google/cli/install.ps1 | iex`
+- macOS / Linux: `curl -fsSL https://antigravity.google/cli/install.sh | bash`
 - Check with `agy --version`.
 
-## Install (Windows)
+After signing in to Antigravity, check **Settings → Models & Providers** in VibeSquad. When starting a chat,
+choose a role first. Use **Model override (optional)** if you want to select a Gemini route offered for that role.
+
+## Install the standalone Gemini CLI (Windows)
 Needs `node` (core module). The official page says Node.js 20.0.0 or newer, and Windows 11 24H2 or newer.
 ```powershell
 npm.cmd install -g @google/gemini-cli
@@ -48,7 +51,6 @@ Expected: a version matching `^\d+\.\d+\.\d+`.
 1. Run `gemini` once. The official page lists three logins: **Sign in with Google** (for a Code Assist licence), a
    **Gemini API key**, or **Vertex AI**. Use your own account.
 2. Never paste an API key into the chat or a file. Set it only as the official page describes, in your own terminal.
-3. Then in VibeSquad, make a profile for it under **⚙ SETTINGS**, **AGENT PROFILES** (**PROVIDER** and **MODEL**), and pick that profile in **PROFILE** (**+ NEW AGENT**) or **BRAINSTORM PROFILE** (**+ TEAM**) when you start a chat. You cannot change the provider of a chat that is already running. Whether the `PROVIDER` list offers the Gemini CLI itself: UNVERIFIED (the built-in runner knows Gemini as `antigravity-cli`, see VibeSquad `docs/PLAN_ANY_PROVIDER.md`).
 
 ## Gotchas
 - In PowerShell use `npm.cmd`, not `npm` (a fresh PC blocks scripts). If a command you installed says "running scripts is disabled", run its `.cmd` form, for example `gemini.cmd --version`.
@@ -62,6 +64,6 @@ Lessons from running Google's Antigravity (`agy`) and Gemini agents on a team:
 - Run commands in the foreground, with a `timeout` on every one.
 - Put multi-part commands in a script file, with no nested quotes.
 - It can only read inside its workspace, so copy any input files in first.
-- It doesn't resume by itself after a wait, so poll it (check its status) instead of waiting for a ping.
+- Keep worker tests and builds in the foreground. Leads can use `vs watch add <id>` to get a completion ping.
 - It invents numbers and `file:line` citations in prose. Require every number and citation to be "printed by a
   command this session", and check one.
