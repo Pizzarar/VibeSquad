@@ -1288,7 +1288,7 @@ export async function runRestartSync(repoRoot, { tip, ancestors, expectedBase = 
       } finally {
         if (!keepBootstrapDir) rmSync(dir, { recursive: true, force: true });
       }
-    }, { timeoutMs: lockTimeoutMs, staleMs: Infinity });
+    }, { timeoutMs: lockTimeoutMs, staleMs: Infinity, checkProcessStart: true });
   } catch (err) {
     if (entered) throw err;
     return { synced: false, refused: `another sync holds the runtime lock (${firstLine(err)})` };
@@ -1500,8 +1500,8 @@ export function runSync({
   }
   let entered = false;
   try {
-    // Never reap a live holder during a dependency lock wait, npm ci or vite build.
-    return withFileLockSync(join(runtimeDir, "sync"), () => { entered = true; return body(); }, { timeoutMs: lockTimeoutMs, staleMs: Infinity });
+    // Preserve long builds and record the OS identity so a recycled PID cannot hold the lock.
+    return withFileLockSync(join(runtimeDir, "sync"), () => { entered = true; return body(); }, { timeoutMs: lockTimeoutMs, staleMs: Infinity, checkProcessStart: true });
   } catch (err) {
     if (entered) throw err;
     return refuse(`another sync holds the runtime lock (${firstLine(err)})`);

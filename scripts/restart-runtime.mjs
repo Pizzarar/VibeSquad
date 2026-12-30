@@ -1787,7 +1787,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         };
         if (typeof d.withSyncLock === 'function') return d.withSyncLock(stampDir, wrapped, { onWait, timeoutMs });
         const { withFileLock } = await loadFileLock();
-        return withFileLock(lockBase, wrapped, { timeoutMs, staleMs: Infinity, onWait });
+        return withFileLock(lockBase, wrapped, { timeoutMs, staleMs: Infinity, checkProcessStart: true, onWait });
       };
       let serverOnlyCommitted = false;
       const SERVER_ONLY_FATAL = new Set(['abort', 'server not healthy', 'server did not stop', 'runner changed during server-only restart']);
