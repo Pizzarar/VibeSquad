@@ -249,6 +249,7 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
   .conf-tray { max-height: 34vh; }
   .conference button { min-height: 44px; }
   .conference :is(.conf-slate-toggle, .conf-round-head, .conf-reply-head) { min-height: 32px; }
+  .conference .conf-reply-head:has(> .conf-search-badge):has(> .conf-img-badge) { flex-wrap: wrap; }
   .conf-chip-actions button { min-width: 44px; }
 }
 
