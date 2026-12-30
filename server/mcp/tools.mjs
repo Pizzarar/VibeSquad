@@ -1192,7 +1192,7 @@ async function reportTool(ctx, args = {}) {
   const structured = { decides: args.decides, do: args.do, alt: args.alt, kind: args.kind, gate: args.gate };
   const given = Object.entries(structured).filter(([, v]) => v !== undefined);
   if (given.length && type !== "needs-you") throw new Error(`${given.map(([k]) => k).join(", ")} only apply to type needs-you`);
-  const fields = validateNeedsYouFields(type, text, structured);
+  const fields = validateNeedsYouFields(type, text, { ...structured, ...(type === "needs-you" && args.gate === undefined ? { gate: "none" } : {}) });
   if ((args.slot !== undefined || args.replaces !== undefined) && type !== "needs-you") throw new Error("slot and replaces only apply to type needs-you");
   const slot = validateNeedsYouSlot(args.slot);
   const replaces = clean(args.replaces);

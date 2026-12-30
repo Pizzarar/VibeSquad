@@ -119,6 +119,7 @@ import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
 import { addSlotPredecessor, claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, LOG_CLOSE_NOT_OPEN, logItemId, recordDecisionSupersession, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
+import { needsYouWarnings } from "./needs-you-fields.mjs";
 import { handlePushAct, handlePushPending } from "./push-actions.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
@@ -1110,7 +1111,8 @@ async function handleLog(req, res, opts = {}) {
         gate,
         reviewOverrideAuthority,
       });
-      return sendJson(res, 200, entry);
+      const warning = needsYouWarnings(entry.type, entry.text, entry).join("; ");
+      return sendJson(res, 200, { ...entry, ...(warning ? { warning } : {}) });
     }
     res.statusCode = 405;
     res.end();
@@ -2042,7 +2044,8 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         ? await queueLogSupersession({ entry: resEntry.entry, decisionId, replaces, caller, owner: isVerifiedOwner, teamId, homeDir: opts.homeDir, backend: opts.backend ?? sharedRunnerBackend(), teams, appendLog })
         : {};
       const entry = slotUpdate ? { ...resEntry.entry, slotUpdate } : resEntry.entry;
-      return sendJson(res, 200, { ok: true, entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
+      const warning = needsYouWarnings(resEntry.entry?.type, resEntry.entry?.text, resEntry.entry).join("; ");
+      return sendJson(res, 200, { ok: true, entry, ...(decisionId ? { decisionId } : {}), ...(warning ? { warning } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
     }
     res.statusCode = 405;
     res.end();

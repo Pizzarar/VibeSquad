@@ -107,12 +107,15 @@ test("free-text needs-you round-trips unchanged with no structured keys added", 
   });
   assert.equal(post.status, 200, post.text);
   assert.equal(post.json.text, "Plain free-text escalation");
+  assert.equal(post.json.gate, "none");
+  assert.equal(post.json.warning, NEEDS_YOU_GATE_WARNING);
   for (const k of ["summary", "decides", "do", "alt", "kind"]) {
     assert.equal(k in post.json, false, `free-text entry must not contain ${k}`);
   }
   const get = await reqJson("GET", "/__vibesquad/log?team=sq");
   const found = get.json.find((e) => e.ts === post.json.ts && e.text === "Plain free-text escalation");
   assert.ok(found);
+  assert.equal(found.gate, "none");
   for (const k of ["summary", "decides", "do", "alt", "kind"]) {
     assert.equal(k in found, false, `read-back free-text entry must not contain ${k}`);
   }
@@ -201,13 +204,67 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
   });
   assert.equal(gated.status, 200, gated.text);
   assert.equal(gated.json.gate, "money");
+  assert.equal(gated.json.warning, undefined);
   assert.equal("summary" in gated.json, false);
+
+  const missingGate = await reqJson("POST", "/__vibesquad/log", {
+    team: "sq", lane: "desk", type: "needs-you", text: "Legacy route no gate?",
+  });
+  assert.equal(missingGate.status, 200, missingGate.text);
+  assert.equal(missingGate.json.gate, "none");
+  assert.equal(missingGate.json.warning, NEEDS_YOU_GATE_WARNING);
+  assert.equal("summary" in missingGate.json, false);
 
   const badGate = await reqJson("POST", "/__vibesquad/log", {
     team: "sq", lane: "desk", type: "needs-you", text: "Bad gate still logged?", gate: "nope",
   });
   assert.equal(badGate.status, 200, badGate.text);
   assert.equal(badGate.json.gate, "none");
+  assert.equal(badGate.json.warning, NEEDS_YOU_GATE_WARNING);
+  assert.equal("summary" in badGate.json, false);
+
+  const vsMissing = await reqJson("POST", "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "desk", type: "needs-you", text: "vs-log no gate?",
+  });
+  assert.equal(vsMissing.status, 200, vsMissing.text);
+  assert.equal(vsMissing.json.ok, true);
+  assert.equal(vsMissing.json.entry.gate, "none");
+  assert.equal(vsMissing.json.warning, NEEDS_YOU_GATE_WARNING);
+  assert.equal("summary" in vsMissing.json.entry, false);
+  assert.equal("warning" in vsMissing.json.entry, false);
+
+  const vsBad = await reqJson("POST", "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "desk", type: "needs-you", text: "vs-log bad gate?", gate: "nope",
+  });
+  assert.equal(vsBad.status, 200, vsBad.text);
+  assert.equal(vsBad.json.ok, true);
+  assert.equal(vsBad.json.entry.gate, "none");
+  assert.equal(vsBad.json.warning, NEEDS_YOU_GATE_WARNING);
+  assert.equal("summary" in vsBad.json.entry, false);
+
+  const vsValid = await reqJson("POST", "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "desk", type: "needs-you", text: "vs-log valid gate?", gate: "tiera-security",
+  });
+  assert.equal(vsValid.status, 200, vsValid.text);
+  assert.equal(vsValid.json.ok, true);
+  assert.equal(vsValid.json.entry.gate, "tierA-security");
+  assert.equal(vsValid.json.warning, undefined);
+  assert.equal("summary" in vsValid.json.entry, false);
+
+  const logPath = path.join(HOME, "teams", "sq", "log.jsonl");
+  const diskLines = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(diskLines.find((e) => e.text === "Legacy route no gate?")?.gate, "none");
+  assert.equal(diskLines.find((e) => e.text === "vs-log no gate?")?.gate, "none");
+  assert.equal(diskLines.find((e) => e.text === "vs-log bad gate?")?.gate, "none");
+  assert.equal(diskLines.find((e) => e.text === "vs-log valid gate?")?.gate, "tierA-security");
+  assert.equal("warning" in diskLines.find((e) => e.text === "vs-log no gate?"), false);
+
+  // Reader fallback: old log entries written without gate still read as "none".
+  writeFileSync(
+    logPath,
+    readFileSync(logPath, "utf8") + JSON.stringify({ ts: new Date().toISOString(), agent: "you", lane: "desk", team: "sq", type: "needs-you", text: "Old entry without gate", refs: [] }) + "\n",
+    "utf8",
+  );
 
   const open = await collectOpenDecisions({
     teams: [{ id: "sq", name: "Squad", lanes: [{ id: "sq", name: "Hub", hub: true }, { id: "desk", name: "Desk" }] }],
@@ -217,10 +274,16 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
   const openGated = open.find((i) => i.rawText === "Buy domain?");
   const openBad = open.find((i) => i.rawText === "Bad gate still logged?");
   const openPlain = open.find((i) => i.rawText === "Plain free-text escalation");
+  const openVsMissing = open.find((i) => i.rawText === "vs-log no gate?");
+  const openLegacy = open.find((i) => i.rawText === "Old entry without gate");
   assert.equal(openGated?.gate, "money");
   assert.equal(openGated?.structured, false);
   assert.equal(openBad?.gate, "none");
+  assert.equal(openBad?.structured, false);
   assert.equal(openPlain?.gate, "none");
+  assert.equal(openVsMissing?.gate, "none");
+  assert.equal(openVsMissing?.structured, false);
+  assert.equal(openLegacy?.gate, "none");
 });
 
 test("parseArgs parses --decides, --lean, repeatable --alt, and --kind", () => {
