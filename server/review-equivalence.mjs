@@ -13,11 +13,14 @@
 //   1. reviewed base B = the unique merge-base(R, upstream), B != R; a range verdict's own base must be B or below it (the
 //      reviewed range covers the whole unit), and B must sit under the candidate's base N (upstream only moved forward);
 //   2. candidate base N = the unique merge-base(C, upstream), N != C;
-//   3. every commit C has that neither R nor upstream has is a merge (no new unit commit), at most MAX_TRANSITION_COMMITS;
-//   4. the canonical unit diff B..R equals N..C byte for byte (canonicalUnitDiff: modes, binary blob ids, renames as
-//      delete+add, hunk bodies with context; only hunk positions are dropped);
-//   5. replaying B..R onto N with git's own merge (`merge-tree --write-tree --merge-base B N R`) is clean and gives C's tree,
-//      which pins every hunk to its place.
+//   3. every commit C has that neither R nor upstream has is a 2-parent merge of the unit side (R descendant) with an
+//      upstream ancestor (p2 <= upstream), at most MAX_TRANSITION_COMMITS;
+//   4. for every such merge M (including C) with merge-base N_M = onlyBase(M, upstream), the canonical unit diff B..R
+//      equals N_M..M byte for byte (canonicalUnitDiff: modes, binary blob ids, renames as delete+add, hunk bodies with
+//      context; only hunk positions are dropped);
+//   5. for every such merge M (including C), replaying B..R onto N_M with git's own merge
+//      (`merge-tree --write-tree --merge-base B N_M R`) is clean and gives M's exact tree, pinning every hunk and refusing
+//      unreviewed changes smuggled into an intermediate merge tree and reverted before C.
 // Tier A scope and writer checks (server/review-risk.mjs verifyReview) are not touched: they still run against C.
 import { execFileSync } from "node:child_process";
 
@@ -124,20 +127,43 @@ export function reviewCoversTip({ reviewed, candidate, base = "", upstream = "",
       if (!from || !from.startsWith(b0) || !ok(["merge-base", "--is-ancestor", from, B])) return stale("the reviewed range does not cover the whole unit");
     }
     if (!ok(["merge-base", "--is-ancestor", B, N])) return stale("the candidate is merged onto an older upstream than the review");
-    const extra = run(["rev-list", "--parents", `--max-count=${MAX_TRANSITION_COMMITS + 1}`, C, `^${R}`, `^${U}`]).split("\n").filter(Boolean);
+    const extra = run(["rev-list", "--parents", `--max-count=${MAX_TRANSITION_COMMITS + 1}`, C, `^${R}`, `^${U}`]).split(/\r?\n/).filter(Boolean);
+    if (!extra.length) return stale("no transition commits between the reviewed commit and the candidate");
     if (extra.length > MAX_TRANSITION_COMMITS) return stale("too many commits between the reviewed commit and the candidate");
-    const single = extra.find((l) => l.trim().split(/\s+/).length < 3);
-    if (single) return stale(`commit ${single.slice(0, 8)} after the review is not an upstream merge`);
-    const reviewedDiff = canonicalUnitDiff(run([...PATCH_ARGS, B, R]));
-    const candidateDiff = canonicalUnitDiff(run([...PATCH_ARGS, N, C]));
-    if (!reviewedDiff || reviewedDiff !== candidateDiff) return stale("the unit diff changed since the review");
-    let replay = "";
-    try {
-      replay = run(["merge-tree", "--write-tree", "--no-messages", "--merge-base", B, N, R]).split("\n")[0].trim();
-    } catch {
-      return stale("the reviewed change does not replay cleanly onto the candidate's upstream");
+    // H1 (rn-0b92c90d0085): verify every intervening merge commit in C ^R ^U against trusted upstream U and its expected
+    // tree, so an intermediate merge cannot smuggle an unreviewed change and revert it before C or merge a non-upstream line.
+    const merges = [];
+    for (const line of extra) {
+      const [sha, ...parents] = line.trim().split(/\s+/).map((s) => s.toLowerCase());
+      if (!FULL_SHA_RE.test(sha) || parents.length !== 2) {
+        return stale(`commit ${sha.slice(0, 8)} after the review is not an upstream merge`);
+      }
+      const [p1, p2] = parents;
+      if (!ok(["merge-base", "--is-ancestor", R, p1]) || !ok(["merge-base", "--is-ancestor", p2, U])) {
+        return stale(`commit ${sha.slice(0, 8)} after the review is not an upstream merge`);
+      }
+      merges.push(sha);
     }
-    if (!replay || replay !== run(["rev-parse", `${C}^{tree}`]).trim()) return stale("the candidate tree is not the reviewed change on its upstream");
+    const reviewedDiff = canonicalUnitDiff(run([...PATCH_ARGS, B, R]));
+    if (!reviewedDiff) return stale("the unit diff changed since the review");
+    for (const m of merges) {
+      const nm = m === C ? N : onlyBase(m, U);
+      if (!nm || nm === m) return stale(`commit ${m.slice(0, 8)} has no unique merge base with upstream`);
+      if (!ok(["merge-base", "--is-ancestor", B, nm])) return stale(`commit ${m.slice(0, 8)} is merged onto an older upstream than the review`);
+      const mDiff = canonicalUnitDiff(run([...PATCH_ARGS, nm, m]));
+      if (mDiff !== reviewedDiff) {
+        return stale(m === C ? "the unit diff changed since the review" : `intermediate merge ${m.slice(0, 8)} changed the unit diff`);
+      }
+      let replay = "";
+      try {
+        replay = run(["merge-tree", "--write-tree", "--no-messages", "--merge-base", B, nm, R]).split(/\r?\n/)[0].trim().toLowerCase();
+      } catch {
+        return stale(m === C ? "the reviewed change does not replay cleanly onto the candidate's upstream" : `the reviewed change does not replay cleanly at intermediate merge ${m.slice(0, 8)}`);
+      }
+      if (!replay || replay !== run(["rev-parse", `${m}^{tree}`]).trim().toLowerCase()) {
+        return stale(m === C ? "the candidate tree is not the reviewed change on its upstream" : `intermediate merge ${m.slice(0, 8)} tree is not the reviewed change on its upstream`);
+      }
+    }
     return { ok: true, path: "unit-diff", reason: "" };
   } catch (err) {
     return stale(`git: ${String(err?.message ?? err).split("\n")[0]}`);
