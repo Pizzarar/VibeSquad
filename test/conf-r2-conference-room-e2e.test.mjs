@@ -983,7 +983,41 @@ for (const phone of [false, true]) {
         );
         await page.keyboard.press("Escape");
         await page.setViewportSize({ width: 1280, height: 800 });
+
+        // Moving keyboard focus outside a desktop popover is allowed until it becomes modal.
+        await page.setViewportSize({ width: 1920, height: 1080 });
+        await toggle.click();
+        await drawer.and(page.locator("[data-placement=popover]")).waitFor();
+        await toggle.focus();
+        assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), false);
+        await page.setViewportSize({ width: 680, height: 800 });
+        await drawer.and(page.locator("[aria-modal=true]")).waitFor();
+        assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true, "newly modal sheet must take focus from outside");
+
+        const close = drawer.getByTestId("conf-context-close");
+        await close.focus();
+        await page.setViewportSize({ width: 681, height: 800 });
+        await drawer.and(page.locator("[data-placement=popover]")).waitFor();
+        await page.setViewportSize({ width: 680, height: 800 });
+        await drawer.and(page.locator("[aria-modal=true]")).waitFor();
+        assert.equal(await close.evaluate(el => el === document.activeElement), true, "focus already inside must stay on its control");
+        await close.click();
+        await page.setViewportSize(vp);
       }
+
+      // At the short-height breakpoint, scroll from a body control back to Close.
+      await toggle.click();
+      await drawer.waitFor();
+      await page.setViewportSize({ width: phone ? 320 : 1280, height: 125 });
+      const documentName = shelf.getByLabel("Document name");
+      await documentName.scrollIntoViewIfNeeded();
+      assert.equal(await drawer.evaluate(el => getComputedStyle(el).overflowY), "auto", "short viewport must scroll the whole panel");
+      assert.ok(await drawer.evaluate(el => el.scrollTop > 0), "reaching the form must scroll the drawer");
+      await documentName.click();
+      await drawer.getByTestId("conf-context-close").click();
+      await drawer.waitFor({ state: "detached" });
+      assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "Close must stay reachable and restore focus");
+      await page.setViewportSize(vp);
 
       // Zero layout shift after close.
       const relayAfter = await relay.boundingBox();
