@@ -2882,9 +2882,11 @@ export function createRestartRequestLoop({
               catch (e) { log(`restart-request: cannot determine slot pressure for ${lead.leadId}: ${e.message}`); }
             }
             const plan = planLeadWake(active, agent, stamp?.commit, now(), { slotPressure: pressure, warmSessionMinIdleMs });
-            if (!isNoticeValid(req.id, req)) continue;
-            try { await updateLeadLabels?.(lead.leadId, plan.labels); }
-            catch (e) { log(`restart-request: could not label ${lead.leadId}: ${e.message}`); }
+            // A completion notice can outlive its request. Wake labels belong to the current request.
+            if (readLiveCurrent()?.id === req.id) {
+              try { await updateLeadLabels?.(lead.leadId, plan.labels); }
+              catch (e) { log(`restart-request: could not label ${lead.leadId}: ${e.message}`); }
+            }
             a.text += plan.context;
           }
         }
