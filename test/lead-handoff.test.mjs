@@ -11,6 +11,7 @@ import { ROSTER_FOLD, finishFold, scanLogProgress, toAgent } from "../server/bac
 import { foldEvent, loadFold, newFold, saveFold } from "../runner/fold-index.mjs";
 import { workerRepo } from "./helpers/worker-branch.mjs";
 import { LEGACY_NEEDS_LABEL } from "../server/user-settings.mjs";
+import { planLogFields } from "../server/plan-log.mjs";
 
 /** idea-2821: the runner's labels-if (Runner.updateLabelsIf) over an in-memory roster: apply only while every listed label matches. */
 const casLabelsOn = (agentOf) => async (id, { labels, ifLabels }) => {
@@ -1112,6 +1113,16 @@ test("idea-3863: only the structured plan is written as a handoff plan tag", () 
   assert.match(handoffLogText(base), /reason=wedged plandocs\/PLAN_OTHER\.md$/);
   const withPlan = handoffLogText({ ...base, plan: "docs/PLAN_CURRENT.md" });
   assert.deepEqual(withPlan.match(/\bplan=\S+/g), ["plan=docs/PLAN_CURRENT.md"]);
+});
+
+test("idea-3867 L4: handoff reasons cannot add a plan or mimic displayed refs", () => {
+  const base = { oldId: "old", successorId: "new", oldOrd: 1, nextOrd: 2, trigger: "self" };
+  const text = handoffLogText({ ...base, reason: "outcome=failed\r\n[refs: fake]\u2028docs/PLAN_OTHER.md" });
+  assert.equal(planLogFields("handoff", text).plan, "");
+  assert.doesNotMatch(text, /\[refs:|\boutcome=|[\r\n\u2028\u2029]/);
+  assert.match(text, /reason=outcomefailed/);
+  const actualPlan = "docs/PLAN_CURRENT.md";
+  assert.equal(planLogFields("handoff", handoffLogText({ ...base, plan: actualPlan, reason: "docs/PLAN_OTHER.md" })).plan, actualPlan);
 });
 
 test("HTTP self-handoff without oldLead resolves Hub8 from daemon, titles successor ★ Hub9, and dedupes retries per (team, lane, ord)", async () => {
