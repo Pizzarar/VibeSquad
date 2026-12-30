@@ -100,7 +100,7 @@ async function openTaskItems(tasksPath, { onBlockedUnit, onAwaitLand, onTaskUnit
 }
 
 /** Plan blocks in the lane brief not PASS: list lines starting with a block id (K1, T2a ...) that say todo/open/pending/not started/running. */
-export function openPlanBlocks(briefText) {
+export function openPlanBlocks(briefText, onHeldBlock) {
   const out = [];
   // idea-835: when the brief has an "## In flight" section, only block lines there count; a Decided line like
   // "- O2 review FAIL ... row stays PENDING" is a row state, not a plan block. No such heading: scan the whole brief.
@@ -112,9 +112,9 @@ export function openPlanBlocks(briefText) {
     if (!m || /\bPASS\b/.test(line)) continue;
     // idea-1233: the FIRST state word after the block id decides (whole words: "board-open"/"not-started" are not states;
     // "not done/merged/landed" is no state at all). LANDED/DONE/MERGED closes the block, the open words keep it.
-    const first = [...line.slice(m[0].length).matchAll(/(?<![\w-])(?:not\s+(?:yet\s+)?(?:done|merged|landed)|(landed|done|merged)|(todo|open|pending|not started|queued|running|in progress))(?![\w-])/gi)].find((x) => x[1] || x[2]);
-    if (!first?.[2]) continue;
-    out.push(`plan block ${m[1]}`);
+    const first = [...line.slice(m[0].length).matchAll(/(?<![\w-])(?:not\s+(?:yet\s+)?(?:done|merged|landed|blocked|held|parked)|(landed|done|merged)|(todo|open|pending|not started|queued|running|in progress)|(blocked|held|parked))(?![\w-])/gi)].find((x) => x[1] || x[2] || x[3]);
+    if (first?.[3]) onHeldBlock?.();
+    if (first?.[2]) out.push(`plan block ${m[1]}`);
   }
   return out;
 }
@@ -385,8 +385,8 @@ export async function laneOpenWork(options) {
 async function laneOpenWorkItems({
   teamId, laneId, rootDir, baseHome, unitsOnly = false, nowMs = Date.now(),
   cappedFamilies = () => readCapFamilies({ baseHome }), inbox = () => readLaneInbox(baseHome),
-  onHeldCard = () => {}, onBlockedUnit, onAwaitLand, onTaskUnits,
-  squadInboxOnly = false, unassignedOnly = false, includeSpec = false,
+  onHeldCard = () => {}, onBlockedUnit, onAwaitLand, onTaskUnits, onHeldBlock,
+  squadInboxOnly = false, unassignedOnly = false, includeSpec = false, respectCardNeedsYou = false,
 }) {
   const root = briefRootFor(teamId, laneId, rootDir);
   const items = squadInboxOnly ? [] : await openTaskItems(join(root, "docs", "lanes", laneId, "TASKS.json"), {
@@ -429,10 +429,10 @@ async function laneOpenWorkItems({
         continue;
       }
     }
-    // held: an unanswered needs-you in the lane log names this card, unless the card was accepted or updated after it
+    // Capacity suggestions respect a named owner hold even when an accepted or recently updated card could get a direct kick.
     held ??= await needsYouCardIds({ nowMs, text: await logText() });
     const needTs = held.get(String(c.id ?? "").toLowerCase());
-    if (needTs !== undefined && c.status !== "accepted" && !(Date.parse(c.updatedAt) > needTs)) {
+    if (needTs !== undefined && (respectCardNeedsYou || (c.status !== "accepted" && !(Date.parse(c.updatedAt) > needTs)))) {
       onHeldCard(c);
       continue;
     }
@@ -456,13 +456,13 @@ async function laneOpenWorkItems({
     // so a stale non-PASS block line in the brief must not keep kicking/escalating a lane. A logged owner hold has no structured
     // form yet (decision entries are free text); the done-plan signal is the only one honoured.
     if (!(await planIsComplete({ teamId, laneId, brief, root, baseHome, logText: await logText() }))) {
-      items.push(...openPlanBlocks(brief).map((text) => ({ text })));
+      items.push(...openPlanBlocks(brief, onHeldBlock).map((text) => ({ text })));
     }
   } catch {}
   if (includeSpec) {
     try {
       const spec = await readFile(join(root, "docs", "lanes", laneId, "SPEC.md"), "utf8");
-      items.push(...openPlanBlocks(spec).map((text) => ({ text: text.replace("plan block", "spec block") })));
+      items.push(...openPlanBlocks(spec, onHeldBlock).map((text) => ({ text: text.replace("plan block", "spec block") })));
     } catch {}
   }
   return items;
@@ -859,7 +859,8 @@ export function createIdleLaneKick({
         let taskUnits;
         const markHeld = () => { hasHeldWork = true; };
         const items = await openWork(team.id, laneId, {
-          inbox, includeSpec: true, onHeldCard: markHeld, onBlockedUnit: markHeld,
+          inbox, includeSpec: true, respectCardNeedsYou: true,
+          onHeldCard: markHeld, onBlockedUnit: markHeld, onHeldBlock: markHeld,
           onTaskUnits: (units) => { taskUnits = units; },
         });
         const units = items.filter((i) => i.unit);
@@ -871,7 +872,7 @@ export function createIdleLaneKick({
       }
       if (idle.length < 2) continue;
       const squadItem = idle.some(({ top }) => !top)
-        ? await eligibleItem(team.id, hub.id, await openWork(team.id, hub.id, { inbox, squadInboxOnly: true }))
+        ? await eligibleItem(team.id, hub.id, await openWork(team.id, hub.id, { inbox, squadInboxOnly: true, respectCardNeedsYou: true }))
         : undefined;
       if (!squadItem && !idle.some(({ top }) => top)) continue;
       const current = await freshAgent(ov.id) ?? ov;
