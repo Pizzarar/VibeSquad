@@ -5,7 +5,8 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { Readable } from "node:stream";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { homedir, tmpdir } from "node:os";
@@ -33,7 +34,8 @@ writeFileSync(join(baseHome, "teams.json"), JSON.stringify({ teams: [] }));
 const auth = await import("../server/auth.mjs");
 const api = await import("../server/vibesquad-api.mjs");
 const cli = await import("../cli/vs.mjs");
-const { createMeshnetMux } = await import("../server/serve.mjs");
+const serveMod = await import("../server/serve.mjs");
+const { createMeshnetMux } = serveMod;
 const { createSyntheticRequest } = await import("../server/relay-tunnel.mjs");
 const { mapRemoteError } = await import("../src/remoteSession.ts");
 
@@ -327,16 +329,31 @@ describe("dual CA (ca-lan) generation, constraints, modes & isolation", () => {
   test("persistence & transitions: A -> B(1) -> C(2) -> B(3); B -> A keeps files; A -> B reuses kept files", () => {
     const dir = auth.tlsDir();
     const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
-    const primaryCaBefore = sha256(readFileSync(join(dir, "ca.crt")));
+    const primarySnapshot = {
+      caCrt: sha256(readFileSync(join(dir, "ca.crt"))),
+      caKey: sha256(readFileSync(join(dir, "ca.key"))),
+      srvCrt: sha256(readFileSync(join(dir, "server.crt"))),
+      srvKey: sha256(readFileSync(join(dir, "server.key"))),
+      meta: readFileSync(join(dir, "meta.json")),
+    };
+    const assertPrimaryUnchanged = (step) => {
+      assert.equal(sha256(readFileSync(join(dir, "ca.crt"))), primarySnapshot.caCrt, `${step}: ca.crt changed`);
+      assert.equal(sha256(readFileSync(join(dir, "ca.key"))), primarySnapshot.caKey, `${step}: ca.key changed`);
+      assert.equal(sha256(readFileSync(join(dir, "server.crt"))), primarySnapshot.srvCrt, `${step}: server.crt changed`);
+      assert.equal(sha256(readFileSync(join(dir, "server.key"))), primarySnapshot.srvKey, `${step}: server.key changed`);
+      assert.equal(Buffer.compare(readFileSync(join(dir, "meta.json")), primarySnapshot.meta), 0, `${step}: meta.json changed`);
+    };
 
     // A (primary-covered) -> primary.
     assert.equal(auth.getLanTls({ lanIp: LAN_A, primaryTls: primary, invalidate: true }).mode, "primary");
+    assertPrimaryUnchanged("A");
 
     // B -> ca-lan1; two restarts keep identical fingerprint.
     const b1 = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
     assert.equal(b1.mode, "lan");
     const b1Again = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
     assert.equal(b1Again.caFingerprint.full, b1.caFingerprint.full);
+    assertPrimaryUnchanged("A->B(1)");
 
     // B -> A stops serving ca-lan, keeps files on disk.
     const backToA = auth.getLanTls({ lanIp: LAN_A, primaryTls: primary, invalidate: true });
@@ -344,17 +361,19 @@ describe("dual CA (ca-lan) generation, constraints, modes & isolation", () => {
     assert.equal(existsSync(join(dir, "ca-lan.crt")), true);
     assert.equal(existsSync(join(dir, "ca-lan.key")), true);
     assert.equal(existsSync(join(dir, "meta-lan.json")), true);
+    assertPrimaryUnchanged("B->A");
 
     // A -> B (no intervening C) reuses kept ca-lan1.
     const b1Reused = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
     assert.equal(b1Reused.mode, "lan");
     assert.equal(b1Reused.caFingerprint.full, b1.caFingerprint.full);
+    assertPrimaryUnchanged("A->B(reuse)");
 
     // B -> C rotates to ca-lan2; old backup dir cleaned up; primary untouched.
     const c2 = auth.getLanTls({ lanIp: LAN_C, primaryTls: primary, invalidate: true });
     assert.equal(c2.mode, "lan");
     assert.notEqual(c2.caFingerprint.full, b1.caFingerprint.full);
-    assert.equal(sha256(readFileSync(join(dir, "ca.crt"))), primaryCaBefore);
+    assertPrimaryUnchanged("B->C(2)");
     const leftovers = readdirSync(dir).filter((n) => n.startsWith(".lan-backup-") || n.startsWith(".lan-renew-"));
     assert.deepEqual(leftovers, [], "no leftover staging or backup dirs after clean rotation");
 
@@ -363,6 +382,7 @@ describe("dual CA (ca-lan) generation, constraints, modes & isolation", () => {
     assert.equal(b3.mode, "lan");
     assert.notEqual(b3.caFingerprint.full, b1.caFingerprint.full);
     assert.notEqual(b3.caFingerprint.full, c2.caFingerprint.full);
+    assertPrimaryUnchanged("C->B(3)");
 
     // Rewriting meta.json via ensureTls (simulating build-desktop.mjs:34) does not disturb meta-lan.json or ca-lan.
     const metaLanBefore = readFileSync(join(dir, "meta-lan.json"), "utf8");
@@ -542,5 +562,492 @@ describe("dual CA (ca-lan) generation, constraints, modes & isolation", () => {
     assert.equal(api.isAndroidApkPath("/VibeSquad.apk"), true);
     assert.equal(api.isAndroidApkPath("/vibesquad.apk"), true);
     assert.equal(api.isAndroidApkPath("/__vibesquad/android/VibeSquad.apk"), true);
+  });
+
+  test("idea-4091 L1: ca-lan writes use .lan-tmp suffix and are never swept by primary recoverTlsLeftovers", () => {
+    const dir = auth.tlsDir();
+    const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+
+    // Record temp filenames used when ca-lan writes meta-lan.json atomically.
+    const seenTmpSrcs = [];
+    rmSync(join(dir, "server-lan.crt"));
+    auth.getLanTls({
+      lanIp: LAN_B,
+      primaryTls: primary,
+      invalidate: true,
+      renameFn(src, dst) {
+        if (src.endsWith(".restore-tmp") || src.endsWith(".lan-tmp")) seenTmpSrcs.push(src);
+        return renameSync(src, dst);
+      },
+    });
+    assert.ok(seenTmpSrcs.length > 0, "expected atomic meta-lan.json write via temp file");
+    assert.ok(seenTmpSrcs.every((p) => p.endsWith(".lan-tmp")), `expected .lan-tmp only, got ${seenTmpSrcs.join(", ")}`);
+
+    // A live .lan-tmp file must NOT be swept by primary ensureTls/recoverTlsLeftovers.
+    const lanTmpPath = join(dir, "meta-lan.json.lan-tmp");
+    const primaryTmpPath = join(dir, "meta.json.restore-tmp");
+    writeFileSync(lanTmpPath, "{}");
+    writeFileSync(primaryTmpPath, "{}");
+    auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    assert.equal(existsSync(primaryTmpPath), false, "primary recoverTlsLeftovers sweeps .restore-tmp");
+    assert.equal(existsSync(lanTmpPath), true, "primary recoverTlsLeftovers must NOT sweep .lan-tmp");
+
+    // ca-lan recovery sweeps .lan-tmp once live ca-lan set is complete.
+    auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.equal(existsSync(lanTmpPath), false, "ca-lan recovery sweeps .lan-tmp");
+  });
+
+  test("idea-4091 L2: corrupt or missing meta-lan.json rebuilds meta without replacing a valid ca-lan", () => {
+    const dir = auth.tlsDir();
+    const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const b1 = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    const leafBefore = sha256(readFileSync(join(dir, "server-lan.crt")));
+
+    // Corrupt meta-lan.json -> keeps valid ca-lan & leaf, rebuilds meta-lan.json.
+    writeFileSync(join(dir, "meta-lan.json"), "{corrupt-json");
+    const afterCorrupt = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.equal(afterCorrupt.mode, "lan");
+    assert.equal(afterCorrupt.caFingerprint.full, b1.caFingerprint.full, "valid ca-lan must not be replaced");
+    assert.equal(sha256(readFileSync(join(dir, "server-lan.crt"))), leafBefore, "valid leaf must not be replaced");
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, "meta-lan.json"), "utf8")), {
+      ca: { lanIp: LAN_B, v: 1 },
+      leaf: { lanIp: LAN_B },
+    });
+
+    // Missing meta-lan.json -> keeps valid ca-lan, rebuilds meta-lan.json.
+    rmSync(join(dir, "meta-lan.json"));
+    const afterMissing = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.equal(afterMissing.caFingerprint.full, b1.caFingerprint.full);
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, "meta-lan.json"), "utf8")), {
+      ca: { lanIp: LAN_B, v: 1 },
+      leaf: { lanIp: LAN_B },
+    });
+  });
+
+  test("idea-4094 L4: lanCaConstraintsOk rejects on-disk ca-lan.crt missing critical basicConstraints or keyUsage", () => {
+    const dir = auth.tlsDir();
+    const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+
+    const writeDefectiveCa = (extLines) => {
+      const cnf = join(dir, "ca-lan-bad.cnf");
+      writeFileSync(
+        cnf,
+        [
+          "[req]",
+          "distinguished_name = dn",
+          "prompt = no",
+          "[dn]",
+          "CN = VibeSquad LAN CA (deadbeef)",
+          "[v3_bad]",
+          ...extLines,
+          `nameConstraints = critical, permitted;DNS:localhost, permitted;IP:127.0.0.1/255.255.255.255, permitted;IP:${LAN_B}/255.255.255.255`,
+          "",
+        ].join("\n"),
+      );
+      auth.openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", join(dir, "ca-lan.key")]);
+      auth.openssl([
+        "req",
+        "-x509",
+        "-new",
+        "-key",
+        join(dir, "ca-lan.key"),
+        "-sha256",
+        "-days",
+        "365",
+        "-config",
+        cnf,
+        "-extensions",
+        "v3_bad",
+        "-out",
+        join(dir, "ca-lan.crt"),
+      ]);
+      rmSync(cnf, { force: true });
+      writeFileSync(join(dir, "meta-lan.json"), JSON.stringify({ ca: { lanIp: LAN_B, v: 1 }, leaf: { lanIp: LAN_B } }));
+      return sha256(readFileSync(join(dir, "ca-lan.crt")));
+    };
+
+    // Case A: CA:FALSE in basicConstraints (even with valid keyUsage & nameConstraints).
+    const badBcHash = writeDefectiveCa([
+      "basicConstraints = critical, CA:FALSE",
+      "keyUsage = critical, keyCertSign, cRLSign",
+    ]);
+    const fixedA = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.notEqual(sha256(readFileSync(join(dir, "ca-lan.crt"))), badBcHash, "must reject CA:FALSE on disk");
+    assert.equal(fixedA.mode, "lan");
+
+    // Case B: missing keyCertSign in keyUsage (digitalSignature only).
+    const badKuHash = writeDefectiveCa([
+      "basicConstraints = critical, CA:TRUE, pathlen:0",
+      "keyUsage = critical, digitalSignature",
+    ]);
+    const fixedB = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.notEqual(sha256(readFileSync(join(dir, "ca-lan.crt"))), badKuHash, "must reject keyUsage without keyCertSign");
+    assert.equal(fixedB.mode, "lan");
+
+    // Case C: non-critical basicConstraints or missing pathlen:0.
+    const badNonCritHash = writeDefectiveCa([
+      "basicConstraints = CA:TRUE",
+      "keyUsage = critical, keyCertSign, cRLSign",
+    ]);
+    const fixedC = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.notEqual(sha256(readFileSync(join(dir, "ca-lan.crt"))), badNonCritHash, "must reject non-critical basicConstraints without pathlen:0");
+    assert.equal(fixedC.mode, "lan");
+  });
+
+  test("idea-4091 L4: recovers ca-lan from .lan-backup-* / .lan-renew-* after crash mid-swap and sweeps leftovers", () => {
+    const dir = auth.tlsDir();
+    const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const b1 = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+
+    // Simulate crash mid-swap: live ca-lan.key & ca-lan.crt moved into .lan-backup-*, plus stale .lan-renew-* and .lan-tmp.
+    const backupDir = join(dir, ".lan-backup-crash1");
+    const stageDir = join(dir, ".lan-renew-crash1");
+    mkdirSync(backupDir);
+    mkdirSync(stageDir);
+    renameSync(join(dir, "ca-lan.crt"), join(backupDir, "ca-lan.crt"));
+    renameSync(join(dir, "ca-lan.key"), join(backupDir, "ca-lan.key"));
+    writeFileSync(join(stageDir, "partial.tmp"), "incomplete");
+    writeFileSync(join(dir, "ca-lan.crt.lan-tmp"), "stale");
+
+    const recovered = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.equal(recovered.mode, "lan");
+    assert.equal(recovered.caFingerprint.full, b1.caFingerprint.full, "must recover previous ca-lan from .lan-backup-*");
+    assert.equal(existsSync(backupDir), false, ".lan-backup-* must be swept after recovery");
+    assert.equal(existsSync(stageDir), false, ".lan-renew-* must be swept after recovery");
+    assert.equal(existsSync(join(dir, "ca-lan.crt.lan-tmp")), false, "*.lan-tmp must be swept after recovery");
+
+    // Simulate crash during first setup (no live files, no backup, complete .lan-renew-* stage).
+    const stageDir2 = join(dir, ".lan-renew-crash2");
+    mkdirSync(stageDir2);
+    for (const name of ["ca-lan.key", "ca-lan.crt", "server-lan.key", "server-lan.crt", "meta-lan.json"]) {
+      renameSync(join(dir, name), join(stageDir2, name));
+    }
+    const recoveredFromStage = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.equal(recoveredFromStage.caFingerprint.full, b1.caFingerprint.full, "must recover complete ca-lan from .lan-renew-*");
+    assert.equal(existsSync(stageDir2), false, ".lan-renew-* must be swept after stage recovery");
+  });
+
+  test("idea-4094 L5: handleDevices and handlePairStart omit lanCaFingerprint and lanCaMode over relay", async () => {
+    setNetEnv({ meshnetIp: MESH_IP, lanIp: LAN_B });
+    const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const lanTls = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    const primaryFp = auth.caFingerprint();
+
+    const gen = auth.setLanListeningState({ enabled: true, starting: false });
+    assert.equal(auth.recordLanIpListening(MESH_IP, { id: "mesh" }, gen, primary.ca, { mode: "primary", certPem: primary.cert }), true);
+    assert.equal(
+      auth.recordLanIpListening(LAN_B, { id: "lan" }, gen, lanTls.ca, {
+        mode: "lan",
+        certPem: lanTls.cert,
+        caFingerprint: lanTls.caFingerprint,
+      }),
+      true,
+    );
+
+    // Seed a paired owner device so ownerProof(req) succeeds for relayed requests.
+    writeFileSync(
+      join(home, "devices.json"),
+      JSON.stringify({ devices: [{ id: "dev-relay-owner", name: "Owner Phone", role: "owner", tokenHash: "0".repeat(64), pairedAt: new Date().toISOString() }] }),
+    );
+    auth.resetDevicesForTest();
+
+    // Relayed handleDevices must omit lanCaFingerprint and lanCaMode, keeping primary caFingerprint.
+    const relayDevReq = createSyntheticRequest({ method: "GET", path: "/__vibesquad/devices", deviceId: "dev-relay-owner" });
+    const relayDevRes = mockRes();
+    auth.handleDevices(relayDevReq, relayDevRes);
+    assert.equal(relayDevRes.statusCode, 200);
+    const relayDevBody = JSON.parse(relayDevRes.text);
+    assert.deepEqual(relayDevBody.caFingerprint, primaryFp);
+    assert.equal("lanCaFingerprint" in relayDevBody, false, "handleDevices over relay must omit lanCaFingerprint");
+    assert.equal("lanCaMode" in relayDevBody, false, "handleDevices over relay must omit lanCaMode");
+
+    // Relayed handlePairStart must omit lanCaFingerprint and lanCaMode, AND omit the LAN CA fingerprint from
+    // relayed pairing URLs and QRs (both lanPairUrl/lanQrSvg and fallback pairUrl/pairIpUrl/qrSvg/qrSvgIp).
+    const lanFpHex = lanTls.caFingerprint.full.replace(/:/g, "").toLowerCase();
+    const relayPairReq = createSyntheticRequest({ method: "POST", path: "/__vibesquad/pair/start", deviceId: "dev-relay-owner" });
+    const relayPairRes = mockRes();
+    await auth.handlePairStart(relayPairReq, relayPairRes, async () => ({ role: "owner" }));
+    assert.equal(relayPairRes.statusCode, 200);
+    const relayPairBody = JSON.parse(relayPairRes.text);
+    assert.deepEqual(relayPairBody.caFingerprint, primaryFp);
+    assert.equal("lanCaFingerprint" in relayPairBody, false, "handlePairStart over relay must omit lanCaFingerprint");
+    assert.equal("lanCaMode" in relayPairBody, false, "handlePairStart over relay must omit lanCaMode");
+    assert.ok(relayPairBody.lanPairUrl, "relayed handlePairStart still returns lanPairUrl");
+    assert.equal(relayPairBody.lanPairUrl.includes(lanFpHex), false, "relayed lanPairUrl must omit LAN CA fingerprint");
+    assert.equal(relayPairBody.lanPairUrl.includes("fp="), false, "relayed lanPairUrl must not carry fp query param");
+    assert.equal(String(relayPairBody.lanQrSvg ?? "").includes(lanFpHex), false, "relayed lanQrSvg must omit LAN CA fingerprint");
+
+    // Also verify when Meshnet is not listening so pairUrl/pairIpUrl fall back to LAN: still no LAN CA fp over relay.
+    const genLanOnly = auth.setLanListeningState({ enabled: true, starting: false });
+    assert.equal(
+      auth.recordLanIpListening(LAN_B, { id: "lan-only" }, genLanOnly, lanTls.ca, {
+        mode: "lan",
+        certPem: lanTls.cert,
+        caFingerprint: lanTls.caFingerprint,
+      }),
+      true,
+    );
+    const relayLanOnlyReq = createSyntheticRequest({ method: "POST", path: "/__vibesquad/pair/start", deviceId: "dev-relay-owner" });
+    const relayLanOnlyRes = mockRes();
+    await auth.handlePairStart(relayLanOnlyReq, relayLanOnlyRes, async () => ({ role: "owner" }));
+    assert.equal(relayLanOnlyRes.statusCode, 200);
+    const relayLanOnlyBody = JSON.parse(relayLanOnlyRes.text);
+    assert.equal(relayLanOnlyBody.pairUrl.includes(lanFpHex), false, "relayed pairUrl must omit LAN CA fingerprint");
+    assert.equal(relayLanOnlyBody.pairIpUrl.includes(lanFpHex), false, "relayed pairIpUrl must omit LAN CA fingerprint");
+    assert.equal(relayLanOnlyBody.lanPairUrl.includes(lanFpHex), false, "relayed lanPairUrl must omit LAN CA fingerprint");
+    assert.equal(String(relayLanOnlyBody.qrSvg ?? "").includes(lanFpHex), false, "relayed qrSvg must omit LAN CA fingerprint");
+    assert.equal(String(relayLanOnlyBody.lanQrSvg ?? "").includes(lanFpHex), false, "relayed lanQrSvg must omit LAN CA fingerprint");
+
+    // Direct (non-relay) handlePairStart still includes the LAN CA fingerprint in lanPairUrl and top-level fields.
+    const directPairReq = {
+      method: "POST",
+      url: "/__vibesquad/pair/start",
+      headers: { "x-vibesquad-token": auth.getLocalToken(), host: "127.0.0.1:4180" },
+      socket: { remoteAddress: "127.0.0.1", localAddress: "127.0.0.1", localPort: 4180 },
+    };
+    const directPairRes = mockRes();
+    await auth.handlePairStart(directPairReq, directPairRes, async () => ({ role: "owner" }));
+    assert.equal(directPairRes.statusCode, 200);
+    const directPairBody = JSON.parse(directPairRes.text);
+    assert.deepEqual(directPairBody.lanCaFingerprint, lanTls.caFingerprint);
+    assert.equal(directPairBody.lanCaMode, "lan");
+    assert.ok(directPairBody.lanPairUrl.includes(`&fp=${lanFpHex}`), "direct lanPairUrl must include LAN CA fingerprint");
+  });
+
+  test("M1 security: planted symlinks at *.lan-tmp paths cannot redirect metadata or recovery writes onto primary TLS files", () => {
+    if (process.platform === "win32") return;
+    const dir = auth.tlsDir();
+    const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const b1 = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+
+    const primaryMetaBefore = readFileSync(join(dir, "meta.json"));
+    const primaryCaKeyBefore = readFileSync(join(dir, "ca.key"));
+
+    // 1. Plant a symlink at meta-lan.json.lan-tmp pointing to primary meta.json, then trigger meta-lan.json rewrite.
+    const metaTmp = join(dir, "meta-lan.json.lan-tmp");
+    rmSync(metaTmp, { force: true });
+    symlinkSync(join(dir, "meta.json"), metaTmp);
+    rmSync(join(dir, "meta-lan.json"), { force: true });
+
+    const afterMetaRewrite = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.equal(afterMetaRewrite.caFingerprint.full, b1.caFingerprint.full);
+    assert.equal(Buffer.compare(readFileSync(join(dir, "meta.json")), primaryMetaBefore), 0, "primary meta.json must not be overwritten via meta-lan.json.lan-tmp symlink");
+    assert.equal(lstatSync(metaTmp, { throwIfNoEntry: false }), undefined, "meta-lan.json.lan-tmp symlink must be gone");
+
+    // 2. Plant a symlink at ca-lan.crt.lan-tmp pointing to primary ca.key, then trigger backup recovery.
+    const backupDir = join(dir, ".lan-backup-symlink-test");
+    mkdirSync(backupDir);
+    renameSync(join(dir, "ca-lan.crt"), join(backupDir, "ca-lan.crt"));
+    renameSync(join(dir, "ca-lan.key"), join(backupDir, "ca-lan.key"));
+    const certTmp = join(dir, "ca-lan.crt.lan-tmp");
+    rmSync(certTmp, { force: true });
+    symlinkSync(join(dir, "ca.key"), certTmp);
+
+    const afterRecovery = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.equal(afterRecovery.caFingerprint.full, b1.caFingerprint.full);
+    assert.equal(Buffer.compare(readFileSync(join(dir, "ca.key")), primaryCaKeyBefore), 0, "primary ca.key must not be overwritten via ca-lan.crt.lan-tmp symlink");
+    assert.equal(lstatSync(certTmp, { throwIfNoEntry: false }), undefined, "ca-lan.crt.lan-tmp symlink must be gone");
+  });
+
+  test("M2 race-state: recovers staged leaf from .lan-renew-* even when live ca-lan is healthy and openssl signing fails", () => {
+    const dir = auth.tlsDir();
+    const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const b1 = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+
+    // Case 1: Interrupt writeLanLeafFilesStaged mid-swap (after server-lan.key is renamed, before server-lan.crt).
+    // Remove live server-lan.crt so ensureLanTls triggers writeLanLeafFilesStaged, then fail rename on server-lan.crt.
+    rmSync(join(dir, "server-lan.crt"));
+    assert.throws(
+      () =>
+        auth.getLanTls({
+          lanIp: LAN_B,
+          primaryTls: primary,
+          invalidate: true,
+          renameFn: (src, dst) => {
+            if (dst.endsWith("server-lan.crt")) throw new Error("simulated crash before server-lan.crt swap");
+            return renameSync(src, dst);
+          },
+        }),
+      /simulated crash before server-lan\.crt swap/,
+    );
+    const leftoverStages = readdirSync(dir).filter((n) => n.startsWith(".lan-renew-"));
+    assert.equal(leftoverStages.length, 1, "interrupted leaf swap must leave .lan-renew-* stage intact for recovery");
+
+    // Now live ca-lan is healthy, live server-lan.crt is missing, and openssl signing fails.
+    // Recovery MUST complete the staged leaf swap without needing openssl signing.
+    const noSigningOpenssl = (args, opts) => {
+      if (args[0] === "genpkey" || args[0] === "req" || (args[0] === "x509" && args.includes("-req"))) {
+        throw new Error("openssl signing unavailable");
+      }
+      return auth.openssl(args, opts);
+    };
+    const recovered = auth.getLanTls({
+      lanIp: LAN_B,
+      primaryTls: primary,
+      invalidate: true,
+      opensslFn: noSigningOpenssl,
+    });
+    assert.equal(recovered.mode, "lan");
+    assert.equal(recovered.caFingerprint.full, b1.caFingerprint.full, "healthy ca-lan must be kept");
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith(".lan-renew-")).length, 0, ".lan-renew-* must be swept after staged leaf recovery");
+    assert.equal(new X509Certificate(recovered.cert).checkIP(LAN_B), LAN_B);
+  });
+
+  test("idea-4091 L3/L4 + idea-4094 L2: applyLanListeners paths, immediate exposedIps on toggle, and ca-lan build failure fallback", async () => {
+    assert.equal(typeof serveMod.createLanListenerController, "function", "createLanListenerController must be exported");
+    setNetEnv({ meshnetIp: MESH_IP, lanIp: LAN_B });
+    const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+
+    // Fake mux helper that binds synchronously/asynchronously via queueMicrotask to test all listener paths hermetically.
+    const makeFakeMux = ({ failIp = null } = {}) => {
+      const created = [];
+      const createMux = ({ tls }) => {
+        const listeners = new Map();
+        const mux = {
+          tls,
+          closed: false,
+          on(ev, fn) {
+            if (!listeners.has(ev)) listeners.set(ev, []);
+            listeners.get(ev).push(fn);
+          },
+          emit(ev, ...args) {
+            for (const fn of listeners.get(ev) ?? []) fn(...args);
+          },
+          listen(_port, ip, cb) {
+            mux.boundIp = ip;
+            queueMicrotask(() => {
+              if (mux.closed) return;
+              if (ip === failIp) {
+                mux.emit("error", Object.assign(new Error(`listen EADDRINUSE ${ip}`), { code: "EADDRINUSE" }));
+              } else {
+                cb?.();
+              }
+            });
+          },
+          close() {
+            if (mux.closed) return;
+            mux.closed = true;
+            mux.emit("close");
+          },
+        };
+        created.push(mux);
+        return { mux };
+      };
+      return { created, createMux };
+    };
+
+    // 1. Dual-CA happy path + immediate exposedIps on POST /__vibesquad/settings toggle.
+    const fake1 = makeFakeMux();
+    const ctrl1 = serveMod.createLanListenerController({
+      port: 4180,
+      createMuxFn: fake1.createMux,
+      getTlsFn: () => primary,
+      getLanTlsFn: (opts) => auth.getLanTls(opts),
+    });
+    const res1 = await ctrl1.applyLanListeners(true);
+    assert.equal(res1.lanEnabled, true);
+    assert.deepEqual([...res1.exposedIps].sort(), [LAN_B, MESH_IP].sort(), "applyLanListeners must resolve with bound exposedIps immediately");
+    assert.equal(auth.isLanStarting(), false);
+    assert.equal(auth.getBoundListenerInfo(LAN_B)?.mode, "lan");
+    assert.equal(auth.getBoundListenerInfo(MESH_IP)?.mode, "primary");
+
+    // Verify POST /__vibesquad/settings toggle response returns populated exposedIps immediately (not []).
+    const mw = api.createVibesquadMiddleware(home);
+    const settingsReq = Object.assign(Readable.from([Buffer.from(JSON.stringify({ lanEnabled: true }))]), {
+      method: "POST",
+      url: "/__vibesquad/settings",
+      headers: { "x-vibesquad-token": auth.getLocalToken(), "content-type": "application/json", host: "127.0.0.1:4180" },
+      socket: { remoteAddress: "127.0.0.1", localAddress: "127.0.0.1", localPort: 4180 },
+    });
+    const settingsRes = mockRes();
+    await new Promise((ok) => {
+      const origEnd = settingsRes.end.bind(settingsRes);
+      settingsRes.end = (chunk) => {
+        origEnd(chunk);
+        ok();
+      };
+      mw(settingsReq, settingsRes, ok);
+    });
+    assert.equal(settingsRes.statusCode, 200);
+    const settingsBody = JSON.parse(settingsRes.text);
+    assert.equal(settingsBody.activeLanEnabled, true);
+    assert.deepEqual([...settingsBody.exposedIps].sort(), [LAN_B, MESH_IP].sort(), "settings toggle response must include exposedIps immediately");
+
+    // 2. wantLan = false closes muxes and clears exposedIps.
+    const resOff = await ctrl1.applyLanListeners(false);
+    assert.equal(resOff.lanEnabled, false);
+    assert.deepEqual(resOff.exposedIps, []);
+    assert.equal(auth.isLanDisabled(), true);
+
+    // 3. idea-4094 L2: getLanTls failure falls back cleanly to primary listener (plain /ca.crt and APK remain available on LAN).
+    const apkRoot = join(home, "apk-root");
+    const fakeApkBytes = Buffer.from("PK\x03\x04fake-vibesquad-apk-payload-for-fallback-test");
+    mkdirSync(join(apkRoot, "dist-desktop"), { recursive: true });
+    writeFileSync(join(apkRoot, "dist-desktop", "VibeSquad.apk"), fakeApkBytes);
+    let realLanMux = null;
+    const ctrlFallback = serveMod.createLanListenerController({
+      port: 0,
+      createMuxFn: ({ tls, meshnetHost }) => {
+        const built = createMeshnetMux({ port: 0, meshnetHost, tls, rootDir: apkRoot });
+        const origListen = built.mux.listen.bind(built.mux);
+        built.mux.listen = (_p, _ip, cb) => origListen(0, "127.0.0.1", cb);
+        return built;
+      },
+      getTlsFn: () => primary,
+      getLanTlsFn: () => {
+        throw new Error("simulated openssl failure for ca-lan");
+      },
+      netConfigFn: () => ({ port: 4180, meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_B }),
+    });
+    try {
+      const resFb = await ctrlFallback.applyLanListeners(true);
+      assert.ok(resFb.exposedIps.includes(LAN_B), "LAN IP must still be bound on ca-lan fallback");
+      assert.equal(auth.getBoundListenerInfo(LAN_B)?.mode, "primary", "fallback LAN listener must use primary mode");
+      assert.equal(auth.isLanStarting(), false);
+      const fbStatus = auth.getAuthStatus(home);
+      assert.equal(fbStatus.lanCertCovered, false, "fallback primary cert does not cover LAN_B");
+      assert.equal("lanCaFingerprint" in fbStatus, false, "fallback must not advertise lanCaFingerprint");
+
+      // Prove plain HTTP /ca.crt and /VibeSquad.apk are actually served by the fallback LAN mux.
+      realLanMux = auth.getBoundListenerInfo(LAN_B)?.owner;
+      assert.ok(realLanMux, "fallback LAN mux owner should be recorded");
+      const fbPort = realLanMux.address().port;
+      const caResp = await rawHttpGet(fbPort, "/ca.crt", `${LAN_B}:4180`);
+      assert.equal(caResp.status, 200);
+      assert.equal(Buffer.compare(caResp.body, primary.ca), 0, "plain /ca.crt must still serve primary CA on fallback");
+      const apkResp = await rawHttpGet(fbPort, "/VibeSquad.apk", `${LAN_B}:4180`);
+      assert.equal(apkResp.status, 200, "plain /VibeSquad.apk must serve 200 when APK is available on fallback");
+      assert.equal(Buffer.compare(apkResp.body, fakeApkBytes), 0, "plain /VibeSquad.apk must serve the exact APK bytes on fallback");
+    } finally {
+      await ctrlFallback.applyLanListeners(false);
+    }
+
+    // 4. Failed bind on one IP excludes only the failed IP.
+    const fakeErr = makeFakeMux({ failIp: LAN_B });
+    const ctrlErr = serveMod.createLanListenerController({
+      port: 4180,
+      createMuxFn: fakeErr.createMux,
+      getTlsFn: () => primary,
+      getLanTlsFn: (opts) => auth.getLanTls(opts),
+    });
+    const resErr = await ctrlErr.applyLanListeners(true);
+    assert.deepEqual(resErr.exposedIps, [MESH_IP], "failed bind IP must be excluded from exposedIps");
+    assert.equal(auth.isLanStarting(), false);
+    await ctrlErr.applyLanListeners(false);
+
+    // 5. Primary getTls() failure sets TLS refusal and resolves cleanly with [].
+    const ctrlRefused = serveMod.createLanListenerController({
+      port: 4180,
+      createMuxFn: makeFakeMux().createMux,
+      getTlsFn: () => {
+        throw new Error("primary ca.key damaged");
+      },
+    });
+    const resRefused = await ctrlRefused.applyLanListeners(true);
+    assert.deepEqual(resRefused.exposedIps, []);
+    assert.equal(auth.isTlsRefused(), true);
+    assert.equal(auth.isLanStarting(), false);
   });
 });
