@@ -1427,15 +1427,20 @@ test("D2 guard: a rerun within 30 min of a deferral is refused by restartRuntime
     writeResult(10 * 60000, { deferred: { held: 2, heldAgents: ["rn-a", "rn-b"], running: 0, leads: [lead("rn-lead-godot", "godot", ["rn-a"]), lead("rn-lead-ui", "ui", ["rn-b"])], unresolved: [] } });
     let r = await run();
     assert.equal(r.ok, false);
-    assert.ok(r.drainGuardRefused && /refused: the last restart deferred 10 min ago/.test(r.errors[0]) && /godot lead rn-lead-godot \[holds rn-a\]; ui lead rn-lead-ui \[holds rn-b\]/.test(r.errors[0]) && /No timer retries/.test(r.errors[0]), "both leads pending");
+    assert.ok(r.drainGuardRefused, "both leads pending");
+    assert.match(r.errors[0], /refused: the last restart deferred 10 min ago/);
+    assert.match(r.errors[0], /godot lead rn-lead-godot \[held at deferral: rn-a\]; ui lead rn-lead-ui \[held at deferral: rn-b\]/);
+    assert.match(r.errors[0], /The runner is absent, so current background work could not be verified/);
+    assert.doesNotMatch(r.errors[0], /runner still holds|POST \/agents/);
+    assert.match(r.errors[0], /No timer retries/);
     logDrain("rn-lead-godot", 20 * 60000); // before the deferral: does not count
     logDrain("rn-lead-godot", 5 * 60000, "restart-feedback: restart-done"); // not a drain
     logDrain("rn-someone-else", 4 * 60000);
     r = await run();
-    assert.ok(r.drainGuardRefused && /rn-lead-godot \[holds rn-a\]; ui lead rn-lead-ui/.test(r.errors[0]), "a stale drain, another text or another agent never counts");
+    assert.ok(r.drainGuardRefused && /rn-lead-godot \[held at deferral: rn-a\]; ui lead rn-lead-ui/.test(r.errors[0]), "a stale drain, another text or another agent never counts");
     logDrain("rn-lead-godot", 3 * 60000);
     r = await run();
-    assert.ok(r.drainGuardRefused && !/rn-lead-godot/.test(r.errors[0]) && /ui lead rn-lead-ui \[holds rn-b\]/.test(r.errors[0]), "only the still-pending lead is listed");
+    assert.ok(r.drainGuardRefused && !/rn-lead-godot/.test(r.errors[0]) && /ui lead rn-lead-ui \[held at deferral: rn-b\]/.test(r.errors[0]), "only the still-pending lead is listed");
     logDrain("rn-lead-ui", 2 * 60000);
     r = await run();
     assert.equal(r.drainGuardRefused, undefined, "every named lead drained: passes drain guard");
