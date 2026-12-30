@@ -3,3 +3,6 @@ export const REVIEW_REPAIR_GUIDANCE =
 
 export const PARALLEL_DISPATCH_GUIDANCE =
   "Keep at most one active worker or review per unit (branch). Fan out independent work into separate units in parallel.";
+
+export const OWNER_DECISION_GUIDANCE =
+  "Do reversible work the owner discussed or asked for in live chat right away, without a Decide card, a needs-you or an Apply click. Use `vs:decision` and `vs log needs-you` only for forks you hit on your own that the owner hasn't addressed, or for hard gates (secrets, master push, deletes, money and Tier A security independence). Define each needs-you option on one line with one `--alt` per option.";

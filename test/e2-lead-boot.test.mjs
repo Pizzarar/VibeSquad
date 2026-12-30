@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { BRAINSTORM_PACK, EVERYONE_LAYER, LEAD_FALLBACK_PACK, dedupeNotesAgainst, injectedPrefix } from "../server/hooks/agent-duties.ts";
 import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, deriveRole } from "../server/profiles.mjs";
-import { PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
+import { OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
 import { buildSuccessorPrompt, synthesizeHandoffPacket } from "../server/lead-handoff.mjs";
 import { LEAD_BOOT_CLIP_CHARS, LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "../server/exp-lead-boot.mjs";
 
@@ -27,18 +27,18 @@ const leadRequest = (name) => {
 const estTok = (s) => Math.ceil(s.length / 4);
 /** estTok of the "Lead - Claude" request rendered at 3d45b5ba, before E2. */
 const BEFORE_LEAD_EST_TOK = 4172;
-// idea-4382 adds 285 characters of dispatch guidance after deduplication.
-const LEAD_EST_TOK_LIMIT = BEFORE_LEAD_EST_TOK + 72;
+// idea-4382 adds 285 characters for parallel dispatch and 344 for owner decisions after deduplication.
+const LEAD_EST_TOK_LIMIT = BEFORE_LEAD_EST_TOK + 72 + 86;
 
 test("each shared lead rule appears once in the full lead request; distinct obligations survive", () => {
   for (const name of ["Lead - Claude", "Lead - Gemini", "Lead - Codex"]) {
     const req = leadRequest(name);
-    for (const rule of [STAKES_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, JSON_WRITE_RULE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE]) {
+    for (const rule of [STAKES_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, JSON_WRITE_RULE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE, OWNER_DECISION_GUIDANCE]) {
       assert.equal(count(req, rule), 1, `${name}: ${rule.slice(0, 40)}`);
     }
     // Distinct obligations (profiles.mjs LEAD_NOTE_BODY, not in the pack) still there.
     for (const frag of ["Never write source code.", "Never read sweeps, long logs or raw worker output yourself.", "Routing: spawn by role name",
-      "Durable lane state & failover", "Blocked on an owner decision", "Use `vs watch` instead of heartbeats."]) {
+      "Durable lane state & failover", "Log eligible asks", "Use `vs watch` instead of heartbeats."]) {
       assert.equal(count(req, frag), 1, `${name}: ${frag}`);
     }
     // Pack-only obligations too.
