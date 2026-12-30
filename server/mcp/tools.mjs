@@ -299,7 +299,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         ...(kind !== undefined ? { kind } : {}),
         ...(action !== undefined ? { action } : {}),
       };
-      const body = { teamId: (owner && clean(team)) || ctx.identity.team, laneId: (owner && clean(lane)) || ctx.identity.lane, type, text, refs, ...(plan ? { plan } : {}), ...(pass ? { pass: true } : {}), ...structured, ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}), ...(name ? { agent: name } : {}), slot, replaces };
+      const body = { teamId: (owner && clean(team)) || ctx.identity.team, laneId: (owner && clean(lane)) || ctx.identity.lane, type, text, refs, ...(plan ? { plan } : {}), ...(pass ? { pass: true } : {}), ...structured, ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}), ...(name ? { agent: name } : {}), ...(slot !== undefined ? { slot } : {}), replaces };
       const withMeta = (r) => (r?.entry && typeof r.entry === "object" ? { ...r.entry, ...(r.decisionId ? { decisionId: r.decisionId } : {}), ...(r.close ? { close: r.close } : {}), ...(Array.isArray(r.warnings) ? { warnings: r.warnings } : {}) } : r?.entry);
       if (agentCallerOf(ctx)) return withMeta(await postToVsServer(ctx, "/__vibesquad/vs-log", body));
       // R1 H1: the owner's shell must hold the local token; a scrubbed shell (no id, no token) is nobody and writes nothing.
@@ -1205,7 +1205,7 @@ async function reportTool(ctx, args = {}) {
   if (duplicateOf && !DECISION_ID_SHAPE.test(duplicateOf)) throw new Error("duplicateOf must be a decision id (ny-… / nl-…)");
   if (duplicateOf && duplicateOf === closes) throw new Error("duplicateOf must name a different card than closes");
   await verifyCaller(ctx); // X1b: 403 on a bad token before the server is asked; the server re-attributes the entry
-  const entry = await ctx.writeLog({ type, text, refs: args.refs, ...(fields ?? {}), ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}), slot, ...(replaces ? { replaces } : {}) });
+  const entry = await ctx.writeLog({ type, text, refs: args.refs, ...(fields ?? {}), ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}), ...(slot !== undefined ? { slot } : {}), ...(replaces ? { replaces } : {}) });
   const warning = needsYouWarnings(type, text, fields).join("; ");
   const meta = entry && typeof entry === "object" ? { agent: entry.agent, refs: entry.refs, ...(entry.decisionId ? { decisionId: entry.decisionId } : {}), ...(entry.close ? { close: entry.close } : {}) } : {};
   return {
