@@ -303,6 +303,36 @@ function suiteFiles(dir) {
 
 const RUN_TESTS = path.join(root, "scripts", "run-tests.mjs");
 
+test("run-tests.mjs: executes an explicitly named standalone test file", (t) => {
+  const fixture = tmp(t);
+  const fixtureTests = path.join(fixture, "test");
+  mkdirSync(fixtureTests);
+  // Preserve the runner's entry path so its repo root points at the fixtures.
+  for (const dir of ["scripts", "cli", "runner"]) {
+    symlinkSync(path.join(root, dir), path.join(fixture, dir), "junction");
+  }
+  // Link the server imports individually so the default glob cannot reach the real hook tests.
+  mkdirSync(path.join(fixture, "server"));
+  for (const name of ["restart-coord.mjs", "restart-request.mjs"]) {
+    symlinkSync(path.join(root, "server", name), path.join(fixture, "server", name));
+  }
+  symlinkSync(path.join(root, "test", "setup"), path.join(fixtureTests, "setup"), "junction");
+  const standalone = "test/try-pipe-playable-check.test.mjs";
+  writeFileSync(path.join(fixture, standalone), 'import test from "node:test";\ntest("standalone fixture ran", () => {});\n');
+  writeFileSync(path.join(fixtureTests, "default-only.test.mjs"), 'throw new Error("unexpected default suite invocation");\n');
+
+  const r = spawnSync(process.execPath, ["--preserve-symlinks-main", "scripts/run-tests.mjs", standalone], {
+    cwd: fixture,
+    env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: fixture }),
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  assert.ifError(r.error);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /✔ standalone fixture ran/);
+  assert.match(r.stdout, /ℹ tests 1/);
+});
+
 test("run-tests.mjs: a normal run keeps the spec output, writes the last record, and leaves no lock", { timeout: 60000 }, (t) => {
   const dir = tmp(t);
   const { pass, fail } = suiteFiles(dir);
