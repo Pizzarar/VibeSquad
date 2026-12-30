@@ -185,6 +185,149 @@ test("path tree: a fast-forward to an empty commit keeps the reviewed tree and n
   const C = f.commit("empty follow-up");
   assert.deepEqual(f.covers(R, R, ""), { ok: true, path: "same", reason: "" });
   assert.deepEqual(f.covers(R, C, ""), { ok: true, path: "tree", reason: "" });
+  const C2 = f.commit("second empty follow-up");
+  const C3 = f.commit("third empty follow-up");
+  assert.deepEqual(f.covers(R, C2, ""), { ok: true, path: "tree", reason: "" });
+  assert.deepEqual(f.covers(R, C3, ""), { ok: true, path: "tree", reason: "" });
+});
+
+test("idea-2969: path tree rejects intervening commits with different trees (commit+revert, multi-step chain, side-branch merge)", () => {
+  // 1. Commit + revert on top of R: endpoint trees match, but intervening commit differs.
+  {
+    const f = repo();
+    f.git("checkout", "-q", "-b", "unit");
+    f.write("u.txt", "u\n");
+    const R = f.commit("unit");
+    f.git("checkout", "-q", "master");
+    const U = f.git("rev-parse", "HEAD");
+    f.git("checkout", "-q", "unit");
+    f.write("sneaky.txt", "sneaky\n");
+    const X = f.commit("sneaky change");
+    f.git("revert", "--no-edit", X);
+    const C = f.git("rev-parse", "HEAD");
+    assert.equal(f.git("rev-parse", `${R}^{tree}`), f.git("rev-parse", `${C}^{tree}`), "precondition: equal endpoint trees");
+    const withoutUp = f.covers(R, C, "");
+    assert.equal(withoutUp.ok, false);
+    assert.match(withoutUp.reason, /intervening commit trees differ/);
+    const withUp = f.covers(R, C, U);
+    assert.equal(withUp.ok, false);
+    assert.match(withUp.reason, /not an upstream merge/);
+  }
+  // 2. Multi-step chain (3+ commits) with empty commits around an intervening tree change.
+  {
+    const f = repo();
+    f.write("u.txt", "u\n");
+    const R = f.commit("unit");
+    f.commit("empty 1");
+    f.write("temp.txt", "temp\n");
+    const X = f.commit("intervening change");
+    f.commit("empty 2");
+    f.git("revert", "--no-edit", X);
+    const C = f.commit("empty 3");
+    assert.equal(f.git("rev-parse", `${R}^{tree}`), f.git("rev-parse", `${C}^{tree}`), "precondition: equal endpoint trees");
+    const r = f.covers(R, C, "");
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /intervening commit trees differ/);
+  }
+  // 3. Side-branch merge whose intervening commit changed a tree (merged back with equal endpoint tree).
+  {
+    const f = repo();
+    f.git("checkout", "-q", "-b", "unit");
+    f.write("u.txt", "u\n");
+    const R = f.commit("unit");
+    f.git("checkout", "-q", "master");
+    const U = f.git("rev-parse", "HEAD");
+    f.git("checkout", "-q", "-b", "side", R);
+    f.write("evil.txt", "evil\n");
+    f.commit("side add");
+    f.git("rm", "-q", "evil.txt");
+    f.commit("side remove");
+    f.git("checkout", "-q", "unit");
+    const C = f.mergeIn("side", "merge side");
+    assert.equal(f.git("rev-parse", `${R}^{tree}`), f.git("rev-parse", `${C}^{tree}`), "precondition: equal endpoint trees");
+    assert.equal(f.covers(R, C, "").ok, false);
+    const withUp = f.covers(R, C, U);
+    assert.equal(withUp.ok, false);
+    assert.match(withUp.reason, /not an upstream merge/);
+  }
+  // 4. Legitimate upstream merge whose net upstream change is empty (commit+revert on upstream):
+  // path "tree" does not accept intervening non-R trees, so it falls through to "unit-diff" when upstream is verified.
+  {
+    const f = repo();
+    f.git("checkout", "-q", "-b", "unit");
+    f.write("u.txt", "u\n");
+    const R = f.commit("unit");
+    f.git("checkout", "-q", "master");
+    f.write("up.txt", "up\n");
+    const U1 = f.commit("upstream add");
+    f.git("revert", "--no-edit", U1);
+    const U = f.git("rev-parse", "HEAD");
+    f.git("checkout", "-q", "unit");
+    const C = f.mergeIn("master", "Merge origin/master into unit");
+    assert.equal(f.git("rev-parse", `${R}^{tree}`), f.git("rev-parse", `${C}^{tree}`), "precondition: equal endpoint trees");
+    assert.equal(f.covers(R, C, "").ok, false, "without verified upstream, intervening trees fail closed");
+    assert.deepEqual(f.covers(R, C, U), { ok: true, path: "unit-diff", reason: "" });
+  }
+});
+
+test("idea-2969 H1: unit-diff rejects an intermediate merge that introduces an unreviewed change reverted before C or merges a non-upstream branch", () => {
+  // 1. Intermediate evil merge M1 adds an unreviewed file, then M2 (= C) merges U2 and removes it so C's final tree matches.
+  {
+    const f = repo();
+    f.git("checkout", "-q", "-b", "unit");
+    f.write("u.txt", "u\n");
+    const R = f.commit("unit");
+    f.git("checkout", "-q", "master");
+    f.write("up1.txt", "up1\n");
+    const U1 = f.commit("upstream 1");
+    f.git("checkout", "-q", "unit");
+    f.git("merge", "-q", "--no-ff", "--no-commit", U1);
+    f.write("evil.txt", "unreviewed\n");
+    f.git("add", "-A");
+    f.git("commit", "-q", "-m", "Merge origin/master into unit (evil M1)");
+    f.git("checkout", "-q", "master");
+    f.write("up2.txt", "up2\n");
+    const U2 = f.commit("upstream 2");
+    f.git("checkout", "-q", "unit");
+    f.git("merge", "-q", "--no-ff", "--no-commit", U2);
+    f.git("rm", "-q", "evil.txt");
+    f.git("commit", "-q", "-m", "Merge origin/master into unit (clean C)");
+    const C = f.git("rev-parse", "HEAD");
+    // Precondition: final tree C matches a clean replay of B..R onto U2.
+    const B = f.git("merge-base", R, U2);
+    assert.equal(f.git("merge-tree", "--write-tree", "--no-messages", "--merge-base", B, U2, R), f.git("rev-parse", `${C}^{tree}`));
+    const r = f.covers(R, C, U2);
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /intermediate merge .* changed the unit diff|intermediate merge .* tree is not/);
+  }
+  // 2. Intermediate merge of a non-upstream merge commit (2-parent commit not on U), reverted by C.
+  {
+    const f = repo();
+    const B = f.git("rev-parse", "HEAD");
+    f.git("checkout", "-q", "-b", "unit");
+    f.write("u.txt", "u\n");
+    const R = f.commit("unit");
+    f.git("checkout", "-q", "master");
+    f.write("up1.txt", "up1\n");
+    const U1 = f.commit("upstream 1");
+    // Create a 2-parent merge commit S off B+U1 (not an ancestor of U1, not descending from R) with unreviewed content.
+    f.git("checkout", "-q", "-b", "side", B);
+    f.git("merge", "-q", "--no-ff", "--no-commit", U1);
+    f.write("evil.txt", "from side merge\n");
+    f.git("add", "-A");
+    f.git("commit", "-q", "-m", "side merge");
+    const S = f.git("rev-parse", "HEAD");
+    // Merge S into unit and drop evil.txt so C's tree matches clean replay onto U1.
+    f.git("checkout", "-q", "unit");
+    f.git("merge", "-q", "--no-ff", "--no-commit", S);
+    f.git("rm", "-f", "-q", "evil.txt");
+    f.git("commit", "-q", "-m", "Merge side into unit");
+    const C = f.git("rev-parse", "HEAD");
+    assert.equal(f.git("merge-tree", "--write-tree", "--no-messages", "--merge-base", B, U1, R), f.git("rev-parse", `${C}^{tree}`));
+    const r = f.covers(R, C, U1);
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /not an upstream merge/);
+  }
 });
 
 test("tree mismatch with no verified upstream is stale", () => {
