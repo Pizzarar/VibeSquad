@@ -1284,7 +1284,7 @@ const lowerOrNull = (v) => (v == null || String(v).trim() === "" ? null : String
 
 /** C1 H2: a full commit id for `sha`, or null when it cannot be proven (no resolver, resolver error/garbage).
  * Review M2: a 40-hex id is only an abbreviation in a SHA-256 repo, so every id goes through the resolver (rev-parse). */
-function fullCommit(sha, resolve, base = "") {
+function fullCommit(sha, resolve, base = undefined) {
   if (!sha || !HEX_COMMIT_RE.test(sha)) return null;
   if (typeof resolve !== "function") return null;
   let full;
@@ -1332,7 +1332,7 @@ export function classifyVerdict({ text, reviewed, current, resolve } = {}) {
   }
   const curFull = fullCommit(cur.commit, resolve);
   if (!curFull) return out("unchecked", `unchecked: current commit ${cur.commit.slice(0, 12)} does not resolve to a full id`, review);
-  const shaFull = fullCommit(sha, resolve, review.base ?? "");
+  const shaFull = fullCommit(sha, resolve, review.base ?? undefined);
   if (!shaFull) return out("unchecked", `unchecked: verdict commit ${sha.slice(0, 12)} does not resolve to a full id`, review, sha);
   if (shaFull !== curFull) return out("stale", `stale commit: reviewed ${shaFull.slice(0, 12)}, current ${curFull.slice(0, 12)}`, review, shaFull);
   if (!rev.commit) return out("unchecked", "unchecked: no recorded review commit binding", review);
