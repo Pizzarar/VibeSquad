@@ -39,6 +39,7 @@ import {
   familyResetIso,
   familyReviewLines,
   formatReviewWaits,
+  splitReviewWaits,
   parseClaudeCrossLabel,
   parseWriterFamilies,
   resolveWriterFamilies,
@@ -54,7 +55,7 @@ import { GROK_SUB_POOL, isRegionGated, modelRows, OPENCODE_GO_POOL, ROUTE_POOLS 
 import { reviewFamiliesOfRoute } from "../server/review-rule.mjs";
 import { defaultGit, loadRangeWriterFamilies, sameRepoAsRuns } from "../server/review-writer-evidence.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
-import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
+import { ROUTE_OVERRIDE_LABEL, cappedFamilies, reviewRouteAvailability, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
 
 const UNIT = "unit-rw-test";
 const CWD = `/home/u/.vibesquad/worktrees/VibeSquad/${UNIT}`;
@@ -764,22 +765,28 @@ test(
 
 const row = (id, usedPct) => ({ id, status: "ok", usedPct, remainingPct: 100 - usedPct });
 
-test("idea-2936: a capped mid-tier Gemini review takes precedence over a manual-only cheap rung", withEnv(async ({ dir }) => {
-  const pool = "antigravity-cli";
+const geminiPool = "antigravity-cli";
+
+function mechanicalReview(dir) {
   const cheapModel = "gemini-helium-medium";
   const profilesPath = join(dir, "review-wait.json");
   writeFileSync(profilesPath, JSON.stringify({ providers: { modelModes: {
     [cheapModel]: "manual-only",
     "gemini-4-hydrogen-low": "off",
   } } }));
-  const review = (caps) => roleSpawnProfile("Review", {
+  return (caps, opts = {}) => roleSpawnProfile("Review", {
     profilesPath,
     stakes: "mechanical",
     writerFamilies: ["claude", "codex", "grok"],
     caps,
-    advertisedModels: { [pool]: { models: [{ id: cheapModel }, { id: "gemini-4-neon-medium" }] } },
+    advertisedModels: { [geminiPool]: { models: [{ id: cheapModel }, { id: "gemini-4-neon-medium" }] } },
+    ...opts,
   });
-  const { reviewWaits } = review([pool, OPENCODE_GO_POOL]);
+}
+
+test("idea-2936: a capped mid-tier Gemini review takes precedence over a manual-only cheap rung", withEnv(async ({ dir }) => {
+  const review = mechanicalReview(dir);
+  const { reviewWaits } = review([geminiPool, OPENCODE_GO_POOL]);
   assert.ok(reviewWaits);
   const message = formatReviewWaits(reviewWaits);
   assert.match(message, /antigravity-cli capped/);
@@ -787,8 +794,53 @@ test("idea-2936: a capped mid-tier Gemini review takes precedence over a manual-
   assert.doesNotMatch(message, /manual-only|set it active/);
 
   const { profile, route } = review([OPENCODE_GO_POOL]);
-  assert.equal(profile?.provider, pool);
+  assert.equal(profile?.provider, geminiPool);
   assert.equal(route.tier, "mid");
+}));
+
+test("idea-2936: mechanical step-up reports mid-tier reservations", withEnv(async ({ dir }) => {
+  const review = mechanicalReview(dir);
+  for (const blocked of ["reserved", "canary-in-flight"]) {
+    const { reviewWaits: waits } = review([OPENCODE_GO_POOL], {
+      slots: { state: (family) => family === geminiPool ? { blocked } : {} },
+    });
+    assert.deepEqual(waits.reservedOn, [geminiPool]);
+    assert.equal(waits.reservedReasons[geminiPool], blocked);
+  }
+}));
+
+test("idea-2936: active independent mid-tier rung blocks a mechanical same-family pin", withEnv(async ({ dir }) => {
+  const review = mechanicalReview(dir);
+  const pinned = review([OPENCODE_GO_POOL, "codex", GROK_SUB_POOL], {
+    writerFamilies: ["claude"],
+    claudeCross: { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true },
+    override: { provider: "claude", model: "claude-haiku-5-5" },
+  });
+  assert.equal(pinned.profile, null);
+  assert.equal(pinned.reviewWaits.crossReason, `uncapped:${geminiPool}`);
+}));
+
+test("idea-2936: a no-writer mechanical refusal includes the mid-tier cap reset", withEnv(async ({ dir }) => {
+  const review = mechanicalReview(dir);
+  const reset = "2099-12-25T00:00:00.000Z";
+  const { refusal } = review([...CLAUDE_REVIEW_CAPS, "claude", "agy-claude"], {
+    writerFamilies: [],
+    quota: { [geminiPool]: { overQuota: true, reason: `${geminiPool} 5h window 100%`, resetsAt: reset } },
+  });
+  assert.equal(refusal.nextResetAt, reset);
+  assert.ok(refusal.message.includes(`next reset: ${reset}`));
+}));
+
+test("idea-2731: legacy model modes keep disabled review waits structural", withEnv(async ({ dir }) => {
+  for (const mode of ["manual-only", "off"]) {
+    const profilesPath = join(dir, `legacy-${mode}.json`);
+    writeFileSync(profilesPath, JSON.stringify({ providers: { modelModes: { "gpt-6.2-sol": mode } } }));
+    const waits = splitReviewWaits(["codex"], { codex: "Review - Codex is disabled for automatic routing" },
+      reviewRouteAvailability("tierA-security", profilesPath));
+    assert.deepEqual(waits.waitingOn, []);
+    assert.match(waits.structuralReasons.codex, mode === "manual-only" ? /manual-only/ : /no active rung/);
+    assert.doesNotMatch(formatReviewWaits(waits), /cap clears/);
+  }
 }));
 
 test("idea-2731: only a provider switch gives a disabled hint when Sol cannot route", withEnv(async ({ dir }) => {

@@ -308,15 +308,17 @@ export function resolveRoute(input = {}, opts = {}) {
     const upEx = up?.spill?.exclusions;
     if (upEx && route.spill?.exclusions) {
       let merged = null;
+      let nextResetAt = route.spill.nextResetAt;
       for (const [pool, reason] of Object.entries(upEx)) {
         const quota = input.quota?.[pool];
         const quotaBlocked = reason === "hard-capped" || reason === "capped" || (quota?.overQuota && reason === quota.reason);
         if ((isTemporaryExclusion(reason) || quotaBlocked) && route.spill.exclusions[pool] === "inactive-or-role-tier") {
           merged ??= { ...route.spill.exclusions };
           merged[pool] = reason;
+          if (quotaBlocked) nextResetAt ??= up.spill.nextResetAt;
         }
       }
-      if (merged) return { ...route, spill: { ...route.spill, exclusions: merged } };
+      if (merged) return { ...route, spill: { ...route.spill, exclusions: merged, ...(nextResetAt ? { nextResetAt } : {}) } };
     }
     return route;
   }

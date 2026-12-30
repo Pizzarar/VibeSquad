@@ -2261,15 +2261,8 @@ export function splitReviewWaits(families, exclusions = {}, opts = {}) {
   const waitingOn = [], reservedOn = [], structural = [];
   for (const f of enabled) {
     const exclusion = exclusions[f];
-    // A quota exclusion can come from an automatic step-up even if the starting rung is manual-only.
-    const quotaBlocked = exclusion !== undefined && exclusion !== "disabled"
-      && !isTemporaryExclusion(exclusion) && !STRUCTURAL_REVIEW_REASONS.has(exclusion);
-    if (quotaBlocked) {
-      waitingOn.push(f);
-      continue;
-    }
-    // Legacy spill also uses "disabled" for model restrictions. Provider switches were split out first.
-    const reason = opts.unavailable?.has(f) || exclusion === "disabled"
+    // Legacy spill reports model restrictions as "disabled" or a profile-specific message.
+    const reason = opts.unavailable?.has(f) || exclusion === "disabled" || exclusion?.endsWith(" is disabled for automatic routing")
       ? "inactive-or-role-tier"
       : exclusion;
     const manual = opts.manualRungs?.get(f);
