@@ -157,9 +157,9 @@ const ACP_AUTO_COMPACT_TOKENS = LEAD_AUTO_HANDOFF_DEFAULT - 30_000;
 const CODEX_COMPACT_KEY = 'model_auto_compact_token_limit';
 const AGY_COMPACT_ENV = 'AGY_CLI_AUTO_COMPACT_OVERRIDE';
 
-function codexConfigMaySetCompactLimit(file) {
+function codexConfigMaySetCompactLimit(file, readConfig) {
   try {
-    const text = readFileSync(file, 'utf8');
+    const text = readConfig(file, 'utf8');
     // A conservative check across TOML tables, including profiles. Match quoted and escaped keys too.
     const uncommented = text.replace(/^\s*#.*$/gm, '').replace(/\\(?:u00|U000000)([0-7][\da-f])/gi,
       (_, hex) => String.fromCharCode(parseInt(hex, 16)));
@@ -170,7 +170,7 @@ function codexConfigMaySetCompactLimit(file) {
   }
 }
 
-function nativeAutoCompactEnv(provider, cwd, env) {
+function nativeAutoCompactEnv(provider, cwd, env, readCodexConfig) {
   const base = env ?? process.env;
   if (provider === 'antigravity-cli') {
     if (base[AGY_COMPACT_ENV] !== undefined) return env;
@@ -186,15 +186,15 @@ function nativeAutoCompactEnv(provider, cwd, env) {
   const launchDir = path.resolve(cwd || process.cwd());
   const home = base.HOME || base.USERPROFILE || os.homedir();
   const codexHome = path.resolve(launchDir, base.CODEX_HOME || path.join(home, '.codex'));
-  if (codexConfigMaySetCompactLimit(path.join(codexHome, 'config.toml'))) return env;
-  if (process.platform !== 'win32' && codexConfigMaySetCompactLimit('/etc/codex/config.toml')) return env;
+  if (codexConfigMaySetCompactLimit(path.join(codexHome, 'config.toml'), readCodexConfig)) return env;
+  if (process.platform !== 'win32' && codexConfigMaySetCompactLimit('/etc/codex/config.toml', readCodexConfig)) return env;
 
   // A trusted ancestor can provide project config. Also inspect the physical path for symlinked workspaces.
   let physicalDir = launchDir;
   try { physicalDir = realpathSync(launchDir); } catch { /* use the launch path */ }
   for (let dir of new Set([launchDir, physicalDir])) {
     for (;;) {
-      if (codexConfigMaySetCompactLimit(path.join(dir, '.codex', 'config.toml'))) return env;
+      if (codexConfigMaySetCompactLimit(path.join(dir, '.codex', 'config.toml'), readCodexConfig)) return env;
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
@@ -533,7 +533,7 @@ export function stripProviderEnv(provider, env) {
 // roleModes: a readOnlyWorker's per-role modes (default PROVIDERS[id].roleModes); tests pin a readOnlyModes role with it.
 // allowExplicitLead: test override for PROVIDERS[id].allowExplicitLead (default null -> read from registry).
 // platform: tests pin win32, where a readOnlyWorker always runs its strict readOnlyModes mode (no git shim there).
-export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform } = {}) {
+export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform, readCodexConfig = readFileSync } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
   const providerReadOnly = Boolean(PROVIDERS[id]?.readOnlyWorker);
@@ -634,7 +634,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (effort) config.model_reasoning_effort = effort;
         env = { ...baseEnv, [acpResumeConfigEnv]: JSON.stringify(config) };
       }
-      env = nativeAutoCompactEnv(id, cwd, env);
+      env = nativeAutoCompactEnv(id, cwd, env, readCodexConfig);
       // acp-shell-gate-agy-verify: agy types run_command into a PTY terminal, never `$SHELL -c`, so the same checks reach it through
       // its native PreToolUse hook instead: `--add-dir runner/agy-gate` loads that dir's .agents/hooks.json (runner/agy-hook.mjs).
       const spawnArgs = commandHook === 'add-dir' ? agyGateArgs(args, { gate }) : args;

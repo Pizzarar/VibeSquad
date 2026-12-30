@@ -77,7 +77,7 @@ test('every profile provider has a registered adapter (aliases included)', () =>
 test('ACP spawn defaults native auto-compaction and respects provider settings', async (t) => {
   const compactKey = 'model_auto_compact_token_limit';
   const agyKey = 'AGY_CLI_AUTO_COMPACT_OVERRIDE';
-  for (const [label, provider, overrides, files, expected] of [
+  for (const [label, provider, overrides, files, expected, resume] of [
     ['Antigravity default', 'agy', {}, {}, '220000'],
     ['Antigravity environment override', 'antigravity-cli', { [agyKey]: '75%' }, {}, '75%'],
     ['Codex merges the default into bridge config', 'codex', { CODEX_CONFIG: '{"model":"configured"}' }, {}, { model: 'configured', [compactKey]: 220_000 }],
@@ -85,27 +85,37 @@ test('ACP spawn defaults native auto-compaction and respects provider settings',
     ['Codex home config override', 'codex', {}, { 'home/config.toml': `"${compactKey}" = 180000\n` }, {}],
     ['Codex ancestor project override', 'codex', {}, { 'project/.codex/config.toml': `${compactKey} = 180000\n` }, {}],
     ['OpenCode retains its environment', 'opencode', {}, {}, undefined],
+    ['Codex resume default', 'codex', {}, {}, { [compactKey]: 220_000 }, 'saved-session'],
+    ['Antigravity resume default', 'antigravity-cli', {}, {}, '220000', 'saved-session'],
   ]) {
     await t.test(label, async () => {
       const root = tmp();
       const cwd = path.join(root, 'project', 'nested');
       mkdirSync(cwd, { recursive: true });
-      for (const [relative, content] of Object.entries(files)) {
-        const file = path.join(root, relative);
-        mkdirSync(path.dirname(file), { recursive: true });
-        writeFileSync(file, content);
-      }
+      // Restrict config reads to fixtures, including during system and ancestor lookups.
+      const configs = new Map(Object.entries(files).map(([relative, content]) => [path.join(root, relative), content]));
+      const readCodexConfig = (file) => {
+        if (configs.has(file)) return configs.get(file);
+        throw Object.assign(new Error(`No fixture for ${file}`), { code: 'ENOENT' });
+      };
       const spawnImpl = fakeSpawn((m, child) => {
         if (m.method === 'initialize') {
           child.stdin.once('end', () => child.emit('exit', 0, null));
-          child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+          child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
         }
         if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+        if (m.method === 'session/resume') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
       });
       const env = { CODEX_HOME: path.join(root, 'home'), ...overrides };
-      const handle = fakeAdapter(spawnImpl, provider).start({ cwd, env, emit() {}, onExit() {} });
+      const adapter = createAcpAdapter({ spawnImpl, provider, mcp: false, resolved: { file: '/bin/fake', args: [] }, readCodexConfig });
+      const handle = adapter.start({ cwd, env, resume, emit() {}, onExit() {} });
       try {
         await handle.ready;
+        if (resume) {
+          const sessionCalls = spawnImpl.last.written.filter((m) => m.method.startsWith('session/'));
+          assert.deepEqual(sessionCalls.map((m) => m.method), ['session/resume']);
+          assert.equal(sessionCalls[0].params.sessionId, resume);
+        }
         const launched = spawnImpl.calls[0].opts.env;
         assert.deepEqual(provider === 'codex' ? JSON.parse(launched.CODEX_CONFIG ?? '{}') : launched[agyKey], expected);
         assert.deepEqual(env, { CODEX_HOME: path.join(root, 'home'), ...overrides });
