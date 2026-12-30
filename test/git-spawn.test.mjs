@@ -73,6 +73,35 @@ test("gitExecOffLoop is single-flight per repo+args: concurrent identical calls 
   assert.deepEqual(b, c);
 });
 
+test("gitExecOffLoop keeps case-distinct checkouts in separate flights", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-gso-case-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lower = path.join(dir, "repo");
+  const upper = path.join(dir, "Repo");
+  fs.mkdirSync(lower);
+  if (fs.existsSync(upper)) {
+    t.skip("temporary filesystem is case insensitive");
+    return;
+  }
+  fs.mkdirSync(upper);
+  git(lower, "init", "-q", "-b", "lower");
+  git(upper, "init", "-q", "-b", "upper");
+  _resetGitSpawn();
+
+  const args = ["symbolic-ref", "--short", "HEAD"];
+  const results = await Promise.all([
+    gitExecOffLoop(lower, args),
+    gitExecOffLoop(upper, args),
+    gitExecOffLoop(lower, args),
+  ]);
+  assert.deepEqual(results, [
+    { ok: true, out: "lower\n", code: 0 },
+    { ok: true, out: "upper\n", code: 0 },
+    { ok: true, out: "lower\n", code: 0 },
+  ]);
+  assert.equal(gitSpawnStats.dispatches, 2);
+});
+
 test("idea-572: execOffLoop runs any child in the worker: stdout, stderr, exit code, explicit env, never rejects", async () => {
   _resetGitSpawn();
   const script = "process.stdout.write('out:' + (process.env.VS572 ?? 'none')); process.stderr.write('err'); process.exit(Number(process.argv[1] ?? 0))";
