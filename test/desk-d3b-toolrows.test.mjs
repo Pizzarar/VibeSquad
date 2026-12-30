@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
@@ -6,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { diffStats, foldLines, formatDuration, summarizeTools, toolDurationMs, toolKind, TOOL_OUTPUT_FOLD_LINES } from "../src/toolRows.ts";
 import { toolStartsExpanded } from "../src/prefs.ts";
 import { isFailedTool } from "../src/toolRuns.ts";
+import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tc = (name, extra = {}, detail = {}) => ({ type: "tool_call", name, status: "completed", detail, ...extra });
@@ -61,4 +63,49 @@ test("Timeline wires Normal-only rendering with the required test ids", () => {
   for (const id of ["boring-toolgroup-summary", "boring-toolrow", "tl-tool-run", "tl-tool-row", "tl-tool-detail"]) assert.ok(src.includes(`"${id}"`), id);
   assert.match(src, /if \(boring\) \{\s*const kind = toolKind/);
   assert.match(src, /Show all \$\{TOOL_OUTPUT_FOLD_LINES \+ hidden\} lines/);
+});
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+
+test("narrow Timeline tool rows align file-path text and contain its keyboard focus ring", {
+  skip: browserSkipReason({ pw, exe }),
+  timeout: 30_000,
+}, async t => {
+  const row = target => `<div class="tl-tool"><div class="boring-toolrow">
+    <span class="bt-chev">▸</span><span class="bt-glyph">R</span><span class="tool-name">Read</span>
+    <span class="bt-target">${target}</span><span class="bt-diff"></span><span class="bt-dur">100ms</span><span class="bt-status">✓</span>
+  </div></div>`;
+  const file = "src/a-long-directory-name/a-long-file-that-needs-truncation.ts";
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null, serve: null }, async ({ openPage }) => {
+    const { page } = await openPage({ contextOptions: { viewport: { width: 320, height: 640 } } });
+    await page.setContent(`<!doctype html><html data-vibe="boring"><body><main style="margin-inline: 16px">
+      ${row(file)}${row(`<button class="tl-file-link">${file}</button>`)}
+    </main></body></html>`);
+    for (const sheet of ["styles.css", "boring.css"]) {
+      await page.addStyleTag({ path: path.join(root, "src", sheet) });
+    }
+    await page.keyboard.press("Tab");
+    const layout = await page.locator(".tl-file-link").evaluate(button => {
+      const textStart = el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return range.getBoundingClientRect().left;
+      };
+      const css = getComputedStyle(button);
+      const rect = button.getBoundingClientRect();
+      const clip = button.parentElement.getBoundingClientRect();
+      const outlineOutset = parseFloat(css.outlineWidth) + parseFloat(css.outlineOffset);
+      return {
+        alignment: textStart(button) - textStart(document.querySelector(".bt-target")),
+        focused: button.matches(":focus-visible") && css.outlineStyle === "solid" && parseFloat(css.outlineWidth) > 0,
+        ringFits: rect.left - outlineOutset >= clip.left && rect.top - outlineOutset >= clip.top
+          && rect.right + outlineOutset <= clip.right && rect.bottom + outlineOutset <= clip.bottom,
+        height: rect.height,
+      };
+    });
+    assert.equal(layout.alignment, 0, "file path starts flush with the plain target");
+    assert.ok(layout.focused && layout.ringFits, "the entire focus outline fits inside the clipping target");
+    assert.ok(layout.height >= 24, "the path keeps a comfortable tap height");
+  });
 });

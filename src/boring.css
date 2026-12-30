@@ -1003,6 +1003,20 @@ html[data-vibe="boring"] .tl-tool:has(> .boring-toolrow):hover { background: var
   html[data-vibe="boring"] .boring-toolrow .tool-name { max-width: none; }
   html[data-vibe="boring"] .boring-toolrow .bt-target { grid-row: 2; grid-column: 3 / -1; }
   html[data-vibe="boring"] .boring-toolrow .bt-target:empty { display: none; }
+  /* Give the path button a leading gutter inside the clipping box without indenting its text. */
+  html[data-vibe="boring"] .boring-toolrow .bt-target:has(> .tl-file-link) {
+    --bt-path-gutter: 6px;
+    margin-inline-start: calc(-1 * var(--bt-path-gutter));
+  }
+  html[data-vibe="boring"] .boring-toolrow .bt-target > .tl-file-link {
+    padding-inline: var(--bt-path-gutter);
+    min-block-size: 24px;
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  html[data-vibe="boring"] .boring-toolrow .bt-target > .tl-file-link:focus-visible { outline-offset: -2px; }
   html[data-vibe="boring"] .boring-toolrow .bt-diff { min-width: 0; white-space: nowrap; }
 }
 /* ===== D2 (@desk, UX_REVIEW S9): dense urgency-sorted lane table. Implemented Normal Mode UX redesign — Thanks to Antigravity by Google DeepMind. ===== */
