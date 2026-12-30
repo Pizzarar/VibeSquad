@@ -74,14 +74,19 @@ export function compactNotAttempted(res) {
 }
 
 /**
- * K2b: no turn will ever come to compact in (errored / closed / lost / exited). compact-step reports any non-idle status as busy,
- * so without this check the caller would defer every time; the meter of a dead agent does not grow, so the hard cap never fires either.
- * The lead path skips compaction for these and runs its pre-K2 ladder. A deny-list, not an idle/running allow-list: a lead
- * that is queued / starting must still defer (falling through could write the 250k packet and rule out compaction for that crossing).
+ * Closed, lost, and exited leads skip compaction and go straight to handoff at the threshold.
+ * A lead whose last turn errored can take a new turn. Queued and starting leads defer until the runner is ready.
  */
-const DEAD_FOR_COMPACT = new Set(["error", "errored", "closed", "lost", "exited"]);
-export function isDeadForCompact(agent) {
-  return Boolean(agent?.lost || agent?.exited) || DEAD_FOR_COMPACT.has(String(agent?.status ?? "").trim().toLowerCase());
+const DEAD_FOR_COMPACT = new Set(["closed", "lost", "exited"]);
+const compactStatus = (agent) => String(agent?.status ?? "").trim().toLowerCase();
+export function isDeadForCompact(agent, { retryTurnError = false } = {}) {
+  return Boolean(agent?.lost || agent?.exited) || DEAD_FOR_COMPACT.has(compactStatus(agent)) ||
+    (!retryTurnError && hasTurnError(agent));
+}
+
+export function hasTurnError(agent) {
+  const status = compactStatus(agent);
+  return status === "error" || status === "errored";
 }
 
 /** K2b: the agent's meter is the ACP adapter's post-compact estimate (runner-backend usageFields), not a real reading. */

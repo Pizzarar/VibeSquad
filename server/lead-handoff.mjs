@@ -3858,12 +3858,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const retryCoolingDownFor = (cap) =>
       !(Number(labels[COMPACT_STAGE_LABEL]) > 0) && attempt.threshold === cap && attempt.ms > 0 && nowMs() - attempt.ms <= COMPACT_RETRY_COOLDOWN_MS;
 
-    // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
-    // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
+    // At the handoff threshold, give a live lead a compaction turn after a turn error before replacing it.
+    const retryTurnError = used >= autoHandoffTokens;
     // Turn-count lead rotation is retired; leads compact in place at 150k and 250k.
     // idea-3849: all leads (pilot and non-pilot) have no compaction life cap (150k and 250k both compact indefinitely while
     // healthy; crossing hysteresis still guards against repeat-every-turn loops, and failed/still-over/300k/dead/capped still hand off).
-    if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !handoffUnderway() && !isDeadForCompact(lead)) {
+    if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !handoffUnderway() && !isDeadForCompact(lead, { retryTurnError })) {
       const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() });
       if (plan.action === "compact" && retryCoolingDownFor(plan.cap)) {
         // One simple rule: retry only after 10 minutes have passed since the last attempt at this threshold.
@@ -3904,6 +3904,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
             armed: true,
             labels: { ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt },
             hardCap: hardCapTokens,
+            retryTurnError,
           })
           .catch(() => null);
         // Mid-turn or queued (K2a: the runner's status decides): wait for the idle upsert, no stamp, no nudge.

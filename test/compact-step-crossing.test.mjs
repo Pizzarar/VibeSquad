@@ -676,6 +676,29 @@ test("N1: one-chat lead still hands off when compaction fails or does not shrink
   }
 });
 
+for (const status of ["error", "errored"]) {
+  test(`idea-3928: a lead in ${status} compacts in place at 250k`, async (t) => {
+    const { r, w, compactLogs, laneLog } = setupOneChat();
+    t.after(() => w.stop());
+    r.agents.set("rn-oc", { ...lead("rn-oc"), status });
+    await step(r, "rn-oc", AUTO, () => r.created.length > 0 || (compactLogs() > 0 && !compactPending.has("rn-oc")));
+    assert.equal(compacts(r).length, 1);
+    assert.equal(r.created.length, 0);
+    assert.equal(r.agents.get("rn-oc").labels.role, "lead");
+    assert.match(laneLog(), /outcome=ok .*cap=250000/);
+  });
+
+  test(`idea-3928: a lead in ${status} hands off at 250k after a failed compaction`, async (t) => {
+    const { r, w, laneLog } = setupOneChat("fail");
+    t.after(() => w.stop());
+    r.agents.set("rn-oc", { ...lead("rn-oc"), status });
+    await step(r, "rn-oc", AUTO, () => r.created.length === 1);
+    assert.equal(compacts(r).length, 1);
+    assert.match(laneLog(), /outcome=failed .*reason=send/);
+    assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
+  });
+}
+
 test("N1: one-chat lead still hands off on 300k hard cap, dead lead, and capped provider", async () => {
   // 300k hard cap
   {
@@ -686,12 +709,21 @@ test("N1: one-chat lead still hands off on 300k hard cap, dead lead, and capped 
     assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
     w.stop();
   }
-  // Dead lead (errored)
-  {
+  // Closed and lost snapshots need a resumable session to remain eligible for handoff.
+  for (const state of [
+    { status: "closed", resumable: true },
+    { status: "lost", resumable: true },
+    { status: "exited" },
+    { status: "error", lost: true },
+    { status: "errored", exited: true },
+  ]) {
     const { r, w } = setupOneChat("ok");
-    r.agents.set("rn-oc", { ...lead("rn-oc", { [COMPACT_COUNT_LABEL]: "7" }), status: "errored" });
-    await step(r, "rn-oc", AUTO + 10, () => r.created.length === 1);
+    const id = `rn-dead-${state.status}`;
+    const agent = { ...lead(id), ...state, lastUsage: { contextWindowUsedTokens: AUTO } };
+    r.agents.set(id, agent);
+    const result = await w.coordinator.evaluateLead(agent);
     assert.equal(compacts(r).length, 0);
+    assert.equal(result.triggered, true, state.status);
     assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
     w.stop();
   }
