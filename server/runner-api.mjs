@@ -18,11 +18,178 @@ import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
 import { OWNER_RESEND_CONFLICT } from "./input-provenance.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import { annotateOwnerChatForOpenDecisions } from "./decisions.mjs";
+import { createSuiteProgressReader } from "./suite-progress.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
 
 const HEARTBEAT_MS = 15000;
+
+const SUITE_PROGRESS_KEY_RE = /^[wr]_[0-9a-f]{16}$/;
+const SUITE_PROGRESS_PHASES = new Set(["waiting", "acquired", "running", "finished", "stale"]);
+const SUITE_PROGRESS_STALE_REASONS = new Set([
+  "waiter-dead",
+  "waiter-expired",
+  "holder-dead",
+  "holder-stale",
+  "holder-died",
+  "pid-reused",
+]);
+const SUITE_PROGRESS_UNAVAILABLE_REASONS = new Set([
+  "unsafe-lock-dir",
+  "read-error",
+  "lock-unsafe",
+  "result-unsafe",
+  "queue-unsafe",
+  "roster-unavailable",
+  "source-unavailable",
+]);
+const SUITE_PROGRESS_SIGNAL_RE = /^[A-Z0-9_]{1,16}$/;
+
+let defaultSuiteProgressReader = null;
+function sharedSuiteProgressReader() {
+  if (!defaultSuiteProgressReader) defaultSuiteProgressReader = createSuiteProgressReader();
+  return defaultSuiteProgressReader;
+}
+
+const suiteFiniteNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const suiteNonNegInt = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0);
+const suiteCleanLabel = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+const suiteNormLabel = (v) => (typeof v === "string" && v.trim() ? v.trim().toLowerCase() : null);
+
+function projectSuiteResult(r) {
+  if (!r || typeof r !== "object" || Array.isArray(r)) return null;
+  const signal = typeof r.signal === "string" && SUITE_PROGRESS_SIGNAL_RE.test(r.signal) ? r.signal : null;
+  return {
+    tests: suiteFiniteNum(r.tests),
+    pass: suiteFiniteNum(r.pass),
+    fail: suiteFiniteNum(r.fail),
+    failingFileCount: suiteNonNegInt(r.failingFileCount),
+    exitCode: suiteFiniteNum(r.exitCode),
+    signal,
+    incomplete: r.incomplete === true,
+    orphaned: r.orphaned === true,
+    died: r.died === true,
+  };
+}
+
+function unavailableSuiteProgressResponse(observedAt, reason) {
+  const safeReason =
+    typeof reason === "string" && SUITE_PROGRESS_UNAVAILABLE_REASONS.has(reason)
+      ? reason
+      : "source-unavailable";
+  return {
+    available: false,
+    observedAt: suiteFiniteNum(observedAt) ?? Date.now(),
+    unavailableReason: safeReason,
+    queueTotal: 0,
+    items: [],
+  };
+}
+
+/**
+ * Project a read-only suite-progress snapshot onto the owner-only minimal allowlist DTO (idea-4491).
+ * - Opaque reader keys only; never raw PIDs, queue IDs, host paths, filenames, commands, or output.
+ * - Attributes per-job items strictly against the verified roster (including archived agents); unverified/human IDs
+ *   are omitted while global machine `queueTotal` and per-waiter `position`/`total` remain intact.
+ */
+export function projectSuiteProgressSnapshot(snapshot, agents, { team = null, lane = null } = {}) {
+  if (!snapshot || snapshot.available !== true) {
+    return unavailableSuiteProgressResponse(snapshot?.observedAt, snapshot?.unavailableReason);
+  }
+  const rosterById = new Map();
+  if (Array.isArray(agents)) {
+    for (let i = 0; i < agents.length; i++) {
+      const rec = agents[i]?.agent ?? agents[i];
+      if (!rec || typeof rec !== "object") continue;
+      const id = suiteCleanLabel(rec.id);
+      if (id) rosterById.set(id, rec);
+    }
+  }
+  const scopeTeam = suiteNormLabel(team);
+  const scopeLane = suiteNormLabel(lane);
+  const rawItems = Array.isArray(snapshot.items) ? snapshot.items : [];
+  const items = [];
+  for (let i = 0; i < rawItems.length; i++) {
+    const item = rawItems[i];
+    if (!item || typeof item !== "object") continue;
+    if (typeof item.key !== "string" || !SUITE_PROGRESS_KEY_RE.test(item.key)) continue;
+    if (typeof item.phase !== "string" || !SUITE_PROGRESS_PHASES.has(item.phase)) continue;
+    const rawAgentId = suiteCleanLabel(item.agentId);
+    const verified = rawAgentId ? rosterById.get(rawAgentId) ?? null : null;
+    if (!verified) continue;
+    const labels = verified.labels && typeof verified.labels === "object" ? verified.labels : {};
+    const agentTeam = suiteNormLabel(labels.team);
+    const agentLane = suiteNormLabel(labels.lane || labels.lead);
+    if (scopeTeam && agentTeam !== scopeTeam) continue;
+    if (scopeLane && agentLane !== scopeLane) continue;
+    const base = {
+      key: item.key,
+      phase: item.phase,
+      agentId: verified.id,
+      team: agentTeam,
+      lane: agentLane,
+      workId: suiteCleanLabel(labels["vs.work-id"]),
+      archived: Boolean(verified.archivedAt),
+      full: typeof item.full === "boolean" ? item.full : null,
+    };
+    if (item.phase === "waiting") {
+      items.push({
+        ...base,
+        joinedAt: suiteFiniteNum(item.joinedAt),
+        beatAt: suiteFiniteNum(item.beatAt),
+        position: suiteFiniteNum(item.position),
+        total: suiteFiniteNum(item.total),
+      });
+    } else if (item.phase === "acquired") {
+      items.push({
+        ...base,
+        startedAt: suiteFiniteNum(item.startedAt),
+      });
+    } else if (item.phase === "running") {
+      const filesSeenIncomplete = item.filesSeenIncomplete === true;
+      items.push({
+        ...base,
+        startedAt: suiteFiniteNum(item.startedAt),
+        lastEventAt: suiteFiniteNum(item.lastEventAt),
+        filesSeen: filesSeenIncomplete ? null : suiteFiniteNum(item.filesSeen),
+        filesSeenIncomplete,
+      });
+    } else if (item.phase === "finished") {
+      items.push({
+        ...base,
+        startedAt: suiteFiniteNum(item.startedAt),
+        finishedAt: suiteFiniteNum(item.finishedAt),
+        result: projectSuiteResult(item.result),
+      });
+    } else if (item.phase === "stale") {
+      const reason =
+        typeof item.reason === "string" && SUITE_PROGRESS_STALE_REASONS.has(item.reason)
+          ? item.reason
+          : null;
+      const staleItem = { ...base, reason };
+      const joinedAt = suiteFiniteNum(item.joinedAt);
+      const beatAt = suiteFiniteNum(item.beatAt);
+      const startedAt = suiteFiniteNum(item.startedAt);
+      const finishedAt = suiteFiniteNum(item.finishedAt);
+      const result = projectSuiteResult(item.result);
+      if (joinedAt !== null || beatAt !== null) {
+        staleItem.joinedAt = joinedAt;
+        staleItem.beatAt = beatAt;
+      }
+      if (startedAt !== null) staleItem.startedAt = startedAt;
+      if (finishedAt !== null) staleItem.finishedAt = finishedAt;
+      if (result !== null) staleItem.result = result;
+      items.push(staleItem);
+    }
+  }
+  return {
+    available: true,
+    observedAt: suiteFiniteNum(snapshot.observedAt) ?? Date.now(),
+    queueTotal: suiteNonNegInt(snapshot.queueTotal),
+    items,
+  };
+}
 
 export const SLIM_ARCHIVED_LABEL_KEYS = Object.freeze([
   "team", "lane", "lead", "role", "topic", "ord", "job", "squad", "orphan",
@@ -195,7 +362,7 @@ export async function runnerStatus() {
  * An agent caller is forwarded to the runner as that agent ({ id, token }), so the runner's scope rules decide (team, parent,
  * role, protected meta); `owner: true` on input is only ever set for the owner. The body can never name the caller.
  */
-export async function handleRunnerApi(req, res, { readBody, sendJson, backend = sharedRunnerBackend(), status = runnerStatus, caller = callerOf(req), testerTeams = null, rootDir, appendLog, homeDir }) {
+export async function handleRunnerApi(req, res, { readBody, sendJson, backend = sharedRunnerBackend(), status = runnerStatus, caller = callerOf(req), testerTeams = null, rootDir, appendLog, homeDir, suiteProgressReader = null }) {
   // E6a: a bug-tester device never reaches the owner/agent code below (deny-by-default, its own scoped handler).
   if (caller?.kind === "tester") return handleTesterRunnerApi(req, res, { readBody, sendJson, backend, caller, testerTeams });
   const agent = caller?.kind === "agent" ? { id: caller.id, token: caller.token } : null;
@@ -203,6 +370,38 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
   try {
     const parts = (req.url ?? "").split("?")[0].slice(PREFIX.length).split("/").filter(Boolean);
     const url = new URL(req.url, "http://x");
+    if (parts[0] === "suite-progress" && parts.length === 1) {
+      res.setHeader?.("Cache-Control", "no-store");
+      if (caller?.kind !== "owner") return sendJson(res, 403, { error: "owner-only" });
+      if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
+      let snapshot;
+      try {
+        const reader = suiteProgressReader ?? sharedSuiteProgressReader();
+        snapshot = typeof reader === "function" ? await reader() : await reader.read();
+      } catch {
+        return sendJson(res, 503, unavailableSuiteProgressResponse(Date.now(), "read-error"));
+      }
+      if (!snapshot || snapshot.available !== true) {
+        return sendJson(
+          res,
+          503,
+          unavailableSuiteProgressResponse(snapshot?.observedAt, snapshot?.unavailableReason),
+        );
+      }
+      const rawItems = Array.isArray(snapshot.items) ? snapshot.items : [];
+      let agents = [];
+      if (rawItems.some((it) => typeof it?.agentId === "string" && it.agentId.trim())) {
+        try {
+          const listed = await backend.listAgents({ filter: { includeArchived: true } });
+          agents = Array.isArray(listed) ? listed : [];
+        } catch {
+          return sendJson(res, 503, unavailableSuiteProgressResponse(snapshot.observedAt, "roster-unavailable"));
+        }
+      }
+      const team = url.searchParams.get("team");
+      const lane = url.searchParams.get("lane");
+      return sendJson(res, 200, projectSuiteProgressSnapshot(snapshot, agents, { team, lane }));
+    }
     if (parts[0] === "undelivered-owner-inputs" && parts.length === 1) {
       if (caller?.kind !== "owner") return sendJson(res, 403, { error: "owner-only" });
       res.setHeader?.("Cache-Control", "no-store");
