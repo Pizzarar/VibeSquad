@@ -189,12 +189,11 @@ function firstReply(agent, reasons) {
     if (e.type === "error" || e.type === "exit") break;
     if (e.type === "turn_done") {
       if (e.stopReason && !["end_turn", "success", "stop"].includes(e.stopReason)) break;
-      // Usage deduplicates all lines after trimming trailing whitespace.
-      // Distinct PASS lines stay ambiguous and FAIL still takes precedence.
-      const distinct = [...new Set(text.split(/\r?\n/).map(line => line.trimEnd()))];
-      const result = reviewVerdict(distinct.join("\n"));
+      const result = reviewVerdict(text);
       if (!reasons.length && result?.kind !== "code") {
-        const targets = distinct.map(parseVerdictLine).filter(Boolean);
+        // Count distinct target lines only when identifying non-code reviews.
+        const targets = [...new Set(text.split(/\r?\n/).map(line => line.trimEnd()))]
+          .map(parseVerdictLine).filter(Boolean);
         if (targets.length === 1 && (isDocsTarget(targets[0].hash) || result?.kind === "plan")) {
           return { kind: "non-code" };
         }
@@ -208,9 +207,11 @@ function firstReply(agent, reasons) {
 function verdictOf(agent, team, attest, reasons) {
   const tip = agent.labels["vs.review-tip"];
   if (!hash(tip)) return null;
+  const base = agent.labels["vs.review-base"];
   const source = agent.reply;
-  const valid = v => v?.kind === "code" && tip.startsWith(v.sha) &&
-    (!v.base || agent.labels["vs.review-base"]?.startsWith(v.base));
+  const validBase = base == null || base === "" || hash(base);
+  const valid = v => validBase && v?.kind === "code" && tip.startsWith(v.sha) &&
+    (!v.base || base?.startsWith(v.base));
   if (!valid(source)) {
     reasons.push(source ? "stale-verdict" : "missing-verdict");
     return null;
