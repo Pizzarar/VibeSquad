@@ -146,3 +146,18 @@ test("groupStoryBreaks & isRealProblemBreak: keeps every break and groups withou
   assert.deepEqual(groups.map((g) => [g.key, g.items.length]), [["fixable", 1], ["code", 1], ["other", 2]]);
   assert.equal(groups.reduce((n, g) => n + g.items.length, 0), items.length, "never drops any break");
 });
+
+test("groupStoryBreaks: keeps a single group inline through five breaks and opens it above five", () => {
+  const breaks = Array.from({ length: 6 }, (_, i) => ({ id: String(i), check: "#5" }));
+  assert.deepEqual(groupStoryBreaks(breaks.slice(0, 5)).map(g => g.presentation), ["inline"]);
+  assert.deepEqual(groupStoryBreaks(breaks).map(g => g.presentation), ["open"]);
+});
+
+test("groupStoryBreaks: opens only the first available group when several exist", () => {
+  const other = { id: "other", check: "#3" };
+  const code = { id: "code", check: "#5" };
+  const fixable = { id: "fixable", check: "#1", fix: { kind: "fixable" } };
+  const layout = breaks => groupStoryBreaks(breaks).map(g => [g.key, g.presentation]);
+  assert.deepEqual(layout([other, code, fixable]), [["fixable", "open"], ["code", "closed"], ["other", "closed"]]);
+  assert.deepEqual(layout([other, code]), [["code", "open"], ["other", "closed"]]);
+});

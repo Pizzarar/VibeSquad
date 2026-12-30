@@ -36,7 +36,7 @@ import { entityTarget, hasSessionError } from "./storybookMarksLogic";
 import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
 import { noStorybookReason, plainBreak, taskWords } from "./storybookPlain";
 import { BreakFixPanel, BreakFixResultBanner, type ResolvedFixState } from "./StorybookBreakFix";
-import { breakMatchKey, classifyBreakFix, codeBreakReason, groupStoryBreaks, type BreakFixPlan, type BreakLike } from "./storybookBreakFixLogic";
+import { breakMatchKey, classifyBreakFix, codeBreakReason, groupStoryBreaks, type BreakFixPlan, type BreakGroup, type BreakLike } from "./storybookBreakFixLogic";
 import { vsListProjectMedia } from "./vsFiles";
 import { TEAMS, getTeams, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
@@ -1752,6 +1752,7 @@ function FinalMockStorybookMap({
   const portrait = (key: string) => `/ui/shell-v2/mascot-${portraits.get(key) ?? CAST_MASCOT_ROLES[0]}-${lightTheme ? "light" : "dark"}.png`;
   const nodeById = useMemo(() => new Map(map.nodes.map(n => [n.id, n])), [map.nodes]);
   const [openBreakKey, setOpenBreakKey] = useState<string | null>(null);
+  const [breakGroupOpen, setBreakGroupOpen] = useState<Partial<Record<BreakGroup["key"], boolean>>>({});
   const [pendingFix, setPendingFix] = useState<{ projectId: string; questId: string; savedOnQuestId: string; fixKey: string; title: string; committed: string; branch: string; matchKey: string; preSha: string } | null>(null);
   const [resolvedFix, setResolvedFix] = useState<ResolvedFixState | null>(null);
   const [recheckingUndo, setRecheckingUndo] = useState<{ projectId: string; preSha: string } | null>(null);
@@ -1768,6 +1769,7 @@ function FinalMockStorybookMap({
     setPendingFix((cur) => (cur && cur.projectId === projectId ? cur : null));
     setResolvedFix((cur) => (cur && cur.projectId === projectId ? cur : null));
     setRecheckingUndo((cur) => (cur && cur.projectId === projectId ? cur : null));
+    setBreakGroupOpen({});
   }, [projectId]);
   useEffect(() => {
     if (!recheckingUndo) return;
@@ -2238,19 +2240,28 @@ function FinalMockStorybookMap({
               <p className="sb-mock-quiet">No breaks found.</p>
             ) : (
               <div className="sb-mock-breaks" data-testid="sb-mock-breaks">
-                {breakGroups.length === 1 && map.breaks.length <= 5 ? (
+                {breakGroups[0]?.presentation === "inline" && !Object.hasOwn(breakGroupOpen, breakGroups[0].key) ? (
                   breakGroups[0].items.map(renderBreakRow)
                 ) : (
-                  breakGroups.map((g) => (
-                    <details key={g.key} open className="sb-break-group" data-testid={`sb-break-group-${g.key}`}>
-                      <summary className="sb-break-group-summary">
-                        {g.label} <span className="sb-count">{g.items.length}</span>
-                      </summary>
-                      <div className="sb-break-group-list">
-                        {g.items.map(renderBreakRow)}
-                      </div>
-                    </details>
-                  ))
+                  breakGroups.map((g) => {
+                    const isOpen = breakGroupOpen[g.key] ?? (g.presentation === "open");
+                    return (
+                      <details key={g.key} open={isOpen} className="sb-break-group" data-testid={`sb-break-group-${g.key}`}>
+                        <summary
+                          className="sb-break-group-summary"
+                          onClick={(ev) => {
+                            ev.preventDefault();
+                            setBreakGroupOpen((cur) => ({ ...cur, [g.key]: !(cur[g.key] ?? (g.presentation === "open")) }));
+                          }}
+                        >
+                          {g.label} <span className="sb-count">{g.items.length}</span>
+                        </summary>
+                        <div className="sb-break-group-list">
+                          {g.items.map(renderBreakRow)}
+                        </div>
+                      </details>
+                    );
+                  })
                 )}
               </div>
             )}
