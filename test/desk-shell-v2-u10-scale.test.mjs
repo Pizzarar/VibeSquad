@@ -123,14 +123,18 @@ test("100 units keep Home, Decide, Needs you and project badges in agreement", (
   assert.match(withoutError.station, /data-testid="boring-decisions-nav-count"[^>]+data-tone="attention">· 8</);
 });
 
-test("ten warm 100-unit derivation and SSR passes fit a generous 2s budget", (t) => {
+test("ten warm 100-unit derivation and SSR passes fit a 2s CPU budget", (t) => {
   const { views, decisions } = fixture();
   shell(views, decisions);
-  const start = performance.now();
+  // Measure synchronous SSR work without counting time descheduled by parallel suites.
+  const wallStart = performance.now();
+  const cpuStart = process.cpuUsage();
   for (let pass = 0; pass < 10; pass++) shell(views, decisions);
-  const elapsed = performance.now() - start;
-  t.diagnostic(`10 passes: ${elapsed.toFixed(1)} ms`);
-  assert.ok(elapsed < 2000, `100-unit shell exceeded the 2000 ms budget (${elapsed.toFixed(1)} ms)`);
+  const { user, system } = process.cpuUsage(cpuStart);
+  const cpuMs = (user + system) / 1000;
+  const wallMs = performance.now() - wallStart;
+  t.diagnostic(`10 passes: ${cpuMs.toFixed(1)} ms CPU, ${wallMs.toFixed(1)} ms wall`);
+  assert.ok(cpuMs < 2000, `100-unit shell exceeded the 2000 ms CPU budget (${cpuMs.toFixed(1)} ms)`);
 });
 
 const errorAttention = { tone: "error", reason: "Insufficient Balance" };
