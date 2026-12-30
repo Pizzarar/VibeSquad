@@ -312,27 +312,30 @@ export function thinkingLevelsFor(
   const id = typeof normalizeProviderId === "function" ? normalizeProviderId(provider ?? "") : (provider ?? "");
   const metadata = typeof PROVIDERS !== "undefined" ? PROVIDERS[id] : undefined;
   if (metadata?.modelDrift?.thinkingSuffixes) {
-    const suffixRe = /-(minimal|low|medium|high|xhigh|max)$/i;
     const order = ["minimal", "low", "medium", "high", "xhigh", "max"];
-    const base = String(selectedModel ?? "").trim().replace(suffixRe, "");
-    const offeredIds: string[] = [];
-    if (!useFallback && Array.isArray(agent.offered?.models)) {
-      for (const m of agent.offered.models) {
+    const offeredModels = !useFallback && Array.isArray(agent.offered?.models)
+      ? agent.offered.models.filter((m) => {
         const raw = typeof m === "string" ? m : m?.id;
-        if (typeof raw === "string" && raw.trim()) offeredIds.push(raw.trim());
-      }
+        return typeof raw === "string" && raw.trim().length > 0;
+      })
+      : [];
+    const available: ReadonlyArray<string | { id: string; thinkingOptions?: ReadonlyArray<{ id: string }> }> =
+      offeredModels.length
+        ? offeredModels
+        : (Array.isArray(liveModels) ? liveModels.filter((m) => typeof m?.id === "string" && m.id.trim().length > 0) : []);
+    const rawIds: string[] = [];
+    for (const m of available) {
+      const raw = typeof m === "string" ? m : m?.id;
+      if (typeof raw === "string" && raw.trim()) rawIds.push(raw.trim());
     }
-    const rawIds: string[] = offeredIds.length ? offeredIds : [];
-    if (!rawIds.length && Array.isArray(liveModels)) {
-      for (const m of liveModels) {
-        if (typeof m?.id === "string" && m.id.trim()) rawIds.push(m.id.trim());
-      }
-    }
+    const base = String(selectedModel ?? "").trim()
+      ? splitThinkingSuffix(selectedModel, available).base
+      : "";
     const levels = new Set<string>();
     for (const raw of rawIds) {
-      const match = suffixRe.exec(raw);
-      if (!match) continue;
-      if (!base || raw.slice(0, match.index) === base) levels.add(match[1].toLowerCase());
+      const parsed = splitThinkingSuffix(raw, available);
+      if (parsed.effort === null) continue;
+      if (!base || parsed.base === base) levels.add(parsed.effort);
     }
     if (levels.size) {
       return [...levels].sort((a, b) => {
@@ -423,16 +426,19 @@ export function normalizeProviderId(provider: string): string {
 export function buildProviderModelOptions(
   provider: string,
   currentModel?: string | null,
-  liveModels?: Array<{ id: string }>,
-  offeredModels?: ReadonlyArray<string | { id: string }> | null,
+  liveModels?: ReadonlyArray<{ id: string; thinkingOptions?: ReadonlyArray<{ id: string }> }>,
+  offeredModels?: ReadonlyArray<string | { id: string; thinkingOptions?: ReadonlyArray<{ id: string }> }> | null,
 ): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   const providerId = normalizeProviderId(provider);
   const metadata = PROVIDERS[providerId];
   const usesSuffixes = Boolean(metadata?.modelDrift?.thinkingSuffixes);
-  const suffixRe = /-(minimal|low|medium|high|xhigh|max)$/i;
-  const collapse = (val: string) => (usesSuffixes ? val.replace(suffixRe, "") : val);
+  const available: ReadonlyArray<string | { id: string; thinkingOptions?: ReadonlyArray<{ id: string }> }> = [
+    ...(Array.isArray(liveModels) ? liveModels : []),
+    ...(Array.isArray(offeredModels) ? offeredModels : []),
+  ];
+  const collapse = (val: string) => (usesSuffixes ? splitThinkingSuffix(val, available).base : val);
   const routedFamilies = new Set(Object.values<{ runner: string; direct?: string; family: string }>(ROUTE_POOLS)
     .filter(pool => pool.runner === providerId && pool.direct)
     .map(pool => pool.family));

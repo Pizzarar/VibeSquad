@@ -58,7 +58,7 @@ async function loadCapabilityFixture(metadata) {
     loadSource("../src/antigravity.ts"),
     loadSource("../src/projectContext.ts"),
     import(dataModule(`
-import { DEFAULT_TIER_LADDER, PROVIDERS } from ${JSON.stringify(registry)};
+import { DEFAULT_TIER_LADDER, PROVIDERS, splitThinkingSuffix } from ${JSON.stringify(registry)};
 import { coordinatorProviderId } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
 ${drawerFunction("thinkingLevelsFor", "export function nextModeInCycle")}
 ${drawerFunction("normalizeProviderId", "export function buildProviderModelOptions")}
