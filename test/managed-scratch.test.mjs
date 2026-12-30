@@ -33,7 +33,7 @@ import {
   sweepScratch,
 } from "../server/managed-scratch.mjs";
 import { buildPsWrapper, buildScratchPrunePsScript, buildShCommand, parseRemoteArgs, scratchNameOf } from "../cli/remote.mjs";
-import { sweepAllRepos } from "../server/team-worktrees.mjs";
+import { defaultGit, sweepAllRepos } from "../server/team-worktrees.mjs";
 import { createWorktreeAutoSweep, startWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
 
 const git = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 }).trim();
@@ -80,6 +80,66 @@ async function withTmp(fn) {
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+test("idea-4418: patch-id times out even if Git ignores SIGTERM", { skip: process.platform === "win32" }, () =>
+  withTmp((tmp) => {
+    writeFileSync(join(tmp, "git"), "#!/bin/sh\ntrap '' TERM\nexec sleep 3\n", { mode: 0o755 });
+    const started = performance.now();
+    assert.throws(() => defaultGit(["patch-id", "--stable"], tmp, {
+      input: "test patch\n", env: { PATH: `${tmp}:${process.env.PATH}` }, timeoutMs: 250,
+    }), { code: "ETIMEDOUT" });
+    assert.ok(performance.now() - started < 2_500, "Git must exit before its fallback sleep finishes");
+  }));
+
+test("idea-4418: patch-id has a five-second default timeout even with piped input", () => {
+  let timeout;
+  defaultGit(["patch-id", "--stable"], process.cwd(), {
+    input: "test patch\n", platform: "linux",
+    exec: (_file, _args, opts) => {
+      timeout = opts.timeout;
+      return "";
+    },
+  });
+  assert.equal(timeout, 5_000);
+});
+
+test("idea-4418: scratch listing reports a patch-id timeout as unknown and still lists other entries", () =>
+  withTmp((tmp) => {
+    const root = join(tmp, "scratch");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    assert.equal(defaultGit(["patch-id", "--stable"], repo), "", "stdin is closed when no patch is supplied");
+    const branch = "a-squashed";
+    git(["checkout", "-qb", branch], repo);
+    commitIn(repo, "one.txt", "one\n");
+    commitIn(repo, "two.txt", "two\n");
+    git(["checkout", "-q", "master"], repo);
+    commitIn(repo, "upstream.txt", "upstream\n");
+    git(["merge", "-q", "--squash", branch], repo);
+    git(["commit", "-qm", "squash"], repo);
+    unitBranch(repo, join(tmp, "worktrees"), "b-merged");
+    for (const unit of [branch, "b-merged"]) {
+      createLocalScratch({ root, project: "repo", unit, branch: unit, repoRoot: repo });
+    }
+
+    const normal = listLocalScratch({ root }).find((row) => row.unit === branch);
+    assert.equal(normal.mergedBy, "squash-patch");
+    const calls = [];
+    const slowGit = (args, cwd, opts) => {
+      if (args[0] === "patch-id") {
+        calls.push(opts);
+        throw Object.assign(new Error("injected timeout"), { code: "ETIMEDOUT" });
+      }
+      return defaultGit(args, cwd, opts);
+    };
+    const rows = Object.fromEntries(listLocalScratch({ root, git: slowGit }).map((row) => [row.unit, row]));
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].input.includes("diff --git "));
+    assert.ok(calls[0].timeoutMs > 0 && calls[0].timeoutMs <= 5_000);
+    assert.equal(rows[branch].merged, null);
+    assert.equal(rows[branch].mergedNote, "git-timeout");
+    assert.equal(rows["b-merged"].mergedBy, "ancestor");
+  }));
 
 test("resolveManagedScratchRoot: VIBESQUAD_SCRATCH_DIR wins; else a sibling of the worktree sanctuary", () => {
   assert.equal(resolveManagedScratchRoot({ VIBESQUAD_SCRATCH_DIR: "/x/s" }), resolve("/x/s"));

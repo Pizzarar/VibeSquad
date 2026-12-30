@@ -1704,6 +1704,7 @@ export async function sweepRemoteScratchPhase({
 // ── list ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 const SCRATCH_LIST_BUDGET_MS = 30_000;
+const SCRATCH_LIST_ENTRY_GIT_MS = 5_000;
 
 function scratchListBudget(git, clock, deadline) {
   const step = { deadline, timedOut: false };
@@ -1715,12 +1716,30 @@ function scratchListBudget(git, clock, deadline) {
   return {
     git: boundedGit,
     get expired() { return step.timedOut || clock() >= deadline; },
+    forEntry() {
+      const entryDeadline = clock() + SCRATCH_LIST_ENTRY_GIT_MS;
+      // The tighter deadline determines whether a timeout stops this entry or the whole list.
+      return entryDeadline < deadline ? scratchListBudget(git, clock, entryDeadline) : this;
+    },
   };
 }
 
-function setListMergedState(row, budget, lookup) {
-  const state = budget.expired ? null : lookup();
-  Object.assign(row, budget.expired ? { merged: null, mergedNote: "list-timeout" } : state);
+function setListMergedState(row, budget, rec, cache, lookup) {
+  let state = { merged: null, mergedNote: "list-timeout" };
+  if (!budget.expired) {
+    const entry = budget.forEntry();
+    const repoKey = rec.repoRoot ? keyOf(rec.repoRoot) : null;
+    const hadContext = cache.has(repoKey);
+    const result = lookup(entry.git);
+    if (entry.expired || budget.expired) {
+      // An interrupted lookup may have cached an incomplete default branch or worktree list.
+      if (!hadContext) cache.delete(repoKey);
+      if (!budget.expired) state = { merged: null, mergedBy: null, mergedNote: "git-timeout" };
+    } else {
+      state = result;
+    }
+  }
+  Object.assign(row, state);
 }
 
 function listMergedState(rec, git, cache) {
@@ -1764,12 +1783,12 @@ export function listLocalScratch({
     }
     if (rec.error) row.state = "record-unreadable";
     else if (merged && isReviewScratch(rec.unit)) {
-      setListMergedState(row, budget, () => {
-        const state = reviewState(rec, { git: budget.git, cache, creatorCwds, worktreeRoot, fetch: false });
+      setListMergedState(row, budget, rec, cache, (git) => {
+        const state = reviewState(rec, { git, cache, creatorCwds, worktreeRoot, fetch: false });
         return { source: state.source, merged: null, mergedNote: state.reason };
       });
     } else if (merged) {
-      setListMergedState(row, budget, () => listMergedState(rec, budget.git, cache));
+      setListMergedState(row, budget, rec, cache, (git) => listMergedState(rec, git, cache));
     }
     rows.push(row);
   }
@@ -1846,7 +1865,7 @@ export async function listRemoteScratch({
     else if (row.reason) o.state = row.reason;
     if (!rec.error && merged) {
       if (remoteTimedOut) Object.assign(o, { merged: null, mergedNote: "list-timeout" });
-      else setListMergedState(o, budget, () => listMergedState(rec, budget.git, cache));
+      else setListMergedState(o, budget, rec, cache, (git) => listMergedState(rec, git, cache));
     }
     out.push(o);
   }
