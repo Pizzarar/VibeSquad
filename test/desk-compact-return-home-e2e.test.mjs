@@ -5,6 +5,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
+// The harness adds --disable-gpu. These DOM/layout checks also need no software GL fallback.
+const browserArgs = ["--no-sandbox", "--disable-software-rasterizer"];
+
 const generatedAt = new Date().toISOString();
 const since = new Date(Date.parse(generatedAt) - 86_400_000).toISOString();
 const status = { budgetTracked: false, budget: "not tracked yet", stoppedAtBudget: null };
@@ -47,7 +50,7 @@ for (const theme of ["dark", "light"]) for (const [width, height] of sizes) {
         default: return route.fulfill({ status: 404, json: {} });
       }
     };
-    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), args: browserArgs, serve: serveDist }, async ({ openPage, baseUrl }) => {
       const open = async path => (await openPage({
         url: baseUrl + path, routes: null, routeHandlers: [[/\/(api|__vibesquad)\//, api]],
         contextOptions: { viewport: { width, height }, colorScheme: theme },
@@ -114,7 +117,7 @@ test("Restoring a Discovery result beyond the Try cap expands Try and focuses it
       default: return route.fulfill({ status: 404, json: {} });
     }
   };
-  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), args: browserArgs, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const page = (await openPage({
       url: baseUrl + "/", routes: null, routeHandlers: [[/\/(api|__vibesquad)\//, api]],
       contextOptions: { viewport: { width: 1280, height: 720 } },

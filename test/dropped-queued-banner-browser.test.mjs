@@ -89,7 +89,8 @@ async function measureItem(page, itemId) {
   }, itemId);
 }
 
-test("dropped-queued banner classic app 720px: plain copy, side-by-side layout, and dismiss updates count", { skip, timeout: 120_000 }, async (t) => {
+// withBrowserSession bounds the work after slot acquisition, so queueing never consumes the test's work budget.
+test("dropped-queued banner classic app 720px: plain copy, side-by-side layout, and dismiss updates count", { skip }, async (t) => {
   const items = [
     { id: "m1", agentId: "gone-1", text: LONG_MSG, createdAt: 1, droppedAt: 2 },
     { id: "m2", agentId: "gone-2", text: SECOND_MSG, createdAt: 1, droppedAt: 3 },
@@ -103,7 +104,6 @@ test("dropped-queued banner classic app 720px: plain copy, side-by-side layout, 
     });
     const banner = page.getByTestId("dropped-queued-banner");
     await banner.waitFor({ timeout: 8000 });
-    await page.waitForTimeout(100);
 
     const m1 = await measureItem(page, "m1");
     assert.equal(m1.heading, "2 unsent queued messages (chats closed)");
@@ -119,7 +119,7 @@ test("dropped-queued banner classic app 720px: plain copy, side-by-side layout, 
   });
 });
 
-test("dropped-queued banner in narrow desktop Shell V2 notices popover stacks full width", { skip, timeout: 120_000 }, async (t) => {
+test("dropped-queued banner in narrow desktop Shell V2 notices popover stacks full width", { skip }, async (t) => {
   const items = [
     { id: "m1", agentId: "gone-1", text: LONG_MSG, createdAt: 1, droppedAt: 2 },
     { id: "m2", agentId: "gone-2", text: SECOND_MSG, createdAt: 1, droppedAt: 3 },
@@ -135,7 +135,6 @@ test("dropped-queued banner in narrow desktop Shell V2 notices popover stacks fu
     await page.getByTestId("shell-v2-notices-panel").waitFor({ timeout: 8000 });
     const banner = page.getByTestId("dropped-queued-banner");
     await banner.waitFor({ timeout: 8000 });
-    await page.waitForTimeout(100);
 
     const m1 = await measureItem(page, "m1");
     const m2 = await measureItem(page, "m2");
@@ -159,32 +158,32 @@ for (const vp of [
   { width: 390, height: 844, theme: "dark", label: "390-dark", narrow: true },
   { width: 720, height: 600, theme: "light", label: "720-light", narrow: false },
 ]) {
-  test(`dropped-queued banner built CSS at ${vp.label}`, { skip, timeout: 60_000 }, async (t) => {
-    const css = readBuiltCss();
+  test(`dropped-queued banner built CSS at ${vp.label}`, { skip }, async (t) => {
     const items = [{ id: "m1", agentId: "gone-1", text: LONG_MSG, createdAt: 1, droppedAt: 2 }];
-    const browser = await pw.chromium.launch({ executablePath: exe, headless: true });
-    t.after(() => browser.close());
-    const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
-    const page = await context.newPage();
-    await page.setContent(`<!doctype html>
+    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: null, workTimeoutMs: 60_000 }, async ({ openPage }) => {
+      const { page } = await openPage({
+        contextOptions: { viewport: { width: vp.width, height: vp.height } },
+      });
+      const css = readBuiltCss();
+      await page.setContent(`<!doctype html>
       <html data-vibe="fun" data-theme="${vp.theme}">
         <head><meta charset="utf-8"><style>${css}</style></head>
         <body style="margin:0;padding:0;background:var(--bg)">${renderBannerMarkup(items)}</body>
       </html>`);
-    await page.waitForTimeout(50);
 
-    const m = await measureItem(page, "m1");
-    assert.equal(m.heading, "1 unsent queued message (chat closed)");
-    assert.doesNotMatch(m.heading, /roster|agent/i);
-    assert.ok(m.sw <= m.vw, `no horizontal overflow: ${m.sw} > ${m.vw}`);
-    assert.ok(m.copyW > 0 && m.dismissW > 0, "Copy and dismiss buttons remain visible");
-    if (vp.narrow) {
-      assert.ok(m.actionsBottom <= m.textTop + 1, `phone stacks buttons above message text (${m.actionsBottom} <= ${m.textTop})`);
-      assert.ok(m.textW >= m.itemW - 1, `phone text spans full item width (${m.textW} >= ${m.itemW})`);
-    } else {
-      assert.ok(m.textRight <= m.actionsLeft + 1, `desktop keeps message beside buttons (${m.textRight} <= ${m.actionsLeft})`);
-      assert.ok(m.textW >= m.itemW * 0.65, `desktop text keeps majority of width (${m.textW} / ${m.itemW})`);
-    }
+      const m = await measureItem(page, "m1");
+      assert.equal(m.heading, "1 unsent queued message (chat closed)");
+      assert.doesNotMatch(m.heading, /roster|agent/i);
+      assert.ok(m.sw <= m.vw, `no horizontal overflow: ${m.sw} > ${m.vw}`);
+      assert.ok(m.copyW > 0 && m.dismissW > 0, "Copy and dismiss buttons remain visible");
+      if (vp.narrow) {
+        assert.ok(m.actionsBottom <= m.textTop + 1, `phone stacks buttons above message text (${m.actionsBottom} <= ${m.textTop})`);
+        assert.ok(m.textW >= m.itemW - 1, `phone text spans full item width (${m.textW} >= ${m.itemW})`);
+      } else {
+        assert.ok(m.textRight <= m.actionsLeft + 1, `desktop keeps message beside buttons (${m.textRight} <= ${m.actionsLeft})`);
+        assert.ok(m.textW >= m.itemW * 0.65, `desktop text keeps majority of width (${m.textW} / ${m.itemW})`);
+      }
+    });
   });
 }
 
