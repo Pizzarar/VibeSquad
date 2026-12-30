@@ -70,6 +70,29 @@ const REAL_AGY_IDS = REAL_AGY_CLI_OUTPUT
   .filter((line) => line.includes("\t"))
   .map((line) => line.split("\t")[0]);
 
+test("idea-4219: Antigravity preserves literal effort suffixes in catalog model IDs", () => {
+  const catalog = [
+    { id: "custom-model" },
+    { id: "custom-model-low" },
+    { modelId: "custom-model-medium" },
+    { id: "custom-model-high" },
+    { id: "staged-model", thinkingOptions: [{ id: "low" }, { id: "high" }] },
+    { id: "staged-model-high" },
+    ...REAL_AGY_IDS.map(id => ({ id })),
+  ];
+
+  for (const id of ["custom-model-low", "custom-model-medium", "custom-model-high", "custom-model-max", "staged-model-high"]) {
+    assert.deepEqual(splitThinkingSuffix(id, catalog), { base: id, effort: null });
+    assert.equal(resolveSuffixedModelId(id, "medium", catalog), id);
+  }
+  assert.deepEqual(splitThinkingSuffix("custom-model-low"), { base: "custom-model-low", effort: null });
+  assert.equal(resolveSuffixedModelId("custom-model-low", "medium"), "custom-model-low");
+  assert.equal(resolveSuffixedModelId("custom-model", "low", catalog), "custom-model");
+  assert.deepEqual(splitThinkingSuffix("staged-model-low", catalog), { base: "staged-model", effort: "low" });
+  assert.deepEqual(splitThinkingSuffix("gemini-4-neon-low", catalog), { base: "gemini-4-neon", effort: "low" });
+  assert.equal(resolveSuffixedModelId("gemini-4-neon-low", "high", catalog), "gemini-4-neon-high");
+});
+
 test("1. buildCatalog excludes drift-seed watch rows from real agy probe output", async () => {
   clearModelProbeCache();
   try {
