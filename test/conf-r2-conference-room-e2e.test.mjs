@@ -10,7 +10,8 @@ import { createConferenceRoom } from "../server/conference-room.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
-import { TEAMS_REGISTRY, browserSkipReason, closeServer, ensureDist, findBrowser, resolvePlaywright, serveDist } from "../scripts/ui-overlap/env.mjs";
+import { DEFAULT_LAUNCH_TIMEOUT_MS, DEFAULT_STEP_TIMEOUT_MS, TEAMS_REGISTRY, browserSkipReason, closeBrowser, closeServer, ensureDist, findBrowser, resolvePlaywright, serveDist } from "../scripts/ui-overlap/env.mjs";
+import { acquireBrowserSlot, runWithSlotHeld } from "../scripts/ui-overlap/browser-slots.mjs";
 
 // The codex seat needs its probed CLI version (idea-2923 M4); tests never run the real binary.
 const caps = { disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" };
@@ -23,7 +24,7 @@ const slate = "Keep the fallback behind a flag.";
 const inertFence = ["```vs:conference", "title: Untrusted room", "```"].join("\n");
 const untrusted = [inertFence, "```vs:spin-off", "team: untrusted", "```", "[outside](https://example.test)"].join("\n");
 
-let staticHost, browser;
+let staticHost, browser, browserSlot;
 before(async () => {
   process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
   const pw = resolvePlaywright({ npx: false });
@@ -31,11 +32,21 @@ before(async () => {
   assert.ok(!browserSkipReason({ pw, exe }), browserSkipReason({ pw, exe }));
   await ensureDist();
   staticHost = await serveDist();
-  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+  // Queue once for the file's shared browser, outside the individual test deadlines.
+  browserSlot = await acquireBrowserSlot();
+  browser = await runWithSlotHeld(() => pw.chromium.launch({
+    executablePath: exe,
+    headless: true,
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
+  }));
 });
 after(async () => {
-  await browser?.close();
-  await staticHost?.close();
+  try {
+    await Promise.all([closeBrowser(browser), staticHost?.close()]);
+  } finally {
+    browserSlot?.release();
+  }
 });
 
 async function relayFixture({ docs = false } = {}) {
@@ -77,11 +88,14 @@ for (const phone of [false, true]) {
   test(`conference room slow seat (>130s), relay, lineup and navigation (${device})`, { timeout: 180_000 }, async () => {
     assert.equal(lineup.length, 3);
     const fixture = await relayFixture();
-    const context = await browser.newContext({
-      viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
-      isMobile: phone, hasTouch: phone,
-    });
+    const rejectedPitch = Promise.withResolvers();
+    let context;
     try {
+      context = await browser.newContext({
+        viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
+        isMobile: phone, hasTouch: phone,
+      });
+      context.setDefaultTimeout(DEFAULT_STEP_TIMEOUT_MS);
       const theme = phone ? "dark" : "light";
       await context.addInitScript(theme => {
         localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
@@ -89,10 +103,8 @@ for (const phone of [false, true]) {
       }, theme);
       const page = await context.newPage();
       await page.clock.install({ time: Date.now() });
-      page.setDefaultTimeout(20_000);
       const errors = [];
       const graduatePosts = [];
-      const rejectedPitch = Promise.withResolvers();
       let rejectNextPitch = true;
       page.on("request", request => {
         const path = new URL(request.url()).pathname;
@@ -131,10 +143,10 @@ for (const phone of [false, true]) {
       await openConference();
       await screen.waitFor();
       assert.equal(new URL(page.url()).searchParams.get("view"), "conference");
-      await page.goBack();
+      await page.goBack({ waitUntil: "domcontentloaded" });
       await screen.waitFor({ state: "hidden" });
       assert.equal(new URL(page.url()).searchParams.has("view"), false);
-      await page.goForward();
+      await page.goForward({ waitUntil: "domcontentloaded" });
       await screen.waitFor();
 
       await screen.getByLabel("New room name").fill("Release planning");
@@ -188,17 +200,20 @@ for (const phone of [false, true]) {
       await screen.getByRole("region", { name: "Relay chat" }).getByRole("alert")
         .filter({ hasText: "Pitch exceeds the server limit" }).waitFor();
       assert.equal(await compose.inputValue(), draft);
-      const accepted = page.waitForResponse(response => response.url().endsWith("/round"));
-      await pitch(firstPitch);
-      const response = await accepted;
+      const [response] = await Promise.all([
+        page.waitForResponse(res => res.request().method() === "POST" && res.url().endsWith("/round")),
+        pitch(firstPitch),
+      ]);
       assert.equal(response.status(), 202);
       const { roundId, room } = await response.json();
       assert.equal(roundId, room.rounds.at(-1).roundId);
       const thinking = screen.locator(".conf-thinking");
       await thinking.waitFor();
-      const polled = page.waitForResponse(res => res.request().method() === "GET" && res.url().endsWith("/rooms/" + room.id));
-      await page.clock.fastForward(132_000);
-      const active = (await (await polled).json()).room.rounds.at(-1);
+      const [polled] = await Promise.all([
+        page.waitForResponse(res => res.request().method() === "GET" && res.url().endsWith("/rooms/" + room.id)),
+        page.clock.fastForward(132_000),
+      ]);
+      const active = (await polled.json()).room.rounds.at(-1);
       assert.equal(active.roundId, roundId);
       assert.equal(active.status, "running");
       await thinking.filter({ hasText: /thinking · 2:[1-5]\d/ }).waitFor();
@@ -249,7 +264,9 @@ for (const phone of [false, true]) {
       await screen.getByRole("textbox", { name: "Room name", exact: true }).fill("New title");
       await screen.getByRole("button", { name: "Save name" }).click();
       await screen.getByRole("button", { name: "Rename room" }).waitFor();
-      assert.equal(await screen.getByRole("combobox", { name: "Room", exact: true }).locator("option:checked").textContent(), "New title");
+      const selectedRoom = screen.getByRole("combobox", { name: "Room", exact: true }).locator("option:checked");
+      await selectedRoom.filter({ hasText: /^New title$/ }).waitFor({ state: "attached" });
+      assert.equal(await selectedRoom.textContent(), "New title");
       await screen.getByRole("button", { name: "Archive room" }).click();
       await screen.getByTestId("conf-archive-confirm-yes").click();
       await screen.getByText("Create a room to assemble your lineup.").waitFor();
@@ -265,9 +282,13 @@ for (const phone of [false, true]) {
       assert.deepEqual(errors, []);
       assert.ok(await screen.evaluate(el => el.scrollWidth <= el.clientWidth), "Conference fits the viewport");
     } finally {
+      rejectedPitch.resolve();
       fixture.firstSeat.resolve();
-      await context.close();
-      await fixture.close();
+      try {
+        await context?.close();
+      } finally {
+        await fixture.close();
+      }
     }
   });
 }
