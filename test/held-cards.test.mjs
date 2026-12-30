@@ -92,6 +92,43 @@ test("an accepted card, or one updated after the needs-you, is never suppressed;
   assert.equal(later.length, 3);
 });
 
+test("idle-kick: an accepted card waits for newer, explicitly linked evidence", async () => {
+  const waitAt = "2026-12-30T15:19:00.000Z";
+  const h = home([
+    card("idea-4337", { status: "accepted", evidenceWaitAt: waitAt }),
+    card("idea-43370", { status: "accepted" }),
+  ], [
+    { ts: waitAt, type: "decision", text: "Keep idea-4337 open pending a qualifying Review pair" },
+    { ts: waitAt, type: "done", refs: ["evidence:idea-4337"] },
+    { ts: "2026-12-30T15:20:00.000Z", type: "done", refs: ["evidence:idea-43370", "idea-4337"] },
+  ]);
+  const options = { teamId: "vs", laneId: "bug", rootDir: h, baseHome: h, nowMs: Date.parse("2027-01-30T00:00:00Z") };
+  assert.deepEqual(await laneOpenWork(options), ["idea-43370 idea-43370"]);
+
+  fs.appendFileSync(path.join(h, "logs", "vs--bug.jsonl"), JSON.stringify({
+    ts: "2026-12-30T15:21:00.000Z", type: "done", refs: ["evidence:idea-4337"],
+  }) + "\n");
+  // Evidence stays actionable after later traffic pushes it out of the regular idle log tail.
+  fs.appendFileSync(path.join(h, "logs", "vs--bug.jsonl"),
+    (JSON.stringify({ ts: "2026-12-30T15:22:00.000Z", type: "metric", text: "x".repeat(200) }) + "\n").repeat(1200));
+  assert.deepEqual(await laneOpenWork(options), ["idea-4337 idea-4337", "idea-43370 idea-43370"]);
+});
+
+test("accepted inbox cards can start, retain and explicitly clear an evidence wait", async () => {
+  const h = home([card("idea-1", { status: "accepted" }), card("idea-2")]);
+  const update = (cardId, patch) => triageInboxCards({ action: "update", cardId, patch, baseHome: h }).card;
+  const options = { teamId: "vs", laneId: "bug", rootDir: h, baseHome: h };
+  assert.throws(() => update("idea-2", { waitForEvidence: true }), /requires an accepted inbox card/);
+  const waiting = update("idea-1", { waitForEvidence: true });
+  assert.equal(waiting.status, "accepted");
+  assert.ok(Number.isFinite(Date.parse(waiting.evidenceWaitAt)));
+  assert.equal(update("idea-1", { waitForEvidence: true }).evidenceWaitAt, waiting.evidenceWaitAt);
+  assert.equal(update("idea-1", { title: "Updated" }).evidenceWaitAt, waiting.evidenceWaitAt);
+  assert.deepEqual(await laneOpenWork(options), ["idea-2 idea-2"]);
+  assert.equal(update("idea-1", { status: "accepted" }).evidenceWaitAt, undefined);
+  assert.deepEqual(await laneOpenWork(options), ["idea-1 Updated", "idea-2 idea-2"]);
+});
+
 test("archiving a parked card clears the held marker; list never shows an archived card as held", () => {
   const h = home([card("a", { parkedAt: "2026-11-21T00:00:00.000Z" })]);
   triageInboxCards({ action: "archive", cardId: "a", baseHome: h });

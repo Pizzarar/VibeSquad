@@ -1040,6 +1040,9 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
       if (patch.ownerPrinciple !== undefined && patch.ownerPrinciple !== null && typeof patch.ownerPrinciple !== "boolean") {
         throw Object.assign(new Error("ownerPrinciple must be a boolean"), { status: 400 });
       }
+      if (patch.waitForEvidence !== undefined && (patch.waitForEvidence !== true || card.status !== "accepted" || patch.status != null)) {
+        throw new Error("waitForEvidence requires an accepted inbox card and preserves its status");
+      }
       const nowMs = Date.parse(now);
       const parsedUntil = patch.parkUntil !== undefined && patch.parkUntil !== null
         ? parseParkUntil(patch.parkUntil, nowMs)
@@ -1113,6 +1116,8 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
         }
       }
       card.updatedAt = now;
+      if (patch.waitForEvidence === true) card.evidenceWaitAt ??= now;
+      else if (patch.status != null) delete card.evidenceWaitAt;
       if (patch.ownerPrinciple === true) card.ownerPrinciple = true;
       else if (patch.ownerPrinciple === false) delete card.ownerPrinciple;
       // idea-481: an explicit park (triage --park / --set-status parked) is distinguishable from a new card's
@@ -1150,6 +1155,7 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
         cards[idx].status = "archived";
         delete cards[idx].parkedAt;
         delete cards[idx].parkUntil;
+        delete cards[idx].evidenceWaitAt;
         if (typeof body.summaryNote === "string" && body.summaryNote.trim()) {
           cards[idx].summaryNote = body.summaryNote.trim();
         }

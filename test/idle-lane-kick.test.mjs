@@ -388,6 +388,33 @@ test("open work and registry reads are cached across ticks within the TTL", asyn
   assert.equal(calls, 1);
 });
 
+test("idle dispatch rechecks a newly held cached card and kicks it after evidence arrives", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  const startAt = Date.parse("2026-12-30T15:19:00Z");
+  const s = setup({ startAt, deps: { baseHome: home, rootDir: home, openWork: undefined } });
+  const inbox = path.join(home, "inbox.json");
+  const card = { id: "idea-4337", title: "Review pair", teamId: "vs", laneId: "bug", status: "accepted" };
+  fs.writeFileSync(inbox, JSON.stringify([card]));
+  await s.kick.tick();
+  s.advance(10 * MIN);
+  assert.equal((await s.kick.tick())[0].action, "kick");
+
+  s.agents[0].status = "running";
+  await s.kick.tick();
+  s.agents[0].status = "idle";
+  await s.kick.tick();
+  fs.writeFileSync(inbox, JSON.stringify([{ ...card, evidenceWaitAt: new Date(startAt + 11 * MIN).toISOString() }]));
+  s.advance(10 * MIN);
+  assert.deepEqual(await s.kick.tick(), []);
+
+  fs.mkdirSync(path.join(home, "logs"));
+  fs.writeFileSync(path.join(home, "logs", "vs--bug.jsonl"), JSON.stringify({
+    ts: new Date(startAt + 21 * MIN).toISOString(), type: "done", refs: ["evidence:idea-4337"],
+  }) + "\n");
+  s.advance(10 * MIN);
+  assert.deepEqual(await s.kick.tick(), [{ lane: "bug", action: "kick", item: "idea-4337 Review pair" }]);
+});
+
 for (const { name, refs, answered, other, unscoped, unit, expected } of [
   { name: "scoped question leaves independent work eligible", refs: ["idea-1"], other: true, expected: "idea-2 Independent work" },
   { name: "unscoped question holds the lane", other: true },

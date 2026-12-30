@@ -31,6 +31,7 @@ import { appendVsLogEntry } from "./brainstorm.mjs";
 import { clearWorkStopped, setWorkStopped } from "./work-stopped.mjs";
 import { quietHoursRefusal } from "./quiet-hours.mjs";
 import { logItemId } from "./decisions.mjs";
+import { linesFromEnd } from "./log-tail.mjs";
 
 // C2 (PLAN_CRUNCH_MODE): re-exported for read-only reuse by crunch-toggle.mjs (liveness / role / busy predicates).
 export { effectiveAgentRole, isLiveAgent };
@@ -341,6 +342,29 @@ async function readLaneInbox(baseHome) {
 
 const inboxCardOpen = (c) => !parkedByTriage(c) && (!c.status || c.status === "parked" || c.status === "accepted");
 
+async function cardsWaitingForEvidence(file, cards, nowMs) {
+  const waiting = new Map(cards.filter((c) => c.status === "accepted" && c.evidenceWaitAt)
+    .map((c) => [`evidence:${c.id}`.toLowerCase(), Date.parse(c.evidenceWaitAt)]));
+  if (!waiting.size) return waiting;
+  try {
+    // A wait can outlive the regular log tail. Read once for the lane, and stop when all waits have evidence.
+    for await (const line of linesFromEnd(file)) {
+      if (!/evidence:idea-/i.test(line)) continue;
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      if (entry?.type !== "done" || !Array.isArray(entry.refs)) continue;
+      const ts = Date.parse(entry.ts);
+      if (ts > nowMs) continue;
+      for (const ref of entry.refs) {
+        const key = String(ref).toLowerCase();
+        if (ts > waiting.get(key)) waiting.delete(key);
+      }
+      if (!waiting.size) break;
+    }
+  } catch { /* Missing or unreadable evidence cannot release a wait. */ }
+  return waiting;
+}
+
 export async function laneOpenWork(options) {
   const items = await laneOpenWorkItems(options);
   return items.map(({ text }) => text);
@@ -358,22 +382,29 @@ async function laneOpenWorkItems({
   const root = briefRootFor(teamId, laneId, rootDir);
   const items = squadInboxOnly ? [] : await openTaskItems(join(root, "docs", "lanes", laneId, "TASKS.json"), onBlockedUnit, onAwaitLand);
   if (unitsOnly) return items;
-  const cards = await inbox();
+  const sameId = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
+  const cards = (await inbox()).filter((c) => {
+    if (!sameId(c.teamId, teamId)) return false;
+    const unassigned = !c.laneId || c.laneId === UNASSIGNED_LANE;
+    return unassignedOnly ? unassigned : sameId(c.laneId, laneId) || (squadInboxOnly && unassigned);
+  });
+  const logPath = join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`);
+  const waiting = await cardsWaitingForEvidence(logPath, cards, nowMs);
   // One lazy, shared read of the lane log tail (needs-you holds + planIsComplete); skipped when nothing needs it.
   let logP;
-  const logText = () => (logP ??= tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`)));
+  const logText = () => (logP ??= tailText(logPath));
   let held = null, blocked = null;
   let spotCheckCapped;
-  const sameId = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
   for (const c of cards) {
     // idea-481: an explicitly parked card (triage --park stamps parkedAt) waits for triage; and any non-parked
     // status except "accepted" (archived/handed-off/rejected) is not open lane work. A plain new card (status
     // "parked", no marker) and an accepted card still count.
-    if (!sameId(c.teamId, teamId)) continue;
-    const unassigned = !c.laneId || c.laneId === UNASSIGNED_LANE;
-    if (unassignedOnly ? !unassigned : !sameId(c.laneId, laneId) && !(squadInboxOnly && unassigned)) continue;
     if (!inboxCardOpen(c)) {
       if (parkedByTriage(c)) onHeldCard(c);
+      continue;
+    }
+    if (waiting.has(`evidence:${c.id}`.toLowerCase())) {
+      onHeldCard(c, { resetEpisode: true });
       continue;
     }
     // idea-2236: an auto-filed Gemini spot-check (source claude-cross) is not work while the gemini family is capped
@@ -404,6 +435,7 @@ async function laneOpenWorkItems({
     items.push({
       text: `${c.id} ${String(c.title ?? c.text ?? "").slice(0, 80)}`.trim(),
       inboxCardId: c.id,
+      evidenceWaitAt: c.evidenceWaitAt,
     });
   }
   if (squadInboxOnly) return items;
@@ -573,7 +605,8 @@ export function createIdleLaneKick({
     return units.filter((i) => checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick", kickItem: i.unit, ...storage, state: readTickState() }).allowed);
   }
 
-  const workKey = (i) => i.unit ? `unit:${idOf(i)}` : i.inboxCardId ? `card:${i.inboxCardId}` : i.text;
+  const cardWorkKey = (id, evidenceWaitAt) => `card:${id}:${evidenceWaitAt ?? ""}`;
+  const workKey = (i) => i.unit ? `unit:${idOf(i)}` : i.inboxCardId ? cardWorkKey(i.inboxCardId, i.evidenceWaitAt) : i.text;
 
   function resetEpisode(k) {
     episode.delete(k);
@@ -584,9 +617,13 @@ export function createIdleLaneKick({
     const previous = workCache.get(k)?.items;
     const held = new Set();
     let awaitLand;
-    const items = await openWork(teamId, laneId, { ...opts, onAwaitLand: (ids) => { awaitLand = ids; }, onHeldCard: (card) => {
-      if (!parkedByTriage(card)) held.add(`card:${card.id}`);
-    } });
+    const items = await openWork(teamId, laneId, {
+      ...opts,
+      onAwaitLand: (ids) => { awaitLand = ids; },
+      onHeldCard: (card, { resetEpisode } = {}) => {
+        if (!resetEpisode && !parkedByTriage(card)) held.add(cardWorkKey(card.id, card.evidenceWaitAt));
+      },
+    });
     const wc = { at: t0, items, awaitLand };
     if (awaitLandNudged.has(k) && awaitLandNudged.get(k) !== awaitLand) {
       awaitLandNudged.delete(k);
@@ -1058,7 +1095,8 @@ export function createIdleLaneKick({
           : undefined;
         const cardInScope = !awaitLand || (card && sameId(card.teamId, lane.teamId) &&
           (candidate.sourceLane ? !card.laneId || card.laneId === UNASSIGNED_LANE : sameId(card.laneId, lane.laneId)));
-        if (candidate.inboxCardId && (!card || !inboxCardOpen(card) || !cardInScope)) {
+        if (candidate.inboxCardId && (!card || !inboxCardOpen(card) || !cardInScope ||
+          (card.evidenceWaitAt && card.evidenceWaitAt !== candidate.evidenceWaitAt))) {
           await refreshWork(k, lane.teamId, lane.laneId, t0, {});
           break;
         }

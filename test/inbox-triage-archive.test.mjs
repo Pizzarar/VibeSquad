@@ -60,6 +60,21 @@ test("CLI parses --archive <ids...> (owner, no agent id) and --park", (t) => {
   assert.equal(statuses().a, "parked");
 });
 
+test("CLI --wait-for-evidence holds an accepted card through the triage path", (t) => {
+  const { home, run } = setup(t);
+  const before = run(["--wait-for-evidence", "a"]);
+  assert.notEqual(before.status, 0);
+  assert.match(before.stderr, /requires an accepted inbox card/);
+  const accepted = run(["--accept", "a"]);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const held = run(["--wait-for-evidence", "a"]);
+  assert.equal(held.status, 0, held.stderr);
+  assert.match(held.stdout, /waiting for evidence on a/);
+  const stored = readInboxCards(home).find((c) => c.id === "a");
+  assert.equal(stored.status, "accepted");
+  assert.ok(Number.isFinite(Date.parse(stored.evidenceWaitAt)));
+});
+
 test("X1d guard: an agent id without a token (worker or lead record on disk, or no record at all) is a 403 on EVERY mutating triage action, before any card is looked at; nothing is written", (t) => {
   const { run, statuses, agent } = setup(t);
   const all = [
@@ -67,6 +82,7 @@ test("X1d guard: an agent id without a token (worker or lead record on disk, or 
     ["--park", "a"],
     ["--set-status", "a", "--status", "archived"],
     ["--accept", "a"],
+    ["--wait-for-evidence", "a"],
     ["--reject", "a"],
     ["--merge", "a", "b"],
     ["--bounce", "a", "--lane", "other-lane"],

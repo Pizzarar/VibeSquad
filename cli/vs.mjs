@@ -332,6 +332,7 @@ export function parseArgs(argv) {
     "delete",
     "archive",
     "park",
+    "waitForEvidence",
     "accept",
     "ownerGo",
     "reject",
@@ -753,6 +754,8 @@ Usage:
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
   vs inbox move <idea-N> --to-squad <squad id or name> [--reason "<why>"] [--dry-run]   owner or live Overlord of the card's Squad: move an open card to another Squad's inbox
   vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
+  vs inbox triage --wait-for-evidence <cardId>   hold an accepted card from idle kicks until a newer evidence entry in its lane
+    Record qualifying evidence with vs log done "<evidence>" --ref evidence:<cardId>.
   vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...> [--until <YYYY-MM-DD|ISO>] [--owner-principle]
     --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again. Owner-principle cards require --until.
     Triage is available to the card's Squad leads/Buddies and the owner.
@@ -1535,6 +1538,12 @@ async function commandInbox(flags) {
 `);
       return 0;
     }
+    if (flags.waitForEvidence) {
+      const cardId = String(flags.waitForEvidence).trim();
+      const { card } = await viaServer({ action: "update", cardId, patch: { waitForEvidence: true } });
+      process.stdout.write(`waiting for evidence on ${card.id}\n`);
+      return 0;
+    }
     if (flags.archive || flags.park) {
       const verb = flags.archive ? "archive" : "park";
       const cardIds = [String(flags.archive || flags.park), ...flags._].map((s) => String(s).trim()).filter(Boolean);
@@ -1556,7 +1565,7 @@ async function commandInbox(flags) {
 `);
       return 0;
     }
-    throw new Error("inbox triage needs --merge <targetId> <sourceId...>, --bounce <cardId> --lane <newLane>, --accept|--reject <cardId>, --archive|--park <cardId...>, or --set-status <cardId> --status <status>");
+    throw new Error("inbox triage needs --merge <targetId> <sourceId...>, --bounce <cardId> --lane <newLane>, --accept|--reject <cardId>, --archive|--park <cardId...>, --wait-for-evidence <cardId>, or --set-status <cardId> --status <status>");
   }
 
   if (sub === "reply") {
