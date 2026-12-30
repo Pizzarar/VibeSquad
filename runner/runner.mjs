@@ -3171,7 +3171,7 @@ export class Runner {
       this._turnStarted(entry);
     }
     try {
-      const sent = entry.handle.send(text, images.length || ownerReceipt ? { images, ownerReceipt } : undefined);
+      const sent = entry.handle.send(text, ownerReceipt ? { images, ownerReceipt } : images.length ? { images } : undefined);
       if (sent === false && ownerReceipt) throw new Error('adapter refused owner input');
     } catch (err) {
       ownerReceipt?.settle(false);
@@ -3357,7 +3357,8 @@ export class Runner {
     // Persist the receipt in the very same event as the accepted input.
     if (opts.pilotReceipt) provenance.pilotReceipt = opts.pilotReceipt;
     const fold = opts.owner === true && !opts.senderId && !opts.serverPing ? this._fold(id) : null;
-    const { role, team, lane } = identityOf(fold?.meta);
+    const { role, team, lane, labels } = identityOf(fold?.meta);
+    const retired = isRetiredMeta(fold?.meta);
     const tracked = !!fold && (OWNER_COORDINATOR_ROLES.includes(role) || hasRole(fold.meta, RETIRED_COORDINATOR_ROLES));
     if (tracked) provenance.ownerInput = { text: typeof opts.ownerText === 'string' ? opts.ownerText : text, team: scopeKey(team), lane: scopeKey(lane) };
     const recordUndelivered = () => {
@@ -3366,7 +3367,12 @@ export class Runner {
       this._settleOwnerInput(id, input, false);
       return { queued: false, undelivered: true };
     };
-    if (tracked && (fold.archivedAt || isRetiredMeta(fold.meta))) return recordUndelivered();
+    // Keep ordinary owner sends on the existing revive path for auto-archived lane holders.
+    // Explicit resend checks the live coordinator before reaching this point.
+    if (tracked && fold.archived && role === 'lead' && !retired && labels['vs.auto-archived'] === '1') {
+      throw new Error(`agent ${id} is not running`);
+    }
+    if (tracked && (fold.archived || retired)) return recordUndelivered();
     let live = this.live.get(id);
     if (live?.configStale && live.inflight === 0 && this._parkableNow(live)) { this.park(id); live = undefined; } // new model/mode/thinking: the next turn runs in a fresh process (one with background work keeps serving: never killed for a config change)
     // A lost agent (its process died in a runner restart) resumes in place on the next send, same id + session.

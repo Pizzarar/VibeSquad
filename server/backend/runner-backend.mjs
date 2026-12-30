@@ -2438,7 +2438,7 @@ export class RunnerBackend {
       try {
         revived = await revive();
       } catch (revErr) {
-        if (REDIRECT_REVIVE_CODES.has(revErr?.code) && revErr.winnerId && !opts.owner && !opts.senderId && !opts.caller && !opts.skipRedirect) {
+        if (REDIRECT_REVIVE_CODES.has(revErr?.code) && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {
           const delivered = await this.sendAgentPrompt(revErr.winnerId, text, { ...opts, skipRedirect: true });
           return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo: revErr.winnerId };
         }

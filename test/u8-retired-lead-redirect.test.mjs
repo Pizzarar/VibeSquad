@@ -87,12 +87,13 @@ test('idea-2491 (H1): agent sends to retired lead (live or archived) redirect to
   s.childOf(lead2).finish();
   await tick();
 
-  // Owner chat and server pings stay with the addressed lead (H1)
+  // A stale owner tab leaves a notice on the addressed lead until the owner explicitly resends.
   const ackOwner = r.send(lead1, 'owner hello', { owner: true });
   assert.equal(ackOwner.redirectedTo, undefined);
-  await tick();
-  s.childOf(lead1).finish();
-  await tick();
+  assert.equal(ackOwner.undelivered, true);
+  assert.deepEqual(r.undeliveredOwnerInputs('sq', 'feat').map(({ agentId, text }) => ({ agentId, text })), [
+    { agentId: lead1, text: 'owner hello' },
+  ]);
 
   const ackPing = r.send(lead1, 'server ping', { serverPing: true });
   assert.equal(ackPing.redirectedTo, undefined);
@@ -108,7 +109,7 @@ test('idea-2491 (H1): agent sends to retired lead (live or archived) redirect to
   s.childOf(lead2).finish();
   await tick();
 
-  assert.deepEqual(s.textsOf(lead1), ['boot1', 'owner hello', 'server ping']);
+  assert.deepEqual(s.textsOf(lead1), ['boot1', 'server ping']);
   assert.deepEqual(s.textsOf(lead2), ['boot2', 'worker report', 'after archive']);
 });
 
