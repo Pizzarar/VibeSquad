@@ -90,9 +90,10 @@ export function topicOf(item) {
   return sharedTopicOf(`${item?.rawText ?? ""}${own}`);
 }
 
-/** Whether two items may share a card: same Squad (any lanes), or across Squads when both name the same shared topic. */
+/** Whether two items may share a card: same Squad (any lanes), or across Squads when both name the same shared topic.
+ * idea-4469: items carrying a deterministic `slot` skip model grouping (both as members and as candidate targets). */
 export function mayGroup(a, b) {
-  if (!a || !b || a.action || b.action) return false;
+  if (!a || !b || a.action || b.action || a.slot || b.slot) return false;
   if (sameSquad(a, b)) return true;
   const t = topicOf(a);
   return Boolean(t) && t === topicOf(b);
@@ -312,8 +313,9 @@ export function createDecisionAssistant({
   function start(items, hold) {
     if (running) return running;
     // G1: structured items go too, as grouping-only entries (their fields are never rewritten).
+    // idea-4469: slot items skip model grouping (structured slot items need no model call; no slot item is a dup_of target).
     const open = items.filter((i) => !i.action);
-    const todo = open.filter((i) => !hold?.has(i.id) && !pending.has(i.id) && !hit(i.id)).slice(0, ASSIST_MAX_PER_CALL);
+    const todo = open.filter((i) => !(i.structured && i.slot) && !hold?.has(i.id) && !pending.has(i.id) && !hit(i.id)).slice(0, ASSIST_MAX_PER_CALL);
     if (!todo.length) return null;
     let route;
     for (const entry of Object.values(PROVIDERS)) {
@@ -329,7 +331,7 @@ export function createDecisionAssistant({
     }
     if (!route) return null; // Credentials and disabled settings are checked again on the next request.
     const refs = open
-      .filter((i) => !todo.includes(i) && cached(i.id)?.ok)
+      .filter((i) => !i.slot && !todo.includes(i) && cached(i.id)?.ok)
       .slice(0, ASSIST_MAX_REFS)
       .map((i) => ({ ...i, ask: cached(i.id).fields?.ask ?? i.ask }));
     todo.forEach((i) => pending.add(i.id));

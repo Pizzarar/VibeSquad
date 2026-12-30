@@ -123,6 +123,7 @@ import { handlePushAct, handlePushPending } from "./push-actions.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
 import { handleConference } from "./conference-room.mjs";
+import { collectSupersededDecisions, resolveSupersededTarget } from "./decisions.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
 import { readRawBody, refuseBody } from "./request-body.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
@@ -2095,7 +2096,20 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
     const agents = await backend.listAgents();
     const items = await collectOpenDecisions({ teams, agents, homeDir: opts.homeDir, maxItems: Infinity });
     const card = items.find((item) => item.id === cardId && item.source === "log" && item.action);
-    if (!card) return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
+    if (!card) {
+      const supersededMap = await collectSupersededDecisions({ teams, agents, homeDir: opts.homeDir });
+      const supTarget = resolveSupersededTarget(cardId, supersededMap);
+      if (supTarget) {
+        return sendJson(res, 409, {
+          ok: false,
+          code: "DECISION_SUPERSEDED",
+          superseded: true,
+          supersededBy: supTarget,
+          error: `decision ${cardId} was superseded by ${supTarget}; answer ${supTarget} instead`,
+        });
+      }
+      return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
+    }
     if (card.actionFailed) {
       return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_FAILED", error: "Action failed. Dismiss this card and ask the lead to post a new one." });
     }

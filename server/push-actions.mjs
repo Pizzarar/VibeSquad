@@ -23,7 +23,7 @@
 //   control/bidi chars, host paths, secret-like tokens, and diff headers.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { appendVsLogEntry } from "./brainstorm.mjs";
-import { answerDecisions, collectOpenDecisions, isButtonOnlyDecision } from "./decisions.mjs";
+import { answerDecisions, collectOpenDecisions, collectSupersededDecisions, isButtonOnlyDecision, resolveSupersededTarget } from "./decisions.mjs";
 import { isRemovedLane, loadTeamsRegistry } from "./identity.mjs";
 import { authorizeProposalBuild, proposalBuildAuthState, readLaneProposals } from "./proposals.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
@@ -687,6 +687,22 @@ export async function handlePushAct(req, res, ctx) {
   const card = cards.find((c) => c.cardId === cardId);
   if (!card) {
     store.supersedeAct(rec);
+    try {
+      const supersededMap = await collectSupersededDecisions({
+        teams,
+        agents,
+        now,
+        ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+      });
+      const supTarget = resolveSupersededTarget(cardId, supersededMap);
+      if (supTarget) {
+        return sendJson(res, 409, {
+          error: `decision ${cardId} was superseded by ${supTarget}; answer ${supTarget} instead`,
+          superseded: true,
+          supersededBy: supTarget,
+        });
+      }
+    } catch { /* fall through to generic closed refusal */ }
     return sendJson(res, 409, { error: "card already answered or closed" });
   }
   const liveRevision = computeCardRevision(card);
@@ -818,7 +834,10 @@ export async function handlePushAct(req, res, ctx) {
     }
     if (outcome?.status === "rejected") {
       store.supersedeAct(recheck.rec);
-      return sendJson(res, 409, { error: "card changed or no longer open" });
+      return sendJson(res, 409, {
+        error: outcome.supersededBy ? outcome.error : "card changed or no longer open",
+        ...(outcome.supersededBy ? { superseded: true, supersededBy: outcome.supersededBy } : {}),
+      });
     }
     store.releaseAct(recheck.rec);
     return sendJson(res, 502, { error: "delivery failed; card remains open" });
