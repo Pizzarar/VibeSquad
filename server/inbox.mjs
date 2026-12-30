@@ -1180,7 +1180,7 @@ export function isCardDelivering(cardId) {
   return delivering.has(String(cardId ?? "").trim());
 }
 
-const UNASSIGNED_LANE = "_unassigned";
+export const UNASSIGNED_LANE = "_unassigned";
 
 /**
  * The live agent `vs who <role> --lane <lane>` resolves: the same whoCandidate filter (cwd, lane alias/code, team) and

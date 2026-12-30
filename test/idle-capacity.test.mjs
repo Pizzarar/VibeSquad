@@ -1,0 +1,209 @@
+import "./setup/hermetic.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createIdleLaneKick, IDLE_KICK_MIN } from "../server/idle-lane-kick.mjs";
+import { ROLE_PROVIDER_CHAINS } from "../server/provider-failover.mjs";
+
+const MIN = 60_000;
+const agent = (id, role, lane) => ({ id, status: "idle", provider: "codex", labels: { role, team: "vs", lane } });
+const card = (id, lane, title) => ({ id, title, teamId: "vs", laneId: lane, status: "parked" });
+
+function setup({ twoLanes = false, overrides = {} } = {}) {
+  const home = mkdtempSync(join(tmpdir(), "idle-capacity-"));
+  const teams = [{ id: "vs", paths: [home], lanes: [
+    { id: "vibesquad", hub: true },
+    { id: "bug", standing: true },
+    ...(twoLanes ? [{ id: "art", standing: true }] : []),
+  ] }];
+  const write = (file, value, raw = false) => {
+    const path = join(home, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, raw ? value : JSON.stringify(value));
+  };
+  write("teams.json", { teams });
+  const agents = [agent("OV", "lead", "vibesquad"), agent("L", "lead", "bug")];
+  if (twoLanes) agents.push(agent("A", "lead", "art"));
+  let now = Date.parse("2026-12-30T06:00:00Z");
+  const sent = [];
+  const start = () => createIdleLaneKick({
+    rootDir: home, baseHome: home, teams: () => teams, env: { VS_QUIET_HOURS: "off" },
+    listAgents: async () => agents, now: () => now, asleepTeams: () => new Set(),
+    stateFile: join(home, "runner", "idle-nudges.json"), workTtlMs: 0,
+    send: async (id, text) => { sent.push({ id, text }); }, log: () => {}, ...overrides,
+  });
+  let kick = start();
+  return {
+    agents, teams, write, sent, cards: (cards) => write("inbox.json", cards),
+    log: (lane, type, text) => write(`logs/vs--${lane}.jsonl`, { type, text, ts: new Date(now).toISOString() }),
+    tasks: (units, lane = "bug") => write(`docs/lanes/${lane}/TASKS.json`, { units }),
+    tick: (advance = 0) => { now += advance * MIN; return kick.tick(); },
+    restart: () => { kick = start(); },
+  };
+}
+
+for (const completion of ["worker", "done", "blocked", "archived", "parked"]) {
+  test(`a ${completion} completion re-arms the kick with a card left open`, async () => {
+    const s = setup();
+    const first = card("idea-1", "bug", "First card");
+    const next = card("idea-2", "bug", "Next card");
+    const task = ["done", "blocked"].includes(completion);
+    s.cards(task || completion === "worker" ? [next] : [first, next]);
+    await s.tick();
+    await s.tick(IDLE_KICK_MIN);
+    assert.match(s.sent.at(-1).text, task || completion === "worker" ? /idea-2/ : /idea-1/);
+
+    if (task) {
+      s.tasks([{ id: "slice", status: "running" }]);
+      await s.tick(1);
+      s.tasks([{ id: "slice", status: completion }]);
+    } else if (completion === "worker") {
+      const worker = { ...agent("W", "worker", "bug"), status: "running" };
+      s.agents.push(worker);
+      await s.tick(1);
+      worker.status = "idle";
+    } else {
+      s.cards([{ ...first, status: completion, parkedAt: "2026-12-30T06:11:00Z" }, next]);
+    }
+    await s.tick(1);
+    await s.tick(IDLE_KICK_MIN - 1);
+    assert.equal(s.sent.length, 1);
+    await s.tick(1);
+    assert.deepEqual(s.sent.map(({ id }) => id), ["L", "L"]);
+    assert.match(s.sent.at(-1).text, /idea-2 Next card/);
+  });
+}
+
+test("a completion with nothing open sends no follow-up and leaves the lane ready for new work", async () => {
+  const s = setup();
+  const first = card("idea-1", "bug", "First card");
+  s.cards([first]);
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  const worker = { ...agent("W", "worker", "bug"), status: "running" };
+  s.agents.push(worker);
+  await s.tick(1);
+  worker.status = "idle";
+  s.cards([{ ...first, status: "archived" }]);
+  await s.tick(1);
+  await s.tick(1);
+  assert.equal(s.sent.length, 1);
+  s.cards([card("idea-2", "bug", "New card")]);
+  await s.tick(1);
+  assert.match(s.sent.at(-1).text, /idea-2 New card/);
+});
+
+function capacitySetup(overrides) {
+  const s = setup({ twoLanes: true, overrides });
+  s.cards([card("idea-11", "art", "Draw map"), card("idea-12", "bug", "Fix picker")]);
+  return s;
+}
+
+const capacityMessages = (s) => s.sent.filter(({ id, text }) => id === "OV" && /fan out/i.test(text));
+
+test("two standing idle lanes prompt their Overlord with each lane and top item", async () => {
+  const s = capacitySetup();
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.equal(capacityMessages(s).length, 1);
+  assert.match(capacityMessages(s)[0].text, /art[^\n]*idea-11 Draw map/);
+  assert.match(capacityMessages(s)[0].text, /bug[^\n]*idea-12 Fix picker/);
+});
+
+test("the Squad throttle holds even for changed items and survives a restart", async () => {
+  const s = capacitySetup();
+  await s.tick();
+  assert.equal(capacityMessages(s).length, 1);
+  s.cards([card("idea-11", "art", "Draw map"), card("idea-13", "bug", "Fix queue")]);
+  s.restart();
+  await s.tick(29);
+  assert.equal(capacityMessages(s).length, 1);
+  await s.tick(1);
+  assert.equal(capacityMessages(s).length, 2);
+  assert.match(capacityMessages(s)[1].text, /idea-13 Fix queue/);
+  await s.tick(30);
+  assert.equal(capacityMessages(s).length, 3);
+});
+
+test("the throttle interval can be overridden for a tick test", async () => {
+  const s = capacitySetup({ capacityNudgeMs: 2 * MIN });
+  await s.tick();
+  await s.tick(1);
+  assert.equal(capacityMessages(s).length, 1);
+  await s.tick(1);
+  assert.equal(capacityMessages(s).length, 2);
+});
+
+test("another Squad has its own throttle and receives only its own backlog", async () => {
+  const s = capacitySetup();
+  await s.tick();
+  s.teams.push({ ...s.teams[0], id: "other" });
+  for (const a of s.agents.slice()) {
+    s.agents.push({ ...a, id: `other-${a.id}`, labels: { ...a.labels, team: "other" } });
+  }
+  s.cards([
+    card("idea-12", "bug", "Fix picker"),
+    { ...card("idea-22", "_unassigned", "Other queue"), teamId: "other" },
+  ]);
+  await s.tick(1);
+  assert.equal(capacityMessages(s).length, 1);
+  const other = s.sent.find(({ id }) => id === "other-OV");
+  assert.match(other.text, /idea-22 Other queue/);
+  assert.doesNotMatch(other.text, /idea-12/);
+});
+
+test("two empty lanes can pick up an unassigned Squad card, including a lane with no live lead", async () => {
+  const s = capacitySetup();
+  s.agents.pop();
+  s.cards([card("idea-20", "_unassigned", "Squad queue")]);
+  await s.tick();
+  assert.equal(capacityMessages(s).length, 1);
+  assert.match(capacityMessages(s)[0].text, /bug: Available.*\n- art: Available.*\nSquad inbox: idea-20 Squad queue/);
+});
+
+test("three idle lanes with recorded tasks name the first task in each lane", async () => {
+  const s = capacitySetup();
+  s.teams[0].lanes.push({ id: "ui", standing: true });
+  s.cards([]);
+  for (const lane of ["bug", "art", "ui"]) s.tasks([{ id: `${lane}-next`, status: "todo" }], lane);
+  await s.tick();
+  assert.equal(capacityMessages(s).length, 1);
+  assert.match(capacityMessages(s)[0].text, /bug: bug-next\n- art: art-next\n- ui: ui-next/);
+});
+
+test("an explicit open spec block counts as work for idle capacity", async () => {
+  const s = capacitySetup();
+  s.cards([]);
+  s.write("docs/lanes/art/SPEC.md", "# Art\n\n- A1 DONE\n- A2 TODO Draw map\n", true);
+  await s.tick();
+  assert.equal(capacityMessages(s).length, 1);
+  assert.match(capacityMessages(s)[0].text, /art: spec block A2/);
+});
+
+for (const [reason, change, overrides] of [
+  ["only one standing lane", (s) => { s.teams[0].lanes[2].standing = false; }],
+  ["busy Overlord", (s) => { s.agents[0].status = "running"; }],
+  ["Overlord becoming busy before dispatch", () => {}, { freshAgent: async (id) => id === "OV" ? { ...agent("OV", "lead", "vibesquad"), status: "running" } : null }],
+  ["busy feature lead", (s) => { s.agents[2].status = "running"; }],
+  ["running worker", (s) => { s.agents.push({ ...agent("W", "worker", "art"), status: "running" }); }],
+  ["owner-held lane", (s) => s.log("art", "needs-you", "Approve idea-11?")],
+  ["blocked card", (s) => s.log("art", "blocker", "idea-11 waits for assets")],
+  ["blocked task with no other lane work", (s) => {
+    s.cards([card("idea-12", "bug", "Fix picker")]);
+    s.tasks([{ id: "art-slice", status: "blocked" }], "art");
+  }],
+  ["parked card", (s) => s.cards([{ ...card("idea-11", "art", "Draw map"), parkedAt: "2026-12-30T06:00:00Z" }, card("idea-12", "bug", "Fix picker")])],
+  ["exhausted worker caps", (s) => { delete s.agents[0].provider; }, { cappedFamilies: () => ROLE_PROVIDER_CHAINS.implement }],
+  ["capped Overlord", () => {}, { cappedFamilies: () => ["codex"] }],
+  ["no open work", (s) => s.cards([])],
+]) {
+  test(`no capacity nudge with ${reason}`, async () => {
+    const s = capacitySetup(overrides);
+    change(s);
+    await s.tick();
+    await s.tick(IDLE_KICK_MIN);
+    assert.deepEqual(capacityMessages(s), []);
+  });
+}
