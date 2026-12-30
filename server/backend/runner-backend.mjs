@@ -2234,6 +2234,14 @@ export class RunnerBackend {
     return agents;
   }
 
+  listUndeliveredOwnerInputs(team, lane) {
+    return this.rc.request("GET", `/undelivered-owner-inputs?${new URLSearchParams({ team, lane })}`);
+  }
+
+  dismissOwnerInput(input) {
+    return this.rc.request("POST", "/undelivered-owner-inputs", input);
+  }
+
   /**
    * opts: { senderId (calling agent, for the retired-lead redirect), images: [{ data (base64), mimeType }], activeTurnBehavior:
    * 'steer' (default) | 'interrupt', owner (a human UI/`vs send` turn that jumps the queue), caller ({ id, token }: forwarded to
@@ -2298,7 +2306,12 @@ export class RunnerBackend {
     if (isClientMsgId(opts.clientMsgId)) body.clientMsgId = opts.clientMsgId;
     if (opts.images?.length) body.images = opts.images;
     if (opts.activeTurnBehavior) body.activeTurnBehavior = opts.activeTurnBehavior;
-    if (opts.owner) body.owner = true;
+    if (opts.owner) {
+      body.owner = true;
+      if (typeof opts.ownerText === "string") body.ownerText = opts.ownerText;
+      if (opts.queueAfterTurn) body.queueAfterTurn = true;
+      if (opts.resendOwnerInput) body.resendOwnerInput = opts.resendOwnerInput;
+    }
     else if (opts.owner === false) body.owner = false;
     if (opts.senderId) body.senderId = opts.senderId;
     if (opts.redirectGuard) body.redirectGuard = opts.redirectGuard;
@@ -2420,7 +2433,7 @@ export class RunnerBackend {
     try {
       return await post();
     } catch (err) {
-      if (!/not running/.test(String(err?.message ?? err))) throw err;
+      if (opts.resendOwnerInput || !/not running/.test(String(err?.message ?? err))) throw err;
       let revived;
       try {
         revived = await revive();

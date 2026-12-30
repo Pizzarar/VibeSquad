@@ -758,7 +758,7 @@ test("N2: one-chat lead gets one system recall note after compaction from saved 
   assert.ok(notes[0].text.length <= POST_COMPACT_NOTE_MAX_CHARS, `note length ${notes[0].text.length} > ${POST_COMPACT_NOTE_MAX_CHARS}`);
   assert.match(notes[0].text, /Finish Hub466 compaction ladder/);
   assert.match(notes[0].text, /Keep one-chat coordinator alive via compaction/);
-  assert.match(notes[0].text, /Did the hub chat deploy cleanly\?/);
+  assert.doesNotMatch(notes[0].text, /Did the hub chat deploy cleanly\?/);
   assert.equal(r.agents.get("rn-oc").labels[COMPACT_NOTE_COUNT_LABEL], "1");
 
   // Re-evaluating the same compaction or restarting the server mid-way must NOT double-send the note.
@@ -2201,7 +2201,7 @@ test("M1 tier-A fix: hash is not cached as looked up when the log cannot be open
   assert.equal(hashCache.found.size, 1);
 });
 
-test("L1 tier-A fix: hash cache drops owner text on retire or handoff", async () => {
+test("L1 tier-A fix: automatic recall never sends cached owner text across retry or handoff", async () => {
   resetLeadHandoffState();
   const { r, w } = setupOneChat("ok");
   w.stop();
@@ -2244,13 +2244,13 @@ test("L1 tier-A fix: hash cache drops owner text on retire or handoff", async ()
   r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: "1", [COMPACT_STAGE_LABEL]: String(AUTO) }));
   await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
   assert.equal(sentNotes.length, 1);
-  assert.ok(sentNotes[0].includes("SECRET_DROP_MARKER"));
+  assert.doesNotMatch(sentNotes[0], /SECRET_DROP_MARKER/);
 
-  // Remove secret from log: retry before retire must still serve from cache.
+  // Remove the secret from disk before retrying with the warm cache.
   writeFileSync(logFile, JSON.stringify({ type: "turn_done" }) + "\n");
   await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
   assert.equal(sentNotes.length, 2);
-  assert.ok(sentNotes[1].includes("SECRET_DROP_MARKER"), "pre-retire retry should still hit cache");
+  assert.doesNotMatch(sentNotes[1], /SECRET_DROP_MARKER/);
 
   // Hand off / retire the lead: hash cache entry MUST be dropped across coordinators sharing the same baseHome.
   await coord.triggerSelfHandoff(r.agents.get("rn-oc"), { retireImmediately: true });
@@ -2276,7 +2276,7 @@ test("L1 tier-A fix: hash cache drops owner text on retire or handoff", async ()
   r.updateAgent("rn-oc", { labels: { role: "lead", [COMPACT_COUNT_LABEL]: "1", [COMPACT_NOTE_COUNT_LABEL]: "" } });
   await coord2.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: 200_000 } });
   assert.equal(sentNotes.length, 3);
-  assert.equal(sentNotes[2].includes("SECRET_DROP_MARKER"), false, "hash cache entry must be dropped on retire/handoff");
+  assert.doesNotMatch(sentNotes[2], /SECRET_DROP_MARKER/);
   resetLeadHandoffState();
 });
 

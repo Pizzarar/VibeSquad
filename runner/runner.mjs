@@ -21,7 +21,8 @@ import { applyEnvRedactShim, applyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, i
 import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
-import { isOwnerInputRow } from '../server/input-provenance.mjs';
+import { isRetiredRole, loadTeamsRegistry, resolveLeadWinner } from '../server/identity.mjs';
+import { isOwnerInputRow, OWNER_RESEND_CONFLICT } from '../server/input-provenance.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
 import { LEAD_MODEL_PICK_LABEL } from '../server/coordinator-profiles.mjs';
@@ -41,6 +42,22 @@ const META_FIELDS = ['squad', 'team', 'lane', 'role', 'ord', 'profile', 'title',
 // Retry receipts are scoped to this runner process and expire from the original send.
 const INPUT_RECEIPT_TTL_MS = 10 * 60_000;
 const MAX_INPUT_RECEIPTS = 4096;
+
+const OWNER_COORDINATOR_ROLES = ['lead', 'overlord'];
+const RETIRED_LEAD_ROLES = ['former-lead', 'old-lead', 'retired', 'old'];
+const RETIRED_COORDINATOR_ROLES = [...RETIRED_LEAD_ROLES, 'former-overlord'];
+const scopeKey = value => String(value ?? '').trim().toLowerCase();
+function ownerLaneInTeam(team, lane, teams) {
+  if (!team || !lane) return lane;
+  const lanes = teams.find(row => scopeKey(row?.id) === team)?.lanes;
+  if (!Array.isArray(lanes) || lanes.some(row => scopeKey(row?.id) === lane)) return lane;
+  const matches = lanes.filter(row => Array.isArray(row?.aliases) && row.aliases.some(alias => scopeKey(alias) === lane));
+  return matches.length === 1 ? scopeKey(matches[0].id) : lane;
+}
+const resendConflict = () => Object.assign(
+  new Error('The message or current coordinator changed. Refresh One Chat and try again.'),
+  { status: 409, code: OWNER_RESEND_CONFLICT },
+);
 
 export function isClientMsgId(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 64 && !/[^\w-]/.test(value);
@@ -1845,6 +1862,7 @@ export class Runner {
         onExit: (info) => {
           this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked
+          this._failOwnerInputs(id);
           entry.status = 'exited';
           entry.inflight = 0;
           entry.criticalTools.clear();
@@ -1899,9 +1917,10 @@ export class Runner {
   async _primer(id, maxChars = 8000) {
     const events = await this.store.readAsync(id);
     const dropped = droppedSteerSeqs(events);
+    const deliveredOwnerInputs = new Set(events.filter((e) => e.type === 'owner-input-delivery' && e.outcome === 'delivered').map((e) => e.input));
     const turns = [];
     for (const e of events) {
-      if (e.type === 'input' && typeof e.text === 'string') { if (!dropped.has(e.seq)) turns.push({ who: 'User', text: e.text }); }
+      if (e.type === 'input' && typeof e.text === 'string') { if (!dropped.has(e.seq) && (!e.ownerInput || deliveredOwnerInputs.has(e.seq))) turns.push({ who: 'User', text: e.text }); }
       else if (e.type === 'output' && typeof e.text === 'string') {
         if (turns.at(-1)?.who === 'Assistant') turns.at(-1).text += e.text; else turns.push({ who: 'Assistant', text: e.text });
       }
@@ -2240,6 +2259,7 @@ export class Runner {
   _failJob(job, err) {
     try {
       const id = job.id;
+      if (job.ownerInput !== undefined) this._settleOwnerInput(id, job.ownerInput, false);
       this.store.append(id, 'error', { message: err.message });
       this._consumed(job, 'failed'); // idea-869: a job that failed to start owes nothing after a restart (the status below says so for untagged inputs)
       // idea-1198: a send queued while the agent was live has no job.spec; a parked/lost agent is re-parked from its log all the same.
@@ -2812,6 +2832,7 @@ export class Runner {
       try {
         // Before the generic age cutoff or a fresh slot can hide an expired wait.
         if (seats.has(id)) continue;
+        if (this.folds.get(id)?.ownerInputs.size) this._failOwnerInputs(id);
         if (this.folds.get(id)?.lastState === 'queued' && this._timeoutReview(id, Date.now())) continue;
         plan = this._unstartedPlan(id);
       } catch (err) { console.error('queue recovery failed', id, err); }
@@ -2954,6 +2975,7 @@ export class Runner {
     const e = this.live.get(id);
     const cont = e?.continueJob ?? null;
     if (!e || e.status !== 'starting' || (e.inflight > 0 && !cont)) return { action: 'not-wedged', status: this.status(id)?.status ?? null };
+    this._failOwnerInputs(id);
     e.parked = true; // onExit / late emits log nothing for this child
     clearTimeout(e.parkTimer);
     this._clearArchive(e);
@@ -3130,9 +3152,9 @@ export class Runner {
   }
 
   // Hands a prompt to a live agent: from now it holds a turn slot until its turn's idle.
-  _deliver(entry, text, images = []) {
+  _deliver(entry, text, images = [], ownerReceipt) {
     if (!entry?.handle) throw new Error('agent is not running');
-    if (entry.killOnStart) return;
+    if (entry.killOnStart) { ownerReceipt?.settle(false); return; }
     clearTimeout(entry.parkTimer);
     entry.parkTimer = null;
     // inflight counts OPEN TURNS (one per agent at a time), not prompts. A fresh turn takes its slot here — and marks
@@ -3142,13 +3164,17 @@ export class Runner {
       entry.inflight = 1;
       entry.limit = null;
       entry.cancelled = false;
-      if (!entry.sessionId) entry.setupText = text;
+      if (!entry.sessionId) entry.setupText = ownerReceipt ? undefined : text;
       entry.slashTurn = isSlashText(text); // idea-869: a slash-command turn takes no steer; later sends queue behind it (send)
       entry.lastEvent = Date.now();
       entry.quiet = false;
       this._turnStarted(entry);
     }
-    try { entry.handle.send(text, images.length ? { images } : undefined); } catch (err) {
+    try {
+      const sent = entry.handle.send(text, ownerReceipt ? { images, ownerReceipt } : images.length ? { images } : undefined);
+      if (sent === false && ownerReceipt) throw new Error('adapter refused owner input');
+    } catch (err) {
+      ownerReceipt?.settle(false);
       // The turn never opened: give back its slot and any over-cap owner/digest mark _noteOverCap took for it (marks are
       // only taken for a fresh turn, so this releases exactly that one; every deliver path comes through here).
       if (fresh) { entry.inflight = 0; entry.slashTurn = false; this._releaseOverCap(entry, 1); }
@@ -3254,6 +3280,10 @@ export class Runner {
   }
 
   send(id, text, opts = {}) {
+    const source = opts.resendOwnerInput;
+    if (source && (opts.owner !== true || opts.senderId || opts.serverPing || opts.steerOnly || opts.origin === 'bg-wake')) {
+      throw resendConflict();
+    }
     let targetId = id;
     let redirectedTo = null;
     if (opts.origin === 'bg-wake') {
@@ -3286,18 +3316,27 @@ export class Runner {
     }
     const { clientMsgId } = opts;
     const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
-    if (!isClientMsgId(clientMsgId)) return withRedirect(this._sendInput(targetId, text, opts));
+    const sendInput = () => {
+      if (!source) return this._sendInput(targetId, text, opts);
+      const sourceInput = this._fold(source.agentId)?.ownerInputs.get(source.seq);
+      if (sourceInput?.undelivered !== true || sourceInput.text !== (opts.ownerText ?? text) ||
+        !this._isCurrentOwnerCoordinator(targetId, sourceInput)) throw resendConflict();
+      const ack = this._sendInput(targetId, text, opts);
+      this.dismissOwnerInput(source.agentId, source.seq);
+      return ack;
+    };
+    if (!isClientMsgId(clientMsgId)) return withRedirect(sendInput());
 
     // An authenticated agent's IDs cannot collide with the owner's or another sender's.
     const receipts = this.#inputReceipts;
     const now = performance.now();
-    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId]);
+    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId, ...(source ? [source.agentId, source.seq] : [])]);
     const targetKey = redirectedTo ? JSON.stringify([targetId, opts.senderId ?? null, clientMsgId]) : key;
     const previous = receipts.get(key) ?? (targetKey !== key ? receipts.get(targetKey) : undefined);
     if (previous && previous.expiresAt > now) return withRedirect({ ...previous.ack });
 
     // Admission and receipt storage are synchronous, so concurrent HTTP retries see the completed receipt.
-    const ack = this._sendInput(targetId, text, opts);
+    const ack = sendInput();
     const expiresAt = performance.now() + INPUT_RECEIPT_TTL_MS;
     const storeReceipt = (k, v) => {
       receipts.delete(k); // A reused, expired key goes to the back of the eviction order.
@@ -3317,6 +3356,25 @@ export class Runner {
     if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, provenance);
     // Persist the receipt in the very same event as the accepted input.
     if (opts.pilotReceipt) provenance.pilotReceipt = opts.pilotReceipt;
+    const fold = opts.owner === true && !opts.senderId && !opts.serverPing ? this._fold(id) : null;
+    const { role, team, lane, labels } = identityOf(fold?.meta);
+    const retired = isRetiredMeta(fold?.meta);
+    const tracked = !!fold && (OWNER_COORDINATOR_ROLES.includes(role) || hasRole(fold.meta, RETIRED_COORDINATOR_ROLES));
+    if (tracked) provenance.ownerInput = { text: typeof opts.ownerText === 'string' ? opts.ownerText : text, team: scopeKey(team), lane: scopeKey(lane) };
+    const recordUndelivered = () => {
+      if (opts.resendOwnerInput) throw resendConflict();
+      // Pilot recovery treats a persisted receipt as proof of admission.
+      delete provenance.pilotReceipt;
+      const input = this._appendInput(id, text, [], opts, provenance).seq;
+      this._settleOwnerInput(id, input, false);
+      return { queued: false, undelivered: true };
+    };
+    // Keep ordinary owner sends on the existing revive path for auto-archived lane holders.
+    // Explicit resend checks the live coordinator before reaching this point.
+    if (tracked && fold.archived && role === 'lead' && !retired && labels['vs.auto-archived'] === '1') {
+      throw new Error(`agent ${id} is not running`);
+    }
+    if (tracked && (fold.archived || retired)) return recordUndelivered();
     let live = this.live.get(id);
     if (live?.configStale && live.inflight === 0 && this._parkableNow(live)) { this.park(id); live = undefined; } // new model/mode/thinking: the next turn runs in a fresh process (one with background work keeps serving: never killed for a config change)
     // A lost agent (its process died in a runner restart) resumes in place on the next send, same id + session.
@@ -3326,15 +3384,19 @@ export class Runner {
     const mine = this.queue.filter((j) => j.id === id);
     const tail = mine.at(-1);
     const slash = isSlashText(text);
-    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash ? tail : null;
+    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash && !tracked && tail.ownerInput === undefined ? tail : null;
     let spec = null;
     let pending = null; // inputs queued before a runner restart that this send must carry along (they never ran)
     if (!live && !mine.length) {
       pending = this._unstartedPlan(id); // checked even when the agent has a session: those inputs are not in the session yet
+      if (pending?.supersededBy && tracked) return recordUndelivered();
       if (pending?.supersededBy) throw new Error(`agent ${id} is superseded by ${pending.supersededBy}; send to the successor`);
       spec = this._parkedSpec(id) ?? this._lostSpec(id) ?? pending?.spec ?? null;
     }
-    if (!live?.handle && !spec && !mine.length) throw new Error(`agent ${id} is not running`);
+    if (!live?.handle && !spec && !mine.length) {
+      if (tracked) return recordUndelivered();
+      throw new Error(`agent ${id} is not running`);
+    }
     const ctx = { live, mine, tail, slash, queued, spec, pending };
     // idea-3484b: a wake (no live process, nothing queued) runs under the worktree-run lock, its input logged before release.
     if (!live && !mine.length) return this._wakeLocked(id, spec.cwd, () => this._sendQueued(id, text, opts, provenance, ctx));
@@ -3394,12 +3456,12 @@ export class Runner {
     // A job behind another job of this agent, or sent while its agent's turn is open and either side is a slash command (a
     // running /compact takes no other text; a /compact is never steered into a running plain turn), must be a turn of its own.
     const groups = turnGroups([...lead, text]);
-    const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash));
+    const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash || opts.queueAfterTurn === true));
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
     const own = behind || mineAt > 0;
     const seq = this._appendInput(id, text, images, opts, provenance, own ? { ownTurn: true } : {}).seq;
-    if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
+    if (!provenance.ownerInput && Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
       const job = {
@@ -3407,6 +3469,7 @@ export class Runner {
         run: () => this._deliverJob(job),
         ...(g.slash ? { slash: true } : {}),
         ...(ownTurn ? { ownTurn: true } : {}),
+        ...(provenance.ownerInput && i === mineAt ? { ownerInput: seq, ...(opts.resendOwnerInput ? { ownerResend: true } : {}) } : {}),
         ...this._turnJob(id, g, ownTurn),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only
@@ -3414,7 +3477,13 @@ export class Runner {
       return job;
     });
     const [first, ...rest] = jobs;
-    if (live?.inflight > 0 && !behind) first.run(); // steering a running turn: it already holds its slot
+    if (live?.inflight > 0 && !behind) {
+      try { first.run(); } catch (err) {
+        if (first.ownerInput === undefined) throw err;
+        this._settleOwnerInput(id, first.ownerInput, false);
+        this.store.append(id, 'error', { message: err.message });
+      }
+    } // steering a running turn: it already holds its slot
     else this._admit(first);
     for (const job of rest) this._admit(job); // queued behind `first` (same agent): each waits for the turn before it to end
     return finish();
@@ -3467,10 +3536,92 @@ export class Runner {
   // Starts (or resumes) the job's agent and delivers its text, marking an owner job that begins a fresh turn over the
   // family cap as an over-cap owner turn (tracked for the +OWNER_OVER_CAP budget).
   _deliverJob(job) {
+    const ownerReceipt = job.ownerInput === undefined ? undefined : {
+      pending: () => this._fold(job.id)?.ownerInputs.get(job.ownerInput)?.undelivered === false,
+      settle: (delivered) => this._settleOwnerInput(job.id, job.ownerInput, delivered),
+    };
+    if (ownerReceipt && !ownerReceipt.pending()) return;
+    if (ownerReceipt) {
+      const current = this._fold(job.id);
+      if (current.exit || current.archived || isRetiredMeta(current.meta) ||
+        (job.ownerResend && !this._isCurrentOwnerCoordinator(job.id, current.ownerInputs.get(job.ownerInput), { dispatching: true }))) {
+        ownerReceipt.settle(false);
+        return;
+      }
+    }
     const entry = this.live.get(job.id) ?? this._resume(job.id, job.spec, { yieldHolds: job.yieldHolds !== false, owner: job.owner === true });
     this._noteOverCap(job, entry);
     this._consumed(job); // idea-869: before the hand-off (a send that throws goes to _failJob, which drops them all the same)
-    this._deliver(entry, job.text, job.images ?? []);
+    this._deliver(entry, job.text, job.images ?? [], ownerReceipt);
+  }
+
+  _settleOwnerInput(id, input, delivered) {
+    if (this._fold(id)?.ownerInputs.get(input)?.undelivered !== false) return;
+    this.store.append(id, 'owner-input-delivery', { input, outcome: delivered ? 'delivered' : 'undelivered' });
+  }
+
+  _failOwnerInputs(id) {
+    const inputs = this._fold(id)?.ownerInputs;
+    if (!inputs?.size) return;
+    for (const [seq] of inputs) this._settleOwnerInput(id, seq, false);
+    this.queue = this.queue.filter((job) => job.id !== id || job.ownerInput === undefined);
+  }
+
+  _isCurrentOwnerCoordinator(id, input, { dispatching = false } = {}) {
+    if (!input.team || !input.lane) return false;
+    const teams = loadTeamsRegistry(undefined, { rewriteBom: false });
+    const inputLane = ownerLaneInTeam(input.team, input.lane, teams);
+    const candidates = [];
+    for (const other of this.store.ids()) {
+      let fold;
+      try { fold = this._foldScan(other); } catch { continue; }
+      if (!fold?.created || fold.exit || fold.archived || isRetiredMeta(fold.meta)) continue;
+      const { role, team, lane, labels } = identityOf(fold.meta);
+      const teamKey = scopeKey(team);
+      if (!OWNER_COORDINATOR_ROLES.includes(role) || teamKey !== input.team ||
+        ownerLaneInTeam(teamKey, scopeKey(lane), teams) !== inputLane ||
+        /^(1|true)$/i.test(String(labels.orphan ?? '').trim()) || /^\s*\(old\)/i.test(fold.meta?.title ?? '') ||
+        labels['handoff-successor']) continue;
+      // The pump removes this job from the queue just before calling _deliverJob.
+      const active = this.live.has(other) || fold.status === 'parked' ||
+        (dispatching && other === id) || this.queue.some(j => j.id === other);
+      const resumable = this._resumable(fold);
+      if ((!active && !resumable) || fold.status === 'error') continue;
+      candidates.push({
+        id: other, status: active ? fold.status : 'lost', resumable, labels: projectedLabels(fold.meta), title: fold.meta?.title,
+        createdAt: new Date(Number.isFinite(fold.created.ts) ? fold.created.ts : 0).toISOString(),
+      });
+    }
+    const { winner, conflict } = resolveLeadWinner(candidates);
+    return !conflict && winner?.id === id && !this._resolveRetiredLeadTarget(id).inSwap;
+  }
+
+  undeliveredOwnerInputs(team, lane) {
+    const rows = [];
+    const teams = loadTeamsRegistry(undefined, { rewriteBom: false });
+    const teamKey = scopeKey(team);
+    const wantLane = ownerLaneInTeam(teamKey, scopeKey(lane), teams);
+    // Boot folds all logs. A delivery write also folds the source before appending its outcome.
+    const ids = this._foldsWarm ? this.folds.keys() : this.store.ids();
+    for (const id of ids) {
+      if (this._foldsWarm && !this.folds.get(id)?.ownerInputs.size) continue;
+      let fold;
+      try { fold = this._foldScan(id); } catch { continue; }
+      for (const [seq, input] of fold?.ownerInputs ?? []) {
+        if (!input.undelivered || (team !== undefined && teamKey !== input.team)) continue;
+        const inputLane = ownerLaneInTeam(input.team, input.lane, teams);
+        if (lane === undefined || wantLane === inputLane) {
+          rows.push({ agentId: id, seq, text: input.text, team: input.team, lane: inputLane, ts: input.ts });
+        }
+      }
+    }
+    return rows.sort((a, b) => a.ts - b.ts);
+  }
+
+  dismissOwnerInput(id, input) {
+    if (this._fold(id)?.ownerInputs.get(input)?.undelivered !== true) return false;
+    this.store.append(id, 'owner-input-delivery', { input, outcome: 'dismissed' });
+    return true;
   }
 
   // An owner/digest job that begins a fresh turn over the family cap is tracked against its over-cap budget
@@ -3554,7 +3705,13 @@ export class Runner {
       const fix = leadLaunchGuard({ meta, model: clean.model });
       if (fix) { clean.model = fix.model; clean.thinkingOptionId = fix.effort; }
     }
-    const apply = () => this.store.append(id, 'meta', { patch: clean });
+    const apply = () => {
+      const event = this.store.append(id, 'meta', { patch: clean });
+      if (clean.role !== undefined || clean.labels?.role !== undefined) {
+        if (isRetiredMeta(this._fold(id)?.meta)) this._failOwnerInputs(id);
+      }
+      return event;
+    };
     return clean.model ? this._withBudget(id, clean.model, apply) : apply();
   }
 
@@ -3731,6 +3888,7 @@ export class Runner {
     if (autoArchived === true) {
       this.store.append(id, 'meta', { patch: { labels: { 'vs.auto-archived': '1' } } });
     }
+    this._failOwnerInputs(id);
     this.store.append(id, 'archive', {});
     for (const a of new Set(Object.values(this.adapters))) a.cleanup?.(id); // drop per-agent prompt file; a resume rewrites it
     let seat = false;
@@ -4380,16 +4538,17 @@ function projectedLabels(meta) {
   return out;
 }
 
-// Same rule as server/identity.mjs isRetiredRole (former-*, old-lead, retired, old), applied to a log's folded meta (role + labels.role).
-function roleOf(meta) { return String(meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase(); }
+function roleOf(meta) { return scopeKey(meta?.role ?? meta?.labels?.role); }
 function roleFamily(meta) { return roleOf(meta).replace(/^former-/, ''); }
-function isRetiredMeta(meta) {
-  return [meta?.role, meta?.labels?.role].some((r) => { const v = String(r ?? '').trim().toLowerCase(); return v.startsWith('former-') || v === 'old-lead' || v === 'retired' || v === 'old'; });
+function hasRole(meta, roles) {
+  return [meta?.role, meta?.labels?.role].some(role => roles.includes(scopeKey(role)));
 }
-// A lead retired by a handoff (retirePredecessors / confirmTakeover relabel role to former-lead). old-lead / retired / old
-// are the older spellings server/identity.mjs normalizeRoleLabel also reads as former-lead; former-brainstorm etc. are not.
+function isRetiredMeta(meta) {
+  return hasRole(meta, RETIRED_COORDINATOR_ROLES) || [meta?.role, meta?.labels?.role].some(isRetiredRole);
+}
+// Agent redirects target retired leads, not Overlords or other former roles.
 function isRetiredLeadMeta(meta) {
-  return [meta?.role, meta?.labels?.role].some((r) => ['former-lead', 'old-lead', 'retired', 'old'].includes(String(r ?? '').trim().toLowerCase()));
+  return hasRole(meta, RETIRED_LEAD_ROLES);
 }
 
 const effModel = (created, meta) => meta?.model ?? created.model ?? undefined;

@@ -1511,3 +1511,49 @@ test("idea-3109 r16 H1: a Buddy-spawned Lead loses vs.route-override / vs.lead-p
     assert.equal(s.runner.status(child).meta.labels?.["vs.lead-model-pick"], undefined);
   } finally { await s.stop(); }
 });
+
+test("owner delivery notices and resend use the existing owner input route", async (t) => {
+  const s = await squad();
+  t.after(s.stop);
+  const source = s.ids.lead;
+  const destination = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: { role: "lead", team: "sq", lane: "art" } });
+  const text = "Preserve  this exact owner text.";
+  await s.call("admin", "POST", `/agents/${source}/input`, { owner: true, text });
+  s.runner.updateMeta(source, { role: "former-lead" });
+  const noticePath = "/undelivered-owner-inputs?team=sq&lane=art";
+  assert.equal((await s.call(s.via(s.ids.worker), "GET", noticePath)).status, 403);
+  const home = tmp();
+  const localClient = new RunnerClient({ home, caller: null });
+  void localClient.home;
+  localClient.conn = { port: s.port, token: ADMIN };
+  const backend = new RunnerBackend({ client: localClient, hooks: false });
+  const api = async (caller, method, path, body) => {
+    let reply;
+    await handleRunnerApi({ method, url: "/__vibesquad/runner" + path }, {}, {
+      caller, backend, readBody: async () => body,
+      sendJson: (_res, status, response) => { reply = { status, response }; },
+    });
+    return reply;
+  };
+  assert.equal((await api({ kind: "unknown" }, "GET", noticePath)).status, 403);
+  const owner = { kind: "owner" };
+  const list = await api(owner, "GET", noticePath);
+  assert.equal(list.status, 200);
+  const [{ agentId, seq, text: original }] = list.response.items;
+  assert.equal(original, text);
+  assert.equal(agentId, source);
+  const forged = await s.call(s.via(s.ids.worker), "POST", `/agents/${destination}/input`, {
+    owner: true, text, resendOwnerInput: { agentId, seq },
+  });
+  assert.equal(forged.status, 403);
+  assert.match(forged.body.error, /resend requires owner input/);
+  assert.deepEqual((await api(owner, "GET", "/undelivered-owner-inputs?team=sq&lane=sq")).response.items, []);
+  assert.equal((await api(owner, "GET", "/undelivered-owner-inputs?team=sq")).status, 400);
+  const rejected = await api(owner, "POST", `/agents/${s.ids.overlord}/input`, { text, resendOwnerInput: { agentId, seq } });
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.response.code, "OWNER_RESEND_CONFLICT");
+  const sent = await api(owner, "POST", `/agents/${destination}/input`, { text, resendOwnerInput: { agentId, seq } });
+  assert.equal(sent.status, 200);
+  assert.deepEqual(s.runner.timeline(destination).filter(row => row.type === "input").map(row => row.text), [text]);
+  assert.deepEqual((await api(owner, "GET", noticePath)).response.items, []);
+});

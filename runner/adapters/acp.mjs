@@ -615,6 +615,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let reportedMode;
       let wakeModeCheck;
       let promptInFlight = false;
+      let promptOwnerReceipt;
       let imageCapable = false;
       let sessionReprompts = 0; // refusal re-prompts used by this session (cap MAX_REFUSAL_REPROMPTS)
       let turnRefusal = null; // idea-3372: the last command our own policy refused (reject_once) in the running prompt turn
@@ -673,7 +674,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let costKnown = false;
       let meterId, allowance, estimatedInput, estimatedOutput, promptEstimate;
       function cancel() {
-        for (const q of queue.splice(0)) if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q)); // logged, so the recap skips it too
+        for (const q of queue.splice(0)) {
+          if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q));
+          q.ownerReceipt?.settle(false);
+        }
         if (promptInFlight) cancelling = true;
         interruptMeter();
         if (sessionId && !stopped) write({ method: 'session/cancel', params: { sessionId } });
@@ -756,8 +760,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 publishEffortUpdate();
               }
               break;
+            case 'user_message_chunk':
+              if (sessionId && m.params.sessionId === sessionId) promptOwnerReceipt?.settle(true);
+              break;
             case 'agent_message_chunk':
             case 'agent_thought_chunk':
+              if (sessionId && m.params.sessionId === sessionId) promptOwnerReceipt?.settle(true);
               if (u.content?.type === 'text') {
                 if (promptInFlight && !compacting) {
                   turnHasModelOutput = true;
@@ -768,6 +776,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               }
               break;
             case 'tool_call': {
+              // A tool call for this prompt proves the provider started work before its final RPC response.
+              if (sessionId && m.params.sessionId === sessionId) promptOwnerReceipt?.settle(true);
               if (promptInFlight && !compacting) {
                 turnHasModelOutput = true;
                 if (postCompact && postCompactHeld) {
@@ -1223,6 +1233,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (stopped) return;
           publishEffortUpdate();
         }
+        // Retirement can happen while a prompt waits for the handshake or an earlier RPC.
+        while (queue[0]?.ownerReceipt && !queue[0].ownerReceipt.pending()) queue.shift();
         dropOrphanSteers();
         if (!queue.length) {
           if (running) {
@@ -1279,6 +1291,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             reportedCost = undefined;
             costKnown = false;
             lifetime.signal.throwIfAborted();
+          }
+          if (real.ownerReceipt && !real.ownerReceipt.pending()) {
+            // The prompt settled during budget admission. Keep its steers for the next real prompt.
+            queue.unshift(...steers);
+            compacting = false;
+            return;
+          }
+          if (pool) {
             // An unmatched start survives even a hard runner restart. Only
             // write it after admission, immediately before the billable RPC.
             meterId = randomUUID();
@@ -1287,7 +1307,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (sentSystem) { pendingSystem = ''; primerPending = false; }
           const ctxStart = ctxPrev;
           turnRefusal = null;
+          promptOwnerReceipt = real.ownerReceipt;
           let r = await request('session/prompt', { sessionId, prompt });
+          real.ownerReceipt?.settle(Boolean(r && r.stopReason !== 'cancelled'));
+          promptOwnerReceipt = undefined;
           // idea-3372: Grok 2.0.21 ends the whole turn (stopReason cancelled) right after a reject_once, on its own, so the Review
           // parked with NO VERDICT. When that cancel follows our own refusal (not a cancel()/kill), re-prompt the same session with
           // the reason, at most MAX_REFUSAL_REPROMPTS times. No reject in the turn: no re-prompt.
@@ -1392,6 +1415,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
         } finally {
+          promptOwnerReceipt = undefined;
+          if (real.ownerReceipt?.pending()) real.ownerReceipt.settle(false);
           promptInFlight = false;
           if (!stopped) {
             pump();
@@ -1423,10 +1448,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         },
         // opts.steerOnly (idea-169): joins the running turn or is dropped (returns false now, or a steer_dropped event later);
         // it never starts a session/prompt of its own.
-        send(text, { images = [], steerOnly = false, inputSeq } = {}) {
+        send(text, { images = [], steerOnly = false, inputSeq, ownerReceipt } = {}) {
           if (failed) throw new Error(`agent session failed to start: ${failed.message}`);
           if (steerOnly && !steerable()) return false;
-          queue.push({ text, images, ...(steerOnly ? { steerOnly: true, inputSeq } : {}) });
+          queue.push({ text, images, ownerReceipt, ...(steerOnly ? { steerOnly: true, inputSeq } : {}) });
           ready.then(pump, () => {});
           return true;
         },

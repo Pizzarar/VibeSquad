@@ -2474,3 +2474,108 @@ test('idea-3116/3117: Tier A and non-default attested Review efforts still fail 
     emptyOpts.runner.shutdown();
   }
 });
+
+test('ACP owner receipts follow session/prompt acceptance and rejection', async () => {
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { opencode: fakeAdapter(spawnImpl, 'opencode') } });
+  try {
+    const id = runner.create({ provider: 'opencode', cwd: '.', meta: { labels: { role: 'lead', team: 'sample', lane: 'sample' } } });
+    runner.send(id, 'accepted', { owner: true });
+    await tick();
+    const child = spawnImpl.last;
+    let prompt = child.written.findLast(row => row.method === 'session/prompt');
+    assert.ok(prompt);
+    assert.equal(runner._fold(id).ownerInputs.size, 1, 'writing an RPC only leaves an outstanding receipt');
+    child.push({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } });
+    await tick();
+    assert.equal(runner._fold(id).ownerInputs.size, 0);
+
+    runner.send(id, 'capped', { owner: true });
+    await tick();
+    prompt = child.written.findLast(row => row.method === 'session/prompt');
+    child.push({ jsonrpc: '2.0', id: prompt.id, error: { code: -32603, message: 'quota exhausted' } });
+    await tick();
+    assert.deepEqual(runner.undeliveredOwnerInputs().map(row => row.text), ['capped']);
+
+    runner.send(id, 'started before disconnect', { owner: true });
+    await tick();
+    child.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'S',
+      update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'started before disconnect' } } } });
+    child.kill();
+    assert.deepEqual(runner.undeliveredOwnerInputs().map(row => row.text), ['capped']);
+  } finally {
+    runner.shutdown();
+  }
+});
+
+for (const chunk of ['agent_message_chunk', 'agent_thought_chunk']) {
+  test(`ACP confirms an owner receipt on ${chunk} before disconnect`, async () => {
+    const spawnImpl = fakeSpawn((m, child) => {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+    });
+    const runner = new Runner({ dir: tmp(), adapters: { opencode: fakeAdapter(spawnImpl, 'opencode') } });
+    try {
+      const id = runner.create({ provider: 'opencode', cwd: '.', meta: { labels: { role: 'lead', team: 'sample', lane: 'sample' } } });
+      runner.send(id, 'started before disconnect', { owner: true });
+      await tick();
+      const child = spawnImpl.last;
+      assert.ok(child.written.some(row => row.method === 'session/prompt'));
+      const update = { sessionUpdate: chunk, content: { type: 'text', text: 'started' } };
+      child.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'other', update } });
+      assert.equal(runner._fold(id).ownerInputs.size, 1);
+      child.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'S', update } });
+      child.kill();
+      assert.deepEqual(runner.undeliveredOwnerInputs(), []);
+    } finally {
+      runner.shutdown();
+    }
+  });
+}
+
+test('ACP preserves rules and queued steers if an owner receipt settles before dispatch', { timeout: 5000 }, async (t) => {
+  const home = tmp();
+  writeFileSync(path.join(home, 'profiles.json'), JSON.stringify({ providers: { budgets: { 'opencode-xai': { usdMonth: 1 } } } }));
+  const model = 'xai/grok-4.7[high]';
+  const dispatched = new EventEmitter();
+  const events = [];
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', models: { currentModelId: model, availableModels: [{ modelId: model }] } } });
+    if (m.method === 'session/prompt') dispatched.emit('prompt', m);
+  });
+  let pending = true;
+  let first = true;
+  const handle = fakeAdapter(spawnImpl, 'opencode').start({
+    id: 'rn-acp-settled', cwd: '.', model, budgetHome: home, systemPrompt: 'Initial rules', env: {},
+    emit(type, fields) {
+      events.push({ type, ...fields });
+      if (first && type === 'status' && fields.status === 'running') {
+        pending = false;
+        first = false;
+      }
+    },
+    onExit() {},
+  });
+  t.after(() => handle.kill());
+  const ownerReceipt = { pending: () => pending, settle() {} };
+  const firstPrompt = once(dispatched, 'prompt');
+  handle.send('settled before meter', { ownerReceipt });
+  handle.send('first dispatched');
+  const [sentFirst] = await firstPrompt;
+  assert.equal(sentFirst.params.prompt[0].text, 'Initial rules\n\nfirst dispatched');
+  assert.equal(events.filter(e => e.type === 'meter_start').length, 1);
+
+  const secondPrompt = once(dispatched, 'prompt');
+  handle.send('keep this steer', { steerOnly: true, inputSeq: 17 });
+  handle.send('settled behind steer', { ownerReceipt });
+  handle.send('next dispatched');
+  spawnImpl.last.push({ jsonrpc: '2.0', id: sentFirst.id, result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } } });
+  const [sentSecond] = await secondPrompt;
+  assert.equal(sentSecond.params.prompt[0].text, 'keep this steer\n\nnext dispatched');
+  assert.equal(events.filter(e => e.type === 'meter_start').length, 2);
+  assert.equal(events.filter(e => e.type === 'meter_interrupted').length, 0);
+});

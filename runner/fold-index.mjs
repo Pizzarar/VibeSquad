@@ -71,7 +71,7 @@ export function newFold() {
 //     finds own inputs no job carries re-queues them on the agent's next resume or send (_owedOwn), so each is delivered once
 //     and none is left to replay on a later queued restart (recoverQueued replays `pending` whole when the log ends queued).
 function newSpecFold() {
-  return { seqMono: true, archived: false, park: null, refused: null, stopped: null, lastStatus: null, lastState: null, pending: [] };
+  return { seqMono: true, archived: false, park: null, refused: null, stopped: null, lastStatus: null, lastState: null, pending: [], ownerInputs: new Map() };
 }
 
 /**
@@ -106,6 +106,11 @@ export function foldEvent(st, e) {
   // idea-869: the runner delivered (or failed/dropped) the job holding every input up to seq `upTo` (an agent's jobs run in send order).
   else if (e.type === 'inputs-consumed') st.pending = Number.isSafeInteger(e.upTo) ? st.pending.filter((p) => !(Number.isSafeInteger(p.seq) && p.seq <= e.upTo)) : [];
   // idea-869: untagged inputs (an older runner's coalesced queue) re-admitted as a later turn of their own: owed until consumed.
+  else if (e.type === 'owner-input-delivery') {
+    const input = st.ownerInputs.get(e.input);
+    if (e.outcome === 'undelivered' && input) input.undelivered = true;
+    else if (e.outcome === 'delivered' || e.outcome === 'dismissed') st.ownerInputs.delete(e.input);
+  }
   else if (e.type === 'inputs-held') { const seqs = new Set(Array.isArray(e.seqs) ? e.seqs : []); st.pending = st.pending.map((p) => (seqs.has(p.seq) ? { ...p, own: true } : p)); }
   else if (e.type === 'parked') st.park = {
     seq: e.seq, ts: e.ts, sessionId: e.sessionId, prompt: e.systemPrompt != null,
@@ -118,7 +123,15 @@ export function foldEvent(st, e) {
     if (!e.steerOnly) { // a steer-only input joined a running turn: the notices still owe, and it never starts a turn
       st.refused = null;
       st.stopped = null;
-      if (typeof e.text === 'string') {
+      // Tracked coordinator input belongs to the delivery ledger, outside the restart replay queue.
+      if (e.ownerInput && Number.isSafeInteger(e.seq) && typeof e.text === 'string') {
+        // Older ledger entries predate the lane field. Use the source lane as it stood at this input event.
+        const lane = e.ownerInput.lane ?? st.meta?.lane ?? st.meta?.labels?.lane;
+        st.ownerInputs.set(e.seq, {
+          text: e.ownerInput.text, team: String(e.ownerInput.team ?? '').trim().toLowerCase(),
+          lane: String(lane ?? '').trim().toLowerCase(), ts: e.ts, undelivered: false,
+        });
+      } else if (typeof e.text === 'string') {
         const seq = Number.isSafeInteger(e.seq) ? { seq: e.seq } : {};
         // idea-869: `resume` marks a cut turn's continue (CONTINUE_PROMPT): recovery keeps it first and its own turn (turnGroups).
         st.pending.push({
@@ -173,7 +186,7 @@ export function saveFold(st) {
     created: st.created, lastSeq: st.lastSeq, lastTs: st.lastTs, lastActivityTs: st.lastActivityTs, status: st.status, ahead: st.ahead, turns: st.turns ?? 0, usage: st.usage,
     perms: [...st.perms], tools: [...st.tools], meta: st.meta, sessionId: st.sessionId, offered: st.offered,
     archivedAt: st.archivedAt, exit: st.exit, offset: st.offset,
-    seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending,
+    seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending, ownerInputs: [...st.ownerInputs],
   };
 }
 
@@ -218,6 +231,9 @@ export function loadFold(o) {
   st.lastStatus = o.lastStatus;
   st.lastState = o.lastState;
   st.pending = o.pending;
+  if (!pairs(o.ownerInputs) || !o.ownerInputs.every(([seq, input]) =>
+    Number.isSafeInteger(seq) && typeof input.text === 'string' && typeof input.team === 'string' && typeof input.lane === 'string' && typeof input.undelivered === 'boolean')) throw new Error('bad owner input fold');
+  st.ownerInputs = new Map(o.ownerInputs);
   return st;
 }
 

@@ -15,7 +15,7 @@ function fakeSpawn() {
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     child.kill = () => child.emit('exit', null, 'SIGTERM');
-    impl.calls.push({ file, args, opts });
+    impl.calls.push({ file, args, opts, child });
     return child;
   };
   impl.calls = [];
@@ -416,4 +416,63 @@ test('explicit /compact error result and cancel() end promptly without waiting f
   assert.equal(e2.events.filter((e) => e.type === 'status').at(-1).status, 'idle');
   assert.equal(e2.h.steerable(), false);
   e2.h.kill();
+});
+
+test('Claude confirms owner input at a genuine turn start and keeps capped input undelivered', () => {
+  const spawnImpl = fakeSpawn();
+  const handle = createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: false })
+    .start({ id: 'rn-owner-echo', cwd: os.tmpdir(), env: {}, emit() {}, onExit() {} });
+  const { child, args } = spawnImpl.calls[0];
+  assert.ok(args.includes('--replay-user-messages'));
+  const messages = [];
+  const outcomes = [];
+  child.stdin.on('data', line => messages.push(JSON.parse(line)));
+  const write = message => child.stdout.write(JSON.stringify(message) + '\n');
+  const send = label => handle.send(label, {
+    ownerReceipt: { pending: () => true, settle: accepted => outcomes.push([label, accepted]) },
+  });
+  const start = id => write({
+    type: 'stream_event', event: { type: 'message_start', message: { id, model: 'claude-test' } },
+  });
+  send('first');
+  send('merged before start');
+  write({ type: 'user', isReplay: true, uuid: 'unrelated' });
+  write({ type: 'user', isReplay: true, uuid: messages[0].uuid });
+  assert.deepEqual(outcomes, [], 'an enqueue replay does not establish turn start');
+  start('first-model-request');
+  assert.deepEqual(outcomes, [['first', true], ['merged before start', true]]);
+
+  send('late steer');
+  // A full assistant message completing the response already started above proves nothing about the steer.
+  write({ type: 'assistant', message: { id: 'first-model-request', model: 'claude-test', content: [] } });
+  write({ type: 'result', subtype: 'success' });
+  assert.equal(outcomes.length, 2, 'the prior turn result must neither confirm nor fail a follow-up steer');
+  start('second-model-request');
+  assert.deepEqual(outcomes.at(-1), ['late steer', true]);
+  write({ type: 'result', subtype: 'success' });
+
+  send('capped');
+  write({ type: 'system', subtype: 'init', session_id: 'S', model: 'claude-test' });
+  write({ type: 'user', isReplay: true, uuid: messages.at(-1).uuid });
+  write({ type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [] } });
+  assert.equal(outcomes.length, 3);
+  write({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'limit' });
+  assert.deepEqual(outcomes.at(-1), ['capped', false]);
+});
+
+test('Claude keeps an interrupted turn separate from the next input receipt', () => {
+  const spawnImpl = fakeSpawn();
+  const handle = createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: false })
+    .start({ id: 'rn-owner-interrupt', cwd: os.tmpdir(), env: {}, emit() {}, onExit() {} });
+  const { child } = spawnImpl.calls[0];
+  const outcomes = [];
+  const write = message => child.stdout.write(JSON.stringify(message) + '\n');
+  for (const label of ['interrupted', 'next']) {
+    handle.send(label, { ownerReceipt: { pending: () => true, settle: accepted => outcomes.push([label, accepted]) } });
+    if (label === 'interrupted') handle.cancel();
+  }
+  write({ type: 'result', subtype: 'success', stop_reason: 'cancelled' });
+  assert.deepEqual(outcomes, [['interrupted', false]]);
+  write({ type: 'assistant', message: { id: 'next-model-request', model: 'claude-test', content: [] } });
+  assert.deepEqual(outcomes, [['interrupted', false], ['next', true]]);
 });
