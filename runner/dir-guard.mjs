@@ -7,11 +7,11 @@
 // the internal-state refusal protects R0's hard gates for secrets (auth tokens/credentials) and Tier A security review independence
 // (agent/review/verdict state). Dynamic shell paths are ignored. Allowed dir roots: managed worktree / scratch / cache roots, test temp root ~/.cache/vs-test-tmp
 // (and a $TMPDIR/$VS_TEST_TMPDIR that resolves under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git
-// checkout.
+// checkout outside shared system temp roots.
 import { accessSync, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
+import { msysToWin, scratchRootsOf, sharedTempRootsOf, tokenize } from './git-guard.mjs';
 import { MOVE_DEST_FIELDS, MOVE_SOURCE_FIELDS, isWriteToolName, toolPaths } from './source-guard.mjs';
 import { resolveManagedCacheRoot } from '../server/build-caches.mjs';
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot, testTempRoot } from '../server/scratch-paths.mjs';
@@ -1953,17 +1953,34 @@ function hasCheckout(dir) {
   }
 }
 
+const DIR_GUARD_EXTRA_POSIX_TEMP_ROOTS = Object.freeze(['/dev/shm']);
+
+/** Shared system temp roots excluded from dir-guard's checkout exemption (reuses git-guard's roots plus POSIX /dev/shm). */
+export function dirGuardSharedTempRootsOf({ platform = process.platform, home } = {}) {
+  const roots = sharedTempRootsOf({ platform, home });
+  if (platform !== 'win32') roots.push(...DIR_GUARD_EXTRA_POSIX_TEMP_ROOTS);
+  return roots;
+}
+
 /** True when a new dir at `target` is in a place scratch or project work belongs. Every comparison is on resolved paths. */
-export function isManagedDir(target, { env = process.env } = {}) {
+export function isManagedDir(target, { env = process.env, sharedTempRoots } = {}) {
   const at = real(target);
   const home = path.resolve(env.HOME || os.homedir());
   // R19 test temp: this also covers a $TMPDIR that resolves under it.
   const roots = [resolveManagedWorktreeRoot(env), resolveManagedScratchRoot(env), resolveManagedCacheRoot(env), testTempRoot(home)];
   if (roots.some((r) => within(at, real(r)))) return true;
   if (scratchRootsOf(env).map((r) => real(r)).filter((r) => path.dirname(r) !== r).some((r) => within(at, r) && (path.basename(r).startsWith('vs-') || path.relative(r, at).split(path.sep)[0].startsWith('vs-')))) return true;
+  // Shared system temp roots (e.g. /tmp, /var/tmp, /dev/shm) must never grant a checkout exemption,
+  // even when TMPDIR is overridden or a stray/real .git exists at or inside one.
+  const tempRoots = [...new Set(
+    (sharedTempRoots ?? dirGuardSharedTempRootsOf({ home }))
+      .map((r) => real(r))
+      .filter((r) => path.dirname(r) !== r)
+  )];
   const realHome = real(home);
   for (let d = path.dirname(at); path.dirname(d) !== d; d = path.dirname(d)) {
-    if (d !== realHome && hasCheckout(d)) return true;
+    if (d === realHome || tempRoots.some((r) => within(d, r) || within(r, d))) continue;
+    if (hasCheckout(d)) return true;
   }
   return false;
 }
@@ -2000,8 +2017,8 @@ export function isToolStateDir(target, { env = process.env } = {}) {
  * non-temp git checkout, the VS temp area, and tool state dirs. idea-2949: the hook used to skip the tool-state allowance, so the same
  * mkdir passed on ACP and was refused on Claude.
  */
-export function isWorkerAllowedDir(target, { env = process.env } = {}) {
-  return isManagedDir(target, { env }) || isToolStateDir(target, { env });
+export function isWorkerAllowedDir(target, { env = process.env, sharedTempRoots } = {}) {
+  return isManagedDir(target, { env, sharedTempRoots }) || isToolStateDir(target, { env });
 }
 
 const VS_MANAGED_SUBDIRS = ['worktrees', 'scratch', 'cache'];

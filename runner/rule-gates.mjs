@@ -110,9 +110,9 @@ export function pollCommandRefusal(command) {
 }
 
 /** R19 for the PATH gate: `mkdir <args>` run in `cwd` must stay inside the managed roots / a checkout. */
-export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env } = {}) {
+export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env, sharedTempRoots } = {}) {
   const quoted = (args ?? []).map((a) => `'${String(a).replace(/'/g, `'\\''`)}'`).join(' ');
-  const bad = dirsCreatedBy(`mkdir ${quoted}`, { cwd, env }).find((p) => !isWorkerAllowedDir(p, { env }));
+  const bad = dirsCreatedBy(`mkdir ${quoted}`, { cwd, env }).find((p) => !isWorkerAllowedDir(p, { env, sharedTempRoots }));
   return bad ? dirGuardRefusal(bad) : null;
 }
 
@@ -133,27 +133,27 @@ export function mktempStateRefusal(command, { cwd = process.cwd(), env = process
 }
 
 /** R19 for worker shell hooks: mkdir / git clone / cp -r outside managed roots, and R0 hard gate for mktemp -d targeting ~/.vibesquad internal state (protects secrets and Tier A security review independence). */
-export function scratchCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
+export function scratchCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false, sharedTempRoots } = {}) {
   const badState = mktempStateRefusal(command, { cwd, env, powershell });
   if (badState) return badState;
   const src = String(command ?? '');
   if (!/\b(mkdir|md|clone|cp|copy-item|new-item)\b/i.test(src)) return null;
   const { dirs, uncertain, uncertainReason } = analyzeDirsCreatedBy(src, { cwd, env, powershell, mktemp: 'exclude' });
-  const bad = dirs.find((p) => !isWorkerAllowedDir(p, { env }));
+  const bad = dirs.find((p) => !isWorkerAllowedDir(p, { env, sharedTempRoots }));
   if (bad) return dirGuardRefusal(bad);
   if (!uncertain) return null;
   return dirGuardRefusal(uncertain, { reason: uncertainRefusalReason(uncertain, uncertainReason) });
 }
 
 /** The PreToolUse hook's worker-only checks for protected writes, R19 and R6. */
-export function hookRuleRefusal(input, { env = process.env } = {}) {
+export function hookRuleRefusal(input, { env = process.env, sharedTempRoots } = {}) {
   const protectedWrite = workerToolRefusal(input, input?.cwd, env);
   if (protectedWrite) return protectedWrite;
   const tool = input?.tool_name;
   if (tool !== 'Bash' && tool !== 'PowerShell') return writeGuardRefusal(input, { cwd: input?.cwd || process.cwd(), env });
   const command = input?.tool_input?.command;
   if (typeof command !== 'string') return null;
-  return scratchCommandRefusal(command, { cwd: input?.cwd || process.cwd(), env, powershell: tool === 'PowerShell' }) ?? pollCommandRefusal(command);
+  return scratchCommandRefusal(command, { cwd: input?.cwd || process.cwd(), env, powershell: tool === 'PowerShell', sharedTempRoots }) ?? pollCommandRefusal(command);
 }
 
 /**
