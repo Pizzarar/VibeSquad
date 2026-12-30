@@ -508,6 +508,13 @@ html[data-skin="final-mock"] .phone-home-project-name {
   background: var(--panel-hi, var(--surface-1));
   border: 1px solid var(--pink-t, var(--st-err, #ff68a8));
 }
+@media (max-width: 480px) {
+  .phone-try .phone-home-alert {
+    flex-direction: column;
+    align-items: flex-start;
+    overflow-wrap: anywhere;
+  }
+}
 .phone-home-more-btn { align-self: flex-start; }
 
 /* Override 32px desktop mock button height to meet 44px touch targets on phone */
