@@ -27,16 +27,18 @@ const deepseekProvider = deepseekBalance.integrationId;
 // Claude's unifiedWindows keys -> our window ids. Add 'five_hour' here is already mapped, so a plan with a 5h window just works.
 const CLAUDE_WINDOWS = { five_hour: '5h', seven_day: 'weekly' };
 
-// Numeric input is epoch MILLISECONDS (callers holding seconds multiply by 1000); strings go through Date.parse.
+const isUnsetReset = (v) => v == null || (typeof v === 'string' && v.trim() === '');
+
+// Numeric input is epoch MILLISECONDS. Null means unset, undefined means malformed.
 function normalizeResetsAt(v) {
-  if (v === null || v === undefined || v === '') return null;
+  if (isUnsetReset(v)) return null;
   const ms = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : NaN;
-  if (!Number.isFinite(ms) || ms <= 0) return null;
+  if (!Number.isFinite(ms) || ms <= 0) return undefined;
   const d = new Date(ms);
-  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
 }
 
-// rate_limit_event -> [{ window, usedPct, resetsAt }]. utilization is a 0-1 fraction, resetsAt epoch seconds (values <= 1e9, e.g. a stray 1/true, are not real timestamps and read as null).
+// rate_limit_event -> [{ window, usedPct, resetsAt }]. utilization is a 0-1 fraction, resetsAt epoch seconds.
 // Windows other than 5h/weekly (e.g. seven_day_opus) are ignored.
 export function parseClaudeRateLimit(m) {
   const info = m?.rate_limit_info;
@@ -47,10 +49,12 @@ export function parseClaudeRateLimit(m) {
   const out = [];
   for (const [key, w] of Object.entries(windows)) {
     const window = CLAUDE_WINDOWS[key];
-    if (!window || !Number.isFinite(w?.utilization)) continue;
+    if (!window || !Number.isFinite(w?.utilization) || w.utilization < 0 || w.utilization > 1) continue;
     const rawReset = w.resetsAt ?? info.resetsAt;
-    const resets = rawReset === null || rawReset === undefined || rawReset === '' ? NaN : Number(rawReset);
-    out.push({ window, usedPct: round1(w.utilization * 100), resetsAt: Number.isFinite(resets) && resets > 1e9 ? normalizeResetsAt(resets * 1000) : null });
+    const seconds = typeof rawReset === 'number' || typeof rawReset === 'string' ? Number(rawReset) : NaN;
+    const resetsAt = isUnsetReset(rawReset) ? null : seconds > 1e9 ? normalizeResetsAt(seconds * 1000) : undefined;
+    if (resetsAt === undefined) continue;
+    out.push({ window, usedPct: round1(w.utilization * 100), resetsAt });
   }
   return out;
 }
@@ -67,8 +71,11 @@ export function parseAgyUsage(text, usageProvider = defaultUsageProvider) {
     const window = AGY_WINDOWS[label];
     const remaining = /^(\d+(?:\.\d+)?)%$/.exec(pct ?? '');
     if (!provider || !window || !remaining) continue;
-    const t = Date.parse(reset);
-    out.push({ provider, window, usedPct: round1(100 - Number(remaining[1])), resetsAt: Number.isFinite(t) && t > 0 ? new Date(t).toISOString() : null });
+    const remainingPct = Number(remaining[1]);
+    if (remainingPct > 100) continue;
+    const resetsAt = reset === '-' || reset?.toUpperCase() === 'N/A' ? null : normalizeResetsAt(reset);
+    if (resetsAt === undefined) continue;
+    out.push({ provider, window, usedPct: round1(100 - remainingPct), resetsAt });
   }
   return out;
 }
@@ -99,6 +106,8 @@ export class LimitStore {
   record({ provider, window, usedPct, resetsAt, source = 'provider', agentId = null }, now = Date.now()) {
     if (isForbiddenRealHome(this.file)) return null; // a test must never write the developer's real ~/.vibesquad
     const normResetsAt = normalizeResetsAt(resetsAt);
+    // An invalid poll must not replace a reading or refresh its last successful check.
+    if (normResetsAt === undefined || !Number.isFinite(usedPct) || usedPct < 0 || usedPct > 100) return null;
     const key = `${provider}|${window}`;
     const prev = this.last.get(key);
     const checkedAt = new Date(now).toISOString();
@@ -631,9 +640,11 @@ export function parseOpencodeGoUsage(body) {
     const window = GO_WINDOW_KEYS[k];
     if (!window || !m || typeof m !== 'object') continue;
     const pct = typeof m.percent === 'number' ? m.percent : typeof m.percent === 'string' && m.percent.trim() ? Number(m.percent) : NaN;
-    if (!Number.isFinite(pct)) continue;
+    if (!Number.isFinite(pct) || pct < 0) continue;
     if (out.some((o) => o.window === window)) continue;
-    out.push({ window, usedPct: round1(Math.max(0, Math.min(100, pct))), resetsAt: normalizeResetsAt(m.resetsAt), rateLimited: GO_RATE_LIMITED_RE.test(String(m.status ?? '')) });
+    const resetsAt = normalizeResetsAt(m.resetsAt);
+    if (resetsAt === undefined) continue;
+    out.push({ window, usedPct: round1(Math.min(100, pct)), resetsAt, rateLimited: GO_RATE_LIMITED_RE.test(String(m.status ?? '')) });
   }
   return out.length ? out : null;
 }
@@ -685,7 +696,7 @@ export class GoUsageStateStore {
       checkedAt: typeof checkedAt === 'string' && checkedAt ? checkedAt : new Date(now).toISOString(),
       rateLimited: (Array.isArray(rateLimited) ? rateLimited : [])
         .filter((w) => w && typeof w.window === 'string' && GO_WINDOW_KEYS[w.window])
-        .map((w) => ({ window: GO_WINDOW_KEYS[w.window], resetsAt: normalizeResetsAt(w.resetsAt) })),
+        .map((w) => ({ window: GO_WINDOW_KEYS[w.window], resetsAt: normalizeResetsAt(w.resetsAt) ?? null })),
     };
     mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = `${this.file}.${process.pid}.${Date.now()}.tmp`;
@@ -970,7 +981,9 @@ export async function readCodexRolloutUsage({ env = process.env, realHome = os.h
       if (!Number.isSafeInteger(minutes) || minutes <= 0 || age > minutes * 60_000) continue;
       if (!Number.isFinite(usedPct) || usedPct < 0 || usedPct > 100) continue;
       const window = minutes === 300 ? '5h' : minutes === 10080 ? 'weekly' : `${minutes}m`;
-      const resetsAt = Number.isFinite(slot.resets_at) ? normalizeResetsAt(slot.resets_at * 1000) : null;
+      const rawReset = slot.resets_at;
+      const resetsAt = rawReset == null ? null : Number.isFinite(rawReset) ? normalizeResetsAt(rawReset * 1000) : undefined;
+      if (resetsAt === undefined) continue;
       if (!windows.has(window)) windows.set(window, { window, usedPct, resetsAt });
     }
     if (windows.size) return { plan_type: codexPlanType(sample.rateLimits.plan_type), windows: [...windows.values()] };
