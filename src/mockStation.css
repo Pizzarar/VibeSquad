@@ -1,5 +1,13 @@
 /* Mock station (MockArtifactPane) styles. */
 .mock-station { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; max-width: 100%; gap: 8px; padding: 10px; box-sizing: border-box; color: var(--text); }
+/* The standalone ?mock route has no shell to give the station a viewport height. */
+#root > .mock-station {
+  height: 100vh;
+  height: 100dvh;
+  overflow: auto;
+  padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right))
+    max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+}
 .mock-station-title { margin: 0; font-size: 14px; font-weight: 700; color: var(--text); }
 .mock-artifact-pane { display: flex; flex-direction: column; flex: 1 1 0; height: 100%; min-height: 0; min-width: 0; max-width: 100%; gap: 8px; }
 .mock-artifact-bar { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); flex: none; }
