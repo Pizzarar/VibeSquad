@@ -817,8 +817,8 @@ async function todayReviewBranches(repo, now, allBranches = null) {
   return { base, existing };
 }
 
-function nextTodayBranchName(base, existing, makeDest) {
-  if (!existing.length && (!makeDest || !fs.lstatSync(makeDest(base), { throwIfNoEntry: false }))) return base;
+function nextTodayBranchName(base, existing, makeDest, stopAt) {
+  if (!existing.length && (!makeDest || !fs.lstatSync(makeDest(base), { throwIfNoEntry: false }) || stopAt?.(makeDest(base)))) return base;
   const re = new RegExp(`^${escapeRe(base)}(?:-r(\\d+))?$`);
   let maxN = 1;
   for (const b of existing) {
@@ -830,7 +830,7 @@ function nextTodayBranchName(base, existing, makeDest) {
     const branch = base + "-r" + String(next).padStart(2, "0");
     if (!makeDest) return branch;
     const dest = makeDest(branch);
-    if (!fs.lstatSync(dest, { throwIfNoEntry: false })) return branch;
+    if (!fs.lstatSync(dest, { throwIfNoEntry: false }) || stopAt?.(dest)) return branch;
     if (occupied.has(dest)) break;
     occupied.add(dest);
   }
@@ -1981,8 +1981,14 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     };
   }
 
+  const isSkippedWorktree = (dest) => skippedTodayBranches.some((b) => {
+    const wt = wtMap.get(b);
+    return typeof wt === "string" && samePath(wt, dest);
+  });
+  const isUnownedWorktree = (dest) => isRegisteredWorktree(dest) && !isSkippedWorktree(dest);
+
   // 2. No usable branch from today yet: look for the newest review branch with real open work.
-  const targetBranch = nextTodayBranchName(base, existing, wtPath ? null : makeDest);
+  const targetBranch = nextTodayBranchName(base, existing, wtPath ? null : makeDest, isUnownedWorktree);
   const candidateBranches = skippedTodayBranches.length ? allBranches.filter((b) => !skippedTodayBranches.includes(b)) : allBranches;
   const open = await newestOpenReview(repo, main, { expectedCommonDir: repoInfo.commonDirReal, allBranches: candidateBranches, wtMap, mainSha, mainSheet, warnings, todayBase: base });
   const openNeedsMainBase = Boolean(open && !open.hasAppliedEdits && (open.behindCount > 0 || (open.undecidedAppliedFiles?.length ?? 0) > 0));
@@ -2074,6 +2080,9 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
   // Create today's new branch in the first eligible folder.
   assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, targetBranch);
   const dest = makeDest(targetBranch);
+  if (fs.lstatSync(dest, { throwIfNoEntry: false }) && ((wtPath && targetBranch === base) || isUnownedWorktree(dest))) {
+    throw new MarkError(`review worktree folder already exists but is not on ${targetBranch}; remove it or finish that session`, 409);
+  }
 
   const startFromMain = !open || openNeedsMainBase;
   const startRef = startFromMain ? main : open.branch;

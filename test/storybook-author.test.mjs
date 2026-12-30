@@ -571,6 +571,30 @@ test("S4: worktree switched off expected storybook/review-* branch is refused wi
   }
 }));
 
+test("S4b: worktree branch renamed to an ordinary branch is refused with 409 without creating -r02 sibling", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const wtRoot = path.join(fake.root, "wt");
+  try {
+    const api = authorFor(fake.clone, { now: NOW, managedPath: wtPathFor(wtRoot), allowedGitRoots: [fake.root] });
+    await api.mutate({ action: "line-add", speaker: "popper", key: "seed", text: "Seed." });
+    const wt = path.join(wtRoot, "storybook-review-2026-12-26");
+    const head = git(wt, "rev-parse", "HEAD");
+
+    // Rename the checked-out review branch to an ordinary branch name.
+    git(wt, "branch", "-m", "ordinary-branch");
+    await assert.rejects(
+      api.mutate({ action: "line-add", speaker: "popper", key: "nope", text: "Nope." }),
+      (e) => e.status === 409 && /review worktree folder already exists but is not on storybook\/review-2026-12-26/i.test(e.message),
+    );
+    assert.equal(git(wt, "rev-parse", "HEAD"), head, "nothing committed after renaming review branch");
+    assert.equal(git(wt, "branch", "--show-current"), "ordinary-branch", "ordinary branch left intact");
+    assert.deepEqual(fs.readdirSync(wtRoot), ["storybook-review-2026-12-26"], "no -r02 sibling folder created");
+    assert.equal(git(fake.clone, "for-each-ref", "--format=%(refname:short)", "refs/heads/storybook/review-*"), "", "no review sibling branch created");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
 test("S5: undo reverts author HEAD via new commit, rejects stale/non-author commits with 409 and non-owner with 403", async () => withGitEnv(async () => {
   const fake = makeFakeRepo();
   const savedHome = process.env.VIBESQUAD_HOME;
