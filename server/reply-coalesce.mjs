@@ -128,6 +128,7 @@ export function joinInto(target, next, { trailing = [], snapshot = false } = {})
   if (next.turnId != null) out.turnId = next.turnId;
   if (next.turnEnd) out.turnEnd = true;
   if (next.ownerBoundary) out.ownerBoundary = true;
+  if (next.completedIdleSeq != null) out.completedIdleSeq = next.completedIdleSeq;
   return out;
 }
 
