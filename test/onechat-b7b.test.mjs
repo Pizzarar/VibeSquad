@@ -9,6 +9,7 @@ import { once } from "node:events";
 import { Runner } from "../runner/runner.mjs";
 import { LogStore } from "../runner/log.mjs";
 import { createServer } from "../runner/server.mjs";
+import { RunnerHttpError } from "../server/backend/runner-client.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { runnerPaseoFacade } from "../server/backend/runner-hooks.mjs";
 import { seedDefaultPack } from "../server/profiles.mjs";
@@ -398,4 +399,25 @@ test("B7b raw restart roster resolves labels, keeps the cap and ignores a retire
   assert.match(sent[1].text, /Context chips/);
   assert.doesNotMatch(sent[1].text, /owner text/);
   assert.ok(sent[1].text.slice(sent[1].text.indexOf("# Context chips")).length <= 6000);
+});
+
+test("One Chat passes a runner resend conflict through the pilot route", async t => {
+  const { lead, opts, scope, listAgents } = setup(t);
+  const rejected = Object.assign(new RunnerHttpError(409, "Coordinator changed"), { code: "OWNER_RESEND_CONFLICT" });
+  const body = { text: "Try again", resendOwnerInput: { agentId: "rn-previous", seq: 5 } };
+  const post = error => handleRunnerApi(
+    { method: "POST", url: "/__vibesquad/runner/agents/" + lead.id + "/input" }, {}, {
+      ...opts, homeDir: opts.baseHome, caller: { kind: "owner" }, readBody: async () => body,
+      sendJson: (_, status, response) => ({ status, response }),
+      backend: {
+        fetchAgent: async () => ({ agent: lead }), listAgents,
+        sendAgentPrompt: async () => { throw error; },
+      },
+    });
+  const result = await post(rejected);
+  assert.equal(result.status, 409);
+  assert.equal(result.response.code, "OWNER_RESEND_CONFLICT");
+  assert.match(result.response.error, /Coordinator changed/);
+  assert.equal((await post(Object.assign(new RunnerHttpError(409, "Other conflict"), { code: "INTERNAL_CODE" }))).response.code, undefined);
+  assert.equal(await withReplyLane(scope, lane => lane.reply), undefined);
 });

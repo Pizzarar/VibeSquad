@@ -4,7 +4,7 @@ import { isRunnerId, runnerDismissOwnerInput, runnerListUndeliveredOwnerInputs, 
 
 const itemId = ({ agentId, seq }: UndeliveredOwnerInput) => `${agentId}-${seq}`;
 
-export function UndeliveredOwnerMessages({ team, targetId }: { team: string; targetId?: string }) {
+export function UndeliveredOwnerMessages({ team, lane, targetId }: { team: string; lane: string; targetId?: string }) {
   const [items, setItems] = useState<UndeliveredOwnerInput[]>([]);
   const [actions, setActions] = useState<Record<string, { busy: boolean; error?: string }>>({});
   const pending = useRef(new Set<string>());
@@ -15,14 +15,14 @@ export function UndeliveredOwnerMessages({ team, targetId }: { team: string; tar
     const load = async () => {
       const readRevision = revision.current;
       try {
-        const result = await runnerListUndeliveredOwnerInputs(team, controller.signal);
+        const result = await runnerListUndeliveredOwnerInputs(team, lane, controller.signal);
         if (!controller.signal.aborted && revision.current === readRevision && Array.isArray(result.items)) setItems(result.items);
       } catch { /* Brief disconnects leave the messages already on screen. */ }
     };
     void load();
     const timer = window.setInterval(() => void load(), 5000);
     return () => { controller.abort(); window.clearInterval(timer); };
-  }, [team, targetId]);
+  }, [team, lane, targetId]);
 
   const act = async (item: UndeliveredOwnerInput, resend: boolean) => {
     const id = itemId(item);
@@ -56,7 +56,7 @@ export function UndeliveredOwnerMessages({ team, targetId }: { team: string; tar
 
   return <DroppedQueuedBanner
     testId="undelivered-owner-messages"
-    items={items.filter(item => item.team.toLowerCase() === team.toLowerCase()).map(item => ({ ...item, id: itemId(item) }))}
+    items={items.filter(item => item.team.toLowerCase() === team.toLowerCase() && item.lane.toLowerCase() === lane.toLowerCase()).map(item => ({ ...item, id: itemId(item) }))}
     heading="Not delivered — resend?"
     actions={item => <>
       {actions[item.id]?.error && <span role="status">{actions[item.id].error}</span>}

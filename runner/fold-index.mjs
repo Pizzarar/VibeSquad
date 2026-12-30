@@ -125,7 +125,12 @@ export function foldEvent(st, e) {
       st.stopped = null;
       // Tracked coordinator input belongs to the delivery ledger, outside the restart replay queue.
       if (e.ownerInput && Number.isSafeInteger(e.seq) && typeof e.text === 'string') {
-        st.ownerInputs.set(e.seq, { text: e.ownerInput.text, team: e.ownerInput.team, ts: e.ts, undelivered: false });
+        // Older ledger entries predate the lane field. Use the source lane as it stood at this input event.
+        const lane = e.ownerInput.lane ?? st.meta?.lane ?? st.meta?.labels?.lane;
+        st.ownerInputs.set(e.seq, {
+          text: e.ownerInput.text, team: String(e.ownerInput.team ?? '').trim().toLowerCase(),
+          lane: String(lane ?? '').trim().toLowerCase(), ts: e.ts, undelivered: false,
+        });
       } else if (typeof e.text === 'string') {
         const seq = Number.isSafeInteger(e.seq) ? { seq: e.seq } : {};
         // idea-869: `resume` marks a cut turn's continue (CONTINUE_PROMPT): recovery keeps it first and its own turn (turnGroups).

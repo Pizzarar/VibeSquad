@@ -23,7 +23,7 @@ import { SHELL_NAV_SELECTOR, useChatHostSpot } from "./ShellV2ChatDock";
 import { startOneChatSwap } from "./oneChatSwap";
 import { handoffMountKey } from "./oneChatHandoff";
 import { etClock, etDateTime } from "./etTime";
-import { isWorkingAgent, quickBugsPinForSquad } from "./pins";
+import { hubPinForSquad, isWorkingAgent, quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError } from "./shellV2RightStackLogic";
@@ -579,6 +579,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const chatOffers = chatDecisions?.agentId === overlord?.id ? chatDecisions?.offers ?? [] : [];
   // Chat offers belong to the resolved chat project (the hub on Home), so mirror-suppress against it, not the null route.
   const chatProjectId = chatView?.team.id ?? projectId;
+  const chatLaneId = overlord
+    ? chatView?.members.find(member => member.agent.id === overlord.id)?.laneId
+    : hubPinForSquad(view)?.lane.id;
   // One selector (cockpitNeeds) builds every card; this header count and the project's rail badge read the same list.
   // In a hub fallback the shown chat is not this project's: its offers stay in that chat and mirror nothing.
   const attentionRows = canDecide && view ? needsYouRows([view], Date.now()) : [];
@@ -777,7 +780,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               </button>}
             </header>
           )}
-          {canDecide && chatProjectId && <UndeliveredOwnerMessages key={chatProjectId} team={chatProjectId} targetId={overlord?.id} />}
+          {canDecide && chatProjectId && chatLaneId && <UndeliveredOwnerMessages key={`${chatProjectId}/${chatLaneId}`} team={chatProjectId} lane={chatLaneId} targetId={overlord?.id} />}
           {overlord
             ? <>
               <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>

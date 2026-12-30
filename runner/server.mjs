@@ -19,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { admitPilotInput, liveReplyLead } from '../server/owner-replies.mjs';
+import { OWNER_RESEND_CONFLICT } from '../server/input-provenance.mjs';
 import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { RUNNER_ENTRY, readDiskFilesBatch, runnerImportClosure } from '../server/runner-closure.mjs';
@@ -212,7 +213,10 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (isAgent) return forbid(res, 'owner input notices require admin access');
         if (req.method === 'GET') {
           res.setHeader('Cache-Control', 'no-store');
-          return json(res, 200, { items: runner.undeliveredOwnerInputs(url.searchParams.get('team')?.toLowerCase()) });
+          const team = url.searchParams.get('team')?.trim();
+          const lane = url.searchParams.get('lane')?.trim();
+          if (!team || !lane) return json(res, 400, { error: 'Squad and lane are required' });
+          return json(res, 200, { items: runner.undeliveredOwnerInputs(team, lane) });
         }
         if (req.method === 'POST') {
           const b = await readBody(req, maxBodyBytes);
@@ -475,7 +479,9 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           const rec = runner.status(id);
           const labels = { ...rec?.meta?.labels, ...rec?.meta };
           if (!rec || rec.status === 'exited' || !liveReplyLead({ ...rec, labels }, ticket, loadTeamsRegistry())) {
-            throw new Error('Pilot delivery target changed');
+            const error = new Error('Pilot delivery target changed');
+            if (resend) Object.assign(error, { status: 409, code: OWNER_RESEND_CONFLICT });
+            throw error;
           }
           return send(receipt);
         }) : send();
@@ -574,7 +580,9 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       }
       return json(res, 404, { error: 'not found' });
     } catch (err) {
-      return json(res, err.status ?? 400, { error: err.message });
+      return json(res, err.status ?? 400, {
+        error: err.message, ...(err.status === 409 && err.code === OWNER_RESEND_CONFLICT ? { code: err.code } : {}),
+      });
     }
   };
   return http.createServer(async (req, res) => {

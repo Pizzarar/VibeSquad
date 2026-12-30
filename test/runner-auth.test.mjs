@@ -1516,19 +1516,16 @@ test("owner delivery notices and resend use the existing owner input route", asy
   const s = await squad();
   t.after(s.stop);
   const source = s.ids.lead;
-  const destination = s.ids.overlord;
+  const destination = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: { role: "lead", team: "sq", lane: "art" } });
   const text = "Preserve  this exact owner text.";
   await s.call("admin", "POST", `/agents/${source}/input`, { owner: true, text });
   s.runner.updateMeta(source, { role: "former-lead" });
-  const noticePath = "/undelivered-owner-inputs?team=sq";
+  const noticePath = "/undelivered-owner-inputs?team=sq&lane=art";
   assert.equal((await s.call(s.via(s.ids.worker), "GET", noticePath)).status, 403);
-  const localClient = {
-    async request(method, route, body) {
-      const reply = await s.call("admin", method, route, body);
-      if (reply.status >= 400) throw Object.assign(new Error(reply.body.error), { status: reply.status });
-      return reply.body;
-    },
-  };
+  const home = tmp();
+  const localClient = new RunnerClient({ home, caller: null });
+  void localClient.home;
+  localClient.conn = { port: s.port, token: ADMIN };
   const backend = new RunnerBackend({ client: localClient, hooks: false });
   const api = async (caller, method, path, body) => {
     let reply;
@@ -1545,6 +1542,11 @@ test("owner delivery notices and resend use the existing owner input route", asy
   const [{ agentId, seq, text: original }] = list.response.items;
   assert.equal(original, text);
   assert.equal(agentId, source);
+  assert.deepEqual((await api(owner, "GET", "/undelivered-owner-inputs?team=sq&lane=sq")).response.items, []);
+  assert.equal((await api(owner, "GET", "/undelivered-owner-inputs?team=sq")).status, 400);
+  const rejected = await api(owner, "POST", `/agents/${s.ids.overlord}/input`, { text, resendOwnerInput: { agentId, seq } });
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.response.code, "OWNER_RESEND_CONFLICT");
   const sent = await api(owner, "POST", `/agents/${destination}/input`, { text, resendOwnerInput: { agentId, seq } });
   assert.equal(sent.status, 200);
   assert.deepEqual(s.runner.timeline(destination).filter(row => row.type === "input").map(row => row.text), [text]);

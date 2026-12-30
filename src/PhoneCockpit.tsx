@@ -1251,9 +1251,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     );
   } else if (chatShown === "overlord") {
     const m = zones.overlord.member;
+    const lane = zones.hub?.lane.id;
     bodyAgentId = m?.agent.id;
     body = <>
-      {deviceRole === "owner" && !localReadOnly && view && <UndeliveredOwnerMessages key={view.team.id} team={view.team.id} targetId={m?.agent.id} />}
+      {deviceRole === "owner" && !localReadOnly && view && lane && <UndeliveredOwnerMessages key={`${view.team.id}/${lane}`} team={view.team.id} lane={lane} targetId={m?.agent.id} />}
       {m ? (
         <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions compactOverlordChat={mockPhoneChat} composerPrompts={phonePrompts} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
       ) : (

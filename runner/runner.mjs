@@ -21,7 +21,8 @@ import { applyEnvRedactShim, applyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, i
 import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
-import { isOwnerInputRow } from '../server/input-provenance.mjs';
+import { isRetiredRole, resolveLeadWinner } from '../server/identity.mjs';
+import { isOwnerInputRow, OWNER_RESEND_CONFLICT } from '../server/input-provenance.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
 import { LEAD_MODEL_PICK_LABEL } from '../server/coordinator-profiles.mjs';
@@ -41,6 +42,15 @@ const META_FIELDS = ['squad', 'team', 'lane', 'role', 'ord', 'profile', 'title',
 // Retry receipts are scoped to this runner process and expire from the original send.
 const INPUT_RECEIPT_TTL_MS = 10 * 60_000;
 const MAX_INPUT_RECEIPTS = 4096;
+
+const OWNER_COORDINATOR_ROLES = ['lead', 'overlord'];
+const RETIRED_LEAD_ROLES = ['former-lead', 'old-lead', 'retired', 'old'];
+const RETIRED_COORDINATOR_ROLES = [...RETIRED_LEAD_ROLES, 'former-overlord'];
+const scopeKey = value => String(value ?? '').trim().toLowerCase();
+const resendConflict = () => Object.assign(
+  new Error('The message or current coordinator changed. Refresh One Chat and try again.'),
+  { status: 409, code: OWNER_RESEND_CONFLICT },
+);
 
 export function isClientMsgId(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 64 && !/[^\w-]/.test(value);
@@ -3263,6 +3273,10 @@ export class Runner {
   }
 
   send(id, text, opts = {}) {
+    const source = opts.resendOwnerInput;
+    if (source && (opts.owner !== true || opts.senderId || opts.serverPing || opts.steerOnly || opts.origin === 'bg-wake')) {
+      throw resendConflict();
+    }
     let targetId = id;
     let redirectedTo = null;
     if (opts.origin === 'bg-wake') {
@@ -3296,16 +3310,10 @@ export class Runner {
     const { clientMsgId } = opts;
     const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
     const sendInput = () => {
-      const source = opts.resendOwnerInput;
       if (!source) return this._sendInput(targetId, text, opts);
       const sourceInput = this._fold(source.agentId)?.ownerInputs.get(source.seq);
-      const target = this._fold(targetId);
-      const { role, team } = identityOf(target?.meta);
-      if (opts.owner !== true || sourceInput?.undelivered !== true || sourceInput.text !== (opts.ownerText ?? text) ||
-        !target || target.exit || target.archivedAt || isRetiredMeta(target.meta) ||
-        !['lead', 'overlord'].includes(role) || (team ?? '').toLowerCase() !== sourceInput.team.toLowerCase()) {
-        throw Object.assign(new Error('The message or current coordinator changed. Refresh One Chat and try again.'), { status: 409 });
-      }
+      if (sourceInput?.undelivered !== true || sourceInput.text !== (opts.ownerText ?? text) ||
+        !this._isCurrentOwnerCoordinator(targetId, sourceInput)) throw resendConflict();
       const ack = this._sendInput(targetId, text, opts);
       this.dismissOwnerInput(source.agentId, source.seq);
       return ack;
@@ -3315,7 +3323,7 @@ export class Runner {
     // An authenticated agent's IDs cannot collide with the owner's or another sender's.
     const receipts = this.#inputReceipts;
     const now = performance.now();
-    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId]);
+    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId, ...(source ? [source.agentId, source.seq, opts.ownerText ?? text] : [])]);
     const targetKey = redirectedTo ? JSON.stringify([targetId, opts.senderId ?? null, clientMsgId]) : key;
     const previous = receipts.get(key) ?? (targetKey !== key ? receipts.get(targetKey) : undefined);
     if (previous && previous.expiresAt > now) return withRedirect({ ...previous.ack });
@@ -3342,11 +3350,11 @@ export class Runner {
     // Persist the receipt in the very same event as the accepted input.
     if (opts.pilotReceipt) provenance.pilotReceipt = opts.pilotReceipt;
     const fold = opts.owner === true && !opts.senderId && !opts.serverPing ? this._fold(id) : null;
-    const { role, team } = identityOf(fold?.meta);
-    const tracked = !!fold && ['lead', 'overlord', 'former-lead', 'former-overlord', 'old-lead'].includes(role);
-    if (tracked) provenance.ownerInput = { text: typeof opts.ownerText === 'string' ? opts.ownerText : text, team: team ?? '' };
+    const { role, team, lane } = identityOf(fold?.meta);
+    const tracked = !!fold && (OWNER_COORDINATOR_ROLES.includes(role) || hasRole(fold.meta, RETIRED_COORDINATOR_ROLES));
+    if (tracked) provenance.ownerInput = { text: typeof opts.ownerText === 'string' ? opts.ownerText : text, team: scopeKey(team), lane: scopeKey(lane) };
     const recordUndelivered = () => {
-      if (opts.resendOwnerInput) throw Object.assign(new Error('The current coordinator cannot receive a message yet.'), { status: 409 });
+      if (opts.resendOwnerInput) throw resendConflict();
       const input = this._appendInput(id, text, [], opts, provenance).seq;
       this._settleOwnerInput(id, input, false);
       return { queued: false, undelivered: true };
@@ -3540,14 +3548,34 @@ export class Runner {
     this.queue = this.queue.filter((job) => job.id !== id || job.ownerInput === undefined);
   }
 
-  undeliveredOwnerInputs(team) {
+  _isCurrentOwnerCoordinator(id, input) {
+    if (!input.team || !input.lane) return false;
+    const candidates = [];
+    for (const other of this.store.ids()) {
+      const fold = this._fold(other);
+      if (!fold?.created || fold.exit || fold.archivedAt || isRetiredMeta(fold.meta)) continue;
+      const { role, team, lane, labels } = identityOf(fold.meta);
+      if (!OWNER_COORDINATOR_ROLES.includes(role) || scopeKey(team) !== input.team || scopeKey(lane) !== input.lane ||
+        /^(1|true)$/i.test(String(labels.orphan ?? '').trim()) || /^\s*\(old\)/i.test(fold.meta?.title ?? '')) continue;
+      const status = !this.live.has(other) && fold.status !== 'parked' && !this.queue.some(j => j.id === other) ? 'lost' : fold.status;
+      if (status === 'lost' || status === 'error' || labels['handoff-successor']) continue;
+      candidates.push({ id: other, status, labels: projectedLabels(fold.meta), title: fold.meta?.title, createdAt: new Date(fold.created.ts).toISOString() });
+    }
+    const { winner, conflict } = resolveLeadWinner(candidates);
+    return !conflict && winner?.id === id && !this._resolveRetiredLeadTarget(id).inSwap;
+  }
+
+  undeliveredOwnerInputs(team, lane) {
     const rows = [];
     // Boot folds all logs. A delivery write also folds the source before appending its outcome.
     const ids = this._foldsWarm ? this.folds.keys() : this.store.ids();
     for (const id of ids) {
       if (this._foldsWarm && !this.folds.get(id)?.ownerInputs.size) continue;
       for (const [seq, input] of this._fold(id)?.ownerInputs ?? []) {
-        if (input.undelivered && (team === undefined || team === input.team.toLowerCase())) rows.push({ agentId: id, seq, text: input.text, team: input.team, ts: input.ts });
+        if (input.undelivered && (team === undefined || scopeKey(team) === input.team) &&
+          (lane === undefined || scopeKey(lane) === input.lane)) {
+          rows.push({ agentId: id, seq, text: input.text, team: input.team, lane: input.lane, ts: input.ts });
+        }
       }
     }
     return rows.sort((a, b) => a.ts - b.ts);
@@ -4473,16 +4501,17 @@ function projectedLabels(meta) {
   return out;
 }
 
-// Same rule as server/identity.mjs isRetiredRole (former-*, old-lead, retired, old), applied to a log's folded meta (role + labels.role).
-function roleOf(meta) { return String(meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase(); }
+function roleOf(meta) { return scopeKey(meta?.role ?? meta?.labels?.role); }
 function roleFamily(meta) { return roleOf(meta).replace(/^former-/, ''); }
-function isRetiredMeta(meta) {
-  return [meta?.role, meta?.labels?.role].some((r) => { const v = String(r ?? '').trim().toLowerCase(); return v.startsWith('former-') || v === 'old-lead' || v === 'retired' || v === 'old'; });
+function hasRole(meta, roles) {
+  return [meta?.role, meta?.labels?.role].some(role => roles.includes(scopeKey(role)));
 }
-// A lead retired by a handoff (retirePredecessors / confirmTakeover relabel role to former-lead). old-lead / retired / old
-// are the older spellings server/identity.mjs normalizeRoleLabel also reads as former-lead; former-brainstorm etc. are not.
+function isRetiredMeta(meta) {
+  return hasRole(meta, RETIRED_COORDINATOR_ROLES) || [meta?.role, meta?.labels?.role].some(isRetiredRole);
+}
+// Agent redirects target retired leads, not Overlords or other former roles.
 function isRetiredLeadMeta(meta) {
-  return [meta?.role, meta?.labels?.role].some((r) => ['former-lead', 'old-lead', 'retired', 'old'].includes(String(r ?? '').trim().toLowerCase()));
+  return hasRole(meta, RETIRED_LEAD_ROLES);
 }
 
 const effModel = (created, meta) => meta?.model ?? created.model ?? undefined;

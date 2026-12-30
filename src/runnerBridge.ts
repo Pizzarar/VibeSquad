@@ -47,9 +47,9 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 const post = (id: string, action: string, body: unknown = {}) => call<unknown>(`/agents/${id}/${action}`, { method: "POST", body: JSON.stringify(body) });
 
 export type OwnerInputRef = { agentId: string; seq: number };
-export type UndeliveredOwnerInput = OwnerInputRef & { text: string; team: string; ts: number };
-export const runnerListUndeliveredOwnerInputs = (team: string, signal?: AbortSignal) =>
-  call<{ items: UndeliveredOwnerInput[] }>(`/undelivered-owner-inputs?team=${encodeURIComponent(team)}`, { signal });
+export type UndeliveredOwnerInput = OwnerInputRef & { text: string; team: string; lane: string; ts: number };
+export const runnerListUndeliveredOwnerInputs = (team: string, lane: string, signal?: AbortSignal) =>
+  call<{ items: UndeliveredOwnerInput[] }>(`/undelivered-owner-inputs?${new URLSearchParams({ team, lane })}`, { signal });
 export const runnerDismissOwnerInput = (input: OwnerInputRef) =>
   call<{ dismissed: boolean }>("/undelivered-owner-inputs", { method: "POST", body: JSON.stringify(input) });
 

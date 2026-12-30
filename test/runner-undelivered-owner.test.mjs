@@ -26,7 +26,7 @@ function fixture(t, options = {}) {
     ...options,
   });
   t.after(() => { runner.shutdown(); rmSync(dir, { force: true, recursive: true }); });
-  const lead = () => runner.create({ provider: "claude", cwd: dir, meta: { labels: { role: "lead", team: "sample", lane: "sample" } } });
+  const lead = (labels = {}) => runner.create({ provider: "claude", cwd: dir, meta: { labels: { role: "lead", team: "sample", lane: "sample", ...labels } } });
   return { runner, runs, lead, dir };
 }
 
@@ -117,4 +117,35 @@ test("queue-after-turn records the message now and waits for its own turn", (t) 
   run.prompts[0].receipt.settle(true);
   run.emit('status', { status: 'idle' });
   assert.deepEqual(run.prompts.map(row => row.text), ['first', text]);
+});
+
+test("owner notices stay in their original lane and only the current coordinator can resend them", (t) => {
+  const { runner, runs, lead } = fixture(t);
+  const source = lead({ role: "former-lead" });
+  const superseded = lead({ ord: "1" });
+  const current = lead({ ord: "2" });
+  const otherLane = lead({ lane: "other" });
+  runner.send(source, text, { owner: true });
+  runner.send(otherLane, "other lane text", { owner: true });
+  runs.get(otherLane).onExit({ code: 1 });
+  const [{ seq }] = runner.undeliveredOwnerInputs("sample", "sample");
+  assert.deepEqual(runner.undeliveredOwnerInputs("sample", "sample").map(row => [row.agentId, row.lane]), [[source, "sample"]]);
+  assert.deepEqual(runner.undeliveredOwnerInputs("sample", "other").map(row => row.agentId), [otherLane]);
+  const resend = { owner: true, resendOwnerInput: { agentId: source, seq } };
+  assert.throws(() => runner.send(otherLane, text, resend), { status: 409, code: "OWNER_RESEND_CONFLICT" });
+  assert.throws(() => runner.send(superseded, text, resend), { status: 409, code: "OWNER_RESEND_CONFLICT" });
+  assert.deepEqual(runs.get(superseded).prompts, []);
+  runner.send(current, text, resend);
+  assert.deepEqual(runs.get(current).prompts.map(row => row.text), [text]);
+  assert.deepEqual(runner.undeliveredOwnerInputs("sample", "sample"), []);
+});
+
+test("all retired coordinator aliases preserve late owner messages", (t) => {
+  const { runner, runs, lead } = fixture(t);
+  for (const role of ["former-lead", "former-overlord", "old-lead", "retired", "old"]) {
+    const id = lead({ role });
+    assert.equal(runner.send(id, role, { owner: true }).undelivered, true, role);
+    assert.deepEqual(runs.get(id).prompts, [], role);
+  }
+  assert.equal(undelivered(runner).length, 5);
 });

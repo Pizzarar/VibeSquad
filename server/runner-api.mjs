@@ -15,6 +15,7 @@ import { addCommitment, clientCollisionSourceId, formatAutoIntakeTitle, onCommit
 import { recordReplySourceMsgId } from "./owner-replies.mjs";
 import { isClientMsgId } from "../runner/runner.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
+import { OWNER_RESEND_CONFLICT } from "./input-provenance.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import { annotateOwnerChatForOpenDecisions } from "./decisions.mjs";
 
@@ -207,8 +208,9 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       res.setHeader?.("Cache-Control", "no-store");
       if (req.method === "GET") {
         const team = url.searchParams.get("team")?.trim().toLowerCase();
-        if (!team) return sendJson(res, 400, { error: "Squad is required" });
-        return sendJson(res, 200, await backend.listUndeliveredOwnerInputs(team));
+        const lane = url.searchParams.get("lane")?.trim().toLowerCase();
+        if (!team || !lane) return sendJson(res, 400, { error: "Squad and lane are required" });
+        return sendJson(res, 200, await backend.listUndeliveredOwnerInputs(team, lane));
       }
       if (req.method === "POST") {
         const body = await readBody(req);
@@ -401,7 +403,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           } else {
             r = await send(deliveredText);
           }
-          if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
+          if (pilot && !r?.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
           // One Chat K6: auto-create one "ask" commitment per owner message to a lane coordinator.
           // Idempotent on sourceMsgId; skips agent-to-agent sends, slash commands, and empty text.
           // A store failure logs a warning and never blocks delivery.
@@ -485,7 +487,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
     }
     return sendJson(res, 404, { error: "not found" });
   } catch (err) {
-    return sendJson(res, err?.status && err.status >= 400 ? err.status : 500, { error: String(err?.message ?? err), ...(err?.spawnRefused && err.code ? { code: err.code } : {}) });
+    return sendJson(res, err?.status && err.status >= 400 ? err.status : 500, { error: String(err?.message ?? err), ...((err?.spawnRefused && err.code) || (err?.status === 409 && err.code === OWNER_RESEND_CONFLICT) ? { code: err.code } : {}) });
   }
 }
 

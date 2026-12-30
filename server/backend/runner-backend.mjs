@@ -2234,8 +2234,8 @@ export class RunnerBackend {
     return agents;
   }
 
-  listUndeliveredOwnerInputs(team) {
-    return this.rc.request("GET", `/undelivered-owner-inputs?team=${encodeURIComponent(team)}`);
+  listUndeliveredOwnerInputs(team, lane) {
+    return this.rc.request("GET", `/undelivered-owner-inputs?${new URLSearchParams({ team, lane })}`);
   }
 
   dismissOwnerInput(input) {
@@ -2433,7 +2433,7 @@ export class RunnerBackend {
     try {
       return await post();
     } catch (err) {
-      if (!/not running/.test(String(err?.message ?? err))) throw err;
+      if (opts.resendOwnerInput || !/not running/.test(String(err?.message ?? err))) throw err;
       let revived;
       try {
         revived = await revive();
