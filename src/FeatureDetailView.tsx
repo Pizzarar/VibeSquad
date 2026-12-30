@@ -15,6 +15,8 @@ import { featureTabId, openAgent } from "./panes.ts";
 import { resolveTimelineDecideTarget } from "./ShellV2Timeline.tsx";
 import { usePendingPromises } from "./ShellV2PromiseTrack.tsx";
 import { useDeviceRole } from "./userName.ts";
+import { SuiteProgressRow } from "./SuiteProgress.tsx";
+import { useSuiteProgress } from "./suiteProgress.ts";
 import { useRunnerLink } from "./WorkingSignal.tsx";
 import { liveness } from "./workingSignalLogic.ts";
 import { useStationProject } from "./stations/project.ts";
@@ -389,6 +391,7 @@ export function FeatureDetailView({
   const owner = useDeviceRole() === "owner";
   const scheduler = useFeatureScheduler(project, owner);
   const pending = usePendingPromises(owner && project ? [project] : []);
+  const suiteProgress = useSuiteProgress({ enabled: owner && !!project, projectId: project });
   const link = useRunnerLink();
   const light = useLightTheme();
   const [now, setNow] = useState(() => Date.now());
@@ -409,8 +412,10 @@ export function FeatureDetailView({
       view,
       now,
       live: gate.known,
+      suiteProgressItems: suiteProgress.items,
+      suiteProgressLive: suiteProgress.live,
     }),
-    [featureKey, project, scheduler.status, pending.rows, view, now, gate.known],
+    [featureKey, project, scheduler.status, pending.rows, view, now, gate.known, suiteProgress.items, suiteProgress.live],
   );
 
   const planState = useFeaturePlan(project, model.proposalId, model.proposalRevision);
@@ -848,6 +853,13 @@ export function FeatureDetailView({
               <div className="fd-hero-copy">
                 <h1 className="fd-title" data-testid="fd-title">{model.title}</h1>
                 <p className="fd-subtitle" data-testid="fd-subtitle">{model.subtitle}</p>
+                {model.suiteProgress && (
+                  <SuiteProgressRow
+                    item={model.suiteProgress.item}
+                    lastKnown={!suiteProgress.live}
+                    compact
+                  />
+                )}
                 {scheduler.error && (
                   <p className="fd-stale" role="status" data-testid="fd-stale">
                     Couldn't refresh.{scheduler.loadedAt ? ` This is from ${formatEtTime(scheduler.loadedAt)} ET.` : ""}

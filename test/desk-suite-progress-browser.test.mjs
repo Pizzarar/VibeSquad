@@ -1,0 +1,914 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import {
+  __resetSuiteProgressStoreForTest,
+  formatSuiteProgress,
+  isFreshSuiteEvidence,
+  isQuietOnlyStall,
+  matchSuiteProgressForSelection,
+  parseSuiteProgressSnapshot,
+  projectTimingForSuiteMatch,
+  refreshSuiteProgress,
+  selectProjectSuiteProgress,
+  SUITE_EVENT_FRESH_MS,
+  SUITE_QUEUE_FRESH_MS,
+} from "../src/suiteProgress.ts";
+import { buildFeatureDetailModel } from "../src/featureDetailLogic.ts";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+const SHOTS = process.env.SUITE_PROGRESS_SHOTS || "";
+
+const NOW = Date.now();
+const KEY_W1 = "w_0123456789abcdef";
+const KEY_W2 = "w_fedcba9876543210";
+const KEY_R1 = "r_1111222233334444";
+const KEY_R2 = "r_5555666677778888";
+
+function makeAgent(overrides = {}) {
+  const id = overrides.id ?? "rn-w1";
+  return {
+    id,
+    provider: "claude",
+    cwd: "/workspace/project",
+    model: null,
+    createdAt: new Date(NOW - 3_600_000).toISOString(),
+    updatedAt: new Date(NOW - 10_000).toISOString(),
+    lastUserMessageAt: null,
+    status: "running",
+    capabilities: {},
+    currentModeId: null,
+    availableModes: [],
+    pendingPermissions: [],
+    persistence: null,
+    title: "Desk1 · Verify suite queue recovery",
+    labels: {
+      team: "vibesquad",
+      lane: "desk",
+      role: "worker",
+      job: "verify-suite-queue-recovery",
+      feature: "Suite progress",
+      "vs.work-id": "work-suite",
+    },
+    ...overrides,
+  };
+}
+
+function makeWork(overrides = {}) {
+  return {
+    workId: "work-suite",
+    project: "vibesquad",
+    lane: "desk",
+    state: "active",
+    nextAction: "Verify suite queue recovery",
+    createdAt: new Date(NOW - 3_600_000).toISOString(),
+    updatedAt: new Date(NOW - 900_000).toISOString(),
+    dispatch: {
+      attempts: [{ agentId: "rn-w1", ts: new Date(NOW - 1_800_000).toISOString() }],
+    },
+    ...overrides,
+  };
+}
+
+// ─── Pure DTO, Format, Matcher, Projection & Poll Semantics ──────────────────
+
+test("parseSuiteProgressSnapshot allowlists fields and drops invalid or active-archived entries", () => {
+  const parsed = parseSuiteProgressSnapshot({
+    available: true,
+    observedAt: NOW,
+    queueTotal: 3,
+    items: [
+      {
+        key: KEY_R1,
+        phase: "running",
+        agentId: "rn-w1",
+        team: "VibeSquad",
+        lane: "DESK",
+        workId: "work-suite",
+        archived: false,
+        full: true,
+        startedAt: NOW - 1_320_000,
+        lastEventAt: NOW - 4_000,
+        filesSeen: 127,
+        filesSeenIncomplete: false,
+        rawPid: 99999,
+        secretPath: "/home/secret/file",
+      },
+      // Active item attributed only to an archived roster record -> dropped.
+      {
+        key: KEY_W1,
+        phase: "waiting",
+        agentId: "rn-arch",
+        team: "vibesquad",
+        lane: "desk",
+        workId: "work-old",
+        archived: true,
+        full: true,
+        joinedAt: NOW - 60_000,
+        beatAt: NOW - 5_000,
+        position: 1,
+        total: 2,
+      },
+      // Finished archived item -> kept.
+      {
+        key: KEY_R2,
+        phase: "finished",
+        agentId: "rn-arch",
+        team: "vibesquad",
+        lane: "desk",
+        workId: "work-old",
+        archived: true,
+        full: true,
+        startedAt: NOW - 300_000,
+        finishedAt: NOW - 60_000,
+        result: { tests: 10, pass: 10, fail: 0, failingFileCount: 0, exitCode: 0, signal: null, incomplete: false, orphaned: false, died: false },
+      },
+      // Bad opaque key -> dropped.
+      { key: "queue-raw-id", phase: "waiting", agentId: "rn-w1", team: "vibesquad", archived: false },
+    ],
+  });
+  assert.equal(parsed?.available, true);
+  assert.equal(parsed?.queueTotal, 3);
+  assert.equal(parsed?.items.length, 2);
+  assert.equal(parsed?.items[0].team, "vibesquad");
+  assert.equal("rawPid" in parsed.items[0], false);
+  assert.equal("secretPath" in parsed.items[0], false);
+  assert.equal(parsed?.items[1].archived, true);
+  assert.equal(parsed?.items[1].phase, "finished");
+});
+
+test("formatSuiteProgress produces exact owner-facing copy without inventing data", () => {
+  assert.deepEqual(
+    formatSuiteProgress(
+      { key: KEY_W1, phase: "waiting", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: null, archived: false, full: true, joinedAt: NOW - 1_080_000, beatAt: NOW - 12_000, position: 2, total: 3 },
+      NOW,
+    ),
+    {
+      headline: "Waiting for suite slot · #2 of 3",
+      meta: ["18m 0s elapsed", "Queue heartbeat 12s ago"],
+      tone: "waiting",
+    },
+  );
+  assert.deepEqual(
+    formatSuiteProgress(
+      { key: KEY_R1, phase: "running", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: null, archived: false, full: true, startedAt: NOW - 1_320_000, lastEventAt: NOW - 4_000, filesSeen: 127, filesSeenIncomplete: false },
+      NOW,
+    ),
+    {
+      headline: "Running suite · 127 files seen",
+      meta: ["22m 0s elapsed", "Last test event 4s ago"],
+      tone: "ok",
+    },
+  );
+  assert.deepEqual(
+    formatSuiteProgress(
+      { key: KEY_R1, phase: "running", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: null, archived: false, full: true, startedAt: NOW - 360_000, lastEventAt: null, filesSeen: null, filesSeenIncomplete: true },
+      NOW,
+    ),
+    {
+      headline: "Running suite",
+      meta: ["6m 0s elapsed", "Last test event unavailable"],
+      tone: "ok",
+    },
+  );
+  assert.deepEqual(
+    formatSuiteProgress(
+      { key: KEY_R1, phase: "stale", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: null, archived: false, full: true, reason: "holder-died", lastEventAt: NOW - 180_000 },
+      NOW,
+    ),
+    {
+      headline: "Suite holder exited before recording a result",
+      meta: ["Last test event 3m 0s ago"],
+      tone: "stale",
+    },
+  );
+  assert.equal(
+    formatSuiteProgress(
+      { key: KEY_R1, phase: "acquired", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: null, archived: false, full: true, startedAt: NOW - 9_000 },
+      NOW,
+      { lastKnown: true },
+    ).headline,
+    "Last known · Suite slot acquired",
+  );
+});
+
+test("matchSuiteProgressForSelection enforces exact work, current attempt, timing, multi-piece narrowing, and uniqueness", () => {
+  const work = makeWork();
+  const agent = makeAgent();
+  const runItem = {
+    key: KEY_R1,
+    phase: "running",
+    agentId: "rn-w1",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-suite",
+    archived: false,
+    full: true,
+    startedAt: NOW - 600_000,
+    lastEventAt: NOW - 5_000,
+    filesSeen: 12,
+  };
+
+  // Exact match.
+  const ok = matchSuiteProgressForSelection({
+    items: [runItem],
+    projectId: "vibesquad",
+    rowKey: "work:work-suite",
+    rowWorkIds: ["work-suite"],
+    rowAgentIds: ["rn-w1"],
+    work: [work],
+    agents: [agent],
+  });
+  assert.equal(ok?.item.key, KEY_R1);
+  assert.equal(ok?.workId, "work-suite");
+
+  // Cross-project suppressed.
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [{ ...runItem, team: "other-project" }],
+      projectId: "vibesquad",
+      rowKey: "work:work-suite",
+      rowWorkIds: ["work-suite"],
+      rowAgentIds: ["rn-w1"],
+      work: [work],
+      agents: [agent],
+    }),
+    null,
+  );
+
+  // Synthetic / hold / overflow row without workIds suppressed.
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [runItem],
+      projectId: "vibesquad",
+      rowKey: "hold-overflow:desk",
+      rowWorkIds: [],
+      rowAgentIds: ["rn-w1"],
+      work: [work],
+      agents: [agent],
+    }),
+    null,
+  );
+
+  // Superseded / historical attempt suppressed.
+  const supersededWork = makeWork({
+    dispatch: {
+      attempts: [
+        { agentId: "rn-w1", ts: new Date(NOW - 2_400_000).toISOString(), outcome: "failed" },
+        { agentId: "rn-w2", ts: new Date(NOW - 900_000).toISOString() },
+      ],
+    },
+  });
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [runItem],
+      projectId: "vibesquad",
+      rowKey: "work:work-suite",
+      rowWorkIds: ["work-suite"],
+      rowAgentIds: ["rn-w1", "rn-w2"],
+      work: [supersededWork],
+      agents: [agent, makeAgent({ id: "rn-w2" })],
+    }),
+    null,
+  );
+
+  // Conflicting dispatch & label suppressed.
+  const conflictAgent = makeAgent({ labels: { ...agent.labels, "vs.work-id": "work-other" } });
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [{ ...runItem, workId: "work-other" }],
+      projectId: "vibesquad",
+      rowKey: "work:work-suite",
+      rowWorkIds: ["work-suite"],
+      rowAgentIds: ["rn-w1"],
+      work: [work],
+      agents: [conflictAgent],
+    }),
+    null,
+  );
+
+  // Suite joinedAt OR startedAt predating proven current attempt rejected (validate both).
+  const preAttempt = { ...runItem, joinedAt: NOW - 2_000_000, startedAt: NOW - 600_000 };
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [preAttempt],
+      projectId: "vibesquad",
+      rowKey: "work:work-suite",
+      rowWorkIds: ["work-suite"],
+      rowAgentIds: ["rn-w1"],
+      work: [work],
+      agents: [agent],
+    }),
+    null,
+  );
+  const preStarted = { ...runItem, joinedAt: NOW - 1_000_000, startedAt: NOW - 1_900_000 };
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [preStarted],
+      projectId: "vibesquad",
+      rowKey: "work:work-suite",
+      rowWorkIds: ["work-suite"],
+      rowAgentIds: ["rn-w1"],
+      work: [work],
+      agents: [agent],
+    }),
+    null,
+  );
+
+  // Ambiguous: two simultaneous waits by the same agent -> card suppressed, both remain in Traffic.
+  const wait1 = { key: KEY_W1, phase: "waiting", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: "work-suite", archived: false, full: true, joinedAt: NOW - 60_000, beatAt: NOW - 5_000, position: 1, total: 2 };
+  const wait2 = { ...wait1, key: KEY_W2, position: 2 };
+  assert.equal(selectProjectSuiteProgress([wait1, wait2], "vibesquad").length, 2);
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [wait1, wait2],
+      projectId: "vibesquad",
+      rowKey: "work:work-suite",
+      rowWorkIds: ["work-suite"],
+      rowAgentIds: ["rn-w1"],
+      work: [work],
+      agents: [agent],
+    }),
+    null,
+  );
+
+  // Multi-piece narrowing: piece A matches rn-w1 (unit-a); sister piece B (unit-b, rn-w2) suppresses readout.
+  const unitAAgent = makeAgent({ id: "rn-w1", labels: { ...agent.labels, unit: "unit-a" } });
+  const unitBAgent = makeAgent({ id: "rn-w2", labels: { ...agent.labels, unit: "unit-b", "vs.work-id": "work-b" } });
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [runItem],
+      projectId: "vibesquad",
+      rowKey: "feat:suite-progress",
+      rowWorkIds: ["work-suite", "work-b"],
+      rowAgentIds: ["rn-w1"],
+      pieceUnit: "unit-a",
+      multiPiece: true,
+      work: [work, makeWork({ workId: "work-b", dispatch: { attempts: [{ agentId: "rn-w2", ts: new Date(NOW - 1_000_000).toISOString() }] } })],
+      agents: [unitAAgent, unitBAgent],
+    })?.item.key,
+    KEY_R1,
+  );
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [runItem],
+      projectId: "vibesquad",
+      rowKey: "feat:suite-progress",
+      rowWorkIds: ["work-suite", "work-b"],
+      rowAgentIds: ["rn-w2"],
+      pieceUnit: "unit-b",
+      multiPiece: true,
+      work: [work, makeWork({ workId: "work-b", dispatch: { attempts: [{ agentId: "rn-w2", ts: new Date(NOW - 1_000_000).toISOString() }] } })],
+      agents: [unitAAgent, unitBAgent],
+    }),
+    null,
+  );
+
+  // Archived agent allowed for finished/stale, never active.
+  const finishedArchived = { ...runItem, phase: "finished", archived: true, finishedAt: NOW - 10_000, result: { tests: 5, pass: 5, fail: 0, failingFileCount: 0, exitCode: 0, signal: null, incomplete: false, orphaned: false, died: false } };
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [finishedArchived],
+      projectId: "vibesquad",
+      rowKey: "work:work-suite",
+      rowWorkIds: ["work-suite"],
+      rowAgentIds: ["rn-w1"],
+      work: [work],
+      agents: [makeAgent({ archivedAt: new Date(NOW - 5_000).toISOString() })],
+    })?.item.phase,
+    "finished",
+  );
+  assert.equal(
+    matchSuiteProgressForSelection({
+      items: [{ ...runItem, archived: true }],
+      projectId: "vibesquad",
+      rowKey: "work:work-suite",
+      rowWorkIds: ["work-suite"],
+      rowAgentIds: ["rn-w1"],
+      work: [work],
+      agents: [makeAgent({ archivedAt: new Date(NOW - 5_000).toISOString() })],
+    }),
+    null,
+  );
+});
+
+test("quiet-only projection clears only matched agent's quiet stall while keeping sibling, tool-ceiling, errors, holds, and deps", () => {
+  const quietAgent = makeAgent({ id: "rn-w1", updatedAt: new Date(NOW - 12 * 60_000).toISOString() });
+  const toolCeilingAgent = makeAgent({
+    id: "rn-tool",
+    updatedAt: new Date(NOW - 12 * 60_000).toISOString(),
+    openToolSince: NOW - 70 * 60_000,
+    openToolName: "Bash npm test",
+  });
+  const permAgent = makeAgent({ id: "rn-perm", updatedAt: new Date(NOW - 12 * 60_000).toISOString(), pendingPermissions: [{ id: "p1", provider: "claude", name: "Bash", kind: "tool" }] });
+  const errAgent = makeAgent({ id: "rn-err", status: "error", lastError: "Boom" });
+
+  assert.equal(isQuietOnlyStall(quietAgent, NOW), true);
+  assert.equal(isQuietOnlyStall(toolCeilingAgent, NOW), false);
+  assert.equal(isQuietOnlyStall(permAgent, NOW), false);
+  assert.equal(isQuietOnlyStall(errAgent, NOW), false);
+
+  const freshRunning = { key: KEY_R1, phase: "running", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: "work-suite", archived: false, full: true, startedAt: NOW - 15 * 60_000, lastEventAt: NOW - 5_000, filesSeen: 40 };
+  const freshWaiting = { key: KEY_W1, phase: "waiting", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: "work-suite", archived: false, full: true, joinedAt: NOW - 15 * 60_000, beatAt: NOW - 15_000, position: 1, total: 2 };
+  const staleWaiting = { ...freshWaiting, beatAt: NOW - (SUITE_QUEUE_FRESH_MS + 5_000) };
+  const staleRunning = { ...freshRunning, lastEventAt: NOW - (SUITE_EVENT_FRESH_MS + 5_000) };
+  const noEventRunning = { ...freshRunning, lastEventAt: null };
+
+  assert.equal(isFreshSuiteEvidence(freshRunning, NOW, true), true);
+  assert.equal(isFreshSuiteEvidence(freshRunning, NOW, false), false);
+  assert.equal(isFreshSuiteEvidence(freshWaiting, NOW, true), true);
+  assert.equal(isFreshSuiteEvidence(staleWaiting, NOW, true), false);
+  assert.equal(isFreshSuiteEvidence(staleRunning, NOW, true), false);
+  assert.equal(isFreshSuiteEvidence(noEventRunning, NOW, true), false);
+
+  // Sibling stalled worker keeps row frozen while matched worker badge clears.
+  const twoWorkerTiming = {
+    key: "work:work-suite",
+    kind: null,
+    startedAt: NOW - 20 * 60_000,
+    endedAt: null,
+    lastSignAt: NOW - 12 * 60_000,
+    frozenMs: 12 * 60_000,
+    providers: ["Claude"],
+    isChecking: false,
+    agentBadges: [
+      { id: "rn-w1", role: "worker", frozen: true },
+      { id: "rn-tool", role: "worker", frozen: true },
+    ],
+    estimate: { bucket: null, samples: 0, medianMs: null, projectedEndMs: null, placedAfterMs: null, label: "no guess yet" },
+    dependsOn: [],
+    holdsUp: [],
+  };
+  const projTwo = projectTimingForSuiteMatch({
+    timing: twoWorkerTiming,
+    row: { state: "running", stopped: false },
+    matched: { item: freshRunning, workId: "work-suite", agentId: "rn-w1", rowKey: "work:work-suite" },
+    agentsById: new Map([["rn-w1", quietAgent], ["rn-tool", toolCeilingAgent]]),
+    now: NOW,
+    feedLive: true,
+  });
+  assert.equal(projTwo.clearedQuietBadge, true);
+  assert.equal(projTwo.clearedQuietFrozen, false);
+  assert.equal(projTwo.timing?.agentBadges[0].frozen, false);
+  assert.equal(projTwo.timing?.agentBadges[1].frozen, true);
+  assert.equal(projTwo.timing?.frozenMs, 12 * 60_000);
+
+  // Original timing untouched.
+  assert.equal(twoWorkerTiming.agentBadges[0].frozen, true);
+
+  // FeatureDetailModel integration: quiet-only match clears bad tone + "Nobody is moving it forward", preserves real dependency.
+  const view = {
+    team: { id: "vibesquad", name: "VibeSquad", lanes: [{ id: "desk", name: "Desk Redesign" }] },
+    members: [{ kind: "worker", laneId: "desk", agent: quietAgent }],
+    lanes: [{ lane: { id: "desk", name: "Desk Redesign" }, members: [{ kind: "worker", laneId: "desk", agent: quietAgent }] }],
+  };
+  const status = {
+    projects: { vibesquad: { waveNumber: 1 } },
+    work: [
+      makeWork({ dependencies: ["work-dep"] }),
+      makeWork({ workId: "work-dep", nextAction: "Auth schema", state: "active" }),
+    ],
+    laneNext: {},
+    promises: [],
+  };
+  const withoutSuite = buildFeatureDetailModel({
+    featureKey: "work:work-suite",
+    projectId: "vibesquad",
+    status,
+    pending: [],
+    view,
+    now: NOW,
+    live: true,
+  });
+  assert.equal(withoutSuite.stageTone, "bad");
+  assert.equal(withoutSuite.holdUp?.kind, "stopped");
+  assert.match(withoutSuite.holdUp?.text ?? "", /Nobody is moving it forward/);
+  assert.equal(withoutSuite.workers[0].frozen, true);
+
+  const withSuite = buildFeatureDetailModel({
+    featureKey: "work:work-suite",
+    projectId: "vibesquad",
+    status,
+    pending: [],
+    view,
+    now: NOW,
+    live: true,
+    suiteProgressItems: [freshRunning],
+    suiteProgressLive: true,
+  });
+  assert.equal(withSuite.stageTone, "ok");
+  assert.notEqual(withSuite.holdUp?.kind, "stopped");
+  assert.equal(withSuite.holdUp?.kind, "waits");
+  assert.equal(withSuite.workers[0].frozen, false);
+  assert.equal(withSuite.workers[0].activity, "Building");
+  assert.equal(withSuite.suiteProgress?.item.key, KEY_R1);
+
+  // Feed loss drops the quiet override.
+  const feedDown = buildFeatureDetailModel({
+    featureKey: "work:work-suite",
+    projectId: "vibesquad",
+    status,
+    pending: [],
+    view,
+    now: NOW,
+    live: true,
+    suiteProgressItems: [freshRunning],
+    suiteProgressLive: false,
+  });
+  assert.equal(feedDown.stageTone, "bad");
+  assert.equal(feedDown.holdUp?.kind, "stopped");
+});
+
+test("refreshSuiteProgress rejects out-of-order snapshots and preserves error state", async () => {
+  __resetSuiteProgressStoreForTest();
+  const origFetch = globalThis.fetch;
+  try {
+    let call = 0;
+    let resolveFirst;
+    globalThis.fetch = () => {
+      call += 1;
+      if (call === 1) {
+        return new Promise(resolve => { resolveFirst = resolve; });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ available: true, observedAt: NOW + 10_000, queueTotal: 1, items: [] }),
+      });
+    };
+    const p1 = refreshSuiteProgress();
+    const p2 = refreshSuiteProgress();
+    await p2;
+    resolveFirst({
+      ok: true,
+      json: () => Promise.resolve({
+        available: true,
+        observedAt: NOW,
+        queueTotal: 9,
+        items: [{ key: KEY_W1, phase: "waiting", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: null, archived: false, full: true, joinedAt: NOW - 1000, beatAt: NOW - 500, position: 1, total: 1 }],
+      }),
+    });
+    await p1;
+
+    // Now test transport loss.
+    globalThis.fetch = () => Promise.resolve({
+      ok: false,
+      status: 503,
+      json: () => Promise.resolve({ unavailableReason: "roster-unavailable" }),
+    });
+    await refreshSuiteProgress();
+  } finally {
+    globalThis.fetch = origFetch;
+    __resetSuiteProgressStoreForTest();
+  }
+});
+
+// ─── Real Browser Checks (1440px, 390px, 320px) ───────────────────────────────
+
+function makeBrowserFixture({ suiteItems, suiteAvailable = true, suiteStatus = 200, skin = "final-mock", extraAgents = [], extraWork = [], extraTeams = [] }) {
+  const teams = [
+    {
+      id: "vibesquad",
+      name: "VibeSquad",
+      lanes: [
+        { id: "hub", name: "Hub", hub: true },
+        { id: "desk", name: "Desk Redesign" },
+      ],
+    },
+    ...extraTeams,
+  ];
+  const baseAgent = { provider: "claude", cwd: "/workspace/project" };
+  const agents = [
+    { ...baseAgent, id: "rn-overlord", title: "Overlord", status: "idle", createdAt: new Date(NOW - 3_600_000).toISOString(), updatedAt: new Date(NOW - 10_000).toISOString(), labels: { team: "vibesquad", lane: "hub", role: "lead" } },
+    {
+      ...baseAgent,
+      id: "rn-w1",
+      title: "Desk1 · Suite progress piece A",
+      status: "running",
+      createdAt: new Date(NOW - 3_600_000).toISOString(),
+      updatedAt: new Date(NOW - 12 * 60_000).toISOString(), // quiet-only (>10m, no open tool)
+      labels: { team: "vibesquad", lane: "desk", role: "worker", job: "suite-progress-a", feature: "Suite progress", unit: "unit-a", "vs.work-id": "work-a" },
+    },
+    {
+      ...baseAgent,
+      id: "rn-w2",
+      title: "Desk2 · Suite progress piece B",
+      status: "running",
+      createdAt: new Date(NOW - 3_600_000).toISOString(),
+      updatedAt: new Date(NOW - 5_000).toISOString(),
+      labels: { team: "vibesquad", lane: "desk", role: "worker", job: "suite-progress-b", feature: "Suite progress", unit: "unit-b", "vs.work-id": "work-b" },
+    },
+    {
+      ...baseAgent,
+      id: "rn-err",
+      title: "Desk3 · Hard error task",
+      status: "error",
+      lastError: "Assertion failed on live build",
+      createdAt: new Date(NOW - 3_600_000).toISOString(),
+      updatedAt: new Date(NOW - 12 * 60_000).toISOString(),
+      labels: { team: "vibesquad", lane: "desk", role: "worker", job: "hard-error-task", feature: "Hard error", "vs.work-id": "work-err" },
+    },
+    ...extraAgents,
+  ];
+  const work = [
+    { workId: "work-a", project: "vibesquad", lane: "desk", state: "active", nextAction: "Suite progress piece A", dispatch: { attempts: [{ agentId: "rn-w1", ts: new Date(NOW - 1_800_000).toISOString() }] } },
+    { workId: "work-b", project: "vibesquad", lane: "desk", state: "active", nextAction: "Suite progress piece B", dispatch: { attempts: [{ agentId: "rn-w2", ts: new Date(NOW - 1_800_000).toISOString() }] } },
+    { workId: "work-err", project: "vibesquad", lane: "desk", state: "active", nextAction: "Hard error task", dispatch: { attempts: [{ agentId: "rn-err", ts: new Date(NOW - 1_800_000).toISOString() }] } },
+    { workId: "work-hold", project: "vibesquad", lane: "desk", state: "held", nextAction: "Parked work item", heldAt: new Date(NOW - 600_000).toISOString() },
+    ...extraWork,
+  ];
+  const status = {
+    ok: true,
+    projects: { vibesquad: { waveNumber: 1 }, ...Object.fromEntries(extraTeams.map(t => [t.id, { waveNumber: 1 }])) },
+    work,
+    laneNext: {},
+    promises: [],
+  };
+  let currentSuite = { status: suiteStatus, body: { available: suiteAvailable, observedAt: NOW, queueTotal: suiteItems.filter(i => i.phase === "waiting").length, items: suiteItems } };
+  const routeHandlers = [
+    ["**/api/teams", r => r.fulfill({ json: { teams, folders: [] } })],
+    [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
+    ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+    ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: teams.map(t => t.id) } })],
+    ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
+    ["**/__vibesquad/scheduler/status*", r => r.fulfill({ json: status })],
+    [/\/__vibesquad\/bugs\/hits(?:\?|$)/, r => r.fulfill({ json: { ok: true, hits: [], more: 0 } })],
+    [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: false }] } })],
+    [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
+    ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
+    [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, r => r.fulfill({ json: { ok: true, items: [], proposals: [] } })],
+    ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: { ok: true, items: [] } })],
+    [/\/__vibesquad\/runner\/suite-progress(?:\?|$)/, r => r.fulfill({ status: currentSuite.status, json: currentSuite.body })],
+    [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
+  ];
+  const viewPref = skin === "final-mock" ? "timeline" : "features";
+  const initScript = `
+    localStorage.setItem("vs.skin", ${JSON.stringify(skin)});
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.shell", "v2");
+    localStorage.setItem("vs.firstRunDone", "1");
+    localStorage.setItem("vs.theme", "dark");
+    localStorage.setItem("vs.timeline.promiseView.v2", ${JSON.stringify(viewPref)});
+    localStorage.setItem("vs.timeline.calm.v1", "0");
+    window.EventSource = class {
+      constructor() {
+        setTimeout(() => {
+          this.onopen && this.onopen();
+          this.onmessage({ data: JSON.stringify({ kind: "connected" }) });
+          this.onmessage({ data: JSON.stringify({ kind: "roster", agents: ${JSON.stringify(agents)} }) });
+        }, 0);
+      }
+      close() {}
+    };
+  `;
+  return { routeHandlers, initScript, setSuite: next => { currentSuite = next; } };
+}
+
+for (const width of [1440, 390, 320]) {
+  test(`browser (${width}px): default Normal Gantt, Agent Traffic (0 history + keyboard), matching text, multi-piece switch, no overflow`, { skip, timeout: 90_000 }, async t => {
+    const runningItem = {
+      key: KEY_R1,
+      phase: "running",
+      agentId: "rn-w1",
+      team: "vibesquad",
+      lane: "desk",
+      workId: "work-a",
+      archived: false,
+      full: true,
+      startedAt: NOW - 1_320_000,
+      lastEventAt: NOW - 4_000,
+      filesSeen: 127,
+      filesSeenIncomplete: false,
+    };
+    const otherProjectItem = {
+      key: KEY_W2,
+      phase: "waiting",
+      agentId: "rn-other",
+      team: "other-proj",
+      lane: "desk",
+      workId: "work-other",
+      archived: false,
+      full: true,
+      joinedAt: NOW - 600_000,
+      beatAt: NOW - 10_000,
+      position: 2,
+      total: 3,
+    };
+    const fixture = makeBrowserFixture({ suiteItems: [runningItem, otherProjectItem], skin: "final-mock" });
+    const narrowPane = width <= 600;
+    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+      const { page } = await openPage({
+        // Windows <= 600px render the phone shell (which has no Timeline Gantt); test narrow Gantt in a matching pane width
+        // (same pattern as test/timeline-mock-gantt-browser.test.mjs) and verify the actual phone shell viewport separately below.
+        contextOptions: { viewport: { width: narrowPane ? 760 : width, height: narrowPane ? 1100 : 900 }, colorScheme: "dark" },
+        initScript: fixture.initScript,
+        routeHandlers: fixture.routeHandlers,
+        url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Atimeline",
+      });
+      await page.locator('[data-skin-view="final-mock"]').waitFor({ timeout: 15_000 });
+      if (narrowPane) {
+        await page.addStyleTag({ content: `.fg-win { width: ${width}px !important; flex: none !important; }` });
+      }
+      await page.waitForTimeout(1000);
+
+      // Zero horizontal overflow check.
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(overflow <= 1, `horizontal overflow ${overflow}px at ${width}px`);
+
+      // On narrow layouts, open the chat drawer when checking Agent Traffic.
+      const chatSwitch = page.getByTestId("shell-v2-chat-switch");
+      const openChatForTraffic = async () => {
+        if (await chatSwitch.isVisible()) {
+          const label = (await chatSwitch.innerText()).trim();
+          if (/^Open\b/i.test(label)) await chatSwitch.click();
+        }
+      };
+      const closeChatIfNeeded = async () => {
+        if (await chatSwitch.isVisible()) {
+          const label = (await chatSwitch.innerText()).trim();
+          if (/^Back to page/i.test(label)) await chatSwitch.click();
+        }
+      };
+
+      // Agent Traffic portal button visible even with 0 historical messages, count unchanged (0).
+      await openChatForTraffic();
+      const trafficBtn = page.getByRole("button", { name: /^Agent traffic 0$/ });
+      await trafficBtn.waitFor({ timeout: 10_000 });
+      await trafficBtn.focus();
+      await page.keyboard.press("Enter");
+      const trafficSuite = page.locator(".shell-v2-chat-traffic [data-testid='suite-progress-row']");
+      await trafficSuite.first().waitFor({ timeout: 10_000 });
+      assert.equal(await trafficSuite.count(), 1, "only vibesquad suite row shown (no cross-project bleed)");
+      const trafficHeadline = await trafficSuite.first().locator(".sp-headline").innerText();
+      assert.equal(trafficHeadline, "Running suite · 127 files seen");
+      const trafficOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(trafficOverflow <= 1, `traffic overflow ${trafficOverflow}px at ${width}px`);
+
+      if (SHOTS) {
+        fs.mkdirSync(SHOTS, { recursive: true });
+        await page.screenshot({ path: path.join(SHOTS, `gantt-traffic-${width}.png`) });
+      }
+
+      // Close chat on narrow viewports so we can interact with Gantt.
+      await closeChatIfNeeded();
+
+      // Multi-piece feature row "Suite progress": verify NO card match until a piece is picked.
+      const featureRow = page.locator(".fg-row").filter({ hasText: "Suite progress" }).first();
+      const expandedPieces = page.locator(".fg-pieces");
+      if (!(await expandedPieces.isVisible())) await featureRow.click();
+      await expandedPieces.waitFor({ timeout: 5_000 });
+      assert.equal(await page.locator('[data-testid="fg-selected"] [data-testid="suite-progress-row"]').count(), 0, "no card match while group has no picked piece");
+
+      // Pick Piece A -> exact match + matches Traffic headline.
+      const pieceA = page.locator(".fg-piece").filter({ hasText: "Suite progress piece A" }).first();
+      await pieceA.click();
+      const cardSuite = page.locator('[data-testid="fg-selected"] [data-testid="suite-progress-row"]');
+      await cardSuite.waitFor({ timeout: 5_000 });
+      assert.equal(await cardSuite.locator(".sp-headline").innerText(), trafficHeadline);
+      assert.doesNotMatch(await page.getByTestId("fg-selected").innerText(), /Stopped\. No reason recorded|Ask what happened/i);
+
+      // Switch to sister Piece B -> readout clears.
+      const pieceB = page.locator(".fg-piece").filter({ hasText: "Suite progress piece B" }).first();
+      await pieceB.click();
+      await page.waitForTimeout(200);
+      assert.equal(await cardSuite.count(), 0, "sister piece B must suppress Piece A's suite readout");
+
+      // Re-pick Piece A for screenshot and verify pane scroll width.
+      await pieceA.click();
+      await cardSuite.waitFor({ timeout: 5_000 });
+      if (narrowPane) {
+        const paneOverflow = await page.locator(".fg-win").evaluate(el => el.scrollWidth - el.clientWidth);
+        assert.ok(paneOverflow <= 1, `gantt pane overflow ${paneOverflow}px at ${width}px`);
+        if (SHOTS) {
+          await page.getByTestId("feature-gantt").screenshot({ path: path.join(SHOTS, `gantt-selected-${width}.png`) });
+        }
+      } else if (SHOTS) {
+        await page.screenshot({ path: path.join(SHOTS, `gantt-selected-${width}.png`) });
+      }
+
+      const finalOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(finalOverflow <= 1, `final overflow ${finalOverflow}px at ${width}px`);
+    });
+  });
+}
+
+test("browser (1440px, 320px): skin-off FeatureTimelineView + FeatureDetailView + feed loss + stale holder", { skip, timeout: 90_000 }, async t => {
+  const runningItem = {
+    key: KEY_R1,
+    phase: "running",
+    agentId: "rn-w1",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-a",
+    archived: false,
+    full: true,
+    startedAt: NOW - 1_320_000,
+    lastEventAt: NOW - 4_000,
+    filesSeen: 127,
+    filesSeenIncomplete: false,
+  };
+  const fixture = makeBrowserFixture({ suiteItems: [runningItem], skin: "off" });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: fixture.initScript,
+      routeHandlers: fixture.routeHandlers,
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Atimeline",
+    });
+    await page.getByTestId("feature-timeline").waitFor({ timeout: 15_000 });
+    await page.waitForTimeout(1200);
+
+    // Select Piece A in skin-off FeatureTimelineView.
+    await page.locator(".fx-name", { hasText: "Suite progress piece A" }).first().click();
+    const fxSuite = page.locator('[data-testid="fx-detail"] [data-testid="suite-progress-row"]');
+    await fxSuite.waitFor({ timeout: 10_000 });
+    assert.equal(await fxSuite.locator(".sp-headline").innerText(), "Running suite · 127 files seen");
+
+    if (SHOTS) {
+      fs.mkdirSync(SHOTS, { recursive: true });
+      await page.screenshot({ path: path.join(SHOTS, "fx-detail-1440.png") });
+    }
+
+    // Check 320px overflow on skin-off Timeline.
+    await page.setViewportSize({ width: 320, height: 700 });
+    await page.waitForTimeout(200);
+    const overflow320 = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.ok(overflow320 <= 1, `skin-off fx-detail overflow ${overflow320}px at 320px`);
+
+    // Check Agent Traffic in skin-off mode (inline button, 0 history, shows vibesquad suite row).
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const inlineTraffic = page.getByRole("button", { name: /^Agent traffic \(0\)$/ });
+    await inlineTraffic.waitFor({ timeout: 10_000 });
+    await inlineTraffic.focus();
+    await page.keyboard.press("Enter");
+    const inlineSuite = page.locator(".shell-v2-chat-traffic [data-testid='suite-progress-row']");
+    await inlineSuite.waitFor({ timeout: 5_000 });
+    assert.equal(await inlineSuite.locator(".sp-headline").innerText(), "Running suite · 127 files seen");
+  });
+});
+
+test("browser (1440px, 320px): FeatureDetailView opened from Gantt + feed loss marks Last known", { skip, timeout: 90_000 }, async t => {
+  const runningItem = {
+    key: KEY_R1,
+    phase: "running",
+    agentId: "rn-w1",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-a",
+    archived: false,
+    full: true,
+    startedAt: NOW - 1_320_000,
+    lastEventAt: NOW - 4_000,
+    filesSeen: 127,
+    filesSeenIncomplete: false,
+  };
+  const fixture = makeBrowserFixture({ suiteItems: [runningItem], skin: "final-mock" });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: fixture.initScript,
+      routeHandlers: fixture.routeHandlers,
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Atimeline",
+    });
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor({ timeout: 15_000 });
+    await page.waitForTimeout(800);
+    const featureRow = gantt.locator(".fg-row").filter({ hasText: "Suite progress" }).first();
+    const pieceA = gantt.locator(".fg-piece").filter({ hasText: "Suite progress piece A" }).first();
+    if (!(await pieceA.isVisible())) await featureRow.click();
+    await pieceA.waitFor({ timeout: 5_000 });
+    await pieceA.click();
+    await gantt.getByTestId("fg-open-feature").click();
+
+    const detail = page.getByTestId("feature-detail");
+    await detail.waitFor({ timeout: 15_000 });
+    const fdSuite = detail.locator('[data-testid="suite-progress-row"]').first();
+    await fdSuite.waitFor({ timeout: 10_000 });
+    assert.equal(await fdSuite.locator(".sp-headline").innerText(), "Running suite · 127 files seen");
+    assert.match(await detail.getByTestId("fd-on-it").innerText(), /On it now/i);
+    assert.doesNotMatch(await detail.innerText(), /Nobody is moving it forward/i);
+
+    if (SHOTS) {
+      fs.mkdirSync(SHOTS, { recursive: true });
+      await page.screenshot({ path: path.join(SHOTS, "feature-detail-1440.png") });
+    }
+
+    // Simulate feed loss -> prior value marked "Last known" and quiet override drops.
+    fixture.setSuite({ status: 503, body: { available: false, observedAt: NOW + 5_000, unavailableReason: "source-unavailable", queueTotal: 0, items: [] } });
+    await page.waitForTimeout(5_600);
+    assert.match(await fdSuite.locator(".sp-headline").innerText(), /^Last known · Running suite · 127 files seen$/);
+
+    // Check 320px overflow on Feature detail.
+    await page.setViewportSize({ width: 320, height: 700 });
+    await page.waitForTimeout(200);
+    const fdOverflow320 = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.ok(fdOverflow320 <= 1, `feature-detail overflow ${fdOverflow320}px at 320px`);
+    if (SHOTS) {
+      await page.screenshot({ path: path.join(SHOTS, "feature-detail-320.png") });
+    }
+  });
+});

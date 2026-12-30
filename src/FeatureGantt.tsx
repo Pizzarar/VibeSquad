@@ -29,6 +29,9 @@ import {
   barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, piecesDomId, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
 } from "./featureGanttOrder";
 import { noteOpenedFrom } from "./featurePageBack.ts";
+import { SuiteProgressRow } from "./SuiteProgress.tsx";
+import { matchSuiteProgressForSelection, projectTimingForSuiteMatch, useSuiteProgress } from "./suiteProgress.ts";
+import type { PaseoAgent } from "./agentTypes.ts";
 import "./featureGantt.css";
 
 type RowCategory = "moving" | "frozen" | "waiting" | "planned" | "finished";
@@ -281,11 +284,13 @@ export type FeatureGanttProps = {
   onRetry?: () => void;
   /** Optional Map | Donut | Timeline switch shown when the project has promises. */
   promiseSwitch?: ReactNode;
+  /** True when the viewer is the owner and may poll the owner-only suite-progress feed. */
+  suiteEnabled?: boolean;
 };
 
 export function FeatureGantt({
   timing, groupsExtra, projectName, projectId, live, loading = false, now, asOfMs, selectedKey, onSelect,
-  onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry, promiseSwitch,
+  onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry, promiseSwitch, suiteEnabled = false,
 }: FeatureGanttProps) {
   const calm = useCalmTimeline();
   const [filter, setFilter] = useState<CalmFilter | null>(null);
@@ -578,15 +583,74 @@ export function FeatureGantt({
     return null;
   };
 
+  const suiteFeed = useSuiteProgress({ enabled: suiteEnabled && !!projectId, projectId });
+  const featureRowByKey = useMemo(() => {
+    const out = new Map<string, FeatureRow>();
+    for (const r of [...timing.timeline.shown, ...timing.timeline.quiet]) out.set(r.key, r);
+    return out;
+  }, [timing.timeline.shown, timing.timeline.quiet]);
+  const suiteRoster = useMemo(() => {
+    const byId = new Map<string, PaseoAgent>();
+    for (const v of groupsExtra?.views ?? []) {
+      for (const m of v.members ?? []) {
+        if (m?.agent?.id) byId.set(m.agent.id, m.agent);
+      }
+      for (const l of v.lanes ?? []) {
+        for (const m of l.members ?? []) {
+          if (m?.agent?.id) byId.set(m.agent.id, m.agent);
+        }
+      }
+    }
+    return { byId, list: [...byId.values()] };
+  }, [groupsExtra?.views]);
+  const pickedRow = pickedPiece?.rowKey ? featureRowByKey.get(pickedPiece.rowKey) ?? null : null;
+  const pickedSuiteMatch = useMemo(() => {
+    if (!pickedPiece || !pickedRow || !projectId || suiteFeed.items.length === 0) return null;
+    const rowWorkIds = pickedRow.workIds ?? (pickedRow.key.startsWith("work:") ? [pickedRow.key.slice(5)] : []);
+    return matchSuiteProgressForSelection({
+      items: suiteFeed.items,
+      projectId,
+      rowKey: pickedRow.key,
+      rowWorkIds,
+      rowAgentIds: pickedPiece.agentIds,
+      pieceUnit: pieceUnit(pickedPiece),
+      multiPiece: onRow.length > 1,
+      work: groupsExtra?.status?.work ?? [],
+      agents: suiteRoster.list,
+    });
+  }, [pickedPiece, pickedRow, projectId, suiteFeed.items, onRow.length, groupsExtra?.status?.work, suiteRoster.list]);
+  const projectedPick = useMemo(() => {
+    if (!pickedPiece || !pickedRow) return { timing: undefined, clearedQuietBadge: false, clearedQuietFrozen: false };
+    return projectTimingForSuiteMatch({
+      timing: timing.rows[pickedRow.key],
+      row: pickedRow,
+      matched: pickedSuiteMatch,
+      agentsById: suiteRoster.byId,
+      now,
+      feedLive: suiteFeed.live,
+    });
+  }, [pickedPiece, pickedRow, timing.rows, pickedSuiteMatch, suiteRoster.byId, now, suiteFeed.live]);
+
   // The panel speaks for the picked piece, or for the piece that matters most in the open feature.
-  const speaker = selected ? pickedPiece ?? leadPiece(selected.pieces) : null;
-  const speakerRow = rowOf(speaker?.rowKey ?? null);
+  const baseSpeaker = selected ? pickedPiece ?? leadPiece(selected.pieces) : null;
+  const baseSpeakerRow = rowOf(baseSpeaker?.rowKey ?? null);
+  const quietSuiteCleared = Boolean(pickedPiece && pickedSuiteMatch && projectedPick.clearedQuietFrozen);
+  const speaker = baseSpeaker && quietSuiteCleared && baseSpeaker.state === "frozen"
+    ? { ...baseSpeaker, state: "building" as PieceState }
+    : baseSpeaker;
+  const speakerRow = baseSpeakerRow && quietSuiteCleared
+    ? {
+        ...baseSpeakerRow,
+        category: baseSpeakerRow.category === "frozen" ? ("moving" as RowCategory) : baseSpeakerRow.category,
+        plainReason: projectedPick.timing?.plainReason ?? null,
+      }
+    : baseSpeakerRow;
   const onlyPicked = selected && selected.pieces.length > 1 ? pickedPiece : null;
   const panelPieces = onlyPicked ? [onlyPicked] : selected?.pieces ?? [];
   // A row's own facts count only when all its pieces are the ones the panel is about.
   const panelRows = [...new Set(panelPieces.map(p => p.rowKey))].flatMap(key =>
     (key && piecesByRow.get(key)?.every(x => panelPieces.some(p => p.key === x.piece.key)) && rowOf(key)) || []);
-  const buildingPieces = panelPieces.filter(p => p.state === "building");
+  const buildingPieces = panelPieces.filter(p => p.state === "building" || (quietSuiteCleared && pickedPiece && p.key === pickedPiece.key && p.state === "frozen"));
   const buildingIds = new Set(buildingPieces.flatMap(p => p.agentIds));
   const running = agentsWorking(groupsExtra, calm);
   const workersOn = [...buildingIds].filter(id => running.has(id)).length;
@@ -975,6 +1039,13 @@ export function FeatureGantt({
             {!selected ? <p className="fg-quiet-line">Pick a feature to see its details.</p> : (
               <>
                 {panelNote && <p className="fg-note" title={panelNote}>{panelNote}</p>}
+                {pickedSuiteMatch && (
+                  <SuiteProgressRow
+                    item={pickedSuiteMatch.item}
+                    lastKnown={!suiteFeed.live}
+                    compact
+                  />
+                )}
                 <dl className="fg-dl">
                   {guess && <><dt>Time guess</dt><dd>{guess.charAt(0).toUpperCase() + guess.slice(1)}</dd></>}
                   {waitsFor && <><dt>Waits for</dt><dd title={waitsFor}>{waitsFor}</dd></>}

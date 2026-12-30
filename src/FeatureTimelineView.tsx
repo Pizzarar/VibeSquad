@@ -16,7 +16,11 @@ import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCount
 import { openDecideAt } from "./decideLink";
 import { fetchFullLaneBlocked } from "./laneBlockedClient";
 import { isBlockedUnitHold } from "./timelineBoardLogic";
-import type { SchedulerLaneBlockedUnit } from "./shellV2Logic";
+import type { SchedulerLaneBlockedUnit, SchedulerWork } from "./shellV2Logic";
+import type { PaseoAgent } from "./agentTypes";
+import type { FeatureRowTiming } from "./featureTimelineTiming";
+import { SuiteProgressRow } from "./SuiteProgress";
+import { matchSuiteProgressForSelection, projectTimingForSuiteMatch, useSuiteProgress } from "./suiteProgress";
 
 export type FeatureList = "now" | "needs" | "coming" | "done";
 export const DONE_NOT_TRACKED = "not tracked";
@@ -308,7 +312,7 @@ const isOverflowNote = (key: string) => key.startsWith("hold-overflow:");
  *  Promise track column offered). open: the row's lane conversation. Either is absent when it has no target. */
 export type ComingActions = { approve?: () => void; open?: () => void };
 
-export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onSelect, onAsk, onOpenAgent, onOpenTry, onOpenDecide, laneName, asOf, viewToggle, problems, onRetry, loading = false, projectId = "", comingActions }: {
+export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onSelect, onAsk, onOpenAgent, onOpenTry, onOpenDecide, laneName, asOf, viewToggle, problems, onRetry, loading = false, projectId = "", comingActions, suiteEnabled = false, suiteWork = [], suiteAgents = [], timingRows, now }: {
   timeline: FeatureTimeline;
   /** The project shown. Keys the error-group "new" baselines, so one project's never reads as another's. */
   projectId?: string;
@@ -328,6 +332,12 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   onRetry?: () => void;
   loading?: boolean;
   comingActions?: (row: ComingRow) => ComingActions;
+  /** True when the viewer is the owner and may poll the owner-only suite-progress feed. */
+  suiteEnabled?: boolean;
+  suiteWork?: readonly SchedulerWork[];
+  suiteAgents?: readonly PaseoAgent[];
+  timingRows?: Readonly<Record<string, FeatureRowTiming>>;
+  now?: number;
 }) {
   const rootRef = useRef<HTMLElement>(null);
   const [list, setList] = useState<FeatureList>("now");
@@ -417,8 +427,39 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
     ...quietOnlyNonHold.map(row => ({ row, count: 1 })),
     ...holdGroups.map(g => ({ row: g.row, count: g.count })),
   ];
-  const selected = selectedKey ? (all.find(row => row.key === selectedKey) ?? holdGroupByKey.get(selectedKey)?.row ?? null) : null;
+  const selectedReal = selectedKey ? (all.find(row => row.key === selectedKey) ?? null) : null;
+  const selected = selectedReal ?? (selectedKey ? (holdGroupByKey.get(selectedKey)?.row ?? null) : null);
   useEffect(() => { if (selectedKey && !selected) onSelect(null); }, [selectedKey, selected, onSelect]);
+  const suiteFeed = useSuiteProgress({ enabled: suiteEnabled && !!projectId, projectId });
+  const suiteAgentsById = useMemo(() => {
+    const map = new Map<string, PaseoAgent>();
+    for (const a of suiteAgents) if (a?.id) map.set(a.id, a);
+    return map;
+  }, [suiteAgents]);
+  const selectedSuiteMatch = useMemo(() => {
+    if (!selectedReal || !projectId || suiteFeed.items.length === 0) return null;
+    const rowWorkIds = selectedReal.workIds ?? (selectedReal.key.startsWith("work:") ? [selectedReal.key.slice(5)] : []);
+    return matchSuiteProgressForSelection({
+      items: suiteFeed.items,
+      projectId,
+      rowKey: selectedReal.key,
+      rowWorkIds,
+      rowAgentIds: selectedReal.agentIds,
+      work: suiteWork,
+      agents: suiteAgents,
+    });
+  }, [selectedReal, projectId, suiteFeed.items, suiteWork, suiteAgents]);
+  const selectedSuiteProjection = useMemo(() => {
+    if (!selectedReal || !selectedSuiteMatch) return { timing: undefined, clearedQuietBadge: false, clearedQuietFrozen: false };
+    return projectTimingForSuiteMatch({
+      timing: timingRows?.[selectedReal.key],
+      row: selectedReal,
+      matched: selectedSuiteMatch,
+      agentsById: suiteAgentsById,
+      now: now ?? Date.now(),
+      feedLive: suiteFeed.live,
+    });
+  }, [selectedReal, selectedSuiteMatch, timingRows, suiteAgentsById, now, suiteFeed.live]);
 
   // Errored rows on screen at this project's first live render in this page: the baseline a group with no stored one starts from, so an
   // error that arrives later while live (even the one that forms a group) reads as new and the ones already there do not (Desk196 M2).
@@ -615,9 +656,17 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
       </div>
       {selected && (() => {
         const selHold = holdGroupByKey.get(selected.key);
+        const quietReasonCleared = selectedSuiteProjection.clearedQuietFrozen && !!selected.reason && !selected.reasonCode && /^Stalled:\s*no update/i.test(selected.reason);
         return <aside className="tb-detail fx-detail" aria-label="Selected feature" data-testid="fx-detail">
         <div><strong title={selected.fullName ?? selected.name}>{selected.fullName ?? selected.name}</strong>
           <span>{known ? "" : "last known, "}{selected.stopped ? "Stopped" : selected.hold ? (selHold && selHold.count > 1 ? `${selHold.count} on hold` : "On hold") : STATE_LABEL[selected.state]}{selected.laneIds.length ? ` · ${selected.laneIds.map(laneName).join(", ")}` : ""}</span>
+          {selectedSuiteMatch && (
+            <SuiteProgressRow
+              item={selectedSuiteMatch.item}
+              lastKnown={!suiteFeed.live}
+              compact
+            />
+          )}
           {selected.next && <p><b>Next:</b> {selected.next}</p>}
           {selHold ? (
             <>
@@ -632,7 +681,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
                 cap={timeline.laneBlockedCap ?? 10}
               />}
             </>
-          ) : (selected.reason || selected.reasonCode) && <p>{known ? "" : "last known, "}{selected.reasonCode ? <><code>{selected.reasonCode}</code> {explainCode(selected.reasonCode)}</> : selected.reason}</p>}
+          ) : !quietReasonCleared && (selected.reason || selected.reasonCode) && <p>{known ? "" : "last known, "}{selected.reasonCode ? <><code>{selected.reasonCode}</code> {explainCode(selected.reasonCode)}</> : selected.reason}</p>}
           {selected.ask && <p>Asks you: {selected.ask.text}</p>}
           {selected.tool && <p>{known ? "Running" : "Last known tool"}: {selected.tool.name}</p>}
           {selected.laneIds.length > 1 && <small data-testid="fx-detail-lanes">Lanes: {selected.laneIds.map(laneName).join(", ")}</small>}
