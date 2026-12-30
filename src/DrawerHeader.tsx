@@ -340,7 +340,8 @@ export function thinkingLevelsFor(
         return (ia < 0 ? order.length : ia) - (ib < 0 ? order.length : ib);
       });
     }
-    return ["low", "medium", "high", "xhigh"];
+    // A populated catalog without variants for this model gives us no supported effort levels.
+    return rawIds.length ? [] : ["low", "medium", "high", "xhigh"];
   }
   if (useFallback) {
     if (!metadata || (metadata.adapter === "acp" && !metadata.acpThinkingConfig)) return [];
