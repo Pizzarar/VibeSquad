@@ -194,9 +194,8 @@ test("StorybookView probe notify path: subscribe/notify re-renders consumers whe
   const s = readFileSync(new URL("../src/StorybookView.tsx", import.meta.url), "utf8");
   assert.ok(s.includes("const probeSubs = new Set<() => void>();"), "probe subscriber set");
   assert.ok(s.includes("const probeEmit = () => probeSubs.forEach((f) => f());"), "probe notify");
-  assert.ok(s.includes('probe.set(projectId, "missing"); probeEmit();'), "404 resolves → notify (missing)");
-  assert.ok(s.includes('probe.set(projectId, "present"); probeEmit();'), "2xx resolves → notify (present)");
-  assert.ok(s.includes("probe.delete(projectId); probeEmit();"), "non-ok / network error → notify (retry)");
+  assert.match(s, /probe\.set\(projectId, r\.status === 204 \|\| r\.status === 404 \? "missing" : "present"\);\s+probeEmit\(\);/);
+  assert.match(s, /probe\.delete\(projectId\);\s+probeEmit\(\);/);
   assert.ok(s.includes("export function useStorybookMissing"), "missing consumer hook");
   assert.ok(s.includes("export function useStorybookPresent"), "present consumer hook");
   assert.ok(s.includes('probe.get(projectId) === "missing"'), "missing hook reads missing status");
@@ -308,11 +307,14 @@ export const StudioWorkspace = () => null;`);
     readFileSync(new URL("../src/storybook/studioGraphModel.ts", import.meta.url), "utf8"), { lang: "ts" }).code);
   const settleTeams = () => { teamsState.settled = true; for (const fn of [...teamsState.listeners]) fn(); };
 
+  writeFileSync(join(dir, "storybookReadBackoff.mjs"), transformSync("storybookReadBackoff.ts",
+    readFileSync(new URL("../src/storybookReadBackoff.ts", import.meta.url), "utf8"), { lang: "ts" }).code);
   const sbCode = transformSync("StorybookView.tsx", readFileSync(new URL("../src/StorybookView.tsx", import.meta.url), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/^/, `import React from "./react.mjs";\n`)
     .replace(/import "\.\/storybook\.css";\n?/, "")
     .replace(/from "\.\/darkroomNavigation"/g, `from "./darkroomNavigation.mjs"`)
     .replace(/from "\.\/blueprintNavigation"/g, `from "./blueprintNavigation.mjs"`)
+    .replace(/from "\.\/storybookReadBackoff"/g, `from "./storybookReadBackoff.mjs"`)
     .replace(/from "react"/g, `from "./react.mjs"`)
     .replace(/from "\.\/(teams|storybook\/StudioWorkspace)"/g, `from "./studio.mjs"`)
     .replace(/from "\.\/storybook\/studioGraphModel"/g, `from "./studioGraphModel.mjs"`)
@@ -473,8 +475,8 @@ export const StudioWorkspace = () => null;`);
     hNet.unmount();
   });
 
-  test("throttle: at most once per 5s per project on repeated errors, independent across projects", async () => {
-    const { useStorybookPresent } = await loadMod();
+  test("repeated probe failures back off independently across projects and callers", async () => {
+    const { useStorybookPresent, ensureStorybookProbe, probeStorybook } = await loadMod();
     fetchCalls.length = 0;
     fakeNow = 40_000;
     fetchHandler = async () => ({ ok: false, status: 502 });
@@ -502,14 +504,26 @@ export const StudioWorkspace = () => null;`);
     fire(winListeners, "focus");
     assert.equal(fetchCalls.length, 4);
 
-    // At +5000ms: allowed again.
+    // The second failure doubles the cooldown, including for direct probe callers.
     fakeNow = 50_000;
+    probeStorybook("proj-throttle-a");
+    ensureStorybookProbe("proj-throttle-b");
+    fire(winListeners, "focus");
+    assert.equal(fetchCalls.length, 4);
+
+    fakeNow = 55_000;
     fetchHandler = async (url) => (url.includes("proj-throttle-a") ? { ok: true, status: 200 } : { ok: false, status: 502 });
     fire(winListeners, "focus");
     assert.equal(fetchCalls.length, 6);
     await flush();
     assert.equal(hA.render(), true);
     assert.equal(hB.render(), false);
+
+    fakeNow = 75_000;
+    fire(winListeners, "focus");
+    assert.equal(fetchCalls.length, 7);
+    assert.match(fetchCalls.at(-1).url, /proj-throttle-b/);
+    await flush();
 
     hA.unmount();
     hB.unmount();

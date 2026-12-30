@@ -144,7 +144,9 @@ function makeRouteHandlers(stateRef) {
     ["**/api/storybook/harbor/suggestions*", (route) => json(route, { exists: false, suggestions: [], dismissed: [] })],
     ["**/api/storybook/harbor/changes*", (route) => json(route, { first: true, from: null, to: { sha: MINI_SNAP.sha, at: MINI_SNAP.generatedAt, total: 2 }, counts: { new: 0, changed: 0, gone: 0 }, new: [], changed: [], gone: [] })],
     ["**/api/storybook/harbor/marks*", (route) => json(route, { branch: "storybook/review-2026-12-26", exists: false, head: null, pending: 0, marks: [], hasApplyTool: true, applyableCount: 0 })],
-    ["**/api/storybook/harbor/vault", (route) => json(route, withHashes(stateRef.current))],
+    ["**/api/storybook/harbor/vault", (route) => stateRef.onRead
+      ? stateRef.onRead(route, json)
+      : json(route, withHashes(stateRef.current))],
     ["**/api/storybook/harbor/vault/undo", (route) => {
       stateRef.undone = true;
       stateRef.current = CHANGES_PAYLOAD;
@@ -161,6 +163,99 @@ function makeRouteHandlers(stateRef) {
     }],
   ];
 }
+
+test("Vault read retries back off and keep controls available while a background read is pending", { skip }, async (t) => {
+  const stateRef = { current: CHANGES_PAYLOAD };
+  const staleRead = Promise.withResolvers();
+  let reads = 0;
+  stateRef.onRead = async (route, json) => {
+    reads++;
+    if (reads === 5) {
+      await staleRead.promise;
+      return json(route, { error: "Outdated read error" }, 503);
+    }
+    if ([2, 3, 4, 7].includes(reads)) return json(route, { error: "Vault read failed" }, 503);
+    return json(route, withHashes(stateRef.current));
+  };
+
+  await withBrowserSession(
+    { signal: t.signal, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ baseUrl, openPage }) => {
+      const { page } = await openPage({
+        url: `${baseUrl}/?sb=harbor`,
+        contextOptions: { viewport: { width: 320, height: 740 }, reducedMotion: "reduce" },
+        initScript: makeInitScript("dark") + `
+          window.vaultReadOffset = 0;
+          window.vaultReadCount = 0;
+          const now = Date.now();
+          Date.now = () => now + window.vaultReadOffset;
+          const originalFetch = window.fetch;
+          window.fetch = (url, ...args) => {
+            if (String(url).endsWith("/api/storybook/harbor/vault")) window.vaultReadCount++;
+            return originalFetch(url, ...args);
+          };
+        `,
+        routeHandlers: makeRouteHandlers(stateRef),
+        defaultTimeout: 10_000,
+      });
+      const refresh = page.getByTestId("sb-vault-refresh");
+      const apply = page.getByTestId("sb-vault-apply");
+      const error = page.getByTestId("sb-vault-read-error");
+      const focusAt = (offset) => page.evaluate((ms) => {
+        window.vaultReadOffset = ms;
+        window.dispatchEvent(new Event("focus"));
+        return window.vaultReadCount;
+      }, offset);
+      const readResponse = () => page.waitForResponse((r) => r.url().endsWith("/api/storybook/harbor/vault"));
+
+      try {
+        await apply.waitFor({ state: "visible" });
+        await refresh.click();
+        assert.equal(await error.innerText(), "Vault read failed");
+        await error.evaluate((el) => { window.firstVaultError = el; });
+        assert.equal(await focusAt(4_999), 2);
+        const failedRetry = readResponse();
+        assert.equal(await focusAt(5_000), 3);
+        await (await failedRetry).finished();
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+        assert.equal(await error.evaluate((el) => el === window.firstVaultError), true);
+        assert.equal(await focusAt(10_000), 3);
+
+        // Refresh bypasses the longer cooldown and a failed manual read starts back at five seconds.
+        const manualFailure = readResponse();
+        await refresh.click();
+        await (await manualFailure).finished();
+        await page.waitForFunction(() => document.querySelector('[data-testid="sb-vault-refresh"]').textContent === "Refresh");
+        assert.equal(await focusAt(14_999), 4);
+        assert.equal(await focusAt(15_000), 5);
+        assert.equal(await apply.isEnabled(), true);
+        assert.equal(await refresh.isEnabled(), true);
+
+        // A manual read can overtake a pending automatic read. The old response must stay invisible.
+        await refresh.click();
+        await error.waitFor({ state: "hidden" });
+        const staleResponse = readResponse();
+        staleRead.resolve();
+        await (await staleResponse).finished();
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+        assert.equal(await error.count(), 0);
+        assert.equal(await focusAt(75_000), 6);
+
+        // A failed post-Apply read gets the first retry delay again. Automatic success clears it.
+        await apply.click();
+        await error.waitFor({ state: "visible" });
+        assert.equal(stateRef.applied, true);
+        assert.equal(await focusAt(79_999), 7);
+        assert.equal(await focusAt(80_000), 8);
+        await error.waitFor({ state: "hidden" });
+        await page.getByTestId("sb-vault-undo").waitFor({ state: "visible" });
+        assert.equal(await focusAt(140_000), 8);
+      } finally {
+        staleRead.resolve();
+      }
+    },
+  );
+});
 
 test("StorybookVault browser verification: 4 states, 1-click Apply/Undo/Browse, 1920x1080 & 3200x1800", { skip }, async (t) => {
   fs.mkdirSync(SHOTS, { recursive: true });

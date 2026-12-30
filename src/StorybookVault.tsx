@@ -1,6 +1,7 @@
 // Calm Obsidian vault landing page for Storybook (Block B1).
 // Shows only what changed, Apply, Undo, and a quiet "Checks & browse" button to reach everything else.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { StorybookReadBackoff } from "./storybookReadBackoff";
 import "./StorybookVault.css";
 
 export type VaultReadyItem = {
@@ -497,12 +498,19 @@ export function StorybookVault({
   const [loading, setLoading] = useState(!initialStatus);
   const [busy, setBusy] = useState<"refresh" | "apply" | "undo" | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string; details?: string | null; branch?: string | null } | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
   const [showErrorDetails, setShowErrorDetails] = useState(false);
   const [showMsgDetails, setShowMsgDetails] = useState(false);
   const [dismissingKey, setDismissingKey] = useState<string | null>(null);
   const [localUi, setLocalUi] = useState<VaultUiState>(() => createDefaultVaultUiState());
   const rootRef = useRef<HTMLDivElement>(null);
   const restoredScrollRef = useRef(false);
+  const activeRead = useRef<symbol | null>(null);
+  const [readBackoff] = useState(() => {
+    const backoff = new StorybookReadBackoff();
+    if (initialStatus?.reachable === false) backoff.failed();
+    return backoff;
+  });
 
   const ui = uiState ?? localUi;
   const updateUi = useCallback(
@@ -567,34 +575,63 @@ export function StorybookVault({
     onBrowse();
   };
 
-  const load = useCallback(async (isRefresh = false, opts?: { changedIds?: string[]; keepMessage?: boolean }) => {
-    if (isRefresh) setBusy("refresh");
-    else if (!opts?.keepMessage) setLoading(true);
+  const load = useCallback(async (mode: "auto" | "manual" | "afterMutation", changedIds: string[] = []) => {
+    if (mode === "auto" && activeRead.current) return;
+    const read = Symbol();
+    activeRead.current = read;
+    if (mode === "manual") {
+      readBackoff.reset();
+      setBusy("refresh");
+    }
     try {
       const r = await fetchJson(vaultApi(projectId), undefined, VAULT_READ_TIMEOUT_MS);
-      if (r.status >= 400) {
-        setMessage({ kind: "err", text: String(r.body?.error ?? "Could not read vault.") });
+      if (activeRead.current !== read) return;
+      if (r.status >= 400 || typeof r.body?.reachable !== "boolean") {
+        readBackoff.failed();
+        setReadError(String(r.body?.error ?? "Could not read vault."));
         return;
       }
       const next = r.body as unknown as VaultStatus;
+      if (next.reachable) readBackoff.reset();
+      else readBackoff.failed();
+      setReadError(null);
       setStatus(next);
       onStatusChange?.(next);
-      if (isRefresh && !opts?.keepMessage) {
+      if (mode === "manual") {
         setMessage(null);
         setShowErrorDetails(false);
       }
-      updateUi((prev) => reconcileVaultUiState(prev, next, opts?.changedIds ?? []));
+      updateUi((prev) => reconcileVaultUiState(prev, next, changedIds));
     } catch (e) {
-      setMessage({ kind: "err", text: errorMessage(e, "Could not read vault.") });
+      if (activeRead.current !== read) return;
+      readBackoff.failed();
+      setReadError(errorMessage(e, "Could not read vault."));
     } finally {
-      setLoading(false);
-      setBusy(null);
+      if (activeRead.current === read) {
+        activeRead.current = null;
+        setLoading(false);
+        if (mode === "manual") setBusy(null);
+      }
     }
-  }, [projectId, onStatusChange, updateUi]);
+  }, [projectId, onStatusChange, updateUi, readBackoff]);
 
   useEffect(() => {
-    if (!initialStatus) void load(false);
+    if (!initialStatus) void load("auto");
   }, [initialStatus, load]);
+  useEffect(() => () => { activeRead.current = null; }, [load]);
+  useEffect(() => {
+    const retry = () => {
+      if (document.visibilityState === "visible" && !busy && !dismissingKey && readBackoff.retryDue()) {
+        void load("auto");
+      }
+    };
+    window.addEventListener("focus", retry);
+    document.addEventListener("visibilitychange", retry);
+    return () => {
+      window.removeEventListener("focus", retry);
+      document.removeEventListener("visibilitychange", retry);
+    };
+  }, [busy, dismissingKey, load, readBackoff]);
 
   const ready = useMemo(() => status?.ready ?? [], [status]);
   const conflicts = useMemo(() => status?.conflicts ?? [], [status]);
@@ -671,6 +708,7 @@ export function StorybookVault({
 
   const applySelected = async () => {
     if (busy || totalToApply === 0) return;
+    activeRead.current = null;
     setBusy("apply");
     setMessage(null);
     try {
@@ -703,7 +741,7 @@ export function StorybookVault({
           kind: "err",
           text: r.body?.code === "vault_mismatch" ? (changedLabels.length ? fallback : (serverErr || fallback)) : (serverErr || fallback),
         });
-        await load(false, { changedIds, keepMessage: true });
+        await load("afterMutation", changedIds);
         return;
       }
       if (r.status >= 400) {
@@ -737,7 +775,7 @@ export function StorybookVault({
         branch,
       });
       onAfterMutate?.();
-      await load(false, { keepMessage: true });
+      await load("afterMutation");
     } catch (e) {
       setMessage({ kind: "err", text: errorMessage(e, "Could not apply changes.") });
     } finally {
@@ -747,6 +785,7 @@ export function StorybookVault({
 
   const undoLast = async () => {
     if (busy) return;
+    activeRead.current = null;
     setBusy("undo");
     setMessage(null);
     try {
@@ -771,7 +810,7 @@ export function StorybookVault({
         branch,
       });
       onAfterMutate?.();
-      await load(false, { keepMessage: true });
+      await load("afterMutation");
     } catch (e) {
       setMessage({ kind: "err", text: errorMessage(e, "Could not undo the last apply.") });
     } finally {
@@ -781,7 +820,8 @@ export function StorybookVault({
 
   const dismissStaleMark = async (m: VaultStaleMark) => {
     const sb = m.sourceBranch ?? status?.sourceReviewBranch ?? "";
-    if (!sb || dismissingKey) return;
+    if (!sb || dismissingKey || busy) return;
+    activeRead.current = null;
     const rowKey = `${sb}:${m.key}`;
     setDismissingKey(rowKey);
     try {
@@ -799,7 +839,7 @@ export function StorybookVault({
         setMessage({ kind: "err", text: String(r.body?.error ?? "Could not dismiss that mark.") });
         return;
       }
-      await load(false, { keepMessage: true });
+      await load("afterMutation");
     } catch (e) {
       setShowMsgDetails(false);
       setMessage({ kind: "err", text: errorMessage(e, "Could not dismiss that mark.") });
@@ -855,8 +895,8 @@ export function StorybookVault({
               type="button"
               className="sb-vault-btn-quiet"
               data-testid="sb-vault-refresh"
-              disabled={busy !== null || loading}
-              onClick={() => void load(true)}
+              disabled={busy !== null || dismissingKey !== null}
+              onClick={() => void load("manual")}
             >
               {busy === "refresh" ? "Checking…" : "Refresh"}
             </button>
@@ -920,6 +960,12 @@ export function StorybookVault({
                 <div key={idx}>{w}</div>
               ))}
             </div>
+          </div>
+        )}
+
+        {readError && (
+          <div className="sb-vault-banner sb-vault-banner-warn" role="status" data-testid="sb-vault-read-error">
+            {readError}
           </div>
         )}
 
@@ -1290,7 +1336,7 @@ export function StorybookVault({
                           type="button"
                           className="sb-vault-link-btn"
                           data-testid="sb-vault-stale-mark-dismiss"
-                          disabled={dismissingKey === rowKey}
+                          disabled={busy !== null || dismissingKey !== null}
                           onClick={() => void dismissStaleMark(m)}
                         >
                           {dismissingKey === rowKey ? "Dismissing…" : "Dismiss"}
