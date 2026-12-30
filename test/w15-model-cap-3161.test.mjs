@@ -10,6 +10,7 @@ import { routingFixture } from "./fixtures/inspect-spawn.mjs";
 import {
   isProviderOverQuota,
   normalizedCapKey,
+  quotaWindowCaps,
   readCappedProviders,
   resolveProfileWithFailover,
   setProviderCapped,
@@ -98,6 +99,19 @@ test("idea-3161: capping claude-opus-5-6 does not cap the whole claude family in
       isProviderOverQuota("claude", [], 95, { useDiskCaps: true, cappedProvidersPath: capPath }).overQuota,
       false,
     );
+    assert.equal(
+      isProviderOverQuota("claude-opus-5-6", [{ id: "claude", status: "ok", usedPct: 20 }], 95, {
+        useDiskCaps: true,
+        cappedProvidersPath: capPath,
+      }).overQuota,
+      true,
+    );
+
+    setProviderCapped("claude", true, { cappedProvidersPath: capPath });
+    setProviderCapped("claude-opus-5-6", false, { normalizeKey: false, cappedProvidersPath: capPath });
+    const afterClear = readCappedProviders({ useDiskCaps: true, cappedProvidersPath: capPath });
+    assert.equal(afterClear["claude-opus-5-6"], undefined);
+    assert.ok(afterClear.claude, "clearing a model cap preserves an independent family cap");
 
     // Non-capScope:model id stored via vs cap add (normalizeKey: false) still caps its whole pool when read.
     setProviderCapped("gemini-4-neon", true, { reason: "cli cap", normalizeKey: false, cappedProvidersPath: capPath });
@@ -110,6 +124,37 @@ test("idea-3161: capping claude-opus-5-6 does not cap the whole claude family in
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("idea-3161: quota checks match a model cap only for that model and still honor family caps", () => {
+  const opus = "claude-opus-5-6";
+  const sibling = "claude-opus-5-5";
+  const now = Date.now();
+  const overQuota = (id, cappedProviders) =>
+    isProviderOverQuota(id, [], 95, { cappedProviders, ignoreDiskCaps: true, now }).overQuota;
+  for (const caps of [[opus], new Set([opus]), { [opus]: { resetsAt: now + 60_000 } }]) {
+    assert.equal(overQuota("claude", caps), false);
+    assert.equal(overQuota("agy-claude", caps), false);
+    assert.equal(overQuota(sibling, caps), false);
+    assert.equal(overQuota(opus, caps), true);
+    assert.equal(overQuota(`${opus}-high`, caps), true);
+  }
+  assert.equal(overQuota(opus, { [opus]: { resetsAt: now } }), false);
+  assert.equal(overQuota(opus, ["claude"]), true);
+  assert.equal(overQuota(sibling, ["claude"]), true);
+});
+
+test("idea-3161: model-scoped usage cannot be counted as a Claude pool reading", () => {
+  const opus = "claude-opus-5-6";
+  const exhausted = { id: opus, provider: "claude", status: "exhausted", usedPct: 100 };
+  const windows = { id: opus, provider: "claude", status: "ok", windows: [{ window: "weekly", usedPct: 100 }] };
+  const overQuota = (id, usage) => isProviderOverQuota(id, usage, 95, { ignoreDiskCaps: true }).overQuota;
+  for (const entry of [exhausted, windows, { id: opus, provider: "claude", status: "error" }]) {
+    assert.equal(overQuota("claude", [entry]), false, entry.status);
+  }
+  assert.equal(overQuota(opus, [exhausted]), true);
+  assert.deepEqual(quotaWindowCaps([windows]), []);
+  assert.equal(overQuota(opus, [{ ...exhausted, id: "claude" }]), true);
 });
 
 test("idea-3161: capping claude-opus-5-6 only blocks that model in resolveProfileWithFailover, resolveRoute, and roleSpawnProfile", () => {

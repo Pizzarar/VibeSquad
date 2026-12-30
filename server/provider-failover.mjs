@@ -538,8 +538,10 @@ function quotaPoolOf(id) {
   return PROVIDERS[family]?.capPool ?? family;
 }
 
-function matchesProvider(entry, targetFamily) {
-  if (!entry || typeof entry !== "object" || !targetFamily || isModelCapUsage(entry)) return false;
+function matchesProvider(entry, targetFamily, targetModel) {
+  if (!entry || typeof entry !== "object" || !targetFamily) return false;
+  const id = entry.id ?? entry.provider ?? entry.sourceId;
+  if (isModelCap(id)) return Boolean(targetModel && capBlocksModel(id, targetModel, targetFamily));
   // A metered xAI report can also be labelled "Grok". Only trust the account key.
   if (targetFamily === GROK_SUB_POOL) return quotaPoolOf(entry.id ?? entry.provider ?? entry.sourceId) === targetFamily;
   const kin = capKin(targetFamily); // shared by every usageProviders caller (agent-duties, spawn-route, brainstorm)
@@ -727,22 +729,22 @@ function isUsageItemFresh(w, entry, now) {
   return true;
 }
 
-function findCapEntryExact(caps, targetFamily, now = Date.now()) {
+function findCapEntryMatching(caps, matches, now) {
   if (!caps) return null;
   if (Array.isArray(caps)) {
-    return caps.some((id) => normalizedCapKey(id) === targetFamily) ? { reason: "capped" } : null;
+    return caps.some(matches) ? { reason: "capped" } : null;
   }
   if (caps instanceof Set) {
     for (const id of caps) {
-      if (normalizedCapKey(id) === targetFamily) return { reason: "capped" };
+      if (matches(id)) return { reason: "capped" };
     }
     return null;
   }
   if (typeof caps === "object") {
     for (const [k, v] of Object.entries(caps)) {
-      if (normalizedCapKey(k) !== targetFamily) continue;
-      if (v === false || v === null || v === undefined || v === 0 || v === "false" || v === "") return null;
-      if (typeof v === "object" && isCapExpired(v, now)) return null;
+      if (!matches(k)) continue;
+      if (v === false || v === null || v === undefined || v === 0 || v === "false" || v === "") continue;
+      if (typeof v === "object" && isCapExpired(v, now)) continue;
       return typeof v === "object" ? v : { reason: String(v) };
     }
   }
@@ -752,16 +754,13 @@ function findCapEntryExact(caps, targetFamily, now = Date.now()) {
 function findCapEntry(caps, targetFamily, now = Date.now()) {
   if (!caps) return null;
   for (const f of capKin(targetFamily)) {
-    const hit = findCapEntryExact(caps, f, now);
+    const hit = findCapEntryMatching(caps, id => normalizedCapKey(id) === f, now);
     if (hit) return hit;
   }
   return null;
 }
 
-function isFamilyCapped(caps, targetFamily, now = Date.now()) {
-  return Boolean(findCapEntry(caps, targetFamily, now));
-}
-
+/** Store model-scoped caps under their model key and pool caps under their family key. */
 export function normalizedCapKey(value) {
   return modelCapKey(value) || normalizeProviderFamily(value);
 }
@@ -861,8 +860,8 @@ export function setProviderCapped(providerId, capped = true, { reason = "manual 
       } else {
         delete live[key];
         if (!normalizeKey) {
-          const fam = normalizeProviderFamily(key);
-          if (fam && fam !== key) delete live[fam];
+          const canonicalKey = normalizedCapKey(key);
+          if (canonicalKey && canonicalKey !== key) delete live[canonicalKey];
         }
       }
       return { ...(hasWrapper ? doc : {}), capped: live };
@@ -966,7 +965,9 @@ export function nextQuotaResetAt(items = [], now = Date.now()) {
 export function quotaWindowCaps(usageProviders = [], now = Date.now()) {
   const out = [];
   for (const entry of extractUsageList(usageProviders)) {
-    const family = normalizeProviderFamily(entry?.id ?? entry?.provider ?? entry?.sourceId);
+    const id = entry?.id ?? entry?.provider ?? entry?.sourceId;
+    if (isModelCap(id)) continue;
+    const family = normalizeProviderFamily(id);
     if (!family) continue;
     const threshold = quotaHardLine(family);
     const b = bindingQuotaWindows(entry, threshold, now);
@@ -1010,7 +1011,10 @@ function grokUsageKnown(entry, now, hard) {
  * QUOTA_READING_MAX_AGE_MS), so a stale row reads as no row (C fu1 L4: the soft pass ranks no-row families last).
  */
 export function isProviderOverQuota(providerId, usageProviders = [], threshold = QUOTA_FAILOVER_THRESHOLD, opts = {}) {
-  const targetFamily = quotaPoolOf(providerId);
+  const targetModel = modelCapKey(providerId);
+  // Registry scope identifies the pool for exact model checks, including
+  // effort suffixes that legacy provider aliases can interpret differently.
+  const targetFamily = quotaPoolOf((targetModel && registryRow(targetModel)?.pool) || providerId);
   if (!targetFamily) {
     return { overQuota: false, reason: null, usedPct: null, softOverQuota: false, softThreshold: null, softReason: null, hasRow: false };
   }
@@ -1024,7 +1028,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   }
 
   const list = extractUsageList(usageProviders);
-  const matching = list.filter(item => matchesProvider(item, targetFamily));
+  const matching = list.filter(item => matchesProvider(item, targetFamily, targetModel));
   const recoveryLine = Math.max(0, normalLine - AUTO_CAP_RECOVERY_MARGIN);
   // An auto-fault cap clears early only on a reading that proves recovery for the same pool and same window,
   // with a real number safely below the hard line (hysteresis against flapping) and checkedAt in (capUpdatedMs, now].
@@ -1057,11 +1061,20 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
     return ms !== null && ms > now ? new Date(ms).toISOString() : null;
   };
 
+  const checkCaps = (caps, checkFamily = true) => {
+    const familyCap = checkFamily ? findCapEntry(caps, targetFamily, now) : null;
+    const activeFamilyCap = familyCap && !hasLaterHealthyReading(familyCap);
+    const cap = activeFamilyCap ? familyCap : targetModel
+      ? findCapEntryMatching(caps, id => capBlocksModel(id, targetModel, targetFamily), now)
+      : null;
+    if (!cap) return null;
+    const key = activeFamilyCap ? targetFamily : targetModel;
+    return { overQuota: true, reason: `${key} is marked capped`, capDetail: "manual cap, not a quota window; see vs cap list", resetsAt: resetIsoOf(cap), usedPct: 100, softOverQuota: false, softThreshold: null, softReason: null, hasRow: true };
+  };
+
   // In-memory cap overrides are checked first.
-  const memCap = opts.cappedProviders ? findCapEntry(opts.cappedProviders, targetFamily, now) : null;
-  if (memCap && !hasLaterHealthyReading(memCap)) {
-    return { overQuota: true, reason: `${targetFamily} is marked capped`, capDetail: "manual cap, not a quota window; see vs cap list", resetsAt: resetIsoOf(memCap), usedPct: 100, softOverQuota: false, softThreshold: null, softReason: null, hasRow: true };
-  }
+  const memoryBlock = checkCaps(opts.cappedProviders);
+  if (memoryBlock) return memoryBlock;
 
   // A manual cap or failure always outranks a healthy sample, even when
   // restart callers append the cap after the live rows, unless an auto-fault has expired or been superseded by a newer healthy reading.
@@ -1075,16 +1088,14 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   });
   const entry = liveMatching.find(item => ["unavailable", "error", "exhausted"].includes(usageEntryStatus(item))) ?? liveMatching[0];
 
-  // Persistent disk caps only apply when usage data doesn't already specify the provider,
-  // and only when the path env var is set or disk caps are explicitly enabled.
-  if (!entry && opts.ignoreDiskCaps !== true) {
+  // Persistent family caps fall back to disk when usage has no entry for the
+  // provider. A model cap still applies alongside a pool usage reading.
+  if ((!entry || targetModel) && opts.ignoreDiskCaps !== true) {
     const readDisk = opts.useDiskCaps === true || !!process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH;
     if (readDisk) {
       const diskCaps = readCappedProviders({ ...opts, now });
-      const diskCap = findCapEntry(diskCaps, targetFamily, now);
-      if (diskCap && !hasLaterHealthyReading(diskCap)) {
-        return { overQuota: true, reason: `${targetFamily} is marked capped`, capDetail: "manual cap, not a quota window; see vs cap list", resetsAt: resetIsoOf(diskCap), usedPct: 100, softOverQuota: false, softThreshold: null, softReason: null, hasRow: true };
-      }
+      const diskBlock = checkCaps(diskCaps, !entry);
+      if (diskBlock) return diskBlock;
     }
   }
 
