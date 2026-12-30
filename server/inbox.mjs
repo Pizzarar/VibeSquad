@@ -985,6 +985,7 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
       for (const c of cards) {
         if (sourceSet.has(c.id)) {
           c.status = "archived";
+          delete c.evidenceWaitAt;
           c.updatedAt = now;
         }
       }

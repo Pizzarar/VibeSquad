@@ -75,6 +75,20 @@ test("CLI --wait-for-evidence holds an accepted card through the triage path", (
   assert.ok(Number.isFinite(Date.parse(stored.evidenceWaitAt)));
 });
 
+test("merging clears the archived source's evidence wait and retains the target's wait", async (t) => {
+  const { home } = setup(t);
+  const evidenceWaitAt = new Date().toISOString();
+  writeFileSync(path.join(home, "inbox.json"), JSON.stringify({ cards: ["a", "b"].map((id) => ({
+    ...card(id, "vibesquad", "accepted"), evidenceWaitAt,
+  })) }));
+  await triageInboxCardsAsync({ action: "merge", targetId: "a", sourceIds: ["b"], baseHome: home }, home);
+  const [target, source] = readInboxCards(home);
+  assert.equal(target.status, "accepted");
+  assert.equal(target.evidenceWaitAt, evidenceWaitAt);
+  assert.equal(source.status, "archived");
+  assert.equal(source.evidenceWaitAt, undefined);
+});
+
 test("X1d guard: an agent id without a token (worker or lead record on disk, or no record at all) is a 403 on EVERY mutating triage action, before any card is looked at; nothing is written", (t) => {
   const { run, statuses, agent } = setup(t);
   const all = [
