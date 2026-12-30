@@ -635,14 +635,16 @@ export function hubLaneReader(vsHome, env = process.env) {
 export function teamLogWriter(vsHome) {
   const seg = (v) => String(v ?? '').trim().replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'vibesquad';
   return ({ team, lane, agent, type = 'metric', text, refs = [] }) => {
-    if (isForbiddenRealHome(vsHome)) return;
     const t = seg(team);
     const l = seg(lane || team);
+    const laneFile = path.join(vsHome, 'logs', `${t}--${l}.jsonl`);
+    const teamFile = path.join(vsHome, 'teams', t, 'log.jsonl');
+    if (isForbiddenRealHome(laneFile) || isForbiddenRealHome(teamFile)) return;
     const line = JSON.stringify({ ts: new Date().toISOString(), agent: String(agent || 'runner'), lane: l, type, text: String(text ?? '').trim(), refs: refs.map(String) }) + '\n';
-    mkdirSync(path.join(vsHome, 'logs'), { recursive: true });
-    appendFileSync(path.join(vsHome, 'logs', `${t}--${l}.jsonl`), line, 'utf8');
-    mkdirSync(path.join(vsHome, 'teams', t), { recursive: true });
-    appendFileSync(path.join(vsHome, 'teams', t, 'log.jsonl'), line, 'utf8');
+    mkdirSync(path.dirname(laneFile), { recursive: true });
+    appendFileSync(laneFile, line, 'utf8');
+    mkdirSync(path.dirname(teamFile), { recursive: true });
+    appendFileSync(teamFile, line, 'utf8');
   };
 }
 

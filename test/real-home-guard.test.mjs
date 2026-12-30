@@ -174,6 +174,42 @@ test("runner teamLogWriter skips both logs in the real home", (t) => {
   }
 });
 
+test("runner teamLogWriter skips both logs when a destination path under a temp home symlinks into the real home", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-runner-log-symlink-guard-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const realHome = path.join(dir, "real");
+  const testHome = path.join(dir, "test-home");
+  fs.mkdirSync(realHome);
+  fs.mkdirSync(testHome);
+  const prevReal = process.env.VS_TEST_REAL_HOME;
+  const prevAllow = process.env.VS_ALLOW_REAL_HOME;
+  t.after(() => {
+    if (prevReal === undefined) delete process.env.VS_TEST_REAL_HOME; else process.env.VS_TEST_REAL_HOME = prevReal;
+    if (prevAllow === undefined) delete process.env.VS_ALLOW_REAL_HOME; else process.env.VS_ALLOW_REAL_HOME = prevAllow;
+  });
+  process.env.VS_TEST_REAL_HOME = realHome;
+  delete process.env.VS_ALLOW_REAL_HOME;
+  const write = teamLogWriter(testHome);
+  const entry = { team: "t", lane: "l", text: "symlinked runner metric" };
+
+  const logsTarget = path.join(realHome, "logs");
+  const logsLink = path.join(testHome, "logs");
+  fs.mkdirSync(logsTarget);
+  fs.symlinkSync(logsTarget, logsLink, "junction");
+  write(entry);
+  assert.equal(fs.existsSync(path.join(logsTarget, "t--l.jsonl")), false);
+  assert.equal(fs.existsSync(path.join(testHome, "teams", "t", "log.jsonl")), false);
+  fs.unlinkSync(logsLink);
+
+  const teamsTarget = path.join(realHome, "teams");
+  const teamsLink = path.join(testHome, "teams");
+  fs.mkdirSync(teamsTarget);
+  fs.symlinkSync(teamsTarget, teamsLink, "junction");
+  write(entry);
+  assert.equal(fs.existsSync(path.join(testHome, "logs", "t--l.jsonl")), false);
+  assert.equal(fs.existsSync(path.join(teamsTarget, "t", "log.jsonl")), false);
+});
+
 test("shared log writers never write into the real home under the test runner unless VS_ALLOW_REAL_HOME=1", (t) => {
   const fakeRealHome = fs.mkdtempSync(path.join(os.tmpdir(), "vs-log-guard-"));
   const prevReal = process.env.VS_TEST_REAL_HOME;
