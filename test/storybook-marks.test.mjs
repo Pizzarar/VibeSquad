@@ -1949,6 +1949,96 @@ test("idea-4127: overlapping Apply refuses an in-flight sibling claim and retrie
   }
 }));
 
+test("idea-4130 L1: failed Vault Apply releases an empty claim and preserves occupied folders", { skip: !hasPython && "python3 missing" }, async (t) => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const base = "storybook/review-2026-12-26";
+  const managedPath = wtPathFor(path.join(fake.root, "wt"));
+  const folder = (branch) => managedPath(fake.clone, branch);
+  const opts = { now: () => new Date("2026-12-26T15:00:00Z"), autoCommitMs: 0, managedPath };
+  const preExisting = folder(`${base}-r02`);
+  const claim = folder(`${base}-r03`);
+  const edit = path.join(claim, "keep.txt");
+  const marks = [{ target: DOCK_TITLE, action: "edit", text: "Harbor Runs" }];
+  let mock;
+  try {
+    const api = marksFor(fake.clone, opts);
+    await api.set([{ target: BIO, action: "ok" }]);
+    await api.commit();
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "afternoon main\n");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-qm", "main afternoon commit");
+    git(fake.clone, "fetch", "-q", "origin");
+    fs.mkdirSync(preExisting);
+
+    const execFile = childProcess.execFile;
+    let populateClaim = false;
+    mock = t.mock.method(childProcess, "execFile", (command, args, ...rest) => {
+      const add = args.indexOf("worktree");
+      if (command === "git" && add >= 0 && args[add + 1] === "add" && args[add + 4] === claim) {
+        assert.deepEqual(fs.readdirSync(claim), []);
+        if (populateClaim) fs.writeFileSync(edit, "user edit during worktree add");
+        rest.at(-1)(Object.assign(new Error("injected worktree failure"), { code: 1 }), "", "injected worktree failure");
+        return;
+      }
+      return execFile(command, args, ...rest);
+    });
+    syncBuiltinESMExports();
+
+    await assert.rejects(api.applyAtomic(marks), { status: 500, message: /injected worktree failure/ });
+    assert.equal(fs.existsSync(claim), false, "empty claim from the failed attempt is removed");
+    assert.deepEqual(fs.readdirSync(preExisting), []);
+
+    populateClaim = true;
+    await assert.rejects(api.applyAtomic(marks), { status: 500, message: /injected worktree failure/ });
+    assert.equal(fs.readFileSync(edit, "utf8"), "user edit during worktree add");
+    assert.deepEqual(fs.readdirSync(preExisting), []);
+
+    assert.equal((await api.applyAtomic(marks)).branch, `${base}-r04`);
+    assert.equal(fs.readFileSync(edit, "utf8"), "user edit during worktree add");
+  } finally {
+    mock?.mock.restore();
+    syncBuiltinESMExports();
+    fake.cleanup();
+  }
+}));
+
+test("idea-4130 L2: Vault Apply skips an occupied base folder and reuses the sibling", { skip: !hasPython && "python3 missing" }, async () => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const base = "storybook/review-2026-12-26";
+  const sibling = `${base}-r02`;
+  const managedPath = wtPathFor(path.join(fake.root, "wt"));
+  const leftover = managedPath(fake.clone, base);
+  const siblingFolder = managedPath(fake.clone, sibling);
+  const edit = path.join(leftover, "keep.txt");
+  const opts = { now: () => new Date("2026-12-26T15:00:00Z"), autoCommitMs: 0, managedPath };
+  try {
+    fs.mkdirSync(leftover, { recursive: true });
+    fs.writeFileSync(edit, "unsaved user edit");
+    assert.equal((await marksFor(fake.clone, opts).applyAtomic([
+      { target: DOCK_TITLE, action: "edit", text: "Harbor Runs" },
+    ])).branch, sibling);
+    assert.equal((await marksFor(fake.clone, opts).applyAtomic([
+      { target: WARY, action: "edit", text: "Doc narrows her eyes." },
+    ])).branch, sibling);
+
+    const head = git(fake.clone, "rev-parse", sibling);
+    git(fake.clone, "worktree", "remove", siblingFolder);
+    fs.mkdirSync(siblingFolder);
+    const siblingEdit = path.join(siblingFolder, "keep.txt");
+    fs.writeFileSync(siblingEdit, "another unsaved user edit");
+    const reattached = await ensureSession(fake.clone, { ...opts, now: opts.now() });
+    assert.equal(reattached.branch, sibling);
+    assert.equal(reattached.path, managedPath(fake.clone, `${base}-r03`));
+    assert.equal(git(reattached.path, "rev-parse", "HEAD"), head);
+    assert.equal(fs.readFileSync(siblingEdit, "utf8"), "another unsaved user edit");
+    assert.deepEqual(fs.readdirSync(leftover), ["keep.txt"]);
+    assert.equal(fs.readFileSync(edit, "utf8"), "unsaved user edit");
+    assert.equal(git(fake.clone, "for-each-ref", "--format=%(refname:short)", `refs/heads/${base}*`), sibling);
+  } finally {
+    fake.cleanup();
+  }
+}));
+
 test("vault-fresh-base: analyzeReviewMarks / applyCarriedMarks handle missing and ambiguous rows", () => {
   const rev = applyMarks(SHEET_TEXT, [
     { target: T.armory, action: "ok" },
