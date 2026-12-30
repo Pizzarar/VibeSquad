@@ -758,6 +758,7 @@ export function leadFallbackPack(thresholds?: LeadThresholds): string {
   return [
     "Role: lead.",
     "- " + OWNER_DECISION_GUIDANCE,
+    "- When a new needs-you supersedes an earlier open card, use `vs log needs-you … --replaces <id>` or `--slot <key>`. If the new ask is already logged, use `vs log decision --closes <id> --dup-of <new-id>`.",
     PROMISE_FENCE_RULE,
     CONFERENCE_FENCE_RULE,
     "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When starting a plan, state `job=<short objective>` in your first `vs log decision` (no vs verb relabels you); refer to agents by short name (e.g. Bug1, Hub5).",
