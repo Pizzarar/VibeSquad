@@ -197,8 +197,8 @@ for (const viewport of [{ width: 1920, height: 1080 }, { width: 320, height: 844
     const dismissals = [];
     let reject = true;
     let items = [
-      { agentId: old.id, seq: 4, team: "vibesquad", text: LONG_MSG, ts: 1 },
-      { agentId: old.id, seq: 6, team: "vibesquad", text: SECOND_MSG, ts: 2 },
+      { agentId: old.id, seq: 4, team: "vibesquad", lane: "hub", text: LONG_MSG, ts: 1 },
+      { agentId: old.id, seq: 6, team: "vibesquad", lane: "hub", text: SECOND_MSG, ts: 2 },
     ];
     await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
@@ -226,7 +226,10 @@ for (const viewport of [{ width: 1920, height: 1080 }, { width: 320, height: 844
           ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
           [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries: [], hasOlder: false } })],
           [/\/runner\/undelivered-owner-inputs(?:\?|$)/, route => {
-            if (route.request().method() === "GET") return route.fulfill({ json: { items } });
+            if (route.request().method() === "GET") {
+              const params = new URL(route.request().url()).searchParams;
+              return route.fulfill({ json: { items: items.filter(item => item.team === params.get("team") && item.lane === params.get("lane")) } });
+            }
             const source = route.request().postDataJSON();
             dismissals.push(source);
             items = items.filter(item => item.seq !== source.seq);
@@ -253,7 +256,25 @@ for (const viewport of [{ width: 1920, height: 1080 }, { width: 320, height: 844
       }
       const banner = page.getByTestId("undelivered-owner-messages");
       await banner.waitFor({ timeout: 8000 });
-      assert.match(await banner.textContent(), /Not delivered — resend\?/);
+      if (viewport.width === 320) {
+        const layout = await banner.evaluate(el => {
+          const [first, second] = el.querySelectorAll(".dropped-queued-item");
+          const heading = el.querySelector("strong");
+          const startsBelowText = row => row.querySelector("pre").getBoundingClientRect().bottom <=
+            row.querySelector(".dropped-queued-actions").getBoundingClientRect().top;
+          const top = heading.getBoundingClientRect().top;
+          el.scrollTop = 30;
+          const sticky = el.scrollTop > 0 && Math.abs(heading.getBoundingClientRect().top - top) < 10;
+          el.scrollTop = 0;
+          return {
+            divider: getComputedStyle(second).borderTopWidth,
+            textFirst: startsBelowText(first) && startsBelowText(second),
+            sticky,
+          };
+        });
+        assert.deepEqual(layout, { divider: "1px", textFirst: true, sticky: true });
+      }
+      assert.equal(await banner.locator("strong").textContent(), "2 messages not delivered — resend?");
       assert.equal(sends.length, 0);
       await page.evaluate(agent => window.replaceCoordinator([agent]), current);
       if (viewport.width === 1920) {
@@ -264,10 +285,26 @@ for (const viewport of [{ width: 1920, height: 1080 }, { width: 320, height: 844
 
       const resend = banner.getByTestId("resend-owner-rn-old-4");
       await resend.click();
-      await banner.getByText("Coordinator changed. Try again.").waitFor();
+      const inlineError = banner.getByText("Coordinator changed. Try again.");
+      await inlineError.waitFor();
+      const errorRow = await inlineError.evaluate(el => {
+        const row = el.closest(".dropped-queued-item");
+        const actions = row.querySelector(".dropped-queued-actions");
+        return {
+          top: el.getBoundingClientRect().top,
+          actionBottom: actions.getBoundingClientRect().bottom,
+          width: el.getBoundingClientRect().width,
+          rowWidth: row.clientWidth,
+        };
+      });
+      assert.ok(errorRow.top >= errorRow.actionBottom && errorRow.width >= errorRow.rowWidth - 1,
+        `the inline error fills its own row (${JSON.stringify(errorRow)})`);
+      assert.ok(await resend.evaluate(el => Number(getComputedStyle(el).fontWeight) >
+        Number(getComputedStyle(el.nextElementSibling).fontWeight)), "Resend has stronger weight");
       assert.equal(await resend.isEnabled(), true);
       await resend.click();
       await resend.waitFor({ state: "detached" });
+      assert.equal(await banner.locator("strong").textContent(), "Not delivered — resend?");
       assert.deepEqual(sends.map(({ path, body }) => ({ path, text: body.text, source: body.resendOwnerInput })), [
         { path: "/__vibesquad/runner/agents/rn-current/input", text: LONG_MSG, source: { agentId: old.id, seq: 4 } },
         { path: "/__vibesquad/runner/agents/rn-current/input", text: LONG_MSG, source: { agentId: old.id, seq: 4 } },

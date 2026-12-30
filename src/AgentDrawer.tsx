@@ -16,7 +16,7 @@ import { dismissDecision, isDecisionDismissed } from "./pinActions";
 import { getDeviceRole, getLocalReadOnly } from "./userName";
 import { getPaseoState, removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
 import { getPending } from "./pendingSend";
-import { runnerSpawn } from "./runnerBridge";
+import { isRunnerId, runnerSpawn } from "./runnerBridge";
 import { vsListDirectory } from "./vsFiles";
 import { DEMO, isDemoFailSend } from "./demoFlag";
 import { getDraft, setDraft as setDraftByKey, useDraft } from "./drafts";
@@ -723,8 +723,10 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     lastBehavior.current = behavior;
 
     const queueAfterTurn = behavior === "steer" && shouldQueueOnSend(agent.status, forceImmediate) && !stagedSwitch && overrideText === undefined;
-    const coordinatorChat = (compactOverlordChat || phoneChat) && (roleLower === "lead" || roleLower === "overlord");
-    if (queueAfterTurn && (!coordinatorChat || DEMO)) {
+    const runnerQueuesCoordinatorChat = queueAfterTurn && !DEMO && isRunnerId(sendTargetId) &&
+      (compactOverlordChat || phoneChat) && (roleLower === "lead" || roleLower === "overlord") &&
+      getDeviceRole() === "owner" && !getLocalReadOnly();
+    if (queueAfterTurn && !runnerQueuesCoordinatorChat) {
       // Attachments queue like text: snapshot the composed text + image blobs now, the idle flush sends both.
       try {
         const composed = await composeMessage(formattedBase, sentFiles);
@@ -896,12 +898,12 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
         if (imgs.images.length) {
           const payload = await blobsToPaseoImages(imgs.images);
           pendingBubble = true;
-          await sendMessage(sendTargetId, text, payload, { activeTurnBehavior: behavior, queueAfterTurn });
+          await sendMessage(sendTargetId, text, payload, { activeTurnBehavior: behavior, queueAfterTurn: runnerQueuesCoordinatorChat });
           rememberSent(sendTargetId, text, imgs.images);
           if (agentGenRef.current === opGen) imgs.clear();
         } else {
           pendingBubble = true;
-          await sendMessage(sendTargetId, text, undefined, { activeTurnBehavior: behavior, queueAfterTurn });
+          await sendMessage(sendTargetId, text, undefined, { activeTurnBehavior: behavior, queueAfterTurn: runnerQueuesCoordinatorChat });
         }
         commitPendingBuildRequests(sendTargetId, text);
         if (dismissPinnedAfterSend && pinnedAnswer && !isDecisionDismissed(pinnedCanonicalId, [], { sourceRef: pinnedAnswer.sourceRef })) {

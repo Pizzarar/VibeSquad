@@ -16,7 +16,9 @@ export function UndeliveredOwnerMessages({ team, lane, targetId }: { team: strin
       const readRevision = revision.current;
       try {
         const result = await runnerListUndeliveredOwnerInputs(team, lane, controller.signal);
-        if (!controller.signal.aborted && revision.current === readRevision && Array.isArray(result.items)) setItems(result.items);
+        if (!controller.signal.aborted && revision.current === readRevision && Array.isArray(result.items)) {
+          setItems(result.items.filter(item => item.team === team.toLowerCase() && item.lane === lane.toLowerCase()));
+        }
       } catch { /* Brief disconnects leave the messages already on screen. */ }
     };
     void load();
@@ -56,13 +58,13 @@ export function UndeliveredOwnerMessages({ team, lane, targetId }: { team: strin
 
   return <DroppedQueuedBanner
     testId="undelivered-owner-messages"
-    items={items.filter(item => item.team.toLowerCase() === team.toLowerCase() && item.lane.toLowerCase() === lane.toLowerCase()).map(item => ({ ...item, id: itemId(item) }))}
-    heading="Not delivered — resend?"
+    items={items.map(item => ({ ...item, id: itemId(item) }))}
+    heading={items.length > 1 ? `${items.length} messages not delivered — resend?` : "Not delivered — resend?"}
+    status={item => actions[item.id]?.error && <span className="undelivered-owner-error" role="status">{actions[item.id].error}</span>}
     actions={item => <>
-      {actions[item.id]?.error && <span role="status">{actions[item.id].error}</span>}
-      <button type="button" className="btn small ghost" data-testid={`resend-owner-${item.id}`}
+      <button type="button" className="btn small ghost undelivered-owner-resend" data-testid={`resend-owner-${item.id}`}
         disabled={actions[item.id]?.busy || !isRunnerId(targetId)} onClick={() => void act(item, true)}>Resend</button>
-      <button type="button" className="btn small ghost" data-testid={`dismiss-owner-${item.id}`}
+      <button type="button" className="btn small ghost undelivered-owner-dismiss" data-testid={`dismiss-owner-${item.id}`}
         disabled={actions[item.id]?.busy} onClick={() => void act(item, false)}>Dismiss</button>
     </>}
   />;
