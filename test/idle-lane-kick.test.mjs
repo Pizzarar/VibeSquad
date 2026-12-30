@@ -454,6 +454,7 @@ for (const { name, refs, answered, other, unscoped, unit, expected } of [
   { name: "answered question releases the card", refs: ["idea-1"], answered: true, other: true, expected: "idea-1 Owner decision" },
   { name: "only held work remains", refs: ["idea-1"] },
   { name: "a held unit leaves inbox work eligible", refs: ["held-unit"], unit: true, other: true, expected: "idea-2 Independent work" },
+  { name: "a blocked unit leaves inbox work eligible", refs: ["held-unit"], unit: "blocked", other: true, expected: "idea-2 Independent work" },
 ]) {
   test(`idea-4362: ${name}`, async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
@@ -468,7 +469,7 @@ for (const { name, refs, answered, other, unscoped, unit, expected } of [
     if (unit) {
       const laneDir = path.join(home, "docs", "lanes", "bug");
       fs.mkdirSync(laneDir, { recursive: true });
-      fs.writeFileSync(path.join(laneDir, "TASKS.json"), JSON.stringify({ units: [{ id: "held-unit", status: "todo", goal: "Owner decision" }] }));
+      fs.writeFileSync(path.join(laneDir, "TASKS.json"), JSON.stringify({ units: [{ id: "held-unit", status: unit === "blocked" ? "blocked" : "todo", goal: "Owner decision" }] }));
     }
     const s = setup({ startAt, deps: { baseHome: home, rootDir: home, openNeedsYou: undefined, openWork: undefined, workTtlMs: 60 * MIN } });
     await s.kick.tick();

@@ -81,8 +81,9 @@ export async function openTaskUnits(tasksPath) {
 const AWAIT_LAND = /^(?:sent hub\d*|wait hub\d* push|await(?:ing)? land(?:ing)?)\b/i;
 const AWAIT_LAND_VETO = /hold|held|fail|park|cancel|escalat|owner/i;
 
-async function openTaskItems(tasksPath, onBlockedUnit, onAwaitLand) {
+async function openTaskItems(tasksPath, { onBlockedUnit, onAwaitLand, onTaskUnits } = {}) {
   const j = await readJsonAsync(tasksPath, {});
+  onTaskUnits?.(Array.isArray(j?.units) ? j.units.filter((u) => u && typeof u === "object") : []);
   if (onBlockedUnit && Array.isArray(j?.units) && j.units.some((u) => String(u?.status).toLowerCase() === "blocked")) {
     onBlockedUnit();
   }
@@ -383,10 +384,13 @@ export async function laneOpenWork(options) {
 async function laneOpenWorkItems({
   teamId, laneId, rootDir, baseHome, unitsOnly = false, nowMs = Date.now(),
   cappedFamilies = () => readCapFamilies({ baseHome }), inbox = () => readLaneInbox(baseHome),
-  onHeldCard = () => {}, onBlockedUnit, onAwaitLand, squadInboxOnly = false, unassignedOnly = false, includeSpec = false,
+  onHeldCard = () => {}, onBlockedUnit, onAwaitLand, onTaskUnits,
+  squadInboxOnly = false, unassignedOnly = false, includeSpec = false,
 }) {
   const root = briefRootFor(teamId, laneId, rootDir);
-  const items = squadInboxOnly ? [] : await openTaskItems(join(root, "docs", "lanes", laneId, "TASKS.json"), onBlockedUnit, onAwaitLand);
+  const items = squadInboxOnly ? [] : await openTaskItems(join(root, "docs", "lanes", laneId, "TASKS.json"), {
+    onBlockedUnit, onAwaitLand, onTaskUnits,
+  });
   if (unitsOnly) return items;
   const sameId = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
   const cards = (await inbox()).filter((c) => {
@@ -623,14 +627,16 @@ export function createIdleLaneKick({
     const previous = workCache.get(k)?.items;
     const held = new Set();
     let awaitLand;
+    let taskUnits;
     const items = await openWork(teamId, laneId, {
       ...opts,
       onAwaitLand: (ids) => { awaitLand = ids; },
+      onTaskUnits: (units) => { taskUnits = units; },
       onHeldCard: (card, { resetEpisode } = {}) => {
         if (!resetEpisode && !parkedByTriage(card)) held.add(cardWorkKey(card.id, card.evidenceWaitAt));
       },
     });
-    const wc = { at: t0, items, awaitLand };
+    const wc = { at: t0, items, awaitLand, taskUnits: taskUnits ?? items.filter((i) => i.unit).map((i) => i.unit) };
     if (awaitLandNudged.has(k) && awaitLandNudged.get(k) !== awaitLand) {
       awaitLandNudged.delete(k);
       resetEpisode(k);
@@ -1079,7 +1085,7 @@ export function createIdleLaneKick({
       if (hub || episode.get(k)?.acted || rearmAt.get(k) === t0) continue;
       wc = workCache.get(k) ?? wc;
       if (!wc.items.length && !(lead && wc.awaitLand)) continue;
-      const needsYou = await needsYouScope(lane.teamId, lane.laneId, mates, wc.items.filter((i) => i.unit).map((i) => i.unit));
+      const needsYou = await needsYouScope(lane.teamId, lane.laneId, mates, wc.taskUnits);
       if (needsYou === "lane") continue;
       if (needsYou === "work") {
         // A scoped hold can arrive after work was cached. Re-read so the held card stays out of the kick.
