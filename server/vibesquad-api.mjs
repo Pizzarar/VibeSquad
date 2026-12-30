@@ -118,7 +118,7 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, LOG_CLOSE_NOT_OPEN, logItemId, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
+import { addSlotPredecessor, claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, LOG_CLOSE_NOT_OPEN, logItemId, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
 import { handlePushAct, handlePushPending } from "./push-actions.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
@@ -1883,8 +1883,9 @@ async function queueLogSupersession(input) {
 }
 
 async function supersedeLogAsks({ entry, decisionId, replaces, caller, owner, teamId, homeDir, backend, teams }) {
-  const priorIds = new Set(replaces ? [replaces] : []);
+  const slotPriors = new Map();
   const warnings = [];
+  let slotUpdate;
   if (entry.slot) {
     try {
       const selectedTeams = teams.filter((team) => sameId(team.id, teamId));
@@ -1893,12 +1894,14 @@ async function supersedeLogAsks({ entry, decisionId, replaces, caller, owner, te
       if (current < 0) throw new Error("new ask is no longer open");
       // Open items follow log order for equal timestamps. Stop at the new ask so a concurrent ask is never a prior.
       for (const item of items.slice(0, current)) {
-        if (item.slot === entry.slot) priorIds.add(item.id);
+        if (item.slot === entry.slot) slotPriors.set(item.id, item);
       }
     } catch {
       warnings.push(`slot "${entry.slot}": could not find prior open asks`);
     }
   }
+  const priorIds = new Set(slotPriors.keys());
+  if (replaces) priorIds.add(replaces);
   for (const id of priorIds) {
     const release = claimDecision(id);
     if (!release) {
@@ -1913,6 +1916,7 @@ async function supersedeLogAsks({ entry, decisionId, replaces, caller, owner, te
           supersededBy: decisionId,
           ...logCloseFields(close, decisionId),
         }, { homeDir });
+        if (slotPriors.has(id)) slotUpdate = addSlotPredecessor(slotUpdate, slotPriors.get(id));
       } else if (close.reason !== LOG_CLOSE_NOT_OPEN) {
         warnings.push(`${id} stayed open: ${close.reason}`);
       }
@@ -1922,7 +1926,7 @@ async function supersedeLogAsks({ entry, decisionId, replaces, caller, owner, te
       release();
     }
   }
-  return warnings;
+  return { warnings, slotUpdate };
 }
 
 async function handleVsLog(req, res, opts = {}, rootDir) {
@@ -2022,10 +2026,11 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       }
       // G2: a needs-you answer names its Decision Desk id (so the asker can close it); a close says what it did.
       const decisionId = resEntry.entry?.type === "needs-you" ? logItemId(teamId, resEntry.entry) : undefined;
-      const warnings = supersedes && decisionId
+      const { warnings, slotUpdate } = supersedes && decisionId
         ? await queueLogSupersession({ entry: resEntry.entry, decisionId, replaces, caller, owner: isVerifiedOwner, teamId, homeDir: opts.homeDir, backend: opts.backend ?? sharedRunnerBackend(), teams })
-        : undefined;
-      return sendJson(res, 200, { ok: true, entry: resEntry.entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
+        : {};
+      const entry = slotUpdate ? { ...resEntry.entry, slotUpdate } : resEntry.entry;
+      return sendJson(res, 200, { ok: true, entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
     }
     res.statusCode = 405;
     res.end();

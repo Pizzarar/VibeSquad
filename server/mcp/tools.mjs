@@ -1208,7 +1208,13 @@ async function reportTool(ctx, args = {}) {
   const entry = await ctx.writeLog({ type, text, refs: args.refs, ...(fields ?? {}), ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}), slot, ...(replaces ? { replaces } : {}) });
   const warning = needsYouWarnings(type, text, fields).join("; ");
   const meta = entry && typeof entry === "object" ? { agent: entry.agent, refs: entry.refs, ...(entry.decisionId ? { decisionId: entry.decisionId } : {}), ...(entry.close ? { close: entry.close } : {}) } : {};
-  return { logged: true, type, ...meta, ...(warning ? { warning } : {}), ...(entry?.warnings ? { warnings: entry.warnings } : {}) };
+  return {
+    logged: true, type, ...meta,
+    ...(entry?.slot ? { slot: entry.slot } : {}),
+    ...(entry?.slotUpdate ? { slotUpdate: entry.slotUpdate } : {}),
+    ...(warning ? { warning } : {}),
+    ...(entry?.warnings ? { warnings: entry.warnings } : {}),
+  };
 }
 
 const HANDOFF_DEDUPE_MS = 10 * 60_000;

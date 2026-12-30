@@ -709,14 +709,18 @@ test("idea-4471: slots search the Squad, warn on denied closes, and leave other 
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, new RegExp(`warning: ${old.body.decisionId} stayed open: only its asker`));
   assert.doesNotMatch(r.stderr, new RegExp(other.body.decisionId));
-  const next = await slottedAsk("", "4471 owner combines Art and UI", slot, { teamId: "sq", laneId: "art" });
+  const differentSlot = await slottedAsk(ids.buddy, "4471 explicit prior in a different slot", "4471-other", { laneId: "art" });
+  assert.equal(differentSlot.status, 200, differentSlot.text);
+  const next = await slottedAsk("", "4471 owner combines Art and UI", slot, {
+    teamId: "sq", laneId: "art", replaces: differentSlot.body.decisionId,
+  });
   assert.equal(next.status, 200, next.text);
   const open = await openIds();
   assert.ok(open.has(next.body.decisionId));
   assert.ok(open.has(other.body.decisionId));
   assert.equal(open.has(answered.body.decisionId), false);
   const withdrawn = teamLog().filter((e) => e.supersededBy === next.body.decisionId).flatMap((e) => e.closes);
-  assert.deepEqual(withdrawn, [old.body.decisionId, r.json().decisionId]);
+  assert.deepEqual(new Set(withdrawn), new Set([old.body.decisionId, r.json().decisionId, differentSlot.body.decisionId]));
   const feed = await handleDecisionsList({ method: "GET" }, {}, {
     owner: true, backend, rootDir: ROOT,
     sendJson: (_res, status, value) => ({ status, value: JSON.parse(JSON.stringify(value)) }),
@@ -726,7 +730,8 @@ test("idea-4471: slots search the Squad, warn on denied closes, and leave other 
   assert.equal(feed.status, 200);
   const live = feed.value.items.find((item) => item.id === next.body.decisionId);
   assert.equal(live.slot, slot);
-  assert.deepEqual(live.slotUpdate, { previousText: "4471 question from UI", count: 2 });
+  assert.deepEqual(live.slotUpdate, { previousText: "4471 question from UI", count: 3 });
+  assert.deepEqual(next.body.entry.slotUpdate, live.slotUpdate);
 
   const cross = await post(localTokenHeaders(), "/__vibesquad/vs-log", {
     teamId: "sq", laneId: "art", type: "needs-you", text: "4471 explicit cross-Squad replacement", replaces: other.body.decisionId,
@@ -783,11 +788,18 @@ test("idea-4471: MCP reports the new decision ID and warnings, and API validates
   const ctx = createToolContext({ env: { VS_AGENT_ID: ids.uiLead, VS_AGENT_TOKEN: tokenOf(ids.uiLead), VIBESQUAD_HOME: HOME, VIBESQUAD_PORT: String(vsPort) } });
   const report = await TOOLS.report.run(ctx, { type: "needs-you", text: "4471 MCP from UI", slot: "4471-mcp", replaces: prior.body.decisionId });
   assert.equal(report.logged, true);
+  assert.equal(report.slot, "4471-mcp");
+  assert.equal(report.slotUpdate, undefined);
   assert.equal(report.warnings.length, 1);
   assert.match(report.warnings[0], new RegExp(`^${prior.body.decisionId} stayed open: only its asker`));
   const open = await openIds();
   assert.ok(open.has(prior.body.decisionId));
   assert.ok(open.has(report.decisionId));
+
+  const update = await TOOLS.report.run(ctx, { type: "needs-you", text: "4471 updated MCP ask", slot: "4471-mcp" });
+  assert.equal(update.slot, "4471-mcp");
+  assert.deepEqual(update.slotUpdate, { previousText: "4471 MCP from UI", count: 2 });
+  assert.equal(update.warnings.length, 1);
 
   const before = teamLog().length;
   const invalid = await slottedAsk(ids.lead, "4471 invalid slot", "BAD/slot", { laneId: "art" });

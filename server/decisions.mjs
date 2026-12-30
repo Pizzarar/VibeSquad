@@ -191,6 +191,11 @@ function agentCloseOf(item, closers, ctx) {
   return closers?.get(item.id)?.find((c) => !(c.ts < item.ts) && mayCloseItem(c.agent, item, ctx));
 }
 
+/** Add a successfully superseded same-slot predecessor. Call in oldest-first order. */
+export function addSlotPredecessor(update, predecessor, history = predecessor.slotUpdate) {
+  return { previousText: predecessor.ask, count: (update?.count ?? 1) + (history?.count ?? 1) };
+}
+
 /**
  * Pure: the open Decision Desk items for already-read Squad logs and the live agent list.
  * squads: [{ id, name, entries }] (entries in any order); agents: runner agent records; teams: the registry.
@@ -293,8 +298,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         candidates.push({ ...transfer.label, id, squad, lane: transfer.lane, source: "label" });
       }
     }
-    // Persisted supersession edges point forward in the Squad's log. Walk them oldest first so the
-    // newest authorized predecessor supplies both the previous text and its own history length.
+    // Same-slot supersession edges point forward in the Squad's log. Walk them oldest first so the
+    // newest authorized predecessor supplies the previous text and each predecessor contributes its history.
     const candidateOrder = new Map(candidates.map((item, index) => [item.id, index]));
     const slotUpdates = new Map();
     for (const [index, c] of candidates.entries()) {
@@ -304,9 +309,9 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       const close = agentCloseOf(c, closers, closeCtx);
       if (close) {
         const nextId = close.supersededBy;
-        if ((candidateOrder.get(nextId) ?? -1) > index) {
-          const count = (slotUpdates.get(c.id)?.count ?? 1) + 1;
-          slotUpdates.set(nextId, { previousText: c.ask, count });
+        const nextIndex = candidateOrder.get(nextId) ?? -1;
+        if (nextIndex > index && c.slot && candidates[nextIndex].slot === c.slot) {
+          slotUpdates.set(nextId, addSlotPredecessor(slotUpdates.get(nextId), c, slotUpdates.get(c.id)));
         }
         continue;
       }
