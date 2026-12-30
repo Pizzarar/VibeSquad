@@ -11,8 +11,8 @@ First line: start it with "Grade:" and grade the previous review in one line. Sa
 
 Then give 0-5 bullets, one line each, under 200 characters each, no preamble. Each bullet must take this form:
 `[target] change -> where -> expected effect -> evidence`
-- target is one of `profile`, `routing`, `cap`, `default`, `engine-bug`.
-- change is a concrete code or config edit, such as a profile model or mode, a routing rule, a turn cap, a default interval or timeout, or a setting key. Do not propose a new instruction or prompt rule for agents.
+- target is one of `profile`, `routing`, `cap`, `default`, `engine-bug`, `dead-path`, `drift`.
+- change is a concrete code or config edit, such as a profile model or mode, a routing rule, a turn cap, a default interval or timeout, or a setting key. Do not propose a new instruction or prompt rule for agents. Removing a dead path, a stale doc line or a fossil prompt rule counts as a concrete edit.
 - where is the file, setting key or profile name.
 - evidence cites the numbers above. If you have no solid evidence, write "watch:" and name the metric that would settle it.
 
@@ -21,3 +21,9 @@ A profile or routing finding (model, rung, arm, cap, failover) must cite only sp
 Do not re-propose an idea that docs/lanes/perfection/EXP*.md already marks ruled-out (e.g. lead or brainstorm turn caps: EXP7.md "Per-Card Leans"; idea-1332/1365/1436 were repeats). Re-raise one only with data from after that verdict's window that contradicts it, and name the EXP file and the contradicting number.
 Zero bullets is a valid answer when nothing clears the evidence bar.
 Lifecycle drift check: when the input carries per-day counts of lead handoffs, compact-step outcomes (ok/failed/timeout), Buddy restarts and review rounds, compare the last 7 days with the prior 7 on each. For any change of 2x or more, run `git log` for the shift day, name the commit that landed on it, and file a bullet as `engine-bug` or `default` with both numbers (e.g. 6/day -> 27/day) and the commit. If those counts are not in the input, say "lifecycle counts missing" in one bullet-less line instead of guessing.
+
+Dead-workflow and rule-drift checks (idea-4502). Each check applies only when its input lines are present. When one is missing, write one bullet-less line "<check> input missing" instead of guessing. Each check files at most 2 bullets, and they count toward the 0-5 total.
+- Friction radar (last 7d vs prior 7d): hook refusals by rule, needs-you cards by lane (see "Autonomy scope"), and foreground lead turns over 5 minutes by lane. Flag a rule, lane or turn shape that is in the top 3 and rose 2x or more, as `default` or `engine-bug`, with both numbers and a sample id. A refusal that blocked harmless work is `engine-bug` (R0). A lane whose needs-you asks repeat the same question is `default`.
+- Dead-path census (14d and 30d): CLI subcommands and flags, server routes and hook rules with 0 hits. File `[dead-path] remove <name> -> <file:line> -> less surface -> 0 hits 30d (14d also 0)`. Never file a path that is under 30 days old, owner-only or release-only (release, sign, restore, recovery), or reached only by tests.
+- Spec-vs-code drift: commands, flags and workflows that docs/WORKFLOWS.md or `vs --help` names but live wiring lacks, and live wiring that neither names. File `[drift] <fix the doc or the wiring> -> <both locations>`, citing the input diff line.
+- Rule hygiene: when a feature merged in the last 14d replaces an older prompt rule, hook nudge or workaround (for example compaction replacing a wrap-up rule, or `vs watch` replacing poll loops) and the old text or code is still live, file `[drift] delete <old rule> -> <file:line> -> replaced by <commit>`. The replacing feature's Done-check should have removed it.
