@@ -751,6 +751,12 @@ export function toTimeline(events, opts = {}) {
     : -Infinity;
   const newTurn = (owner = undefined, untrusted = false) => ({ index: nextTurnIdx++, owner, mixed: false, untrusted });
   let currentTurn = newTurn(undefined, wakeTrustedFromSeq > -Infinity);
+  // idea-4392 E2b: mirror reduceTurn on the exact same event stream to bind a completed turn's
+  // last assistant_message to its closing idle seq. Windowed reads fail closed until a clean reducer reset.
+  const turnState = { status: "initializing", errored: false };
+  let completionTrusted = !(opts?.windowStart > 0);
+  let turnLastAssistantIdx = -1;
+  let pendingCompletionIdx = -1;
   let turnOwner;
   let isQueued = false;
   let errSinceInput = false;
@@ -762,6 +768,9 @@ export function toTimeline(events, opts = {}) {
   };
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
+    const wasInTurn = turnState.status === "running" || !!turnState.awaiting;
+    const lifecycle = reduceTurn(turnState, e);
+    const nowInTurn = turnState.status === "running" || !!turnState.awaiting;
     // idea-2837: once the owner has spoken in a turn the whole turn is theirs. A later agent relay / steer must not take it over,
     // or the reply to the owner folds into the backstage group. Fail open: only a turn with no owner input stays agent-owned.
     // An input tagged ownTurn waits for a turn of its own: it is owned at delivery (inputs-consumed), not at log time.
@@ -849,6 +858,8 @@ export function toTimeline(events, opts = {}) {
     }
     switch (e.type) {
       case "input":
+        pendingCompletionIdx = -1;
+        if (!wasInTurn || e.ownTurn !== true) turnLastAssistantIdx = -1;
         entries.push({ ...base, item: {
           type: "user_message", text: e.text, ...(e.images ? { images: e.images } : {}),
           ...(e.owner !== undefined ? { owner: e.owner } : {}),
@@ -859,22 +870,38 @@ export function toTimeline(events, opts = {}) {
           ...(typeof e.clientMsgId === "string" && e.clientMsgId ? { clientMsgId: e.clientMsgId } : {}),
         } });
         break;
+      case "inputs-consumed":
+        if (e.how !== "dropped") {
+          pendingCompletionIdx = -1;
+          turnLastAssistantIdx = -1;
+        }
+        break;
       case "output": {
         // The log is walked in order and input / tool / error / turn_done are the separators, so no seq arithmetic:
         // stderr / raw / meta lines mid-reply must not split it. Text after a thought rejoins the message before it.
+        pendingCompletionIdx = -1;
         const next = { ...base, item: { type: "assistant_message", text: e.text, ...(typeof e.messageId === "string" && e.messageId ? { messageId: e.messageId } : {}) } };
-        const i = joinTarget(entries, next);
-        if (i >= 0) entries[i] = joinInto(entries[i], next, { trailing: entries.slice(i + 1) });
-        else entries.push(next);
+        const joinedIdx = joinTarget(entries, next);
+        let assistantIdx;
+        if (joinedIdx >= 0) {
+          entries[joinedIdx] = joinInto(entries[joinedIdx], next, { trailing: entries.slice(joinedIdx + 1) });
+          assistantIdx = joinedIdx;
+        } else {
+          assistantIdx = entries.length;
+          entries.push(next);
+        }
+        turnLastAssistantIdx = completionTrusted && nowInTurn ? assistantIdx : -1;
         break;
       }
       case "thought":
+        pendingCompletionIdx = -1;
         if (canExtendThought(entries)) {
           last.item.text += e.text;
           last.seqEnd = e.seq;
         } else entries.push({ ...base, item: { type: "reasoning", text: e.text } });
         break;
       case "tool":
+        pendingCompletionIdx = -1;
         if (e.phase === "call") {
           if (typeof e.id === "string" && e.id) {
             let list = toolTurns.get(e.id);
@@ -916,13 +943,58 @@ export function toTimeline(events, opts = {}) {
         }
         break;
       case "turn_done":
+        if (completionTrusted && wasInTurn && !turnState.errored && !turnState.cancelled && turnLastAssistantIdx >= 0) {
+          pendingCompletionIdx = turnLastAssistantIdx;
+        } else {
+          pendingCompletionIdx = -1;
+        }
+        turnLastAssistantIdx = -1;
+        break;
+      case "status":
+        if (e.status === "idle") {
+          if (
+            e.resume !== true
+            && completionTrusted
+            && lifecycle?.kind === "turn_ended"
+            && lifecycle.outcome?.kind === "completed"
+            && pendingCompletionIdx >= 0
+            && Number.isSafeInteger(e.seq)
+            && e.seq >= 0
+          ) {
+            const target = entries[pendingCompletionIdx];
+            if (target?.item?.type === "assistant_message") target.completedIdleSeq = e.seq;
+          }
+          pendingCompletionIdx = -1;
+          turnLastAssistantIdx = -1;
+          completionTrusted = true;
+        } else {
+          pendingCompletionIdx = -1;
+          turnLastAssistantIdx = -1;
+        }
+        break;
+      case "cancel":
+        pendingCompletionIdx = -1;
+        turnLastAssistantIdx = -1;
+        break;
+      case "wake":
+        pendingCompletionIdx = -1;
         break;
       case "error":
+        pendingCompletionIdx = -1;
+        turnLastAssistantIdx = -1;
         entries.push({ ...base, item: { type: "error", message: e.message } });
         break;
       case "exit":
+        pendingCompletionIdx = -1;
+        turnLastAssistantIdx = -1;
+        completionTrusted = true;
         // idea-442: a non-zero exit's reason (acp.mjs puts the last prompt error on it) must be visible to vs status / digests.
         if (e.error) entries.push({ ...base, item: { type: "error", message: e.error } });
+        break;
+      case "archive":
+      case "unarchive":
+        pendingCompletionIdx = -1;
+        turnLastAssistantIdx = -1;
         break;
       default:
         break;
@@ -941,6 +1013,32 @@ export function toTimeline(events, opts = {}) {
     }
   }
   return entries;
+}
+
+const CANONICAL_TURN_ID_RE = /^(?:0|[1-9]\d{0,19})$/;
+
+/**
+ * idea-4392 E2b: resolve the latest completed turn's last assistant_message when its projected
+ * `completedIdleSeq` matches the reducer's `turn_ended` turnId, with no newer user prompt or active turn.
+ */
+export function findCompletedTurnAssistant(timeline, turnId) {
+  const raw = typeof turnId === "number" ? (Number.isSafeInteger(turnId) && turnId >= 0 ? String(turnId) : "") : typeof turnId === "string" ? turnId : "";
+  if (!CANONICAL_TURN_ID_RE.test(raw)) return null;
+  const targetSeq = Number(raw);
+  if (!Number.isSafeInteger(targetSeq) || targetSeq < 0 || String(targetSeq) !== raw) return null;
+  const entries = Array.isArray(timeline) ? timeline : timeline?.entries;
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  if (entries[entries.length - 1]?.turnEnd !== true) return null;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (i < entries.length - 1 && (entry?.turnEnd || entry?.ownerBoundary)) break;
+    const type = entry?.item?.type;
+    if (type === "user_message" || type === "error") return null;
+    if (type === "assistant_message") {
+      return entry.completedIdleSeq === targetSeq ? entry : null;
+    }
+  }
+  return null;
 }
 
 let profilesCache = { key: "", profiles: undefined };
@@ -2430,6 +2528,13 @@ export class RunnerBackend {
       if (r.events.some((e) => e.type === "inputs-consumed" && e.seq > boundary.seq && (!Number.isSafeInteger(e.upTo) || e.upTo < from || hasUnsafeEarlyOwn || e.upTo >= earlyOwnSeq))) continue;
       const cand = entries.slice(b).filter((e) => e.seqStart >= boundary.seq && (before == null || e.seqStart < before));
       if (cand.length <= limit) continue; // may still have older rows (hasOlder / startCursor need one more)
+      if (boundary.type === "turn_done" && r.events.some((e) => e.type === "status" && e.status === "idle" && e.resume !== true)) {
+        const firstCandSeq = cand[0].seqStart;
+        const hasReducerResetBeforeCand = r.events.some(
+          (e) => e.seq >= boundary.seq && e.seq <= firstCandSeq && (e.type === "exit" || (e.type === "status" && e.status === "idle")),
+        );
+        if (!hasReducerResetBeforeCand) continue;
+      }
       // A tool result whose call sits before the window still counts toward lastSeq.
       const calls = new Set(r.events.filter((e) => e.type === "tool" && e.phase === "call").map((e) => e.id));
       let lastSeq = -1;
