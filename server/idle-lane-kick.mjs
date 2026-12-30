@@ -1,5 +1,5 @@
 // K1 (PLAN_INBOX_TOP3_1121, idea-416): idle-lane kick. A lane whose live lead (or its Buddy, when the lane has no lead) has sat idle past
-// idleMs with NO running workers, NO armed watch, NO open needs-you / permission prompt, but OPEN work, gets ONE steer naming the top item.
+// idleMs with NO running workers, NO armed watch, NO lane-wide needs-you / permission prompt, but OPEN work, gets ONE steer naming the top item.
 // A second idle episode on the same item within escalateMs goes to the Squad Overlord instead; at most 1 kick + 1 escalation per item. Reuses the watch-sets
 // Recorded TASKS.json units are different (12-24): they are promised work, so an idle lead is nudged again after 10, 20, 40, then every
 // 60 min until each unit is done or blocked, or the lead really works again. A lane with units but no live lead is told to the Overlord once
@@ -152,10 +152,16 @@ async function tailText(file) {
 
 const homeOf = (baseHome) => baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 const seg = (x) => String(x ?? "").replace(/[^A-Za-z0-9._-]/g, "_");
+const IDEA_REF = /\bidea-\d+\b/gi;
+const questionText = (entry) => `${entry.text ?? ""} ${[].concat(entry.ref ?? [], entry.refs ?? []).join(" ")}`;
 
 /** Open needs-you: a lane agent carries an owner needs-you label (ownerNeedsYouOf: never a lead token flag), or the lane log (tail, last 7d) has a needs-you still open (not superseded by a newer you / non-withdrawal decision, nor explicitly closed by a withdrawal decision). */
-export async function laneHasOpenNeedsYou({ teamId, laneId, baseHome, agents = [], nowMs = Date.now() }) {
-  if (agents.some((a) => ownerNeedsYouOf(a, nowMs))) return true;
+export async function laneHasOpenNeedsYou(options) {
+  return Boolean(await laneNeedsYouScope(options));
+}
+
+async function laneNeedsYouScope({ teamId, laneId, baseHome, agents = [], nowMs = Date.now(), units = [] }) {
+  if (agents.some((a) => ownerNeedsYouOf(a, nowMs))) return "lane";
   const text = await tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`));
   const needs = [];
   const closedAt = new Map();
@@ -166,7 +172,7 @@ export async function laneHasOpenNeedsYou({ teamId, laneId, baseHome, agents = [
       const e = JSON.parse(line);
       const ts = Date.parse(e.ts) || 0;
       if (e.type === "needs-you" && nowMs - ts <= NEEDS_YOU_MAX_AGE_MS) {
-        needs.push({ id: logItemId(teamId, e), ts });
+        needs.push({ id: logItemId(teamId, e), ts, text: questionText(e) });
       } else if (e.type === "you") {
         answer = Math.max(answer, ts);
       } else if (e.type === "decision") {
@@ -179,7 +185,12 @@ export async function laneHasOpenNeedsYou({ teamId, laneId, baseHome, agents = [
       }
     } catch {}
   }
-  return needs.some((n) => n.ts > answer && !((closedAt.get(n.id) ?? -Infinity) >= n.ts));
+  const pending = needs.filter((n) => n.ts > answer && (closedAt.get(n.id) ?? -Infinity) < n.ts);
+  if (!pending.length) return null;
+  const names = unitQuestionNames(units);
+  return pending.some(({ text }) =>
+    text.search(IDEA_REF) < 0 && !names.some(({ res }) => res.some((re) => re.test(oneLine(text))))
+  ) ? "lane" : "work";
 }
 
 /** Unreleased needs-you holds from a lane-log tail: Map(lowercased idea-N -> newest needs-you ts, ms). A card named by a needs-you
@@ -194,8 +205,7 @@ export function heldFromLogText(text, nowMs = Date.now()) {
       if (!isNeed && !isAnswer) continue;
       const ts = Date.parse(e.ts) || 0;
       if (isNeed && nowMs - ts > NEEDS_YOU_MAX_AGE_MS) continue;
-      const hay = `${e.text ?? ""} ${[].concat(e.ref ?? [], e.refs ?? []).join(" ")}`;
-      for (const m of hay.matchAll(/\bidea-\d+\b/gi)) {
+      for (const m of questionText(e).matchAll(IDEA_REF)) {
         const id = m[0].toLowerCase(), into = isNeed ? need : answer;
         into.set(id, Math.max(into.get(id) ?? 0, ts));
       }
@@ -228,14 +238,18 @@ export function blockerHeldFromLogText(text, nowMs = Date.now(), blockerTtlMs = 
   return block;
 }
 
-/** Units an open owner question names, by id or title: ids (lowercased) held until a later `you` entry, or a decision naming the unit. */
-export function unitsHeldByQuestion(text, units, nowMs = Date.now(), agents = []) {
-  const held = new Set();
-  const names = units.map((u) => ({
+function unitQuestionNames(units) {
+  return units.map((u) => ({
     id: String(u.id ?? "").toLowerCase(),
     res: [u.id, u.title].map((n) => oneLine(n)).filter((n) => n.length > 2)
       .map((n) => new RegExp(`(?<![\\w-])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "i")),
   }));
+}
+
+/** Units an open owner question names, by id or title: ids (lowercased) held until a later `you` entry, or a decision naming the unit. */
+export function unitsHeldByQuestion(text, units, nowMs = Date.now(), agents = []) {
+  const held = new Set();
+  const names = unitQuestionNames(units);
   const namedIn = (hay) => names.filter((n) => n.res.some((re) => re.test(hay))).map((n) => n.id);
   for (const line of String(text ?? "").split(/\r?\n/)) {
     if (!line) continue;
@@ -243,7 +257,7 @@ export function unitsHeldByQuestion(text, units, nowMs = Date.now(), agents = []
       const e = JSON.parse(line);
       if (e.type === "you") held.clear();
       else if (e.type === "needs-you" || e.type === "decision") {
-        const ids = namedIn(oneLine(`${e.text ?? ""} ${[].concat(e.ref ?? [], e.refs ?? []).join(" ")}`));
+        const ids = namedIn(oneLine(questionText(e)));
         const open = e.type === "needs-you" && nowMs - (Date.parse(e.ts) || 0) <= NEEDS_YOU_MAX_AGE_MS;
         for (const id of ids) open ? held.add(id) : held.delete(id);
       }
@@ -438,7 +452,7 @@ export function createIdleLaneKick({
   escalateMs = IDLE_KICK_ESCALATE_MIN * 60_000,
   teams = () => schedulerTeams({ rootDir, homeDir: baseHome }).teams ?? readTeamsConfig(rootDir).teams,
   armedOwners = (agents) => armedWatchOwners(baseHome, agents), // async: ONE read of watches.json per tick
-  openNeedsYou = (teamId, laneId, agents) => laneHasOpenNeedsYou({ teamId, laneId, baseHome, agents, nowMs: now() }),
+  openNeedsYou,
   heldUnits = async (teamId, laneId, agents, units) => unitsHeldByQuestion(
     await tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`)), units, now(), agents),
   cappedFamilies = () => readCapFamilies({ baseHome }),
@@ -451,6 +465,10 @@ export function createIdleLaneKick({
   readState = (opts) => readSchedulerState(opts),
   stateFile = null, // nudge history kept across server restarts; null = memory only
 } = {}) {
+  const needsYouScope = async (teamId, laneId, agents, units) => openNeedsYou
+    ? ((await openNeedsYou(teamId, laneId, agents)) ? "lane" : null)
+    : laneNeedsYouScope({ teamId, laneId, baseHome, agents, nowMs: now(), units });
+  const hasOpenNeedsYou = async (teamId, laneId, agents) => Boolean(await needsYouScope(teamId, laneId, agents));
   const idleSince = new Map(); // agent id -> ms first seen idle (or its lastProgressAt)
   const episode = new Map(); // lane key -> { acted, at } (one card action per idle episode, and when)
   const itemState = new Map(); // `${laneKey}|${item}` -> { at, escalated }: at most 1 kick + 1 escalation per item until the item changes
@@ -548,7 +566,7 @@ export function createIdleLaneKick({
   /** The units nothing holds: not named by an open owner question, and allowed by the project's work gate. */
   async function freeUnits(lane, units, readTickState, asked) {
     const mates = lane.agents.map((x) => x.a);
-    if (asked ?? await openNeedsYou(lane.teamId, lane.laneId, mates)) {
+    if (asked ?? await hasOpenNeedsYou(lane.teamId, lane.laneId, mates)) {
       const held = await heldUnits(lane.teamId, lane.laneId, mates, units.map((i) => i.unit));
       units = units.filter((i) => !held.has(idOf(i)));
     }
@@ -791,7 +809,7 @@ export function createIdleLaneKick({
         const markHeld = () => { hasHeldWork = true; };
         const items = await openWork(team.id, laneId, { inbox, includeSpec: true, onHeldCard: markHeld, onBlockedUnit: markHeld });
         const units = items.filter((i) => i.unit);
-        const asked = await openNeedsYou(team.id, laneId, lane.agents.map(({ a }) => a));
+        const asked = await hasOpenNeedsYou(team.id, laneId, lane.agents.map(({ a }) => a));
         const [unit] = units.length ? await freeUnits(lane, units, readTickState, asked) : [];
         const top = unit ?? (asked ? undefined : await eligibleItem(team.id, laneId, items.filter((i) => !i.unit)));
         if (top || (!items.length && !asked && !hasHeldWork)) idle.push({ lane: laneId, top });
@@ -973,9 +991,9 @@ export function createIdleLaneKick({
         endRun(k);
         continue;
       }
-      const asked = () => openNeedsYou(lane.teamId, lane.laneId, lane.agents.map((x) => x.a));
+      const mates = lane.agents.map((x) => x.a);
       if (resume) {
-        if (await asked()) continue;
+        if (await hasOpenNeedsYou(lane.teamId, lane.laneId, mates)) continue;
         if (paused(k, lane, teams()) || isWorkWakeBlocked(scope, storage)) continue;
         const active = listWakeWork({ ...storage, ...scope }).filter(w => w.state === "active");
         const context = classicResumeContext(active, storage, readTickState);
@@ -1017,11 +1035,20 @@ export function createIdleLaneKick({
       else if (await nudgeUnits({ k, lane, target, team, reg, hub, agents, items: wc.items, t0, results, readTickState })) continue;
       if (hub || episode.get(k)?.acted || rearmAt.get(k) === t0) continue;
       wc = workCache.get(k) ?? wc;
+      if (!wc.items.length && !(lead && wc.awaitLand)) continue;
+      const needsYou = await needsYouScope(lane.teamId, lane.laneId, mates, wc.items.filter((i) => i.unit).map((i) => i.unit));
+      if (needsYou === "lane") continue;
+      if (needsYou === "work") {
+        // A scoped hold can arrive after work was cached. Re-read so the held card stays out of the kick.
+        wc = await refreshWork(k, lane.teamId, lane.laneId, t0, {});
+        if (rearmAt.get(k) === t0) continue;
+      }
       const awaitLand = lead && wc.awaitLand;
       if (awaitLand && (busyWorkers || awaitLandNudged.has(k) || t0 - (laneWorkAt.get(k) ?? -Infinity) < idleMs)) continue;
-      const work = awaitLand ? awaitLandWork(lane, team, byLane, wc.items)
-        : lead ? wc.items : wc.items.filter((i) => !i.unit); // units are the lead's work, never a Buddy's
-      if ((!awaitLand && !work.length) || await asked()) continue;
+      // A lead's units already passed through the unit-specific hold checks in nudgeUnits.
+      const localWork = lead && !needsYou ? wc.items : wc.items.filter((i) => !i.unit);
+      if (!awaitLand && !localWork.length) continue;
+      const work = awaitLand ? awaitLandWork(lane, team, byLane, localWork) : localWork;
       // Skip work excluded by direction without starving a later allowed item.
       // Re-read the registry at dispatch, independently of the lane/work cache.
       let top, card, inbox;

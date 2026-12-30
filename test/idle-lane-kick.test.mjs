@@ -388,6 +388,42 @@ test("open work and registry reads are cached across ticks within the TTL", asyn
   assert.equal(calls, 1);
 });
 
+for (const { name, refs, answered, other, unscoped, unit, expected } of [
+  { name: "scoped question leaves independent work eligible", refs: ["idea-1"], other: true, expected: "idea-2 Independent work" },
+  { name: "unscoped question holds the lane", other: true },
+  { name: "an unscoped question still holds the lane alongside a scoped question", refs: ["idea-1"], other: true, unscoped: true },
+  { name: "answered question releases the card", refs: ["idea-1"], answered: true, other: true, expected: "idea-1 Owner decision" },
+  { name: "only held work remains", refs: ["idea-1"] },
+  { name: "a held unit leaves inbox work eligible", refs: ["held-unit"], unit: true, other: true, expected: "idea-2 Independent work" },
+]) {
+  test(`idea-4362: ${name}`, async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+    fs.mkdirSync(path.join(home, "logs"));
+    const log = path.join(home, "logs", "vs--bug.jsonl");
+    const startAt = Date.parse("2026-12-30T15:00:00Z");
+    const entry = (type, offset, text) => JSON.stringify({ type, ts: new Date(startAt + offset).toISOString(), text, refs }) + "\n";
+    const card = (id, title) => ({ id, title, teamId: "vs", laneId: "bug", status: "parked" });
+    const cards = unit ? [] : [card("idea-1", "Owner decision")];
+    if (other) cards.push(card("idea-2", "Independent work"));
+    fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify(cards));
+    if (unit) {
+      const laneDir = path.join(home, "docs", "lanes", "bug");
+      fs.mkdirSync(laneDir, { recursive: true });
+      fs.writeFileSync(path.join(laneDir, "TASKS.json"), JSON.stringify({ units: [{ id: "held-unit", status: "todo", goal: "Owner decision" }] }));
+    }
+    const s = setup({ startAt, deps: { baseHome: home, rootDir: home, openNeedsYou: undefined, openWork: undefined, workTtlMs: 60 * MIN } });
+    await s.kick.tick();
+    // The question can arrive after the scheduler has cached the inbox.
+    fs.writeFileSync(log, entry("needs-you", MIN, "Which option should we use?"));
+    if (unscoped) fs.appendFileSync(log, JSON.stringify({ type: "needs-you", ts: new Date(startAt + 2 * MIN).toISOString(), text: "Can we proceed?" }) + "\n");
+    if (answered) fs.appendFileSync(log, entry("decision", 2 * MIN, "Use the first option"));
+    s.advance(11 * MIN);
+    assert.deepEqual(await s.kick.tick(), expected ? [{ lane: "bug", action: "kick", item: expected }] : []);
+    if (expected) assert.deepEqual(s.sent.map(({ id, text }) => [id, text.split(" Inbox card ")[0]]), [["L", kickText(expected)]]);
+    else assert.deepEqual(s.sent, []);
+  });
+}
+
 for (const [name, over] of [
   ["running worker", { agents: [ag("L", "lead", "bug"), ag("W", "worker", "bug", { status: "running" })] }],
   ["armed watch", { deps: { armedOwners: async () => new Set(["L"]) } }],
