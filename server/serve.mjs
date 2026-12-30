@@ -437,7 +437,7 @@ export function httpsTargetHost(hostHeader, { port: p = port, meshnetHost = "", 
   return `${meshnetHost || meshnetIp || "localhost"}:${p}`;
 }
 
-export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().meshnetHost, meshnetIp = netConfig().meshnetIp, tls = getTls(), tryFrame = getTryFrame() } = {}) {
+export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().meshnetHost, meshnetIp = netConfig().meshnetIp, tls = getTls(), tryFrame = getTryFrame(), rootDir: muxRootDir = rootDir } = {}) {
   const target = (req) => httpsTargetHost(req.headers.host, { port: p, meshnetHost, meshnetIp });
   const handleMeshnetHttp = (req, res) => {
     const path = (req.url ?? "").split("?")[0];
@@ -448,16 +448,16 @@ export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().mes
     // ("Peer's certificate has an invalid signature") can still download the APK; SHA-256 is shown out of band
     // in the pairing dialog and `vs pair`. Windows desktop installer (.exe) stays HTTPS-only (301 below).
     if (isAndroidApkPath(path) && (req.method === "GET" || req.method === "HEAD")) {
-      return handleAndroidApk(req, res, rootDir);
+      return handleAndroidApk(req, res, muxRootDir);
     }
     if (path === "/__vibesquad/desktop/update.json" && (req.method === "GET" || req.method === "HEAD")) {
-      return handleDesktopUpdateJson(req, res, rootDir);
+      return handleDesktopUpdateJson(req, res, muxRootDir);
     }
     if ((path === "/api/health" || path === "/__vibesquad/health") && (req.method === "GET" || req.method === "HEAD")) {
-      return handleHealth(req, res, rootDir);
+      return handleHealth(req, res, muxRootDir);
     }
     if ((path === "/api/auth/status" || path === "/__vibesquad/auth/status") && (req.method === "GET" || req.method === "HEAD")) {
-      return handleAuthStatus(req, res, rootDir);
+      return handleAuthStatus(req, res, muxRootDir);
     }
     if (path === "/pair" && (req.method === "GET" || req.method === "HEAD")) {
       // The code just crossed the LAN in cleartext: burn it and keep it out of the redirect.
@@ -487,19 +487,19 @@ export function createMeshnetMux({ port: p = port, meshnetHost = netConfig().mes
       return handleCaCrt(req, res, { caPem: tls.ca });
     }
     if ((path === "/VibeSquad-setup.exe" || path === "/__vibesquad/desktop/VibeSquad-setup.exe") && (req.method === "GET" || req.method === "HEAD")) {
-      return handleDesktopInstaller(req, res, rootDir);
+      return handleDesktopInstaller(req, res, muxRootDir);
     }
     if (isAndroidApkPath(path) && (req.method === "GET" || req.method === "HEAD")) {
-      return handleAndroidApk(req, res, rootDir);
+      return handleAndroidApk(req, res, muxRootDir);
     }
     if (path === "/__vibesquad/desktop/update.json" && (req.method === "GET" || req.method === "HEAD")) {
-      return handleDesktopUpdateJson(req, res, rootDir);
+      return handleDesktopUpdateJson(req, res, muxRootDir);
     }
     if ((path === "/api/health" || path === "/__vibesquad/health") && (req.method === "GET" || req.method === "HEAD")) {
-      return handleHealth(req, res, rootDir);
+      return handleHealth(req, res, muxRootDir);
     }
     if ((path === "/api/auth/status" || path === "/__vibesquad/auth/status") && (req.method === "GET" || req.method === "HEAD")) {
-      return handleAuthStatus(req, res, rootDir);
+      return handleAuthStatus(req, res, muxRootDir);
     }
     if (path === "/pair" && req.method === "GET") {
       return handlePairRedeem(req, res);

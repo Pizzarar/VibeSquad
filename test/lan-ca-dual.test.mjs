@@ -5,7 +5,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -763,7 +763,9 @@ describe("dual CA (ca-lan) generation, constraints, modes & isolation", () => {
     assert.equal("lanCaFingerprint" in relayDevBody, false, "handleDevices over relay must omit lanCaFingerprint");
     assert.equal("lanCaMode" in relayDevBody, false, "handleDevices over relay must omit lanCaMode");
 
-    // Relayed handlePairStart must omit lanCaFingerprint and lanCaMode, keeping primary caFingerprint.
+    // Relayed handlePairStart must omit lanCaFingerprint and lanCaMode, AND omit the LAN CA fingerprint from
+    // relayed pairing URLs and QRs (both lanPairUrl/lanQrSvg and fallback pairUrl/pairIpUrl/qrSvg/qrSvgIp).
+    const lanFpHex = lanTls.caFingerprint.full.replace(/:/g, "").toLowerCase();
     const relayPairReq = createSyntheticRequest({ method: "POST", path: "/__vibesquad/pair/start", deviceId: "dev-relay-owner" });
     const relayPairRes = mockRes();
     await auth.handlePairStart(relayPairReq, relayPairRes, async () => ({ role: "owner" }));
@@ -772,6 +774,125 @@ describe("dual CA (ca-lan) generation, constraints, modes & isolation", () => {
     assert.deepEqual(relayPairBody.caFingerprint, primaryFp);
     assert.equal("lanCaFingerprint" in relayPairBody, false, "handlePairStart over relay must omit lanCaFingerprint");
     assert.equal("lanCaMode" in relayPairBody, false, "handlePairStart over relay must omit lanCaMode");
+    assert.ok(relayPairBody.lanPairUrl, "relayed handlePairStart still returns lanPairUrl");
+    assert.equal(relayPairBody.lanPairUrl.includes(lanFpHex), false, "relayed lanPairUrl must omit LAN CA fingerprint");
+    assert.equal(relayPairBody.lanPairUrl.includes("fp="), false, "relayed lanPairUrl must not carry fp query param");
+    assert.equal(String(relayPairBody.lanQrSvg ?? "").includes(lanFpHex), false, "relayed lanQrSvg must omit LAN CA fingerprint");
+
+    // Also verify when Meshnet is not listening so pairUrl/pairIpUrl fall back to LAN: still no LAN CA fp over relay.
+    const genLanOnly = auth.setLanListeningState({ enabled: true, starting: false });
+    assert.equal(
+      auth.recordLanIpListening(LAN_B, { id: "lan-only" }, genLanOnly, lanTls.ca, {
+        mode: "lan",
+        certPem: lanTls.cert,
+        caFingerprint: lanTls.caFingerprint,
+      }),
+      true,
+    );
+    const relayLanOnlyReq = createSyntheticRequest({ method: "POST", path: "/__vibesquad/pair/start", deviceId: "dev-relay-owner" });
+    const relayLanOnlyRes = mockRes();
+    await auth.handlePairStart(relayLanOnlyReq, relayLanOnlyRes, async () => ({ role: "owner" }));
+    assert.equal(relayLanOnlyRes.statusCode, 200);
+    const relayLanOnlyBody = JSON.parse(relayLanOnlyRes.text);
+    assert.equal(relayLanOnlyBody.pairUrl.includes(lanFpHex), false, "relayed pairUrl must omit LAN CA fingerprint");
+    assert.equal(relayLanOnlyBody.pairIpUrl.includes(lanFpHex), false, "relayed pairIpUrl must omit LAN CA fingerprint");
+    assert.equal(relayLanOnlyBody.lanPairUrl.includes(lanFpHex), false, "relayed lanPairUrl must omit LAN CA fingerprint");
+    assert.equal(String(relayLanOnlyBody.qrSvg ?? "").includes(lanFpHex), false, "relayed qrSvg must omit LAN CA fingerprint");
+    assert.equal(String(relayLanOnlyBody.lanQrSvg ?? "").includes(lanFpHex), false, "relayed lanQrSvg must omit LAN CA fingerprint");
+
+    // Direct (non-relay) handlePairStart still includes the LAN CA fingerprint in lanPairUrl and top-level fields.
+    const directPairReq = {
+      method: "POST",
+      url: "/__vibesquad/pair/start",
+      headers: { "x-vibesquad-token": auth.getLocalToken(), host: "127.0.0.1:4180" },
+      socket: { remoteAddress: "127.0.0.1", localAddress: "127.0.0.1", localPort: 4180 },
+    };
+    const directPairRes = mockRes();
+    await auth.handlePairStart(directPairReq, directPairRes, async () => ({ role: "owner" }));
+    assert.equal(directPairRes.statusCode, 200);
+    const directPairBody = JSON.parse(directPairRes.text);
+    assert.deepEqual(directPairBody.lanCaFingerprint, lanTls.caFingerprint);
+    assert.equal(directPairBody.lanCaMode, "lan");
+    assert.ok(directPairBody.lanPairUrl.includes(`&fp=${lanFpHex}`), "direct lanPairUrl must include LAN CA fingerprint");
+  });
+
+  test("M1 security: planted symlinks at *.lan-tmp paths cannot redirect metadata or recovery writes onto primary TLS files", () => {
+    if (process.platform === "win32") return;
+    const dir = auth.tlsDir();
+    const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const b1 = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+
+    const primaryMetaBefore = readFileSync(join(dir, "meta.json"));
+    const primaryCaKeyBefore = readFileSync(join(dir, "ca.key"));
+
+    // 1. Plant a symlink at meta-lan.json.lan-tmp pointing to primary meta.json, then trigger meta-lan.json rewrite.
+    const metaTmp = join(dir, "meta-lan.json.lan-tmp");
+    rmSync(metaTmp, { force: true });
+    symlinkSync(join(dir, "meta.json"), metaTmp);
+    rmSync(join(dir, "meta-lan.json"), { force: true });
+
+    const afterMetaRewrite = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.equal(afterMetaRewrite.caFingerprint.full, b1.caFingerprint.full);
+    assert.equal(Buffer.compare(readFileSync(join(dir, "meta.json")), primaryMetaBefore), 0, "primary meta.json must not be overwritten via meta-lan.json.lan-tmp symlink");
+    assert.equal(lstatSync(metaTmp, { throwIfNoEntry: false }), undefined, "meta-lan.json.lan-tmp symlink must be gone");
+
+    // 2. Plant a symlink at ca-lan.crt.lan-tmp pointing to primary ca.key, then trigger backup recovery.
+    const backupDir = join(dir, ".lan-backup-symlink-test");
+    mkdirSync(backupDir);
+    renameSync(join(dir, "ca-lan.crt"), join(backupDir, "ca-lan.crt"));
+    renameSync(join(dir, "ca-lan.key"), join(backupDir, "ca-lan.key"));
+    const certTmp = join(dir, "ca-lan.crt.lan-tmp");
+    rmSync(certTmp, { force: true });
+    symlinkSync(join(dir, "ca.key"), certTmp);
+
+    const afterRecovery = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+    assert.equal(afterRecovery.caFingerprint.full, b1.caFingerprint.full);
+    assert.equal(Buffer.compare(readFileSync(join(dir, "ca.key")), primaryCaKeyBefore), 0, "primary ca.key must not be overwritten via ca-lan.crt.lan-tmp symlink");
+    assert.equal(lstatSync(certTmp, { throwIfNoEntry: false }), undefined, "ca-lan.crt.lan-tmp symlink must be gone");
+  });
+
+  test("M2 race-state: recovers staged leaf from .lan-renew-* even when live ca-lan is healthy and openssl signing fails", () => {
+    const dir = auth.tlsDir();
+    const primary = auth.ensureTls({ meshnetIp: MESH_IP, meshnetHost: MESH_HOST, lanIp: LAN_A });
+    const b1 = auth.getLanTls({ lanIp: LAN_B, primaryTls: primary, invalidate: true });
+
+    // Case 1: Interrupt writeLanLeafFilesStaged mid-swap (after server-lan.key is renamed, before server-lan.crt).
+    // Remove live server-lan.crt so ensureLanTls triggers writeLanLeafFilesStaged, then fail rename on server-lan.crt.
+    rmSync(join(dir, "server-lan.crt"));
+    assert.throws(
+      () =>
+        auth.getLanTls({
+          lanIp: LAN_B,
+          primaryTls: primary,
+          invalidate: true,
+          renameFn: (src, dst) => {
+            if (dst.endsWith("server-lan.crt")) throw new Error("simulated crash before server-lan.crt swap");
+            return renameSync(src, dst);
+          },
+        }),
+      /simulated crash before server-lan\.crt swap/,
+    );
+    const leftoverStages = readdirSync(dir).filter((n) => n.startsWith(".lan-renew-"));
+    assert.equal(leftoverStages.length, 1, "interrupted leaf swap must leave .lan-renew-* stage intact for recovery");
+
+    // Now live ca-lan is healthy, live server-lan.crt is missing, and openssl signing fails.
+    // Recovery MUST complete the staged leaf swap without needing openssl signing.
+    const noSigningOpenssl = (args, opts) => {
+      if (args[0] === "genpkey" || args[0] === "req" || (args[0] === "x509" && args.includes("-req"))) {
+        throw new Error("openssl signing unavailable");
+      }
+      return auth.openssl(args, opts);
+    };
+    const recovered = auth.getLanTls({
+      lanIp: LAN_B,
+      primaryTls: primary,
+      invalidate: true,
+      opensslFn: noSigningOpenssl,
+    });
+    assert.equal(recovered.mode, "lan");
+    assert.equal(recovered.caFingerprint.full, b1.caFingerprint.full, "healthy ca-lan must be kept");
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith(".lan-renew-")).length, 0, ".lan-renew-* must be swept after staged leaf recovery");
+    assert.equal(new X509Certificate(recovered.cert).checkIP(LAN_B), LAN_B);
   });
 
   test("idea-4091 L3/L4 + idea-4094 L2: applyLanListeners paths, immediate exposedIps on toggle, and ca-lan build failure fallback", async () => {
@@ -861,11 +982,15 @@ describe("dual CA (ca-lan) generation, constraints, modes & isolation", () => {
     assert.equal(auth.isLanDisabled(), true);
 
     // 3. idea-4094 L2: getLanTls failure falls back cleanly to primary listener (plain /ca.crt and APK remain available on LAN).
+    const apkRoot = join(home, "apk-root");
+    const fakeApkBytes = Buffer.from("PK\x03\x04fake-vibesquad-apk-payload-for-fallback-test");
+    mkdirSync(join(apkRoot, "dist-desktop"), { recursive: true });
+    writeFileSync(join(apkRoot, "dist-desktop", "VibeSquad.apk"), fakeApkBytes);
     let realLanMux = null;
     const ctrlFallback = serveMod.createLanListenerController({
       port: 0,
       createMuxFn: ({ tls, meshnetHost }) => {
-        const built = createMeshnetMux({ port: 0, meshnetHost, tls });
+        const built = createMeshnetMux({ port: 0, meshnetHost, tls, rootDir: apkRoot });
         const origListen = built.mux.listen.bind(built.mux);
         built.mux.listen = (_p, _ip, cb) => origListen(0, "127.0.0.1", cb);
         return built;
@@ -893,7 +1018,8 @@ describe("dual CA (ca-lan) generation, constraints, modes & isolation", () => {
       assert.equal(caResp.status, 200);
       assert.equal(Buffer.compare(caResp.body, primary.ca), 0, "plain /ca.crt must still serve primary CA on fallback");
       const apkResp = await rawHttpGet(fbPort, "/VibeSquad.apk", `${LAN_B}:4180`);
-      assert.notEqual(apkResp.status, 301, "plain /VibeSquad.apk must not redirect away to broken HTTPS on fallback");
+      assert.equal(apkResp.status, 200, "plain /VibeSquad.apk must serve 200 when APK is available on fallback");
+      assert.equal(Buffer.compare(apkResp.body, fakeApkBytes), 0, "plain /VibeSquad.apk must serve the exact APK bytes on fallback");
     } finally {
       await ctrlFallback.applyLanListeners(false);
     }
