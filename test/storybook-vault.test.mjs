@@ -866,7 +866,7 @@ test("E1: stale ready text or missing/unmatched hashes return 409 and apply noth
   assert.equal(branches, "", "no review branch should be created on 409");
 });
 
-test("E2: stale duplicate pick or missing option hash returns 409 and applies nothing", async () => {
+test("E2: duplicate picks require matching option, base, and live hashes", async () => {
   const baseDir = path.join(tmp, "e2-base");
   const liveDir = path.join(tmp, "e2-live");
   const home = path.join(tmp, "e2-home");
@@ -886,6 +886,17 @@ test("E2: stale duplicate pick or missing option hash returns 409 and applies no
   const st = await getVaultStatus("harbor", o);
   const c = st.conflicts[0];
   const opt = c.options.find((q) => q.relPath.startsWith("Quests"));
+
+  assert.ok(c.liveHash);
+  const pick = { source: opt.source, hash: opt.hash, baseHash: c.baseHash };
+  await assert.rejects(
+    () => applyVaultChanges("harbor", { picks: { bram_1: pick } }, o),
+    (err) => err.status === 409 && err.changedIds.includes("bram_1"),
+  );
+  await assert.rejects(
+    () => applyVaultChanges("harbor", { picks: { bram_1: { ...pick, liveHash: "stale" } } }, o),
+    (err) => err.status === 409 && err.changedIds.includes("bram_1"),
+  );
 
   // Missing option hash refused
   await assert.rejects(
@@ -919,6 +930,13 @@ test("E2: stale duplicate pick or missing option hash returns 409 and applies no
 
   const branches = execFileSync("git", ["branch", "--list", "storybook/review-*"], { cwd: work, encoding: "utf8" }).trim();
   assert.equal(branches, "", "no review branch should be created on 409");
+
+  const result = await applyVaultChanges("harbor", {
+    picks: {
+      bram_1: { source: opt2.source, hash: opt2.hash, baseHash: c2.baseHash, liveHash: c2.liveHash },
+    },
+  }, o);
+  assert.equal(result.appliedCount, 1);
 });
 
 test("E3: unreadable folder keeps cached copies and history so later offline read shows zero false deletions", async () => {

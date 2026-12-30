@@ -1694,8 +1694,7 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
         changedItems.push({ id: c.id, label: c.label, reason: "missing option hash" });
         continue;
       }
-      const liveMatches = pick.liveHash === undefined || pick.liveHash === c.liveHash;
-      if (pick.hash !== opt.hash || pick.baseHash !== c.baseHash || !liveMatches) {
+      if (pick.hash !== opt.hash || pick.baseHash !== c.baseHash || pick.liveHash !== c.liveHash) {
         changedItems.push({ id: c.id, label: c.label, reason: "changed since you looked" });
         continue;
       }
