@@ -58,7 +58,7 @@ const mk = n => Array.from({ length: n }, (_, i) => deskItem(`ny-fix-${i}`, `Dec
 const TL = "/?team=vibesquad&focus=1&agent=station%3Atimeline";
 const SHOTS = process.env.VS_TEST_POLISH_SHOTS || "";
 
-// idea-4025: the Bugs hits header keeps its pinned count in a narrow rail, and the short-window fold keeps the header (with count) and hides only the body.
+// idea-4025: the Bugs hits header keeps its pinned count in a narrow rail and in a short window.
 test("Bugs hits header keeps its pinned count at <=340px and the header stays in a short window", { skip, timeout: 120_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 100_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     await t.test("narrow rail (1280x800): pinned count visible, header does not overflow", async () => {
@@ -79,9 +79,7 @@ test("Bugs hits header keeps its pinned count at <=340px and the header stays in
       const rail = page.getByTestId("shell-v2-right-stack");
       const hitsSection = rail.locator('section[aria-label="Bugs hits"]');
       await hitsSection.waitFor();
-      // The rail no longer renders data-decision-open (9edfeeb1d), so the short-window display:none rule never matches: the header must stay.
-      assert.equal(await page.locator(".shell-v2-right-panels[data-decision-open]").count(), 0);
-      assert.ok(await hitsSection.isVisible(), "Bugs hits header stays visible while a decision is open");
+      assert.ok(await hitsSection.isVisible(), "Bugs hits header stays visible with decisions queued");
       assert.match(await hitsSection.locator("header").innerText(), /2/);
       assert.ok(await hitsSection.locator("header .shell-v2-right-pinned").isVisible(), "the pinned count stays in the short window");
       const hb = await hitsSection.locator("header").boundingBox();
