@@ -224,7 +224,7 @@ test("idea-4469 D3: Decide renders the server's slot lineage and all remaining o
     sourceRef: undefined, slot: "push-ask", ts: postedAt + index * 60_000,
     slotUpdate: index ? { previousText: `Push ${lineage[index - 1]} tips?`, count: index + 1 } : undefined,
   }));
-  // Each authoritative response omits the superseded cards in the successful chain.
+  // Model the server's straight same-slot chain. The feed omits closed cards, and count includes the current card.
   state.decisions = [pushes[0]];
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const url = `${baseUrl}/?calm=1&team=alpha&view=decisions`;
@@ -278,20 +278,29 @@ test("idea-4469 D3: Decide renders the server's slot lineage and all remaining o
 
     const stillOpen = { ...pushes[0], id: "same-slot-open", ask: "Push the audio tips separately?" };
     const independent = { ...pushes[0], id: "independent-open", ask: "Run the smoke check?", slot: undefined };
-    // An explicit --replaces can carry history without a slot key.
+    // The rebuilt backend can close an explicit --replaces without returning history.
     const explicitReplacement = {
       ...independent, id: "explicit-replacement", ask: "Run browser checks on both themes?",
-      ts: postedAt + 4 * 60_000, slotUpdate: { previousText: "Run browser checks in dark mode?", count: 2 },
+      ts: postedAt + 4 * 60_000,
     };
     state.decisions = [live, stillOpen, independent, explicitReplacement];
     await refresh.click();
     await cardFor(stillOpen).waitFor();
     await cardFor(independent).waitFor();
+    await cardFor(explicitReplacement).waitFor();
     const explicitUpdate = cardFor(explicitReplacement).getByTestId("decision-slot-update");
-    assert.match(await explicitUpdate.textContent(), /Was: Run browser checks in dark mode\? · updated 1× · 1:04 PM ET/);
+    assert.equal(await explicitUpdate.count(), 0);
     assert.equal(await askCards.count(), 4);
     assert.equal(parseFirstInt(await desk.getByTestId("one-decide-count").innerText()), 4);
     assert.equal(parseFirstInt(await page.getByTestId("shell-v2-decide-open").innerText()), 4);
+    assert.equal(await desk.getByTestId("decision-slot-update").count(), 1);
+
+    // Synthetic compatibility case: if a DTO supplies history without a slot, the client can still show it.
+    state.decisions = [live, stillOpen, independent, {
+      ...explicitReplacement, slotUpdate: { previousText: "Run browser checks in dark mode?", count: 2 },
+    }];
+    await refresh.click();
+    assert.match(await explicitUpdate.textContent(), /Was: Run browser checks in dark mode\? · updated 1× · 1:04 PM ET/);
     assert.equal(await desk.getByTestId("decision-slot-update").count(), 2);
   });
 });
