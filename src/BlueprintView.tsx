@@ -1264,8 +1264,10 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       startRewire("wire", selectedUnwiredControl);
     }
   }
+  const filterMatchedNothing = data.nodes.length > 0 && map.nodes.length === 0
+    && (health !== "all" || Boolean(search.trim()));
   const hideEmptyPhoneInspector = skinOn && isNarrow && !selectedNode && !selectedEdge && !draft
-    && (!graph || isFolderPickerStart || (folderGrouped && effectiveOpenFolders.size === 0));
+    && (!graph || isFolderPickerStart || (folderGrouped && effectiveOpenFolders.size === 0 && !filterMatchedNothing));
   const deadCount = counts.dead;
   const active = hovered ?? (selectionVisible ? selected : undefined);
   const activeHasEdge = active && edges.some(({ edge, from, to }) => active.id === edge.id || [from, to, edge.from, edge.to].includes(active.id));
@@ -1406,7 +1408,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       <button type="button" className="mock-t" onClick={() => moveCamera(fitViewport(stage, layout))}>Fit</button>
       <button type="button" className="mock-t" aria-busy={busy} disabled={busy} onClick={refresh}>Rebuild map</button>
       <details className="bp-mock-tools" open={toolsOpen} onToggle={(event) => setToolsOpen(event.currentTarget.open)}>
-        <summary className="mock-t">Filters ▾</summary>
+        <summary className="mock-t">Filters{health !== "all" ? " (1)" : ""} ▾</summary>
         <div className="bp-mock-tools-menu" tabIndex={-1} role="group" aria-label="Blueprint filters and tools">
           <div className="bp-tools" role="group" aria-label="Health filters">
             {filters.map((filter) => (
@@ -1860,7 +1862,13 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
           links={simple.links}
           partial={graph?.truncated}
           folderScopedOnly={isFolderScopedOnly}
-          note={graph ? data.nodes.length ? (isFolderPickerStart ? "Pick a folder to inspect its screens." : showListView ? "Pick a screen from the list." : folderGrouped && effectiveOpenFolders.size === 0 ? "Pick a folder on the map to open its screens." : undefined) : "There is nothing to pick here yet." : busy ? "Reading the project…" : "The map could not be loaded."}
+          note={!graph ? (busy ? "Reading the project…" : "The map could not be loaded.")
+            : !data.nodes.length ? "There is nothing to pick here yet."
+            : isFolderPickerStart ? "Pick a folder to inspect its screens."
+            : filterMatchedNothing ? "No matches. Try changing the search or filters."
+            : showListView ? "Pick a screen from the list."
+            : folderGrouped && effectiveOpenFolders.size === 0 ? "Pick a folder on the map to open its screens."
+            : undefined}
           wireControl={rewire.step === "source" ? (control) => startRewire("wire", control) : undefined}
           close={() => { if (draft) cancelRewire(); else closeInspector(); }}
           actions={<div className="bp-tools bp-inspector-actions">{actionsFor(selectedNode, selectedEdge).map((action) => (
