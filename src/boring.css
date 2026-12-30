@@ -959,6 +959,17 @@ html[data-vibe="boring"] .boring-toolrow .bt-chev { flex: 0 0 auto; color: var(-
 html[data-vibe="boring"] .boring-toolrow .bt-glyph { flex: 0 0 auto; width: 16px; height: 16px; line-height: 16px; text-align: center; font-family: var(--mono); font-size: 12px; color: var(--text-2); border: 1px solid var(--border); }
 html[data-vibe="boring"] .boring-toolrow .tool-name { flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-1, var(--text)); font-weight: 500; }
 html[data-vibe="boring"] .boring-toolrow .bt-target { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: var(--t-small, 12px); color: var(--text-2); }
+/* The file button owns the ellipsis so the visible path stays inside its hit area. */
+html[data-vibe="boring"] .timeline .boring-toolrow > .bt-target > button.tl-file-link {
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .timeline .boring-toolrow > .bt-target > button.tl-file-link:focus-visible {
+  outline: 2px solid var(--focus, var(--cyan));
+  outline-offset: -2px;
+}
 html[data-vibe="boring"] .boring-toolrow .bt-diff { min-width: 64px; text-align: right; }
 html[data-vibe="boring"] .boring-toolrow .bt-dur { min-width: 44px; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 html[data-vibe="boring"] .boring-toolrow .bt-diff, html[data-vibe="boring"] .boring-toolrow .bt-dur { flex: 0 0 auto; font-family: var(--mono); font-size: var(--t-caption, 11px); color: var(--text-3); }
