@@ -456,7 +456,7 @@ const COMPACT_OUTCOME_TAIL_BYTES = 2 * 1024 * 1024;
  * lane/team log (avoiding full-file sync reads on large live logs). Missing log files (ENOENT) return null; any other I/O
  * error throws so callers fail open (state-unreadable).
  */
-export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome, maxLines = COMPACT_OUTCOME_TAIL_LINES, maxBytes = COMPACT_OUTCOME_TAIL_BYTES }) {
+export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome, sinceMs = 0, maxLines = COMPACT_OUTCOME_TAIL_LINES, maxBytes = COMPACT_OUTCOME_TAIL_BYTES }) {
   if (!leadId || !teamId) return null;
   const home = getBaseHome(baseHome);
   const safeTeam = safeSegment(teamId);
@@ -484,12 +484,13 @@ export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome, 
               const m = text.match(/\boutcome=([a-z0-9_-]+)/i);
               if (m) {
                 const ts = Date.parse(entry.ts ?? "");
-                const score = Number.isFinite(ts) ? ts : latestTs + 1;
-                if (score >= latestTs) {
-                  latestTs = score;
-                  latest = m[1].toLowerCase();
+                if (Number.isFinite(ts) && ts >= sinceMs) {
+                  if (ts >= latestTs) {
+                    latestTs = ts;
+                    latest = m[1].toLowerCase();
+                  }
+                  break; // linesFromEndSync yields newest first; first eligible match in this file is its latest
                 }
-                break; // linesFromEndSync yields newest first; first match in this file is its latest
               }
             }
           }
@@ -566,7 +567,9 @@ export function checkLeadSelfHandoff(lead, { reason = "", force = false, rootDir
         latestCompactOutcome = readCompactOutcome(lead);
       } else {
         const { teamId, laneId } = resolveTeamAndLane(lead, rootDir);
-        latestCompactOutcome = latestCompactOutcomeFromLog({ leadId: lead.id, teamId, laneId, baseHome });
+        // A log-only outcome is useful until the next retry is due or a newer attempt is recorded.
+        const sinceMs = Math.max(Date.now() - COMPACT_RETRY_COOLDOWN_MS, latestCompactAttempt(lead.labels).ms);
+        latestCompactOutcome = latestCompactOutcomeFromLog({ leadId: lead.id, teamId, laneId, baseHome, sinceMs });
       }
     } catch (err) {
       stateUnreadable = true;

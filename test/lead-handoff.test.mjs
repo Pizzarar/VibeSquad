@@ -2643,6 +2643,34 @@ test("Bug736 L1-L3: explicit cleared outcome prevents stale log fallback, bounde
   );
 });
 
+test("idea-3863: self-handoff log fallback ignores stale failures", () => {
+  const env = makeTempEnv();
+  try {
+    const lead = { id: "lead-stale-failure", status: "idle", cwd: env.dir, labels: { role: "lead", team: "vibesquad", lane: "vibesquad" } };
+    const opts = { rootDir: env.dir, baseHome: env.vsHome };
+    const logPath = join(env.vsHome, "teams", "vibesquad", "log.jsonl");
+    mkdirSync(dirname(logPath), { recursive: true });
+    const now = Date.now();
+    const writeFailure = (ms) => writeFileSync(logPath, JSON.stringify({
+      ts: new Date(ms).toISOString(),
+      lane: "vibesquad",
+      agent: lead.id,
+      type: "metric",
+      text: `compact-step lead agent=${lead.id} outcome=failed`,
+    }) + "\n");
+
+    writeFailure(now - 60_000);
+    assert.equal(checkLeadSelfHandoff(lead, opts).allowReason, "compact-failed");
+    lead.labels["vs.compact-attempt-at"] = `${new Date(now).toISOString()}|150000`;
+    assert.equal(checkLeadSelfHandoff(lead, opts).refuse, true, "failure predates the latest attempt");
+    delete lead.labels["vs.compact-attempt-at"];
+    writeFailure(now - 11 * 60_000);
+    assert.equal(checkLeadSelfHandoff(lead, opts).refuse, true, "legacy failure has aged out");
+  } finally {
+    env.cleanup();
+  }
+});
+
 test("idea-3870: agent callers on performLeadHandoffHttp are restricted to manual trigger allowlist, never trust body usedTokens/baseHome/readCompactOutcome, and bare handoff-flagged=1 does not count as vs-requested", async () => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
