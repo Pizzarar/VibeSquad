@@ -200,7 +200,7 @@ export async function runUsageWeekly({ home, now = Date.now(), runVs, readLedger
   return { file, appended, digest: d };
 }
 
-/** Server job: wakes every tickMs; runs once when nextCronRun(WEEKLY_CRON) after the last run has passed. State: runner/usage-weekly/state.json. */
+/** Server job: runs on the weekly schedule and retries unavailable drift on later ticks. State: runner/usage-weekly/state.json. */
 export function startUsageWeeklyWatcher({ home, tickMs = 600_000, now = Date.now, setIntervalFn = setInterval, clearIntervalFn = clearInterval, log = () => {}, researchDir, env = process.env, ...deps } = {}) {
   if (env.VS_USAGE_WEEKLY === "0") return { tick: async () => {}, stop() {} }; // opt-out
   const dir = home || vibesquadHome();
@@ -210,15 +210,24 @@ export function startUsageWeeklyWatcher({ home, tickMs = 600_000, now = Date.now
     if (busy) return;
     busy = true;
     try {
-      let last = 0;
-      try { last = Number(JSON.parse(fs.readFileSync(stateFile, "utf8")).lastRunAt) || 0; } catch { /* first run */ }
+      let state;
+      try { state = JSON.parse(fs.readFileSync(stateFile, "utf8")); } catch { /* first run */ }
+      const last = Number(state?.lastRunAt) || 0;
       const t = now();
       const due = nextCronRun(WEEKLY_CRON, last || t - WEEK, "UTC");
-      if (due === null || due > t) return;
-      const res = await runUsageWeekly({ home: dir, now: t, researchDir: researchDir ?? path.resolve("docs/lanes/usage"), ...deps });
+      const scheduled = due !== null && due <= t;
+      let cards = deps.cards;
+      if (!scheduled) {
+        if (!state?.driftPending) return;
+        // Wait for readable cards before republishing the digest and its metric.
+        try { cards ??= readInboxCards(dir); } catch { return; }
+      }
+      // A retry refreshes the original week's digest, even before the next Monday cron fires.
+      const lastRunAt = scheduled ? t : last;
+      const res = await runUsageWeekly({ home: dir, now: lastRunAt, researchDir: researchDir ?? path.resolve("docs/lanes/usage"), ...deps, cards });
       if (res?.skipped) return;
       fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-      fs.writeFileSync(stateFile, JSON.stringify({ lastRunAt: t }));
+      fs.writeFileSync(stateFile, JSON.stringify({ lastRunAt, ...(res.digest.inboxWarning ? { driftPending: true } : {}) }));
     } catch (e) { log(`usage-weekly failed: ${e?.message ?? e}`); }
     finally { busy = false; }
   };
