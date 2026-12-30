@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { BRAINSTORM_PACK, EVERYONE_LAYER, LEAD_FALLBACK_PACK, dedupeNotesAgainst, injectedPrefix } from "../server/hooks/agent-duties.ts";
 import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, deriveRole } from "../server/profiles.mjs";
+import { PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
 import { buildSuccessorPrompt, synthesizeHandoffPacket } from "../server/lead-handoff.mjs";
 import { LEAD_BOOT_CLIP_CHARS, LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "../server/exp-lead-boot.mjs";
 
@@ -26,11 +27,13 @@ const leadRequest = (name) => {
 const estTok = (s) => Math.ceil(s.length / 4);
 /** estTok of the "Lead - Claude" request rendered at 3d45b5ba, before E2. */
 const BEFORE_LEAD_EST_TOK = 4172;
+// idea-4382 adds 285 characters of dispatch guidance after deduplication.
+const LEAD_EST_TOK_LIMIT = BEFORE_LEAD_EST_TOK + 72;
 
 test("each shared lead rule appears once in the full lead request; distinct obligations survive", () => {
   for (const name of ["Lead - Claude", "Lead - Gemini", "Lead - Codex"]) {
     const req = leadRequest(name);
-    for (const rule of [STAKES_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, JSON_WRITE_RULE]) {
+    for (const rule of [STAKES_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, JSON_WRITE_RULE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE]) {
       assert.equal(count(req, rule), 1, `${name}: ${rule.slice(0, 40)}`);
     }
     // Distinct obligations (profiles.mjs LEAD_NOTE_BODY, not in the pack) still there.
@@ -66,17 +69,17 @@ test("Implement and Review (all worker-role) prompts are byte-identical to 7ccc9
   }
 });
 
-test("the full lead request has fewer proxy-estimated tokens (chars/4) than before E2", () => {
+test("the full lead request fits the pre-E2 proxy token budget plus the dispatch guidance allowance", () => {
   const req = leadRequest("Lead - Claude");
   const now = estTok(req);
-  assert.ok(now < BEFORE_LEAD_EST_TOK, `${now} < ${BEFORE_LEAD_EST_TOK}`);
-  // Even with a full-cap 248 B skill index (247 B max content + separators), stay <= BEFORE_LEAD_EST_TOK.
+  assert.ok(now < LEAD_EST_TOK_LIMIT, `${now} < ${LEAD_EST_TOK_LIMIT}`);
+  // Even with a full-cap 248 B skill index (247 B max content + separators), stay within the adjusted limit.
   const indexPrefix = "VS recipes (in-turn: vs skill show <name>): r — ";
   const maxSkillIndex = indexPrefix + "x".repeat(247 - Buffer.byteLength(indexPrefix));
   assert.equal(Buffer.byteLength(maxSkillIndex), 247);
   const worstCase = estTok(req) + Math.ceil((248 - 100) / 4);
-  assert.ok(estTok(req.replace(/VS recipes \(in-turn: vs skill show <name>\): [^\n]+/, maxSkillIndex)) <= BEFORE_LEAD_EST_TOK);
-  assert.ok(worstCase <= BEFORE_LEAD_EST_TOK);
+  assert.ok(estTok(req.replace(/VS recipes \(in-turn: vs skill show <name>\): [^\n]+/, maxSkillIndex)) <= LEAD_EST_TOK_LIMIT);
+  assert.ok(worstCase <= LEAD_EST_TOK_LIMIT);
 });
 
 const BASE = { laneId: "x", laneName: "X", nextOrd: 2, oldLead: { id: "a1" }, oldTitle: "old", trigger: "manual", packetPath: "/p.md", packetContent: "pkt", summaryPath: "/home/s.md", latestPlan: "none" };

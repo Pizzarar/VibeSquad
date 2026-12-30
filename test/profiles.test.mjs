@@ -1,6 +1,7 @@
 import { PREAMBLE } from "../server/conference-room.mjs";
 import { findProfileOrFallback, normalizeProfile } from "../server/profiles.mjs";
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "../server/coordinator-profiles.mjs";
+import { PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
 import { leadContextNote } from "../server/lead-thresholds.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -203,7 +204,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
         "Check - Haiku": PRE_CHECK_ROUTING_TEXT,
         "Senior Reasoning - DSP": CHEAP_REASONING_TEXT,
       }[paseoProf.name];
-      if (["Lead - Claude", "Lead - Gemini", "Brainstorm - Claude", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
+      if (["Lead - Claude", "Lead - Gemini", "Brainstorm - Claude", "Brainstorm - Gemini", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
         // These briefs have evolved since the Paseo snapshot. Check the complete shipped spawn notes.
         assert.equal(vsSpawn.notes, DEFAULT_PACK_PROFILES.find((p) => p.name === paseoProf.name).notes);
       } else if (generatedBrief) assert.ok(vsSpawn.notes.includes(generatedBrief), paseoProf.name);
@@ -238,7 +239,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
     assert.equal(restartCall.config.modeId, bsGemini.modeId);
     assert.equal(restartCall.config.thinkingOptionId, bsGemini.thinkingOptionId);
     assert.deepEqual(restartCall.config.featureValues, bsGemini.featureValues);
-    assert.equal(stripRuleLines(restartCall.config.systemPrompt), stripRuleLines(bsGemini.notes));
+    assert.equal(restartCall.config.systemPrompt, DEFAULT_PACK_PROFILES.find((p) => p.name === bsGemini.name).notes);
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
     else process.env.VIBESQUAD_HOME = prevHome;
@@ -607,7 +608,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_PRECHECK_MODEL,
     GATE_JUSTIFICATION_NOTE, renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
     MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE,
-    leadContextNote,
+    leadContextNote, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE,
   };
   const evaluated = new Function(...Object.keys(bindings), jsSlice + "\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };")(...Object.values(bindings));
 
