@@ -3,9 +3,9 @@
 // Output: new / changed / gone rows (old+new text for changed), the sha range, and for each gone row WHY: the adapter dropped it
 // (dev string / entity-csv twin; snapshot.dropped) vs EFI removed or rewrote it. Report-only; marking seen is an explicit call.
 import { createHash } from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { dataHome } from "./git-read.mjs";
+import { readStorybookStateFile, writeStorybookStateFile } from "./state-file.mjs";
 
 const TEXT_CAP = 600;
 export const SEEN_VERSION = 1;
@@ -123,23 +123,20 @@ export function diffChanges(seen, snap, { cap = 500 } = {}) {
 // ── store (VS-side) ──────────────────────────────────────────────────────────
 
 export function seenPath(project, { home } = {}) {
-  const h = home || process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
+  const h = home || dataHome();
   const safe = String(project).toLowerCase().replace(/[^a-z0-9._-]/g, "_");
   return path.join(h, "storybook", `${safe}-seen.json`);
 }
 
 export function readSeen(project, opts = {}) {
   try {
-    const j = JSON.parse(fs.readFileSync(seenPath(project, opts), "utf8"));
+    const j = JSON.parse(readStorybookStateFile(opts.home || dataHome(), seenPath(project, opts)));
     return j && j.version === SEEN_VERSION && j.rows ? j : null;
   } catch { return null; }
 }
 
 export function writeSeen(project, record, opts = {}) {
   const p = seenPath(project, opts);
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  const tmp = `${p}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(record));
-  fs.renameSync(tmp, p);
+  writeStorybookStateFile(opts.home || dataHome(), p, JSON.stringify(record));
   return p;
 }

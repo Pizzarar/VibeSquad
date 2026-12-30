@@ -3,9 +3,9 @@
 // or EFI review branch. Dismissals live alongside them (<vs home>/storybook/<project>/suggestions-dismissed.json).
 // Schema: version 1 (efiSha, judge, createdAt, rubric, suggestions[{ target, contract?, severity, tags, note }]).
 // Notes only: never OK verdicts, never rewrite fields.
-import fs from "node:fs";
 import path from "node:path";
 import { dataHome } from "./git-read.mjs";
+import { readStorybookStateFile, writeStorybookStateFile } from "./state-file.mjs";
 
 export const SUGGESTIONS_VERSION = 1;
 export const SUGGESTION_SEVERITIES = Object.freeze(["high", "med", "low"]);
@@ -120,25 +120,9 @@ export function validateSuggestionsFile(raw, { expectedProject } = {}) {
   };
 }
 
-function writeAtomicJson(filePath, value) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  let renamed = false;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", "utf8");
-    fs.renameSync(tmp, filePath);
-    renamed = true;
-  } finally {
-    if (!renamed) {
-      try { fs.unlinkSync(tmp); } catch { /* best-effort cleanup */ }
-    }
-  }
-  return filePath;
-}
-
 export function readSuggestions(project, opts = {}) {
   try {
-    const raw = JSON.parse(fs.readFileSync(suggestionsPath(project, opts), "utf8"));
+    const raw = JSON.parse(readStorybookStateFile(opts.home || dataHome(), suggestionsPath(project, opts)));
     const v = validateSuggestionsFile(raw, { expectedProject: project });
     if (!v.ok) {
       console.warn(`[storybook] ignoring invalid suggestions file for ${project}: ${v.error}`);
@@ -158,13 +142,14 @@ export function writeSuggestions(project, raw, opts = {}) {
     err.status = 400;
     throw err;
   }
-  const filePath = writeAtomicJson(suggestionsPath(project, opts), v.data);
+  const filePath = suggestionsPath(project, opts);
+  writeStorybookStateFile(opts.home || dataHome(), filePath, JSON.stringify(v.data, null, 2) + "\n");
   return { path: filePath, data: v.data };
 }
 
 export function readDismissed(project, opts = {}) {
   try {
-    const raw = JSON.parse(fs.readFileSync(dismissedPath(project, opts), "utf8"));
+    const raw = JSON.parse(readStorybookStateFile(opts.home || dataHome(), dismissedPath(project, opts)));
     if (isPlainObject(raw) && Array.isArray(raw.dismissed)) {
       return [...new Set(raw.dismissed.filter((k) => typeof k === "string" && k.length > 0))];
     }
@@ -178,7 +163,8 @@ export function writeDismissed(project, keys, opts = {}) {
   let clean = [...new Set((Array.isArray(keys) ? keys : []).filter((k) => typeof k === "string" && k.length > 0))];
   const cap = Number.isInteger(opts.max) && opts.max > 0 ? opts.max : DISMISSED_MAX;
   if (clean.length > cap) clean = clean.slice(clean.length - cap);
-  writeAtomicJson(dismissedPath(project, opts), { version: 1, dismissed: clean });
+  const contents = JSON.stringify({ version: 1, dismissed: clean }, null, 2) + "\n";
+  writeStorybookStateFile(opts.home || dataHome(), dismissedPath(project, opts), contents);
   return clean;
 }
 
