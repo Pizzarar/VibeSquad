@@ -105,7 +105,7 @@ export function classifyVerdict(args?: {
   text?: unknown;
   reviewed?: VerdictBinding | null;
   current?: (VerdictBinding & { kind?: string | null }) | null;
-  resolve?: (sha: string, base: string) => string | null | undefined;
+  resolve?: (sha: string, base?: string) => string | null | undefined;
 }): {
   status: VerdictStatus;
   commit: string | null;
