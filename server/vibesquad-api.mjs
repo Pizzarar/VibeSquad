@@ -1079,7 +1079,7 @@ async function handleLog(req, res, opts = {}) {
       return sendJson(res, 200, out);
     }
     if (req.method === "POST") {
-      const { team: bodyTeam, type = "you", text, refs, agent = loadUserSettings().userName, lane = "", plan, pass, summary, decides, do: leanDo, alt, kind } = await readCleanBody(req);
+      const { team: bodyTeam, type = "you", text, refs, agent = loadUserSettings().userName, lane = "", plan, pass, summary, decides, do: leanDo, alt, kind, gate } = await readCleanBody(req);
       // X1c: a verified agent is attributed by the server (never the body), with the worker/digest/lead rules.
       const caller = agentCaller(req);
       const team = bindAgentTeam(caller, bodyTeam, "log"); // idea-176
@@ -1107,6 +1107,7 @@ async function handleLog(req, res, opts = {}) {
         do: leanDo,
         alt,
         kind,
+        gate,
         reviewOverrideAuthority,
       });
       return sendJson(res, 200, entry);
@@ -2024,6 +2025,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
           do: body.do,
           alt: body.alt,
           kind: body.kind,
+          gate: body.gate,
           action: body.action,
           slot,
           // Two identical asks logged in the same millisecond still need different Desk IDs.

@@ -512,8 +512,10 @@ test('report needs-you: lettered options without alts warn (idea-1142); alts pre
   const r1 = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick A, B, or C?' });
   assert.match(r1.warning, /lettered/);
   assert.equal(ctx.logs.length, 1, 'still logged');
-  const r2 = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick A, B, or C?', do: 'A: fast', alt: ['B: slow', 'C: skip'] });
+  const r2 = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick A, B, or C?', gate: 'scope-change', do: 'A: fast', alt: ['B: slow', 'C: skip'] });
   assert.equal(r2.warning, undefined);
+  const rNoGate = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick A, B, or C?', do: 'A: fast', alt: ['B: slow', 'C: skip'] });
+  assert.match(rNoGate.warning, /hard gates only/);
   const rd = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick A, B, or C?', do: 'A: fast', alt: ['A: fast'] });
   assert.match(rd.warning, /lettered/, 'an alt that duplicates do is stripped, so it still warns');
   const r3 = await callTool(ctx, 'report', { type: 'blocker', text: 'Pick A, B, or C?' });
@@ -527,9 +529,9 @@ test('report needs-you: bare-letter lean without a matching alt warns (idea-1155
     assert.match(r.warning, /bare letter/, lean);
     assert.equal(r.logged, true, lean);
   }
-  const ok = await callTool(ctx, 'report', { type: 'needs-you', text: 'Which policy?', do: 'Option B', alt: ['A: fast', 'B: slow'] });
+  const ok = await callTool(ctx, 'report', { type: 'needs-you', text: 'Which policy?', gate: 'scope-change', do: 'Option B', alt: ['A: fast', 'B: slow'] });
   assert.equal(ok.warning, undefined);
-  const spelled = await callTool(ctx, 'report', { type: 'needs-you', text: 'Which policy?', do: 'B: slow', alt: ['A: fast'] });
+  const spelled = await callTool(ctx, 'report', { type: 'needs-you', text: 'Which policy?', gate: 'scope-change', do: 'B: slow', alt: ['A: fast'] });
   assert.equal(spelled.warning, undefined);
 });
 
@@ -544,6 +546,10 @@ test('report needs-you carries validated structured fields (D1); fields on other
   assert.equal(ctx.logs.length, 1, 'rejected calls write nothing');
   await callTool(ctx, 'report', { type: 'needs-you', text: 'plain' });
   assert.deepEqual({ ...ctx.logs[1] }, { type: 'needs-you', text: 'plain', refs: undefined }, 'no structured fields: free-text entry unchanged');
+  const badGate = await callTool(ctx, 'report', { type: 'needs-you', text: 'Unknown gate', gate: 'nope' });
+  assert.equal(badGate.logged, true);
+  assert.match(badGate.warning, /hard gates only/);
+  assert.equal(ctx.logs[2].gate, 'none');
 });
 
 test('every Paseo-name alias maps to its VS tool and logs a metric with caller + lane', async () => {
