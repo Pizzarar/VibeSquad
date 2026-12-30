@@ -535,9 +535,12 @@ export function classifyItem(item, set, ctx) {
     // before `vs watch add`) means its cached final message and any digest of it belong to the turn BEFORE that prompt. Only a
     // turn that ended after the last prompt (and after registration, as before) completes the item. No known prompt: as before.
     const promptAt = Number.isFinite(o?.promptAtMs) ? o.promptAtMs : -Infinity;
-    const pendingInput = promptAt > Math.max(o?.activeAt ?? -Infinity, o?.progressAtMs ?? -Infinity);
-    const floor = Math.max(created, o?.turnStartedAt ?? 0, promptAt);
-    const reps = (ctx.reports.get(item.ref) ?? []).filter((r) => timeOf(r.ts) >= floor);
+    const progressAt = Math.max(o?.activeAt ?? -Infinity, o?.progressAtMs ?? -Infinity);
+    const pendingInput = promptAt > progressAt;
+    const turnFloor = Math.max(o?.turnStartedAt ?? -Infinity, promptAt);
+    const floor = Math.max(created, turnFloor);
+    const reports = ctx.reports.get(item.ref) ?? [];
+    const reps = reports.filter((r) => timeOf(r.ts) >= floor);
     const done = reps.filter((r) => r.type === "done").at(-1);
     const doneAt = done ? timeOf(done.ts) : -Infinity;
     const blocker = reps.filter((r) => r.type === "blocker" && timeOf(r.ts) > doneAt).at(-1);
@@ -552,6 +555,25 @@ export function classifyItem(item, set, ctx) {
     // idea-352: the worker's final message is forwarded with the completion ping unless the worker filed its own report (no double delivery).
     const selfReported = reps.some((r) => r.type === "done" && r.agent === item.ref);
     const fin = !selfReported && o.finalText ? { final: String(o.finalText) } : {};
+    // idea-4252: a fast plan review can finish before the lead arms the watch. Only relax the registration
+    // floor when runner evidence identifies the latest turn. Its prompt/start still bounds the report.
+    if (o.status === "idle" && !o.archived && !o.bgHeld && !pendingInput && !o.endedEarly) {
+      const planFloor = Number.isFinite(turnFloor) && progressAt >= turnFloor ? turnFloor : floor;
+      const logged = reports.filter((r) => timeOf(r.ts) >= planFloor)
+        .map((r) => ({ report: r, verdict: logPlanVerdict(r, item.ref) }))
+        .filter((r) => r.verdict);
+      const loggedFail = logged.findLast((r) => r.verdict.verdict === "FAIL");
+      const latestPlan = loggedFail ?? logged.at(-1);
+      const finalPlan = progressAt >= planFloor ? watchReviewVerdict(o.finalText) : null;
+      if (finalPlan?.kind === "plan" && (finalPlan.verdict === "FAIL" || !loggedFail)) {
+        return { phase: "idle", state: "done", report: latestPlan?.report.text ?? o.finalText,
+          ...(selfReported || latestPlan?.report.agent === item.ref ? { verdictLine: finalPlan.line } : { final: o.finalText }) };
+      }
+      if (latestPlan && (!finalPlan || finalPlan.kind === "plan") &&
+          (latestPlan.verdict.verdict === "FAIL" || !untypedFailLine(o.finalText))) {
+        return { phase: "idle", state: "done", report: latestPlan.report.text, verdictLine: latestPlan.verdict.line };
+      }
+    }
     if (done && !busy && !pendingInput) {
       const attested = done.verdict?.reviewer === item.ref ? done.verdict.line : undefined;
       // A self-report suppresses duplicate delivery, not the final's verdict.
@@ -853,6 +875,14 @@ function watchReviewVerdict(text) {
     return untypedFailLine(`VERDICT ${line.trimStart()}`) !== null;
   });
   return reviewVerdict(verdictLines.join("\n"));
+}
+
+function logPlanVerdict(entry, ref) {
+  if (entry.type !== "done") return null;
+  const attested = entryVerdict(entry);
+  const source = attested ? (attested.reviewer === ref ? attested.line : "") : stripDigestStamp(entry.text);
+  const verdict = watchReviewVerdict(source);
+  return verdict?.kind === "plan" ? verdict : null;
 }
 
 /**
@@ -1234,6 +1264,7 @@ export function createWatchEngine({
   }
   const restartCache = new Map(); // file name -> { mtimeMs, rec }
   let ticking = false;
+  let lastIdleLogScan = -Infinity;
 
   function reload() {
     let stamp = "";
@@ -1358,6 +1389,7 @@ export function createWatchEngine({
         o.activeAt = t;
         o.attention = false;
         o.finalText = "";
+        o.finalChecked = 0;
         delete o.endedEarly;
       }
       if (ev.kind === "turn_ended" && ev.agentId) {
@@ -1404,6 +1436,13 @@ export function createWatchEngine({
     return age <= COVER_UNKNOWN_TURN_MS;
   }
 
+  function coveredPlanFailure(entry, set, item) {
+    if (agents.get(item.ref)?.promptAtMs > timeOf(set.firedAt)) return false;
+    const verdict = logPlanVerdict(entry, item.ref);
+    return verdict?.verdict === "FAIL" &&
+      itemVerdict(item) === `FAIL ${verdict.high}/${verdict.medium}/${verdict.low} plan:${verdict.sha}`;
+  }
+
   /**
    * A team-log entry (scanLogs). Records `done` / `blocker` entries that name a watched agent and returns the ids of the open
    * sets that take it over: the plugin holds it back from the normal per-event wake to the set's owner (one ping, not N).
@@ -1418,9 +1457,10 @@ export function createWatchEngine({
       const nowMs = now();
       const recentlyFired = (set) => set.firedAt && !set.cancelledAt && nowMs - timeOf(set.firedAt) <= COVER_AFTER_FIRE_MS;
       // A fired set only takes an entry that fireCovers() says is the already-delivered report of a done item.
-      const hitsOf = (set) => set.items.filter((i) => i.kind === "agent" && ids.includes(i.ref) && (!set.firedAt || fireCovers(set, i)));
       const coverable = entry.type === "done" && (entryVerdict(entry)?.verdict === "PASS" || !reportsFailure(entry.text));
-      for (const set of reload().sets.filter((x) => isOpen(x) || (coverable && recentlyFired(x)))) {
+      const hitsOf = (set) => set.items.filter((i) => i.kind === "agent" && ids.includes(i.ref) &&
+        (!set.firedAt || (fireCovers(set, i) && (coverable || coveredPlanFailure(entry, set, i)))));
+      for (const set of reload().sets.filter((x) => isOpen(x) || (entry.type === "done" && recentlyFired(x)))) {
         if (Number.isFinite(ts) && ts < timeOf(set.createdAt)) continue;
         if (entry.agent === set.owner) continue; // the owner's own entries never wake it anyway
         const hit = hitsOf(set);
@@ -1464,7 +1504,7 @@ export function createWatchEngine({
         const kind = await authorKind(String(entry.agent ?? ""));
         if (kind === "digest") return true;
         if (kind === "manager") return false;
-        return VERDICT_RE.test(String(entry.text ?? ""));
+        return VERDICT_RE.test(String(entry.text ?? "")) || logPlanVerdict(entry, ref) !== null;
       })().catch(() => false);
       byRef.set(ref, p);
     }
@@ -1580,7 +1620,11 @@ export function createWatchEngine({
         try {
           const opts = o.archived ? { completedOnly: true } : {};
           if (isReviewerAgent(o)) opts.reviewer = true;
-          o.finalText = String((await lastMessage(ref, opts)) ?? "").trim();
+          const final = await lastMessage(ref, opts);
+          // A prompt or turn can arrive while the timeline read is in flight.
+          if (o.finalChecked === t && (o.status === "idle" || (o.archived && o.status !== "error"))) {
+            o.finalText = String(final ?? "").trim();
+          }
         } catch {
           /* no timeline: stays not-done */
         }
@@ -1598,6 +1642,14 @@ export function createWatchEngine({
         rescanned = true;
         scanLogTails(0);
       }
+    }
+    // A live log event can also be missed. Check the bounded tails before declaring an idle review stalled.
+    if (t - lastIdleLogScan >= SNAP_REFRESH_MS && sets.some((set) => set.items.some((item) =>
+      item.kind === "agent" && item.state !== "done" && item.phase === "idle" &&
+      t - timeOf(item.phaseSince) > set.stallMin * 60_000 && isReviewerAgent(agents.get(item.ref)),
+    ))) {
+      lastIdleLogScan = t;
+      if (!rescanned) scanLogTails(0, true);
     }
     const valid = new Map();
     for (const ref of refs) {
@@ -1901,8 +1953,9 @@ export function createWatchEngine({
   }
 
   /** Record the done/blocker entries (ts >= since) in every team log's tail that name a watched agent. */
-  function scanLogTails(since) {
+  function scanLogTails(since, plansOnly = false) {
     const root = path.join(vsHome(home), "teams");
+    const watched = plansOnly ? agentRefsOf(openSets()) : null;
     let dirs = [];
     try {
       dirs = fs.readdirSync(root);
@@ -1930,7 +1983,8 @@ export function createWatchEngine({
         if (!line.includes('"done"') && !line.includes('"blocker"')) continue;
         try {
           const e = JSON.parse(line);
-          if ((e.type === "done" || e.type === "blocker") && timeOf(e.ts) >= since) recordReport(e);
+          if ((e.type === "done" || e.type === "blocker") && timeOf(e.ts) >= since &&
+            (!watched || refsOf(e).some((ref) => watched.has(ref) && logPlanVerdict(e, ref)))) recordReport(e);
         } catch {
           /* partial first line of the tail, or malformed */
         }
