@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate as flushEvents } from "node:timers/promises";
 import { startTokenWatcher } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createCompactor, compactSpendFromLog, compactSummaryFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
@@ -43,8 +44,8 @@ function makeRunner(mode = "ok") {
       const after = runner.mode === "ok" ? 40_000 : a.lastUsage.contextWindowUsedTokens;
       setTimeout(() => {
         runner.emit({ kind: "timeline", agentId: id, seq: ++seq, type: "compacted" });
+        // The compactor reads the new meter through fetchAgent.
         a.lastUsage = { contextWindowUsedTokens: after, inputTokens: after };
-        runner.emit({ kind: "agent", agent: { ...a, labels: { ...a.labels } } });
       }, 5);
     },
     async createAgent(p) {
@@ -55,10 +56,13 @@ function makeRunner(mode = "ok") {
     },
     async fetchAgent(id) { return { agent: agents.get(id) }; },
     async deleteHeartbeat() {},
-    usage(id, tokens) {
+    setUsage(id, tokens) {
       const a = agents.get(id);
       a.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens };
-      this.emit({ kind: "agent", agent: { ...a, labels: { ...a.labels } } });
+      return { ...a, labels: { ...a.labels } };
+    },
+    usage(id, tokens) {
+      this.emit({ kind: "agent", agent: this.setUsage(id, tokens) });
     },
   };
   return runner;
@@ -85,124 +89,117 @@ const buddy = (id, provider = "claude") => ({ id, provider, title: "Buddy", stat
 const lead = (id, provider = "claude") => ({ id, provider, title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
 const compacts = (r) => r.sent.filter((s) => s.text.startsWith("/compact"));
 
-test("buddy: compaction under the cap -> no restart, same id, outcome in its own lane log", async () => {
+test("buddy: compaction under the cap -> no restart, same id, outcome in its own lane log", async (t) => {
   const { r, restarts, watch, laneLog } = setup("ok");
   r.agents.set("rn-b", buddy("rn-b"));
   const w = watch();
-  r.usage("rn-b", 151_000);
-  await tick(250);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-b", 151_000));
   assert.equal(restarts.length, 0);
   assert.deepEqual(compacts(r).map((s) => s.text), [`/compact ${BUDDY_COMPACT_FOCUS}`]);
   assert.equal(compacts(r)[0].serverPing, true);
   assert.ok(r.agents.get("rn-b").labels[COMPACTED_AT_LABEL]);
   assert.match(laneLog(), /compact-step buddy agent=rn-b outcome=ok before=151000 after=40000/);
-  w.stop();
 });
 
-test("buddy: still over the cap after compaction -> does NOT restart below 250k", async () => {
+test("buddy: still over the cap after compaction -> does NOT restart below 250k", async (t) => {
   const { r, restarts, watch, laneLog } = setup("over");
   r.agents.set("rn-b", buddy("rn-b"));
   const w = watch();
-  r.usage("rn-b", 160_000);
-  await tick(400);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-b", 160_000));
   assert.equal(compacts(r).length, 1);
   assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
   assert.match(laneLog(), /outcome=still-over/);
-  w.stop();
 });
 
-test("buddy: compaction timeout -> does NOT restart below 250k", async () => {
+test("buddy: compaction timeout -> does NOT restart below 250k", async (t) => {
   const { r, restarts, watch, laneLog } = setup("timeout");
   r.agents.set("rn-b", buddy("rn-b"));
   const w = watch();
-  r.usage("rn-b", 160_000);
-  await tick(400);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-b", 160_000));
   assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
   assert.match(laneLog(), /outcome=timeout/);
-  w.stop();
 });
 
-test("buddy: a failed send -> does NOT restart below 250k", async () => {
-  const { r, restarts, watch } = setup("fail");
+test("buddy: a failed send -> does NOT restart below 250k", async (t) => {
+  const { r, restarts, watch, laneLog } = setup("fail");
   r.agents.set("rn-b", buddy("rn-b"));
   const w = watch();
-  r.usage("rn-b", 160_000);
-  await tick(300);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-b", 160_000));
+  assert.match(laneLog(), /outcome=failed .* reason=send/);
   assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
-  w.stop();
 });
 
-test("providers without a working /compact (codex / opencode): no /compact, no restart below 250k", async () => {
+test("providers without a working /compact (codex / opencode): no /compact, no restart below 250k", async (t) => {
   const { r, restarts, watch } = setup("ok");
   r.agents.set("rn-b", buddy("rn-b", "codex"));
   r.agents.set("rn-l", lead("rn-l", "opencode"));
   const w = watch();
-  r.usage("rn-b", 160_000);
-  r.usage("rn-l", LEAD_FLAG_DEFAULT + 5);
-  await tick(200);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-b", 160_000));
+  await w.evaluate(r.setUsage("rn-l", LEAD_FLAG_DEFAULT + 5));
   assert.equal(compacts(r).length, 0);
   assert.equal(restarts.length, 0, "r5 H3: no restart below 250k");
   assert.deepEqual(r.sent.map((s) => s.text), [], "Hub80: no 150k wrap-up nudge for no-compact lead");
-  w.stop();
 });
 
 // ---- K2b (docs/lanes/perfection/K2B.md): agy compacts in place with a bare /compact ----
 
-test("K2b agy Buddy over the cap: bare /compact (no focus), compacted -> no restart, same id", async () => {
+test("K2b agy Buddy over the cap: bare /compact (no focus), compacted -> no restart, same id", async (t) => {
   const { r, restarts, watch, laneLog } = setup("ok");
   r.agents.set("rn-ab", buddy("rn-ab", "antigravity-cli"));
   const w = watch();
-  r.usage("rn-ab", 160_000);
-  await tick(250);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-ab", 160_000));
   assert.deepEqual(compacts(r).map((s) => s.text), ["/compact"]);
   assert.equal(restarts.length, 0);
   assert.match(laneLog(), /compact-step buddy agent=rn-ab outcome=ok before=160000 after=40000/);
-  w.stop();
 });
 
-test("K2b agy Buddy: second crossing without a drop under the re-arm line -> no immediate 2nd /compact, no restart below 250k", async () => {
+test("K2b agy Buddy: second crossing without a drop under the re-arm line -> no immediate 2nd /compact, no restart below 250k", async (t) => {
   const { r, restarts, watch } = setup("ok");
   r.agents.set("rn-ab", buddy("rn-ab", "agy")); // alias spelling
   const w = watch();
-  r.usage("rn-ab", 151_000);
-  await tick(250);
-  r.usage("rn-ab", 140_000);
-  await tick(50);
-  r.usage("rn-ab", 152_000);
-  await tick(150);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-ab", 151_000));
+  await w.evaluate(r.setUsage("rn-ab", 140_000));
+  await w.evaluate(r.setUsage("rn-ab", 152_000));
   assert.equal(compacts(r).length, 1);
   assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
-  w.stop();
 });
 
-test("K2b agy Buddy still over after /compact (meter not lowered) -> does NOT restart below 250k", async () => {
+test("K2b agy Buddy still over after /compact (meter not lowered) -> does NOT restart below 250k", async (t) => {
   const { r, restarts, watch } = setup("over");
   r.agents.set("rn-ab", buddy("rn-ab", "antigravity-cli"));
   const w = watch();
-  r.usage("rn-ab", 160_000);
-  await tick(300);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-ab", 160_000));
   assert.equal(compacts(r).length, 1);
   assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
-  w.stop();
 });
 
-test("K2b agy Buddy busy (runner says running): no /compact, no restart, compacted at the next idle", async () => {
-  const { r, restarts, watch } = setup("ok");
+test("K2b agy Buddy busy (runner says running): no /compact, no restart, compacted at the next idle", async (t) => {
+  const { r, compactor, restarts, watch } = setup("ok");
   r.agents.set("rn-ab", buddy("rn-ab", "antigravity-cli"));
   const realFetch = r.fetchAgent;
   let busy = true;
   r.fetchAgent = async (id) => ({ agent: { ...(await realFetch(id)).agent, ...(busy && id === "rn-ab" ? { status: "running" } : {}) } });
   const w = watch();
-  r.usage("rn-ab", 160_000); // snapshot idle, runner running (C1)
-  await tick(150);
+  t.after(() => w.stop());
+  const run = t.mock.method(compactor, "run");
+  await w.evaluate(r.setUsage("rn-ab", 160_000)); // snapshot idle, runner running (C1)
   assert.equal(compacts(r).length, 0);
   assert.equal(restarts.length, 0);
   busy = false;
   r.emit({ kind: "turn_ended", agentId: "rn-ab", agent: { ...r.agents.get("rn-ab") } });
-  await tick(250);
+  assert.equal(run.mock.callCount(), 2);
+  assert.equal((await run.mock.calls[1].result).outcome, "ok");
+  await flushEvents(); // Let the watcher finish handling the compactor result.
   assert.equal(compacts(r).length, 1);
   assert.equal(restarts.length, 0);
-  w.stop();
 });
 
 test("K2b agy lead past the soft flag: bare /compact, compacted -> no nudge, no handoff", async () => {
@@ -231,52 +228,46 @@ test("K2b agy lead past the hard cap: forced handoff at once, no compaction firs
   assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
 });
 
-test("second crossing without a drop under the re-arm line: no immediate second compaction, no restart below 250k", async () => {
+test("second crossing without a drop under the re-arm line: no immediate second compaction, no restart below 250k", async (t) => {
   const { r, restarts, watch } = setup("ok");
   r.agents.set("rn-b", buddy("rn-b"));
   const w = watch();
-  r.usage("rn-b", 151_000);
-  await tick(250);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-b", 151_000));
   assert.equal(restarts.length, 0);
-  r.usage("rn-b", 140_000); // K2c: above 90% of the cap (135k) -> not re-armed
-  await tick(50);
-  r.usage("rn-b", 152_000); // grew back over the cap
-  await tick(150);
+  await w.evaluate(r.setUsage("rn-b", 140_000)); // K2c: above 90% of the cap (135k) -> not re-armed
+  await w.evaluate(r.setUsage("rn-b", 152_000)); // grew back over the cap
   assert.equal(compacts(r).length, 1);
   assert.equal(restarts.length, 0, "r5 H3: never restart below 250k");
-  w.stop();
   // a restarted server (empty memory) still honours the label
   const c2 = createCompactor({ runner: r });
   assert.equal((await c2.run(r.agents.get("rn-b"), { focus: "x", cap: 1 })).reason, "already-compacted");
 });
 
-test("buddy mid-turn is not compacted; it waits for idle", async () => {
+test("buddy mid-turn is not compacted; it waits for idle", async (t) => {
   const { r, restarts, watch } = setup("ok");
   r.agents.set("rn-b", { ...buddy("rn-b"), status: "running" });
   const w = watch();
-  r.usage("rn-b", 160_000);
-  await tick(100);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-b", 160_000));
   assert.equal(compacts(r).length, 0);
   assert.equal(restarts.length, 0);
   r.agents.get("rn-b").status = "idle";
-  r.usage("rn-b", 160_001);
-  await tick(250);
+  await w.evaluate(r.setUsage("rn-b", 160_001));
   assert.equal(compacts(r).length, 1);
   assert.equal(restarts.length, 0);
-  w.stop();
 });
 
-test("buddy that jumped past 150k: compacts immediately without sending a warning nudge", async () => {
+test("buddy that jumped past 150k: compacts immediately without sending a warning nudge", async (t) => {
   const { r, restarts, watch } = setup("ok");
   const b = buddy("rn-b");
   r.agents.set("rn-b", b);
   const w = watch();
-  r.usage("rn-b", 160_000);
-  await tick(250);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-b", 160_000));
   assert.equal(compacts(r).length, 1);
   assert.equal(restarts.length, 0);
   assert.ok(!r.sent.some((s) => s.text.includes("warn threshold")), "no 80k warning nudge");
-  w.stop();
 });
 
 test("lead: compacted under the soft flag -> no nudge, no handoff, same id", async () => {
@@ -729,22 +720,22 @@ test("K2a: RunnerBackend.sendAgentPrompt returns the runner's { ok, queued, ahea
   assert.equal(calls[0][1], "/agents/rn-q/input");
 });
 
-test("K2a fix: a Buddy busy skip defers (no restart) and its turn_ended alone re-evaluates and compacts", async () => {
+test("K2a fix: a Buddy busy skip defers (no restart) and its turn_ended alone re-evaluates and compacts", async (t) => {
   const { r, restarts } = setup("ok");
   const outcomes = [{ outcome: "skipped", reason: "busy" }, { outcome: "ok", after: 40_000 }];
-  const calls = [];
-  const compactor = { tried: new Set(), run: async (agent, opts) => { calls.push(opts); return outcomes.shift(); } };
+  const run = t.mock.fn(async () => outcomes.shift());
+  const compactor = { tried: new Set(), run };
   r.agents.set("rn-bb", buddy("rn-bb"));
   const w = startTokenWatcher({ runner: r, rootDir: process.env.VIBESQUAD_ROOT, baseHome: process.env.VIBESQUAD_HOME, compactor, restartBuddy: async (b) => { restarts.push(b); } });
-  r.usage("rn-bb", 151_000);
-  await tick(60);
-  assert.equal(calls.length, 1);
+  t.after(() => w.stop());
+  await w.evaluate(r.setUsage("rn-bb", 151_000));
+  assert.equal(run.mock.callCount(), 1);
   assert.equal(restarts.length, 0);
   r.emit({ kind: "turn_ended", agentId: "rn-bb", agent: { ...r.agents.get("rn-bb") } }); // no idle upsert follows
-  await tick(60);
-  assert.equal(calls.length, 2);
+  assert.equal(run.mock.callCount(), 2);
+  assert.equal((await run.mock.calls[1].result).outcome, "ok");
+  await flushEvents();
   assert.equal(restarts.length, 0);
-  w.stop();
 });
 
 
