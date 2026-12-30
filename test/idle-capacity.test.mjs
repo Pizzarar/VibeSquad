@@ -150,6 +150,27 @@ test("an unassigned card must pass the hub's direction gate", async () => {
   assert.deepEqual(capacityMessages(s), []);
 });
 
+for (const hasFallback of [true, false]) {
+  test(`a gated Squad card is skipped ${hasFallback ? "in favor of the next eligible card" : "without sending a nudge"}`, async () => {
+    const s = capacitySetup();
+    const gated = { ...card("idea-20", "_unassigned", "Gated Squad card"), promiseRef: "invalid" };
+    const fallback = card("idea-21", "_unassigned", "Eligible Squad card");
+    s.cards(hasFallback ? [gated, fallback] : [gated]);
+
+    await s.tick();
+    await s.tick(IDLE_KICK_MIN);
+
+    const messages = capacityMessages(s);
+    if (hasFallback) {
+      assert.equal(messages.length, 1);
+      assert.match(messages[0].text, /Squad inbox: idea-21 Eligible Squad card/);
+      assert.doesNotMatch(messages[0].text, /idea-20/);
+    } else {
+      assert.deepEqual(messages, []);
+    }
+  });
+}
+
 test("the Squad throttle holds even for changed items and survives a restart", async () => {
   const s = capacitySetup();
   await s.tick();
