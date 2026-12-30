@@ -4113,13 +4113,17 @@ export function classifyWakeSendError(err: unknown): "refused" | "ambiguous" {
   const code = String(e?.code ?? e?.cause?.code ?? "");
   const name = String(e?.name ?? "");
   const msg = String(e?.message ?? err ?? "");
+  const connectFailed =
+    code === "ECONNREFUSED" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENETUNREACH" ||
+    code === "ENOTFOUND" ||
+    code === "EAI_AGAIN" ||
+    code === "EADDRNOTAVAIL";
 
   if (
     e?.timedOut === true ||
     status === 408 ||
-    status === 500 ||
-    status === 502 ||
-    status === 504 ||
     name === "AbortError" ||
     name === "TimeoutError" ||
     code === "ETIMEDOUT" ||
@@ -4134,16 +4138,15 @@ export function classifyWakeSendError(err: unknown): "refused" | "ambiguous" {
     return "ambiguous";
   }
 
+  // RunnerClient wraps both failed connects and uncertain transport failures as 504.
+  if (e?.transport === true) return connectFailed ? "refused" : "ambiguous";
+  if (status === 500 || status === 502 || status === 504) return "ambiguous";
+
   if (
     status === 0 ||
     (status !== undefined && status >= 400 && status < 500) ||
     status === 503 ||
-    code === "ECONNREFUSED" ||
-    code === "EHOSTUNREACH" ||
-    code === "ENETUNREACH" ||
-    code === "ENOTFOUND" ||
-    code === "EAI_AGAIN" ||
-    code === "EADDRNOTAVAIL" ||
+    connectFailed ||
     code === "WORKTREE_CLEANUP_BUSY" ||
     code === "VS_SERVER_DOWN" ||
     code === "WORKER_SUPERSEDED" ||
