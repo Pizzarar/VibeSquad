@@ -3424,9 +3424,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const { flagTokens, autoHandoffTokens, hardCapTokens } = thresholds;
     const pilotLane = !!pilotLaneScope(lead, rootDir);
 
-    // A compaction in flight (explicit compact-step run OR provider-native mid-turn auto-compaction):
-    // Only Claude currently supports mid-turn auto-compaction (--autocompact); other providers are idea-3865.
-    // under the hard cap, always defer. At or over the hard cap, do NOT also spawn a successor while a
+    // A tracked compaction in flight (explicit compact-step or a provider's native compaction event)
+    // always defers handoff under the hard cap. At or over the hard cap, do NOT also spawn a successor while a
     // compaction is actively running; bound that wait by hardCapCompactWaitMs so a hung compaction still
     // falls through to Stage 4 (hard-300) and hands off.
     const activeCompact = compactInFlight.has(lead.id) || autoCompactInFlight.has(lead.id);

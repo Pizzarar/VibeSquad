@@ -74,6 +74,48 @@ test('every profile provider has a registered adapter (aliases included)', () =>
   assert.deepEqual(Object.keys(ACP_PROVIDERS).sort(), ['antigravity-cli', 'codex', 'grok', 'opencode']);
 });
 
+test('ACP spawn defaults native auto-compaction and respects provider settings', async (t) => {
+  const compactKey = 'model_auto_compact_token_limit';
+  const agyKey = 'AGY_CLI_AUTO_COMPACT_OVERRIDE';
+  for (const [label, provider, overrides, files, expected] of [
+    ['Antigravity default', 'agy', {}, {}, '220000'],
+    ['Antigravity environment override', 'antigravity-cli', { [agyKey]: '75%' }, {}, '75%'],
+    ['Codex merges the default into bridge config', 'codex', { CODEX_CONFIG: '{"model":"configured"}' }, {}, { model: 'configured', [compactKey]: 220_000 }],
+    ['Codex bridge override', 'codex', { CODEX_CONFIG: JSON.stringify({ [compactKey]: 180_000 }) }, {}, { [compactKey]: 180_000 }],
+    ['Codex home config override', 'codex', {}, { 'home/config.toml': `"${compactKey}" = 180000\n` }, {}],
+    ['Codex ancestor project override', 'codex', {}, { 'project/.codex/config.toml': `${compactKey} = 180000\n` }, {}],
+    ['OpenCode retains its environment', 'opencode', {}, {}, undefined],
+  ]) {
+    await t.test(label, async () => {
+      const root = tmp();
+      const cwd = path.join(root, 'project', 'nested');
+      mkdirSync(cwd, { recursive: true });
+      for (const [relative, content] of Object.entries(files)) {
+        const file = path.join(root, relative);
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(file, content);
+      }
+      const spawnImpl = fakeSpawn((m, child) => {
+        if (m.method === 'initialize') {
+          child.stdin.once('end', () => child.emit('exit', 0, null));
+          child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+        }
+        if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+      });
+      const env = { CODEX_HOME: path.join(root, 'home'), ...overrides };
+      const handle = fakeAdapter(spawnImpl, provider).start({ cwd, env, emit() {}, onExit() {} });
+      try {
+        await handle.ready;
+        const launched = spawnImpl.calls[0].opts.env;
+        assert.deepEqual(provider === 'codex' ? JSON.parse(launched.CODEX_CONFIG ?? '{}') : launched[agyKey], expected);
+        assert.deepEqual(env, { CODEX_HOME: path.join(root, 'home'), ...overrides });
+      } finally {
+        handle.kill();
+      }
+    });
+  }
+});
+
 test('pickModel: exact id, variant suffix (prefers medium), provider/model, unknown', () => {
   const av = ['gemini-4-argon-low', 'gemini-4-argon-medium', 'gemini-4-argon-high', 'deepseek/deepseek-flash'].map((modelId) => ({ modelId }));
   assert.equal(pickModel('gemini-4-argon-high', av), 'gemini-4-argon-high');
@@ -435,7 +477,7 @@ for (const method of ['session/resume', 'session/load']) {
     const model = 'gpt-6.2-sol';
     const effort = 'high';
     const sessionId = 'saved-codex-thread';
-    const inheritedConfig = { model: 'gpt-6.3-astra', model_reasoning_effort: 'low', features: { example: true } };
+    const inheritedConfig = { model: 'gpt-6.3-astra', model_reasoning_effort: 'low', model_auto_compact_token_limit: 190_000, features: { example: true } };
     const originalConfig = process.env.CODEX_CONFIG;
     process.env.CODEX_CONFIG = JSON.stringify(inheritedConfig);
     t.after(() => {
