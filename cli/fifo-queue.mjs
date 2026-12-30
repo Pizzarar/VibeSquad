@@ -142,11 +142,14 @@ export function appendQueue(paths, rec) {
 /**
  * Fold the queue file. `known` holds every id still joined (not done). `live` is the FIFO line of waiters whose pid is
  * alive and whose last beat is fresh; dead or silent waiters are skipped so they never block the ones behind them.
+ * Opt-in `includeJoined: true` also returns `joined`, a snapshot of all remaining joined records (including dead or
+ * heartbeat-expired entries) in FIFO order, without changing default shape or admission/stale behavior.
+ * Optional `read` lets bounded/no-follow diagnostic readers supply already-read queue text to this exact fold.
  */
-export function readQueue(paths, { alive = pidAlive, now = Date.now(), beatStaleMs = QUEUE_BEAT_STALE_MS } = {}) {
+export function readQueue(paths, { alive = pidAlive, now = Date.now(), beatStaleMs = QUEUE_BEAT_STALE_MS, includeJoined = false, read } = {}) {
   let text = "";
   try {
-    text = readFileSync(paths.queue, "utf8");
+    text = read ? read(paths.queue) : readFileSync(paths.queue, "utf8");
   } catch {}
   const joined = new Map();
   for (const line of text.split("\n")) {
@@ -163,5 +166,8 @@ export function readQueue(paths, { alive = pidAlive, now = Date.now(), beatStale
     else if (rec.op === "done") joined.delete(rec.id);
   }
   const live = [...joined.values()].filter((e) => alive(e.pid) && now - (Number(e.beat) || 0) < beatStaleMs);
+  if (includeJoined) {
+    return { known: new Set(joined.keys()), live, joined: [...joined.values()].map((e) => ({ ...e })) };
+  }
   return { known: new Set(joined.keys()), live };
 }
