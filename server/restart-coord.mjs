@@ -476,14 +476,16 @@ export function drainSkippedNote(skipped) {
   return `skipped (no live lead in the lane any more): ${skipped.map((l) => `${l.team}/${l.lane} (named lead ${l.leadId}, held ${l.heldAgents.join(", ")})`).join("; ")}.`;
 }
 
-export function drainGuardMessage({ pending, skipped = [], deferral }, now = Date.now()) {
+export function drainGuardMessage({ pending, skipped = [], deferral }, now = Date.now(), { runnerAbsent = false } = {}) {
   const ago = Math.max(0, Math.round((now - (Date.parse(deferral?.finishedAt ?? deferral?.startedAt ?? "") || now)) / 60000));
   const plain = pending.filter((l) => !l.stillHeld);
   const held = pending.filter((l) => l.stillHeld);
-  const who = plain.map((l) => `${l.lane} lead ${l.leadId}${l.leadTitle ? ` (${l.leadTitle})` : ""}${l.currentLeadIds?.length ? ` (now ${l.currentLeadIds.join(", ")})` : ""} [holds ${l.heldAgents.join(", ")}]`).join("; ");
+  const heldLabel = runnerAbsent ? "held at deferral:" : "holds";
+  const who = plain.map((l) => `${l.lane} lead ${l.leadId}${l.leadTitle ? ` (${l.leadTitle})` : ""}${l.currentLeadIds?.length ? ` (now ${l.currentLeadIds.join(", ")})` : ""} [${heldLabel} ${l.heldAgents.join(", ")}]`).join("; ");
   const skip = drainSkippedNote(skipped);
   return `vs restart: refused: the last restart deferred ${ago} min ago on background work` +
     (plain.length ? `, and these leads have not logged vs log restart-feedback '${DRAINED_TEXT}' yet: ${who}. ` +
+      (runnerAbsent ? "The runner is absent, so current background work could not be verified. " : "") +
       `Ask each to drain and hold background suites (ready-to-send asks: ${deferral?.file ?? "the restart-<ts>.json"} deferred.leads[].ask), wait for every 'drained', then rerun vs restart. ` : ". ") +
     (held.length ? `The runner still holds background work for: ${held.map(stillHeldLine).join("; ")}. ` +
       `A 'drained' log is not enough while the runner holds it: wait for the work to finish, or have it stopped (runner POST /agents/<id>/stop-background kills each shell's whole tree), then rerun vs restart. ` : "") +

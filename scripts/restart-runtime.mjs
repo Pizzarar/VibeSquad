@@ -742,11 +742,11 @@ function readJson(file) { try { return JSON.parse(readFileSync(file, 'utf8')); }
 const looksLikeRuntime = (dir) => !!dir && existsSync(path.join(dir, 'server', 'serve.mjs'));
 
 /** Everything the run needs, from the live system. Pure reads. */
-export async function detect(opts, d = defaultDeps, env = process.env) {
+export async function detect(opts, d = defaultDeps, env = process.env, detectState) {
   const home = opts.home ?? path.join(vsHome(env), 'runner');
   const port = opts.port ?? (Number(env.VIBESQUAD_PORT) || 4180);
   const configDir = opts.configDir ?? desktopConfigDir(env);
-  const runner = await detectRunner(home, d);
+  const runner = await detectRunner(home, d, { detectState });
   const spid = d.listenerPid(port);
   return finishDetect({ opts, d, env, home, port, configDir, runner, spid });
 }
@@ -754,8 +754,8 @@ export async function detect(opts, d = defaultDeps, env = process.env) {
 const isRunnerCmd = (cmd) => /runner[\\/]server\.mjs/.test(cmd ?? '');
 
 /** The runner as discovery files (runner.json + runner.lock) + a live probe describe it right now (re-run before acting on it). */
-export async function detectRunner(home, d = defaultDeps, { healthTimeouts = HEALTH_TIMEOUTS_MS } = {}) {
-  const detectFn = (await resolveCoord(d, ['detectRunnerState'])).detectRunnerState.detectRunnerState;
+export async function detectRunner(home, d = defaultDeps, { healthTimeouts = HEALTH_TIMEOUTS_MS, detectState } = {}) {
+  const detectFn = detectState ?? (await resolveCoord(d, ['detectRunnerState'])).detectRunnerState.detectRunnerState;
   let bootMaxMs;
   try {
     const lockLib = await d.lock();
@@ -771,10 +771,11 @@ export async function detectRunner(home, d = defaultDeps, { healthTimeouts = HEA
 }
 
 const COORD_FILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'server', 'restart-coord.mjs');
-/** idea-3893: the refusal when server/restart-coord.mjs does not load (the drain guard cannot run without it). */
-export function coordLoadRefusal(e) {
+/** idea-3893: the refusal when server/restart-coord.mjs does not load or lacks a required export. */
+export function coordLoadRefusal(e, { needDrainGuard = true } = {}) {
   const err = String(e?.message ?? e ?? 'unknown error').split(/\r?\n/)[0].slice(0, 200);
-  return `vs restart: refused: restart-coord failed to load (${err}); the drain guard cannot run, so nothing was stopped. ` +
+  const blocked = needDrainGuard ? 'the drain guard' : 'runner detection';
+  return `vs restart: refused: restart-coord failed to load (${err}); ${blocked} cannot run, so nothing was stopped. ` +
     `Repair ${COORD_FILE} (check it with node --check, or re-sync the runtime by running npm run sync-runtime from the VibeSquad source checkout), then rerun vs restart; no timer retries. ` +
     `--kill-background is owner-only (the owner's per-run OK) and does not repair this; agents must not use it.`;
 }
@@ -814,10 +815,10 @@ export function needsDrainGuard(opts) {
 /**
  * idea-3893: load restart-coord (via resolveCoord) and check the exports this run needs, before detection, so a syntax
  * error or a missing export (detectRunnerState always; drainGuard for a full restart without --kill-background, see needsDrainGuard) goes through the coord-load
- * refusal in both --dry-run and normal mode. Throws the load error, or `no <name> export`; returns nothing.
+ * refusal in both --dry-run and normal mode. Returns the validated modules for each export.
  */
 export async function checkCoord(d, { needDrainGuard = true } = {}) {
-  await resolveCoord(d, ['detectRunnerState', ...(needDrainGuard ? ['drainGuard'] : [])]);
+  return resolveCoord(d, ['detectRunnerState', ...(needDrainGuard ? ['drainGuard'] : [])]);
 }
 
 // idea-344 (2be31012 restart): with loop lag at lagMax 1981ms a single 3s /health window missed a live runner, which was
@@ -1196,6 +1197,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
   const outDir = opts.outDir ?? vsHome(env);
   const confHome = opts.vsHome ?? outDir;
   const configDir = opts.configDir ?? desktopConfigDir(env);
+  const needDrainGuard = needsDrainGuard(opts);
   const result = {
     startedAt: new Date(d.now()).toISOString(),
     dryRun: !!opts.dryRun,
@@ -1222,14 +1224,15 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
 
   if (opts.dryRun) {
     // idea-3893: a restart-coord that does not load (or lacks an export) refuses here, as the normal run does.
-    try { await checkCoord(d, { needDrainGuard: needsDrainGuard(opts) }); } catch (e) {
-      const msg = coordLoadRefusal(e);
+    let coord;
+    try { coord = await checkCoord(d, { needDrainGuard }); } catch (e) {
+      const msg = coordLoadRefusal(e, { needDrainGuard });
       step('refused: restart-coord failed to load', { error: String(e?.message ?? e) });
       result.errors.push(msg);
       log(msg);
       return result;
     }
-    const det = await detect(opts, d, env);
+    const det = await detect(opts, d, env, coord.detectRunnerState.detectRunnerState);
     let agents = [];
     if (det.runner.health) { try { agents = agentList((await runnerCall(det, d, 'GET', '/agents?full=1')).body); } catch { /* listed below as unknown */ } }
     let runningConferences = [];
@@ -1413,7 +1416,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     }
   };
   const refuseCoord = (e) => {
-    const msg = coordLoadRefusal(e);
+    const msg = coordLoadRefusal(e, { needDrainGuard });
     step('refused: restart-coord failed to load', { error: String(e?.message ?? e) });
     result.errors.push(msg);
     // idea-3893: save before the ack so a request loop reading on the ack finds the full message; finally rewrites the same file.
@@ -1426,9 +1429,10 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     progress('starting');
     // idea-3893: detection and the drain guard need restart-coord; one that does not load (or lacks detectRunnerState /
     // drainGuard) refuses here, before anything is touched, so detection never fails with "detectFn is not a function".
-    try { await checkCoord(d, { needDrainGuard: needsDrainGuard(opts) }); } catch (e) { refuseCoord(e); }
+    let coord;
+    try { coord = await checkCoord(d, { needDrainGuard }); } catch (e) { refuseCoord(e); }
     // Detection happens under the lock: a concurrent run can no longer change what we read.
-    det = await detect(opts, d, env);
+    det = await detect(opts, d, env, coord.detectRunnerState.detectRunnerState);
     result.oldHash = det.runner.health?.hash ?? null;
     const stampDir = (det.systemd?.use && det.systemd.workingDirectory) ? det.systemd.workingDirectory : det.serverLaunch?.cwd;
     for (const w of det.systemd?.warnings ?? []) warn(w); // forge-host R1: show failed, KillMode, WorkingDirectory, EnvironmentFiles
@@ -1950,7 +1954,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
           ...(opts.teams ? { teams: opts.teams } : {}),
         });
         if (g.pending.length) {
-          const msg = guardCoord.drainGuardMessage(g, d.now());
+          const msg = guardCoord.drainGuardMessage(g, d.now(), { runnerAbsent: det.runner.state === 'absent' });
           result.drainGuardRefused = { pending: g.pending, skipped: g.skipped, cleared: g.cleared, since: g.since ?? null };
           step('refused: drain guard', { pending: g.pending.map((l) => l.leadId), skipped: g.skipped.map((l) => l.leadId) });
           result.errors.push(msg);
