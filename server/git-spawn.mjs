@@ -13,7 +13,6 @@
 // idea-572: the same worker also runs non-git children via execOffLoop (providers-catalog merged-units git log, restart-request
 // `vs send`/`vs log` calls: loop-lag 11-22 08:23-09:38Z, 34 + 15 stalls on their CreateProcess).
 import { Worker } from "node:worker_threads";
-import path from "node:path";
 
 const WORKER_SRC = `const { parentPort } = require('node:worker_threads');
 const { execFile } = require('node:child_process');
@@ -88,9 +87,9 @@ function getWorker(lane = "short") {
   return w;
 }
 
-/** Same resolved-cwd + argv + timeout => one in-flight child. */
+/** Match the cwd passed to Git verbatim. Case folding can merge distinct directories. */
 function keyFor(cwd, args, timeoutMs, maxBuffer) {
-  return `${path.resolve(cwd).toLowerCase()}\u0000${(args ?? []).join("\u0000")}\u0000${timeoutMs ?? 5000}\u0000${maxBuffer ?? ""}`;
+  return `${cwd}\u0000${(args ?? []).join("\u0000")}\u0000${timeoutMs ?? 5000}\u0000${maxBuffer ?? ""}`;
 }
 
 const INFLIGHT = new Map();
