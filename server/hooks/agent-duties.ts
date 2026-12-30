@@ -774,8 +774,7 @@ export function leadFallbackPack(thresholds?: LeadThresholds): string {
     "- " + PARALLEL_DISPATCH_GUIDANCE,
     "- " + REVIEW_REPAIR_GUIDANCE,
     "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Lean on something free and reversible: do it, don't ask.",
-    "- Multi-item waits (workers, reviewers, suite, restart): `vs watch add` + end turn (R6; no `vs wait` loops or heartbeats). Single short wait: `vs wait <id> --timeout <s>`.",
-    "- Awaiting a land, push or restart is not idle: start the next independent reversible slice (own inbox or TASKS) while it waits.",
+    "- R6 multi-item: `vs watch add`, end turn. Short wait: `vs wait <id> --timeout <s>`. Awaiting land/push/restart? Start your next independent reversible inbox/TASKS slice.",
     "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (e.g. untracked files, junction gaps, flaky tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`), never only in Gotchas or owner replies.",
   ].join("\n");
 }
