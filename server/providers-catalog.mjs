@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
 import { clipRedacted, formatStderrTail, redactStderr } from "../runner/provider-errors.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, GROK_SUB_POOL, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily, registryRow } from "./provider-registry.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, GROK_SUB_POOL, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, providerOfRouteName, usageWorkflowDirectProvider, usageWorkflowFamily, registryRow } from "./provider-registry.mjs";
 import { listPriceFor } from "../runner/adapters/list-prices.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { cachedModelLists, modelProbeCache } from "./model-advertisements.mjs";
@@ -54,6 +54,7 @@ import { DONE_TEXT } from "./restart-coord.mjs";
 
 const PROBE_TTL_MS = 10 * 60_000;
 const PROBE_TIMEOUT_MS = 4000;
+const CODEX_PROVIDER = providerOfRouteName("openai");
 
 // B1: providers, their CLIs, listed models and modes are data in server/provider-registry.mjs (re-exported here: the
 // catalog is the registry's public face; the leaf module exists so provider-failover/review-writer avoid an import cycle).
@@ -643,6 +644,11 @@ function foldEvent(st, ev) {
   } else if (ev.type === "unarchive") {
     if (st.pendingStopCause === "archive") st.pendingStopCause = undefined;
   } else if (ev.type === "exit" || ev.type === "error") {
+    if (st.provider === CODEX_PROVIDER) {
+      st.turnReviewVerdicts = undefined;
+      st.reviewCitations = undefined;
+      st.curLine = "";
+    }
     if (ev.type === "error" && ev.code === "REVIEW_TIMEOUT") st.pendingStopCause = "review-timeout";
     else if (ev.type === "error" && (ev.code === "ATTESTED_MODEL_MISMATCH" || ev.code === "ATTESTED_MODEL_UNVERIFIED")) st.pendingStopCause = "attested-mismatch";
     let exitStopCause = "";
@@ -786,11 +792,19 @@ function foldEvent(st, ev) {
       st.pendingMeter = { id: ev.meterId, bucket, key };
     }
   } else if (ev.type === "turn_done" || ev.type === "meter_interrupted") {
-    if (st.curLine && st.curLine.trim()) {
+    const publishReview = st.provider !== CODEX_PROVIDER || (ev.type === "turn_done" && ev.stopReason !== "cancelled");
+    if (publishReview && st.curLine && st.curLine.trim()) {
       noteVerdictLine(st, st.curLine.trim(), t); // usa-60: a final verdict line often has no trailing newline
       if (classifyJobKind(st) === "reviewer") noteReviewCitations(st, st.curLine);
     }
-    const citedVerdict = st.turnReviewVerdicts?.size === 1 ? st.turnReviewVerdicts.values().next().value : null;
+    const turnVerdicts = publishReview ? st.turnReviewVerdicts : undefined;
+    if (st.provider === CODEX_PROVIDER && turnVerdicts?.size) {
+      const list = (st.verdictLines ??= []);
+      for (const verdict of turnVerdicts) {
+        if (!list.includes(verdict) && list.length < MAX_VERDICT_LINES) list.push(verdict);
+      }
+    }
+    const citedVerdict = turnVerdicts?.size === 1 ? turnVerdicts.values().next().value : null;
     if (citedVerdict?.verdict === "FAIL" && st.reviewCitations?.size) citedVerdict.files ??= [...st.reviewCitations];
     st.reviewCitations = undefined;
     st.turnReviewVerdicts = undefined;
@@ -1010,7 +1024,7 @@ function classifyJobKind(st) {
   return role === "worker" ? "implementer" : "scout";
 }
 
-/** usa-60: remember every whole-line `PASS|FAIL H/M/L <hash>` verdict a run wrote (runner-record source of per-unit review
+/** usa-60: recognize whole-line `PASS|FAIL H/M/L <hash>` verdicts (runner-record source of per-unit review
  * outcomes, same line grammar as idea-883 / verdict.mjs). Only lines naming a hex sha are kept (docs targets never match a
  * commit); one entry per (verdict, hash), capped. Whether the run IS a reviewer is decided later (agentV2), not here. */
 const MAX_VERDICT_LINES = 60;
@@ -1019,14 +1033,22 @@ function noteVerdictLine(st, line, ts) {
   const v = parseVerdictLine(line);
   if (!v || isDocsTarget(v.hash) || !/^[0-9a-f]{7,40}$/i.test(v.hash)) return;
   const list = (st.verdictLines ??= []);
+  const turn = (st.turnReviewVerdicts ??= new Set());
   const hash = v.hash.toLowerCase();
-  let entry = list.find((x) => x.hash === hash && x.verdict === v.verdict);
-  if (!entry) {
-    if (list.length >= MAX_VERDICT_LINES) return;
-    entry = { verdict: v.verdict, hash, ts: ts ?? null };
-    list.push(entry);
+  const matches = (x) => x.hash === hash && x.verdict === v.verdict;
+  let entry = list.find(matches);
+  if (!entry && st.provider === CODEX_PROVIDER) {
+    for (const candidate of turn) {
+      if (matches(candidate)) { entry = candidate; break; }
+    }
   }
-  (st.turnReviewVerdicts ??= new Set()).add(entry);
+  if (!entry) {
+    if (list.length >= MAX_VERDICT_LINES || turn.size >= MAX_VERDICT_LINES) return;
+    entry = { verdict: v.verdict, hash, ts: ts ?? null };
+    // Codex can stream a verdict-shaped line before the prompt returns a runtime error.
+    if (st.provider !== CODEX_PROVIDER) list.push(entry);
+  }
+  turn.add(entry);
 }
 
 // Accept path:line references and explicit code-span paths. Save paths only, scoped to a single review turn.

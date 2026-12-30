@@ -5634,6 +5634,32 @@ test('idea-1884: a handed-off card blocks a refile for 14 days only', async () =
   assert.equal((await run1884(home, { opus: [HAIKU_1844], day: 15 })).sentCardIds.length, 1, 'the day-13 repeat did not restart the window');
 });
 
+test('Codex runtime failures show as errors without scoring partial review verdicts', () => {
+  const home = tmp();
+  const ts = Date.parse('2026-12-20T12:00:00Z');
+  const verdict = 'VERDICT: FAIL 1/0/0 abcdef0123456789abcdef0123456789abcdef01';
+  for (const [id, terminal] of [
+    ['rn-rpc', { type: 'error', message: 'Internal error: Codex turn failed.' }],
+    ['rn-exit', { type: 'exit', code: 1 }],
+    ['rn-review', { type: 'turn_done', stopReason: 'end_turn' }],
+  ]) {
+    writeAgent(home, id, [
+      { ts, type: 'created', provider: 'codex', model: 'gpt-6.2-sol', meta: { role: 'worker', profile: 'Review' } },
+      { ts: ts + 1, type: 'input', text: 'Review the diff' },
+      { ts: ts + 2, type: 'status', status: 'running' },
+      { ts: ts + 3, type: 'output', text: verdict + '\n' },
+      { ts: ts + 4, ...terminal },
+    ]);
+  }
+  const usage = getUsage({ home, since: '2026-12-20', until: '2026-12-20' });
+  const row = usage.byProfile.find(p => p.model === 'gpt-6.2-sol');
+  assert.deepEqual([row.failsConfirmed, row.failsFalse, row.failsUnknown], [0, 0, 1]);
+  assert.deepEqual(Object.fromEntries(usage.recentErrors.map(e => [e.agentId, e.message])), {
+    'rn-rpc': 'Internal error: Codex turn failed.',
+    'rn-exit': 'exit code 1',
+  });
+});
+
 // B5 7a: codex is "installed" when the codex-acp command resolves, never because a bare `codex` exists.
 test('probe: codex available iff codex-acp resolves (bare codex alone is not enough)', async () => {
   const run = async (present) => {

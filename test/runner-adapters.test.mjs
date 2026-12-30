@@ -1912,6 +1912,39 @@ test('stderr tail reaches the agent error event on an RPC error without data', a
   assert.ok(!err.message.includes('sk-secret'));
 });
 
+test('Codex RPC turn failure ends before an already queued prompt completes', async () => {
+  let firstPrompt;
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+    if (m.method === 'session/prompt') {
+      if (firstPrompt === undefined) firstPrompt = m.id;
+      else child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    }
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
+  try {
+    const id = runner.create({ provider: 'codex', cwd: '.', prompt: 'First prompt' });
+    await tick();
+    assert.ok(firstPrompt);
+    runner.send(id, 'Follow-up');
+    await tick();
+    spawnImpl.last.push({ jsonrpc: '2.0', id: firstPrompt, error: {
+      code: -32603, message: 'Internal error', data: { message: 'Codex turn failed.' },
+    } });
+    await tick();
+    const state = { status: 'initializing', errored: false };
+    const outcomes = runner.timeline(id).map(e => reduceTurn(state, e))
+      .filter(e => e?.kind === 'turn_ended').map(e => e.outcome);
+    assert.deepEqual(outcomes, [
+      { kind: 'failed', error: { message: 'Internal error: Codex turn failed.' } },
+      { kind: 'completed' },
+    ]);
+  } finally {
+    runner.shutdown();
+  }
+});
+
 // astra-a0: codex receives the spawn's effort via codex-acp's reasoning_effort (thought_level) configOption, set after the model.
 const effortSpawn = (efforts, current = 'medium') => fakeSpawn((m, child) => {
   if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { agentCapabilities: { sessionCapabilities: { resume: {} } } } });
