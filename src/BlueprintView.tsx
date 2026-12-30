@@ -536,6 +536,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const [openFolders, setOpenFolders] = useState<Set<string>>(() => new Set());
   const folderInitFor = useRef<string | undefined>(undefined);
   const folderMenuRef = useRef<HTMLDivElement>(null);
+  const filtersSummaryRef = useRef<HTMLElement>(null);
   const searchWrapRef = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
@@ -740,6 +741,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       event.preventDefault();
       setToolsOpen(false);
       if (rewire.step !== "off") focusStage();
+      else filtersSummaryRef.current?.focus({ preventScroll: true });
     } else if (rewire.step !== "off") {
       event.preventDefault();
       cancelRewire();
@@ -1408,7 +1410,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       <button type="button" className="mock-t" onClick={() => moveCamera(fitViewport(stage, layout))}>Fit</button>
       <button type="button" className="mock-t" aria-busy={busy} disabled={busy} onClick={refresh}>Rebuild map</button>
       <details className="bp-mock-tools" open={toolsOpen} onToggle={(event) => setToolsOpen(event.currentTarget.open)}>
-        <summary className="mock-t">Filters{health !== "all" ? " (1)" : ""} ▾</summary>
+        <summary className="mock-t" ref={filtersSummaryRef}>Filters{health !== "all" ? " (1)" : ""} ▾</summary>
         <div className="bp-mock-tools-menu" tabIndex={-1} role="group" aria-label="Blueprint filters and tools">
           <div className="bp-tools" role="group" aria-label="Health filters">
             {filters.map((filter) => (
