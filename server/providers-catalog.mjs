@@ -1150,7 +1150,17 @@ function logLinesUnsafe(file, maxBytes) {
       try { e = JSON.parse(line); } catch { continue; }
       if (!e || typeof e !== "object") continue;
       const override = e.type === "decision" ? loggedVerdictOverride(e) : null;
-      c.recs.push({ ts: e.ts, t: tsMs(e.ts), lane: e.lane, type: e.type, text: e.text, team: e.team, squad: e.squad, agent: e.agent, role: e.role, plan: e.plan, pass: e.pass, ...(e.type === "done" && e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}), ...(e.type === "done" && typeof e.text === "string" && /^(UNVERIFIED \([^)]*\): )?NO-VERDICT:/.test(e.text) && Array.isArray(e.refs) ? { refs: e.refs } : {}), ...(override && { loggedVerdictOverride: override }), ...(Array.isArray(e.refs) && e.refs.some((r) => typeof r === "string" && /(^|[\\/])vs-test-tmp([\\/]|$)/.test(r)) ? { testRef: true } : {}) }); // t = tsMs(ts), parsed once; usa-60: the server-attested done.verdict rides along
+      const findingEvidence = e.type === "metric" && e.text === "review-finding-evidence:v1" && readFindingEvidence(e);
+      c.recs.push({
+        ts: e.ts, t: tsMs(e.ts), lane: e.lane, type: e.type, text: e.text, team: e.team, squad: e.squad,
+        agent: e.agent, role: e.role, plan: e.plan, pass: e.pass,
+        ...(e.type === "done" && e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}),
+        ...(e.type === "done" && isReviewTurnId(e.reviewCompletionTurnId) ? { reviewCompletionTurnId: e.reviewCompletionTurnId } : {}),
+        ...(findingEvidence && { findingEvidence }),
+        ...(e.type === "done" && typeof e.text === "string" && /^(UNVERIFIED \([^)]*\): )?NO-VERDICT:/.test(e.text) && Array.isArray(e.refs) ? { refs: e.refs } : {}),
+        ...(override && { loggedVerdictOverride: override }),
+        ...(Array.isArray(e.refs) && e.refs.some((r) => typeof r === "string" && /(^|[\\/])vs-test-tmp([\\/]|$)/.test(r)) ? { testRef: true } : {}),
+      });
     }
     c.offset += lastNl + 1; // a trailing partial line is re-read next time
   }
@@ -2571,7 +2581,7 @@ function firstTryTally(units) {
  * `reviewerRuns` = [{ agentId, verdictLines }] of EVERY Squad's reviewer runs (a squad filter must not hide a verdict). Each entry { verdict, hash, tsMs, reviewer, origin }. A unit takes the entries whose hash is a prefix of one of its branch
  * commits (branchShas), deduped by (reviewer, hash): the attested entry wins over the same reviewer's runner line.
  */
-function buildReviewVerdictIndex(home, reviewerRuns, overrides, canonSquad) {
+function buildReviewVerdictIndex(home, reviewerRuns, exportLog, canonSquad) {
   const byPrefix = new Map();
   const add = (e) => getOrSet(byPrefix, e.hash.slice(0, 7), () => []).push(e);
   const dir = home || vibesquadHome();
@@ -2581,15 +2591,23 @@ function buildReviewVerdictIndex(home, reviewerRuns, overrides, canonSquad) {
       if (existsSync(teams)) for (const t of readdirSync(teams)) {
         const p = join(teams, t, "log.jsonl");
         if (!existsSync(p)) continue;
+        const team = canonSquad(t);
         for (const e of logLines(p)) {
           const override = e.loggedVerdictOverride;
-          if (overrides && override) {
-            getOrSet(overrides, JSON.stringify([canonSquad(t), override.tip.slice(0, 8)]), () => []).push({ ...override, at: e.t });
+          if (exportLog && override) {
+            getOrSet(exportLog.overrides, JSON.stringify([team, override.tip.slice(0, 8)]), () => []).push({ ...override, at: e.t });
           }
+          const sameTeam = e.team === undefined || canonSquad(e.team) === team;
+          if (exportLog && e.findingEvidence && sameTeam) indexFindingEvidence(exportLog.findings, team, e);
           if (e.type !== "done" || !e.verdict) continue;
           const v = entryVerdict({ type: "done", verdict: e.verdict });
-          if (!v || isDocsTarget(v.hash) || !/^[0-9a-f]{7,40}$/.test(v.hash)) continue;
-          add({ verdict: v.verdict, hash: v.hash, tsMs: e.t ?? null, atMs: tsMs(e.ts), reviewer: v.reviewer, branch: v.branch, assignedTip: v.assignedTip, reviewBase: v.reviewBase, reviewTip: v.reviewTip, origin: "attested", team: t }); // usa-128 r2: team-log entries stamp `ts` (ISO), not `t`: tsMs stays as legacy, atMs is the real order key for the tip verdict
+          if (!v || isDocsTarget(v.hash)) continue;
+          const row = { verdict: v.verdict, hash: v.hash, tsMs: e.t ?? null, atMs: tsMs(e.ts), reviewer: v.reviewer,
+            branch: v.branch, assignedTip: v.assignedTip, reviewBase: v.reviewBase, reviewTip: v.reviewTip, origin: "attested", team: t,
+            ...(exportLog && sameTeam && e.agent === v.reviewer && e.reviewCompletionTurnId && { turnId: e.reviewCompletionTurnId }) };
+          if (/^[0-9a-f]{7,40}$/.test(v.hash)) add(row);
+          // SHA-256 observations join the audit chronology without changing the scoring index.
+          else if (exportLog && /^[0-9a-f]{64}$/.test(v.hash)) exportLog.sha256.push(row);
         }
       }
     } catch { /* no team logs */ }
@@ -2650,9 +2668,55 @@ function loggedVerdictOverride(entry) {
   return { tip, landing };
 }
 
+const isReviewTurnId = (id) => typeof id === "string" && /^(?:0|[1-9][0-9]{0,19})$/.test(id);
+const isEvidenceReviewer = (id) => typeof id === "string" && id.length > 0 && id.length <= 128
+  && id === id.trim() && !/[\x00-\x1f\x7f]/.test(id);
+const isFindingId = (id) => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(id);
+const hasOnlyFields = (value, fields) => value && typeof value === "object" && !Array.isArray(value)
+  && Object.keys(value).length === fields.length && fields.every((field) => Object.hasOwn(value, field));
+const findingTurnKey = (team, reviewer, turnId) => JSON.stringify([team, reviewer, turnId]);
+const priorFindingKey = ({ reviewer, turnId, findingId }) => JSON.stringify([reviewer, turnId, findingId]);
+
+function validFindingDisposition(disposition) {
+  if (!hasOnlyFields(disposition, ["prior", "state", "evidence"])) return false;
+  const { prior, state, evidence } = disposition;
+  if (!hasOnlyFields(prior, ["reviewer", "turnId", "findingId"]) || !isEvidenceReviewer(prior.reviewer)
+    || !isReviewTurnId(prior.turnId) || !isFindingId(prior.findingId) || (state !== "fixed" && state !== "false")) return false;
+  if (!hasOnlyFields(evidence, ["kind", "path", "line"]) || evidence.kind !== "reviewed-tip-file-line") return false;
+  const { path, line } = evidence;
+  return typeof path === "string" && path.length <= 240 && !/[\\:\p{Cc}]/u.test(path)
+    && path.split("/").every((part) => part && part !== "." && part !== "..")
+    && Number.isInteger(line) && line >= 1 && line <= 1_000_000;
+}
+
+function readFindingEvidence(entry) {
+  const record = entry.findingEvidence;
+  if (!hasOnlyFields(record, ["v", "reviewer", "turnId", "repoId", "branch", "tip", "findings", "dispositions"])) return null;
+  const { v, reviewer, turnId, repoId, branch, tip, findings, dispositions } = record;
+  if (v !== 1 || reviewer !== entry.agent || !isEvidenceReviewer(reviewer) || !isReviewTurnId(turnId)
+    || typeof entry.lane !== "string" || !entry.lane || typeof repoId !== "string" || !repoId
+    || typeof branch !== "string" || !branch || branch.length > 256
+    || typeof tip !== "string" || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(tip)
+    || !Array.isArray(findings) || findings.length > 32 || !findings.every(isFindingId) || new Set(findings).size !== findings.length
+    || !Array.isArray(dispositions) || dispositions.length > 32 || !dispositions.every(validFindingDisposition)
+    || Buffer.byteLength(JSON.stringify(record)) > 16 * 1024) return null;
+  return record;
+}
+
+function indexFindingEvidence(index, team, { findingEvidence: record }) {
+  const { reviewer, turnId, repoId, branch, tip, findings, dispositions } = record;
+  const key = findingTurnKey(team, reviewer, turnId);
+  // Ignore field and array ordering when comparing replays. A turn with conflicting records is unavailable.
+  const signature = JSON.stringify([repoId, branch, tip, [...findings].sort(), [...new Set(dispositions.map(({ prior, state, evidence }) =>
+    JSON.stringify([priorFindingKey(prior), state, evidence.path, evidence.line])))].sort()]);
+  if (!index.has(key)) index.set(key, { record, signature });
+  else if (index.get(key)?.signature !== signature) index.set(key, null);
+}
+
 /** Export observations independently of scoring. A changed tip needs an exact recorded range
  * from the failed tip. The landing join uses only the bounded merge walk's exact second parent. */
-function* exportReviewVerdictEvidence(index, runs, overrides, units, parentsByRepo, { home, now, since, until, squad, canonSquad }) {
+function* exportReviewVerdictEvidence(index, runs, exportLog, units, parentsByRepo, { home, now, since, until, squad, canonSquad }) {
+  const { overrides, findings, sha256 } = exportLog;
   const repos = readSquadRepos(home, now);
   const byReviewer = new Map(runs.map((run) => [run.agentId, run]));
   const byRun = new Map();
@@ -2662,9 +2726,17 @@ function* exportReviewVerdictEvidence(index, runs, overrides, units, parentsByRe
     if (row.at == null || (duplicate.at != null && duplicate.at < row.at)) row.at = duplicate.at;
     row.conflict ||= duplicate.conflict || !!(row.base && duplicate.base && row.base !== duplicate.base);
     row.base ??= duplicate.base;
+    if (duplicate.turnIds) {
+      row.turnIds ??= new Set();
+      for (const id of duplicate.turnIds) row.turnIds.add(id);
+    }
   }
   let count = 0;
-  for (const entries of index.values()) for (const e of entries) {
+  function* verdictGroups() {
+    yield* index.values();
+    yield sha256;
+  }
+  for (const entries of verdictGroups()) for (const e of entries) {
     if (++count % USAGE_STEP_EVERY === 0) yield;
     if (e.origin !== "attested" || (e.atMs != null && (e.atMs > now() || (until && dayOf(e.atMs) > until)))) continue;
     const run = byReviewer.get(e.reviewer);
@@ -2684,7 +2756,8 @@ function* exportReviewVerdictEvidence(index, runs, overrides, units, parentsByRe
     const records = exact ? group.exact : group.partial;
     const identity = JSON.stringify([branch, exact ?? e.hash, e.verdict]);
     const observation = { reviewer: e.reviewer, team, branch, root, tip: exact, verdict: e.verdict,
-      hash: e.hash, at: e.atMs, base: recordedBase, conflict };
+      hash: e.hash, at: e.atMs, base: recordedBase, conflict,
+      turnIds: e.turnId && team === canonSquad(e.team) ? new Set([e.turnId]) : null };
     const old = records.get(identity);
     if (old) mergeObservation(old, observation);
     else records.set(identity, observation);
@@ -2714,6 +2787,7 @@ function* exportReviewVerdictEvidence(index, runs, overrides, units, parentsByRe
     }
   }
   const successors = new Map();
+  const predecessors = new Map();
   for (const branch of history.values()) {
     if (++count % USAGE_STEP_EVERY === 0) yield;
     branch.sort((a, b) => (a.at ?? -Infinity) - (b.at ?? -Infinity));
@@ -2727,6 +2801,7 @@ function* exportReviewVerdictEvidence(index, runs, overrides, units, parentsByRe
       const unknown = unresolvedRepo.get(JSON.stringify([current.team, current.branch]));
       if (unknown?.some((row) => row.at == null || (row.at >= current.at && row.at <= next.at))) continue;
       successors.set(current, { provenance: "inferred", reviewer: next.reviewer, tip: next.tip, at: new Date(next.at).toISOString() });
+      predecessors.set(next, current);
     }
   }
 
@@ -2756,17 +2831,57 @@ function* exportReviewVerdictEvidence(index, runs, overrides, units, parentsByRe
 
   observations.sort((a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity)
     || a.reviewer.localeCompare(b.reviewer) || a.verdict.localeCompare(b.verdict));
+  const rows = observations.slice(0, MAX_COMMITS);
+  const evidenceByRow = new Map();
+  if (findings.size) {
+    const scopedRoots = new Map();
+    for (const repo of repos) {
+      if (squad && repo.teams.length && !repo.teams.some((team) => canonSquad(team) === squad)) continue;
+      const root = reviewerRepo(repo.root, repos);
+      if (root) getOrSet(scopedRoots, repo.name, () => new Set()).add(normRepoKey(root));
+    }
+    for (const row of rows) {
+      if (row.conflict || !row.root || !row.tip || !row.branch || row.turnIds?.size !== 1) continue;
+      const [turnId] = row.turnIds;
+      const match = findings.get(findingTurnKey(row.team, row.reviewer, turnId))?.record;
+      if (!match || match.branch !== row.branch || match.tip !== row.tip) continue;
+      const root = normRepoKey(row.root);
+      const roots = scopedRoots.get(basename(row.root));
+      if (match.repoId === root && roots?.size === 1 && roots.has(root)) evidenceByRow.set(row, match);
+    }
+  }
   return {
     total: observations.length,
     limit: MAX_COMMITS,
     note: "Null links indicate missing, conflicting, or out-of-scope evidence. Successors infer chronology and exact-tip continuity. Override links infer a match to logged refs and a landing.",
-    rows: observations.slice(0, MAX_COMMITS).map((row) => {
+    rows: rows.map((row) => {
       const repo = row.root ? basename(row.root) : null;
+      const evidence = evidenceByRow.get(row);
       return { reviewer: row.reviewer, squad: row.team, repo, branch: row.branch, tip: row.tip, verdict: row.verdict,
         at: row.at == null ? null : new Date(row.at).toISOString(), provenance: "attested",
-        successor: successors.get(row) ?? null, override: overrideOf(row, repo) };
+        successor: successors.get(row) ?? null, override: overrideOf(row, repo),
+        ...(evidence && { findingEvidence: {
+          v: 1, reviewer: row.reviewer, turnId: evidence.turnId, repo, branch: row.branch, tip: row.tip,
+          findings: evidence.findings, dispositions: reviewFindingDispositions(evidence, evidenceByRow.get(predecessors.get(row))),
+        } }) };
     }),
   };
+}
+
+function reviewFindingDispositions(record, previous) {
+  if (!previous) return [];
+  const matches = new Map();
+  for (const disposition of record.dispositions) {
+    const { prior, state, evidence } = disposition;
+    if (prior.reviewer !== previous.reviewer || prior.turnId !== previous.turnId || !previous.findings.includes(prior.findingId)) continue;
+    const key = prior.findingId;
+    if (!matches.has(key)) matches.set(key, disposition);
+    else {
+      const old = matches.get(key);
+      if (old && (old.state !== state || old.evidence.path !== evidence.path || old.evidence.line !== evidence.line)) matches.set(key, null);
+    }
+  }
+  return [...matches.values()].filter(Boolean);
 }
 
 /** Judge the recorded review sequence, including open branches. An independent same-tip PASS can overturn a FAIL
@@ -6619,10 +6734,10 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const dispatchIndex = buildDispatchBurstIndex(agents);
   yield;
   const reviewerRuns = allAgentSquads.filter((a) => classifyJobKind(a.st) === "reviewer");
-  const loggedOverrides = includeReviewVerdictEvidence ? new Map() : null;
-  const verdictIndex = buildReviewVerdictIndex(home, reviewerRuns, loggedOverrides, canonSquad); // usa-60
-  const reviewVerdictEvidence = loggedOverrides && (yield* exportReviewVerdictEvidence(
-    verdictIndex, reviewerRuns, loggedOverrides, mergedRawAll, mergedRawAll.commitParentsByRepo,
+  const reviewExportLog = includeReviewVerdictEvidence ? { overrides: new Map(), findings: new Map(), sha256: [] } : null;
+  const verdictIndex = buildReviewVerdictIndex(home, reviewerRuns, reviewExportLog, canonSquad); // usa-60
+  const reviewVerdictEvidence = reviewExportLog && (yield* exportReviewVerdictEvidence(
+    verdictIndex, reviewerRuns, reviewExportLog, mergedRawAll, mergedRawAll.commitParentsByRepo,
     { home, now, since, until, squad: squadTarget, canonSquad },
   ));
   /** usa-60: a unit's review outcome (shared by merged.units and the unfiltered autonomy.bySquad rows). */

@@ -995,6 +995,159 @@ test('E2a: Usage JSON exports attested verdicts and only unambiguous inferred li
   }
 });
 
+test('E2b: Usage JSON joins completed Review finding evidence within the direct edge and export scope', async (t) => {
+  const repo = fs.realpathSync(tmp());
+  const foreign = fs.realpathSync(tmp());
+  const sameLabel = path.join(tmp(), path.basename(repo));
+  fs.mkdirSync(sameLabel);
+  for (const cwd of [repo, foreign, sameLabel]) execFileSync('git', ['init', '-qb', 'main'], { cwd });
+  const day = '2026-12-20';
+  const clock = Date.parse(day);
+  const iso = (seconds) => new Date(clock + seconds * 1000).toISOString();
+  const branch = 'unit-finding-evidence';
+  const tip = 'a'.repeat(40);
+  const next = 'b'.repeat(40);
+  const reviewer = 'rn-prior';
+  const successor = 'rn-next';
+  const lane = 'usage-lane';
+  const oldRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_ROOT = repo;
+  t.after(() => { if (oldRoot === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = oldRoot; });
+
+  const done = (id, hash, turnId, at, fields = {}) => ({
+    type: 'done', ts: iso(at), agent: id, lane, text: 'private review text', reviewCompletionTurnId: turnId,
+    verdict: { reviewer: id, branch, assigned_tip: hash, ...(id === successor && { review_base: tip }),
+      line: `${id === reviewer ? 'FAIL 2/0/0' : 'PASS 0/0/0'} ${hash}`, findings: ['private verdict finding'] },
+    ...fields,
+  });
+  const metric = (id, hash, turnId, fields = {}) => ({
+    type: 'metric', ts: iso(id === reviewer ? 9 : 29), text: 'review-finding-evidence:v1', agent: id, lane,
+    findingEvidence: { v: 1, reviewer: id, turnId, repoId: process.platform === 'win32' ? repo.toLowerCase() : repo,
+      branch, tip: hash, findings: [], dispositions: [], ...fields },
+  });
+  const resolveFinding = (findingId, state, line) => ({
+    prior: { reviewer, turnId: '7', findingId }, state, evidence: { kind: 'reviewed-tip-file-line', path: 'server/catalog.mjs', line },
+  });
+  const resolutions = [resolveFinding('F1', 'fixed', 1), resolveFinding('F2', 'false', 1_000_000)];
+  const priorDone = done(reviewer, tip, '7', 10);
+  const nextDone = done(successor, next, '8', 30);
+  const priorMetric = metric(reviewer, tip, '7', { findings: ['F1', 'F2'] });
+  const nextMetric = metric(successor, next, '8', { dispositions: resolutions });
+  const fixture = async ({ prior = [priorMetric, priorDone], later = [nextMetric, nextDone], intervening = [], since = day, until = day,
+    priorTeam = 'usage', priorRepo = repo, priorLog = priorTeam, usageLog = 'usage', extraRepo = false, squad = 'usage',
+  } = {}) => {
+    const home = tmp();
+    fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [
+      { id: 'usage', paths: extraRepo ? [repo, sameLabel] : [repo], lanes: [{ id: lane, code: 'usa' }] },
+      { id: 'foreign', paths: [foreign], lanes: [] },
+    ] }));
+    const agent = (id, team, cwd) => writeAgent(home, id, [
+      { type: 'created', ts: clock, provider: 'codex', model: 'gpt-6.2-sol', cwd, meta: { team, lane, role: 'worker', profile: 'Review' } },
+    ]);
+    agent(reviewer, priorTeam, priorRepo);
+    agent(successor, 'usage', repo);
+    for (const entry of intervening) if (entry.agent !== 'rn-unmapped') agent(entry.agent, 'usage', repo);
+    const logs = new Map([[priorLog, prior]]);
+    logs.set(usageLog, [...(logs.get(usageLog) ?? []), ...intervening, ...later]);
+    for (const [team, entries] of logs) {
+      const dir = path.join(home, 'teams', team);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'log.jsonl'), entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+    }
+    const report = await getUsageExport({ home, since, until, squad, now: () => clock + 3 * 86400_000 });
+    const rows = report.reviewVerdictEvidence.rows;
+    return { rows, limit: report.reviewVerdictEvidence.limit,
+      first: rows.find((row) => row.reviewer === reviewer), last: rows.find((row) => row.reviewer === successor) };
+  };
+
+  await t.test('exact stamped association, unchanged legacy rows, and duplicate replay in both encounter orders', async () => {
+    const unstamped = { ...priorDone, reviewCompletionTurnId: undefined, verdict: {
+      ...priorDone.verdict, assigned_tip: undefined, line: `FAIL 2/0/0 ${tip.slice(0, 8)}`,
+    } };
+    for (const pair of [[unstamped, priorDone], [priorDone, unstamped]]) {
+      const { first, last, rows } = await fixture({ usageLog: 'USAGE', priorLog: 'USAGE', prior: [priorMetric, ...pair],
+        later: [nextMetric, nextDone, metric(successor, next, '8', { dispositions: [...resolutions].reverse() })] });
+      assert.equal(rows.length, 2);
+      assert.deepEqual(first.findingEvidence, { v: 1, reviewer, turnId: '7', repo: path.basename(repo), branch, tip, findings: ['F1', 'F2'], dispositions: [] });
+      assert.deepEqual(last.findingEvidence, { v: 1, reviewer: successor, turnId: '8', repo: path.basename(repo), branch, tip: next, findings: [], dispositions: resolutions });
+      assert.equal(first.successor.reviewer, successor);
+      assert.doesNotMatch(JSON.stringify(rows), /repoId|private review text|private verdict finding/);
+    }
+    const legacy = await fixture({ prior: [unstamped], later: [{ ...nextDone, reviewCompletionTurnId: undefined }] });
+    assert.equal(legacy.rows.length, 2);
+    assert.ok(legacy.rows.every((row) => !Object.hasOwn(row, 'findingEvidence')));
+    const full = 'e'.repeat(64);
+    const sha256 = await fixture({ prior: [done(reviewer, full, '7', 10), metric(reviewer, full, '7', { findings: ['F1'] })] });
+    assert.equal(sha256.first.findingEvidence.tip, full);
+  });
+
+  await t.test('missing, competing, spoofed, and invalid records preserve verdicts without attaching evidence', async () => {
+    for (const prior of [
+      [priorDone],
+      [priorMetric],
+      [priorMetric, { ...priorDone, reviewCompletionTurnId: undefined }],
+      [priorMetric, { ...priorDone, reviewCompletionTurnId: '07' }],
+      [priorMetric, { ...priorDone, agent: 'rn-other' }],
+      [priorMetric, { ...priorDone, verdict: undefined, text: priorDone.verdict.line }],
+      [priorDone, { ...priorMetric, type: 'done' }],
+      [priorDone, { ...priorMetric, text: JSON.stringify(priorMetric.findingEvidence), findingEvidence: undefined }],
+      [priorDone, { ...priorMetric, agent: 'rn-other' }],
+      [priorDone, { ...priorMetric, team: 'foreign' }],
+      [priorDone, metric(reviewer, tip, '7', { branch: 'another-branch' })],
+      [priorDone, metric(reviewer, next, '7')],
+      [priorDone, metric(reviewer, tip, '7', { repoId: foreign })],
+      [priorDone, metric(reviewer, tip, '7', { findings: ['F1', 'F1'] })],
+      [priorDone, metric(reviewer, tip, '7', { findings: Array.from({ length: 33 }, (_, i) => `F${i}`) })],
+      [priorDone, metric(reviewer, tip, '7', { repoId: 'x'.repeat(16 * 1024) })],
+      [priorDone, metric(reviewer, tip, '7', { extra: true })],
+      [priorDone, priorMetric, metric(reviewer, tip, '7', { findings: ['F3'] })],
+      [priorDone, priorMetric, { ...priorDone, ts: iso(11), reviewCompletionTurnId: '9' }, metric(reviewer, tip, '9')],
+    ]) {
+      const { first, last } = await fixture({ prior });
+      assert.equal(first?.findingEvidence, undefined);
+      assert.deepEqual(last.findingEvidence.dispositions, []);
+    }
+    const separateTurn = await fixture({ prior: [priorDone, priorMetric, metric(reviewer, tip, '9', { findings: ['F3'] })] });
+    assert.deepEqual(separateTurn.first.findingEvidence.findings, ['F1', 'F2']);
+    assert.equal((await fixture({ extraRepo: true })).first.findingEvidence, undefined);
+  });
+
+  await t.test('only a visible, direct, unambiguous predecessor can supply the referenced finding', async () => {
+    const earlierDone = { ...priorDone, ts: iso(-10) };
+    for (const options of [
+      { prior: [earlierDone, priorMetric] },
+      { priorTeam: 'foreign', squad: '' },
+      { priorRepo: foreign, prior: [priorDone, metric(reviewer, tip, '7', { repoId: foreign, findings: ['F1', 'F2'] })] },
+      { priorLog: 'foreign' },
+      { intervening: [done('rn-tie', next, '1', 30)] },
+      { intervening: [done('rn-between', 'c'.repeat(40), '1', 20)] },
+      { intervening: [done('rn-unmapped', 'c'.repeat(40), '1', 20)] },
+      { intervening: [done('rn-partial', 'ccccccc', '1', 20)] },
+      { prior: [priorDone, priorMetric, done(reviewer, 'c'.repeat(40), '9', 11)] },
+    ]) assert.deepEqual((await fixture(options)).last.findingEvidence.dispositions, []);
+    const disagreeing = metric(successor, next, '8', { dispositions: [
+      ...resolutions, resolveFinding('F1', 'false', 1), resolutions[1], resolveFinding('unknown', 'fixed', 20),
+      { ...resolutions[0], prior: { ...resolutions[0].prior, turnId: '9' } },
+    ] });
+    assert.deepEqual((await fixture({ later: [nextDone, disagreeing] })).last.findingEvidence.dispositions, [resolutions[1]]);
+    const { limit } = await fixture();
+    const unrelated = Array.from({ length: limit - 1 }, (_, i) => done(`rn-other-${i}`, tip, undefined, 20, {
+      verdict: { reviewer: `rn-other-${i}`, branch: 'unit-unrelated', line: `PASS 0/0/0 ${tip}` },
+    }));
+    const capped = await fixture({ later: [nextMetric, nextDone, ...unrelated] });
+    assert.equal(capped.rows.length, limit);
+    assert.equal(capped.first, undefined);
+    assert.deepEqual(capped.last.findingEvidence.dispositions, []);
+    for (const invalid of [
+      { ...resolutions[0], state: 'waived' },
+      ...['../outside', '/absolute', 'a//b', 'a/./b', 'a\\b', 'a:b', 'a\u0085b'].map((file) => ({
+        ...resolutions[0], evidence: { ...resolutions[0].evidence, path: file },
+      })),
+      { ...resolutions[0], evidence: { ...resolutions[0].evidence, line: 0 } },
+    ]) assert.equal((await fixture({ later: [nextDone, metric(successor, next, '8', { dispositions: [invalid] })] })).last.findingEvidence, undefined);
+  });
+});
+
 test('usage v2: byProfile falls back to the single worker in the lane when cwd does not match', () => {
   const home = tmp();
   clearUsageCache();
