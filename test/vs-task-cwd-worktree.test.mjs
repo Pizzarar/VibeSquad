@@ -13,10 +13,10 @@ const git = (cwd, ...a) => {
   assert.equal(r.status, 0, r.stderr);
 };
 
-function setup({ registryPath, rootIsMain = false, homeRegistry = false }) {
+function setup({ registryPath, rootIsMain = false, homeRegistry = false, installed = false }) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "vs-1056-")));
   const main = join(dir, "projects", "Proj");
-  const specRoot = join(dir, "projects", "Spec");
+  const specRoot = installed ? join(dir, "install", "runtime") : join(dir, "projects", "Spec");
   const wt = join(dir, "wt", "unit-x");
   mkdirSync(main, { recursive: true });
   mkdirSync(specRoot, { recursive: true });
@@ -30,6 +30,7 @@ function setup({ registryPath, rootIsMain = false, homeRegistry = false }) {
   writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "squad", name: "Squad", paths: [rp], lanes: [{ id: "feat-x", name: "Feat X" }] }] }));
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PASEO_(AGENT_|CLI)|VS_)/.test(k))),
     VIBESQUAD_HOME: home, VIBESQUAD_ROOT: rootIsMain ? main : specRoot, PASEO_HOME: join(dir, ".paseo") };
+  if (installed) env.VIBESQUAD_RUNTIME_DIR = specRoot;
   if (homeRegistry) {
     // Simulate an ordinary CLI invocation. A false test detection hides this fake home registry.
     for (const key of ["NODE_TEST_CONTEXT", "NODE_ENV", "VITEST", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_IGNORE_HOME_TEAMS"]) delete env[key];
@@ -43,6 +44,35 @@ function setup({ registryPath, rootIsMain = false, homeRegistry = false }) {
 }
 
 const ids = ["--team", "squad", "--lane", "feat-x"];
+
+for (const [checkout, registryPath] of [
+  ["main", (dir, main) => main],
+  ["wt", () => "Proj"],
+]) {
+  test(`idea-2654: installed task and spec commands use the registered ${checkout} checkout`, (t) => {
+    const { dir, main, specRoot, wt, run } = setup({ registryPath, installed: true });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const root = checkout === "main" ? main : wt;
+    const other = checkout === "main" ? wt : main;
+    const cwd = join(root, "nested");
+    mkdirSync(cwd);
+    const lane = ["--lane", "feat-x"];
+    const set = run(cwd, ["task", "set", "u1", "--status", "done", ...lane]);
+    assert.equal(set.status, 0, set.stderr);
+    const list = run(cwd, ["task", "list", "--json", ...lane]);
+    assert.equal(list.status, 0, list.stderr);
+    assert.equal(JSON.parse(list.stdout).units[0].status, "done");
+    const spec = run(cwd, ["spec", "write", "# Installed", ...lane]);
+    assert.equal(spec.status, 0, spec.stderr);
+    const show = run(cwd, ["spec", "show", ...lane]);
+    assert.equal(show.status, 0, show.stderr);
+    assert.equal(show.stdout, "# Installed\n");
+    const rel = join("docs", "lanes", "feat-x");
+    assert.ok(existsSync(join(root, rel, "TASKS.json")));
+    assert.ok(existsSync(join(root, rel, "SPEC.md")));
+    for (const untouched of [other, specRoot]) assert.ok(!existsSync(join(untouched, rel)));
+  });
+}
 
 test("idea-2618: test paths in task metadata keep the home registry and target the linked worktree", () => {
   const { dir, main, specRoot, wt, run } = setup({ registryPath: (d, m) => m, homeRegistry: true });
@@ -122,6 +152,18 @@ test("registry resolves to a different repo: that repo is written, never the cwd
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("idea-2654: an installed CLI refuses a checkout from a different repo when registry lookup needs cwd", (t) => {
+  const { dir, main, specRoot, wt, run } = setup({ registryPath: () => "Other", installed: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const other = join(dir, "projects", "Other");
+  mkdirSync(other);
+  git(other, "init", "-q");
+  const set = run(wt, ["task", "set", "u1", "--lane", "feat-x"]);
+  assert.equal(set.status, 1, set.stdout);
+  assert.match(set.stderr, /Cannot resolve a Git checkout for lane "feat-x"/);
+  for (const root of [main, specRoot, wt, other]) assert.ok(!existsSync(join(root, "docs")));
 });
 
 for (const rootIsMain of [true, false]) {

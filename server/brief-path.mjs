@@ -25,7 +25,7 @@ const isDir = (p) => {
  * matched against agent cwds, so try each as an absolute path, then as a sibling of this repo's main checkout,
  * then under ~/projects. Lane paths win over team paths. Returns null when nothing exists on disk.
  */
-export function laneWorkingDir(teamId, laneId, rootDir, teams = loadTeams(rootDir)) {
+export function laneWorkingDir(teamId, laneId, rootDir, teams = loadTeams(rootDir), { projectRoot = rootDir, warn = true } = {}) {
   // Lane ids, aliases and names all resolve; the named team's lanes win a tie.
   const hit = (teamId && findLaneInRegistry(laneId, teams.filter((t) => t.id === teamId))) || findLaneInRegistry(laneId, teams);
   const team = hit?.team || teams.find((t) => t.id === teamId);
@@ -35,7 +35,7 @@ export function laneWorkingDir(teamId, laneId, rootDir, teams = loadTeams(rootDi
     .map((p) => String(p ?? "").trim())
     .filter(Boolean);
   for (const p of candidates) {
-    const full = resolveProjectPath(p, rootDir, { warn: true });
+    const full = resolveProjectPath(p, projectRoot, { warn });
     if (full) return full;
   }
   return null;
