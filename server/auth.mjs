@@ -588,8 +588,8 @@ function fsyncDir(dirPath, fsyncFn = fsyncSync) {
   }
 }
 
-function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync, fsyncFn = fsyncSync) {
-  const tmpPath = `${dstPath}.restore-tmp`;
+function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync, fsyncFn = fsyncSync, tmpSuffix = ".restore-tmp") {
+  const tmpPath = `${dstPath}${tmpSuffix}`;
   try {
     copyFileSync(srcPath, tmpPath);
     if (process.platform !== "win32" && dstPath.endsWith(".key")) chmodSync(tmpPath, 0o600);
@@ -606,8 +606,8 @@ function copyFileIntoPlace(srcPath, dstPath, renameFn = renameSync, fsyncFn = fs
   }
 }
 
-function writeMetaAtomic(metaPath, value, renameFn = renameSync, fsyncFn = fsyncSync) {
-  const tmpPath = `${metaPath}.restore-tmp`;
+function writeMetaAtomic(metaPath, value, renameFn = renameSync, fsyncFn = fsyncSync, tmpSuffix = ".restore-tmp") {
+  const tmpPath = `${metaPath}${tmpSuffix}`;
   try {
     writeFileSync(tmpPath, JSON.stringify(value));
     fsyncFile(tmpPath, fsyncFn);
@@ -1026,6 +1026,19 @@ function caPermitsIp(caText, ip) {
 
 function lanCaConstraintsOk(caText, lanIp) {
   if (!caText || !lanIp || !IPV4_RE.test(lanIp)) return false;
+  const bcMatch = /X509v3 Basic Constraints:\s*critical\s*\r?\n\s*([^\r\n]+)/i.exec(caText);
+  if (!bcMatch) return false;
+  const bcLine = bcMatch[1].trim();
+  if (!/\bCA:TRUE\b/i.test(bcLine) || !/\bpathlen:0\b/i.test(bcLine)) return false;
+  const kuMatch = /X509v3 Key Usage:\s*critical\s*\r?\n\s*([^\r\n]+)/i.exec(caText);
+  if (!kuMatch) return false;
+  const kuTokens = kuMatch[1]
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (!kuTokens.includes("certificate sign") || !kuTokens.every((t) => t === "certificate sign" || t === "crl sign")) {
+    return false;
+  }
   if (!/X509v3 Name Constraints:\s*critical/i.test(caText)) return false;
   const parsed = parseCaConstraints(caText);
   if (!parsed) return false;
@@ -1167,6 +1180,180 @@ function writeLanLeafFiles(dir, lanIp, opensslFn = openssl, { caDir = dir } = {}
   ]);
 }
 
+function listLanLeftoverEntries(dir) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if (err?.code === "ENOENT") return { backups: [], stages: [], lanTmps: [] };
+    throw unreadableTlsError(dir, err?.code || "read error");
+  }
+  const backups = [];
+  const stages = [];
+  const lanTmps = [];
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name.startsWith(".lan-backup-")) {
+        let mtimeMs = 0;
+        try {
+          mtimeMs = statSync(full).mtimeMs;
+        } catch (err) {
+          if (err?.code === "ENOENT") continue;
+          throw unreadableTlsError(full, err?.code || "read error");
+        }
+        backups.push({ name: entry.name, path: full, mtimeMs });
+      } else if (entry.name.startsWith(".lan-renew-")) {
+        let mtimeMs = 0;
+        let unreadableError = null;
+        try {
+          mtimeMs = statSync(full).mtimeMs;
+        } catch (err) {
+          if (err?.code === "ENOENT") continue;
+          unreadableError = err;
+        }
+        stages.push({ name: entry.name, path: full, mtimeMs, unreadableError });
+      }
+    } else if (entry.isFile() && entry.name.endsWith(".lan-tmp")) {
+      lanTmps.push({ name: entry.name, path: full });
+    }
+  }
+  backups.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  stages.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return { backups, stages, lanTmps };
+}
+
+function readLiveLanLeafCert(dir) {
+  let raw;
+  try {
+    raw = readFileSync(join(dir, "server-lan.crt"));
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw unreadableTlsError(dir, err?.code || "read error");
+  }
+  try {
+    return new X509Certificate(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Recovers ca-lan from an interrupted staged swap (.lan-backup-*, .lan-renew-*, *.lan-tmp).
+ * Must be called while holding the .tls-lan file lock; never touches primary TLS leftovers.
+ */
+function recoverLanTlsLeftovers(dir, { renameFn = renameSync, fsyncFn = fsyncSync } = {}) {
+  const { backups, stages, lanTmps } = listLanLeftoverEntries(dir);
+  if (backups.length === 0 && stages.length === 0 && lanTmps.length === 0) return false;
+
+  const live = checkLanSetComplete(dir);
+  if (live.unreadable) throw unreadableTlsError(dir, live.unreadable.code);
+
+  const readableBackups = [];
+  for (const backup of backups) {
+    const files = listBackupFiles(backup.path);
+    if (files === null) continue;
+    readableBackups.push({ ...backup, files });
+  }
+  const readableStages = [];
+  for (const stage of stages) {
+    if (stage.unreadableError) {
+      if (live.complete) continue;
+      throw unreadableTlsError(stage.path, stage.unreadableError?.code || "read error");
+    }
+    let files;
+    try {
+      files = listBackupFiles(stage.path);
+    } catch (err) {
+      if (live.complete) continue;
+      throw err;
+    }
+    if (files === null) continue;
+    readableStages.push({ ...stage, files });
+  }
+
+  let restored = false;
+  if (live.ca.status !== "ok") {
+    const liveCaCert = readCaCert(join(dir, "ca-lan.crt"), dir);
+    const liveCaFp = liveCaCert ? sha256Hex(liveCaCert.raw) : null;
+    const liveLeafCert = readLiveLanLeafCert(dir);
+    const candidates = [];
+    for (const backup of readableBackups) {
+      const hasBackupCaPart = backup.files.has("ca-lan.crt") || backup.files.has("ca-lan.key");
+      if (!hasBackupCaPart) continue;
+      const overlayPath = (name) => (backup.files.has(name) ? join(backup.path, name) : join(dir, name));
+      const candidateCa = checkCertKeyPair(overlayPath("ca-lan.crt"), overlayPath("ca-lan.key"));
+      if (candidateCa.status === "unreadable") throw unreadableTlsError(backup.path, candidateCa.code);
+      if (candidateCa.status !== "ok") continue;
+      if (liveCaFp && sha256Hex(candidateCa.cert.raw) !== liveCaFp) continue;
+      candidates.push({
+        backup,
+        matchesLiveLeaf: Boolean(liveLeafCert && certSignedByCa(liveLeafCert, candidateCa.cert)),
+      });
+    }
+    candidates.sort((a, b) => {
+      if (a.matchesLiveLeaf !== b.matchesLiveLeaf) return a.matchesLiveLeaf ? -1 : 1;
+      return b.backup.mtimeMs - a.backup.mtimeMs;
+    });
+    for (const { backup } of candidates) {
+      for (const name of LAN_TLS_SWAP_FILES) {
+        if (!backup.files.has(name)) continue;
+        copyFileIntoPlace(join(backup.path, name), join(dir, name), renameFn, fsyncFn, ".lan-tmp");
+      }
+      const afterRestore = checkCertKeyPair(join(dir, "ca-lan.crt"), join(dir, "ca-lan.key"));
+      if (afterRestore.status === "unreadable") throw unreadableTlsError(dir, afterRestore.code);
+      if (afterRestore.status === "ok") {
+        restored = true;
+        lanTlsCache = undefined;
+        break;
+      }
+    }
+    if (!restored) {
+      for (const stage of readableStages) {
+        const hasStageCaPart = stage.files.has("ca-lan.crt") || stage.files.has("ca-lan.key");
+        if (!hasStageCaPart) continue;
+        const overlayPath = (name) => (stage.files.has(name) ? join(stage.path, name) : join(dir, name));
+        const candidateCa = checkCertKeyPair(overlayPath("ca-lan.crt"), overlayPath("ca-lan.key"));
+        if (candidateCa.status === "unreadable") throw unreadableTlsError(stage.path, candidateCa.code);
+        if (candidateCa.status !== "ok") continue;
+        if (liveCaFp && sha256Hex(candidateCa.cert.raw) !== liveCaFp) continue;
+        const candidateLeaf = checkCertKeyPair(overlayPath("server-lan.crt"), overlayPath("server-lan.key"));
+        if (candidateLeaf.status === "unreadable") throw unreadableTlsError(stage.path, candidateLeaf.code);
+        if (candidateLeaf.status !== "ok") continue;
+        if (!certSignedByCa(candidateLeaf.cert, candidateCa.cert)) continue;
+        if (!isCertWithinValidity(candidateCa.cert) || !isCertWithinValidity(candidateLeaf.cert)) continue;
+        for (const name of LAN_TLS_SWAP_FILES) {
+          if (!stage.files.has(name)) continue;
+          copyFileIntoPlace(join(stage.path, name), join(dir, name), renameFn, fsyncFn, ".lan-tmp");
+        }
+        const afterStage = checkLanSetComplete(dir);
+        if (afterStage.unreadable) throw unreadableTlsError(dir, afterStage.unreadable.code);
+        if (afterStage.complete) {
+          restored = true;
+          lanTlsCache = undefined;
+          break;
+        }
+      }
+    }
+  }
+
+  const finalLive = checkLanSetComplete(dir);
+  if (finalLive.unreadable) throw unreadableTlsError(dir, finalLive.unreadable.code);
+  if (finalLive.complete) {
+    for (const d of [...readableBackups, ...readableStages]) {
+      try {
+        rmSync(d.path, { recursive: true, force: true });
+      } catch {}
+    }
+    for (const f of lanTmps) {
+      try {
+        rmSync(f.path, { force: true });
+      } catch {}
+    }
+  }
+  return restored;
+}
+
 function checkLanSetComplete(dir) {
   const ca = checkCertKeyPair(join(dir, "ca-lan.crt"), join(dir, "ca-lan.key"));
   if (ca.status === "unreadable") return { ca, leaf: null, complete: false, unreadable: ca };
@@ -1276,7 +1463,7 @@ function buildAndSwapLanTls(dir, lanIp, { opensslFn = openssl, renameFn = rename
       }
       for (const name of [...backedUp].reverse()) {
         try {
-          copyFileIntoPlace(join(backupDir, name), join(dir, name), renameFn, fsyncFn);
+          copyFileIntoPlace(join(backupDir, name), join(dir, name), renameFn, fsyncFn, ".lan-tmp");
         } catch {
           rollbackFailed = true;
         }
@@ -1322,6 +1509,7 @@ function ensureLanTls(lanIp, { opensslFn = openssl, renameFn = renameSync, fsync
     join(dir, ".tls-lan"),
     () => {
       lockDown(dir);
+      recoverLanTlsLeftovers(dir, { renameFn, fsyncFn });
       const f = (n) => join(dir, n);
       const metaPath = f("meta-lan.json");
       const metaRead = readRawTlsMeta(metaPath, dir);
@@ -1330,20 +1518,23 @@ function ensureLanTls(lanIp, { opensslFn = openssl, renameFn = renameSync, fsync
       if (caPair.status === "unreadable") throw unreadableTlsError(dir, caPair.code);
 
       let keepCa = false;
+      let metaNeedsWrite = false;
       if (caPair.status === "ok" && isCertWithinValidity(caPair.cert, nowMs, LEAF_RENEW_WINDOW_MS)) {
         const caTextRes = readCaText(f("ca-lan.crt"), opensslFn);
-        const metaOk =
-          meta &&
-          meta.ca &&
-          meta.ca.v === LAN_CA_VERSION &&
-          meta.ca.lanIp === lanIp;
-        if (metaOk && caTextRes.ok && lanCaConstraintsOk(caTextRes.text, lanIp)) {
+        if (caTextRes.ok && lanCaConstraintsOk(caTextRes.text, lanIp)) {
           keepCa = true;
+          const metaOk =
+            meta &&
+            meta.ca &&
+            meta.ca.v === LAN_CA_VERSION &&
+            meta.ca.lanIp === lanIp;
+          if (!metaOk) metaNeedsWrite = true;
         }
       }
 
       if (!keepCa) {
         buildAndSwapLanTls(dir, lanIp, { opensslFn, renameFn, fsyncFn });
+        recoverLanTlsLeftovers(dir, { renameFn, fsyncFn });
       } else {
         const leafPair = checkCertKeyPair(f("server-lan.crt"), f("server-lan.key"));
         if (leafPair.status === "unreadable") throw unreadableTlsError(dir, leafPair.code);
@@ -1351,10 +1542,11 @@ function ensureLanTls(lanIp, { opensslFn = openssl, renameFn = renameSync, fsync
         const leafSigned = leafExists && certSignedByCa(leafPair.cert, caPair.cert);
         const leafFresh = leafExists && isCertWithinValidity(leafPair.cert, nowMs, LEAF_RENEW_WINDOW_MS);
         const leafHasIp = leafExists && leafPair.cert.checkIP(lanIp) === lanIp;
-        const leafMetaOk = meta?.leaf?.lanIp === lanIp;
-        if (!leafSigned || !leafFresh || !leafHasIp || !leafMetaOk) {
+        if (!leafSigned || !leafFresh || !leafHasIp) {
           writeLanLeafFilesStaged(dir, lanIp, { opensslFn, renameFn, fsyncFn, caCert: caPair.cert });
-          writeMetaAtomic(metaPath, { ca: { lanIp, v: LAN_CA_VERSION }, leaf: { lanIp } }, renameFn, fsyncFn);
+          writeMetaAtomic(metaPath, { ca: { lanIp, v: LAN_CA_VERSION }, leaf: { lanIp } }, renameFn, fsyncFn, ".lan-tmp");
+        } else if (metaNeedsWrite || meta?.leaf?.lanIp !== lanIp) {
+          writeMetaAtomic(metaPath, { ca: { lanIp, v: LAN_CA_VERSION }, leaf: { lanIp } }, renameFn, fsyncFn, ".lan-tmp");
         }
       }
 
@@ -3930,7 +4122,7 @@ export async function handlePairStart(req, res, readBody) {
     androidApkHttpUrl: apkHttpUrl(directMeshnetIp, port),
     androidApkAvailable: isAndroidApkBuilt(),
     caFingerprint: primaryFp,
-    ...(lanUsesDualCa ? { lanCaFingerprint: boundLan.caFingerprint, lanCaMode: "lan" } : {}),
+    ...(lanUsesDualCa && !isRelayRequest(req) ? { lanCaFingerprint: boundLan.caFingerprint, lanCaMode: "lan" } : {}),
     ...artifactShaFields(await downloadArtifactSha256sAsync()),
     meshnetHost: directMeshnetHost,
     meshnetIp: directMeshnetIp,
@@ -4258,7 +4450,7 @@ export function handleDevices(req, res) {
   sendJson(res, 200, {
     devices: list.map((d) => publicDevice(d, current)),
     caFingerprint: safeCaFingerprint(),
-    ...(lanUsesDualCa ? { lanCaFingerprint: boundLan.caFingerprint, lanCaMode: "lan" } : {}),
+    ...(lanUsesDualCa && !isRelayRequest(req) ? { lanCaFingerprint: boundLan.caFingerprint, lanCaMode: "lan" } : {}),
     meshnetHost: directMeshnetHost,
     meshnetIp: directMeshnetIp,
     lanIp,
