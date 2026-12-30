@@ -57,6 +57,26 @@ uQ==
 """
 const REAL_CA_FP_FULL := "FF:D4:59:BF:C7:DA:E6:67:58:33:26:17:A4:47:AC:42:AF:23:58:39:88:04:9C:2E:E6:DF:13:67:6C:54:76:39"
 
+## Test-only P-256 CA (RFC 2606 / RFC 5737 / RFC 3849 names only, key deleted) with critical nameConstraints covering:
+## permitted DNS: example.test, .sub.example.net; excluded DNS: blocked.example.test;
+## permitted IP: 2001:db8::/32, 198.51.100.0/24; excluded IP: 2001:db8:dead::/48, 198.51.100.99/32.
+const NC_IPV6_EXCL_CA_PEM := """-----BEGIN CERTIFICATE-----
+MIICTjCCAfSgAwIBAgIUf7UyMUD2Yv2C1X40ZOgQcbiB/y0wCgYIKoZIzj0EAwIw
+KTEnMCUGA1UEAwweVmliZVNxdWFkIFRlc3QgTkMgSVB2NiBFeGNsIENBMCAXDTI2
+MTIzMDEyMTExN1oYDzIxMjYxMjA2MTIxMTE3WjApMScwJQYDVQQDDB5WaWJlU3F1
+YWQgVGVzdCBOQyBJUHY2IEV4Y2wgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+AASThujy3io2xek+4s0L7exGpA5ii9l70j6IaBoAD6AbNFpfvno7VGnAC3EuGHRP
+mC8f5eOgIGAHYwapAmZ5Tf/wo4H3MIH0MBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYD
+VR0PAQH/BAQDAgEGMB0GA1UdDgQWBBS4FM7czhp6Jd7kITuF+sYE65X3YTCBrgYD
+VR0eAQH/BIGjMIGgoFQwDoIMZXhhbXBsZS50ZXN0MBKCEC5zdWIuZXhhbXBsZS5u
+ZXQwIocgIAENuAAAAAAAAAAAAAAAAP////8AAAAAAAAAAAAAAAAwCocIxjNkAP//
+/wChSDAWghRibG9ja2VkLmV4YW1wbGUudGVzdDAihyAgAQ243q0AAAAAAAAAAAAA
+////////AAAAAAAAAAAAADAKhwjGM2Rj/////zAKBggqhkjOPQQDAgNIADBFAiAQ
+xHbfQ3yc5/nAoc0dFXjR1k++euvlLUIpuVrvTlWNJAIhAK1xPG7MK35kxbm5wbUB
+kD63QELWhAHyKiUySEMMHCky
+-----END CERTIFICATE-----
+"""
+
 var _pass := 0
 var _fail := 0
 
@@ -171,6 +191,7 @@ func _initialize() -> void:
 	_test_device_token_file()
 	_test_ca_fingerprint_and_pem()
 	await _test_real_ca_shape()
+	await _test_name_constraints()
 	await _test_device_transport()
 	await _test_pairing()
 	await _test_autoload_pairing_api()
@@ -997,9 +1018,10 @@ func _test_real_ca_shape() -> void:
 	var der := Token.pem_single_cert_der(REAL_CA_PEM)
 	check(der == raw, "real ca: the ensureTls CA (critical nameConstraints) parses as a single PEM cert")
 	check(Token.ca_fingerprint(der).get("full") == REAL_CA_FP_FULL, "real ca: fingerprint is of the ORIGINAL bytes, as the VS pair dialog shows it")
-	var tls := Token.pinned_tls(der)
+	check(Token.pinned_tls(der) == null, "real ca: pinned_tls refuses constrained CA when target_host is omitted (fail closed)")
+	var tls := Token.pinned_tls(der, "forge.example.test")
 	var stripped := Token.der_without_name_constraints(der)
-	check(tls != null and not tls.is_server() and not tls.is_unsafe_client() and _chain_der(tls) == stripped, "real ca: pinned TLS options trust the CA, with verification on")
+	check(tls != null and not tls.is_server() and not tls.is_unsafe_client() and _chain_der(tls) == stripped, "real ca: pinned TLS options trust the CA for a permitted host, with verification on")
 	# the mbedtls copy: only nameConstraints gone, everything else (key, subject, other extensions, signature) intact
 	check(not stripped.is_empty() and stripped.size() < der.size() and not _has_bytes(stripped, [0x06, 0x03, 0x55, 0x1d, 0x1e]), "real ca: mbedtls copy has no nameConstraints")
 	for ext: Array in [[0x55, 0x1d, 0x13, 0x01, 0x01, 0xff], [0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff], [0x55, 0x1d, 0x0e]]:
@@ -1035,6 +1057,144 @@ func _test_real_ca_shape() -> void:
 	check(r["ok"] and r["state"] == "paired" and _chain_der(c1.get("tls")) == stripped and Token.read_ca_der(cpath) == der, "real ca: pair redeems pinned to it and stores the original CA (%s)" % str(r.get("error", "")))
 	t.unpair()
 	t.free()
+
+
+## Builds a synthetic CA DER by replacing the nameConstraints extension in `base_der` with `raw_ext_entries` (one or
+## more DER-encoded Extension SEQUENCEs). Used to test fail-closed parsing of malformed/unexpected nameConstraints.
+func _with_nc_extensions(base_der: PackedByteArray, raw_ext_entries: PackedByteArray) -> PackedByteArray:
+	var cert := Token._der_tlv(base_der, 0, base_der.size())
+	var tbs_at: int = cert[1]
+	var tbs := Token._der_tlv(base_der, tbs_at, base_der.size())
+	var p: int = tbs_at + int(tbs[1])
+	var tbs_end: int = p + int(tbs[2])
+	var body := PackedByteArray()
+	while p < tbs_end:
+		var field := Token._der_tlv(base_der, p, tbs_end)
+		var field_end: int = p + int(field[1]) + int(field[2])
+		if field[0] != 0xa3:
+			body.append_array(base_der.slice(p, field_end))
+			p = field_end
+			continue
+		var seq_at: int = p + int(field[1])
+		var seq := Token._der_tlv(base_der, seq_at, field_end)
+		var exts := PackedByteArray()
+		var q: int = seq_at + int(seq[1])
+		while q < field_end:
+			var ext := Token._der_tlv(base_der, q, field_end)
+			var ext_end: int = q + int(ext[1]) + int(ext[2])
+			var oid_at: int = q + int(ext[1])
+			var oid := Token._der_tlv(base_der, oid_at, ext_end)
+			if base_der.slice(oid_at, oid_at + int(oid[1]) + int(oid[2])) != PackedByteArray(Token._NAME_CONSTRAINTS_OID):
+				exts.append_array(base_der.slice(q, ext_end))
+			q = ext_end
+		exts.append_array(raw_ext_entries)
+		body.append_array(Token._der_wrap(0xa3, Token._der_wrap(0x30, exts)))
+		p = field_end
+	var out := Token._der_wrap(0x30, body)
+	out.append_array(base_der.slice(tbs_end, base_der.size()))
+	return Token._der_wrap(0x30, out)
+
+
+func _make_nc_ext(nc_val: PackedByteArray, critical: bool = true) -> PackedByteArray:
+	var inner := PackedByteArray(Token._NAME_CONSTRAINTS_OID)
+	if critical:
+		inner.append_array(PackedByteArray([0x01, 0x01, 0xff]))
+	inner.append_array(Token._der_wrap(0x04, nc_val))
+	return Token._der_wrap(0x30, inner)
+
+
+## idea-4434 H1: GDScript RFC 5280 nameConstraints enforcement on the ORIGINAL pinned CA DER.
+func _test_name_constraints() -> void:
+	var real_der := Token.pem_single_cert_der(REAL_CA_PEM)
+	var nc := Token.parse_name_constraints(real_der)
+	check(nc["ok"] and nc["present"] and nc["critical"], "nc: real VS CA nameConstraints parsed cleanly (critical)")
+	check(nc["permitted_dns"].has("localhost") and nc["permitted_dns"].has("forge.example.test"), "nc: real VS CA permitted DNS extracted")
+	check(nc["permitted_ip"].size() == 3 and nc["excluded_dns"].is_empty() and nc["excluded_ip"].is_empty(), "nc: real VS CA permitted IPs extracted, no excluded")
+	# In-constraint hosts (exact, subdomain, case + trailing-dot normalisation, IPv4)
+	for ok_host in ["localhost", "LOCALHOST.", "forge.example.test", "FORGE.Example.Test.", "sub.forge.example.test", "127.0.0.1", "100.64.0.10", "192.0.2.10"]:
+		check(Token.ca_permits_host(real_der, ok_host) and Token.pinned_tls(real_der, ok_host) != null, "nc: real VS CA permits %s" % ok_host)
+	# Out-of-constraint DNS (including suffix trap), IPv4, IPv6, invalid hosts
+	for bad_host in ["evil.example.test", "notforge.example.test", "example.test", "192.0.2.11", "100.64.0.11", "127.0.0.2", "[::1]", "::1", "[2001:db8::1]", "", "forge.example.test..", "0177.0.0.1", "1681915905"]:
+		check(not Token.ca_permits_host(real_der, bad_host) and Token.pinned_tls(real_der, bad_host) == null, "nc: real VS CA refuses %s" % bad_host)
+
+	# IPv6 + IPv4 CIDR + excluded subtrees + leading-dot DNS fixture
+	var ext_der := Token.pem_single_cert_der(NC_IPV6_EXCL_CA_PEM)
+	check(not ext_der.is_empty(), "nc: IPv6/excluded CA fixture parses")
+	var enc := Token.parse_name_constraints(ext_der)
+	check(enc["ok"] and enc["present"] and enc["permitted_dns"].size() == 2 and enc["excluded_dns"].size() == 1 and enc["permitted_ip"].size() == 2 and enc["excluded_ip"].size() == 2, "nc: IPv6/excluded fixture subtrees parsed")
+	for ok_host in ["example.test", "app.example.test", "APP.EXAMPLE.TEST.", "a.sub.example.net", "deep.a.sub.example.net", "[2001:db8::1]", "[2001:DB8::1]", "2001:db8:0:0::42", "198.51.100.1", "198.51.100.254"]:
+		check(Token.ca_permits_host(ext_der, ok_host) and Token.pinned_tls(ext_der, ok_host) != null, "nc: IPv6/excl CA permits %s" % ok_host)
+	for bad_host in ["blocked.example.test", "deep.blocked.example.test", "BLOCKED.EXAMPLE.TEST.", "sub.example.net", "other.example.net", "other.test", "[2001:db8:dead::1]", "[2001:db8:dead:beef::1]", "[2001:db9::1]", "[::1]", "198.51.100.99", "198.51.101.1", "127.0.0.1"]:
+		check(not Token.ca_permits_host(ext_der, bad_host) and Token.pinned_tls(ext_der, bad_host) == null, "nc: IPv6/excl CA refuses %s" % bad_host)
+
+	# CA without nameConstraints behaves as before (unmodified DER handed to mbedtls; valid hosts allowed, invalid refused)
+	var plain_der := Token.pem_single_cert_der(CA_PEM)
+	var pnc := Token.parse_name_constraints(plain_der)
+	check(pnc["ok"] and not pnc["present"], "nc: CA without nameConstraints reports ok=true, present=false")
+	for ok_host in ["any.example.test", "ANY.EXAMPLE.TEST.", "198.51.100.1", "[2001:db8::1]"]:
+		check(Token.ca_permits_host(plain_der, ok_host) and Token.pinned_tls(plain_der, ok_host) != null, "nc: unconstrained CA permits %s" % ok_host)
+	check(Token.pinned_tls(plain_der) != null, "nc: unconstrained CA still allows pinned_tls(der) without target_host")
+	check(not Token.ca_permits_host(plain_der, "") and not Token.ca_permits_host(plain_der, "not a host"), "nc: unconstrained CA still refuses invalid host")
+
+	# Malformed / unexpected nameConstraints DER -> fail closed everywhere
+	var good_dns_st := Token._der_wrap(0x30, Token._der_wrap(0x82, "forge.example.test".to_ascii_buffer()))
+	var good_perm := Token._der_wrap(0xa0, good_dns_st)
+	var good_excl := Token._der_wrap(0xa1, good_dns_st)
+	var bad_cases := {
+		"empty NameConstraints SEQUENCE": _with_nc_extensions(real_der, _make_nc_ext(PackedByteArray([0x30, 0x00]))),
+		"empty permittedSubtrees": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, PackedByteArray([0xa0, 0x00])))),
+		"out-of-order [1] before [0]": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, good_excl + good_perm))),
+		"duplicate [0] permittedSubtrees": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, good_perm + good_perm))),
+		"non-zero minimum": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x82, "forge.example.test".to_ascii_buffer()) + PackedByteArray([0x80, 0x01, 0x01])))))),
+		"present maximum": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x82, "forge.example.test".to_ascii_buffer()) + PackedByteArray([0x81, 0x01, 0x02])))))),
+		"unsupported GeneralName (rfc822Name)": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x81, "a@example.test".to_ascii_buffer())))))),
+		"unsupported GeneralName (URI)": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x86, "https://example.test".to_ascii_buffer())))))),
+		"wrong-length iPAddress (4 bytes)": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x87, PackedByteArray([192, 0, 2, 10]))))))),
+		"non-contiguous IP CIDR mask": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x87, PackedByteArray([192, 0, 2, 10, 0xff, 0x00, 0xff, 0x00]))))))),
+		"wildcard DNS constraint": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x82, "*.example.test".to_ascii_buffer())))))),
+		"bare dot DNS constraint": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x82, ".".to_ascii_buffer())))))),
+		"truncated NameConstraints value": _with_nc_extensions(real_der, _make_nc_ext(PackedByteArray([0x30, 0x0a, 0xa0, 0x08]))),
+		"duplicate nameConstraints extension": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, good_perm)) + _make_nc_ext(Token._der_wrap(0x30, good_perm))),
+		"non-minimal DER length": _with_nc_extensions(real_der, _make_nc_ext(PackedByteArray([0x30, 0x81, 0x04, 0xa0, 0x02, 0x30, 0x00]))),
+	}
+	for label: String in bad_cases:
+		var bad_der: PackedByteArray = bad_cases[label]
+		check(not Token.parse_name_constraints(bad_der)["ok"] and not Token.ca_permits_host(bad_der, "forge.example.test") and Token.load_ca(bad_der) == null and Token.pinned_tls(bad_der, "forge.example.test") == null, "nc: malformed (%s) fails closed" % label)
+
+	# Transport pre-connect enforcement (request + pair): out-of-constraint host refused locally before any network call
+	var dir := _tmp_dir("nc_transport")
+	var dpath := dir.path_join("playtest-device-token")
+	var cpath := dir.path_join("playtest-ca.crt")
+	Token.write_device_token(dpath, DEV_TOKEN)
+	Token.write_ca_cert(cpath, real_der)
+	var t := Transport.new()
+	var mock := MockHttp.new()
+	t.http_fn = Callable(mock, "handle")
+	t.sleep_fn = func(_s: float) -> void: pass
+	t.device_token_path = dpath
+	t.ca_cert_path = cpath
+	for bad_url in ["https://evil.example.test:4180", "https://192.0.2.11:4180", "https://[::1]:4180"]:
+		t.server_url = bad_url
+		var n0 := mock.calls.size()
+		var r: Dictionary = await t.request("POST", "/__vibesquad/tester/report", {"teamId": "s"})
+		check(mock.calls.size() == n0 and not r["ok"] and r["status"] == -1 and str(r["error"]).contains("name constraints") and not str(r).contains(DEV_TOKEN), "nc transport: request to %s refused locally, no token sent" % bad_url)
+	for ok_url in ["https://forge.example.test:4180", "https://192.0.2.10:4180"]:
+		t.server_url = ok_url
+		var n0 := mock.calls.size()
+		var r: Dictionary = await t.request("GET", "/x", null)
+		check(r["ok"] and mock.calls.size() == n0 + 1 and mock.calls[-1].get("tls") != null, "nc transport: request to %s permitted and pinned" % ok_url)
+	# Pairing to an out-of-constraint host refuses BEFORE any /pair HTTPS call
+	t.unpair()
+	mock.calls.clear()
+	t.server_url = "https://evil.example.test:4180"
+	var f: Dictionary = await _fetch_ca(t, mock, REAL_CA_PEM)
+	check(f["ok"], "nc transport: fetch_ca returned the CA for fingerprint check")
+	var n_before_pair := mock.calls.size()
+	var pr: Dictionary = await t.pair("123456", REAL_CA_FP_FULL)
+	check(not pr["ok"] and str(pr["error"]).contains("name constraints") and mock.calls.size() == n_before_pair and not FileAccess.file_exists(cpath), "nc transport: pair to out-of-constraint host refused before any /pair HTTPS call")
+	t.unpair()
+	t.free()
+	DirAccess.remove_absolute(dir)
 
 
 func _has_header(headers: PackedStringArray, name: String) -> bool:

@@ -49,14 +49,16 @@ func resolved_ca_cert_path() -> String:
 	return Token.ca_cert_path(ca_cert_path)
 
 
-## The pinned CA read ONCE: {tls: TLSOptions|null, fingerprint: {full, short}|{}}. Both come from the same bytes, so the
-## fingerprint the owner sees is always the cert the TLS pin uses (no second read for a file swap to slip between).
+## The pinned CA read ONCE: {der: PackedByteArray, tls: TLSOptions|null, fingerprint: {full, short}|{}}. All fields
+## come from the same bytes, so the fingerprint, the nameConstraints check and the TLS pin always refer to the exact
+## same certificate (no second read for a file swap to slip between).
 func pinned_state() -> Dictionary:
 	var der := Token.read_ca_der(resolved_ca_cert_path())
 	if der.is_empty():
-		return {"tls": null, "fingerprint": {}}
-	var tls := Token.pinned_tls(der)
-	return {"tls": tls, "fingerprint": {} if tls == null else Token.ca_fingerprint(der)}
+		return {"der": PackedByteArray(), "tls": null, "fingerprint": {}}
+	var host := str(Token.parse_url(server_url).get("host", ""))
+	var tls := Token.pinned_tls(der, host)
+	return {"der": der, "tls": tls, "fingerprint": Token.ca_fingerprint(der)}
 
 
 ## TLS options trusting only the pinned VS CA, or null when there is no (valid) pin.
@@ -76,16 +78,19 @@ func device_refusal() -> String:
 	return "refusing to send the device token to %s: a remote vs_playtest/server_url must be the https:// address of VibeSquad (e.g. https://<forge mesh host>:<port>)" % Token.redact_url(server_url)
 
 
-## Why device calls can't run yet because of a setting (refused path / no CA pin), or "".
+## Why device calls can't run yet because of a setting (refused path / no CA pin / nameConstraints), or "".
 func pin_refusal() -> String:
-	return _pin_refusal(pinned_tls())
+	return _pin_refusal(pinned_state())
 
 
-func _pin_refusal(tls: TLSOptions) -> String:
+func _pin_refusal(st: Dictionary) -> String:
 	if resolved_ca_cert_path() == "":
 		return "vs_playtest/ca_cert_path must be an absolute file path outside the project (not res:// or user://, not a network share)"
-	if tls == null:
+	var der: PackedByteArray = st.get("der", PackedByteArray())
+	if der.is_empty():
 		return "no pinned VibeSquad CA (%s), so the device token is not sent: Pair with VS fetches the CA and asks you to confirm its fingerprint" % resolved_ca_cert_path()
+	if st.get("tls") == null:
+		return "TLS/CA problem: the pinned VibeSquad CA's name constraints do not permit %s (check server_url, or Unpair and Pair with VS again)" % Token.redact_url(server_url)
 	return ""
 
 
@@ -105,10 +110,11 @@ func request(method: String, path: String, body: Variant = null) -> Dictionary:
 		var dpath := resolved_device_token_path()
 		if dpath == "":
 			return _fail(-1, "vs_playtest/device_token_path must be an absolute file path outside the project (not res:// or user://, not inside the project, not a network share)")
-		tls = pinned_tls() # one read of the CA file, used for the check and the call
-		var pin_why := _pin_refusal(tls)
+		var st := pinned_state() # one read of the CA file, used for the check and the call
+		var pin_why := _pin_refusal(st)
 		if pin_why != "":
 			return _fail(-1, pin_why)
+		tls = st["tls"]
 		var dtoken := Token.read_device_token(dpath)
 		if dtoken == "":
 			return _fail(-1, "not paired with VibeSquad: use Pair with VS in the dock (device token file: %s)" % dpath)
@@ -178,7 +184,10 @@ func pair(code: String, confirmed_fp: String = "") -> Dictionary:
 	var der := _pending_ca_der
 	if der.is_empty() or confirmed_fp == "" or str(Token.ca_fingerprint(der)["full"]) != confirmed_fp:
 		return _pair_fail("unconfirmed", "confirm the VibeSquad CA fingerprint first (Pair with VS fetches it)")
-	var tls := Token.pinned_tls(der)
+	var host := str(Token.parse_url(server_url).get("host", ""))
+	var tls := Token.pinned_tls(der, host)
+	if tls == null:
+		return _pair_fail("error", "TLS/CA problem: the VibeSquad CA's name constraints do not permit %s (check server_url, and VIBESQUAD_MESHNET_HOST on the VS host)" % Token.redact_url(server_url))
 	var q := "?code=%s&format=json&name=%s" % [digits, PAIR_CLIENT_NAME.uri_encode()]
 	var raw: Dictionary = await _send(server_url + PAIR_PATH + q, PackedStringArray(["Accept: application/json"]), HTTPClient.METHOD_GET, "", tls)
 	var res := _response(raw, true)
@@ -258,7 +267,7 @@ func unpair() -> bool:
 
 ## A valid device token AND a valid pinned CA are stored (a token without a pin is never sent).
 func is_paired() -> bool:
-	return Token.read_device_token(resolved_device_token_path()) != "" and pinned_tls() != null
+	return Token.read_device_token(resolved_device_token_path()) != "" and not pinned_state()["der"].is_empty()
 
 
 # ---------------------------------------------------------------- internals
