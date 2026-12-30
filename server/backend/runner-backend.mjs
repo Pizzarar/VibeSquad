@@ -675,6 +675,21 @@ function findCleanTurnBoundary(events) {
   return null;
 }
 
+// Status and exit clear pending completion in toTimeline. Other intervening events may also clear it, so a
+// turn_done followed by an ordinary idle here is only a reason to look farther back, never evidence by itself.
+function hasPossibleCompletion(events, firstSeq) {
+  let pendingDone = false;
+  for (const e of events) {
+    if (e.seq < firstSeq) continue;
+    if (e.type === "turn_done") pendingDone = true;
+    if (e.type === "status" || e.type === "exit") {
+      if (pendingDone && e.type === "status" && e.status === "idle" && e.resume !== true) return true;
+      pendingDone = false;
+    }
+  }
+  return false;
+}
+
 const WAKE_TOOL_ID_RE = /^[\w-]{1,128}$/;
 
 /**
@@ -2528,12 +2543,12 @@ export class RunnerBackend {
       if (r.events.some((e) => e.type === "inputs-consumed" && e.seq > boundary.seq && (!Number.isSafeInteger(e.upTo) || e.upTo < from || hasUnsafeEarlyOwn || e.upTo >= earlyOwnSeq))) continue;
       const cand = entries.slice(b).filter((e) => e.seqStart >= boundary.seq && (before == null || e.seqStart < before));
       if (cand.length <= limit) continue; // may still have older rows (hasOlder / startCursor need one more)
-      if (boundary.type === "turn_done" && r.events.some((e) => e.type === "status" && e.status === "idle" && e.resume !== true)) {
+      if (boundary.type === "turn_done") {
         const firstCandSeq = cand[0].seqStart;
         const hasReducerResetBeforeCand = r.events.some(
           (e) => e.seq >= boundary.seq && e.seq <= firstCandSeq && (e.type === "exit" || (e.type === "status" && e.status === "idle")),
         );
-        if (!hasReducerResetBeforeCand) continue;
+        if (!hasReducerResetBeforeCand && hasPossibleCompletion(r.events, firstCandSeq)) continue;
       }
       // A tool result whose call sits before the window still counts toward lastSeq.
       const calls = new Set(r.events.filter((e) => e.type === "tool" && e.phase === "call").map((e) => e.id));
