@@ -250,6 +250,11 @@ html[data-theme="dark"] .conference, html[data-theme="dark"] .conf-composer {
   .conference button { min-height: 44px; }
   .conference :is(.conf-slate-toggle, .conf-round-head, .conf-reply-head) { min-height: 32px; }
   .conference .conf-reply-head:has(> .conf-search-badge):has(> .conf-img-badge) { flex-wrap: wrap; }
+  @supports not selector(:has(*)) {
+    .conference .conf-reply-head { flex-wrap: wrap; }
+    /* Let the excerpt take leftover space without forcing an otherwise fitting header onto two lines. */
+    .conference .conf-reply-head > .conf-seat-excerpt { flex: 1 1 0; }
+  }
   .conf-chip-actions button { min-width: 44px; }
 }
 
