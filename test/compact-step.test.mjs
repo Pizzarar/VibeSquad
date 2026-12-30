@@ -488,6 +488,55 @@ const COMPACTED = { kind: "timeline", type: "compacted" };
 const DIRECT_LOG = () => [ev("status", { status: "idle" }), ev("input", { text: "/compact x" }), ev("status", { status: "running" })];
 const STEERED_LOG = () => [ev("status", { status: "idle" }), ev("input", { text: "New team log event" }), ev("status", { status: "running" }), ev("input", { text: "/compact x" }), ev("status", { status: "running" })];
 
+test("compact-step logs ms=0 when the clock rolls back during a send", async (t) => {
+  let now = 10_000;
+  t.mock.method(Date, "now", () => now);
+  const agent = K("rn-clock-rollback");
+  const { c, lines } = scripted(agent, {
+    onSend() {
+      now -= 1_000;
+      throw new Error("runner down");
+    },
+  });
+
+  const res = await c.run(agent);
+  assert.equal(res.reason, "send");
+  assert.match(lines[0], /\bms=0\b/);
+});
+
+test("compact-step honors a zero settle window after a clock rollback", async (t) => {
+  let now = 10_000;
+  t.mock.method(Date, "now", () => now);
+  let fetches = 0;
+  let reads = 0;
+  const agent = K("rn-settle-clock-rollback");
+  const { c, lines } = scripted(agent, {
+    onSend(_n, later) {
+      later(0, COMPACTED);
+      return { queued: false };
+    },
+    fresh() {
+      fetches++;
+      if (fetches === 2) now = 9_000;
+      if (fetches === 3) now = 10_000;
+      return {};
+    },
+    events() {
+      reads++;
+      if (reads === 1) now -= 1_000;
+      else now += 1_000;
+      return [];
+    },
+    opts: { settleMs: 0 },
+  });
+
+  const res = await c.run(agent);
+  assert.equal(res.outcome, "ok");
+  assert.match(lines[0], /\bms=0\b/);
+  assert.equal(fetches, 2);
+  assert.equal(reads, 1);
+});
+
 test("K2a defaults: 240s /compact turn timeout", () => {
   assert.equal(COMPACT_TIMEOUT_MS, 240_000);
 });
