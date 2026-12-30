@@ -464,7 +464,12 @@ export function loadRoles(filePath) {
   }
   const version = parsed ? profilesSchemaVersion(parsed) : 0;
   if (version >= PROFILES_SCHEMA_VERSION && hasRoles(parsed.roles)) {
-    return { schemaVersion: version, roles: normalizeRoles(parsed.roles, { profiles: parsed.profiles, effortPolicy: parsed.roleEffortPolicy }), source: "v2" };
+    const roles = normalizeRoles(parsed.roles, { profiles: parsed.profiles, effortPolicy: parsed.roleEffortPolicy });
+    // Older unmarked built-in lists still supply eligible providers for automatic ordering.
+    for (const [key, role] of Object.entries(roles)) {
+      role.providersExplicit = role.providersExplicit === true || !Object.hasOwn(ROLE_TABLE, key);
+    }
+    return { schemaVersion: version, roles, source: "v2" };
   }
   const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.profiles) ? parsed.profiles : null;
   if (list?.length) {

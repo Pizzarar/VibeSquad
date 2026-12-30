@@ -153,10 +153,12 @@ test("migration of the real pack: v2 written by node (no BOM), backup = original
   // round trip: the stored roles read back equal what a v1 read builds, and equal a fresh build
   const after = loadRoles(f);
   assert.equal(after.source, "v2");
-  assert.deepEqual(after.roles, rolesBefore.roles);
+  const withAutomaticOrder = roles => Object.fromEntries(Object.entries(roles).map(([key, role]) =>
+    [key, { ...role, providersExplicit: false }]));
+  assert.deepEqual(after.roles, withAutomaticOrder(rolesBefore.roles));
   // The fixture's notes are older shipped defaults: the migration stores them as-is, a load upgrades them (R1 follow-up).
   const norm = normalizeRoles(data.roles);
-  assert.deepEqual(norm, after.roles);
+  assert.deepEqual(withAutomaticOrder(norm), after.roles);
   assert.deepEqual(normalizeRoles(norm), norm, "normal + upgraded is a fixed point");
   assert.deepEqual(buildRolesFromProfiles(data.profiles).roles, data.roles);
 });
@@ -517,16 +519,16 @@ test("v2 prompt upgrade: an unedited old shipped default (role and per-provider 
     assert.equal(stored[role].prompt, fixtureNote(name), role);
     assert.equal(roles[role].prompt, packNote(name), role);
   }
-  // only prompts change; everything else is the stored role
+  // The loaded roles retain all non-prompt fields and expose the automatic ordering decision.
   for (const [key, r] of Object.entries(roles)) {
     const strip = (x) => JSON.parse(JSON.stringify(x, (k, v) => (k === "prompt" ? undefined : v)));
-    assert.deepEqual(strip(r), strip(normalizeRoles({ [key]: stored[key] })[key]), key);
+    assert.deepEqual(strip(r), strip({ ...normalizeRoles({ [key]: stored[key] })[key], providersExplicit: false }), key);
   }
   assert.ok(readFileSync(f).equals(bytes), "load-time upgrade: the file is not written");
   // a v1 file read through loadRoles gets the same upgrade
   const v1 = loadRoles(fixtureCopy(tmp(t)));
   assert.equal(v1.source, "v1");
-  assert.deepEqual(v1.roles, roles);
+  assert.deepEqual(v1.roles, normalizeRoles(roles));
 });
 
 test("v2 prompt upgrade: edited prompts are kept byte-for-byte, cross-role and user-added roles are never upgraded", (t) => {
@@ -554,7 +556,7 @@ test("v2 prompt upgrade is idempotent: a second load and a re-normalize change n
   const f = migratedFixture(t);
   const first = loadRoles(f).roles;
   assert.deepEqual(loadRoles(f).roles, first);
-  assert.deepEqual(normalizeRoles(first, { profiles: USER_PROFILES }), first);
+  assert.deepEqual(normalizeRoles(first, { profiles: USER_PROFILES }), normalizeRoles(first));
   // saving any role writes the whole normalized block, so the upgraded text lands on disk once
   const { saveRoles } = await import("../server/roles-api.mjs");
   saveRoles({ "art-painter": { tier: "top" } }, f);
@@ -563,7 +565,7 @@ test("v2 prompt upgrade is idempotent: a second load and a re-normalize change n
   assert.equal(disk.roles.review.modes.claude.prompt, packNote("Review - Sonnet"));
   assert.deepEqual(disk.profiles, FIXTURE_DATA.profiles, "v1 profiles untouched");
   const bytes = readFileSync(f);
-  assert.deepEqual(loadRoles(f).roles, normalizeRoles(disk.roles, { profiles: disk.profiles }));
+  assert.deepEqual(normalizeRoles(loadRoles(f).roles), normalizeRoles(disk.roles, { profiles: disk.profiles }));
   assert.ok(readFileSync(f).equals(bytes));
 });
 

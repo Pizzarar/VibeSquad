@@ -106,7 +106,11 @@ export function getRolesState({ profilesPath, ladderPath, usage } = {}) {
   const disabled = disabledRoutes(profilesPath);
   const ladder = loadTierLadder(ladderPath);
   const roles = Object.fromEntries(Object.entries(loaded.roles).map(([key, role]) =>
-    [key, { ...role, providers: role.providers.filter(p => !disabled.has(p)) }]));
+    [key, {
+      ...role,
+      providersExplicit: role.providersExplicit ?? !isRegistryOrder(key, role.providers),
+      providers: role.providers.filter(p => !disabled.has(p)),
+    }]));
   return {
     ok: true,
     source: loaded.source,
@@ -303,11 +307,9 @@ export function saveRoles(patch, profilesPath) {
     // partial API call never wipes a custom prompt. Send mcpExtras: [] / prompt: "" to clear them.
     const role = normalizeRole(stored ? { ...stored, ...patch } : patch, shipped ?? stored);
     if (!role) throw bad(`Role "${rawKey}" needs a name, a tier and at least one provider`);
-    if (Array.isArray(patch.providers) && (!stored || role.providers.some((p, i) => p !== stored.providers[i]) ||
-        role.providers.length !== stored.providers.length)) {
-      if (isRegistryOrder(key, role.providers)) delete role.providersExplicit;
-      else role.providersExplicit = true;
-    }
+    const explicit = (Array.isArray(patch.providers) || Boolean(stored?.providersExplicit)) && !isRegistryOrder(key, role.providers);
+    if (explicit) role.providersExplicit = true;
+    else delete role.providersExplicit;
     next[key] = role;
   }
   writeSettingsAtomic(path, profilesFileBody({ ...parsed, schemaVersion: 2, roleEffortPolicy: ROLE_EFFORT_POLICY, roles: next }, parsed.profiles));

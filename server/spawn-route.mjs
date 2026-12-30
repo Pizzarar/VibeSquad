@@ -141,13 +141,7 @@ export function reviewRouteAvailability(stakes, profilesPath, role = "review") {
  */
 export function liveRoles(profiles, profilesPath) {
   const stored = loadRoles(profilesPath);
-  if (stored.source === "v2") {
-    // Give persisted roles an explicit routing decision. Older unmarked lists
-    // still supply the eligible providers and use automatic ordering.
-    return Object.fromEntries(Object.entries(stored.roles).map(([key, role]) => [
-      key, { ...role, providersExplicit: role.providersExplicit === true || !Object.hasOwn(ROLE_TABLE, key) },
-    ]));
-  }
+  if (stored.source === "v2") return stored.roles;
   return buildRolesFromProfiles(Array.isArray(profiles) ? profiles : []).roles;
 }
 

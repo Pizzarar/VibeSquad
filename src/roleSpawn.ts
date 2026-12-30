@@ -96,7 +96,7 @@ export const isInterruptibleRole = isInterruptibleWork;
 export const STAKES_CHOICES = ["normal", "tierA-security", "tierA-invariant", "mechanical"] as const;
 export type Stakes = (typeof STAKES_CHOICES)[number];
 
-type RoleLike = { key?: string; name: string; tier: string; providers: string[] };
+type RoleLike = { key?: string; name: string; tier: string; providers: string[]; providersExplicit?: boolean };
 type LadderLike = Record<string, Partial<Record<string, { model?: string; effort?: string }>>>;
 export type Override = { provider: string; model?: string };
 
@@ -111,10 +111,13 @@ export function tierFor(role: RoleLike, stakes: string): string {
 /** Share the registry's tier ordering with the server. */
 export const TIER_PROVIDER_ORDER: Readonly<Record<string, readonly string[]>> = TIER_PROVIDER_CHAINS;
 
+const usesCustomOrder = (key: string, role: RoleLike) =>
+  role.providersExplicit ?? !isRegistryOrder(key, role.providers);
+
 /** The role's providers in the order the hook walks them for these stakes (server/role-route.mjs resolveRoute). */
 export function walkOrder(role: RoleLike, stakes: string, roleKey?: string): string[] {
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
-  if (!isRegistryOrder(key, role.providers)) return [...role.providers];
+  if (usesCustomOrder(key, role)) return [...role.providers];
   const forced = stakes === "mechanical" ? "cheap" : stakes === "tierA-security" || stakes === "tierA-invariant" ? "top" : null;
   const chain = forced ? TIER_PROVIDER_ORDER[forced] : undefined;
   if (!chain) return [...role.providers];
@@ -128,9 +131,9 @@ export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefine
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
   const order = walkOrder(role, stakes, key).filter(pool => !ladder || roleRungs(pool, tier, key, ladder[pool]?.[tier]).length);
   if (!ladder) return order;
-  const rank = () => isRegistryOrder(key, role.providers)
-    ? rankRoleWalk(order, key, (pool: string) => roleRungs(pool, tier, key, ladder[pool]?.[tier], { stakes })[0])
-    : order;
+  const rank = () => usesCustomOrder(key, role)
+    ? order
+    : rankRoleWalk(order, key, (pool: string) => roleRungs(pool, tier, key, ladder[pool]?.[tier], { stakes })[0]);
   if (isCoordinatorRole(key)) return rank();
   for (const [pool, { direct }] of HOSTED_POOLS) {
     const index = order.indexOf(direct);
@@ -269,7 +272,7 @@ function landingPickAt(role: RoleLike, ladder: LadderLike | undefined, stakes: s
   const unknownSet = interruptible ? new Set<string>() : new Set(opts.unknown ?? []);
   const walk = providers;
   const excluded: string[] = [];
-  const customOrder = !isRegistryOrder(choices.roleKey, role.providers);
+  const customOrder = usesCustomOrder(choices.roleKey, role);
   const useScores = !customOrder && walk.every(pool => candidateOf(pool)?.row);
   const rank = () => {
     const candidates = walk.map(pool => {

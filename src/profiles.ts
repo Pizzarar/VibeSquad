@@ -61,8 +61,9 @@ export type RoleMode = {
 export type RoleDef = {
   name: string;
   tier: Tier;
-  /** Provider families in preference order (walked on cap/quota). */
+  /** Eligible provider families. Their stored order applies when providersExplicit is true. */
   providers: string[];
+  providersExplicit?: boolean;
   prompt: string;
   mcpExtras?: string[];
   icon?: string;

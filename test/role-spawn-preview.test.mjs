@@ -31,6 +31,16 @@ test("saved Implement chain keeps first eligible provider at forced stakes", () 
   }
 });
 
+test("unmarked v2 Implement chain uses automatic ordering in the spawn preview", () => {
+  const role = { ...implement([codex, gemini, claude]), providersExplicit: false };
+  for (const stakes of ["normal", "mechanical"]) {
+    const expected = landing(routeFor(role, stakes));
+    assert.equal(expected.provider, gemini, stakes);
+    assert.deepEqual(ladderPick(role, ladder, stakes), expected, stakes);
+    assert.deepEqual(landing(landingPick(role, ladder, stakes)), expected, stakes);
+  }
+});
+
 test("saved Implement chain keeps its order within the quota bucket on spill", () => {
   const stakes = "normal";
   const role = implement([gemini, claude, codex]);
