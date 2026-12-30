@@ -1498,8 +1498,31 @@ function minUsablePieceShare(piece) {
   return Math.min(piece.text.length, headingNeed + 1 + bodyNeed);
 }
 
+function findOpenFence(text) {
+  const lines = text.split("\n");
+  let fence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence) {
+      if (isFenceClose(line, fence)) fence = null;
+    } else {
+      const m = FENCE_OPEN_RE.exec(line);
+      if (m && !(m[1][0] === "`" && m[2].includes("`"))) fence = { char: m[1][0], len: m[1].length, idx: i };
+    }
+  }
+  return fence;
+}
+
+function closeBaselineFence(text) {
+  const fence = findOpenFence(text);
+  return fence ? `${text}\n${fence.char.repeat(fence.len)}` : text;
+}
+
 function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
-  if (piece.text.length <= share) return piece.text;
+  if (piece.text.length <= share) {
+    const closed = closeBaselineFence(piece.text);
+    if (closed.length <= share) return closed;
+  }
   const headingNeed = piece.hasChildren
     ? piece.heading.length
     : Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
@@ -1525,34 +1548,20 @@ function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
     return atxTitle ? `${atxPrefix}${atxTitle}` : "";
   };
   const hPart = clipHeading(piece.heading, hLimit);
-  if (bodyFits) return hPart ? `${hPart}\n${piece.body}` : piece.body;
+  if (bodyFits) {
+    const closed = closeBaselineFence(hPart ? `${hPart}\n${piece.body}` : piece.body);
+    if (closed.length <= share) return closed;
+  }
   const bodyBudget = share - (hPart ? hPart.length + 1 : 0);
   const clipBody = (limit) => {
     const s = clipFn(piece.body, limit, true);
     return !s || !s.replace(/ …\(cut\)$/, "").trim() ? clipFn(piece.body, limit, false) : s;
   };
-  const findOpenFence = (text) => {
-    const lines = text.split("\n");
-    let fence = null;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (fence) {
-        if (isFenceClose(line, fence)) fence = null;
-      } else {
-        const m = FENCE_OPEN_RE.exec(line);
-        if (m && !(m[1][0] === "`" && m[2].includes("`"))) fence = { char: m[1][0], len: m[1].length, idx: i };
-      }
-    }
-    return fence;
-  };
   let bPart = clipBody(bodyBudget);
   const openFence = bPart ? findOpenFence(bPart) : null;
   if (openFence) {
     const reclipped = clipBody(bodyBudget - (openFence.len + 1));
-    const stillOpen = reclipped ? findOpenFence(reclipped) : null;
-    const closed = reclipped && stillOpen
-      ? `${reclipped}\n${stillOpen.char.repeat(stillOpen.len)}`
-      : reclipped;
+    const closed = closeBaselineFence(reclipped);
     if (closed && closed.length <= bodyBudget) {
       bPart = closed;
     } else {
