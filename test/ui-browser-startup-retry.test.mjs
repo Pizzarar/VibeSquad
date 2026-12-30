@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
-function fixture(t, newPage) {
+function fixture(t, newPage, { onContextClose } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browser-startup-"));
   const lock = path.join(dir, "slot-0.lock");
   const oldDir = process.env.VS_BROWSER_SLOTS_DIR;
@@ -39,6 +39,7 @@ function fixture(t, newPage) {
               assert.equal(JSON.parse(fs.readFileSync(lock, "utf8")).token, tokens[attempt - 1]);
               events.push(`context.close ${attempt}`);
               timings.push(Math.round(performance.now() - started));
+              onContextClose?.();
             },
             async newPage() {
               events.push(`newPage ${attempt}`);
@@ -129,6 +130,44 @@ test("abort during the first newPage releases its slot without trying again", as
   assert.equal(fx.warnings.mock.callCount(), 0);
   assert.equal(fs.existsSync(fx.lock), false);
 });
+
+test("abort during first context.close reports the page timeout once and skips the retry", async (t) => {
+  const abort = new AbortController();
+  const first = playwrightPageTimeout();
+  const fx = fixture(t, () => { throw first; }, {
+    onContextClose: () => abort.abort(new Error("fixture aborted during context.close")),
+  });
+  await assert.rejects(
+    fx.session(({ openPage }) => openPage(openOptions), { signal: abort.signal }),
+    err => {
+      assert.ok(err instanceof AggregateError);
+      assert.equal(err.errors.length, 1);
+      assert.equal(err.errors[0], first);
+      assert.match(err.message, /First page startup failure: slot 0, context\.newPage elapsed \d+ms/);
+      return true;
+    },
+  );
+  assert.deepEqual(fx.events, ["launch 1", "newContext 1", "newPage 1", "context.close 1", "browser.close 1"]);
+  assert.equal(fx.warnings.mock.callCount(), 0);
+  assert.equal(fs.existsSync(fx.lock), false);
+});
+
+for (const [label, runWork] of [
+  ["reading the browser getter", session => session.browser],
+  ["calling step directly", session => session.step("test work", () => {})],
+]) {
+  test(`newPage is not retried after ${label}`, async (t) => {
+    const first = playwrightPageTimeout();
+    const fx = fixture(t, () => { throw first; });
+    await assert.rejects(fx.session(async session => {
+      await runWork(session);
+      await session.openPage(openOptions);
+    }), err => err === first);
+    assert.deepEqual(fx.events, ["launch 1", "newContext 1", "newPage 1", "context.close 1", "browser.close 1"]);
+    assert.equal(fx.warnings.mock.callCount(), 0);
+    assert.equal(fs.existsSync(fx.lock), false);
+  });
+}
 
 test("a replacement newPage shares the original session deadline", async (t) => {
   const first = playwrightPageTimeout();
