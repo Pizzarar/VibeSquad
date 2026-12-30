@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { commandAgentVerb, parseArgs } from "../cli/vs.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const VS = join(ROOT, "cli", "vs.mjs");
@@ -35,4 +36,22 @@ test("idea-3867 L3: help and lead usage explain the limits of --force for handof
   assert.ifError(usage.error);
   assert.equal(usage.status, 1, usage.stdout + usage.stderr);
   assert.match(usage.stderr, /For a healthy self-handoff, --force still requires --reason/);
+});
+
+test("idea-3867 L5: lead handoff requires text for an explicit --reason", async () => {
+  const argv = ["lead", "handoff"];
+  assert.throws(() => parseArgs([...argv, "--reason"]), /--reason needs a value/);
+  assert.throws(() => parseArgs([...argv, "--reason", "--force"]), /--reason needs a value/);
+  assert.throws(() => parseArgs(["--reason", "--force", ...argv]), /--reason needs a value/);
+  const valid = parseArgs([...argv, "--reason", "the owner asked", "--force"]);
+  assert.equal(valid.reason, "the owner asked");
+  assert.equal(valid.force, true);
+  assert.equal(parseArgs([...argv, "--reason=--force was requested"]).reason, "--force was requested");
+
+  for (const reason of [true, "", "   "]) {
+    await assert.rejects(
+      commandAgentVerb("lead", { _: ["handoff"], reason }, () => assert.fail("unexpected handoff request")),
+      /--reason needs a non-empty explanation/,
+    );
+  }
 });

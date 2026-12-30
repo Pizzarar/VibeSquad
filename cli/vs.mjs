@@ -313,6 +313,7 @@ const PROPOSAL_FIELDS = new Set(Object.values(PROPOSAL_WRITES).flatMap(({ fields
 
 export function parseArgs(argv) {
   const flags = { _: [], ref: [], alt: [] };
+  let reasonConsumedOption = false;
   const valued = new Set([
     "reason",
     "toSquad",
@@ -538,6 +539,7 @@ export function parseArgs(argv) {
     if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
       throw new Error("--owner-go needs a non-empty approval reference");
     }
+    if (key === "reason" && inline === undefined && value.startsWith("--")) reasonConsumedOption = true;
     if (flags._[0] === "review-waiver" && key === "branch") (flags.branches ??= []).push(value);
     else if (flags._[0] === "review-waiver" && key === "commit") (flags.commits ??= []).push(value);
     else if (flags._[0] === "review-waiver" && key === "writer") (flags.writers ??= []).push(...value.split("+").filter(Boolean));
@@ -549,6 +551,9 @@ export function parseArgs(argv) {
     else if (key === "alt") flags.alt.push(value);
     else flags[key] = value;
     if (key === "team") (flags.teamList ??= []).push(value); // E6c: `vs pair --team a --team b,c`
+  }
+  if (flags._[0] === "lead" && flags._[1]?.toLowerCase() === "handoff" && reasonConsumedOption) {
+    throw new Error("--reason needs a value");
   }
   if (flags._[0] === "review-waiver" && flags.all && argv.some(arg => arg.startsWith("--all=")))
     throw new Error("--all takes no value");
@@ -3307,6 +3312,9 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
     const sub = String(flags._.shift() ?? "").toLowerCase();
     if (sub !== "handoff" && sub !== "retire") {
       throw new Error(`usage: ${leadUsage}. ${leadHandoffHelp}`);
+    }
+    if (sub === "handoff" && flags.reason !== undefined && (typeof flags.reason !== "string" || !flags.reason.trim())) {
+      throw new Error("vs lead handoff --reason needs a non-empty explanation");
     }
     if (flags.profile === true || (flags.profile !== undefined && !String(flags.profile).trim())) throw new Error('vs lead handoff --profile needs a lead profile name (see `vs profiles --role lead`)');
     if (sub === "retire" && flags.profile !== undefined) throw new Error("vs lead retire does not take --profile (it only applies to vs lead handoff)");
