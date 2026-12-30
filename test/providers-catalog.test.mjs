@@ -863,6 +863,118 @@ test('idea-4328: async export verifies uncited changes on a real Git descendant 
   }
 });
 
+test('E2a: Usage JSON exports attested verdicts and only unambiguous inferred links', async () => {
+  const repo = tmp();
+  const foreign = tmp();
+  const mirror = tmp();
+  const day = '2026-12-20';
+  const clock = Date.parse(day);
+  const iso = (seconds) => new Date(clock + seconds * 1000).toISOString();
+  const git = (...args) => execFileSync('git', args, {
+    cwd: repo, encoding: 'utf8', env: {
+      ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.com',
+      GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.com',
+      GIT_AUTHOR_DATE: iso(60), GIT_COMMITTER_DATE: iso(60),
+    },
+  }).trim();
+  git('init', '-qb', 'main');
+  execFileSync('git', ['init', '-q', foreign]);
+  const tree = git('write-tree');
+  const base = git('commit-tree', tree, '-m', 'base');
+  const tip = git('commit-tree', tree, '-p', base, '-m', 'failed tip');
+  const next = git('commit-tree', tree, '-p', tip, '-m', 'next tip');
+  const landing = git('commit-tree', tree, '-p', base, '-p', tip, '-m', "Merge branch 'unit-land' (@usa)");
+  git('update-ref', 'refs/heads/main', landing);
+  git('clone', '--quiet', repo, mirror);
+  const oldRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_ROOT = repo;
+  const run = async ({ extra, decisions, squad, duplicateLanding, nextAt = 30, until = day, since = day } = {}) => {
+    const home = tmp();
+    fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [
+      { id: 'usage', paths: duplicateLanding ? [repo, mirror] : [repo], lanes: [{ id: 'usage-lane', code: 'usa' }] },
+      { id: 'foreign', paths: [foreign], lanes: [] },
+    ] }));
+    const logs = new Map();
+    function add(team, row) {
+      if (!logs.has(team)) logs.set(team, []);
+      logs.get(team).push(row);
+    }
+    const record = (id, seconds, branch, hash, options = {}) => {
+      const { cwd = repo, team = 'usage', kind = 'PASS', assigned = hash, reviewedBase, missingRun = false } = options;
+      if (!missingRun) writeAgent(home, id, [
+        { type: 'created', ts: clock, provider: 'codex', model: 'gpt-6.2-sol', cwd, meta: {
+          team, lane: 'usage-lane', role: 'worker', profile: 'Review',
+        } },
+      ]);
+      const row = { type: 'done', ts: iso(seconds), text: 'private finding fixture', verdict: {
+        reviewer: id, branch, assigned_tip: assigned, review_base: reviewedBase,
+        line: `${kind} ${kind === 'FAIL' ? '1/0/0' : '0/0/0'} ${hash}`, findings: ['private finding fixture'],
+      } };
+      add(team, row);
+      return row;
+    };
+    const decision = (refs = [tip, landing], seconds = 70, team = 'usage') => add(team, {
+      type: 'decision', ts: iso(seconds), refs,
+      text: `verdict override (push) by fixture: tip ${refs[0].slice(0, 8)} merge ${refs[1].slice(0, 8)} private decision fixture [idea-883 vs.verdictOverride]`,
+    });
+    record('fail', 10, 'unit-chain', tip, { kind: 'FAIL' });
+    const pass = record('next', nextAt, 'unit-chain', next, { reviewedBase: tip });
+    add('usage', { ...pass, ts: iso(nextAt + 1) });
+    record('land-fail', 10, 'unit-land', tip, { kind: 'FAIL' });
+    record('short', 10, 'unit-short', tip.slice(0, 8), { kind: 'FAIL' });
+    record('foreign', 20, 'unit-chain', next, { cwd: foreign, team: 'foreign', reviewedBase: tip });
+    record('other-branch', 20, 'unit-other', next, { reviewedBase: tip });
+    extra?.(record);
+    if (decisions) decisions(decision, add);
+    else { decision(); decision(undefined, 71); }
+    for (const [team, rows] of logs) {
+      const dir = path.join(home, 'teams', team);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'log.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+    }
+    const opts = { home, now: () => clock + 86400_000 * 3, since, until, squad };
+    const report = await getUsageExport(opts);
+    if (squad === 'usage') assert.ok(report.merged.units.some((unit) => unit.sha === landing), JSON.stringify(report.gitSource));
+    assert.equal('reviewVerdictEvidence' in await getUsageExport({ ...opts, markdown: true }), false);
+    return report.reviewVerdictEvidence.rows;
+  };
+  const byReviewer = (rows, id) => rows.find((row) => row.reviewer === id);
+  try {
+    const rows = await run({ squad: 'usage' });
+    assert.equal(rows.length, 5);
+    assert.equal(rows.filter((row) => row.reviewer === 'next').length, 1);
+    assert.deepEqual(byReviewer(rows, 'fail').successor, { provenance: 'inferred', reviewer: 'next', tip: next, at: iso(30) });
+    assert.deepEqual(byReviewer(rows, 'land-fail').override, { provenance: 'logged-override-link-inferred', landing, refs: [tip, landing] });
+    assert.equal(byReviewer(rows, 'fail').override, null);
+    assert.equal(byReviewer(rows, 'short').tip, null);
+    assert.equal(byReviewer(rows, 'short').successor, null);
+    assert.doesNotMatch(JSON.stringify(rows), /private (finding|decision) fixture/);
+    assert.deepEqual(await run({ since: '2026-12-21', until: '2026-12-21' }), []);
+    const clipped = await run({ nextAt: 86430 });
+    assert.equal(byReviewer(clipped, 'next'), undefined);
+    assert.equal(byReviewer(clipped, 'fail').successor, null);
+    assert.equal(byReviewer(await run({ duplicateLanding: true }), 'land-fail').override, null);
+    for (const extra of [
+      (record) => record('tie', 30, 'unit-chain', next, { reviewedBase: tip }),
+      (record) => record('incomplete', 20, 'unit-chain', next.slice(0, 8), { reviewedBase: tip }),
+      (record) => record('unknown-repo', 20, 'unit-chain', next, { reviewedBase: tip, missingRun: true }),
+      (record) => record('other-squad', 20, 'unit-chain', next, { reviewedBase: tip, team: 'foreign' }),
+      (record) => record('next', 31, 'unit-chain', next, { kind: 'FAIL', reviewedBase: tip }),
+    ]) assert.equal(byReviewer(await run({ extra }), 'fail').successor, null);
+    for (const decisions of [
+      () => {},
+      (decision) => decision([tip.slice(0, 8), landing]),
+      (decision) => decision([tip, next]),
+      (decision) => { decision(); decision([tip, next]); },
+      (decision) => decision(undefined, 70, 'foreign'),
+      (_decision, add) => add('usage', { type: 'decision', ts: iso(70), refs: [tip, landing], text: 'unrelated decision' }),
+    ]) assert.equal(byReviewer(await run({ decisions }), 'land-fail').override, null);
+  } finally {
+    if (oldRoot === undefined) delete process.env.VIBESQUAD_ROOT;
+    else process.env.VIBESQUAD_ROOT = oldRoot;
+  }
+});
+
 test('usage v2: byProfile falls back to the single worker in the lane when cwd does not match', () => {
   const home = tmp();
   clearUsageCache();

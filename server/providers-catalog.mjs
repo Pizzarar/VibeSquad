@@ -1149,7 +1149,8 @@ function logLinesUnsafe(file, maxBytes) {
       let e;
       try { e = JSON.parse(line); } catch { continue; }
       if (!e || typeof e !== "object") continue;
-      c.recs.push({ ts: e.ts, t: tsMs(e.ts), lane: e.lane, type: e.type, text: e.text, team: e.team, squad: e.squad, agent: e.agent, role: e.role, plan: e.plan, pass: e.pass, ...(e.type === "done" && e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}), ...(e.type === "done" && typeof e.text === "string" && /^(UNVERIFIED \([^)]*\): )?NO-VERDICT:/.test(e.text) && Array.isArray(e.refs) ? { refs: e.refs } : {}), ...(Array.isArray(e.refs) && e.refs.some((r) => typeof r === "string" && /(^|[\\/])vs-test-tmp([\\/]|$)/.test(r)) ? { testRef: true } : {}) }); // t = tsMs(ts), parsed once; usa-60: the server-attested done.verdict rides along
+      const override = e.type === "decision" ? loggedVerdictOverride(e) : null;
+      c.recs.push({ ts: e.ts, t: tsMs(e.ts), lane: e.lane, type: e.type, text: e.text, team: e.team, squad: e.squad, agent: e.agent, role: e.role, plan: e.plan, pass: e.pass, ...(e.type === "done" && e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}), ...(e.type === "done" && typeof e.text === "string" && /^(UNVERIFIED \([^)]*\): )?NO-VERDICT:/.test(e.text) && Array.isArray(e.refs) ? { refs: e.refs } : {}), ...(override && { loggedVerdictOverride: override }), ...(Array.isArray(e.refs) && e.refs.some((r) => typeof r === "string" && /(^|[\\/])vs-test-tmp([\\/]|$)/.test(r)) ? { testRef: true } : {}) }); // t = tsMs(ts), parsed once; usa-60: the server-attested done.verdict rides along
     }
     c.offset += lastNl + 1; // a trailing partial line is re-read next time
   }
@@ -2570,7 +2571,7 @@ function firstTryTally(units) {
  * `reviewerRuns` = [{ agentId, verdictLines }] of EVERY Squad's reviewer runs (a squad filter must not hide a verdict). Each entry { verdict, hash, tsMs, reviewer, origin }. A unit takes the entries whose hash is a prefix of one of its branch
  * commits (branchShas), deduped by (reviewer, hash): the attested entry wins over the same reviewer's runner line.
  */
-function buildReviewVerdictIndex(home, reviewerRuns) {
+function buildReviewVerdictIndex(home, reviewerRuns, overrides) {
   const byPrefix = new Map();
   const add = (e) => getOrSet(byPrefix, e.hash.slice(0, 7), () => []).push(e);
   const dir = home || vibesquadHome();
@@ -2581,10 +2582,14 @@ function buildReviewVerdictIndex(home, reviewerRuns) {
         const p = join(teams, t, "log.jsonl");
         if (!existsSync(p)) continue;
         for (const e of logLines(p)) {
+          const override = e.loggedVerdictOverride;
+          if (overrides && override) {
+            getOrSet(overrides, JSON.stringify([t, override.tip.slice(0, 8)]), () => []).push({ ...override, at: e.t });
+          }
           if (e.type !== "done" || !e.verdict) continue;
           const v = entryVerdict({ type: "done", verdict: e.verdict });
           if (!v || isDocsTarget(v.hash) || !/^[0-9a-f]{7,40}$/.test(v.hash)) continue;
-          add({ verdict: v.verdict, hash: v.hash, tsMs: e.t ?? null, atMs: tsMs(e.ts), reviewer: v.reviewer, branch: v.branch, assignedTip: v.assignedTip, reviewBase: v.reviewBase, reviewTip: v.reviewTip, origin: "attested" }); // usa-128 r2: team-log entries stamp `ts` (ISO), not `t`: tsMs stays as legacy, atMs is the real order key for the tip verdict
+          add({ verdict: v.verdict, hash: v.hash, tsMs: e.t ?? null, atMs: tsMs(e.ts), reviewer: v.reviewer, branch: v.branch, assignedTip: v.assignedTip, reviewBase: v.reviewBase, reviewTip: v.reviewTip, origin: "attested", team: t }); // usa-128 r2: team-log entries stamp `ts` (ISO), not `t`: tsMs stays as legacy, atMs is the real order key for the tip verdict
         }
       }
     } catch { /* no team logs */ }
@@ -2633,6 +2638,121 @@ function reviewerRepo(cwd, repos) {
     if (matches.length === 1) return matches[0].root;
   }
   return null;
+}
+
+// The hook's legacy decision format identifies the event. Its structured refs carry the hashes.
+function loggedVerdictOverride(entry) {
+  if (!Array.isArray(entry.refs) || entry.refs.length !== 2) return null;
+  const [tip, landing] = entry.refs;
+  if (![tip, landing].every((ref) => typeof ref === "string" && /^[0-9a-f]{8,64}$/.test(ref))) return null;
+  const marker = /^verdict override \((?:merge|push)\) by [^\r\n]+?: tip ([0-9a-f]{8}) merge ([0-9a-f]{8}) [^\r\n]*\[idea-883 vs\.verdictOverride\]$/.exec(entry.text ?? "");
+  if (!marker || !tip.startsWith(marker[1]) || !landing.startsWith(marker[2])) return null;
+  return { tip, landing };
+}
+
+/** Export observations independently of scoring. A changed tip needs an exact recorded range
+ * from the failed tip. The landing join uses only the bounded merge walk's exact second parent. */
+function* exportReviewVerdictEvidence(index, runs, overrides, units, parentsByRepo, { home, now, since, until, squad, canonSquad }) {
+  const repos = readSquadRepos(home, now);
+  const byReviewer = new Map(runs.map((run) => [run.agentId, run]));
+  const byRun = new Map();
+  const rootsByCwd = new Map();
+  const inWindow = (at) => at != null && at <= now() && (!since || dayOf(at) >= since) && (!until || dayOf(at) <= until);
+  let count = 0;
+  for (const entries of index.values()) for (const e of entries) {
+    if (++count % USAGE_STEP_EVERY === 0) yield;
+    if (e.origin !== "attested" || (e.atMs != null && (e.atMs > now() || (until && dayOf(e.atMs) > until)))) continue;
+    const run = byReviewer.get(e.reviewer);
+    const team = canonSquad(run?.squad ?? e.team);
+    const stamp = run?.st.reviewStamp;
+    const branch = e.branch ?? stamp?.branch ?? null;
+    const tip = e.assignedTip || e.reviewTip || stamp?.tip || e.hash;
+    const conflict = !!(stamp?.conflict || (stamp && (
+      branch !== stamp.branch || tip !== stamp.tip || (e.reviewBase && e.reviewBase !== stamp.base)
+    )) || (e.reviewTip && e.reviewTip !== tip) || !tip.startsWith(e.hash));
+    const exact = !conflict && SHA_RE.test(tip) ? tip : null;
+    const root = getOrSet(rootsByCwd, run?.st.cwd, () => reviewerRepo(run?.st.cwd, repos));
+    const base = e.reviewBase || stamp?.base;
+    const recordedBase = SHA_RE.test(base ?? "") ? base : null;
+    const key = JSON.stringify([team, e.reviewer]);
+    const records = getOrSet(byRun, key, () => new Map());
+    const identity = JSON.stringify([branch, exact ?? e.hash, e.verdict]);
+    const old = records.get(identity);
+    if (!old) records.set(identity, { reviewer: e.reviewer, team, branch, root, tip: exact, verdict: e.verdict,
+      at: e.atMs, base: recordedBase, conflict });
+    else {
+      if (old.at == null || (e.atMs != null && e.atMs < old.at)) old.at = e.atMs;
+      if (recordedBase && old.base && old.base !== recordedBase) old.conflict = true;
+      old.base ??= recordedBase;
+      old.conflict ||= conflict;
+    }
+  }
+
+  const observations = [];
+  const history = new Map();
+  const unresolvedRepo = new Map();
+  for (const records of byRun.values()) for (const row of records.values()) {
+    row.conflict ||= records.size > 1;
+    if ((!squad || row.team === squad) && (row.at == null ? !since && !until : inWindow(row.at))) observations.push(row);
+    if (!row.branch) continue;
+    const branchKey = JSON.stringify([row.team, row.branch]);
+    if (!row.root) getOrSet(unresolvedRepo, branchKey, () => []).push(row);
+    else getOrSet(history, JSON.stringify([row.root, row.branch]), () => []).push(row);
+  }
+  const successors = new Map();
+  for (const branch of history.values()) {
+    if (++count % USAGE_STEP_EVERY === 0) yield;
+    branch.sort((a, b) => (a.at ?? -Infinity) - (b.at ?? -Infinity));
+    if (branch[0].at == null) continue;
+    for (let i = 0; i + 1 < branch.length; i++) {
+      const previous = branch[i - 1], current = branch[i], next = branch[i + 1];
+      if (current.conflict || next.conflict || !current.tip || !next.tip || current.reviewer === next.reviewer) continue;
+      if (current.team !== next.team || !inWindow(next.at)) continue;
+      if (previous?.at === current.at || next.at === current.at || next.at === branch[i + 2]?.at) continue;
+      if (next.tip !== current.tip && next.base !== current.tip) continue;
+      const unknown = unresolvedRepo.get(JSON.stringify([current.team, current.branch]));
+      if (unknown?.some((row) => row.at == null || (row.at >= current.at && row.at <= next.at))) continue;
+      successors.set(current, { provenance: "inferred", reviewer: next.reviewer, tip: next.tip, at: new Date(next.at).toISOString() });
+    }
+  }
+
+  const landings = new Map();
+  for (const unit of units) {
+    if (!unit.repo || !SHA_RE.test(unit.sha)) continue;
+    getOrSet(landings, JSON.stringify([canonSquad(unit.squad), unit.sha]), () => []).push(unit);
+  }
+  const repoRootsByName = new Map();
+  for (const repo of repos) getOrSet(repoRootsByName, repo.name, () => []).push(reviewerRepo(repo.root, repos));
+  function overrideOf(row, repo) {
+    if (row.verdict !== "FAIL" || row.conflict || !row.tip || !row.branch || row.at == null) return null;
+    const roots = repoRootsByName.get(repo);
+    if (roots?.length !== 1 || roots[0] !== row.root) return null;
+    const matches = (overrides.get(JSON.stringify([row.team, row.tip.slice(0, 8)])) ?? []).filter((entry) =>
+      row.tip.startsWith(entry.tip) && inWindow(entry.at) && entry.at > row.at);
+    const hashes = new Set(matches.map((entry) => entry.landing));
+    if (hashes.size !== 1 || !matches.some((entry) => entry.tip === row.tip)) return null;
+    const [landing] = hashes;
+    // A decision has no repo field. The same landing in two of the Squad's repos is ambiguous.
+    const units = landings.get(JSON.stringify([row.team, landing]));
+    if (units?.length !== 1 || units[0].repo !== repo || units[0].unit !== row.branch) return null;
+    const landedAt = tsMs(units[0].mergedAt);
+    if (!inWindow(landedAt) || row.at >= landedAt || parentsByRepo?.get(repo)?.get(landing)?.[1] !== row.tip) return null;
+    return { provenance: "logged-override-link-inferred", landing, refs: [row.tip, landing] };
+  }
+
+  observations.sort((a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity)
+    || a.reviewer.localeCompare(b.reviewer) || a.verdict.localeCompare(b.verdict));
+  return {
+    total: observations.length,
+    limit: MAX_COMMITS,
+    note: "Null links indicate missing, conflicting, or out-of-scope evidence. Successors infer chronology and exact-tip continuity. Override links infer a match to logged refs and a landing.",
+    rows: observations.slice(0, MAX_COMMITS).map((row) => {
+      const repo = row.root ? basename(row.root) : null;
+      return { reviewer: row.reviewer, squad: row.team, repo, branch: row.branch, tip: row.tip, verdict: row.verdict,
+        at: row.at == null ? null : new Date(row.at).toISOString(), provenance: "attested",
+        successor: successors.get(row) ?? null, override: overrideOf(row, repo) };
+    }),
+  };
 }
 
 /** Judge the recorded review sequence, including open branches. An independent same-tip PASS can overturn a FAIL
@@ -5846,7 +5966,7 @@ export function startUsageWarm({ delayMs = USAGE_WARM_DELAY_MS, warm = warmUsage
 
 /** getUsage() for request paths: warm caches off the loop, then the aggregate in slices. Same result as getUsage(opts). */
 export function getUsageAsync(opts = {}) {
-  const key = JSON.stringify([opts.home ?? null, opts.since ?? null, opts.until ?? null, opts.squad ?? null, clampLeadLongThreshold(opts.leadLongThreshold), !!opts.usageReview?.suppressSchedule, !!opts.forExport]);
+  const key = JSON.stringify([opts.home ?? null, opts.since ?? null, opts.until ?? null, opts.squad ?? null, clampLeadLongThreshold(opts.leadLongThreshold), !!opts.usageReview?.suppressSchedule, !!opts.forExport, !!opts.includeReviewVerdictEvidence]);
   const ttl = opts.git ? 0 : (opts.cacheMs ?? USAGE_RESULT_TTL_MS);
   const cached = usageResults.get(key);
   const clock = opts.now ?? Date.now;
@@ -6295,7 +6415,7 @@ function* usageSteps(opts = {}) {
   const homeDir = opts.home || vibesquadHome();
   return yield* withLogView(isForbiddenRealHome(homeDir) ? [] : vsLogFiles(homeDir), usageRollupSteps({ ...opts, now: () => startedAt }));
 }
-function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now, warmed, noSyncGit = false, forExport = false }) {
+function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now, warmed, noSyncGit = false, forExport = false, includeReviewVerdictEvidence = false }) {
   const homeDir = home || vibesquadHome();
   const meteredSpend = forExport ? new Map() : null;
   const weekEnd = forExport ? Math.min(now(), until ? Date.parse(until) + 86400_000 - 1 : Infinity) : 0;
@@ -6485,7 +6605,12 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   const dispatchIndex = buildDispatchBurstIndex(agents);
   yield;
   const reviewerRuns = allAgentSquads.filter((a) => classifyJobKind(a.st) === "reviewer");
-  const verdictIndex = buildReviewVerdictIndex(home, reviewerRuns); // usa-60
+  const loggedOverrides = includeReviewVerdictEvidence ? new Map() : null;
+  const verdictIndex = buildReviewVerdictIndex(home, reviewerRuns, loggedOverrides); // usa-60
+  const reviewVerdictEvidence = loggedOverrides && (yield* exportReviewVerdictEvidence(
+    verdictIndex, reviewerRuns, loggedOverrides, mergedRawAll, mergedRawAll.commitParentsByRepo,
+    { home, now, since, until, squad: squadTarget, canonSquad },
+  ));
   /** usa-60: a unit's review outcome (shared by merged.units and the unfiltered autonomy.bySquad rows). */
   const reviewOutcomeOf = (u) => {
     const verdicts = unitReviewVerdicts(verdictIndex, u.branchShas);
@@ -7011,6 +7136,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
     squad, squads, autonomy, gitSource,
     [USAGE_REVIEW_SCOPE]: { since, until },
     ...(meteredSpend && { meteredSpend, [EXPORT_SCOPE]: { since, until, weekStartDay, weekEndDay, weekEnd } }),
+    ...(reviewVerdictEvidence && { reviewVerdictEvidence }),
     providers,
     planScores,
     note: "Cost is summed from turn_done.costUsd; token counts come from adapter usage events and are 0 for logs that have none.",
@@ -7177,7 +7303,8 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
     throw Object.assign(new Error(message), { status: 400 });
   }
   const { meteredSpend, ...usage } = await getUsageAsync({
-    ...opts, home, since, until, now: () => snapshot, forExport: true, usageReview: { ...usageReview, suppressSchedule: true },
+    ...opts, home, since, until, now: () => snapshot, forExport: true, includeReviewVerdictEvidence: !markdown,
+    usageReview: { ...usageReview, suppressSchedule: true },
   });
   // Trust is a current, all-history snapshot. A date or Squad filter must never hide a reset.
   const [scorecards, earnedTrust] = await Promise.all([
