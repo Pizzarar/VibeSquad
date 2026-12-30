@@ -379,7 +379,7 @@ export function ownUnitFromText(text) {
   return m ? m[1] : null;
 }
 
-// merges = [{ts, branch}] (first-parent merge commits on the selected mainline).
+// merges = [{ts, branch}] (first-parent merges with mainline back-merges excluded; null branch means unattributed).
 export function fixerBucket(runs, merges = []) {
   const units = {};
   for (const x of runs) {
@@ -389,6 +389,8 @@ export function fixerBucket(runs, merges = []) {
     e.runs.push(x); e.workers.add(x.id); if (x.lane) e.lanes.add(x.lane); e.firstTs = Math.min(e.firstTs, x.ts);
   }
   const r = { unitsSeen: Object.keys(units).length, multiWorker: [], laneBounce: [], fixAfterMerge: [], classes: Object.fromEntries(FIXER_CLASSES.map((c) => [c, []])), successorClasses: Object.fromEntries(FIXER_CLASSES.map((c) => [c, 0])) };
+  const attributedMerges = merges.filter((m) => m.branch !== null);
+  r.mergeAttribution = { attributed: attributedMerges.length, unattributed: merges.length - attributedMerges.length };
   for (const [u, e] of Object.entries(units)) {
     if (e.workers.size >= 2) {
       r.multiWorker.push([u, e.workers.size]);
@@ -401,7 +403,7 @@ export function fixerBucket(runs, merges = []) {
     if (e.lanes.size >= 2) r.laneBounce.push([u, [...e.lanes].join(',')]);
     if (FIX_UNIT.test(u)) {
       const base = u.replace(/-?(fix|followup|hotfix|regress|redo)\w*/g, '').replace(/-+$/, '');
-      const hit = merges.find((m) => m.branch !== u && e.firstTs - m.ts >= 0 && e.firstTs - m.ts <= FIX_WINDOW_MS && base.length > 8 && (m.branch.startsWith(base) || base.startsWith(m.branch)));
+      const hit = attributedMerges.find((m) => m.branch !== u && e.firstTs - m.ts >= 0 && e.firstTs - m.ts <= FIX_WINDOW_MS && base.length > 8 && (m.branch.startsWith(base) || base.startsWith(m.branch)));
       if (hit) r.fixAfterMerge.push([u, hit.branch]);
     }
   }
@@ -414,19 +416,26 @@ const BACK_MERGE_RE = /^Merge (?:(?:remote-tracking )?branch '(?:[^/'\s]+\/)?(?:
 const BATCH_BRANCH_RE = /^Merge ([A-Za-z0-9][A-Za-z0-9._/-]*[-/][A-Za-z0-9._/-]*[A-Za-z0-9])(.*)$/i;
 const BATCH_SUFFIX_RE = /^(?:$|:|\s+into\b|\s+\((?:[0-9a-f]{7,64}|idea-\d+|@[^)]+)\)|\s+(?:\+\s*)?[0-9a-f]{7,64}(?=:|$|\s+(?:into\b|\()))/i;
 const BATCH_FOLLOWUP_RE = /^\s+(?:[\w.-]+\s+)*(?:fix|delta)\s+(?:\([0-9a-f]{7,64}\)|[0-9a-f]{7,64}|\(@[^)]+\))(?=\s|$)/i;
+const AMBIGUOUS_MERGE_PREFIX_RE = /^Merge (?:@[A-Za-z0-9._-]+\s+)?(?:(?:branch|worktree)(?=[\s:/-]|$)|idea-\d+(?=[\s:,(]|$))/i;
+
+function normalizeMergeSubject(subject) {
+  // Strip leading tags such as `[batch]` or `(@usa usa-108)`.
+  return String(subject ?? '').trim().replace(/^(?:(?:\[[^\]]+\]|\(@[^)]+\))\s+)+/, '');
+}
 
 export function parseMergeBranch(subject) {
-  let s = String(subject ?? '').trim();
-  // Strip leading tags such as `[batch]` or `(@usa usa-108)`.
-  s = s.replace(/^(?:(?:\[[^\]]+\]|\(@[^)]+\))\s+)+/, '');
+  const s = normalizeMergeSubject(subject);
   if (BACK_MERGE_RE.test(s)) return null;
+  const quotedBranch = /^Merge branch '([^'\s]+)'(?=[\s:,(]|$)/i.exec(s)?.[1]
+    ?? /^Merge remote-tracking branch '[^/'\s]+\/([^'\s]+)'(?=[\s:,(]|$)/i.exec(s)?.[1];
+  if (quotedBranch) return quotedBranch;
+  // Idea IDs and branch/worktree prose do not identify a source ref by themselves.
+  if (AMBIGUOUS_MERGE_PREFIX_RE.test(s)) return null;
   const batch = BATCH_BRANCH_RE.exec(s);
-  return /^Merge branch '([^']+)'(?=[\s:,(]|$)/i.exec(s)?.[1]
-    ?? /^Merge remote-tracking branch '[^/'\s]+\/([^']+)'(?=[\s:,(]|$)/i.exec(s)?.[1]
-    ?? /^Merge commit '([0-9a-f]{7,64})'(?=[\s:,(]|$)/i.exec(s)?.[1]
+  return /^Merge commit '([0-9a-f]{7,64})'(?=[\s:,(]|$)/i.exec(s)?.[1]
     ?? /^Merge commit ([0-9a-f]{7,64})(?=[\s:,(]|$)/i.exec(s)?.[1]
     ?? /^Merge @[A-Za-z0-9._-]+\s+([A-Za-z0-9][A-Za-z0-9._-]*-[A-Za-z0-9._-]*[A-Za-z0-9])(?=[:\s,]|$)/i.exec(s)?.[1]
-    ?? /^Merge @[A-Za-z0-9._-]+(?:\s+[^(\s]+)*\s+\(([A-Za-z0-9][A-Za-z0-9._/-]*)\)(?=[:\s,]|$)/i.exec(s)?.[1]
+    ?? /^Merge @[A-Za-z0-9._-]+(?:\s+(?!(?:branch|worktree)(?=\s))[^(\s]+)*\s+\(([A-Za-z0-9][A-Za-z0-9._/-]*)\)(?=[:\s,]|$)/i.exec(s)?.[1]
     // Batch subjects put the branch before a summary, target, or commit ID.
     ?? (batch && (BATCH_SUFFIX_RE.test(batch[2]) || BATCH_FOLLOWUP_RE.test(batch[2])) ? batch[1] : null)
     ?? /^Merge pull request #\d+ from [^/\s]+\/(\S*[^\s.,:;)])/.exec(s)?.[1]
@@ -469,10 +478,11 @@ export function gitMerges(repo) {
       stdio: ['ignore', 'pipe', 'ignore'],
     });
     return out.split('\n').map((l) => {
-      const m = /^(\d+) (.+)$/.exec(l);
+      const m = /^(\d+) (.*)$/.exec(l);
       if (!m) return null;
       const branch = parseMergeBranch(m[2]);
-      return branch ? { ts: +m[1] * 1000, branch } : null;
+      if (branch === null && BACK_MERGE_RE.test(normalizeMergeSubject(m[2]))) return null;
+      return { ts: +m[1] * 1000, branch };
     }).filter(Boolean);
   } catch { return []; }
 }
@@ -834,6 +844,7 @@ function printWaste({ buckets, ownerInputs, stampsByLane, waste: { relay, handof
   console.log('    fixture runs by lane:', JSON.stringify(handoffs.fixtureByLane));
   for (const [lane, c] of Object.entries(handoffs.churn)) console.log(`    churn ${lane}: runs ${c.runs} (handoff successors ${c.handoffSuccessors}, fresh ${c.freshSpawns}, thin <5 outputs ${c.thinRuns}, under100k ${c.under100k})`);
   console.log(`(4) fixers: ${fixers.unitsSeen} units seen; 2+ implementers ${fixers.multiWorker.length}; across lanes ${fixers.laneBounce.length}; fix unit <24h after merge ${fixers.fixAfterMerge.length}`);
+  console.log(`    First-parent merges: ${fixers.mergeAttribution.attributed} attributed, ${fixers.mergeAttribution.unattributed} unattributed (mainline back-merges excluded)`);
   for (const c of FIXER_CLASSES) console.log(`    class ${c}: ${fixers.classes[c].length} units (${fixers.successorClasses[c]} extra implementers) ${JSON.stringify(fixers.classes[c].slice(0, 8))}`);
   console.log('    multi-worker:', JSON.stringify(fixers.multiWorker.slice(0, 15)));
   console.log('    lane bounce:', JSON.stringify(fixers.laneBounce.slice(0, 10)));
