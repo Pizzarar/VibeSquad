@@ -1081,6 +1081,24 @@ test('E2b: Usage JSON joins completed Review finding evidence within the direct 
     assert.equal(sha256.first.findingEvidence.tip, full);
   });
 
+  await t.test('idea-4400: a verdict-only base preserves exact-tip evidence but supplies no changed-tip link', async () => {
+    const { review_base: _stampedBase, ...verdict } = nextDone.verdict;
+    const rangedDone = (reviewedTip) => ({ ...nextDone, verdict: {
+      ...verdict, line: `VERDICT: PASS 0/0/0 ${tip}..${reviewedTip}`,
+    } });
+
+    const matching = await fixture({ later: [nextMetric, rangedDone(next)] });
+    assert.equal(matching.last.tip, next);
+    assert.equal(matching.last.findingEvidence.tip, next);
+    assert.equal(matching.first.successor, null);
+    assert.deepEqual(matching.last.findingEvidence.dispositions, []);
+
+    const mismatched = await fixture({ later: [nextMetric, rangedDone('c'.repeat(40))] });
+    assert.equal(mismatched.last.tip, null);
+    assert.equal(mismatched.last.findingEvidence, undefined);
+    assert.equal(mismatched.first.successor, null);
+  });
+
   await t.test('missing, competing, spoofed, and invalid records preserve verdicts without attaching evidence', async () => {
     for (const prior of [
       [priorDone],
