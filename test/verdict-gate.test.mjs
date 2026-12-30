@@ -36,7 +36,7 @@ const { createVibesquadMiddleware, digestLogRecord, verbatimDigestText } = await
 const { STANDING_RULES, renderLessonsDigest } = await import("../server/lessons.mjs");
 const { classifyItem, itemVerdict, verdictBlock } = await import("../server/watch-sets.mjs");
 const { resolveInRepo } = await import("../server/push-guard.mjs");
-const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS, VERDICT_LINE_RE, EMPHASIS_CHARS, reportsFailure } = await import("../server/verdict.mjs");
+const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, classifyVerdict, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS, VERDICT_LINE_RE, EMPHASIS_CHARS, reportsFailure } = await import("../server/verdict.mjs");
 const { LEGACY_PROFILE_ALIASES } = await import("../server/profile-aliases.mjs");
 const { LEGACY_PROFILE_ROLES } = await import("../server/legacy-profile-roles.mjs");
 const { commandVerdict } = await import("../cli/vs.mjs");
@@ -1142,6 +1142,34 @@ test("vs verdict --plan binds even an untracked plan to its exact bytes and neve
   assert.equal(latestRecordedVerdict([{ type: "done", verdict }], sha), null);
   writeFileSync(path.join(cwd, plan), "Version 1\n");
   assert.equal((await jsonVerdict(id, cwd, { plan })).code, GATE_EXIT.staleHash);
+});
+
+test("classifyVerdict resolves single-tip commits with an undefined base", () => {
+  const cwd = tmp("vs-verdict-single-tip-");
+  const git = (...args) => {
+    const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git("init", "-q");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "tip");
+  const commit = git("rev-parse", "HEAD");
+  const tip = commit.slice(0, 12);
+  const binding = { commit, artifactHash: "a".repeat(64) };
+  const resolveCommit = resolveInRepo({ cwd });
+  const calls = [];
+  const resolve = (sha, base) => {
+    calls.push([sha, base]);
+    return resolveCommit(sha, base);
+  };
+  const args = { reviewed: binding, current: binding, resolve };
+  const result = classifyVerdict({ ...args, text: `PASS 0/0/0 ${tip}` });
+  assert.equal(result.status, "pass", result.reason);
+  assert.equal(result.commit, commit);
+  assert.deepEqual(calls, [[commit, undefined], [tip, undefined], [commit, undefined]]);
+
+  const invalidRange = classifyVerdict({ ...args, text: `PASS 0/0/0 ${tip}..${tip}` });
+  assert.equal(invalidRange.status, "unchecked");
 });
 
 test("vs verdict --branch --json validates the reviewed range and rejects a moved tip", async () => {
