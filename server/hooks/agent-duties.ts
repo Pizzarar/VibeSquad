@@ -183,6 +183,15 @@ import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextF
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { findCompletedTurnAssistant } from "../backend/runner-backend.mjs";
+import {
+  buildFindingEvidenceV1,
+  extractFindingEvidenceBlock,
+  resolveRegisteredReviewRepo,
+  resolveReviewTargetBinding,
+  REVIEW_FINDING_EVIDENCE_TEXT,
+  type FindingEvidenceV1,
+} from "../finding-evidence.mjs";
 import type { DeliveredWatchFinal, WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -1897,6 +1906,8 @@ export interface LogEntry {
   refs: string[];
   reviewOverride?: Record<string, string>;
   verdict?: { reviewer: string; profile: string | null; line: string };
+  reviewCompletionTurnId?: string;
+  findingEvidence?: FindingEvidenceV1;
   silent?: boolean;
   /** Original turn completion time when a recovered [done] entry is appended later (keeps `ts` monotonic). */
   completedAt?: string;
@@ -3837,6 +3848,8 @@ export interface Deps {
   watchSets?: false | Omit<WatchEngineOptions, "getAgent" | "deliver" | "log">;
   /** B11a: true when the Squad is in an asleep folder (tests inject; default reads teams.json, mtime-cached). */
   teamAsleep?: (team: string, lane?: string, role?: string) => boolean;
+  /** idea-4392 E2b: internal Squad-log writer for finding-evidence metrics (defaults to appendLog; tests inject failures). */
+  appendFindingEvidenceLog?: (team: string, entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] }) => void;
   /** L1: max ping keys retained in watchDelivered before oldest-first eviction (default 4096). */
   watchDeliveredMax?: number;
   /** RunnerBackend.subscribeEvents (passed by the runner hook host): lifecycle events that feed the watch sets. */
@@ -8004,7 +8017,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       // A host (the Paseo daemon) may restrict on() event names: runner agents only.
     }
 
-    async function lastReviewTurnParts(paseo: Paseo, id: string, completedOnly = false): Promise<{ full: string; final: string }> {
+    async function lastReviewTurnParts(
+      paseo: Paseo,
+      id: string,
+      completedOnly = false,
+      expectedTurnId?: string | null,
+    ): Promise<{ full: string; final: string; boundFinal: string; reviewCompletionTurnId: string | null }> {
       const timeline = paseo.agents.ref(id).timeline;
       // The hook facade exposes entries only. A full page might cut off an earlier FAIL.
       const limit = 400;
@@ -8014,8 +8032,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         page = await timeline.refetch({ direction: "tail", limit: 0 });
         text = reviewTurnText(page);
       }
-      if (completedOnly && !completedTurnText(page.entries)) return { full: "", final: "" };
-      return { full: text?.trim() ?? "", final: lastTurnAssistantText(page).trim() };
+      if (completedOnly && !completedTurnText(page.entries)) {
+        return { full: "", final: "", boundFinal: "", reviewCompletionTurnId: null };
+      }
+      const boundAssistant = expectedTurnId ? findCompletedTurnAssistant(page, expectedTurnId) : null;
+      const reviewCompletionTurnId = boundAssistant ? String(boundAssistant.completedIdleSeq) : null;
+      const boundFinal = boundAssistant ? String(boundAssistant.item?.text ?? "") : "";
+      return { full: text?.trim() ?? "", final: lastTurnAssistantText(page).trim(), boundFinal, reviewCompletionTurnId };
     }
 
     async function lastReviewTurn(paseo: Paseo, id: string, completedOnly = false): Promise<string> {
@@ -8132,7 +8155,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           labels,
         };
         const isRev = isReviewerAgent(workerDesc);
-        const parts = isRev ? await lastReviewTurnParts(paseo, workerId) : null;
+        const parts = isRev ? await lastReviewTurnParts(paseo, workerId, false, tid || null) : null;
         const last = parts ? parts.full : await lastAssistantText(paseo, workerId, false, false, true);
         const text = formatInlineDigest(last, workerDesc, {
           ...(parts ? { finalMessage: parts.final } : {}),
@@ -8149,6 +8172,72 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const verdict = rawVerdict && (!continueStep || entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL")
           ? rawVerdict
           : null;
+        const boundTurnId = verdict && parts?.reviewCompletionTurnId && verdict.reviewer === workerId
+          ? parts.reviewCompletionTurnId
+          : null;
+        // idea-4392 E2b: record server-bound finding evidence directly before watch/lead delivery suppression.
+        // Validation or persistence failures leave evidence unavailable and preserve the verdict and its delivery.
+        if (isRev && verdict && boundTurnId) {
+          try {
+            const extracted = extractFindingEvidenceBlock(parts?.boundFinal ?? "");
+            if (extracted.found) {
+              if (!extracted.valid || !extracted.block) {
+                log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: ${extracted.reason ?? "invalid-block"}`);
+              } else {
+                const freshId = typeof fresh?.id === "string" ? fresh.id.trim() : "";
+                const actorMatches = !freshId || freshId === workerId;
+                const freshLabels = (fresh as any)?.labels as Labels | undefined;
+                const freshIsRev = !freshLabels || isReviewerAgent({ ...workerDesc, labels: freshLabels });
+                const repo = actorMatches && freshIsRev
+                  ? resolveRegisteredReviewRepo({
+                      cwd: fresh?.cwd ?? worker.cwd,
+                      teams: currentTeams(),
+                      primaryRoot: process.env.VIBESQUAD_ROOT ? path.resolve(process.env.VIBESQUAD_ROOT) : REPO_ROOT,
+                    })
+                  : null;
+                if (!repo) {
+                  log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: unresolved-registered-repo`);
+                } else {
+                  const target = await resolveReviewTargetBinding({
+                    labels,
+                    freshLabels,
+                    verdict,
+                    repoRoot: repo.repoRoot,
+                    git: defaultGit,
+                  });
+                  if ((turnEpoch.get(workerId) ?? 0) !== epoch) return;
+                  if (!target) {
+                    log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: unresolved-target-binding`);
+                  } else {
+                    const findingEvidence = buildFindingEvidenceV1({
+                      parsedBlock: extracted.block,
+                      reviewer: workerId,
+                      turnId: boundTurnId,
+                      repoId: repo.repoId,
+                      branch: target.branch,
+                      tip: target.tip,
+                    });
+                    if (!findingEvidence) {
+                      log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: invalid-record`);
+                    } else {
+                      const writeEvidence = deps.appendFindingEvidenceLog ?? appendLog;
+                      writeEvidence(teamId, {
+                        agent: workerId,
+                        lane,
+                        type: "metric",
+                        text: REVIEW_FINDING_EVIDENCE_TEXT,
+                        refs: [workerId],
+                        findingEvidence,
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          } catch (err) {
+            log(`review finding evidence failed for ${workerId} turn ${boundTurnId}: ${err}`);
+          }
+        }
         if (verdict && !continueStep) {
           const finalHasMedium = parts?.final ? extractReviewFindings(parts.final).some((f) => f.severity === "M") : false;
           await queueReviewMediumsCard({
@@ -8173,6 +8262,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           text,
           refs: [workerId],
           ...(verdict ? { verdict } : {}),
+          ...(boundTurnId ? { reviewCompletionTurnId: boundTurnId } : {}),
         }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
         if (tid && (turnEpoch.get(workerId) ?? 0) === epoch) persistDigestedTurn(workerId, tid);
       } catch (err) {
