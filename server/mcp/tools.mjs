@@ -1175,7 +1175,7 @@ async function listTool(ctx) {
   return entriesOf(res)
     .map((e) => e?.agent ?? e)
     .filter((a) => a && !a.archivedAt && (!lane || clean(a.labels?.lane).toLowerCase() === lane.toLowerCase()) && (!team || !a.labels?.team || clean(a.labels.team).toLowerCase() === team.toLowerCase()))
-    .map((a) => ({ id: a.id, title: a.title ?? "", status: a.status ?? "unknown", role: a.labels?.role ?? "", profile: a.labels?.profile ?? "" }));
+    .map((a) => ({ id: a.id, title: a.title ?? "", status: agentDisplayStatus(a), role: a.labels?.role ?? "", profile: a.labels?.profile ?? "" }));
 }
 
 async function reportTool(ctx, args = {}) {

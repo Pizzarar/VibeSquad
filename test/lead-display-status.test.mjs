@@ -69,3 +69,37 @@ test("vs who lead and MCP status agree on a running successor and a lost lead", 
     });
   }
 });
+
+test("MCP list and list_agents agree with status for a replaced lead", async (t) => {
+  const labels = { team: "vibesquad", lane: "vibesquad", role: "former-lead" };
+  const formerLead = { id: "rn-former", title: "(old) ★ Vs1", labels, status: "closed", lost: true };
+  const successor = {
+    id: "rn-successor",
+    title: "★ Vs2",
+    labels: { ...labels, role: "lead" },
+    status: "running",
+    lost: true,
+  };
+  const agents = [formerLead, successor];
+  const backend = {
+    fetchAgents: async () => agents.map((agent) => ({ agent })),
+    fetchAgent: async (id) => ({ agent: agents.find((agent) => agent.id === id) }),
+  };
+  const ctx = {
+    identity: { team: labels.team, lane: labels.lane },
+    withBackend: (_target, run) => run(backend),
+  };
+
+  for (const tool of ["list", "list_agents"]) {
+    await t.test(tool, async () => {
+      const result = await callTool(ctx, tool);
+      const listed = Array.isArray(result) ? result : result.agents;
+      const statuses = await Promise.all(agents.map(({ id }) => callTool(ctx, "status", { id })));
+      assert.deepEqual(statuses.map(({ status }) => status), ["lost", "running"]);
+      assert.deepEqual(
+        listed.map(({ id, status }) => ({ id, status })),
+        statuses.map(({ id, status }) => ({ id, status })),
+      );
+    });
+  }
+});
