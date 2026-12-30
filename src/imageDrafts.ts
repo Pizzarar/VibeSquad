@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
+import { oneChatOwnerBody } from "./pendingSend.ts";
 
 // Unsent composer images. Blobs live in IndexedDB (survive reloads); an in-memory cache with object-URL
 // previews makes tab switches instant. Subscribers are per key, so only that composer re-renders.
@@ -155,9 +156,13 @@ export function rememberSent(agentId: string, text: string, items: Array<{ blob:
   sent.set(agentId, list.slice(-20));
 }
 
-export function sentImagesFor(agentId: string, text: string): string[] {
+export function sentImagesFor(agentId: string, text: unknown): string[] {
   const list = sent.get(agentId);
-  if (!list) return EMPTY as unknown as string[];
+  if (!list || typeof text !== "string") return [];
   for (let i = list.length - 1; i >= 0; i--) if (list[i].text === text) return list[i].urls;
-  return EMPTY as unknown as string[];
+  const ownerBody = oneChatOwnerBody(text);
+  if (ownerBody !== null) {
+    for (let i = list.length - 1; i >= 0; i--) if (list[i].text === ownerBody) return list[i].urls;
+  }
+  return [];
 }

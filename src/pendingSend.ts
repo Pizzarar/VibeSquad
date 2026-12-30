@@ -81,20 +81,23 @@ const isOwnerUserEntry = (e: Ent): boolean => {
 const hasOtherClientId = (e: Ent, p: PendingSend): boolean =>
   typeof e.item?.clientMsgId === "string" && e.item.clientMsgId.length > 0 && e.item.clientMsgId !== p.clientMsgId;
 
-/** Exact trimmed match, or matching the full trailing owner body after a legacy `# Context chips ` preamble. */
-function matchesEntryText(raw: string, want: string): boolean {
-  if (raw.trim() === want) return true;
-  if (!raw.startsWith("# Context chips ")) return false;
+/** Extract the full owner body after a One Chat context chips preamble. */
+export function oneChatOwnerBody(raw: string): string | null {
+  if (!raw.startsWith("# Context chips ")) return null;
   const limit = Math.min(raw.length, CHIPS_PREFIX_BOUND);
   const headEnd = raw.indexOf("\n\n");
-  if (headEnd === -1 || headEnd > limit) return false;
+  if (headEnd === -1 || headEnd > limit) return null;
   let pos = headEnd + 2;
   while (pos < limit && CHIP_SECTION_HEADING.test(raw.slice(pos, pos + 40))) {
     const next = raw.indexOf("\n\n", pos);
-    if (next === -1 || next > limit) return false;
+    if (next === -1 || next > limit) return null;
     pos = next + 2;
   }
-  return raw.slice(pos).trim() === want;
+  return raw.slice(pos);
+}
+
+function matchesEntryText(raw: string, want: string): boolean {
+  return raw.trim() === want || oneChatOwnerBody(raw)?.trim() === want;
 }
 
 export type Match = { id: string; agentId: string; seq: number | null };
