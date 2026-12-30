@@ -12,6 +12,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { currentHeldLock, isFileLockError, withFileLock } from "../file-lock.mjs";
 import { runGit, defaultBranch, inspectGitDir } from "./git-read.mjs";
 
 export const SHEET = "docs/review/text_review.csv";
@@ -790,7 +791,7 @@ async function todayReviewBranches(repo, now, allBranches = null) {
   return { base, existing };
 }
 
-function nextTodayBranchName(base, existing) {
+function nextTodayBranchName(base, existing, makeDest) {
   if (!existing.length) return base;
   const re = new RegExp(`^${escapeRe(base)}(?:-r(\\d+))?$`);
   let maxN = 1;
@@ -798,8 +799,27 @@ function nextTodayBranchName(base, existing) {
     const n = Number(re.exec(b)?.[1] ?? 1);
     if (n > maxN) maxN = n;
   }
-  const next = maxN + 1;
-  return `${base}-r${String(next).padStart(2, "0")}`;
+  const occupied = new Set();
+  for (let next = maxN + 1; Number.isSafeInteger(next); next++) {
+    const branch = base + "-r" + String(next).padStart(2, "0");
+    if (!makeDest) return branch;
+    const dest = makeDest(branch);
+    if (!fs.lstatSync(dest, { throwIfNoEntry: false })) return branch;
+    if (occupied.has(dest)) break;
+    occupied.add(dest);
+  }
+  throw new MarkError("Could not find a free folder for a new review branch.", 409);
+}
+
+// Git accepts an existing empty destination. Claim a fresh sibling before asking Git to populate it.
+function reserveSiblingFolder(dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  try {
+    fs.mkdirSync(dest);
+  } catch (err) {
+    if (err?.code !== "EEXIST") throw err;
+    throw new MarkError("A folder appeared where the new review branch would go. Try saving again.", 409);
+  }
 }
 
 const UNKNOWN_BRANCH_MSG = "Could not check your review branch right now. Nothing was changed; try again.";
@@ -1743,7 +1763,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
   const mainSheetRes = await readSheetAtRefChecked(repo, main);
   if (!mainSheetRes.ok) throw new MarkError(UNKNOWN_BRANCH_MSG, 503);
   const mainSheet = mainSheetRes.text;
-  const { resolveManagedWorktreePath } = create ? await import("../team-worktrees.mjs") : { resolveManagedWorktreePath: null };
+  const { resolveManagedWorktreePath } = await import("../team-worktrees.mjs");
   const makeDest = (b) => wtPath ?? (managedPath ?? resolveManagedWorktreePath)(repo, b);
   const readBranchSheet = async (branch, p) => {
     if (p) {
@@ -1857,7 +1877,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     const visibleStale = filterDismissedStale(info.staleMarks, dismissed);
     const hasCarry = info.carryMarks.length > 0 || visibleStale.length > 0;
     const carrySource = hasCarry ? { ...info, staleMarks: visibleStale } : null;
-    const freshBranch = nextTodayBranchName(base, existing);
+    const freshBranch = nextTodayBranchName(base, existing, wtPath ? null : makeDest);
     if (!create) {
       return {
         skipBranches: [todayB, ...skippedTodayBranches],
@@ -1890,8 +1910,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     }
     assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, freshBranch);
     const dest = makeDest(freshBranch);
-    if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${freshBranch}; remove it or finish that session`, 409);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    reserveSiblingFolder(dest);
     await addWorktree(repo, ["worktree", "add", "-b", freshBranch, dest, main], freshBranch);
     const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
     assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, freshBranch);
@@ -1930,7 +1949,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
   }
 
   // 2. No usable branch from today yet: look for the newest review branch with real open work.
-  const targetBranch = skippedTodayBranches.length ? nextTodayBranchName(base, existing) : base;
+  const targetBranch = skippedTodayBranches.length ? nextTodayBranchName(base, existing, wtPath ? null : makeDest) : base;
   const candidateBranches = skippedTodayBranches.length ? allBranches.filter((b) => !skippedTodayBranches.includes(b)) : allBranches;
   const open = await newestOpenReview(repo, main, { expectedCommonDir: repoInfo.commonDirReal, allBranches: candidateBranches, wtMap, mainSha, mainSheet, warnings, todayBase: base });
   const openNeedsMainBase = Boolean(open && !open.hasAppliedEdits && (open.behindCount > 0 || (open.undecidedAppliedFiles?.length ?? 0) > 0));
@@ -2022,8 +2041,12 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
   // Create today's new branch (or next free sibling -r02, ... if today's earlier branch was skipped as broken).
   assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, targetBranch);
   const dest = makeDest(targetBranch);
-  if (fs.existsSync(dest)) throw new MarkError(`review worktree folder already exists but is not on ${targetBranch}; remove it or finish that session`, 409);
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  if (targetBranch !== base) {
+    reserveSiblingFolder(dest);
+  } else {
+    if (fs.lstatSync(dest, { throwIfNoEntry: false })) throw new MarkError(`review worktree folder already exists but is not on ${targetBranch}; remove it or finish that session`, 409);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+  }
 
   const startFromMain = !open || openNeedsMainBase;
   const startRef = startFromMain ? main : open.branch;
@@ -2086,13 +2109,27 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
   };
 }
 
+// Linked checkouts share refs but have separate in-memory queues. Keep branch discovery, folder reservation,
+// and Apply under one common-dir lock so a second writer can't skip an active claim or edit the same worktree.
+async function withReviewSessionLock(commonDir, fn) {
+  const target = path.join(commonDir, "storybook-review-session");
+  if (currentHeldLock(target)) return fn();
+  try {
+    return await withFileLock(target, fn, { staleMs: Infinity, checkProcessStart: true });
+  } catch (err) {
+    if (!isFileLockError(err)) throw err;
+    throw new MarkError("Another Storybook save is in progress. Try saving again.", 409);
+  }
+}
+
 export async function ensureSession(repo, { now = new Date(), create = true, wtPath, managedPath, allowedGitRoots } = {}) {
   const repoInfo = assertSafeRepo(repo, { allowedGitRoots });
   if (create) await assertSupportedRefFormat(repo);
   const main = await resolveMainRef(repo);
   const dismissed = readDismissedStale(repoInfo.commonDirReal);
   const warnings = [];
-  const resolved = await resolveSession(repo, { now, create, wtPath, managedPath, allowedGitRoots, repoInfo, main, dismissed, warnings });
+  const resolve = () => resolveSession(repo, { now, create, wtPath, managedPath, allowedGitRoots, repoInfo, main, dismissed, warnings });
+  const resolved = create ? await withReviewSessionLock(repoInfo.commonDirReal, resolve) : await resolve();
 
   // M1: Single place that completes `staleMarks` for EVERY session state so older marks needing a look
   // never disappear in behind-main or new-day states until dealt with or dismissed.
@@ -3276,6 +3313,10 @@ export const AUTO_COMMIT_MS = 10 * 60 * 1000;
 export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COMMIT_MS, toolTimeoutMs = APPLY_TOOL_TIMEOUT_MS, toolMaxOutputBytes = APPLY_TOOL_MAX_OUTPUT, pythons, ...o } = {}) {
   const toolOpts = { timeoutMs: toolTimeoutMs, maxOutputBytes: toolMaxOutputBytes, ...(pythons ? { pythons } : {}) };
   const session = () => sessions.get(lockKey(repo));
+  const lockedApply = (fn) => locked(repo, () => {
+    const repoInfo = assertSafeRepo(repo, { allowedGitRoots: o.allowedGitRoots });
+    return withReviewSessionLock(repoInfo.commonDirReal, () => fn(repoInfo));
+  });
   // Auto-commit commits whatever branch the session resolves to when it fires (after midnight that is still the branch
   // the marks were written on), and keeps its failure for the next get() so the owner sees it.
   const schedule = () => {
@@ -3445,11 +3486,10 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
       }
       return previewIn(ses.path, ses.branch, toolOpts);
     }),
-    apply: (digest) => locked(repo, async () => {
+    apply: (digest) => lockedApply(async (repoInfo) => {
       const ses = await ensureSession(repo, { ...o, now: now(), create: false });
       const s = session();
       clearTimeout(s?.timer);
-      const repoInfo = assertSafeRepo(repo, { allowedGitRoots: o.allowedGitRoots });
       // L4: When an older/behind branch is being carried over, create a fresh branch from origin/<default> first.
       if (ses.baseKind === "main-plus-carry") {
         if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
@@ -3486,10 +3526,9 @@ export function marksFor(repo, { now = () => new Date(), autoCommitMs = AUTO_COM
     applyAtomic: (marks) => {
       if (!Array.isArray(marks) || !marks.length) return Promise.reject(new MarkError("marks must be a non-empty array"));
       if (marks.length > MAX_BATCH) return Promise.reject(new MarkError(`at most ${MAX_BATCH} marks per request`));
-      return locked(repo, async () => {
+      return lockedApply(async (repoInfo) => {
         const s = session();
         clearTimeout(s?.timer);
-        const repoInfo = assertSafeRepo(repo, { allowedGitRoots: o.allowedGitRoots });
         const ses = await ensureSession(repo, { ...o, now: now(), create: true });
         const wt = ses.path;
         const wtInfo = assertSafeRepo(wt, { expectedCommonDir: repoInfo.commonDirReal });

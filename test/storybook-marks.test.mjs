@@ -1,7 +1,8 @@
 // PLAN_STORYBOOK_V2 V6: owner marks into EFI docs/review/text_review.csv on a storybook/review-<date> branch.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import childProcess, { execFileSync, spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -1857,7 +1858,7 @@ test("vault-fresh-base: unmerged review branch with applied edits is preserved (
   }
 }));
 
-test("vault-fresh-base: same-day review branch behind main (no applied edits) allocates fresh -r02 sibling and keeps old branch intact", async () => withGitEnv(async () => {
+test("idea-4127: same-day review skips a leftover folder and keeps the old branch intact", async () => withGitEnv(async () => {
   const fake = makeFakeRepo();
   const wtRoot = path.join(fake.root, "wt");
   const mp = wtPathFor(wtRoot);
@@ -1873,18 +1874,77 @@ test("vault-fresh-base: same-day review branch behind main (no applied edits) al
     git(fake.origin, "commit", "-q", "-m", "main afternoon commit");
     git(fake.clone, "fetch", "-q", "origin");
     const mainHead = git(fake.clone, "rev-parse", "origin/main");
+    const leftover = mp(fake.clone, "storybook/review-2026-12-26-r02");
+    fs.mkdirSync(leftover);
+    fs.writeFileSync(path.join(leftover, "keep.txt"), "leftover edit");
 
-    // Next session today allocates -r02 from fresh origin/main, carries BIO, leaves original branch untouched.
     const readSes = await ensureSession(fake.clone, { now: new Date("2026-12-26T15:00:00Z"), create: false, managedPath: mp });
     assert.equal(readSes.baseKind, "main-plus-carry");
     assert.equal(readSes.carryMarkCount, 1);
+    assert.equal(readSes.freshBranch, "storybook/review-2026-12-26-r03");
 
     const createSes = await ensureSession(fake.clone, { now: new Date("2026-12-26T15:00:00Z"), create: true, managedPath: mp });
-    assert.equal(createSes.branch, "storybook/review-2026-12-26-r02");
+    assert.equal(createSes.branch, readSes.freshBranch);
+    assert.deepEqual(fs.readdirSync(leftover), ["keep.txt"]);
+    assert.equal(fs.readFileSync(path.join(leftover, "keep.txt"), "utf8"), "leftover edit");
     assert.equal(createSes.carriedMarks, 1);
     assert.equal(git(createSes.path, "merge-base", "HEAD", "origin/main"), mainHead);
     assert.equal(git(fake.clone, "rev-parse", "storybook/review-2026-12-26"), oldHead, "same-day old branch never deleted/reset/rewritten");
   } finally {
+    fake.cleanup();
+  }
+}));
+
+test("idea-4127: overlapping Apply refuses an in-flight sibling claim and retries on the same branch", { skip: !hasPython && "python3 missing" }, async (t) => withGitEnv(async () => {
+  const fake = makeFakeRepo({ ...FILES, "tools/review_pack.py": FAKE_REVIEW_PACK });
+  const base = "storybook/review-2026-12-26";
+  const sibling = `${base}-r02`;
+  const managedPath = wtPathFor(path.join(fake.root, "wt"));
+  const opts = { now: () => new Date("2026-12-26T15:00:00Z"), autoCommitMs: 0, managedPath, allowedGitRoots: [fake.root] };
+  const otherCheckout = path.join(fake.root, "other-checkout");
+  const reachedAdd = Promise.withResolvers();
+  const resumeAdd = Promise.withResolvers();
+  let first;
+  let mock;
+  try {
+    const api = marksFor(fake.clone, opts);
+    await api.set([{ target: BIO, action: "ok" }]);
+    await api.commit();
+    git(fake.clone, "worktree", "add", "-q", "--detach", otherCheckout, "origin/main");
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "afternoon main\n");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-qm", "main afternoon commit");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    const execFile = childProcess.execFile;
+    mock = t.mock.method(childProcess, "execFile", (command, args, ...rest) => {
+      const add = args.indexOf("worktree");
+      if (command === "git" && add >= 0 && args[add + 1] === "add" && args[add + 3] === sibling) {
+        reachedAdd.resolve();
+        return resumeAdd.promise.then(() => execFile(command, args, ...rest));
+      }
+      return execFile(command, args, ...rest);
+    });
+    syncBuiltinESMExports();
+
+    // The linked checkout shares Git refs and worktree storage, but enters through a different in-memory queue.
+    const otherApi = marksFor(otherCheckout, opts);
+    const laterMarks = [{ target: WARY, action: "edit", text: "Doc narrows her eyes." }];
+    first = api.applyAtomic([{ target: DOCK_TITLE, action: "edit", text: "Harbor Runs" }]);
+    await Promise.race([reachedAdd.promise, first]);
+    assert.deepEqual(fs.readdirSync(managedPath(fake.clone, sibling)), []);
+    assert.equal(git(fake.clone, "for-each-ref", "--format=%(refname:short)", `refs/heads/${base}*`), base);
+    await assert.rejects(otherApi.applyAtomic(laterMarks), { status: 409, message: /another storybook save is in progress/i });
+
+    resumeAdd.resolve();
+    assert.equal((await first).branch, sibling);
+    assert.equal((await otherApi.applyAtomic(laterMarks)).branch, sibling);
+    assert.equal(git(fake.clone, "for-each-ref", "--format=%(refname:short)", `refs/heads/${base}-r*`), sibling);
+  } finally {
+    resumeAdd.resolve();
+    await first?.catch(() => {});
+    mock?.mock.restore();
+    syncBuiltinESMExports();
     fake.cleanup();
   }
 }));
