@@ -165,9 +165,14 @@ export async function laneHasOpenNeedsYou(options) {
 async function laneNeedsYouScope({ teamId, laneId, baseHome, agents = [], nowMs = Date.now(), units = [] }) {
   if (agents.some((a) => ownerNeedsYouOf(a, nowMs))) return "lane";
   const text = await tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`));
+  return questionScope(openLogQuestions(text, teamId, nowMs).pending, units);
+}
+
+function openLogQuestions(text, teamId, nowMs) {
   const needs = [];
   const closedAt = new Map();
   let answer = 0;
+  let ownerReply = 0;
   for (const line of text.split(/\r?\n/)) {
     if (!line) continue;
     try {
@@ -176,6 +181,7 @@ async function laneNeedsYouScope({ teamId, laneId, baseHome, agents = [], nowMs 
       if (e.type === "needs-you" && nowMs - ts <= NEEDS_YOU_MAX_AGE_MS) {
         needs.push({ id: logItemId(teamId, e), ts, text: questionText(e) });
       } else if (e.type === "you") {
+        ownerReply = Math.max(ownerReply, ts);
         answer = Math.max(answer, ts);
       } else if (e.type === "decision") {
         const closes = Array.isArray(e.closes) ? e.closes.map(String) : [];
@@ -188,11 +194,36 @@ async function laneNeedsYouScope({ teamId, laneId, baseHome, agents = [], nowMs 
     } catch {}
   }
   const pending = needs.filter((n) => n.ts > answer && (closedAt.get(n.id) ?? -Infinity) < n.ts);
+  return { pending, ownerReply };
+}
+
+function questionScope(pending, units) {
   if (!pending.length) return null;
   const names = unitQuestionNames(units);
   return pending.some(({ text }) =>
     text.search(IDEA_REF) < 0 && !names.some(({ res }) => res.some((re) => re.test(oneLine(text))))
   ) ? "lane" : "work";
+}
+
+function capacityQuestionHolds(text, teamId, nowMs, agents) {
+  const { pending, ownerReply } = openLogQuestions(text, teamId, nowMs);
+  const cardHolds = heldFromLogText(text, nowMs);
+  for (const [id, ts] of cardHolds) {
+    if (ownerReply > ts) cardHolds.delete(id);
+  }
+  for (const agent of agents) {
+    const label = ownerNeedsYouOf(agent, nowMs);
+    if (!label) continue;
+    const ts = Date.parse(label.at) || Infinity;
+    if (ownerReply > ts) continue;
+    // Labels with no card reference retain their lane-wide scope.
+    pending.push({ text: label.reason.search(IDEA_REF) < 0 ? "" : label.reason, ts });
+    for (const [match] of label.reason.matchAll(IDEA_REF)) {
+      const id = match.toLowerCase();
+      cardHolds.set(id, Math.max(cardHolds.get(id) ?? 0, ts));
+    }
+  }
+  return { pending, cardHolds };
 }
 
 /** Unreleased needs-you holds from a lane-log tail: Map(lowercased idea-N -> newest needs-you ts, ms). A card named by a needs-you
@@ -386,12 +417,13 @@ async function laneOpenWorkItems({
   teamId, laneId, rootDir, baseHome, unitsOnly = false, nowMs = Date.now(),
   cappedFamilies = () => readCapFamilies({ baseHome }), inbox = () => readLaneInbox(baseHome),
   onHeldCard = () => {}, onBlockedUnit, onAwaitLand, onTaskUnits, onHeldBlock,
-  squadInboxOnly = false, unassignedOnly = false, includeSpec = false, respectCardNeedsYou = false,
+  squadInboxOnly = false, unassignedOnly = false, includeSpec = false, capacityCardHolds, laneLogText,
 }) {
   const root = briefRootFor(teamId, laneId, rootDir);
-  const items = squadInboxOnly ? [] : await openTaskItems(join(root, "docs", "lanes", laneId, "TASKS.json"), {
+  const taskItems = !squadInboxOnly || onTaskUnits ? await openTaskItems(join(root, "docs", "lanes", laneId, "TASKS.json"), {
     onBlockedUnit, onAwaitLand, onTaskUnits,
-  });
+  }) : [];
+  const items = squadInboxOnly ? [] : taskItems;
   if (unitsOnly) return items;
   const sameId = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
   const cards = (await inbox()).filter((c) => {
@@ -403,7 +435,7 @@ async function laneOpenWorkItems({
   const waiting = await cardsWaitingForEvidence(logPath, cards, nowMs);
   // One lazy, shared read of the lane log tail (needs-you holds + planIsComplete); skipped when nothing needs it.
   let logP;
-  const logText = () => (logP ??= tailText(logPath));
+  const logText = () => laneLogText ?? (logP ??= tailText(logPath));
   let held = null, blocked = null;
   let spotCheckCapped;
   for (const c of cards) {
@@ -429,10 +461,10 @@ async function laneOpenWorkItems({
         continue;
       }
     }
-    // Capacity suggestions respect a named owner hold even when an accepted or recently updated card could get a direct kick.
-    held ??= await needsYouCardIds({ nowMs, text: await logText() });
+    // Capacity suggestions keep accepted cards held until the question closes or the card is updated.
+    held ??= capacityCardHolds ?? await needsYouCardIds({ nowMs, text: await logText() });
     const needTs = held.get(String(c.id ?? "").toLowerCase());
-    if (needTs !== undefined && (respectCardNeedsYou || (c.status !== "accepted" && !(Date.parse(c.updatedAt) > needTs)))) {
+    if (needTs !== undefined && !(Date.parse(c.updatedAt) > needTs) && (capacityCardHolds || c.status !== "accepted")) {
       onHeldCard(c);
       continue;
     }
@@ -816,6 +848,19 @@ export function createIdleLaneKick({
       }
     }
 
+    async function capacityWork(teamId, laneId, mates, options) {
+      const laneLogText = await tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`));
+      const { pending, cardHolds } = capacityQuestionHolds(laneLogText, teamId, t0, mates);
+      let taskUnits;
+      const items = await openWork(teamId, laneId, {
+        ...options, inbox, laneLogText, capacityCardHolds: cardHolds,
+        onTaskUnits: (units) => { taskUnits = units; },
+      });
+      const needsYou = questionScope(pending, taskUnits ?? items.filter((i) => i.unit).map((i) => i.unit));
+      const extraHold = !needsYou && await openNeedsYou?.(teamId, laneId, mates);
+      return { items, needsYou: extraHold ? "lane" : needsYou };
+    }
+
     for (const team of reg ?? []) {
       const teamKey = String(team.id).toLowerCase();
       if (asleep.has(teamKey)) continue;
@@ -856,24 +901,24 @@ export function createIdleLaneKick({
         if (laneControllerOf(team.id, laneId, { teams: reg }) === "one-chat" || isWorkWakeBlocked(scope, storage) ||
             lane.agents.some(({ a }) => a.pendingPermissions?.length || a.requiresAttention === true || owners.has(a.id))) continue;
         let hasHeldWork = false;
-        let taskUnits;
         const markHeld = () => { hasHeldWork = true; };
-        const items = await openWork(team.id, laneId, {
-          inbox, includeSpec: true, respectCardNeedsYou: true,
+        const { items, needsYou } = await capacityWork(team.id, laneId, lane.agents.map(({ a }) => a), {
+          includeSpec: true,
           onHeldCard: markHeld, onBlockedUnit: markHeld, onHeldBlock: markHeld,
-          onTaskUnits: (units) => { taskUnits = units; },
         });
-        const units = items.filter((i) => i.unit);
-        const needsYou = await needsYouScope(team.id, laneId, lane.agents.map(({ a }) => a), taskUnits ?? units.map((i) => i.unit));
         if (needsYou === "lane") continue;
+        const units = items.filter((i) => i.unit);
         const [unit] = units.length ? await freeUnits(lane, units, readTickState, needsYou === "work") : [];
         const top = unit ?? await eligibleItem(team.id, laneId, items.filter((i) => !i.unit));
         if (top || (!items.length && !needsYou && !hasHeldWork)) idle.push({ lane: laneId, top });
       }
       if (idle.length < 2) continue;
-      const squadItem = idle.some(({ top }) => !top)
-        ? await eligibleItem(team.id, hub.id, await openWork(team.id, hub.id, { inbox, squadInboxOnly: true, respectCardNeedsYou: true }))
-        : undefined;
+      let squadItem;
+      if (idle.some(({ top }) => !top)) {
+        const mates = byLane.get(keyOf(team.id, hub.id))?.agents.map(({ a }) => a) ?? [ov];
+        const { items, needsYou } = await capacityWork(team.id, hub.id, mates, { squadInboxOnly: true });
+        if (needsYou !== "lane") squadItem = await eligibleItem(team.id, hub.id, items);
+      }
       if (!squadItem && !idle.some(({ top }) => top)) continue;
       const current = await freshAgent(ov.id) ?? ov;
       const registry = teams();

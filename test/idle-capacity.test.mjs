@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createIdleLaneKick, IDLE_KICK_MIN } from "../server/idle-lane-kick.mjs";
@@ -37,7 +37,11 @@ function setup({ twoLanes = false, overrides = {} } = {}) {
   let kick = start();
   return {
     agents, teams, write, sent, cards: (cards) => write("inbox.json", cards),
-    log: (lane, type, text) => write(`logs/vs--${lane}.jsonl`, { type, text, ts: new Date(now).toISOString() }),
+    log: (lane, type, text) => {
+      const path = join(home, "logs", `vs--${lane}.jsonl`);
+      mkdirSync(dirname(path), { recursive: true });
+      appendFileSync(path, JSON.stringify({ type, text, ts: new Date(now).toISOString() }) + "\n");
+    },
     tasks: (units, lane = "bug") => write(`docs/lanes/${lane}/TASKS.json`, { units }),
     tick: (advance = 0) => { now += advance * MIN; return kick.tick(); },
     restart: () => { kick = start(); },
@@ -103,18 +107,15 @@ function capacitySetup(overrides) {
 
 const capacityMessages = (s) => s.sent.filter(({ id, text }) => id === "OV" && /fan out/i.test(text));
 
-for (const held of ["idea-11", "art-slice"]) {
-  test(`a question scoped to ${held} leaves other work eligible for a capacity nudge`, async () => {
-    const s = capacitySetup();
-    if (held === "art-slice") s.tasks([{ id: held, status: "blocked" }], "art");
-    s.cards([card("idea-11", "art", "Draw map"), card("idea-12", "bug", "Fix picker"), card("idea-13", "art", "Paint icons")]);
-    s.log("art", "needs-you", `Approve ${held}?`);
-    await s.tick();
-    await s.tick(IDLE_KICK_MIN);
-    assert.equal(capacityMessages(s).length, 1);
-    assert.match(capacityMessages(s)[0].text, held === "idea-11" ? /art: idea-13 Paint icons/ : /art: idea-11 Draw map/);
-  });
-}
+test("a question scoped to a blocked unit leaves cards eligible for a capacity nudge", async () => {
+  const s = capacitySetup();
+  s.tasks([{ id: "art-slice", status: "blocked" }], "art");
+  s.log("art", "needs-you", "Approve art-slice?");
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.equal(capacityMessages(s).length, 1);
+  assert.match(capacityMessages(s)[0].text, /art: idea-11 Draw map/);
+});
 
 test("two standing idle lanes prompt their Overlord with each lane and top item", async () => {
   const s = capacitySetup();
@@ -310,6 +311,69 @@ test("capacity can suggest a free card in a lane whose other card needs the owne
   await s.tick(30);
   assert.equal(capacityMessages(s).length, 2);
   assert.match(capacityMessages(s)[1].text, /art: idea-11 Draw map/);
+});
+
+test("an open lane-wide question holds every card even alongside a card-specific question", async () => {
+  const s = capacitySetup();
+  s.cards([card("idea-11", "art", "Draw map"), card("idea-13", "art", "Draw icons"), card("idea-12", "bug", "Fix picker")]);
+  s.log("art", "needs-you", "Need owner direction before starting");
+  s.log("art", "needs-you", "Approve idea-11?");
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.equal(capacityMessages(s).length, 0);
+
+  s.log("art", "decision", "Approved idea-11 and cleared the lane to start");
+  await s.tick(30);
+  assert.equal(capacityMessages(s).length, 1);
+  assert.match(capacityMessages(s)[0].text, /art: idea-11 Draw map/);
+});
+
+test("capacity skips a card named by an agent needs-you label and suggests another card", async () => {
+  const s = capacitySetup();
+  s.cards([card("idea-11", "art", "Draw map"), card("idea-13", "art", "Draw icons"), card("idea-12", "bug", "Fix picker")]);
+  Object.assign(s.agents[2].labels, { "needs-you": "blocked", "needs-you-reason": "Approve idea-11?" });
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.equal(capacityMessages(s).length, 1);
+  assert.match(capacityMessages(s)[0].text, /art: idea-13 Draw icons/);
+});
+
+for (const source of ["log", "label"]) {
+  for (const release of ["owner reply", "card update"]) {
+    test(`a later ${release} releases a capacity card held by a ${source} question`, async () => {
+      const s = capacitySetup();
+      const held = { ...card("idea-11", "art", "Draw map"), status: "accepted", updatedAt: "2026-12-30T06:00:00Z" };
+      const free = card("idea-12", "bug", "Fix picker");
+      s.cards([held, free]);
+      if (source === "log") s.log("art", "needs-you", "Approve idea-11?");
+      else Object.assign(s.agents[2].labels, {
+        "needs-you": "blocked", "needs-you-reason": "Approve idea-11?", "needs-you-at": held.updatedAt,
+      });
+      await s.tick();
+      await s.tick(IDLE_KICK_MIN);
+      assert.equal(capacityMessages(s).length, 0);
+
+      if (release === "owner reply") s.log("art", "you", "go ahead");
+      else s.cards([{ ...held, updatedAt: "2026-12-30T06:01:00Z" }, free]);
+      await s.tick(30);
+      assert.equal(capacityMessages(s).length, 1);
+      assert.match(capacityMessages(s)[0].text, /art: idea-11 Draw map/);
+    });
+  }
+}
+
+test("a lane-wide hub question holds the Squad inbox until the owner replies", async () => {
+  const s = capacitySetup();
+  s.cards([card("idea-20", "_unassigned", "Squad queue")]);
+  s.log("vibesquad", "needs-you", "Need owner direction before starting");
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.equal(capacityMessages(s).length, 0);
+
+  s.log("vibesquad", "you", "go ahead");
+  await s.tick(30);
+  assert.equal(capacityMessages(s).length, 1);
+  assert.match(capacityMessages(s)[0].text, /Squad inbox: idea-20 Squad queue/);
 });
 
 test("the Squad inbox line skips parked, blocked, and owner-held cards", async () => {
