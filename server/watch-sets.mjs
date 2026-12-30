@@ -555,9 +555,9 @@ export function classifyItem(item, set, ctx) {
     if (done && !busy && !pendingInput) {
       const attested = done.verdict?.reviewer === item.ref ? done.verdict.line : undefined;
       // A self-report suppresses duplicate delivery, not the final's verdict.
-      // Empty means a final was available but did not contain a typed verdict.
+      // Empty means a final was available but had no verdict or FAIL line to display.
       // idea-3381: an untyped FAIL line stays so itemVerdict still reads FAIL.
-      const verdictLine = selfReported && o.finalText ? (reviewVerdict(o.finalText)?.line ?? untypedFailLine(o.finalText) ?? "") : attested;
+      const verdictLine = selfReported && o.finalText ? (watchReviewVerdict(o.finalText)?.line ?? untypedFailLine(o.finalText) ?? "") : attested;
       return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: done.text, ...fin,
         ...(verdictLine !== undefined && { verdictLine }) };
     }
@@ -838,6 +838,23 @@ function stripDigestStamp(report) {
     .join("\n");
 }
 
+function watchReviewVerdict(text) {
+  const verdict = reviewVerdict(text);
+  if (verdict) return verdict;
+
+  // idea-3853: with a typed PASS at the top or bottom, skip plain FAIL prose in the body for the watch display.
+  // The shared parser still checks verdict-shaped FAIL lines, conflicting verdicts, and unfinished turns.
+  const lines = String(text ?? "").trim().split(/\r?\n/);
+  const last = lines.length - 1;
+  if (last < 2 || ![lines[0], lines[last]].some((line) => reviewVerdict(line)?.verdict === "PASS")) return null;
+  const verdictLines = lines.filter((line, index) => {
+    if (index === 0 || index === last || !/^[ \t]*FAIL[ \t]+[A-Za-z]/i.test(line)) return true;
+    // With a colonless VERDICT prefix, the parser recognizes only verdict-shaped FAIL tails.
+    return untypedFailLine(`VERDICT ${line.trimStart()}`) !== null;
+  });
+  return reviewVerdict(verdictLines.join("\n"));
+}
+
 /**
  * The agent's own final is authoritative, even when unparseable. An attested
  * verdict takes priority over the digest's summary if the timeline is missing.
@@ -846,7 +863,7 @@ export function itemVerdict(item) {
   if (item?.kind !== "agent") return null;
   // An orphan-sweep report ("UNVERIFIED (digest failed): FAIL 1/0/3 <sha>") still carries the final's verdict line.
   const source = item.final ?? item.verdictLine ?? stripDigestStamp(item.report);
-  const v = reviewVerdict(source);
+  const v = watchReviewVerdict(source);
   if (!v) {
     // idea-3381: a FAIL the gate cannot type (rn-b7f53029fa4f `VERDICT: FAIL 4/3/0`, no target) is still a FAIL, never NO VERDICT
     // and never a PASS. It shows the reviewer's own line; the merge gate (vs verdict) still refuses it as untyped.
@@ -947,7 +964,7 @@ function itemLine(item) {
   // idea-3585: when the watch falls back to a raw multi-message review turn (before a digest entry lands), start the snippet
   // at the verdict line instead of quoting mid-turn narration before it.
   if (v && item.final && item.report === item.final) {
-    const line = reviewVerdict(item.final)?.line;
+    const line = watchReviewVerdict(item.final)?.line;
     const at = line ? item.report.indexOf(line) : -1;
     if (at > 0) body = oneLine(item.report.slice(at));
   }
