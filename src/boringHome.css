@@ -121,6 +121,8 @@
   .home-folder details:not([open]) > :not(summary) { display: none; }
 }
 .home-folder details:not([open])::details-content { content-visibility: hidden; block-size: 0; }
+/* Keep the empty message box out of collapsed folders while project cards remain findable. */
+.home-folder details:not([open]) > .home-message { display: none; }
 .home-folder-action { margin-block: 8px; }
 .home-project-card {
   display: grid;
