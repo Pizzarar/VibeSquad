@@ -191,3 +191,18 @@ test("registered lane aliases resolve to the same owner notice scope", (t) => {
   runner.send(current, text, { owner: true, resendOwnerInput: { agentId: source, seq: notice.seq } });
   assert.deepEqual(runner.undeliveredOwnerInputs("sample", "sample"), []);
 });
+
+test("resend uses current coordinator metadata after the runner warms its folds", (t) => {
+  const { runner, runs, lead } = fixture(t);
+  const source = lead({ role: "former-lead" });
+  const old = lead({ ord: "1" });
+  const replacement = lead({ ord: "0" });
+  runner.recoverQueued();
+  runner.send(source, text, { owner: true });
+  const [{ seq }] = runner.undeliveredOwnerInputs("sample", "sample");
+  runner.updateMeta(replacement, { labels: { ord: "2" } });
+  const resend = { owner: true, resendOwnerInput: { agentId: source, seq } };
+  assert.throws(() => runner.send(old, text, resend), { status: 409, code: "OWNER_RESEND_CONFLICT" });
+  runner.send(replacement, text, resend);
+  assert.deepEqual(runs.get(replacement).prompts.map(row => row.text), [text]);
+});

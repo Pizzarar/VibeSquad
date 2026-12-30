@@ -232,7 +232,7 @@ export function loadFold(o) {
   st.lastState = o.lastState;
   st.pending = o.pending;
   if (!pairs(o.ownerInputs) || !o.ownerInputs.every(([seq, input]) =>
-    Number.isSafeInteger(seq) && typeof input.text === 'string' && typeof input.team === 'string' && typeof input.undelivered === 'boolean')) throw new Error('bad owner input fold');
+    Number.isSafeInteger(seq) && typeof input.text === 'string' && typeof input.team === 'string' && typeof input.lane === 'string' && typeof input.undelivered === 'boolean')) throw new Error('bad owner input fold');
   st.ownerInputs = new Map(o.ownerInputs);
   return st;
 }

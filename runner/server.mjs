@@ -462,7 +462,8 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         let activeTurnBehavior = b.activeTurnBehavior;
         if (isAgent && activeTurnBehavior === 'interrupt' && !agentMay(caller, 'cancel', target)) activeTurnBehavior = 'steer';
         // steerOnly (idea-169): join the open turn or drop ({ delivered: false, reason }); never starts a turn. Any caller may ask: it is strictly weaker.
-        const resend = owner && !senderId && !serverPing && !b.steerOnly ? b.resendOwnerInput : undefined;
+        const resend = b.resendOwnerInput;
+        if (resend !== undefined && (!owner || senderId || serverPing || b.steerOnly)) return forbid(res, 'resend requires owner input');
         if (resend !== undefined && (typeof resend?.agentId !== 'string' || !/^rn-[A-Za-z0-9_-]{1,64}$/.test(resend.agentId) || !Number.isSafeInteger(resend.seq))) {
           return json(res, 400, { error: 'Invalid owner message reference' });
         }

@@ -21,7 +21,7 @@ import { applyEnvRedactShim, applyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, i
 import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
-import { isRetiredRole, loadTeamsRegistry, resolveLaneQuery, resolveLeadWinner } from '../server/identity.mjs';
+import { isRetiredRole, loadTeamsRegistry, resolveLeadWinner } from '../server/identity.mjs';
 import { isOwnerInputRow, OWNER_RESEND_CONFLICT } from '../server/input-provenance.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
@@ -49,8 +49,10 @@ const RETIRED_COORDINATOR_ROLES = [...RETIRED_LEAD_ROLES, 'former-overlord'];
 const scopeKey = value => String(value ?? '').trim().toLowerCase();
 function ownerLaneInTeam(team, lane, teams) {
   if (!team || !lane) return lane;
-  const hit = resolveLaneQuery(lane, teams, team);
-  return scopeKey(hit?.team?.id) === team ? scopeKey(hit.lane.id) : lane;
+  const lanes = teams.find(row => scopeKey(row?.id) === team)?.lanes;
+  if (!Array.isArray(lanes) || lanes.some(row => scopeKey(row?.id) === lane)) return lane;
+  const matches = lanes.filter(row => Array.isArray(row?.aliases) && row.aliases.some(alias => scopeKey(alias) === lane));
+  return matches.length === 1 ? scopeKey(matches[0].id) : lane;
 }
 const resendConflict = () => Object.assign(
   new Error('The message or current coordinator changed. Refresh One Chat and try again.'),
@@ -3563,7 +3565,7 @@ export class Runner {
     const inputLane = ownerLaneInTeam(input.team, input.lane, teams);
     const candidates = [];
     for (const other of this.store.ids()) {
-      const fold = this._foldsWarm ? (this.folds.get(other) ?? this._fold(other)) : this._fold(other);
+      const fold = this._fold(other);
       if (!fold?.created || fold.exit || fold.archived || isRetiredMeta(fold.meta)) continue;
       const { role, team, lane, labels } = identityOf(fold.meta);
       const teamKey = scopeKey(team);

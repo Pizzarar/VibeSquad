@@ -1542,6 +1542,11 @@ test("owner delivery notices and resend use the existing owner input route", asy
   const [{ agentId, seq, text: original }] = list.response.items;
   assert.equal(original, text);
   assert.equal(agentId, source);
+  const forged = await s.call(s.via(s.ids.worker), "POST", `/agents/${destination}/input`, {
+    owner: true, text, resendOwnerInput: { agentId, seq },
+  });
+  assert.equal(forged.status, 403);
+  assert.match(forged.body.error, /resend requires owner input/);
   assert.deepEqual((await api(owner, "GET", "/undelivered-owner-inputs?team=sq&lane=sq")).response.items, []);
   assert.equal((await api(owner, "GET", "/undelivered-owner-inputs?team=sq")).status, 400);
   const rejected = await api(owner, "POST", `/agents/${s.ids.overlord}/input`, { text, resendOwnerInput: { agentId, seq } });
