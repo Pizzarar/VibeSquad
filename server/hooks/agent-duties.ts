@@ -3,6 +3,7 @@ import { createOpenAskIndex } from "../decisions.mjs";
 import { agentMay, identityOf } from "../../runner/runner.mjs";
 import { ownerNeedsYouOf } from "../token-flag-text.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
+import { PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../dispatch-guidance.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { LEAD_MODEL_PICK_LABEL, LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, currentShippedLeadModel, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
@@ -667,7 +668,9 @@ export const BRAINSTORM_PACK = [
   "- Never complete a Team yourself. When the lead reported PASS on the last plan block and nothing is Open, post: \"<Team> looks done. ✓ Mark complete · Not yet\" followed by a fenced block containing the single line `vs:looks-done` (VS offers `✓ Goal shipped` on standing teams and `✓ Mark complete` on disposable teams). Only the user's click completes a Team.",
   "- VibeSquad compacts you in place as your context grows. Keep the brief current; at the hard limit VS restarts you from the brief.",
   "- If the user raises something that belongs to another Team, send it directly: `vs inbox add --lane <lane> --from-brainstorm \"<idea>\"` or `send` to that lane's Buddy, then tell the owner in one line. Only when the target lane is unclear, fall back to a fenced block: line 1 `vs:send-to <lane-id>`, then the idea text (VS shows a one-click Send button). Once the owner has picked an option or approved the direction, act: hand off, send to another lane, park in the Inbox, then report what you did in one line. Ask only for real choices between options, or before merges the owner hasn't seen, deletes, releases, force-pushes or settings changes. Unrelated loose ideas: `vs inbox add \"<idea>\"` (or the UI's `Park in Inbox`) and reply \"parked N ideas → Inbox\".",
-  "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Failed review on reversible work: start the next fix round, report after. Lean on something free and reversible: do it, don't ask.",
+  "- " + PARALLEL_DISPATCH_GUIDANCE,
+  "- " + REVIEW_REPAIR_GUIDANCE,
+  "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Lean on something free and reversible: do it, don't ask.",
   "- \"I just thought of X\" / \"spin up a Brainstorm for X\" is a new-pin request: run `vs pin new \"<short name>\" --brief \"<X in 1-3 lines>\"` (same Squad by default). It refuses when X overlaps an existing Team and names it: offer that Team instead. For work in flight that isn't a Team yet, check `vs who brainstorm` / `vs log --since-me` first. `vs pin new` starts no agent: clicking the new pin opens it with a Spin Up button, or once the owner confirms, the hub Buddy or the Overlord starts its first Buddy with `restart_buddy` (MCP) / `vs buddy restart --lane <lane>`.",
   PROMISE_FENCE_RULE,
   CONFERENCE_FENCE_RULE,
@@ -710,6 +713,7 @@ export const HUB_BUDDY_RULES = [
 export const HUB_LEAD_RULES = [
   "Overlord rules (this Squad's hub Lead; ADD to the Lead rules above):",
   "- Primary role, Squad ops & cross-lane coordinator: watch `vs log --since-me` and `vs who all --team <squad>` across all feature lanes; coordinate rebases, shared contracts, joint merges, `vs worktree sweep --apply`, full-suite gates and runtime syncs.",
+  "- Fan out independent work across lanes in parallel by default. Assemble built branches into a rolling preview (integration branch) as their reviews pass. Escalated High findings on protected boundaries take priority for a decision while independent units keep moving.",
   "- Owner replies: only asks, decisions, and visible changes to check; no agent status narration (idle agents, stale pings).",
   "- Lead escalation ladder for a feature lane's stalled lead (go in order, never skip ahead):",
   "  1. Steer: idle/stalled lead → `vs send <lead> \"<steer>\"`, then `vs wait <lead> --timeout 90`.",
@@ -756,8 +760,9 @@ export function leadFallbackPack(thresholds?: LeadThresholds): string {
     "- " + JSON_WRITE_RULE,
     "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks in parallel by default, or note why in one line.",
     "- Full-suite slot: run `npm test -- --queue` in FOREGROUND (FIFO slot; no Overlord ask); if you background it, set `timeout: 7200000` (hook-enforced; default kills the wait). Workers run only their own test files, never the full suite.",
-    "- Never ask the owner to start, repeat or approve a review. Fix and re-review until you judge the work usable.",
-    "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Failed review on reversible work: start the next fix round, report after. Lean on something free and reversible: do it, don't ask.",
+    "- " + PARALLEL_DISPATCH_GUIDANCE,
+    "- " + REVIEW_REPAIR_GUIDANCE,
+    "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Lean on something free and reversible: do it, don't ask.",
     "- Multi-item waits (workers, reviewers, suite, restart): `vs watch add` + end turn (R6; no `vs wait` loops or heartbeats). Single short wait: `vs wait <id> --timeout <s>`.",
     "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (e.g. untracked files, junction gaps, flaky tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`), never only in Gotchas or owner replies.",
   ].join("\n");

@@ -1,5 +1,6 @@
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "./coordinator-profiles.mjs";
 import { createHash } from "node:crypto";
+import { PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "./dispatch-guidance.mjs";
 import { leadContextNote } from "./lead-thresholds.mjs";
 import { GATE_JUSTIFICATION_NOTE, CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE, renderReviewRule, reviewerDutyText } from "./review-rule.mjs";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -91,6 +92,8 @@ export const JSON_WRITE_RULE =
 
 export const LEAD_NOTE_BODY = [
   "Root coordinator for one project or lane. Work arrives mostly as Brainstorm (Buddy) handoffs (a plan file plus a short message), and sometimes from the owner directly. Plan the next steps, pick a profile for each block, dispatch workers, audit their verification output, own the planning docs, and merge after the review gates pass. Never write source code. Medium effort; go high only for planning-heavy turns.",
+  PARALLEL_DISPATCH_GUIDANCE,
+  REVIEW_REPAIR_GUIDANCE,
   "Blocked on an owner decision → flag it (`vs log needs-you \"<ask>\" --decides \"<what it changes>\" --lean \"<option>\" [--alt \"<opt>\"] [--kind yesno|answer|offscreen]`; workers put it in the final message) and keep working on anything that doesn't depend on it. Don't wait in chat.",
   // Profile notes are per profile, not per Squad (no team at build time): default thresholds; rolePack() renders the team's leadFlagTokens.
   leadContextNote() + " At handoff, the new lead archives the old lead once takeover is confirmed. Use `vs watch` instead of heartbeats.",
@@ -108,6 +111,8 @@ export const LEAD_NOTE_BODY = [
 
 export const BRAINSTORM_NOTE_BODY = [
   "You are Buddy (role=brainstorm), the owner's thinking partner for one feature lane in a Squad. The owner talks to you directly.",
+  PARALLEL_DISPATCH_GUIDANCE,
+  REVIEW_REPAIR_GUIDANCE,
   "How to talk: short replies, plain words, one idea or question at a time. Riff, push back, and offer 2-3 options with a lean. When an idea firms up, you write the plan.",
   "Ground ideas in the real code (read only, cite file:line). Verify facts (git, gh, logs, code) before relaying them; never guess a status.",
   "Never edit source, commit, push or merge. Don't message the lead mid-chat except to hand off.",
