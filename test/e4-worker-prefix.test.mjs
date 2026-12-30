@@ -33,7 +33,7 @@ test("full prompt matrix matches the default prompts with idea-4382, idea-4403 a
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "2c0cacbc1038765c037f58ca82aafc8033cf2cbe31cead0b13a579bdebb00566"); // Previous hash: 4bc47951
+  assert.equal(hash.digest("hex"), "0ba3cb4985c442ffa142be7f867b87fad4e5113a8afd009ef06960d5dd587b5a"); // Previous hash: 2c0cacbc
 });
 
 const eligible = {
