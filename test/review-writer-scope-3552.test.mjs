@@ -235,8 +235,8 @@ test("defaultGitResult distinguishes exit code 0 from non-zero exit and uses a s
   assert.doesNotMatch(src, /GIT_RETRY_TIMEOUT_MS/);
 }));
 
-test("agent-duties hook logs review-writer-scope: range-failed instead of silently logging branch", withTempRepo(async ({ vsHome, runnerHome, repo }) => {
-  commitWithTime(repo, "a.txt", "1\n", T0 + 2 * MIN);
+test("agent-duties logs range failures and names a stale folder branch in the Review refusal", withTempRepo(async ({ vsHome, runnerHome, repo }) => {
+  const baseSha = commitWithTime(repo, "a.txt", "1\n", T0 + 2 * MIN);
   writeLog(runnerHome, "rn-gemini1", repo, T0, T0 + 5 * MIN, [T0 + 1 * MIN]);
   const agents = [makeRun("rn-gemini1", "antigravity-cli", "gemini-helium-high", repo)];
 
@@ -289,6 +289,25 @@ test("agent-duties hook logs review-writer-scope: range-failed instead of silent
       !metrics.some((m) => m.startsWith("review-writer-scope: branch ")),
       `must not silently log branch scope:\n${metrics.join("\n")}`,
     );
+
+    // The worktree's folder-named branch remains on the review base after switching branches.
+    const realBranch = "real-review-branch";
+    git(repo, ["checkout", "-q", "-b", realBranch]);
+    commitWithTime(repo, "next.txt", "2\n", T0 + 6 * MIN);
+    const refused = {
+      ...req,
+      labels: { ...req.labels, branch: realBranch, "review-base": baseSha, "vs.writer-family": "claude" },
+    };
+    await assert.rejects(inspectSpawn(routingFixture(before.get("agent.create")), refused), (err) => {
+      assert.equal(err.code, "REVIEW_WAITS_WRITER_FAMILY");
+      assert.match(err.message, /review waits:/);
+      assert.ok(err.message.includes(`Branch "${UNIT}" sits at the review base with no commits in the requested range (base-at-tip).`), err.message);
+      assert.match(err.message, /Fast-forward it to the review tip/);
+      assert.match(err.message, /label the Review with the real branch/);
+      return true;
+    });
+    const refusalMetrics = readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).text);
+    assert.ok(refusalMetrics.includes(`review-writer-scope: range-failed branch=${UNIT} reason=base-at-tip`));
   } finally {
     stop?.();
   }
