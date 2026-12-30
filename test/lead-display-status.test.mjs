@@ -68,6 +68,47 @@ test("vs who lead and MCP status agree on a running successor and a lost lead", 
       );
     });
   }
+
+  const cases = [
+    ["missing status with a stale lost flag", { lost: true }, "unknown", true],
+    ["explicit unknown status with a stale exited flag", { status: "unknown", exited: true }, "unknown", true],
+    ["idle with stale terminal flags", { status: "idle", lost: true, exited: true }, "idle", true],
+    ["closed with exit detail", { status: "closed", exited: true, resumable: false }, "exited", false],
+    ["closed without terminal detail", { status: "closed", resumable: false }, "closed", false],
+    ["archived with stale running status", { status: "running", archivedAt: lead.updatedAt, lost: true }, "archived", false],
+  ];
+
+  for (const [name, fields, expected, visible] of cases) {
+    await t.test(name, async (t) => {
+      // A retired predecessor can still be running. It must not fill a vacant lead seat.
+      const predecessor = { ...formerLead, status: "running", lost: false };
+      const { id, title, labels, updatedAt } = lead;
+      const agent = { id, title, labels, updatedAt, ...fields };
+      setRoster(async () => [predecessor, agent]);
+
+      const stdout = t.mock.method(process.stdout, "write", () => true);
+      const runCli = async (...args) => {
+        stdout.mock.resetCalls();
+        const code = await main([...args, "--team", "vibesquad", "--lane", "vibesquad", "--json"]);
+        const output = stdout.mock.calls.map(({ arguments: [chunk] }) => chunk).join("");
+        return { code, result: JSON.parse(output) };
+      };
+      const who = await runCli("who", "lead");
+      const whoami = await runCli("whoami");
+      stdout.mock.restore();
+
+      const expectedLead = { id, status: expected };
+      assert.equal(who.code, visible ? 0 : 1);
+      assert.equal(who.result.status, visible ? "ok" : "none");
+      assert.deepEqual(who.result.entries.map(({ id, status }) => ({ id, status })), visible ? [expectedLead] : []);
+      assert.equal(whoami.code, 0);
+      const current = whoami.result.currentLead;
+      assert.deepEqual(current && { id: current.id, status: current.status }, visible ? expectedLead : null);
+
+      const statusCtx = { withBackend: (_target, run) => run({ fetchAgent: async () => ({ agent }) }) };
+      assert.equal((await callTool(statusCtx, "status", { id })).status, expected);
+    });
+  }
 });
 
 test("MCP list and list_agents agree with status for a replaced lead", async (t) => {
