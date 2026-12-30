@@ -150,7 +150,8 @@ test("owner (header & cookie) and live Overlord can move a card to a Squad with 
       teamId: "sq",
       laneId: "art",
       scope: "art",
-      status: "parked",
+      status: "accepted",
+      evidenceWaitAt: "2026-06-15T12:00:00.000Z",
       source: "brainstorm-dump",
       cardType: "bug",
       payload: { severity: "high", repro: "click button" },
@@ -212,6 +213,7 @@ test("owner (header & cookie) and live Overlord can move a card to a Squad with 
   const old10 = cards1.find((c) => c.id === "idea-10");
   const new10 = cards1.find((c) => c.id === r1.body.newCardId);
   assert.equal(old10.status, "archived");
+  assert.equal(old10.evidenceWaitAt, undefined);
   assert.match(old10.summaryNote, new RegExp(r1.body.newCardId));
   assert.equal(old10.movedTo.cardId, r1.body.newCardId);
   assert.equal(old10.movedTo.teamId, "quiet");
@@ -220,6 +222,7 @@ test("owner (header & cookie) and live Overlord can move a card to a Squad with 
   assert.equal(new10.laneId, "_unassigned");
   assert.equal(new10.status, "parked");
   assert.equal(new10.parkedAt, undefined);
+  assert.equal(new10.evidenceWaitAt, undefined);
   assert.equal(new10.text, longBody); // quotes, newlines, bullets, long content unchanged
   assert.equal(new10.title, "Complex card title");
   assert.equal(new10.scope, "art");
