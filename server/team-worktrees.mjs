@@ -819,7 +819,7 @@ function nodeModulesRetryNote(cleanBranch, status) {
 function* prepareManagedWorktreeCheckoutSteps(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+  { unit, baseRef, full = false, orphan = false, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
 ) {
   const cleanBranch = String(branch ?? "").trim();
   if (!cleanBranch || cleanBranch.startsWith("-")) {
@@ -842,7 +842,12 @@ function* prepareManagedWorktreeCheckoutSteps(
       throw new Error(`worktree baseRef not found: ${JSON.stringify(explicitBase)}${hint}`);
     }
   }
-  const dest = resolveManagedWorktreePath(repoRoot, cleanBranch, env);
+  const unitName = String(unit ?? cleanBranch).trim();
+  const unitSlug = safeSlug(unitName);
+  if (!unitSlug || unitSlug === "." || unitSlug === "..") {
+    throw new Error(`invalid worktree unit: ${JSON.stringify(unit ?? cleanBranch)}`);
+  }
+  const dest = resolveManagedWorktreePath(repoRoot, unitName, env);
   const existingTip = (yield { args: ["rev-parse", "--verify", "--quiet", `refs/heads/${cleanBranch}^{commit}`], cwd: repoRoot, safe: true })?.trim() || null;
   let useSparse = false;
   let reused = false;
@@ -942,17 +947,17 @@ function* prepareManagedWorktreeCheckoutSteps(
 function prepareManagedWorktreeCheckout(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+  { unit, baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
 ) {
-  return runGitStepsSync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { baseRef, full, orphan, env, warn, fetchTimeoutMs }), git);
+  return runGitStepsSync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { unit, baseRef, full, orphan, env, warn, fetchTimeoutMs }), git);
 }
 
 function prepareManagedWorktreeCheckoutAsync(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+  { unit, baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
 ) {
-  return runGitStepsAsync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { baseRef, full, orphan, env, warn, fetchTimeoutMs }), toAsyncGit(git));
+  return runGitStepsAsync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { unit, baseRef, full, orphan, env, warn, fetchTimeoutMs }), toAsyncGit(git));
 }
 
 function finalizeManagedWorktree(repoRoot, { cleanBranch, dest, sparse, reused, orphan = false }, { git, nodeModules, nodeModulesNote }) {
@@ -995,6 +1000,7 @@ function setupPnpmForWorktree(cleanBranch, dest, { env, warn, pnpmInstall }) {
 
 /**
  * Create a managed worktree for `repoRoot` on `branch`, rooted under the sanctuary.
+ * Pass `unit` to name the folder independently of the branch.
  * An existing local branch is checked out as-is (never reset); a new branch is based on `baseRef` when passed,
  * else `resolveWorktreeBase(repoRoot)` (`origin/<default>` after a bounded fetch, or local `<default>` with a warning).
  * When `full` is false (default) and the target ref contains heavy review/media dirs (SPARSE_EXCLUDE_PATTERNS),
@@ -1004,9 +1010,9 @@ function setupPnpmForWorktree(cleanBranch, dest, { env, warn, pnpmInstall }) {
 export function createManagedWorktree(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
+  { unit, baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
 ) {
-  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
+  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { unit, baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
   let nodeModules = "none";
   let nodeModulesNote;
   if (isPnpmRepo(prep.dest)) {
@@ -1029,9 +1035,9 @@ export function createManagedWorktree(
 export async function createManagedWorktreeAsync(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
+  { unit, baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
 ) {
-  const prep = await prepareManagedWorktreeCheckoutAsync(repoRoot, branch, { baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
+  const prep = await prepareManagedWorktreeCheckoutAsync(repoRoot, branch, { unit, baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
   let nodeModules = "none";
   let nodeModulesNote;
   if (isPnpmRepo(prep.dest)) {

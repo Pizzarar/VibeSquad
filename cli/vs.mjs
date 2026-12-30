@@ -893,7 +893,7 @@ Usage:
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
   vs archive <agent>   archive a single agent
-  vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json] | sweep [--apply] [--here] [--keeps [--json]] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch; --orphan creates an unborn branch, also auto-selected when the repo has no commits yet; default sparse checkout omits root /docs/shots, /docs/ux-*, /artifacts, /scratch when present, pass --full for the whole tree)
+  vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json] | sweep [--apply] [--here] [--keeps [--json]] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch; --orphan creates an unborn branch, also auto-selected when the repo has no commits yet; default sparse checkout omits root /docs/shots, /docs/ux-*, /artifacts, /scratch when present, pass --full for the whole tree; --branch uses the named branch in the unit folder)
   vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; place .vs-keep at the unit directory root to pin it; each lane owns cleanup when its units close, merge, or are abandoned
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
   vs archive --sweep [--apply]   long-done worker sweep across all Squads (same predicate as the 5-min sweep): dry run by default, --apply archives; needs the running server
@@ -5396,7 +5396,7 @@ function commandWorktree(flags) {
   if (sub === "help" || sub === "-h") {
     process.stdout.write(
       "Usage:\n" +
-      "  vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]\n" +
+      "  vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]\n" +
       "  vs worktree sweep [--apply] [--here] [--keeps [--json]]\n" +
       "  vs worktree retention [--apply] [--days N] [--summary] [--here]\n" +
       "  vs worktree restore <unit> [--repo <path>]\n" +
@@ -5411,35 +5411,33 @@ function commandWorktree(flags) {
     for (const [k, v] of Object.entries(flags)) {
       if (!allowedCreateFlags.has(k) || ((k === "ref" || k === "alt") && Array.isArray(v) && v.length > 0)) {
         const cliFlag = "--" + k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
-        throw new Error(`unknown option "${cliFlag}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
+        throw new Error(`unknown option "${cliFlag}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]`);
       }
     }
-    const posBranch = flags._[1];
+    const posUnit = flags._[1];
     const hasFlagBranch = Object.hasOwn(flags, "branch");
     const flagBranch = hasFlagBranch ? String(flags.branch ?? "").trim() : "";
     if (hasFlagBranch && !flagBranch) {
       throw new Error("worktree create: --branch requires a non-empty branch name");
     }
-    if (posBranch !== undefined && flagBranch) {
-      throw new Error("worktree create: pass either positional <unit> or --branch, not both");
-    }
-    const branch = String(posBranch ?? flagBranch).trim();
+    const branch = flagBranch || String(posUnit ?? "").trim();
     if (!branch) {
-      throw new Error("worktree create needs a branch: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]");
+      throw new Error("worktree create needs a branch: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]");
     }
-    if (branch.startsWith("-")) {
-      throw new Error(`unknown option "${branch}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
+    const unexpectedOption = [posUnit, branch].find((value) => value?.startsWith("-"));
+    if (unexpectedOption) {
+      throw new Error(`unknown option "${unexpectedOption}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]`);
     }
     const posBase = flags._[2] !== undefined ? String(flags._[2]).trim() : "";
     if (flags._[2] !== undefined && !posBase) {
       throw new Error("worktree create: base ref cannot be empty");
     }
     if (posBase.startsWith("-")) {
-      throw new Error(`unknown option "${posBase}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
+      throw new Error(`unknown option "${posBase}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]`);
     }
     if (flags._.length > 3) {
       throw new Error(
-        `unexpected extra argument(s) for worktree create: ${flags._.slice(3).join(" ")}. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`,
+        `unexpected extra argument(s) for worktree create: ${flags._.slice(3).join(" ")}. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]`,
       );
     }
     const hasFlagBase = Object.hasOwn(flags, "base");
@@ -5458,6 +5456,7 @@ function commandWorktree(flags) {
       throw new Error("worktree create: cannot pass both --orphan and a base ref");
     }
     const res = createManagedWorktree(repoRoot, branch, {
+      ...(flagBranch && posUnit !== undefined ? { unit: posUnit } : {}),
       ...(explicitBase ? { baseRef: explicitBase } : {}),
       ...(flags.orphan ? { orphan: true } : {}),
       ...(flags.full ? { full: true } : {}),

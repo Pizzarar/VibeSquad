@@ -142,6 +142,29 @@ test("idea-3000: invalid/unknown base ref refuses loudly without creating a work
   }
 });
 
+test("idea-4396: a managed worktree can start on the real branch without creating a folder-named ref", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "vs-wt-4396-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  runGit(["init", "-q", "-b", "master", repo], root);
+  runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base"], repo);
+  const wtDir = join(root, "sanctuary");
+  const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: wtDir };
+  const result = runVs(["worktree", "create", "unit-folder", "--branch", "real-unit", "--base", "master", "--json"], { cwd: repo, env });
+
+  assert.equal(result.status, 0, result.stderr);
+  const worktree = JSON.parse(result.stdout);
+  assert.equal(worktree.path, join(wtDir, "repo", "unit-folder"));
+  assert.equal(worktree.branch, "real-unit");
+  assert.equal(runGit(["symbolic-ref", "--short", "HEAD"], worktree.path), "real-unit");
+  assert.equal(runGit(["for-each-ref", "--format=%(refname:short)", "refs/heads"], repo), "master\nreal-unit");
+
+  const invalid = runVs(["worktree", "create", "..", "--branch", "invalid-unit", "--base", "master"], { cwd: repo, env });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /invalid worktree unit/);
+  assert.equal(runGit(["for-each-ref", "--format=%(refname:short)", "refs/heads"], repo), "master\nreal-unit");
+});
+
 test("idea-3000: unexpected extra positional args and unknown/unsupported flags refuse loudly", () => {
   const root = mkdtempSync(join(tmpdir(), "vs-wt-3000-args-"));
   const wtDir = join(root, "sanctuary");
@@ -153,7 +176,6 @@ test("idea-3000: unexpected extra positional args and unknown/unsupported flags 
     const badCases = [
       { args: ["worktree", "create", "u-extra", shortC1, "extra-arg"], pattern: /unexpected extra argument/ },
       { args: ["worktree", "create", "u-both-base", shortC1, "--base", shortC1], pattern: /not both/ },
-      { args: ["worktree", "create", "u-both-branch", "--branch", "u-other"], pattern: /not both/ },
       { args: ["worktree", "create", "u-empty-base", "--base="], pattern: /--base requires a non-empty ref/ },
       { args: ["worktree", "create", "u-missing-base", "--base", "--json"], pattern: /--base needs a value/ },
       { args: ["worktree", "create", "u-unknown-flag", "--from", shortC1], pattern: /unknown option "--from"/ },
