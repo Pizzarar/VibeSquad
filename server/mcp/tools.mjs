@@ -18,6 +18,7 @@ import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
 import { SERVER_DISCOVERY_FILE, SERVER_RECONNECT_DELAYS_MS, fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, readServerPort, retryOnConnRefused } from "../local-token.mjs";
 import { coalesceReplies } from "../reply-coalesce.mjs";
+import { agentDisplayStatus } from "../agent-display-status.mjs";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, isHubLane, isLiveAgent, isRetiredAgent, loadTeamsRegistry, resolveLeadWinner, whoCandidate } from "../identity.mjs";
 import { assertBuddyRestartAllowed } from "../buddy-restart-auth.mjs";
 import { NON_CLAUDE_LEAD_CAP_RULES, isNonClaudeProvider } from "../lead-handoff.mjs";
@@ -486,7 +487,7 @@ async function snapshot(ctx, id, cap) {
     // instead of a bare "initializing" for a slow provider (agy) that sits in the queue for a while.
     // idea-783: an archived agent reads "archived", never its last log status (a parked one read "idle" while send answered
     // "not running"): status and send must agree. The runner refuses to resume an archived agent until it is unarchived.
-    return { id, status: agent?.archivedAt ? "archived" : agent?.status ?? "unknown", title: agent?.title ?? "", lastMessage: lastAssistantText(tl, cap), ...(agent?.queued ? { queued: { ahead: agent.queued.ahead } } : {}) };
+    return { id, status: agentDisplayStatus(agent), title: agent?.title ?? "", lastMessage: lastAssistantText(tl, cap), ...(agent?.queued ? { queued: { ahead: agent.queued.ahead } } : {}) };
   });
 }
 

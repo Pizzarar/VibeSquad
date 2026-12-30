@@ -38,6 +38,7 @@ import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYo
 
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
+import { agentDisplayStatus } from "../server/agent-display-status.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, readRunnerCwdSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { historyWaiverAudited, waiverAudited } from "../server/review-waiver.mjs";
@@ -1717,7 +1718,7 @@ async function commandWho(flags) {
     const hit = whoCandidate(a, { teams: TEAM_DEFS, wantTeamId, wantLane, squadWide, removedLanes });
     if (!hit) continue;
     const { teamId, lane, role } = hit;
-    const status = a.lost ? "lost" : a.exited ? "exited" : String(a.status ?? "unknown").trim();
+    const status = agentDisplayStatus(a);
     const title = String(a.title ?? a.name ?? "").trim();
 
     if (target === "lead" && role !== "lead") continue;
@@ -1986,7 +1987,7 @@ async function commandWhoami(flags) {
       const lead = winner;
       const { tokens, tokensLabel } = extractAgentTokens(lead);
       const title = String(lead.title ?? lead.name ?? lead.id).trim();
-      const status = lead.lost ? "lost" : lead.exited ? "exited" : String(lead.status ?? "unknown").trim();
+      const status = agentDisplayStatus(lead);
       const line = formatWhoLine({ id: lead.id, title, status, tokensLabel });
       currentLead = {
         id: lead.id,
