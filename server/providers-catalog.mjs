@@ -1643,7 +1643,8 @@ function logSubjectTokens(commitList) {
 // ---- usa-20: pool merged units across every Squad repo (teams.json team/lane paths), not just gitRepoRoot().
 const MAX_SQUAD_REPOS = 16;
 const HEAD_CHECK_TTL_MS = 15_000; // a poll within this window reuses the repo's units without spawning git at all
-export const NUMSTAT_BACKOFF_MS = 10 * 60_000; // back off on persistent numstat failure (same window as ROUTE_BACKOFF_MS)
+const NUMSTAT_FIRST_RETRY_MS = 60_000; // give a transient failure a prompt retry at the same refs
+export const NUMSTAT_BACKOFF_MS = 10 * 60_000; // subsequent failures at the same refs
 const repoGitFns = new Map(); // normalised root -> stable git fn (the readMergedUnits cache key)
 const repoHeadCheck = new Map(); // normalised root -> { at, units, head?, pushedTip?, source?, numstatBackoffUntil?, failedHead?, failedTip? }
 const normRepoKey = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
@@ -1653,6 +1654,15 @@ function inNumstatBackoff(hc, t, fsHead, fsTip) {
   const headChangedCheaply = Boolean(fsHead && fsHead !== hc.failedHead);
   const tipChangedCheaply = fsTip !== hc.failedTip;
   return !headChangedCheaply && !tipChangedCheaply;
+}
+
+function numstatFailureBackoff(previous, now, head, tip) {
+  const repeated = previous?.failedHead === head && previous?.failedTip === tip;
+  return {
+    numstatBackoffUntil: now + (repeated ? NUMSTAT_BACKOFF_MS : NUMSTAT_FIRST_RETRY_MS),
+    failedHead: head,
+    failedTip: tip,
+  };
 }
 
 /** Nearest ancestor holding a .git entry (no spawn). A linked worktree's .git file folds back to its main checkout. */
@@ -1761,7 +1771,7 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true, lan
           head: unitHead,
           pushedTip,
           source: units.source ?? null,
-          ...(numstatFailed ? { numstatBackoffUntil: t + NUMSTAT_BACKOFF_MS, failedHead: unitHead, failedTip: pushedTip } : {}),
+          ...(numstatFailed ? numstatFailureBackoff(hc, now(), unitHead, pushedTip) : {}),
         };
         repoHeadCheck.set(key, hc);
       }
@@ -1910,7 +1920,7 @@ function readRefShaFs(commonDir, ref) {
 
 const pooledRefresh = new Map(); // normalised root -> in-flight refresh (single-flight per repo)
 
-/** One repo's async refresh: HEAD from the .git files (rev-parse only as a fallback), `git log` only when HEAD moved. */
+/** One repo's async refresh: HEAD from the .git files (rev-parse as a fallback), with complete results cached by refs. */
 function refreshRepoMergedUnits(r, now, readHead, gitAsync) {
   const key = normRepoKey(r.root);
   const hit = pooledRefresh.get(key);
@@ -1969,7 +1979,7 @@ function refreshRepoMergedUnits(r, now, readHead, gitAsync) {
       head,
       pushedTip,
       source,
-      ...(numstatFailed ? { numstatBackoffUntil: doneAt + NUMSTAT_BACKOFF_MS, failedHead: head, failedTip: pushedTip } : {}),
+      ...(numstatFailed ? numstatFailureBackoff(prevHc, doneAt, head, pushedTip) : {}),
     });
   })().finally(() => pooledRefresh.delete(key));
   pooledRefresh.set(key, p);
