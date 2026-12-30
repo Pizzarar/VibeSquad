@@ -79,6 +79,16 @@ test('missing session directory yields no sample', async (t) => {
   assert.equal(await limits.readCodexRolloutUsage({ env, now: sampleAt }), null);
 });
 
+test('idea-4041: Codex keeps an unset reset and discards a malformed window', async (t) => {
+  const { env, rollout } = setup(t);
+  rollout('session', event({
+    primary: { used_percent: 1, window_minutes: 10080 },
+    secondary: { used_percent: 1, window_minutes: 300, resets_at: 'not-a-date' },
+  }));
+  const { windows } = await limits.readCodexRolloutUsage({ env, now: sampleAt });
+  assert.deepEqual(windows, [{ window: 'weekly', usedPct: 1, resetsAt: null }]);
+});
+
 test('poller writes only quota rows and plan state, coalesces reads, and throttles across restart', async (t) => {
   const { root, env, rollout } = setup(t);
   rollout('session', fixture);

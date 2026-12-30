@@ -19,7 +19,7 @@ export const MIN_BURN_SPAN_MS = 10 * 60_000;
 
 const toMs = (v) => {
   if (v === null || v === undefined || v === "") return null;
-  const n = typeof v === "number" ? v : Date.parse(v);
+  const n = typeof v === "number" ? v : typeof v === "string" ? Date.parse(v) : NaN;
   return Number.isFinite(n) ? n : null;
 };
 /** Event ts -> ms, rejecting values that are not a valid date (e.g. 1e20). */
@@ -112,10 +112,14 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
     if (!line.trim()) continue;
     let r;
     try { r = JSON.parse(line); } catch { continue; }
-    const at = toMs(r?.at);
-    const used = Number(r?.usedPct);
-    if (!r?.provider || !r?.window || at === null || r.usedPct == null || !Number.isFinite(used)) continue;
-    getOrSet(groups, `${r.provider}|${r.window}`, () => []).push({ ...r, atMs: at, used, resetMs: resetToMs(r.resetsAt) });
+    const at = tsMs(r?.at);
+    const used = r?.usedPct;
+    if (!r?.provider || !r?.window || at === null || !Number.isFinite(used) || used < 0 || used > 100) continue;
+    const resetMs = resetToMs(r.resetsAt);
+    // A provider can report a new window before a reset timestamp is available.
+    // A malformed reset is a bad sample and cannot supersede the previous window.
+    if (resetMs === null && r.resetsAt != null && r.resetsAt !== "") continue;
+    getOrSet(groups, `${r.provider}|${r.window}`, () => []).push({ ...r, atMs: at, used, resetMs });
   }
   const out = [];
   for (const pts of groups.values()) {
