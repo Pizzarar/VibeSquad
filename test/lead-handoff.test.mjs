@@ -2137,13 +2137,44 @@ test("idea-3867 L1: the 250k prompt resumes when the post-compaction grace expir
   const early = await evaluate();
   assert.equal(early.stage, "compact-deferred");
   assert.deepEqual(h.messages, []);
-  now = compactedAt + 120_000;
+  now += 120_000;
   assert.equal((await evaluate()).stage, "prompt-250");
   assert.equal(h.messages.length, 1);
   assert.equal(h.messages[0].text, WRITE_HANDOFF_PROMPT);
-  assert.equal(early.recheckInMs, 119_999);
+  assert.equal(early.recheckInMs, 120_000);
   assert.equal((await evaluate()).triggered, false);
 });
+
+for (const [lane, makeEnv, stamp] of [
+  ["classic", makeTempEnv, (now) => new Date(now - 180_000).toISOString()],
+  ["pilot", pilotEnv, (now) => new Date(now - 180_000).toISOString()],
+  ["classic with no success timestamp", makeTempEnv, () => ""],
+  ["classic with an invalid success timestamp", makeTempEnv, () => "invalid"],
+]) {
+  test(`idea-3867 L1: ${lane} starts its grace on the first mid-turn deferral`, async (t) => {
+    const env = makeEnv();
+    t.after(env.cleanup);
+    let now = Date.now();
+    const h = compactFirstCoordinator(env, undefined, () => now);
+    const lead = h.addLead("lead-resumed-after-compaction", {
+      [COMPACTED_AT]: stamp(now),
+      [COMPACT_STAGE_LABEL]: String(LEAD_AUTO_HANDOFF_DEFAULT),
+      [COMPACT_OUTCOME_LABEL]: "ok",
+    });
+    lead.status = "running";
+    const evaluate = () => h.coordinator.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT });
+
+    assert.equal((await evaluate()).recheckInMs, 120_000);
+    now -= 500;
+    assert.equal((await evaluate()).recheckInMs, 120_000, "a backward clock step starts a fresh grace");
+    now += 119_999;
+    const waiting = await evaluate();
+    assert.equal(waiting.stage, "compact-deferred");
+    assert.equal(waiting.recheckInMs, 1);
+    assert.deepEqual(h.messages, []);
+    assert.deepEqual(h.created, []);
+  });
+}
 
 test("idea-2880 / idea-3849: lead coordinator default tracker is on (no life cap): compact-first at the flag, no nudge on ok", async () => {
   assert.equal(LEAD_COMPACT_LIFE_CAP, Infinity);

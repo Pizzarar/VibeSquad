@@ -94,6 +94,63 @@ const lead = (id) => ({ id, title: "★ L1", status: "idle", cwd: "/x", labels: 
 const buddy = (id) => ({ id, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
 const worker = (id) => ({ id, title: "w", status: "idle", labels: { role: "worker", team: "t", lane: "l" } });
 
+for (const replay of [false, true]) {
+  test(`idea-3867 L1: post-compact grace rechecks without new usage${replay ? " after a manual timeline replay" : ""}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    const rootDir = makeRoot();
+    const r = makeRunner();
+    const a = lead("rn-post-compact");
+    let now = Date.now();
+    a.status = "running";
+    Object.assign(a.labels, {
+      "vs.compacted-at": new Date(now - 180_000).toISOString(),
+      "vs.compact-stage": "250000",
+      "vs.compact-outcome": "ok",
+    });
+    r.agents.set(a.id, a);
+    const w = startTokenWatcher({ runner: r, rootDir, now: () => now });
+    t.after(w.stop);
+
+    r.usage(a.id, 250_000);
+    await flush();
+    assert.deepEqual(r.sent, []);
+    if (replay) {
+      r.emit({ kind: "timeline", type: "compacting", agentId: a.id, active: false });
+      r.emit({ kind: "timeline", type: "compacted", agentId: a.id, trigger: "manual" });
+    }
+
+    now += 119_999;
+    t.mock.timers.tick(119_999);
+    await flush();
+    assert.deepEqual(r.sent, []);
+    now += 1;
+    t.mock.timers.tick(1);
+    await flush();
+    assert.deepEqual(r.sent.map(({ text }) => text), [WRITE_HANDOFF_PROMPT]);
+  });
+}
+
+test("idea-3867 L1: a shorter compaction recheck replaces the pending timer", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const r = makeRunner();
+  const a = { ...lead("rn-shorter-recheck"), status: "running" };
+  const waiting = (recheckInMs) => ({ postCompactWaiting: true, recheckInMs });
+  const evaluateLead = t.mock.fn(async () => waiting(120_000));
+  evaluateLead.mock.mockImplementationOnce(async () => waiting(500), 1);
+  const w = startTokenWatcher({ runner: r, rootDir: makeRoot(), coordinator: { evaluateLead } });
+  t.after(w.stop);
+
+  r.emit({ kind: "agent", agent: a });
+  await flush();
+  r.emit({ kind: "agent", agent: a });
+  await flush();
+  t.mock.timers.tick(500);
+  await flush();
+  assert.equal(evaluateLead.mock.callCount(), 3);
+});
+
 test("idea-2880: a lead at the flag compacts first (one attempt, no nudge); a failed attempt falls through to one nudge (no owner needs-you, idea-2821), none again after restart", async () => {
   const rootDir = makeRoot();
   const r = makeRunner();

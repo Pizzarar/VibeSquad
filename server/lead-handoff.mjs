@@ -2245,6 +2245,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     ? deps.hardCapCompactWaitMs
     : HARD_CAP_COMPACT_WAIT_MS;
   const hardCapWaitSince = new Map();
+  const postCompactWaitSince = new Map();
   const recordedAutoCompactSeq = new Map();
   const pendingTakeover = new Map(); // successorId -> takeover record
   const confirmedTakeovers = new Set();
@@ -3412,7 +3413,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
   async function evaluateLead(lead, options = {}) {
     if (!lead || !lead.id) return { stage: "none", triggered: false };
     let labels = lead.labels ?? {}; // K2c: reassigned after a compaction write, so the stage writes below carry it (labels merge)
+    const status = String(lead.status ?? "").trim().toLowerCase();
+    const midTurn = status === "running" || status === "starting" || status === "initializing" || status === "queued";
+    if (!midTurn) postCompactWaitSince.delete(lead.id);
     if (isRetiredAgent(lead)) {
+      postCompactWaitSince.delete(lead.id);
       return { stage: "retired", triggered: false };
     }
     // idea-2821: a live lead still carrying an older build's token-flag needs-you loses it (the flag is a lead nudge, not an owner card).
@@ -3441,6 +3446,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // falls through to Stage 4 (hard-300) and hands off.
     const activeCompact = compactInFlight.has(lead.id) || autoCompactInFlight.has(lead.id);
     if (activeCompact) {
+      postCompactWaitSince.delete(lead.id);
       if (rawUsed < hardCapTokens) {
         hardCapWaitSince.delete(lead.id);
         return { stage: "compact-deferred", triggered: false, usedTokens: used };
@@ -3878,6 +3884,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       if (plan.action === "compact" && retryCoolingDownFor(plan.cap)) {
         // One simple rule: retry only after 10 minutes have passed since the last attempt at this threshold.
       } else if (plan.action === "rearm") {
+        postCompactWaitSince.delete(lead.id);
         compactCrossing.rearm(lead.id, plan.count);
         const patch = {
           ...plan.labels,
@@ -3919,6 +3926,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
           .catch(() => null);
         // Mid-turn or queued (K2a: the runner's status decides): wait for the idle upsert, no stamp, no nudge.
         if (compactBusy(res)) return { stage: "compact-deferred", triggered: false, usedTokens: used };
+        if (!compactNotAttempted(res)) postCompactWaitSince.delete(lead.id);
         if (res?.outcome === "ok") {
           compactCrossing.record(lead.id, plan.cap, plan.count);
           labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt };
@@ -4108,11 +4116,16 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const compactState = compactCrossing.state(lead, [flagTokens, autoHandoffTokens]);
       const compactOutcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
       const compactFailed = compactOutcome === "failed" || compactOutcome === "timeout" || compactOutcome === "still-over";
-      const status = String(lead.status ?? "").trim().toLowerCase();
-      const midTurn = status === "running" || status === "starting" || status === "initializing" || status === "queued";
-      const compactAge = nowMs() - Date.parse(labels[COMPACTED_AT]);
-      if (compactState.stage > 0 && !compactFailed && midTurn && compactAge >= 0 && compactAge < POST_COMPACT_USAGE_GRACE_MS) {
-        return { stage: "compact-deferred", triggered: false, usedTokens: used, postCompactWaiting: true, recheckInMs: POST_COMPACT_USAGE_GRACE_MS - compactAge };
+      if (compactState.stage > 0 && !compactFailed && midTurn) {
+        const now = nowMs();
+        let elapsed = now - postCompactWaitSince.get(lead.id);
+        if (!Number.isFinite(elapsed) || elapsed < 0) {
+          postCompactWaitSince.set(lead.id, now);
+          elapsed = 0;
+        }
+        if (elapsed < POST_COMPACT_USAGE_GRACE_MS) {
+          return { stage: "compact-deferred", triggered: false, usedTokens: used, postCompactWaiting: true, recheckInMs: POST_COMPACT_USAGE_GRACE_MS - elapsed };
+        }
       }
     }
 
@@ -4225,6 +4238,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
     autoCompactInFlight.delete(lead.id);
     hardCapWaitSince.delete(lead.id);
+    postCompactWaitSince.delete(lead.id);
 
     const { teamId, laneId, teamDef } = resolveTeamAndLane(lead, rootDir);
     const thresholds =
@@ -4292,6 +4306,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
   function clearLeadAutoCompactState(leadId) {
     if (!leadId) return;
     hardCapWaitSince.delete(leadId);
+    postCompactWaitSince.delete(leadId);
     recordedAutoCompactSeq.delete(leadId);
   }
 

@@ -113,6 +113,7 @@ export function startTokenWatcher({
       rootDir,
       baseHome,
       profilesPath,
+      now,
       sharedSlots: true,
       setLabels: (id, labels, name) => runner.updateAgent(id, { ...(name ? { name } : {}), labels }),
       // idea-2821 labels-if (token-flag clears + key-only lead stamp writes), only when this runner client has it (as runner-hooks).
@@ -319,7 +320,8 @@ export function startTokenWatcher({
       // may still create. A capped lead sends no upserts of its own, so it is re-checked once that claim window is up.
       if (result?.claimPending && Number.isFinite(result.recheckInMs)) armClaimTimer(agent.id, result.recheckInMs);
       // Re-check after an active compaction wait or the grace period for a fresh usage reading.
-      if ((result?.hardCapWaiting || result?.postCompactWaiting) && Number.isFinite(result.recheckInMs)) armCompactWaitTimer(agent.id, result.recheckInMs);
+      const waitKind = result?.hardCapWaiting ? "hard-cap" : result?.postCompactWaiting ? "post-compact" : null;
+      if (waitKind && Number.isFinite(result.recheckInMs)) armCompactWaitTimer(agent.id, waitKind, result.recheckInMs);
       else clearCompactWaitTimer(agent.id);
       return { role, result };
     }
@@ -367,23 +369,28 @@ export function startTokenWatcher({
   }
   // Re-evaluate a lead after a bounded compaction wait, even if it sends no new upserts.
   const compactWaitTimers = new Map();
-  function clearCompactWaitTimer(id) {
-    const t = compactWaitTimers.get(id);
-    if (t) {
-      clearTimeout(t);
+  function clearCompactWaitTimer(id, kind) {
+    const pending = compactWaitTimers.get(id);
+    if (pending && (!kind || pending.kind === kind)) {
+      clearTimeout(pending.timer);
       compactWaitTimers.delete(id);
     }
   }
-  function armCompactWaitTimer(id, ms) {
-    if (compactWaitTimers.has(id)) return;
-    const t = setTimeout(() => {
+  function armCompactWaitTimer(id, kind, ms) {
+    if (stopped) return;
+    const delay = Math.max(10, ms);
+    const dueAt = performance.now() + delay;
+    const pending = compactWaitTimers.get(id);
+    if (pending?.kind === kind && pending.dueAt <= dueAt) return;
+    clearCompactWaitTimer(id);
+    const timer = setTimeout(() => {
       compactWaitTimers.delete(id);
       const a = live.get(id);
       if (!a || a.archivedAt) return;
       if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); } else runEvaluate(a, "agent");
-    }, Math.max(10, ms));
-    t.unref?.();
-    compactWaitTimers.set(id, t);
+    }, delay);
+    timer.unref?.();
+    compactWaitTimers.set(id, { timer, kind, dueAt });
   }
   const recordedBuddyAutoCompactSeq = new Map();
   async function onAutoCompactEvent(id, ev, { failed = false } = {}) {
@@ -536,7 +543,7 @@ export function startTokenWatcher({
         autoCompactPending.set(ev.agentId, Date.now());
       } else {
         autoCompactPending.delete(ev.agentId);
-        clearCompactWaitTimer(ev.agentId);
+        clearCompactWaitTimer(ev.agentId, "hard-cap");
         if (ev.result === "failed" && !compactPending.has(ev.agentId)) {
           onAutoCompactEvent(ev.agentId, ev, { failed: true }).catch((e) => console.warn(`[vibesquad] auto-compact failed ${ev.agentId}: ${e?.message ?? e}`));
         }
@@ -544,7 +551,7 @@ export function startTokenWatcher({
     }
     if (ev.kind === "timeline" && ev.type === "compacted" && ev.agentId) {
       autoCompactPending.delete(ev.agentId);
-      clearCompactWaitTimer(ev.agentId);
+      clearCompactWaitTimer(ev.agentId, "hard-cap");
       // L2 (bug-3849f): distinguish CLI auto-compaction (trigger="auto") from VS's own /compact (trigger="manual")
       // so a manual compacted event replayed after a reconnect + compact-step timeout is not counted twice.
       if (!compactPending.has(ev.agentId) && String(ev.trigger ?? "").trim().toLowerCase() === "auto") {
@@ -587,7 +594,7 @@ export function startTokenWatcher({
     leadRecheck.clear();
     for (const t of claimTimers.values()) clearTimeout(t);
     claimTimers.clear();
-    for (const t of compactWaitTimers.values()) clearTimeout(t);
+    for (const { timer } of compactWaitTimers.values()) clearTimeout(timer);
     compactWaitTimers.clear();
     for (const t of cooldownTimers.values()) clearTimeout(t);
     cooldownTimers.clear();
