@@ -5,7 +5,9 @@
 // 4d26bf54 -> cbb56405; mod-grok-review-row2 rn-86f0bec596e2 58b79666 -> 9fcf45f3, 12-18). reviewCoversTip is the one rule
 // `vs verdict` (cli/vs.mjs) and the hooks (server/push-guard.mjs) share. It fails closed: anything it cannot prove is stale.
 //
-// Path "tree": R is an ancestor of C and both resolve to the same tree (fast-forward, no-op merge).
+// Path "tree": R is an ancestor of C, both resolve to the same tree, and every intervening commit in R..C (at most
+// MAX_TRANSITION_COMMITS) resolves to that exact tree (empty/no-op follow-ups; commit+revert or side-branch drift falls
+// through to unit-diff / stale).
 // Path "unit-diff": C = R plus merges of upstream only. `upstream` must be a trusted integration commit the caller chose
 // (origin's master for `vs verdict`, the master side of the merge for the hooks), never a ref from the verdict or a flag:
 //   1. reviewed base B = the unique merge-base(R, upstream), B != R; a range verdict's own base must be B or below it (the
@@ -79,9 +81,29 @@ export function reviewCoversTip({ reviewed, candidate, base = "", upstream = "",
   if (R === C) return { ok: true, path: "same", reason: "" };
   if (!ok(["merge-base", "--is-ancestor", R, C])) return stale(`reviewed ${R.slice(0, 8)} is not an ancestor of ${C.slice(0, 8)}`);
   try {
-    if (run(["rev-parse", `${R}^{tree}`]).trim() === run(["rev-parse", `${C}^{tree}`]).trim()) return { ok: true, path: "tree", reason: "" };
+    const rTree = run(["rev-parse", `${R}^{tree}`]).trim().toLowerCase();
+    const cTree = run(["rev-parse", `${C}^{tree}`]).trim().toLowerCase();
+    const sameTree = FULL_SHA_RE.test(rTree) && rTree === cTree;
+    if (sameTree) {
+      // idea-2969 (Sol rn-2d9fad39f1e8 M1): equal endpoint trees alone let intervening non-equivalent commits (e.g.
+      // commit + revert) ride a prior PASS. Require every commit in R..C (within MAX_TRANSITION_COMMITS) to have R^{tree}.
+      const lines = run(["rev-list", "--format=%T", `--max-count=${MAX_TRANSITION_COMMITS + 1}`, C, `^${R}`]).split(/\r?\n/).filter(Boolean);
+      if (lines.length >= 2 && lines.length % 2 === 0 && lines.length / 2 <= MAX_TRANSITION_COMMITS) {
+        let allSame = true;
+        for (let i = 0; i < lines.length; i += 2) {
+          const sha = lines[i].startsWith("commit ") ? lines[i].slice(7).trim().toLowerCase() : "";
+          if (!FULL_SHA_RE.test(sha) || lines[i + 1].trim().toLowerCase() !== rTree) {
+            allSame = false;
+            break;
+          }
+        }
+        if (allSame) return { ok: true, path: "tree", reason: "" };
+      }
+    }
     const U = String(upstream ?? "").trim().toLowerCase();
-    if (!FULL_SHA_RE.test(U) || commit(U) !== U) return stale("trees differ and no verified upstream to account for it");
+    if (!FULL_SHA_RE.test(U) || commit(U) !== U) {
+      return stale(sameTree ? "intervening commit trees differ and no verified upstream to account for it" : "trees differ and no verified upstream to account for it");
+    }
     const onlyBase = (a, b) => {
       let out = "";
       try {
