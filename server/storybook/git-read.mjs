@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readStorybookStateFile, writeStorybookStateFile } from "./state-file.mjs";
 
 const MAX_BUFFER = 256 * 1024 * 1024;
 export const FETCH_MIN_INTERVAL_MS = 60 * 60 * 1000;
@@ -443,7 +444,7 @@ export function fetchStampPath(repo, { home = dataHome() } = {}) {
 export function readFetchStamp(repo, { home = dataHome() } = {}) {
   const stamp = fetchStampPath(repo, { home });
   try {
-    const parsed = JSON.parse(fs.readFileSync(stamp, "utf8"));
+    const parsed = JSON.parse(readStorybookStateFile(home, stamp));
     const ms = Number(parsed?.fetchedAt) || (parsed?.ok !== false ? Number(parsed?.at) : 0) || 0;
     return ms > 0 && Number.isFinite(ms) ? new Date(ms).toISOString() : null;
   } catch {
@@ -456,9 +457,10 @@ export function readFetchStamp(repo, { home = dataHome() } = {}) {
  * Only attempts are stamped (a failed fetch also waits the hour, so a broken remote is not hammered).
  */
 export async function fetchRepo(repo, { home, now = Date.now(), minIntervalMs = FETCH_MIN_INTERVAL_MS } = {}) {
-  const stamp = fetchStampPath(repo, home ? { home } : undefined);
+  home ||= dataHome();
+  const stamp = fetchStampPath(repo, { home });
   let prev = null;
-  try { prev = JSON.parse(fs.readFileSync(stamp, "utf8")); } catch { /* no stamp yet */ }
+  try { prev = JSON.parse(readStorybookStateFile(home, stamp)); } catch { /* no usable stamp */ }
   const last = Number(prev?.at) || 0;
   const prevFetchedAt = Number(prev?.fetchedAt) || (prev?.ok !== false && last ? last : 0);
   if (last && now - last < minIntervalMs) {
@@ -470,11 +472,10 @@ export async function fetchRepo(repo, { home, now = Date.now(), minIntervalMs = 
       fetchedAt: prevFetchedAt ? new Date(prevFetchedAt).toISOString() : null,
     };
   }
-  fs.mkdirSync(path.dirname(stamp), { recursive: true });
-  fs.writeFileSync(stamp, JSON.stringify({ at: now, ...(prevFetchedAt ? { fetchedAt: prevFetchedAt } : {}), ok: false, repo: path.resolve(repo) }));
+  writeStorybookStateFile(home, stamp, JSON.stringify({ at: now, ...(prevFetchedAt ? { fetchedAt: prevFetchedAt } : {}), ok: false, repo: path.resolve(repo) }));
   const r = await runGit(repo, ["fetch", "--quiet", "origin"], { timeoutMs: 120_000, allowFetch: true });
   const fetchedAtMs = r.ok ? now : prevFetchedAt;
-  fs.writeFileSync(stamp, JSON.stringify({ at: now, ...(fetchedAtMs ? { fetchedAt: fetchedAtMs } : {}), ok: r.ok, repo: path.resolve(repo) }));
+  writeStorybookStateFile(home, stamp, JSON.stringify({ at: now, ...(fetchedAtMs ? { fetchedAt: fetchedAtMs } : {}), ok: r.ok, repo: path.resolve(repo) }));
   return {
     fetched: r.ok,
     skipped: null,
