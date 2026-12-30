@@ -1953,6 +1953,15 @@ function hasCheckout(dir) {
   }
 }
 
+const DIR_GUARD_EXTRA_POSIX_TEMP_ROOTS = Object.freeze(['/dev/shm']);
+
+/** Shared system temp roots excluded from dir-guard's checkout exemption (reuses git-guard's roots plus POSIX /dev/shm). */
+export function dirGuardSharedTempRootsOf({ platform = process.platform, home } = {}) {
+  const roots = sharedTempRootsOf({ platform, home });
+  if (platform !== 'win32') roots.push(...DIR_GUARD_EXTRA_POSIX_TEMP_ROOTS);
+  return roots;
+}
+
 /** True when a new dir at `target` is in a place scratch or project work belongs. Every comparison is on resolved paths. */
 export function isManagedDir(target, { env = process.env, sharedTempRoots } = {}) {
   const at = real(target);
@@ -1964,7 +1973,7 @@ export function isManagedDir(target, { env = process.env, sharedTempRoots } = {}
   // Shared system temp roots (e.g. /tmp, /var/tmp, /dev/shm) must never grant a checkout exemption,
   // even when TMPDIR is overridden or a stray/real .git exists at or inside one.
   const tempRoots = [...new Set(
-    (sharedTempRoots ?? sharedTempRootsOf({ home }))
+    (sharedTempRoots ?? dirGuardSharedTempRootsOf({ home }))
       .map((r) => real(r))
       .filter((r) => path.dirname(r) !== r)
   )];

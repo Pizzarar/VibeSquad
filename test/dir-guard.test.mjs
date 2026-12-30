@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { analyzeDirsCreatedBy, dirsCreatedBy, isManagedDir, isVibesquadInternalPath, vibesquadBoundaryRoots, writeGuardRefusal } from "../runner/dir-guard.mjs";
+import { analyzeDirsCreatedBy, dirGuardSharedTempRootsOf, dirsCreatedBy, isManagedDir, isVibesquadInternalPath, vibesquadBoundaryRoots, writeGuardRefusal } from "../runner/dir-guard.mjs";
 import { POSIX_SHARED_TEMP_ROOTS, sharedTempRootsOf } from "../runner/git-guard.mjs";
 import { acpGateRefusal, hookRuleRefusal, mktempStateRefusal } from "../runner/rule-gates.mjs";
 import { agyHookDecision } from "../runner/agy-hook.mjs";
@@ -25,11 +25,15 @@ mkdirSync(join(repo, "src"), { recursive: true });
 mkdirSync(tmp);
 mkdirSync(join(systemTmp, ".git"), { recursive: true });
 const env = { HOME: home, TMPDIR: tmp, VIBESQUAD_WORKTREES_DIR: join(root, "base", "worktrees") };
+// Inject the fixture's own shared temp root so ordinary checkout allow assertions stay independent of the host tmpdir() (e.g. /tmp).
+const fixtureSharedTempRoots = [systemTmp];
+const isFixtureManagedDir = (p, opts = {}) => isManagedDir(p, { env, sharedTempRoots: fixtureSharedTempRoots, ...opts });
 // win32: temp paths are C:\Users\..., and these commands are bash text. Unquoted, bash eats the backslashes, so spell them as a Git Bash
 // user does (C:/Users/...), same trap as test/git-guard.test.mjs:34. fw() forward-slashes a path for use inside a command string.
 const fw = (p) => (process.platform === "win32" ? p.replace(/\\/g, "/") : p);
 const made = (command, cwd = repo) => dirsCreatedBy(command, { cwd, env });
-const call = (command, agent, cwd = repo, tool_name = "Bash") => hookRuleRefusal({ tool_name, cwd, tool_input: { command } }, { env: { ...env, VS_AGENT_ID: agent } });
+const call = (command, agent, cwd = repo, tool_name = "Bash") =>
+  hookRuleRefusal({ tool_name, cwd, tool_input: { command } }, { env: { ...env, VS_AGENT_ID: agent }, sharedTempRoots: fixtureSharedTempRoots });
 
 test("mkdir / git clone / cp -r targets are found, following cd", () => {
   assert.deepEqual(made("mkdir -p -m 755 a b/c"), [join(repo, "a"), join(repo, "b/c")]);
@@ -43,9 +47,9 @@ test("mkdir / git clone / cp -r targets are found, following cd", () => {
 
 test("allowed: managed roots, tmpdir vs-*, inside a checkout; loose and tmp dirs are not", () => {
   for (const p of [join(root, "base", "worktrees", "P", "u"), join(root, "base", "scratch", "P", "u"), join(root, "base", "cache", "P"), join(tmp, "vs-x-AbC123", "d"), join(repo, "new", "deep")]) {
-    assert.equal(isManagedDir(p, { env }), true, p);
+    assert.equal(isFixtureManagedDir(p), true, p);
   }
-  for (const p of [join(tmp, "scratch"), join(home, "clone2"), join(root, "loose")]) assert.equal(isManagedDir(p, { env }), false, p);
+  for (const p of [join(tmp, "scratch"), join(home, "clone2"), join(root, "loose")]) assert.equal(isFixtureManagedDir(p), false, p);
 });
 
 test("idea-4340: TMPDIR can be a checkout, but an empty .git does not make it one", () => {
@@ -53,17 +57,17 @@ test("idea-4340: TMPDIR can be a checkout, but an empty .git does not make it on
   mkdirSync(join(checkout, ".git"), { recursive: true });
   const checkoutEnv = { ...env, TMPDIR: checkout };
   const target = join(checkout, "ordinary", "deep");
-  assert.equal(isManagedDir(target, { env: checkoutEnv }), false);
-  assert.equal(isManagedDir(join(checkout, "vs-unit", "deep"), { env: checkoutEnv }), true);
+  assert.equal(isFixtureManagedDir(target, { env: checkoutEnv }), false);
+  assert.equal(isFixtureManagedDir(join(checkout, "vs-unit", "deep"), { env: checkoutEnv }), true);
 
   const init = spawnSync("git", ["init", checkout], { encoding: "utf8" });
   assert.equal(init.status, 0, init.stderr);
-  assert.equal(isManagedDir(target, { env: checkoutEnv }), true);
+  assert.equal(isFixtureManagedDir(target, { env: checkoutEnv }), true);
 
   const gitfileCheckout = join(root, "gitfile-tmp");
   const separate = spawnSync("git", ["init", "--separate-git-dir", join(root, "git-metadata"), gitfileCheckout], { encoding: "utf8" });
   assert.equal(separate.status, 0, separate.stderr);
-  assert.equal(isManagedDir(join(gitfileCheckout, "ordinary"), { env: { ...env, TMPDIR: gitfileCheckout } }), true);
+  assert.equal(isFixtureManagedDir(join(gitfileCheckout, "ordinary"), { env: { ...env, TMPDIR: gitfileCheckout } }), true);
 });
 
 test("idea-4135 L1: injected sharedTempRoots excludes checkouts at, under, or enclosing a shared temp root without touching real /tmp", () => {
@@ -99,11 +103,16 @@ test("idea-4135 L1: injected sharedTempRoots excludes checkouts at, under, or en
   }
 });
 
-test("idea-4135 L2: /var/tmp and /dev/shm are shared temp roots reused from git-guard for checkout exemption", () => {
-  const posixRoots = sharedTempRootsOf({ platform: "linux" });
-  assert.deepEqual(posixRoots, [...POSIX_SHARED_TEMP_ROOTS]);
-  for (const required of ["/tmp", "/var/tmp", "/dev/shm"]) {
-    assert.ok(posixRoots.includes(required), `missing ${required} in sharedTempRootsOf`);
+test("idea-4135 L2: dir-guard reuses git-guard shared temp roots and adds /dev/shm for checkout exclusions only", () => {
+  const gitPosixRoots = sharedTempRootsOf({ platform: "linux" });
+  assert.deepEqual(gitPosixRoots, [...POSIX_SHARED_TEMP_ROOTS]);
+  assert.ok(gitPosixRoots.includes("/tmp"));
+  assert.ok(gitPosixRoots.includes("/var/tmp"));
+  assert.equal(gitPosixRoots.includes("/dev/shm"), false, "git-guard must not exempt /dev/shm");
+
+  const dirPosixRoots = dirGuardSharedTempRootsOf({ platform: "linux" });
+  for (const required of [...POSIX_SHARED_TEMP_ROOTS, "/dev/shm"]) {
+    assert.ok(dirPosixRoots.includes(required), `missing ${required} in dirGuardSharedTempRootsOf`);
   }
 
   // Hermetic stand-ins for /tmp, /var/tmp, and /dev/shm with real git checkouts.
@@ -891,7 +900,8 @@ test("Solid627 H3: state overflow fails closed on subsequent mktemp -d and dir c
   mkdirSync(vsDir, { recursive: true });
   mkdirSync(safeTmp, { recursive: true });
   const safeEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-627-h3" };
-  const checkSafe = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: safeEnv });
+  const checkSafe = (command, cwd = repo) =>
+    hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: safeEnv, sharedTempRoots: fixtureSharedTempRoots });
 
   // 17th branch carries protected TMPDIR=~/.vibesquad and gets dropped by the 16-state cap -> MUST fail closed
   const envOverflow = Array.from({ length: 16 }, (_, i) => `false && export TMPDIR=/unused/${i}`).join("; ")

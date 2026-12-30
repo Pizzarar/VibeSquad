@@ -1523,7 +1523,6 @@ export function scratchRootsOf(env = process.env) {
 export const POSIX_SHARED_TEMP_ROOTS = Object.freeze([
   '/tmp',
   '/var/tmp',
-  '/dev/shm',
   '/private/tmp',
   '/var/folders',
   '/private/var/folders',
@@ -1564,6 +1563,10 @@ function resolveGitScratchPolicy() {
 // Snapshot allowed roots once per shim process. Resolve the target and the
 // protected projects directory on each check, including newly created links.
 let gitScratchPolicy;
+export function gitScratchRoots() {
+  gitScratchPolicy ??= resolveGitScratchPolicy();
+  return [...gitScratchPolicy.roots];
+}
 export function isScratchRepo(root, _env, scratchRoots) {
   let repo;
   try {
