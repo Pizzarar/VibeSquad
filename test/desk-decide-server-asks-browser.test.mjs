@@ -278,14 +278,21 @@ test("idea-4469 D3: Decide renders the server's slot lineage and all remaining o
 
     const stillOpen = { ...pushes[0], id: "same-slot-open", ask: "Push the audio tips separately?" };
     const independent = { ...pushes[0], id: "independent-open", ask: "Run the smoke check?", slot: undefined };
-    state.decisions = [live, stillOpen, independent];
+    // An explicit --replaces can carry history without a slot key.
+    const explicitReplacement = {
+      ...independent, id: "explicit-replacement", ask: "Run browser checks on both themes?",
+      ts: postedAt + 4 * 60_000, slotUpdate: { previousText: "Run browser checks in dark mode?", count: 2 },
+    };
+    state.decisions = [live, stillOpen, independent, explicitReplacement];
     await refresh.click();
     await cardFor(stillOpen).waitFor();
     await cardFor(independent).waitFor();
-    assert.equal(await askCards.count(), 3);
-    assert.equal(parseFirstInt(await desk.getByTestId("one-decide-count").innerText()), 3);
-    assert.equal(parseFirstInt(await page.getByTestId("shell-v2-decide-open").innerText()), 3);
-    assert.equal(await desk.getByTestId("decision-slot-update").count(), 1);
+    const explicitUpdate = cardFor(explicitReplacement).getByTestId("decision-slot-update");
+    assert.match(await explicitUpdate.textContent(), /Was: Run browser checks in dark mode\? · updated 1× · 1:04 PM ET/);
+    assert.equal(await askCards.count(), 4);
+    assert.equal(parseFirstInt(await desk.getByTestId("one-decide-count").innerText()), 4);
+    assert.equal(parseFirstInt(await page.getByTestId("shell-v2-decide-open").innerText()), 4);
+    assert.equal(await desk.getByTestId("decision-slot-update").count(), 2);
   });
 });
 
