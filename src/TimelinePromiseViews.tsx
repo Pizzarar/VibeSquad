@@ -2398,12 +2398,15 @@ export function PromiseDonutView({
                     const isSelected = selectedPart?.id === s.part.id;
                     const leftPct = (s.labelX / DONUT_VB_W) * 100;
                     const topPct = (s.labelY / DONUT_VB_H) * 100;
-                    const tx =
-                      s.labelAlign === "left" ? "0%" : s.labelAlign === "right" ? "-100%" : "-50%";
-                    const style: CSSProperties = {
+                    // The label grows outward from its anchor. Bound its width by the space in that direction.
+                    const spaceBefore = leftPct;
+                    const spaceAfter = 100 - leftPct;
+                    const maxWidth = s.labelAlign === "left" ? spaceAfter
+                      : s.labelAlign === "right" ? spaceBefore : 2 * Math.min(spaceBefore, spaceAfter);
+                    const style: CSSProperties & { "--pv-label-width": string } = {
                       left: `${leftPct.toFixed(2)}%`,
                       top: `${topPct.toFixed(2)}%`,
-                      transform: `translate(${tx}, -50%)`,
+                      "--pv-label-width": `${maxWidth.toFixed(2)}%`,
                     };
                     const missing = s.part.ready ? "" : ` — ${missingPiecesText(s.part)}`;
                     const working = !workingUnavailable && s.part.working.length > 0;
@@ -2413,6 +2416,7 @@ export function PromiseDonutView({
                         type="button"
                         className="pv-donut-label"
                         style={style}
+                        data-align={s.labelAlign}
                         data-testid={`pv-donut-label-${s.part.id}`}
                         data-ready={s.part.ready || undefined}
                         data-working={working || undefined}

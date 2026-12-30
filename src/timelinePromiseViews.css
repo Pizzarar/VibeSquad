@@ -1483,6 +1483,11 @@ html[data-skin="final-mock"] .pv-donut-box[data-list-labels="true"] .pv-donut-ce
 
 .pv-donut-label {
   position: absolute;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: calc(var(--pv-label-width) - 4px);
+  transform: translate(0, -50%);
+  text-align: left;
   pointer-events: auto;
   padding: 2px 6px;
   border: 0;
@@ -1491,8 +1496,19 @@ html[data-skin="final-mock"] .pv-donut-box[data-list-labels="true"] .pv-donut-ce
   font-weight: 500;
   line-height: 1.2;
   color: var(--pv-open);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   cursor: pointer;
+}
+
+.pv-donut-label[data-align="right"] {
+  transform: translate(-100%, -50%);
+  text-align: right;
+}
+
+.pv-donut-label[data-align="center"] {
+  transform: translate(-50%, -50%);
+  text-align: center;
 }
 
 .pv-donut-label[data-ready="true"] {
@@ -2276,11 +2292,16 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
 
   .pv-donut-label {
     position: static;
-    transform: none !important;
+    max-width: 100%;
     font-size: 11px;
     padding: 3px 7px;
     border: 1px solid var(--pv-line);
     background: var(--pv-bg);
+  }
+
+  .pv-donut-label[data-align] {
+    transform: none;
+    text-align: center;
   }
 
   .pv-donut-part-list {
@@ -2789,12 +2810,11 @@ html[data-theme="light"] .pv-donut-list-item[data-ready="true"] {
   }
 
   .pv-donut-box {
-    width: min(760px, calc(100% + 112px), calc(100vh * 0.68));
+    width: min(760px, 100%, calc(100vh * 0.68));
     margin-top: -8px;
   }
 
   .pv-win[data-donut-promises="true"] .pv-donut-box {
-    width: min(760px, 100%, calc(100vh * 0.68));
     margin-top: 0;
   }
 
