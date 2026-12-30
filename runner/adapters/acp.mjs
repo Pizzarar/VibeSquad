@@ -1290,6 +1290,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             reportedCost = undefined;
             costKnown = false;
             lifetime.signal.throwIfAborted();
+          }
+          if (real.ownerReceipt && !real.ownerReceipt.pending()) {
+            // The prompt settled during budget admission. Keep its steers for the next real prompt.
+            queue.unshift(...steers);
+            compacting = false;
+            return;
+          }
+          if (pool) {
             // An unmatched start survives even a hard runner restart. Only
             // write it after admission, immediately before the billable RPC.
             meterId = randomUUID();
@@ -1298,7 +1306,6 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (sentSystem) { pendingSystem = ''; primerPending = false; }
           const ctxStart = ctxPrev;
           turnRefusal = null;
-          if (real.ownerReceipt && !real.ownerReceipt.pending()) return;
           promptOwnerReceipt = real.ownerReceipt;
           let r = await request('session/prompt', { sessionId, prompt });
           real.ownerReceipt?.settle(Boolean(r && r.stopReason !== 'cancelled'));

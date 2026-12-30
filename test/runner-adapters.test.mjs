@@ -2510,3 +2510,45 @@ test('ACP owner receipts follow session/prompt acceptance and rejection', async 
     runner.shutdown();
   }
 });
+
+test('ACP preserves rules and queued steers if an owner receipt settles before dispatch', async (t) => {
+  const home = tmp();
+  writeFileSync(path.join(home, 'profiles.json'), JSON.stringify({ providers: { budgets: { 'opencode-xai': { usdMonth: 1 } } } }));
+  const model = 'xai/grok-4.7[high]';
+  const prompts = [];
+  const events = [];
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', models: { currentModelId: model, availableModels: [{ modelId: model }] } } });
+    if (m.method === 'session/prompt') prompts.push(m);
+  });
+  let pending = true;
+  let first = true;
+  const handle = fakeAdapter(spawnImpl, 'opencode').start({
+    id: 'rn-acp-settled', cwd: '.', model, budgetHome: home, systemPrompt: 'Initial rules', env: {},
+    emit(type, fields) {
+      events.push({ type, ...fields });
+      if (first && type === 'status' && fields.status === 'running') {
+        pending = false;
+        first = false;
+      }
+    },
+    onExit() {},
+  });
+  t.after(() => handle.kill());
+  const ownerReceipt = { pending: () => pending, settle() {} };
+  handle.send('settled before meter', { ownerReceipt });
+  handle.send('first dispatched');
+  await tick();
+  assert.deepEqual(prompts.map(m => m.params.prompt[0].text), ['Initial rules\n\nfirst dispatched']);
+  assert.equal(events.filter(e => e.type === 'meter_start').length, 1);
+
+  handle.send('keep this steer', { steerOnly: true, inputSeq: 17 });
+  handle.send('settled behind steer', { ownerReceipt });
+  handle.send('next dispatched');
+  spawnImpl.last.push({ jsonrpc: '2.0', id: prompts[0].id, result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } } });
+  await tick();
+  assert.deepEqual(prompts.map(m => m.params.prompt[0].text), ['Initial rules\n\nfirst dispatched', 'keep this steer\n\nnext dispatched']);
+  assert.equal(events.filter(e => e.type === 'meter_start').length, 2);
+  assert.equal(events.filter(e => e.type === 'meter_interrupted').length, 0);
+});
