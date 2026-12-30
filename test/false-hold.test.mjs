@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { parseSync } from "vite";
 import * as leadHandoff from "../server/lead-handoff.mjs";
 import {
   LEAD_AUTO_HANDOFF_DEFAULT,
@@ -832,26 +833,82 @@ test("r4 H6: retired Claude context-guard hook and guide page are removed with n
   }
 });
 
+function assertSingleSenderMark(src, file, callee, messages, forwardedOptions) {
+  const { program, errors } = parseSync(file, src);
+  assert.deepEqual(errors, [], file);
+  const matched = new Set();
+
+  function senderMarks(options, label, forwarded) {
+    assert.equal(options?.type, "ObjectExpression", `${label} must pass an options object`);
+    return options.properties.flatMap((prop, index) => {
+      if (prop.type === "SpreadElement") {
+        // These wrappers forward caller options before applying their own explicit mark.
+        if (index === 0 && prop.argument.type === "Identifier" && prop.argument.name === forwarded) return [];
+        return senderMarks(prop.argument, label);
+      }
+      const key = prop.computed || prop.key.type === "Literal" ? prop.key.value : prop.key.name;
+      assert.ok(key !== undefined, `${label} must use statically named options`);
+      return key === "serverPing" || key === "senderId" ? [{ key, value: prop.value }] : [];
+    });
+  }
+
+  function visit(node) {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "CallExpression" && (node.callee.property?.name ?? node.callee.name) === callee) {
+      const message = node.arguments[1];
+      const expected = message && messages.find((re) => re.test(src.slice(message.start, message.end)));
+      if (expected) {
+        const label = `${file} ${expected} at offset ${node.start}`;
+        assert.equal(node.arguments.length, 3, `${label} must pass exactly one options argument`);
+        const marks = senderMarks(node.arguments[2], label, forwardedOptions);
+        assert.equal(marks.length, 1, `${label} must pass exactly one sender mark`);
+        if (marks[0].key === "serverPing") assert.equal(marks[0].value.value, true, label);
+        matched.add(expected);
+      }
+    }
+    for (const child of Object.values(node)) visit(child);
+  }
+
+  visit(program);
+  for (const expected of messages) assert.ok(matched.has(expected), `${file} must send ${expected}`);
+}
+
+test("r4 sender-mark check rejects duplicate marks", () => {
+  const check = (options) => assertSingleSenderMark(`
+    send(id, noLeadText(lane, units), ${options});
+    send(id, otherText(), { serverPing: true });
+  `, "fixture.mjs", "send", [/^noLeadText\(/], "opts");
+
+  check('{ senderId: "worker" }');
+  check("{ ...opts, serverPing: true }");
+  for (const options of [
+    "{}",
+    "{ serverPing: true, serverPing: true }",
+    '{ serverPing: true, senderId: "worker" }',
+    '{ ...opts, ...{ ["senderId"]: "worker" }, serverPing: true }',
+  ]) {
+    assert.throws(() => check(options), /must pass exactly one sender mark/, options);
+  }
+  assert.throws(() => check('{ serverPing: true }, { senderId: "worker" }'), /must pass exactly one options argument/);
+});
+
 test("r4 automatic senders all pass a sender mark (serverPing or senderId)", () => {
   const repoRoot = join(import.meta.dirname, "..");
   const checked = [
-    ["server/token-watch.mjs", /sendAgentPrompt\(id, text, \{ \.\.\.opts, serverPing: true \}\)/],
-    ["server/compact-step.mjs", /sendAgentPrompt\(id, compactCommand\(agent, focus\), \{ serverPing: true \}\)/],
-    ["server/lead-handoff.mjs", /sendAgentPrompt\(agentId, text, \{ \.\.\.opts, serverPing: true \}\)/],
-    ["server/idle-lane-kick.mjs", /noLeadText\([\s\S]*?\), \{ serverPing: true \}/],
-    ["server/idle-lane-kick.mjs", /unitEscalateText\([\s\S]*?\), \{ serverPing: true \}/],
-    ["server/idle-lane-kick.mjs", /unitNudgeText\([\s\S]*?\), \{ serverPing: true \}/],
-    ["server/idle-lane-kick.mjs", /escalateText\([\s\S]*?\), \{ serverPing: true \}/],
-    ["server/idle-lane-kick.mjs", /kickText\(item\) \+ holdHint, \{ serverPing: true \}/],
-    ["server/inbox.mjs", /buildDeliveryText\(card, \{ toOverlord \}\), \{ serverPing: true \}/],
-    ["server/schedules.mjs", /sendAgentPrompt\(tg\.agentId, s\.prompt, \{ serverPing: true \}\)/],
-    ["server/conference-room.mjs", /sendAgentPrompt\(id, text, \{ serverPing: true \}\)/],
-    ["server/council-ask.mjs", /sendAgentPrompt\(id, text, \{ serverPing: true \}\)/],
-    ["server/vibesquad-api.mjs", /sendAgentPrompt\(id, text, \{ \.\.\.o, serverPing: true \}\)/],
+    ["server/token-watch.mjs", [/^text$/], "opts"],
+    ["server/compact-step.mjs", [/^compactCommand\(/]],
+    ["server/lead-handoff.mjs", [/^text$/], "opts"],
+    ["server/idle-lane-kick.mjs", [/^noLeadText\(/, /^unitEscalateText\(/, /^unitNudgeText\(/, /^escalateText\(/, /^kickText\(/]],
+    ["server/inbox.mjs", [/^buildDeliveryText\(/]],
+    ["server/schedules.mjs", [/^s\.prompt$/]],
+    ["server/conference-room.mjs", [/^text$/]],
+    ["server/council-ask.mjs", [/^text$/]],
+    ["server/vibesquad-api.mjs", [/^text$/], "o"],
   ];
-  for (const [rel, re] of checked) {
+  for (const [rel, messages, forwardedOptions] of checked) {
     const src = readFileSync(join(repoRoot, rel), "utf8");
-    assert.match(src, re, `${rel} must pass serverPing: true`);
+    const callee = rel === "server/idle-lane-kick.mjs" ? "send" : "sendAgentPrompt";
+    assertSingleSenderMark(src, rel, callee, messages, forwardedOptions);
   }
 });
 
