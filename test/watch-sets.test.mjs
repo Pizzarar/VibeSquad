@@ -3902,6 +3902,86 @@ test(
   }),
 );
 
+const planTarget = `plan:${"a".repeat(64)}`;
+const planFail = `FAIL 1/2/0 ${planTarget}`;
+const planPass = `PASS 0/0/0 ${planTarget}`;
+
+for (const source of ["live log", "missed log event", "latest turn", "plan PASS", "new prompt", "prior turn", "no report"]) {
+  test(`idea-4252: plan review watch with ${source}`, async () => {
+    const sb = sandbox();
+    try {
+      const ref = "rn-plan-review";
+      const clock = { t: T0 };
+      const snap = {
+        id: ref, status: "idle", labels: { role: "worker", profile: "Review" },
+        lastPromptAt: iso(T0 - 3_000), lastProgressAt: iso(T0 - 1_000),
+      };
+      const { engine, delivered } = engineFor(sb, {
+        clock, getAgent: async () => snap,
+        lastMessage: async () => {
+          if (source === "plan PASS" || source === "live log") return planPass;
+          if (source === "latest turn" || source === "new prompt") return `${planFail}\n${planPass}`;
+          return "";
+        },
+      });
+      const { id } = addWatch({ owner: "lead-1", team: "vibesquad", lane: "vibesquad", items: [{ kind: "agent", ref }], stallMin: 1 }, { home: sb.home, now: T0 });
+      const report = { ...doneEntry(ref, T0 - 500, `${planFail} reviewer=Review — Findings`), verdict: { reviewer: ref, line: planFail } };
+      if (source === "new prompt") {
+        snap.lastPromptAt = iso(T0);
+        writeLog(sb, [report]);
+      }
+      if (source === "prior turn") {
+        snap.lastPromptAt = iso(T0 - 100);
+        snap.lastProgressAt = iso(T0 + 100);
+        writeLog(sb, [report]);
+      }
+      if (source === "live log") engine.onLogEntry("vibesquad", report);
+      if (source === "missed log event") writeLog(sb, [report]);
+      await engine.tick();
+      if (source === "live log" || source === "latest turn") assert.equal(engine.get(id).items[0].state, "done");
+      clock.t += 2 * MIN;
+      await engine.tick();
+      await engine.tick();
+      const item = engine.get(id).items[0];
+      assert.equal(delivered.length, 1);
+      if (source === "new prompt" || source === "prior turn" || source === "no report") {
+        assert.equal(item.reason, "idle-no-report");
+        assert.match(delivered[0].text, /idle-no-report/);
+      } else {
+        assert.equal(item.state, "done");
+        assert.equal(itemVerdict(item), source === "plan PASS" ? planPass : planFail);
+        assert.match(delivered[0].text, /complete/);
+        assert.doesNotMatch(delivered[0].text, /idle-no-report/);
+      }
+    } finally {
+      sb.cleanup();
+    }
+  });
+}
+
+test("idea-4252: the same late plan FAIL is covered; a different FAIL still wakes", async () => {
+  const sb = sandbox();
+  try {
+    const ref = "rn-plan-review";
+    const { engine, delivered, clock } = engineFor(sb, { lastMessage: async () => planFail });
+    const { id } = addWatch({ owner: "lead-1", items: [{ kind: "agent", ref }] }, { home: sb.home, now: clock.t });
+    engine.onRunnerEvent(agentEv(ref, "running", { labels: { profile: "Review" } }));
+    clock.t += 1_000;
+    engine.onRunnerEvent(agentEv(ref, "idle", { labels: { profile: "Review" } }));
+    await engine.tick();
+    clock.t += 1_000;
+    const same = doneEntry(ref, clock.t, `${planFail} reviewer=Review`);
+    assert.deepEqual(engine.onLogEntry("vibesquad", same), [id]);
+    assert.equal((await engine.holdingSets(same, [id])).length, 1);
+    const changed = doneEntry(ref, clock.t, `FAIL 2/2/0 ${planTarget}`);
+    assert.deepEqual(engine.onLogEntry("vibesquad", changed), []);
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 // ---- idea-897: a delivered report must not read as idle-no-report when the turn events were missed ----
 
 test("idea-897: an idle worker whose snapshot lastProgressAt is after the watch was armed counts its final message as the report (no turn events seen)", async () => {
