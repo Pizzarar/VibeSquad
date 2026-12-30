@@ -58,7 +58,7 @@ const fakes = skin => `if (window.top === window) {
   };
 }`;
 
-async function withTry(t, run, { cards = [], skin = true, empty = false, query = "&station=try", viewport = { width: 1920, height: 1040 } } = {}) {
+async function withTry(t, run, { cards = [], options = [], phone = false, skin = true, empty = false, query = "&station=try", viewport = { width: 1920, height: 1040 } } = {}) {
   mkdirSync(shotsDir, { recursive: true });
   const now = new Date().toISOString();
   const agents = [{
@@ -107,6 +107,7 @@ async function withTry(t, run, { cards = [], skin = true, empty = false, query =
           case "/__vibesquad/return":
             return state.digestFails ? route.fulfill({ status: 503 })
               : route.fulfill({ json: { projects: [{ projectId: "vibesquad", playable: state.builds, changes }] } });
+          case "/__vibesquad/try-builds": return route.fulfill({ json: { ok: true, options } });
           case "/__vibesquad/inbox": return route.fulfill({ json: { ok: true, cards: state.cards } });
           case "/__vibesquad/tester/report": {
             const body = request.postDataJSON();
@@ -142,10 +143,10 @@ async function withTry(t, run, { cards = [], skin = true, empty = false, query =
       defaultTimeout: 10_000,
     });
     page.on("pageerror", error => errors.push(error.message));
-    const monitor = page.getByTestId("shell-v2-try-monitor");
+    const monitor = page.getByTestId(phone ? "phone-cockpit" : "shell-v2-try-monitor");
     const openTry = async where => {
       await page.goto(`${baseUrl}/?team=${project.id}${where}`, { waitUntil: "domcontentloaded" });
-      await page.locator("#station-tab-try").click();
+      if (!phone) await page.locator("#station-tab-try").click();
       await monitor.waitFor();
     };
     await openTry(query);
@@ -552,4 +553,45 @@ test("Try mock: a project with nothing to open says so in plain words and asks f
     assert.match(await page.locator("#shell-v2-overlord-chat textarea").inputValue(), /open in the browser/);
     assert.deepEqual(state.reports, []);
   }, { empty: true });
+});
+
+const buildingOption = {
+  ref: "layout-check", title: "Build the alternative Try layout", state: "building", updatedAt: "2026-12-23T18:00:00Z",
+};
+
+test("Try picker caps card rows on wide desktop", { skip }, async t => {
+  await withTry(t, async ({ page, monitor }) => {
+    const picker = monitor.getByRole("region", { name: "Pick something to try" });
+    const row = picker.getByRole("listitem");
+    await row.getByRole("button", { name: /^Stop / }).waitFor();
+    const desktop = await row.boundingBox();
+    await page.setViewportSize({ width: 3200, height: 1080 });
+    const wide = await row.boundingBox();
+    const pickerBox = await picker.boundingBox();
+    assert.ok(wide.width <= desktop.width + 1, `row grew from ${desktop.width}px to ${wide.width}px`);
+    assert.ok(wide.width < pickerBox.width / 2, `row is ${wide.width}px in a ${pickerBox.width}px picker`);
+  }, { empty: true, options: [buildingOption], query: "&station=try&focus=try", viewport: { width: 1920, height: 1080 } });
+});
+
+test("Try phone status cards place actions below their text at 320px", { skip }, async t => {
+  const failed = { ...buildingOption, ref: "layout-check-failed", state: "failed", error: "Build failed at " + "long-output-path/".repeat(8) };
+  await withTry(t, async ({ page, monitor }) => {
+    const safeArea = await page.context().newCDPSession(page);
+    await safeArea.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 20, left: 12, right: 12, bottom: 24 } });
+    for (const name of ["Stop", "Try again"]) {
+      const card = monitor.getByTestId("phone-try-option-status").filter({ has: page.getByRole("button", { name, exact: true }) });
+      await card.waitFor();
+      const layout = await card.evaluate(node => {
+        const text = node.firstElementChild.getBoundingClientRect();
+        const actions = node.querySelector("button").getBoundingClientRect();
+        const card = node.getBoundingClientRect();
+        return {
+          stacked: actions.top >= text.bottom - 1,
+          fits: node.scrollWidth <= node.clientWidth + 1 && card.left >= 0 && card.right <= innerWidth
+            && actions.left >= card.left && actions.right <= card.right && document.documentElement.scrollWidth <= innerWidth,
+        };
+      });
+      assert.deepEqual(layout, { stacked: true, fits: true }, name);
+    }
+  }, { phone: true, options: [buildingOption, failed], query: "&focus=1&agent=station%3Atry", viewport: { width: 320, height: 740 } });
 });
