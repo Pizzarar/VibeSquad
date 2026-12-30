@@ -225,7 +225,7 @@ test('fixerBucket finds multi-worker, lane bounce and fix-after-merge; skips rev
     w('c', 'x', 'TASK: review unit-foo-bar R1 ROLE: review', 'Review - Gemini'),
     w('d', 'x', 'TASK: unit-foo-bar-fix ROLE: implement', 'Implement - Sonnet', 1000),
   ];
-  const r = fixerBucket(runs, [{ ts: 500, branch: 'unit-foo-bar' }]);
+  const r = fixerBucket(runs, [{ ts: 600, branch: null }, { ts: 500, branch: 'unit-foo-bar' }]);
   assert.deepEqual(r.multiWorker, [['unit-foo-bar', 2]]);
   assert.deepEqual(r.laneBounce, [['unit-foo-bar', 'x,y']]);
   assert.deepEqual(r.fixAfterMerge, [['unit-foo-bar-fix', 'unit-foo-bar']]);
@@ -475,6 +475,14 @@ test('undated outputs do not hijack partialEdgeDays or lowDays (L2, idea-2312)',
 import { execFileSync } from 'node:child_process';
 import { gitMerges, parseMergeBranch } from '../scripts/audit-owner-stamps.mjs';
 
+const BATCH_43_SUBJECTS = [
+  // e663ddfbd, 3140f3c56, 1d71c4ed6, fc5b978da, in first-parent order from oldest to newest.
+  'Merge idea-3855 structured plan attribution and legacy re-arm into Batch 43',
+  'Merge idea-3860 agy context recovery into Batch 43',
+  'Merge idea-3884 usage review cooldown on write failure into Batch 43',
+  'Merge idea-3946 Conference Context focus and short viewport scrolling into Batch 43',
+];
+
 test('idea-3717: gitMerges reads origin/master ahead of stale local master and matches current merge subjects', () => {
   assert.equal(parseMergeBranch("Merge branch 'unit-a' (@vibesquad)"), 'unit-a');
   assert.equal(parseMergeBranch("Merge remote-tracking branch 'origin/unit-b'"), 'unit-b');
@@ -520,8 +528,21 @@ test('idea-3717: gitMerges reads origin/master ahead of stale local master and m
   commit('d.txt', 'quoted branch');
   g('checkout', '-q', 'master');
   g('merge', '--no-ff', '-q', 'unit-quoted', '-m', "Merge branch 'unit-quoted'");
+
+  for (const [i, subject] of BATCH_43_SUBJECTS.entries()) {
+    const branch = `fixture-batch43-${i}`;
+    g('checkout', '-q', '-b', branch);
+    commit(`batch43-${i}.txt`, subject);
+    g('checkout', '-q', 'master');
+    g('merge', '--no-ff', '-q', branch, '-m', subject);
+  }
+  g('checkout', '-q', '-b', 'main');
+  commit('sync.txt', 'mainline sync');
+  g('checkout', '-q', 'master');
+  g('merge', '--no-ff', '-q', 'main', '-m', "Merge branch 'main' into master");
+
   const branches = () => gitMerges(repo).map((m) => m.branch);
-  const expected = ['unit-quoted', 'bug-slug-fix', 'unit-side-a'];
+  const expected = [null, null, null, null, 'unit-quoted', 'bug-slug-fix', 'unit-side-a'];
 
   assert.deepEqual(branches(), expected, 'local master alone');
   g('update-ref', 'refs/remotes/origin/master', stale);
@@ -537,8 +558,30 @@ test('idea-3717: gitMerges reads origin/master ahead of stale local master and m
   g('update-ref', '-d', 'refs/remotes/origin/master');
   assert.deepEqual(branches(), expected, 'origin/main fallback');
   g('update-ref', '-d', 'refs/remotes/origin/main');
-  g('branch', '-d', 'master');
+  g('branch', '-d', 'master', 'main');
   assert.deepEqual(branches(), expected, 'HEAD fallback');
+
+  const audit = (...args) => execFileSync(process.execPath, [
+    'scripts/audit-owner-stamps.mjs', '--waste', '--repo', repo, '--dir', repo, ...args,
+  ], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(audit('--json')).waste.fixers.mergeAttribution, { attributed: 3, unattributed: 4 });
+  assert.match(audit(), /First-parent merges: 3 attributed, 4 unattributed \(mainline back-merges excluded\)/);
+});
+
+test('idea-4200: parseMergeBranch leaves Batch 43 descriptions and branch-like prose unattributed', () => {
+  for (const subject of BATCH_43_SUBJECTS) assert.equal(parseMergeBranch(subject), null, subject);
+  for (const subject of [
+    'Merge branch-like-prose into Batch 43',
+    'Merge worktree-cleanup: fold the old notes into the guide',
+    'Merge branch foo-bar after review',
+    'Merge worktree foo-bar after review',
+    'Merge @desk worktree foo-bar (desk-notes): collect review notes',
+    'Merge @desk reviewed branch foo-bar (desk-notes): collect review notes',
+    'Merge reviewed branch foo-bar into Batch 43',
+    'Merge idea-4200 into Batch 43',
+  ]) assert.equal(parseMergeBranch(subject), null, subject);
+  assert.equal(parseMergeBranch("Merge branch 'branch-like-prose' into master"), 'branch-like-prose');
+  assert.equal(parseMergeBranch("Merge branch 'worktree-cleanup'"), 'worktree-cleanup');
 });
 
 test('idea-3717: parseMergeBranch recognizes batch subjects and skips ambiguous prose', () => {
