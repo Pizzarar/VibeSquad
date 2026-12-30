@@ -1884,7 +1884,8 @@ export async function withBrowserSession({
       }
     }
     if (firstPageFailure) {
-      throw new AggregateError([firstPageFailure.error, err], `${err?.message ?? err}\nFirst page startup failure: ${firstPageFailure.details}`);
+      const errors = new Set([firstPageFailure.error, err]);
+      throw new AggregateError(errors, `${err?.message ?? err}\nFirst page startup failure: ${firstPageFailure.details}`);
     }
     throw err;
   } finally {
