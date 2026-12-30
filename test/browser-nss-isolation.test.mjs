@@ -45,6 +45,8 @@ import {
   withDefaultBrowserExecutable,
 } from "../scripts/ui-overlap/env.mjs";
 
+const initialTmpdir = process.env.TMPDIR;
+const initialVsTestTmpdir = process.env.VS_TEST_TMPDIR;
 const tmpRoots = [];
 function mkTmp(prefix = "vs-nss-unit-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -56,6 +58,9 @@ afterEach(() => {
   while (tmpRoots.length) {
     fs.rmSync(tmpRoots.pop(), { recursive: true, force: true });
   }
+  // A snap launch can move TMPDIR into a fixture that cleanup just removed.
+  assert.equal(process.env.TMPDIR, initialTmpdir, "test must restore TMPDIR");
+  assert.equal(process.env.VS_TEST_TMPDIR, initialVsTestTmpdir, "test must restore VS_TEST_TMPDIR");
 });
 
 test("resolveSnapName extracts snap name from direct path, wrapper head, or falls back to chromium", () => {
@@ -269,8 +274,8 @@ test("isBrowserClosedError recognizes Playwright browser-death errors only", () 
 test("withDefaultBrowserExecutable isolates launches, cleans up on close, and surfaces crash logs on disconnect/failure", async () => {
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const isoRoot = mkTmp("vs-iso-root-");
-  process.env.VS_TEST_TMPDIR = isoRoot;
   try {
+    process.env.VS_TEST_TMPDIR = isoRoot;
     const made = [];
     const seen = [];
     const makeFakeBrowser = (logText = "") => {
@@ -626,15 +631,7 @@ test("M3: detects browser-shim/chromium and browser-shim/chromium-browser by the
   );
 });
 
-test("M3: snap isolation rewrites hidden userDataDir and --user-data-dir args into isoDir/profile", { skip: process.platform !== "linux" }, async (t) => {
-  const prevTmpdirEnv = process.env.TMPDIR;
-  const prevVsTestTmp = process.env.VS_TEST_TMPDIR;
-  t.after(() => {
-    if (prevTmpdirEnv === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = prevTmpdirEnv;
-    if (prevVsTestTmp === undefined) delete process.env.VS_TEST_TMPDIR;
-    else process.env.VS_TEST_TMPDIR = prevVsTestTmp;
-  });
+test("M3: snap isolation rewrites hidden userDataDir and --user-data-dir args into isoDir/profile", { skip: process.platform !== "linux" }, async () => {
   const fakeHome = mkTmp("vs-m3-home-");
   const fakeCommon = path.join(fakeHome, "snap", "chromium", "common");
   const hiddenProf = path.join(fakeHome, ".cache", "pw-prof");
@@ -735,15 +732,24 @@ test("M3: snap isolation rewrites hidden userDataDir and --user-data-dir args in
       return created;
     },
   });
-  const ctx = await wrapped.chromium.launchPersistentContext(hiddenProf, {
-    args: [`--user-data-dir=${hiddenProf2}`],
-  });
-  const expectedProfile = path.join(createdIsoDir, "profile");
-  assert.equal(seenDir, expectedProfile);
-  assert.ok(seenArgs.includes(`--user-data-dir=${expectedProfile}`));
-  assert.ok(fs.existsSync(createdIsoDir));
-  ctx.emit("close");
-  assert.equal(fs.existsSync(createdIsoDir), false);
+  const prevTmpdir = process.env.TMPDIR;
+  try {
+    // Force Node's TMPDIR to need snap staging regardless of the shell's temp root.
+    process.env.TMPDIR = path.dirname(hiddenProf);
+    const ctx = await wrapped.chromium.launchPersistentContext(hiddenProf, {
+      args: [`--user-data-dir=${hiddenProf2}`],
+    });
+    const expectedProfile = path.join(createdIsoDir, "profile");
+    assert.equal(process.env.TMPDIR, path.dirname(createdIsoDir), "launch must stage Node's TMPDIR");
+    assert.equal(seenDir, expectedProfile);
+    assert.ok(seenArgs.includes(`--user-data-dir=${expectedProfile}`));
+    assert.ok(fs.existsSync(createdIsoDir));
+    ctx.emit("close");
+    assert.equal(fs.existsSync(createdIsoDir), false);
+  } finally {
+    if (prevTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpdir;
+  }
 });
 
 test("H1: applySnapSafeTmpdir resolves browser-shim/chromium and browser-shim/chromium-browser by their real target binary", { skip: process.platform !== "linux" }, () => {
@@ -884,11 +890,11 @@ test("M2: snap isolation rewrites non-existent profile leaves under symlinks to 
 test("M3/M1/L1: launchPersistentContext and launchServer capture real Playwright-shaped stderr before deleting isoDir, and stay quiet on close/kill/asyncDispose", async () => {
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const isoRoot = mkTmp("vs-m3-crash-");
-  process.env.VS_TEST_TMPDIR = isoRoot;
   const warns = [];
   const origWarn = console.warn;
   console.warn = (...a) => warns.push(a.join(" "));
   try {
+    process.env.VS_TEST_TMPDIR = isoRoot;
     const seedLog = (opts, text) => {
       const flag = opts.args?.find((a) => String(a).startsWith("--log-file="));
       const logFile = flag.slice("--log-file=".length);
@@ -1160,11 +1166,11 @@ test("H2 (Solid533): applySnapSafeTmpdir refuses to sweep or mkdir when snap com
 test("L1 (Solid533): Browser Symbol.asyncDispose marks callerClosed and avoids false crash warnings", async () => {
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const isoRoot = mkTmp("vs-l1-dispose-");
-  process.env.VS_TEST_TMPDIR = isoRoot;
   const warns = [];
   const origWarn = console.warn;
   console.warn = (...a) => warns.push(a.join(" "));
   try {
+    process.env.VS_TEST_TMPDIR = isoRoot;
     let createdIsoDir = null;
     const mod = {
       chromium: {
@@ -1203,8 +1209,8 @@ test("L1 (Solid533): Browser Symbol.asyncDispose marks callerClosed and avoids f
 test("H1 (Solid537): withDefaultBrowserExecutable wraps and isolates channel-only and no-host-exe launches while preserving Playwright selection", async () => {
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const isoRoot = mkTmp("vs-s537-h1-");
-  process.env.VS_TEST_TMPDIR = isoRoot;
   try {
+    process.env.VS_TEST_TMPDIR = isoRoot;
     const seen = [];
     const makeFakeMod = () => ({
       chromium: {
@@ -1284,10 +1290,9 @@ test("H2 (Solid537): shim resolution uses effective launch env so caller browser
   const shimChromiumBrowser = path.resolve(import.meta.dirname, "..", "runner", "browser-shim", "chromium-browser");
   const prevOverride = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
   const prevPath = process.env.PATH;
-  process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = fakeChrome;
-  process.env.PATH = elfBinDir;
-
   try {
+    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = fakeChrome;
+    process.env.PATH = elfBinDir;
     const isoInputs = [];
     const seenOpts = [];
     const mod = {
@@ -1403,8 +1408,8 @@ test("M1 (Solid537): snapSafeTmpdir rejects visible symlink TMPDIR pointing to h
 test("M2 (Solid537): launch failure with missing/empty browser.log still persists Playwright error stderr", async () => {
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const isoRoot = mkTmp("vs-s537-m2-");
-  process.env.VS_TEST_TMPDIR = isoRoot;
   try {
+    process.env.VS_TEST_TMPDIR = isoRoot;
     const mod = {
       chromium: {
         launch: async () => {
@@ -1694,11 +1699,11 @@ test("M1 (Solid540): prepareLaunch validates Node process.env.TMPDIR and child o
 test("M2 (Solid540): stderr-only crash still persists report when Playwright disposes dispatcher before disconnected/close", async () => {
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const isoRoot = mkTmp("vs-s540-m2-");
-  process.env.VS_TEST_TMPDIR = isoRoot;
   const warns = [];
   const origWarn = console.warn;
   console.warn = (...a) => warns.push(a.join(" "));
   try {
+    process.env.VS_TEST_TMPDIR = isoRoot;
     let rawBrowser = null;
     let rawCtx = null;
     const mod = {
@@ -2233,11 +2238,11 @@ test("H2 (Solid546): crash log reader rejects symlinks outside isoDir, does not 
 
   // 4. End-to-end crash reporting via withDefaultBrowserExecutable leaks 0 bytes from symlinked browser.log and does not block on FIFO.
   const prevTmp = process.env.VS_TEST_TMPDIR;
-  process.env.VS_TEST_TMPDIR = isoBase;
   const warns = [];
   const origWarn = console.warn;
   console.warn = (...a) => warns.push(a.join(" "));
   try {
+    process.env.VS_TEST_TMPDIR = isoBase;
     let rawBrowser = null;
     const mod = {
       chromium: {
@@ -2479,11 +2484,11 @@ test("H2 (Solid550): replacing browser.log with a hard link to an outside file r
 
   // 2. End-to-end crash reporting via withDefaultBrowserExecutable leaks 0 bytes from hard-linked browser.log.
   const prevTmp = process.env.VS_TEST_TMPDIR;
-  process.env.VS_TEST_TMPDIR = isoBase;
   const warns = [];
   const origWarn = console.warn;
   console.warn = (...a) => warns.push(a.join(" "));
   try {
+    process.env.VS_TEST_TMPDIR = isoBase;
     let rawBrowser = null;
     const mod = {
       chromium: {
@@ -3403,10 +3408,10 @@ test("M3 (Solid561): /var/tmp is treated as not snap-visible and redirected away
 test("M1 (Solid564): closeBrowser captures, persists, and warns browser.log diagnostic before removing isoDir when close() rejects", async () => {
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const isoRoot = mkTmp("vs-s564-m1-");
-  process.env.VS_TEST_TMPDIR = isoRoot;
   const warns = [];
   const origWarn = console.warn;
   try {
+    process.env.VS_TEST_TMPDIR = isoRoot;
     let seenIsoDir = null;
     let seenLogFile = null;
     let isoExistedDuringWarn = false;
@@ -3457,9 +3462,9 @@ test("M1 (Solid564): closeBrowser captures, persists, and warns browser.log diag
 test("M1 (Solid567): closeBrowser and persistentContext preserve browser.log when disconnected/close fires before close() rejects", async () => {
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const isoRoot = mkTmp("vs-s567-m1-");
-  process.env.VS_TEST_TMPDIR = isoRoot;
   const origWarn = console.warn;
   try {
+    process.env.VS_TEST_TMPDIR = isoRoot;
     // (a) Regular browser emits `disconnected` before `close()` rejects.
     const warnsA = [];
     let isoDirA = null;
@@ -3579,8 +3584,8 @@ test("M1 (Solid570): concurrent close() calls keep browser.log intact until all 
   const isoRoot = mkTmp("vs-s570-m1-");
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const origWarn = console.warn;
-  process.env.VS_TEST_TMPDIR = isoRoot;
   try {
+    process.env.VS_TEST_TMPDIR = isoRoot;
     // (a) wrapBrowser: second close() resolves while first close() is pending and then rejects.
     const warnsA = [];
     let isoDirA = null;
@@ -3680,8 +3685,8 @@ test("M1 (Solid573): overlapping closeBrowser() calls share activeCloseCount and
   const isoRoot = mkTmp("vs-s573-m1-");
   const prevTmp = process.env.VS_TEST_TMPDIR;
   const origWarn = console.warn;
-  process.env.VS_TEST_TMPDIR = isoRoot;
   try {
+    process.env.VS_TEST_TMPDIR = isoRoot;
     // (a) wrapBrowser: second closeBrowser() resolves before first closeBrowser() rejects.
     const warnsA = [];
     let isoDirA = null;
