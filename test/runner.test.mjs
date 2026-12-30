@@ -133,6 +133,60 @@ test('claude adapter: create, input, output, status, cancel, exit; meta fields a
   assert.throws(() => runner.send(id, 'x'), /not running/);
 });
 
+test('idea-4304: Claude execution failure records bounded diagnostics and the trailing user frame', (t) => {
+  const spawnImpl = fakeSpawn();
+  const runner = new Runner({ dir: tmp(), adapters: { claude: createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: false }) } });
+  t.after(() => runner.shutdown());
+  const id = runner.create({ provider: 'claude', cwd: '.', prompt: 'review' });
+  const child = spawnImpl.last;
+  child.push({ type: 'assistant', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'call', name: 'Read' }] } });
+  child.stderr.write(`earlier stderr: ${'x'.repeat(800)}\n`);
+  child.stderr.write('CLI failed VS_AGENT_TOKEN=fixture-secret\n');
+  child.push({ type: 'result', subtype: 'error_during_execution', result_type: 'user', is_error: true });
+  child.push({ type: 'user', message: { content: [
+    { type: 'tool_result', tool_use_id: 'call', content: 'private tool output', is_error: true },
+  ] } });
+  child.stderr.write('late stderr\n');
+  child.emit('exit', 0, null);
+
+  const events = new LogStore(runner.store.dir).read(id);
+  const error = events.find((e) => e.type === 'error');
+  const exit = events.find((e) => e.type === 'exit');
+  assert.deepEqual(error.claudeExecution, {
+    resultType: 'user', stopReason: 'tool_use', lastMessage: 'assistant', lastEvent: 'tool_use',
+  });
+  assert.deepEqual(exit.claudeExecution, {
+    resultType: 'user', stopReason: 'tool_use', lastMessage: 'user/tool_result', lastEvent: 'tool_result_error',
+  });
+  assert.equal(exit.error, undefined);
+  for (const record of [error, exit]) {
+    assert.ok(record.stderr.length <= 600);
+    assert.match(record.stderr, /CLI failed VS_AGENT_TOKEN=\[redacted\]/);
+    assert.doesNotMatch(JSON.stringify(record), /fixture-secret|private tool output/);
+  }
+  assert.match(exit.stderr, /late stderr$/);
+});
+
+test('idea-4304: a later successful turn clears Claude execution failure context', (t) => {
+  const spawnImpl = fakeSpawn();
+  const runner = new Runner({ dir: tmp(), adapters: { claude: createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: false }) } });
+  t.after(() => runner.shutdown());
+  const id = runner.create({ provider: 'claude', cwd: '.', prompt: 'review' });
+  const child = spawnImpl.last;
+  child.push({ type: 'result', subtype: 'error_during_execution', permission_denials: [
+    { tool_name: 'Read', tool_input: { path: 'private path' } },
+  ] });
+  runner.send(id, 'retry');
+  child.push({ type: 'result', subtype: 'success' });
+  child.emit('exit', 0, null);
+
+  const events = new LogStore(runner.store.dir).read(id);
+  const error = events.find((e) => e.type === 'error');
+  assert.deepEqual(error.claudeExecution, { lastEvent: 'permission_denied' });
+  assert.equal(error.stderr, undefined);
+  assert.equal(events.find((e) => e.type === 'exit').claudeExecution, undefined);
+});
+
 test('tailing the timeline by seq returns only new events', async () => {
   const spawnImpl = fakeSpawn();
   const runner = new Runner({ dir: tmp(), adapters: { claude: createClaudeAdapter({ spawnImpl, command: process.execPath }) } });
