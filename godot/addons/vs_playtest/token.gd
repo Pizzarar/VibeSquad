@@ -422,7 +422,9 @@ static func pem_single_cert_der(pem: String) -> PackedByteArray:
 ## So load_ca() first validates the original DER's nameConstraints via parse_name_constraints() (failing closed on
 ## malformed/unexpected extensions) and hands mbedtls a copy with only that extension removed
 ## (der_without_name_constraints). Enforcement of the original CA's permitted/excluded subtrees happens in GDScript
-## before every TLS connect (pinned_tls / ca_permits_host), combined with mbedtls's chain + hostname verification.
+## before every TLS connect against the target host (pinned_tls / ca_permits_host), combined with mbedtls's chain +
+## target hostname verification. Residual: Godot does not expose the peer leaf certificate to GDScript, so other SAN
+## entries on the leaf beyond the connected host are not inspected here.
 ## The pin is unchanged: the fingerprint, the saved file, the confirm step and the nameConstraints check all use the
 ## original DER. Any other unsupported critical extension still fails to load in mbedtls.
 static func load_ca(der: PackedByteArray) -> X509Certificate:
@@ -456,9 +458,9 @@ static func _nc_fail() -> Dictionary:
 
 ## Strictly parses RFC 5280 4.2.1.10 nameConstraints (OID 2.5.29.30) from the ORIGINAL CA DER.
 ## Returns {ok, present, critical, permitted_dns, excluded_dns, permitted_ip, excluded_ip}.
-## Fails closed (ok = false) on any malformed/truncated/non-canonical DER, duplicate extensions, empty
-## NameConstraints/GeneralSubtrees, non-zero minimum, present maximum, unsupported GeneralName form, invalid DNS
-## constraint, or non-CIDR / wrong-length IP constraint.
+## Fails closed (ok = false) on any malformed/truncated/non-canonical DER (including explicitly encoded DER DEFAULT
+## values critical = FALSE and minimum = 0), duplicate extensions, empty NameConstraints/GeneralSubtrees, present
+## minimum/maximum, unsupported GeneralName form, invalid DNS constraint, or non-CIDR / wrong-length IP constraint.
 static func parse_name_constraints(der: PackedByteArray) -> Dictionary:
 	var cert := _der_tlv(der, 0, der.size())
 	if cert.is_empty() or cert[0] != 0x30 or int(cert[1]) + int(cert[2]) != der.size():
@@ -523,13 +525,13 @@ static func parse_name_constraints(der: PackedByteArray) -> Dictionary:
 				if next_tlv.is_empty():
 					return _nc_fail()
 				var is_critical := false
-				if next_tlv[0] == 0x01: # optional critical BOOLEAN
+				if next_tlv[0] == 0x01: # optional critical BOOLEAN (DEFAULT FALSE: DER forbids encoding FALSE)
 					if int(next_tlv[2]) != 1:
 						return _nc_fail()
 					var bval: int = der[cur + int(next_tlv[1])]
-					if bval != 0x00 and bval != 0xff:
+					if bval != 0xff:
 						return _nc_fail()
-					is_critical = (bval == 0xff)
+					is_critical = true
 					cur += int(next_tlv[1]) + int(next_tlv[2])
 					next_tlv = _der_tlv(der, cur, ext_end)
 					if next_tlv.is_empty():
@@ -627,15 +629,10 @@ static func _parse_general_subtrees(der: PackedByteArray, at: int, end: int, dns
 			ip_out.append(ip_entry)
 		else:
 			return false # unsupported GeneralName form: fail closed
-		# Optional minimum [0] (MUST be 0 per RFC 5280 4.2.1.10); maximum [1] and anything else refused.
-		if base_end < st_end:
-			var min_tlv := _der_tlv(der, base_end, st_end)
-			if min_tlv.is_empty() or min_tlv[0] != 0x80 or int(min_tlv[2]) != 1:
-				return false
-			if der[base_end + int(min_tlv[1])] != 0x00:
-				return false
-			if base_end + int(min_tlv[1]) + int(min_tlv[2]) != st_end:
-				return false
+		# RFC 5280 4.2.1.10 requires minimum = 0 and maximum absent; DER forbids explicitly encoding DEFAULT 0,
+		# so neither minimum [0] nor maximum [1] (nor any trailing bytes) may be present after base.
+		if base_end != st_end:
+			return false
 		p = st_end
 	return true
 

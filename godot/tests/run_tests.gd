@@ -1145,6 +1145,8 @@ func _test_name_constraints() -> void:
 		"empty permittedSubtrees": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, PackedByteArray([0xa0, 0x00])))),
 		"out-of-order [1] before [0]": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, good_excl + good_perm))),
 		"duplicate [0] permittedSubtrees": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, good_perm + good_perm))),
+		"explicit critical=FALSE (DER default)": _with_nc_extensions(real_der, Token._der_wrap(0x30, PackedByteArray(Token._NAME_CONSTRAINTS_OID) + PackedByteArray([0x01, 0x01, 0x00]) + Token._der_wrap(0x04, Token._der_wrap(0x30, good_perm)))),
+		"explicit minimum=0 (DER default)": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x82, "forge.example.test".to_ascii_buffer()) + PackedByteArray([0x80, 0x01, 0x00])))))),
 		"non-zero minimum": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x82, "forge.example.test".to_ascii_buffer()) + PackedByteArray([0x80, 0x01, 0x01])))))),
 		"present maximum": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x82, "forge.example.test".to_ascii_buffer()) + PackedByteArray([0x81, 0x01, 0x02])))))),
 		"unsupported GeneralName (rfc822Name)": _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, Token._der_wrap(0xa0, Token._der_wrap(0x30, Token._der_wrap(0x81, "a@example.test".to_ascii_buffer())))))),
@@ -1160,6 +1162,10 @@ func _test_name_constraints() -> void:
 	for label: String in bad_cases:
 		var bad_der: PackedByteArray = bad_cases[label]
 		check(not Token.parse_name_constraints(bad_der)["ok"] and not Token.ca_permits_host(bad_der, "forge.example.test") and Token.load_ca(bad_der) == null and Token.pinned_tls(bad_der, "forge.example.test") == null, "nc: malformed (%s) fails closed" % label)
+	# Non-critical nameConstraints with BOOLEAN omitted (valid DER default omission) still parses cleanly
+	var noncrit_der := _with_nc_extensions(real_der, _make_nc_ext(Token._der_wrap(0x30, good_perm), false))
+	var noncrit_nc := Token.parse_name_constraints(noncrit_der)
+	check(noncrit_nc["ok"] and noncrit_nc["present"] and not noncrit_nc["critical"] and Token.ca_permits_host(noncrit_der, "forge.example.test") and not Token.ca_permits_host(noncrit_der, "evil.example.test"), "nc: non-critical (omitted BOOLEAN) parses and enforces")
 
 	# Transport pre-connect enforcement (request + pair): out-of-constraint host refused locally before any network call
 	var dir := _tmp_dir("nc_transport")
@@ -1183,6 +1189,20 @@ func _test_name_constraints() -> void:
 		var n0 := mock.calls.size()
 		var r: Dictionary = await t.request("GET", "/x", null)
 		check(r["ok"] and mock.calls.size() == n0 + 1 and mock.calls[-1].get("tls") != null, "nc transport: request to %s permitted and pinned" % ok_url)
+	# M1 regression: mutating server_url during request() await does not flip mode or leak new URL into error
+	t.server_url = "https://forge.example.test:4180"
+	t.http_fn = func(url: String, headers: PackedStringArray, method: int, body: String, tls: Variant = null) -> Dictionary:
+		t.server_url = "http://127.0.0.1:4180"
+		return MockHttp.json(401, {"error": "revoked"})
+	var r401: Dictionary = await t.request("GET", "/x", null)
+	check(not r401["ok"] and r401["status"] == 401 and str(r401["error"]).contains("Unpair"), "nc transport: request() captures auth_mode before await (401 stays device-mode)")
+	t.server_url = "https://forge.example.test:4180"
+	t.http_fn = func(url: String, headers: PackedStringArray, method: int, body: String, tls: Variant = null) -> Dictionary:
+		t.server_url = "https://evil.example.test:4180"
+		return {"result": HTTPRequest.RESULT_TLS_HANDSHAKE_ERROR, "code": 0, "text": ""}
+	var rtls: Dictionary = await t.request("GET", "/x", null)
+	check(not rtls["ok"] and str(rtls["error"]).contains("forge.example.test") and not str(rtls["error"]).contains("evil.example.test"), "nc transport: request() TLS error cites captured URL, not mutated server_url")
+	t.http_fn = Callable(mock, "handle")
 	# Pairing to an out-of-constraint host refuses BEFORE any /pair HTTPS call
 	t.unpair()
 	mock.calls.clear()
@@ -1192,6 +1212,21 @@ func _test_name_constraints() -> void:
 	var n_before_pair := mock.calls.size()
 	var pr: Dictionary = await t.pair("123456", REAL_CA_FP_FULL)
 	check(not pr["ok"] and str(pr["error"]).contains("name constraints") and mock.calls.size() == n_before_pair and not FileAccess.file_exists(cpath), "nc transport: pair to out-of-constraint host refused before any /pair HTTPS call")
+	# M1 regression: mutating server_url while pair() awaits approval must NOT send /pair/status to the new unvalidated host
+	t.unpair()
+	mock.calls.clear()
+	t.server_url = "https://forge.example.test:4180"
+	var f2: Dictionary = await _fetch_ca(t, mock, REAL_CA_PEM)
+	check(f2["ok"], "nc transport: fetch_ca for pending pair race test")
+	mock.queue = [
+		MockHttp.json(200, {"ok": true, "state": "pending", "token": DEV_TOKEN_2, "role": "owner"}),
+		MockHttp.json(200, {"state": "approved", "role": "owner"}),
+	]
+	t.sleep_fn = func(_s: float) -> void:
+		t.server_url = "https://evil.example.test:4180"
+	var pr2: Dictionary = await t.pair("654321", REAL_CA_FP_FULL)
+	var status_call: Dictionary = mock.calls[-1] if mock.calls.size() >= 3 else {}
+	check(pr2["ok"] and str(status_call.get("url", "")) == "https://forge.example.test:4180/pair/status" and status_call.get("tls") != null, "nc transport: pair() /pair/status stays pinned to captured destination when server_url mutates during wait")
 	t.unpair()
 	t.free()
 	DirAccess.remove_absolute(dir)
