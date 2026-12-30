@@ -213,7 +213,7 @@ looked goofy the moment I watched it. Metrics can't see goofy. Your eye can.
 
 ### Stop, don't work around
 
-Related rule for workers: **if something surprises you, stop and say so.**
+Related rule for workers: **stop and say so if the starting point or scope is wrong.**
 
 Every worker starts with a precondition check, which I call STEP 0: right branch? Expected
 last commit? Clean tree? If anything's off, or the job needs a file outside its list, it
@@ -224,6 +224,9 @@ stops and reports.
 > **Because** a workaround on a broken foundation hides the real problem and sneaks in
 > changes nobody reviewed. A worker should never make a failing check pass by moving the
 > check.
+
+If a worker finds a small bug in the work I assigned, it can fix it and report the fix.
+Problems outside that job go in the report.
 
 ### Where am I? Ask the code, not the docs
 
@@ -250,26 +253,25 @@ The report format I ask workers to use is in
 Models from the same family tend to share blind spots. If the same one writes the code and
 checks it, you get a very confident second opinion that agrees with the first.
 
-So: **reviews come from a model from another family**, a fresh session that never saw the
-author's reasoning. Reviewers also re-run the tests themselves. They don't trust the
-author's numbers.
+I start with a fresh reviewer from another model family. Reviewers also re-run the tests
+themselves. They don't trust the author's numbers.
 
 > **I used to** let the model that made the change check its own work.
-> **Now** a fresh agent from a different family reviews every change, and I get a plan first
+> **Now** I ask for a fresh agent from a different family, and I get a plan first
 > and have a stronger model review that too, before any code is written.
 > **Because** a model shares its own blind spots. A stronger model reviewing a cheaper
 > model's plan caught a real math error in a formula. Reviewers also found "proofs" that
 > didn't test what they claimed to.
 
-A nuance: I don't run every tiny change through the heaviest review. High-risk work always
-gets a different-family review. Routine work gets the cheapest other-family reviewer. You
-decide risk by asking "what breaks if this is wrong?" A typo in a README: low. A change to
-the file that your laser job reads: high.
+I don't run every tiny change through the heaviest review. You decide risk by asking
+"what breaks if this is wrong?" A typo in a README: low. A change to the file that your
+laser job reads: high.
 
-If you only have one provider on day one, a fresh session of a stronger model is still
-better than self-review. It's not as good as a different family, and I'd say so out loud in
-the notes. I tried same-family fallback for a while and dropped it. See "Things I tried that
-didn't work."
+If you only have one provider on day one, try a fresh session on a different model line
+for routine work and say so in the notes. In VibeSquad, I ask for the Review role and it
+tries the first eligible family in the review order that didn't write the change. If
+those routes are capped or disabled, it can use a fallback when the stakes allow it.
+See [Cross-family review](../Concepts/Cross-Family-Review.md) for those rules.
 
 > **Try this (10 min).** Take the diff from the last section (`git diff`). Open a *new*
 > session, and paste only the diff, not the reasoning. Say: "Review this change. Find
@@ -340,7 +342,7 @@ Once you trust the loop, you want several agents at once. That works, with condi
 Each worker gets its own **branch** and its own **worktree**: a second checkout of the same
 repo in its own folder, so two agents never edit the same working files at once.
 
-**VibeSquad:** finished branches leave their worktrees behind. `vs worktree sweep` shows which are merged and clean (dry run); `vs worktree sweep --apply` removes them. Careful: it covers every lane of the repo, so `--apply` also removes other lanes' merged worktrees.
+**VibeSquad:** finished branches can leave their worktrees behind. `vs worktree sweep` previews eligible worktrees. From your own shell, `vs worktree sweep --apply` removes them. The sweep can include other lanes in the repo.
 
 Before the Lead hands out a job, it lists the files that job will touch and checks that list
 against every job already running. If there's overlap, the job waits.
@@ -404,9 +406,9 @@ My rough routing, by kind of work:
 | Mechanical edits, searching, counting, read-only surveys | A cheap model |
 | Review | A model from another family |
 
-Effort is a setting on the model, and it lives in the agent's profile, not in the prompt.
-Leads and brainstorm chats run at medium. High effort everywhere roughly doubled usage
-for little gain.
+Effort is a setting on the model. In VibeSquad, the role and stakes guide the ladder's
+choice of model and effort. Medium is my usual starting point for Leads and brainstorm
+chats. High effort everywhere roughly doubled usage for little gain.
 
 > **I used to** run the strongest model at high effort on almost everything, Leads included.
 > **Now** work is routed by type, and cheap models get a **work order** for clear jobs.
@@ -467,19 +469,17 @@ learn it on a quiet day.
 
 ## 9. Context and handoffs
 
-An agent's **context** is everything it has read in the current session. Every turn, the
-model re-reads all of it. The longer the session, the more each step costs, and the fuzzier
-the agent gets about what mattered.
+An agent's **context** is what the model can see on a turn. A longer context can cost more,
+and the agent can get fuzzy about what mattered.
 
-So long-running agents, especially the Lead, get replaced on a schedule.
+A handoff gives a fresh session the state it needs to pick up the work.
 
 > **I used to** let a Lead run until the context was a mess: hundreds of thousands of
 > tokens.
-> **Now** at about 100k the Lead stops dispatching and writes a handoff file. A fresh Lead
-> takes over by 150k.
-> **Because** each turn re-reads everything, so a fresh Lead starting around 50-80k is much
-> cheaper. The cost curve is flat from 100k to 150k, so that's the window where nothing is
-> lost by switching. Handoffs at that point saved around 40% of Lead tokens.
+> **Then** I had the Lead start a manual handoff at about 100k tokens and had the next Lead
+> take over by 150k. In those runs, handoffs at that point saved around 40% of Lead tokens.
+> **Now** VibeSquad tries to compact the same chat at 150k where supported. If compaction
+> can't bring the Lead below the automatic handoff threshold at 250k, a fresh Lead can take over.
 
 The handoff file is the key. It holds:
 
@@ -636,7 +636,7 @@ When the copy and paste starts to hurt, add one of these, not all of them:
   hand-carrying briefs and reports for you. See
   [Setup/modules/core/vibesquad.md](../Setup/modules/core/vibesquad.md). Same ideas, less typing.
 - **A second provider** for reviews and a backup, so one quota running out doesn't stop you.
-- **The context hook** so you don't have to remember the handoff mark.
+- **Context compaction** comes with VibeSquad, so you don't have to remember the handoff mark.
 - **Self-hosted CI runners**, only if free hosted minutes become a real problem. That's the
   last thing, not the first.
 
@@ -665,21 +665,21 @@ answer when I have time. At the end it hands me a brief.
 the Lead. It reads the brief, corrects what's wrong with it, and splits the work into blocks
 with file lists.
 
-**Routing.** For each block the Lead picks the model by kind of work: strong for hard or
-rule-heavy changes, mid for routine builds, cheap with a work order for mechanical jobs. It
-checks that no two jobs touch the same file, then dispatches up to a handful of lanes.
+**Routing.** For each block the Lead picks a role and stakes, then VibeSquad's ladder picks
+the model. The Lead still checks that no two jobs touch the same file and gives mechanical
+jobs a work order.
 
 **Workers do one thing each.** Own branch, own worktree, STEP 0 first. They report raw
-output. If anything surprises them, they stop.
+output. If the starting point or scope is wrong, they stop and tell me.
 
-**The check.** A cheap pre-check reads the evidence. A reviewer from another family reviews
-the change and reruns the tests. The Lead spot-checks one claim.
+**The check.** A cheap pre-check reads the evidence. The Review role looks for a different
+family to check the change and rerun the tests. The Lead spot-checks one claim.
 
 **The merge.** The PR goes in when the required check is green. The Lead logs it, archives
 the worker's session, updates the "what's next" notes.
 
-**Handoff.** Around 100k the Lead writes a handoff file. The successor takes the star in its
-name, and the old one is archived.
+**Handoff.** VibeSquad compacts the Lead's chat where supported. When a successor takes over,
+it gets the open work and the running workers' reports.
 
 **What I do all day.** Not a lot, and that's the point. I answer queued decisions. I look at
 what got built, by eye. I make taste calls. I approve rule-file edits. I merge anything that
@@ -697,7 +697,8 @@ You'll want to try some of these. Try them with an exit plan.
 - **A coordinator that also codes.** It kept doing everything itself. Fixed with the Lead
   rule: no code, ever.
 - **Same-family review as a fallback.** I allowed it while a provider was down. It kept
-  rubber-stamping. Now the rule is never review your own family.
+  rubber-stamping. I still ask for an independent family first. When VibeSquad uses a fallback,
+  I can see it in the review record.
 - **A cheap model on a sandboxed tool.** It stalled: the sandbox blocked what it needed, and
   an approval prompt never showed on screen, so it hung waiting. I brought it back after a
   config fix and dropped it again later. The lesson: if a worker is quiet, check for an

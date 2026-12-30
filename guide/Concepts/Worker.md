@@ -4,14 +4,14 @@ A worker is an agent that does one small job for a [Lead](Lead.md). It has one g
 
 Rules for a worker:
 
-- Do only the job. Write down anything else you notice, but do not fix it.
+- Stay within the job. Fix small problems in the work you own and report unrelated ones.
 - End with a report that has raw output. See [Proof, not prose](Proof-not-Prose.md).
 - Do not edit planning docs. Put suggested changes in the report. The Lead files them.
-- If the job cannot be done as written, stop and say so. Stopping is a normal result.
+- If something blocks the job, report what is blocked and what you could still finish.
 
 **VibeSquad:** workers show as cards under their Lead, named after their job.
 
-A worker's report is its only channel to the Lead. To ask something mid-job, it uses `vs send`; if the Lead was handed off meanwhile, the message reaches the new Lead.
+A worker’s final message is its report. VibeSquad forwards it to the Lead. To ask the Lead something mid-job, use `vs send`. Messages to a replaced Lead go to the live successor if there is one.
 
 In any other agent, a worker is a sub-agent, or a fresh chat given one job and the project's rules file.
 
