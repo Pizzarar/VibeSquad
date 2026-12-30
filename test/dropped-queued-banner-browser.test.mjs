@@ -46,7 +46,7 @@ function renderBannerMarkup(items) {
             <button type="button" class="btn small ghost" data-testid="copy-dropped-queued-${esc(item.id)}" aria-label="Copy unsent message">Copy</button>
             <button type="button" class="btn small ghost" data-testid="dismiss-dropped-queued-${esc(item.id)}" aria-label="Dismiss unsent message">✕</button>
           </div>
-          <pre class="dropped-queued-text">${esc(item.text)}</pre>
+          ${item.imagesMarkup ?? `<pre class="dropped-queued-text">${esc(item.text)}</pre>`}
         </div>`,
     )
     .join("");
@@ -58,6 +58,52 @@ function renderBannerMarkup(items) {
       </div>
     </div>`;
 }
+
+test("mixed recovered message wraps and separates text from image controls", { skip }, async (t) => {
+  const name = `${"recovered-picture-".repeat(24)}.png`;
+  // This is the mixed-content markup from the image-recovery branch (idea-3891 L2).
+  const imagesMarkup = `<div class="dropped-queued-text">
+    <pre class="dropped-queued-text">Keep   this spacing.
+${"longword".repeat(50)}</pre>
+    <div><button class="btn small ghost" style="white-space: normal; max-width: 100%">Download image: ${name}</button></div>
+    <div>Image unavailable after reload: ${name}</div>
+  </div>`;
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: null }, async ({ openPage }) => {
+    const { page } = await openPage({ contextOptions: { viewport: { width: 1920, height: 1080 } } });
+    await page.setContent(`<!doctype html><html data-vibe="fun" data-theme="light">
+      <head><style>${readBuiltCss()}</style></head>
+      <body style="margin:0">${renderBannerMarkup([{ id: "mixed", text: "", imagesMarkup }])}</body></html>`);
+    const item = page.getByTestId("dropped-queued-item-mixed");
+    for (const width of [1920, 320]) {
+      await page.setViewportSize({ width, height: 1080 });
+      const layout = await item.evaluate((row) => {
+        const content = row.querySelector(":scope > .dropped-queued-text");
+        const actions = row.querySelector(".dropped-queued-actions").getBoundingClientRect();
+        const [text, download, unavailable] = content.children;
+        const rect = content.getBoundingClientRect();
+        const textRect = text.getBoundingClientRect();
+        const downloadRect = download.getBoundingClientRect();
+        return {
+          fits: [row, content, text, download.firstElementChild, unavailable].every(el => el.scrollWidth <= el.clientWidth + 1)
+            && document.documentElement.scrollWidth <= innerWidth,
+          textWhitespace: getComputedStyle(text).whiteSpace,
+          contentWhitespace: getComputedStyle(content).whiteSpace,
+          textAligned: textRect.left === rect.left && textRect.right === rect.right,
+          spaced: downloadRect.top > textRect.bottom && unavailable.getBoundingClientRect().top > downloadRect.bottom,
+          actionsAside: rect.right <= actions.left,
+          actionsAbove: actions.bottom <= rect.top,
+          contentFullWidth: rect.width === row.getBoundingClientRect().width,
+        };
+      });
+      assert.equal(layout.fits, true, `${width}px: long text and image names fit`);
+      assert.equal(layout.textWhitespace, "pre-wrap");
+      assert.equal(layout.contentWhitespace, "normal");
+      assert.ok(layout.textAligned && layout.spaced, `${width}px: text aligns with the image controls and has a gap between entries`);
+      assert.ok(width === 320 ? layout.actionsAbove && layout.contentFullWidth : layout.actionsAside,
+        `${width}px: the content and actions use the correct row layout`);
+    }
+  });
+});
 
 async function measureItem(page, itemId) {
   return page.evaluate((id) => {
