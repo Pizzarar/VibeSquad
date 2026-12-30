@@ -1644,6 +1644,14 @@ export function FloorView({
                           const isSolo = model.moving.length === 1;
                           const isSpacious = model.moving.length === 2;
                           const lastActiveText = formatLastActiveLabel(card.lastActiveAt ?? null, activityNow, card.stalled);
+                          const turn = formatLiveDuration(card.turnStartedAt, card.turnElapsedText, activityNow);
+                          const age = formatLiveDuration(card.startedAt, card.elapsedText, activityNow);
+                          const title = card.title.trim().toLowerCase();
+                          const feature = card.featureTitle?.trim().toLowerCase();
+                          const featureContext = feature && title !== feature && !title.startsWith(`${feature} · `)
+                            ? card.featureTitle
+                            : null;
+                          const stepDetail = [card.stepText, featureContext].filter(Boolean).join(" · ");
                           const showPieces = card.pieces.length >= 2;
                           const showDeps = (isSolo || isSpacious) && (card.waitsOn.length > 0 || card.unblocks.length > 0);
                           const hasSparseSoloContent = isSolo && !showPieces && !showDeps;
@@ -1677,7 +1685,7 @@ export function FloorView({
                                 </span>
                                 <span className="floor-st-right">
                                   {lastActiveText && (
-                                    <span className={`floor-st-last-active state-${card.state}`} title={card.elapsedText ? `Total age: ${card.elapsedText}` : undefined}>
+                                    <span className={`floor-st-last-active state-${card.state}`}>
                                       {lastActiveText}
                                     </span>
                                   )}
@@ -1693,29 +1701,21 @@ export function FloorView({
                                 </span>
                               </div>
 
-                              {(card.workerLabel || card.stepText) && (() => {
-                                const titleLow = card.title.trim().toLowerCase();
-                                const featLow = card.featureTitle?.trim().toLowerCase() ?? "";
-                                const showFeat = Boolean(
-                                  card.stepRatio
-                                  && featLow
-                                  && featLow !== titleLow
-                                  && !titleLow.startsWith(`${featLow} · `),
-                                );
-                                const stepWithFeat = card.stepText && showFeat
-                                  ? `${card.stepText} · ${card.featureTitle}`
-                                  : card.stepText;
-                                return (
+                              {(card.workerLabel || stepDetail || turn || age) && (
                                 <div className="floor-st-meta">
                                   <span className="floor-st-meta-left">
                                     {card.workerLabel && (
                                       <span className="floor-st-worker" title={card.workerLabel}>{card.workerLabel}</span>
                                     )}
+                                    {(turn || age) && (
+                                      <span className="floor-st-started" data-testid="floor-st-ages">
+                                        {[turn && `Turn ${turn}`, age && `Feature age ${age}`].filter(Boolean).join(" · ")}
+                                      </span>
+                                    )}
                                   </span>
-                                  {stepWithFeat && <span className="floor-st-step" title={stepWithFeat}>{stepWithFeat}</span>}
+                                  {stepDetail && <span className="floor-st-step" title={stepDetail}>{stepDetail}</span>}
                                 </div>
-                                );
-                              })()}
+                              )}
 
                               {card.doing && (
                                 <div className="floor-st-doing" data-testid="floor-st-doing" title={card.doing}>

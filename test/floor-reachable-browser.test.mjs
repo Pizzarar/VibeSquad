@@ -261,6 +261,17 @@ function makeReachFixtures(movingCount, nextCount = 15, doneCount = 22) {
   };
 }
 
+function linkMovingSteps(fx, unit) {
+  const work = fx.status.work.find((item) => item.workId === unit);
+  const steps = fx.status.laneNext[`${P}/dock`].filter((item) => item.id.startsWith(`${unit}-p`));
+  const proposalId = `promise-${unit}`;
+  work.promiseRef = proposalId;
+  fx.status.promises.push({
+    proposalId, project: P, lane: "dock", title: steps[0].feature, state: "in-progress",
+    workIds: [unit, ...steps.map((step) => step.id)],
+  });
+}
+
 function makeRoutes(fx) {
   return [
     ["**/fonts/*.woff2", (r) => {
@@ -713,10 +724,57 @@ test("Floor M2: short window 1244x450 keeps >= 1 whole card visible per scrollpo
   });
 });
 
+test("Moving now shows review rounds and distinct turn and feature ages on a cold Timeline load", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const fx = makeReachFixtures(1, 0, 0);
+    const [work] = fx.status.work;
+    const worker = fx.agents.find((agent) => agent.labels?.unit === work.workId);
+    const now = Date.now();
+    const turn = new Date(now - 8.25 * 60_000).toISOString();
+    const started = new Date(now - 24 * 60 * 60_000).toISOString();
+    worker.activeTurn.startedAt = turn;
+    work.dispatch.attempts = [
+      ...Array.from({ length: 8 }, (_, i) => ({ profile: "Review", agentId: `prior-${i}`, ts: started, outcome: "failed" })),
+      { profile: "Review", agentId: worker.id, ts: turn },
+    ];
+    fx.status.laneNext[`${P}/dock`].push(
+      { id: "landing-note", status: "done", goal: "Landed on origin/master", feature: worker.labels.feature },
+      { id: "answer-note", status: "done", goal: "Owner answered the release question", feature: worker.labels.feature },
+    );
+    for (const { width, height } of [{ width: 1920, height: 1080 }, { width: 320, height: 720 }]) {
+      const isMobile = width === 320;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width, height }, isMobile, hasTouch: isMobile },
+        initScript: makeInitScript(fx.agents, "dark"),
+        routeHandlers: makeRoutes(fx),
+        url: isMobile ? `${baseUrl}/?team=${P}` : `${baseUrl}/?team=${P}&focus=1&agent=station%3Atimeline`,
+      });
+      if (isMobile) {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 20, right: 8, bottom: 16, left: 8 } });
+        await page.getByRole("tab", { name: "Timeline" }).click();
+      }
+      const moving = page.getByTestId("floor-moving");
+      await moving.waitFor({ state: "visible", timeout: 15_000 });
+      const more = moving.getByTestId("floor-moving-more");
+      if (await more.isVisible()) await more.click();
+      const card = moving.locator(".floor-station").first();
+      await card.waitFor({ state: "visible", timeout: 10_000 });
+      assert.match(await card.getByTestId("floor-st-ages").textContent(), /^Turn 8 min · Feature age 24h/);
+      assert.equal(await card.getByTestId("floor-st-checkloop").textContent(), "Check 9 · failed 8 times");
+      assert.equal(await card.locator(".floor-st-piece").count(), 0);
+      const ages = await card.getByTestId("floor-st-ages").boundingBox();
+      assert.ok(ages && ages.x >= (isMobile ? 8 : 0) && ages.x + ages.width <= width - (isMobile ? 8 : 0));
+      await context.close();
+    }
+  });
+});
+
 test("Floor doing: sentence above bar, 2-line limit, no Last: on card, no gap without doing, inspector keeps both", { skip, timeout: 60_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     const fx = makeReachFixtures(3, 15, 22);
+    linkMovingSteps(fx, "solid-w42-restart-mutex");
     const { page, context } = await openPage({
       contextOptions: { viewport: { width: 1244, height: 880 }, colorScheme: "dark" },
       initScript: makeInitScript(fx.agents, "dark"),
@@ -818,6 +876,7 @@ test("Floor followup M1: single Moving now card with sentence and piece chips st
         feature: feat,
       })),
     );
+    linkMovingSteps(fx, unit);
 
     const { page, context } = await openPage({
       contextOptions: { viewport: { width: 1244, height: 450 }, colorScheme: "dark" },
@@ -978,13 +1037,17 @@ test("Floor UX M1: short 1244x450/400 desktop scrolls only .floor-body (1 & 8 ca
         return {
           key: `${Math.round(box?.scrollTop ?? 0)}:${Math.round(body?.scrollTop ?? 0)}`,
           fullyInWin,
+          distanceToFit: r ? r.bottom - visBot : 0,
         };
       }, { bs: boxSel, is: itemSel });
-      if ((await checkLastVisible()).fullyInWin) everFullyInWindow = true;
+      let snap = await checkLastVisible();
+      if (snap.fullyInWin) everFullyInWindow = true;
       for (let i = 0; i < 60; i++) {
-        await page.mouse.wheel(0, 140);
+        // A full wheel increment can jump past the range where a tall card fits.
+        const delta = snap.distanceToFit > 0 ? Math.min(140, Math.ceil(snap.distanceToFit) + 2) : 140;
+        await page.mouse.wheel(0, delta);
         await page.waitForTimeout(80);
-        const snap = await checkLastVisible();
+        snap = await checkLastVisible();
         if (snap.fullyInWin) everFullyInWindow = true;
         if (snap.key === prev) {
           stagnant += 1;
