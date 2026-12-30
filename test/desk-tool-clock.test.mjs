@@ -91,23 +91,28 @@ const agents = [
   { id: "rn-lead", title: "Feature Lead", labels: { team: "project", lane: "feature", role: "lead" } },
 ].map((a) => ({ ...a, status: "running", cwd: "/workspace/project", provider: "codex" }));
 const secs = (text) => { const m = /(?:(\d+)m )?(\d+)s$/.exec(text.trim()); return Number(m[1] ?? 0) * 60 + Number(m[2]); };
+const longName = "mcp__vibesquad__run_selected_timeline_verification";
+const longCommand = "npm test -- --suite desk --reporter spec --test-name-pattern=timeline";
 
 test("Timeline and One Chat rows tick, and the clock goes when the call finishes", { skip }, async (t) => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 240_000, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
     for (const [name, agent, width, height, row] of [
       ["timeline-1920", "rn-lead", 1920, 1080, '[data-testid="tl-tool-row"]'],
+      ["timeline-1440", "rn-lead", 1440, 900, '[data-testid="tl-tool-row"]'],
+      ["one-chat-412", "rn-overlord", 412, 844, '[data-testid="tl-tool-row"]'],
       ["one-chat-320", "rn-overlord", 320, 640, '[data-testid="tl-tool-row"]'],
       ["one-chat-1920", "rn-overlord", 1920, 1080, ".shell-v2-chat-tool"],
     ]) await t.test(name, async () => {
+      const normalRow = name !== "one-chat-1920";
       const now = Date.now();
       let finished = false;
       const entries = () => toTimeline([
         { type: "input", seq: 0, ts: now - 70_000, ...(agent === "rn-overlord" ? { senderId: "rn-lane-1" } : { owner: true }), text: "Run the suite" },
         { type: "tool", seq: 1, ts: now - 68_000, phase: "call", id: "done", name: "Read", input: {} },
         { type: "tool", seq: 2, ts: now - 67_000, phase: "result", id: "done" },
-        { type: "tool", seq: 3, ts: now - 58_000, phase: "call", id: "open", name: "Bash", input: { command: "npm test" } },
+        { type: "tool", seq: 3, ts: now - 58_000, phase: "call", id: "open", name: normalRow ? longName : "Bash", input: { command: longCommand } },
         ...(finished ? [{ type: "tool", seq: 4, ts: now, phase: "result", id: "open" }] : []),
-      ]).map((e) => e.item.callId === "open" ? { ...e, item: { ...e.item, detail: { type: "shell", command: "npm test -- --suite desk --reporter spec" } } } : e);
+      ]).map((e) => e.item.callId === "open" ? { ...e, item: { ...e.item, detail: { type: "shell", command: longCommand } } } : e);
       const { page } = await openPage({
         url: null,
         contextOptions: { viewport: { width, height }, colorScheme: "dark" },
@@ -134,6 +139,10 @@ test("Timeline and One Chat rows tick, and the clock goes when the call finishes
       });
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
+      if (width === 320) {
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 24, bottom: 16, left: 8, right: 8 } });
+      }
       // One Chat's compact rows live in the cockpit's right rail; an agent URL opens the full pane instead.
       await page.goto(`${baseUrl}/?team=project&${agent === "rn-overlord" ? "focus=needs-you" : `agent=${agent}`}`);
       if (width < 768) {
@@ -142,6 +151,28 @@ test("Timeline and One Chat rows tick, and the clock goes when the call finishes
       }
       const clock = page.locator(`${row} [data-testid="tl-tool-clock"]`).filter({ visible: true });
       await clock.first().waitFor({ timeout: 15_000 });
+      if (process.env.VS_TEST_TOOL_ROW_SHOTS && (width === 412 || width === 1440)) {
+        await clock.locator("xpath=ancestor::*[@data-testid='boring-toolrow']").screenshot({ path: join(process.env.VS_TEST_TOOL_ROW_SHOTS, `${name}.png`) });
+      }
+      if (normalRow) {
+        const summary = page.getByTestId("boring-toolrow").filter({ hasText: longName });
+        const { label, target, status, bounds } = await summary.evaluate((el) => {
+          const rect = (selector) => el.querySelector(selector).getBoundingClientRect().toJSON();
+          return { label: rect(".tool-name"), target: rect(".bt-target"), status: rect(".bt-status"), bounds: el.getBoundingClientRect().toJSON() };
+        });
+        assert.ok(target.width >= 100, `command preview needs usable space: ${target.width}px`);
+        assert.ok(status.right <= bounds.right + 1, "status fits inside the row");
+        if (width < 768) assert.ok(target.top >= label.bottom, "phone command preview has its own line");
+        else assert.ok(target.top < label.bottom && target.left >= label.right, "desktop stays on one line");
+        assert.equal(await summary.locator(".tool-name").getAttribute("title"), longName);
+        assert.equal(await summary.locator(".bt-target").getAttribute("title"), longCommand);
+        const details = summary.locator("xpath=..").getByTestId("tl-tool-detail");
+        const wasOpen = await details.isVisible();
+        await summary.locator(".tool-name").click();
+        assert.equal(await details.isVisible(), !wasOpen);
+        await summary.locator(".tool-name").click();
+        assert.equal(await details.isVisible(), wasOpen);
+      }
       assert.equal(await clock.count(), 1, "only the open call has a clock");
       const first = secs(await clock.innerText());
       assert.ok(first >= 58, `counts from the call, not from mount: ${first}`);

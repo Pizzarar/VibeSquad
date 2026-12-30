@@ -1568,7 +1568,7 @@ export function TimelineItem({
             <div className="boring-toolrow" data-testid="boring-toolrow" data-kind={kind} data-state={failed ? "failed" : running ? "running" : "ok"}>
               <span className="bt-chev" aria-hidden="true">{open ? "▾" : "▸"}</span>
               <span className="bt-glyph" aria-hidden="true">{KIND_GLYPH[kind]}</span>
-              <span className="tool-name">{it.name}</span>
+              <span className="tool-name" title={it.name}>{it.name}</span>
               <span className="bt-target" title={toolTarget(it, d)} onClick={(ev) => { if ((ev.target as Element).closest?.("button")) ev.stopPropagation(); }}>{d.type !== "shell" && typeof d.filePath === "string" && parseLiteral(d.filePath, agentId ? getAgentCwd(agentId) : undefined)
                 ? <SummaryWithLinks text={formatToolError(toolTarget(it, d)).slice(0, 160)} cwd={getAgentCwd(agentId)} rawPath={d.filePath} />
                 : formatToolError(toolTarget(it, d)).slice(0, 160)}</span>

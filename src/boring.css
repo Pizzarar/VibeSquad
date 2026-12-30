@@ -957,10 +957,10 @@ html[data-vibe="boring"] .boring-toolgroup-summary .bt-sum-err { color: var(--st
 html[data-vibe="boring"] .boring-toolrow { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--t-ui, 13px); }
 html[data-vibe="boring"] .boring-toolrow .bt-chev { flex: 0 0 auto; color: var(--text-2); font-size: 12px; width: 12px; text-align: center; }
 html[data-vibe="boring"] .boring-toolrow .bt-glyph { flex: 0 0 auto; width: 16px; height: 16px; line-height: 16px; text-align: center; font-family: var(--mono); font-size: 12px; color: var(--text-2); border: 1px solid var(--border); }
-html[data-vibe="boring"] .boring-toolrow .tool-name { flex: 0 0 auto; color: var(--text-1, var(--text)); font-weight: 500; }
+html[data-vibe="boring"] .boring-toolrow .tool-name { flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-1, var(--text)); font-weight: 500; }
 html[data-vibe="boring"] .boring-toolrow .bt-target { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: var(--t-small, 12px); color: var(--text-2); }
 html[data-vibe="boring"] .boring-toolrow .bt-diff { min-width: 64px; text-align: right; }
-html[data-vibe="boring"] .boring-toolrow .bt-dur { min-width: 44px; text-align: right; }
+html[data-vibe="boring"] .boring-toolrow .bt-dur { min-width: 44px; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 html[data-vibe="boring"] .boring-toolrow .bt-diff, html[data-vibe="boring"] .boring-toolrow .bt-dur { flex: 0 0 auto; font-family: var(--mono); font-size: var(--t-caption, 11px); color: var(--text-3); }
 html[data-vibe="boring"] .tl-tool-clock { font-variant-numeric: tabular-nums; white-space: nowrap; }
 html[data-vibe="boring"] .boring-toolrow .bt-add { color: var(--st-ok); }
@@ -978,9 +978,22 @@ html[data-vibe="boring"] .tl-tool-detail { padding: 8px 12px 12px 28px; }
 html[data-vibe="boring"] .tl-tool-detail .tl-detail-label { font-weight: 400; font-size: var(--t-caption, 11px); color: var(--text-3); }
 html[data-vibe="boring"] .tl-exit-badge { display: inline-block; background: var(--st-err-bg); color: var(--st-err); border: 1px solid color-mix(in srgb, var(--st-err) 40%, transparent); padding: 0 6px; font: 12px/18px var(--mono); }
 html[data-vibe="boring"] .tl-exit-badge.ok { background: color-mix(in srgb, var(--st-ok) 10%, transparent); color: var(--st-ok); border-color: color-mix(in srgb, var(--st-ok) 40%, transparent); }
-html[data-vibe="boring"] .tl-tool:has(> .boring-toolrow) { background: transparent; min-height: 32px; margin-block: 0; padding-top: 0; padding-bottom: 0; border-radius: 6px; }
+html[data-vibe="boring"] .tl-tool:has(> .boring-toolrow) { container: boring-tool / inline-size; background: transparent; min-height: 32px; margin-block: 0; padding-top: 0; padding-bottom: 0; border-radius: 6px; }
 html[data-vibe="boring"] .tl-tool:has(> .boring-toolrow) > .boring-toolrow { min-height: 32px; }
 html[data-vibe="boring"] .tl-tool:has(> .boring-toolrow):hover { background: var(--surface-3, var(--panel-hi)); }
+@container boring-tool (max-width: 440px) {
+  html[data-vibe="boring"] .boring-toolrow {
+    display: grid;
+    grid-template-columns: 12px 16px minmax(0, 1fr) auto auto 16px;
+    gap: 2px 6px;
+    align-content: center;
+    padding-block: 4px;
+  }
+  html[data-vibe="boring"] .boring-toolrow .tool-name { max-width: none; }
+  html[data-vibe="boring"] .boring-toolrow .bt-target { grid-row: 2; grid-column: 3 / -1; }
+  html[data-vibe="boring"] .boring-toolrow .bt-target:empty { display: none; }
+  html[data-vibe="boring"] .boring-toolrow .bt-diff { min-width: 0; white-space: nowrap; }
+}
 /* ===== D2 (@desk, UX_REVIEW S9): dense urgency-sorted lane table. Implemented Normal Mode UX redesign — Thanks to Antigravity by Google DeepMind. ===== */
 html[data-vibe="boring"] .boring-lane-table { width: 100%; border-collapse: collapse; font-size: var(--t-ui, 13px); color: var(--text-2); }
 html[data-vibe="boring"] .boring-lane-table th { text-align: left; padding: 6px 12px; font-size: var(--t-small, 12px); font-weight: 600; color: var(--text-3); text-transform: none; letter-spacing: 0; border-bottom: 1px solid var(--border-strong); position: sticky; top: 0; background: var(--bg, var(--panel)); }
