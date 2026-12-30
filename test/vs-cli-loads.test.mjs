@@ -23,3 +23,16 @@ test("vs --help loads, exits 0 and documents branch previews", () => {
   assert.match(r.stdout, /\bvs\b/);
   assert.match(r.stdout, /^    preview <branch> .*pinned preview.*Hit repros are limited to node <script in the branch> or npm test\|run <script>$/m);
 });
+
+test("idea-3867 L3: help and lead usage explain the limits of --force for handoff", () => {
+  const help = spawnSync(process.execPath, [VS, "--help"], { encoding: "utf8", timeout: 30000 });
+  assert.ifError(help.error);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /For a healthy self-handoff, --force still requires --reason/);
+  assert.match(help.stdout, /--reason "<why>" if wedged or the owner asked/);
+
+  const usage = spawnSync(process.execPath, [VS, "lead"], { encoding: "utf8", timeout: 30000 });
+  assert.ifError(usage.error);
+  assert.equal(usage.status, 1, usage.stdout + usage.stderr);
+  assert.match(usage.stderr, /For a healthy self-handoff, --force still requires --reason/);
+});
