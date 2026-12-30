@@ -1073,6 +1073,17 @@ html[data-skin="final-mock"] .conf-mock-context-drawer .conf-context-meta {
   overflow-wrap: anywhere;
 }
 
+@media (max-height: 125px) {
+  html[data-skin="final-mock"] .conf-mock-context-drawer {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  html[data-skin="final-mock"] .conf-mock-context-body {
+    flex: none;
+    overflow: visible;
+  }
+}
+
 /* Relay chat */
 html[data-skin="final-mock"] .conf-mock-relay {
   flex: 1 1 0;

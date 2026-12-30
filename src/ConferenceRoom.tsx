@@ -1063,13 +1063,15 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     contextDrawerRef.current?.focus({ preventScroll: true });
   }, [skinOn, contextOpen]);
 
-  // Focus trap for the modal narrow Context sheet (aria-modal="true").
-  useEffect(() => {
+  // Move focus inside when the narrow Context sheet becomes modal, then trap Tab.
+  useLayoutEffect(() => {
     if (!skinOn || !contextOpen || !contextNarrow) return;
+    const drawer = contextDrawerRef.current;
+    if (!drawer) return;
+    if (!drawer.contains(document.activeElement)) drawer.focus({ preventScroll: true });
+
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
-      const drawer = contextDrawerRef.current;
-      if (!drawer) return;
       const focusables = getFocusableElements(drawer);
       if (focusables.length === 0) {
         event.preventDefault();
