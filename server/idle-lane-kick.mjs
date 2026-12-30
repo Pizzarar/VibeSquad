@@ -855,13 +855,18 @@ export function createIdleLaneKick({
         if (laneControllerOf(team.id, laneId, { teams: reg }) === "one-chat" || isWorkWakeBlocked(scope, storage) ||
             lane.agents.some(({ a }) => a.pendingPermissions?.length || a.requiresAttention === true || owners.has(a.id))) continue;
         let hasHeldWork = false;
+        let taskUnits;
         const markHeld = () => { hasHeldWork = true; };
-        const items = await openWork(team.id, laneId, { inbox, includeSpec: true, onHeldCard: markHeld, onBlockedUnit: markHeld });
+        const items = await openWork(team.id, laneId, {
+          inbox, includeSpec: true, onHeldCard: markHeld, onBlockedUnit: markHeld,
+          onTaskUnits: (units) => { taskUnits = units; },
+        });
         const units = items.filter((i) => i.unit);
-        const asked = await hasOpenNeedsYou(team.id, laneId, lane.agents.map(({ a }) => a));
-        const [unit] = units.length ? await freeUnits(lane, units, readTickState, asked) : [];
-        const top = unit ?? (asked ? undefined : await eligibleItem(team.id, laneId, items.filter((i) => !i.unit)));
-        if (top || (!items.length && !asked && !hasHeldWork)) idle.push({ lane: laneId, top });
+        const needsYou = await needsYouScope(team.id, laneId, lane.agents.map(({ a }) => a), taskUnits ?? units.map((i) => i.unit));
+        if (needsYou === "lane") continue;
+        const [unit] = units.length ? await freeUnits(lane, units, readTickState, needsYou === "work") : [];
+        const top = unit ?? await eligibleItem(team.id, laneId, items.filter((i) => !i.unit));
+        if (top || (!items.length && !needsYou && !hasHeldWork)) idle.push({ lane: laneId, top });
       }
       if (idle.length < 2) continue;
       const squadItem = idle.some(({ top }) => !top)

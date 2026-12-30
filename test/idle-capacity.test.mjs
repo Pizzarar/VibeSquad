@@ -103,6 +103,19 @@ function capacitySetup(overrides) {
 
 const capacityMessages = (s) => s.sent.filter(({ id, text }) => id === "OV" && /fan out/i.test(text));
 
+for (const held of ["idea-11", "art-slice"]) {
+  test(`a question scoped to ${held} leaves other work eligible for a capacity nudge`, async () => {
+    const s = capacitySetup();
+    if (held === "art-slice") s.tasks([{ id: held, status: "blocked" }], "art");
+    s.cards([card("idea-11", "art", "Draw map"), card("idea-12", "bug", "Fix picker"), card("idea-13", "art", "Paint icons")]);
+    s.log("art", "needs-you", `Approve ${held}?`);
+    await s.tick();
+    await s.tick(IDLE_KICK_MIN);
+    assert.equal(capacityMessages(s).length, 1);
+    assert.match(capacityMessages(s)[0].text, held === "idea-11" ? /art: idea-13 Paint icons/ : /art: idea-11 Draw map/);
+  });
+}
+
 test("two standing idle lanes prompt their Overlord with each lane and top item", async () => {
   const s = capacitySetup();
   await s.tick();
@@ -256,7 +269,8 @@ for (const [reason, change, overrides] of [
   ["Overlord becoming busy before dispatch", () => {}, { freshAgent: async (id) => id === "OV" ? { ...agent("OV", "lead", "vibesquad"), status: "running" } : null }],
   ["busy feature lead", (s) => { s.agents[2].status = "running"; }],
   ["running worker", (s) => { s.agents.push({ ...agent("W", "worker", "art"), status: "running" }); }],
-  ["owner-held lane", (s) => s.log("art", "needs-you", "Approve idea-11?")],
+  ["lane-wide owner question", (s) => s.log("art", "needs-you", "Can we proceed?")],
+  ["owner-held card with no other lane work", (s) => s.log("art", "needs-you", "Approve idea-11?")],
   ["blocked card", (s) => s.log("art", "blocker", "idea-11 waits for assets")],
   ["blocked task with no other lane work", (s) => {
     s.cards([card("idea-12", "bug", "Fix picker")]);
