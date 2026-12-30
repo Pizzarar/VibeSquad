@@ -190,12 +190,12 @@ function stageRoot(name, { soData = "clean-so", apkEntries = [{ name: "lib/arm64
   return { root, sdk, apkPath };
 }
 
-function captureLogs(fn) {
+async function captureLogs(fn) {
   const logs = [];
   const orig = console.log;
   console.log = (...a) => logs.push(a.join(" "));
   try {
-    return { result: fn(), logs };
+    return { result: await fn(), logs };
   } catch (err) {
     err._capturedLogs = logs;
     throw err;
@@ -510,7 +510,7 @@ describe("scanAndroidHostPaths", () => {
 });
 
 describe("buildAndroidApk remap wiring + fail-closed gate", () => {
-  test("passes CARGO_ENCODED_RUSTFLAGS only to tauri android build, preserves target rustflags, never logs username or flags", () => {
+  test("passes CARGO_ENCODED_RUSTFLAGS only to tauri android build, preserves target rustflags, never logs username or flags", async () => {
     const root = join(work, "e2e-clean");
     const sdk = join(root, "sdk");
     mkdirSync(join(sdk, "build-tools", "1.0.0"), { recursive: true });
@@ -526,7 +526,7 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
         );
       }
     };
-    const { logs } = captureLogs(() =>
+    const { logs } = await captureLogs(() =>
       buildAndroidApk({
         rootDir: root,
         home: POSIX_HOME,
@@ -568,7 +568,7 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
     assert.equal(existsSync(join(root, "dist-desktop", "VibeSquad.apk")), true);
   });
 
-  test("a leaking .so throws BEFORE signing and BEFORE staging (release, --unsigned, --sideload, --debug)", () => {
+  test("a leaking .so throws BEFORE signing and BEFORE staging (release, --unsigned, --sideload, --debug)", async () => {
     const leak = Buffer.from("/home/faketestuser/.cargo/registry/src/tokio-1.0/src/lib.rs\0");
     // Ensure the deflated APK zip bytes themselves do NOT contain the plaintext string; only the inflated .so does.
     const deflated = deflateRawSync(leak.toString("utf8").repeat(10));
@@ -588,7 +588,7 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
       const calls = [];
       let caught = null;
       try {
-        captureLogs(() =>
+        await captureLogs(() =>
           buildAndroidApk({
             rootDir: root,
             home: POSIX_HOME,
@@ -611,14 +611,14 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
     }
   });
 
-  test("a built .so missing libandroid.so or liblog.so fails closed before signing/staging", () => {
+  test("a built .so missing libandroid.so or liblog.so fails closed before signing/staging", async () => {
     const badSo = makeElf64So(["libc.so"]);
     const { root, sdk } = stageRoot("e2e-needed-missing", {
       soData: badSo,
       apkEntries: [{ name: "lib/arm64-v8a/libvibesquad_desktop_lib.so", data: badSo, method: 8 }],
     });
     const calls = [];
-    assert.throws(
+    await assert.rejects(
       () => buildAndroidApk({
         rootDir: root,
         home: POSIX_HOME,
@@ -632,7 +632,7 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
     assert.equal(existsSync(join(root, "dist-desktop", "VibeSquad.apk")), false);
   });
 
-  test("preview mode passes CARGO_ENCODED_RUSTFLAGS per ABI with cargo-mobile2 link args, scans debug APK, and never logs flags", () => {
+  test("preview mode passes CARGO_ENCODED_RUSTFLAGS per ABI with cargo-mobile2 link args, scans debug APK, and never logs flags", async () => {
     const { root } = stageRoot("e2e-preview", { soData: null });
     const scratchRoot = join(work, "scratch");
     const outDir = join(scratchRoot, "proj", "unit", "out");
@@ -649,7 +649,7 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
         );
       }
     };
-    const { logs } = captureLogs(() =>
+    const { logs } = await captureLogs(() =>
       buildAndroidApk({
         rootDir: root,
         home: POSIX_HOME,
@@ -673,7 +673,7 @@ describe("buildAndroidApk remap wiring + fail-closed gate", () => {
 
   test("build-android.mjs source guard: scan before signing/staging and before preview copy, never logs remap.flags", () => {
     const src = readFileSync(join(import.meta.dirname, "..", "server", "build-android.mjs"), "utf8");
-    const body = src.slice(src.indexOf("export function buildAndroidApk("));
+    const body = src.slice(src.indexOf("export async function buildAndroidApk("));
     const previewBody = body.slice(body.indexOf('if (plan.mode === "preview")'), body.indexOf("// Step 4:"));
     const previewScanAt = previewBody.indexOf("scanAndroidHostPaths({");
     assert.ok(previewScanAt > 0 && previewScanAt < previewBody.indexOf("copyFileSync(built, dest)"), "preview scan must run before copyFileSync");
@@ -701,7 +701,7 @@ describe("withNoGradleDaemon (idea-3766)", () => {
     assert.equal("gradle_opts" in win, false);
   });
 
-  test("Windows preview symlink fallback passes --no-daemon and GRADLE_OPTS=-Dorg.gradle.daemon=false", () => {
+  test("Windows preview symlink fallback passes --no-daemon and GRADLE_OPTS=-Dorg.gradle.daemon=false", async () => {
     const { root } = stageRoot("gradle-fallback-preview", { soData: null });
     const scratchRoot = join(work, "scratch-gd");
     const outDir = join(scratchRoot, "proj", "unit", "out");
@@ -717,7 +717,7 @@ describe("withNoGradleDaemon (idea-3766)", () => {
         );
       }
     };
-    captureLogs(() =>
+    await captureLogs(() =>
       buildAndroidApk({ rootDir: root, home: WIN_HOME, platform: "win32", env: { PATH: "p" }, exec, preview: true, target: "x86_64", outDir, scratchRoot }),
     );
     const gradleCall = calls.find((c) => c.cmd === "cmd.exe" && c.args.some((a) => String(a).includes("gradlew.bat")));

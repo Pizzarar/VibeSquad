@@ -1,12 +1,13 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir, tmpdir } from "node:os";
+import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 as win32Path } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { inflateRawSync } from "node:zlib";
 import { findBuiltApk } from "./android-apk-paths.mjs";
+import { killTree, posixKillTree } from "./proc-tree.mjs";
 import { hostPathHits, hostPathPrefixes, rustRemapChildEnv } from "./rust-path-remap.mjs";
 import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 import { resolveSecret } from "./secrets.mjs";
@@ -1108,6 +1109,8 @@ const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const BUILD_PATH_SEP = String.raw`(?:\\+|\\?\/)`;
 const BUILD_PATH_VERBATIM = String.raw`(?:(?:\\+|\\?\/){2}\?(?:\\+|\\?\/))?`;
 const BUILD_PATH_END = String.raw`(?=$|[\s"'\`\\\/\x1f=,;:\)\]\}>])`;
+// Windows may generate either a truncated or a hashed DOS name. Mask the short-name forms under the home parent.
+const SHORT_HOME_COMPONENT = String.raw`[a-z0-9!#$%&'()@^_{}-]{1,6}~[1-9][0-9]{0,5}(?:\.[a-z0-9]{1,3})?`;
 
 /**
  * Redacts build-host home and remap source paths from child stdout/stderr/error text so failures (such as tauri-cli
@@ -1127,21 +1130,28 @@ export function redactBuildOutput(text, prefixes = []) {
     const key = raw.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    entries.push({ from: raw.replace(/[\\/]+$/, ""), to: String(p?.to ?? "<host-path>") });
+    entries.push({ from: raw.replace(/[\\/]+$/, ""), to: String(p?.to ?? "<host-path>"), role: p?.role });
   }
   if (!entries.length) return str;
   entries.sort((a, b) => b.from.length - a.from.length);
   const active = [];
-  for (const { from, to } of entries) {
+  const shortHomes = [];
+  for (const { from, to, role } of entries) {
     const segs = from.split(/[\\/]+/).filter(Boolean).map(escapeRegex);
     if (!segs.length) continue;
     const isDrive = /^[A-Za-z]:$/.test(segs[0]);
     if (isDrive && segs.length < 2) continue; // never redact a bare drive letter
+    const driveStart = `(?<![A-Za-z0-9])${BUILD_PATH_VERBATIM}${segs[0]}${BUILD_PATH_SEP}`;
     const pattern = isDrive
-      ? `(?<![A-Za-z0-9])${BUILD_PATH_VERBATIM}${segs[0]}${BUILD_PATH_SEP}${segs.slice(1).join(BUILD_PATH_SEP)}${BUILD_PATH_END}`
+      ? `${driveStart}${segs.slice(1).join(BUILD_PATH_SEP)}${BUILD_PATH_END}`
       : `${BUILD_PATH_SEP}${segs.join(BUILD_PATH_SEP)}${BUILD_PATH_END}`;
     active.push({ pattern, to });
+    if (isDrive && role === "home" && segs.length > 2) {
+      const parent = segs.slice(1, -1).join(BUILD_PATH_SEP);
+      shortHomes.push({ pattern: `${driveStart}${parent}${BUILD_PATH_SEP}${SHORT_HOME_COMPONENT}${BUILD_PATH_END}`, to });
+    }
   }
+  active.push(...shortHomes);
   if (!active.length) return str;
   const re = new RegExp(active.map((e) => `(${e.pattern})`).join("|"), "gi");
   return str.replace(re, (...args) => {
@@ -1156,18 +1166,18 @@ const defaultStdoutWrite = (chunk) => process.stdout.write(chunk);
 const defaultStderrWrite = (chunk) => process.stderr.write(chunk);
 
 function redactBuildError(err, prefixes) {
-  if (!err || typeof err !== "object") return err;
+  if (!err || typeof err !== "object") return new Error(redactBuildOutput(err, prefixes));
   const out = new Error(redactBuildOutput(err.message ?? String(err), prefixes));
-  out.name = err.name || "Error";
+  out.name = redactBuildOutput(err.name || "Error", prefixes);
   if (err.code !== undefined) out.code = err.code;
   if (err.errno !== undefined) out.errno = err.errno;
-  if (err.syscall !== undefined) out.syscall = err.syscall;
+  if (err.syscall !== undefined) out.syscall = redactBuildOutput(err.syscall, prefixes);
   if (err.path !== undefined) out.path = typeof err.path === "string" ? redactBuildOutput(err.path, prefixes) : err.path;
   if (err.status !== undefined) out.status = err.status;
   if (err.signal !== undefined) out.signal = err.signal;
   if (err.pid !== undefined) out.pid = err.pid;
-  if (err.stdout !== undefined && err.stdout !== null) out.stdout = redactBuildOutput(err.stdout, prefixes);
-  if (err.stderr !== undefined && err.stderr !== null) out.stderr = redactBuildOutput(err.stderr, prefixes);
+  if (err.stdout !== undefined) out.stdout = err.stdout === null ? null : redactBuildOutput(err.stdout, prefixes);
+  if (err.stderr !== undefined) out.stderr = err.stderr === null ? null : redactBuildOutput(err.stderr, prefixes);
   if (Array.isArray(err.output)) {
     out.output = err.output.map((chunk) => (chunk === null || chunk === undefined ? chunk : redactBuildOutput(chunk, prefixes)));
   }
@@ -1262,111 +1272,103 @@ export function runRedactedCommand(cmd, args, {
   ...spawnOpts
 } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(cmd, args, { ...spawnOpts, stdio: ["inherit", "pipe", "pipe"] });
-    const outRedactor = createLineRedactor(redactPrefixes, stdoutWrite);
-    const errRedactor = createLineRedactor(redactPrefixes, stderrWrite);
-    let settled = false;
-    let spawnErr = null;
-    const finish = (status, signal) => {
-      if (settled) return;
-      settled = true;
-      outRedactor.flush();
-      errRedactor.flush();
-      if (spawnErr || status !== 0 || signal) {
-        rejectPromise(makeExecError(cmd, args, { status, signal, pid: child.pid ?? 0, error: spawnErr }, redactPrefixes));
+    const win = process.platform === "win32";
+    const stdio = Array.isArray(spawnOpts.stdio) ? [...spawnOpts.stdio] : [spawnOpts.stdio ?? "inherit"];
+    // Keep stdin and any extra descriptors. The log streams must pass through the redactor.
+    for (const fd of [1, 2]) {
+      stdio[fd] = (stdio[fd] ?? spawnOpts.stdio) === "overlapped" ? "overlapped" : "pipe";
+    }
+    let child;
+    try {
+      // By default the command stays in the caller's group so deploy can also kill the whole build.
+      child = spawn(cmd, args, { ...spawnOpts, stdio });
+    } catch (err) {
+      rejectPromise(redactBuildError(err, redactPrefixes));
+      return;
+    }
+
+    let spawnErr;
+    let outputErr;
+    let terminationSignal;
+    let stopped = false;
+    const stopTree = () => {
+      if (stopped || !child.pid) return;
+      stopped = true;
+      if (!win && spawnOpts.detached) {
+        // The group still identifies descendants if its leader has already exited.
+        try { process.kill(-child.pid, "SIGKILL"); } catch {}
+      } else if (child.exitCode === null && child.signalCode === null) {
+        if (win) killTree(child.pid, { sync: true });
+        else posixKillTree(child.pid, { signal: "SIGKILL" });
+      }
+    };
+    const signals = win ? ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+    const onSignal = (signal) => {
+      terminationSignal ??= signal;
+      stopTree();
+    };
+    for (const signal of signals) process.on(signal, onSignal);
+    process.once("exit", stopTree);
+
+    const onOutputError = (err) => {
+      if (!outputErr) {
+        outputErr = redactBuildError(err, redactPrefixes);
+        stopTree();
+      }
+    };
+    const protectOutput = (fn) => (value) => {
+      if (outputErr) return;
+      try {
+        fn(value);
+      } catch (err) {
+        onOutputError(err);
+      }
+    };
+    const pipeOutput = (stream, write) => {
+      const redactor = createLineRedactor(redactPrefixes, write);
+      const flush = protectOutput(redactor.flush);
+      stream.on("data", protectOutput(redactor.push));
+      stream.on("end", flush);
+      stream.on("error", onOutputError);
+      return flush;
+    };
+    const flushOut = pipeOutput(child.stdout, stdoutWrite);
+    const flushErr = pipeOutput(child.stderr, stderrWrite);
+    child.on("error", (err) => {
+      spawnErr = err;
+      stopTree();
+    });
+    child.on("exit", (_code, signal) => {
+      if (signal) stopTree();
+    });
+    child.on("close", (status, signal) => {
+      flushOut();
+      flushErr();
+      for (const name of signals) process.off(name, onSignal);
+      process.off("exit", stopTree);
+      signal = terminationSignal ?? signal;
+      if (outputErr) {
+        rejectPromise(outputErr);
+      } else if (spawnErr || status !== 0 || signal) {
+        const err = makeExecError(cmd, args, {
+          status: child.pid ? status : null,
+          signal,
+          pid: child.pid ?? 0,
+          error: spawnErr,
+        }, redactPrefixes);
+        rejectPromise(redactBuildError(err, redactPrefixes));
       } else {
         resolvePromise(null);
       }
-    };
-    child.stdout?.on("data", (chunk) => outRedactor.push(chunk));
-    child.stderr?.on("data", (chunk) => errRedactor.push(chunk));
-    child.stdout?.on("end", () => outRedactor.flush());
-    child.stderr?.on("end", () => errRedactor.flush());
-    child.on("error", (err) => {
-      spawnErr = err;
-      if (!child.pid) finish(null, null);
     });
-    child.on("close", (code, signal) => finish(code, signal));
   });
-}
-
-function replayRedactedStreamFile(streamPath, stdoutWrite, stderrWrite) {
-  if (!existsSync(streamPath)) return;
-  const fd = openSync(streamPath, "r");
-  const decoder = new StringDecoder("utf8");
-  const buf = Buffer.allocUnsafe(64 * 1024);
-  let pending = "";
-  const emitRecord = (line) => {
-    if (!line) return;
-    const rec = JSON.parse(line);
-    if (rec.s === "err") stderrWrite(rec.d);
-    else stdoutWrite(rec.d);
-  };
-  try {
-    while (true) {
-      const n = readSync(fd, buf, 0, buf.length, null);
-      if (n === 0) break;
-      pending += decoder.write(buf.subarray(0, n));
-      let nl;
-      while ((nl = pending.indexOf("\n")) !== -1) {
-        emitRecord(pending.slice(0, nl));
-        pending = pending.slice(nl + 1);
-      }
-    }
-    pending += decoder.end();
-    if (pending.trim()) emitRecord(pending);
-  } finally {
-    closeSync(fd);
-  }
-}
-
-/**
- * Synchronous bridge for `buildAndroidApk` (kept sync to preserve its exported contract across callers/tests).
- * Runs `runRedactedCommand` in a Node helper process that inherits stdio directly when `stdoutWrite`/`stderrWrite`
- * are defaults (live interleaved output, zero `maxBuffer` cap, unchanged child `env`, Win32-safe without extra fds).
- */
-export function runRedactedCommandSync(cmd, args, {
-  redactPrefixes = [],
-  stdoutWrite = defaultStdoutWrite,
-  stderrWrite = defaultStderrWrite,
-  cwd,
-  env,
-  ...spawnOpts
-} = {}) {
-  const inherit = stdoutWrite === defaultStdoutWrite && stderrWrite === defaultStderrWrite;
-  const tmpDir = mkdtempSync(join(tmpdir(), "vs-redact-"));
-  const cfgPath = join(tmpDir, "cfg.json");
-  const metaPath = join(tmpDir, "meta.json");
-  const streamPath = inherit ? null : join(tmpDir, "stream.jsonl");
-  writeFileSync(cfgPath, JSON.stringify({ cmd, args, cwd, redactPrefixes, metaPath, streamPath }), "utf8");
-  try {
-    const res = spawnSync(
-      process.execPath,
-      [import.meta.filename, "--__vs-redact-exec", cfgPath],
-      { ...spawnOpts, cwd, env, stdio: ["inherit", "inherit", "inherit"] },
-    );
-    if (streamPath) replayRedactedStreamFile(streamPath, stdoutWrite, stderrWrite);
-    if (existsSync(metaPath)) {
-      const meta = JSON.parse(readFileSync(metaPath, "utf8"));
-      if (meta.error || meta.status !== 0 || meta.signal) {
-        throw makeExecError(cmd, args, meta, redactPrefixes);
-      }
-      return null;
-    }
-    if (res.error || res.status !== 0 || res.signal) {
-      throw makeExecError(cmd, args, { status: res.status, signal: res.signal, pid: res.pid ?? 0, error: res.error }, redactPrefixes);
-    }
-    return null;
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
-  }
 }
 
 /**
  * Builds the Android APK: remote frontend → `tauri android init` (if needed) → deep-link intent-filter
  * → `tauri android build --apk` → host-path scan → sign (if unsigned) → copy to `dist-desktop/VibeSquad.apk`.
  */
-export function buildAndroidApk({
+export async function buildAndroidApk({
   rootDir = resolve(import.meta.dirname, ".."),
   env = process.env,
   exec = execFileSync,
@@ -1383,6 +1385,7 @@ export function buildAndroidApk({
   debugKeystorePath = DEBUG_KEYSTORE_PATH,
   stdoutWrite = defaultStdoutWrite,
   stderrWrite = defaultStderrWrite,
+  spawnOpts = {},
 } = {}) {
   // --debug is an alias of --sideload: a compact (stripped arm64) release build signed with the Android debug keystore.
   sideload = sideload || debug;
@@ -1404,13 +1407,13 @@ export function buildAndroidApk({
     ? [...remapPrefixes, ...extraHomes.flatMap((h) => hostPathPrefixes({ env: {}, home: h, repoRoots: [], platform }))]
     : remapPrefixes;
   const remapRoles = [...new Set(remapPrefixes.map((p) => p.role))].join(", ");
-  const run = (cmd, args, opts = {}) => {
-    const callOpts = { cwd: rootDir, env: androidEnv, ...opts };
+  const run = async (cmd, args, opts = {}) => {
+    const callOpts = { cwd: rootDir, env: androidEnv, ...spawnOpts, ...opts };
     if (exec === execFileSync) {
-      return runRedactedCommandSync(cmd, args, { ...callOpts, redactPrefixes, stdoutWrite, stderrWrite });
+      return runRedactedCommand(cmd, args, { ...callOpts, redactPrefixes, stdoutWrite, stderrWrite });
     }
     try {
-      return exec(cmd, args, { ...callOpts, stdio: "inherit" });
+      return await exec(cmd, args, { ...callOpts, stdio: "inherit" });
     } catch (err) {
       const redacted = redactBuildError(err, redactPrefixes);
       if (redacted.stderr) stderrWrite(redacted.stderr);
@@ -1421,13 +1424,13 @@ export function buildAndroidApk({
 
   // Step 1: lean remote frontend bundle (VITE_VS_REMOTE=1).
   console.log("[build:android] 1/6 Building remote frontend (npm run build:remote)...");
-  run(process.platform === "win32" ? "cmd.exe" : "npm", process.platform === "win32" ? ["/d", "/s", "/c", "npm.cmd run build:remote"] : ["run", "build:remote"]);
+  await run(process.platform === "win32" ? "cmd.exe" : "npm", process.platform === "win32" ? ["/d", "/s", "/c", "npm.cmd run build:remote"] : ["run", "build:remote"]);
 
   // Step 2: initialize the Android project if it doesn't exist yet.
   const genAndroidDir = join(rootDir, "src-tauri", "gen", "android");
   if (!existsSync(genAndroidDir)) {
     console.log("[build:android] 2/6 Initializing Android project (tauri android init)...");
-    runNode([tauriCliJs, "android", "init", "--ci", "--config", "src-tauri/tauri.android.conf.json"]);
+    await runNode([tauriCliJs, "android", "init", "--ci", "--config", "src-tauri/tauri.android.conf.json"]);
   } else {
     console.log("[build:android] 2/6 Android project already initialized.");
   }
@@ -1453,21 +1456,21 @@ export function buildAndroidApk({
     mkdirSync(plan.outDir, { recursive: true });
     const apkRoot = join(genAndroidDir, "app", "build", "outputs", "apk");
     const apks = [];
-    plan.steps.forEach((step, i) => {
+    for (const [i, step] of plan.steps.entries()) {
       console.log(`[build:android] preview ${i + 1}/${plan.steps.length} Building debug APK (${step.abi})...`);
       for (const f of existsSync(apkRoot) ? readdirSync(apkRoot) : []) rmSync(join(apkRoot, f, "debug"), { recursive: true, force: true });
       const remap = androidRustRemapChildEnv(gradleEnv, remapPrefixes, { targetTriple: ANDROID_TARGETS[step.abi], platform });
       console.log(`[build:android] remapping ${remapPrefixes.length} host path prefixes (${remapRoles}) via ${remap.via}`);
       try {
-        runNode([...step.args, ...remap.cargoArgs], { env: remap.env });
+        await runNode([...step.args, ...remap.cargoArgs], { env: remap.env });
       } catch (err) {
         const fb = previewFallback(step.abi, rootDir, { env: androidEnv, platform });
         const builtSo = builtSoCandidates(rootDir, ANDROID_TARGETS[step.abi], androidEnv, { profile: "debug", platform }).find((p) => existsSync(p));
-        if (platform !== "win32" || !builtSo) throw err;
+        if (err?.signal || err?.code === "ABORT_ERR" || platform !== "win32" || !builtSo) throw err;
         console.log(`[build:android] Windows symlink fallback: copying libvibesquad_desktop_lib.so into jniLibs and running Gradle (debug, ${step.abi})...`);
         mkdirSync(fb.jniDir, { recursive: true });
         copyFileSync(builtSo, join(fb.jniDir, "libvibesquad_desktop_lib.so"));
-        run("cmd.exe", ["/d", "/s", "/c", `.\\gradlew.bat --no-daemon ${fb.task}`], { cwd: genAndroidDir, env: gradleEnv });
+        await run("cmd.exe", ["/d", "/s", "/c", `.\\gradlew.bat --no-daemon ${fb.task}`], { cwd: genAndroidDir, env: gradleEnv });
       }
       const built = findDebugApk(rootDir);
       if (!built) throw new Error(`No built debug APK found under ${apkRoot} for ${step.abi}`);
@@ -1478,7 +1481,7 @@ export function buildAndroidApk({
       assertPreviewOutDir(plan.outDir, { scratchRoot });
       copyFileSync(built, dest);
       apks.push(dest);
-    });
+    }
     console.log(`[build:android] Preview APK(s): ${apks.join(", ")}`);
     return { apkPaths: apks, outDir: plan.outDir, preview: true };
   }
@@ -1491,16 +1494,16 @@ export function buildAndroidApk({
   const remap = androidRustRemapChildEnv(gradleEnv, remapPrefixes, { targetTriple, platform });
   console.log(`[build:android] remapping ${remapPrefixes.length} host path prefixes (${remapRoles}) via ${remap.via}`);
   try {
-    runNode([...plan.steps[0].args, ...remap.cargoArgs], { env: remap.env });
+    await runNode([...plan.steps[0].args, ...remap.cargoArgs], { env: remap.env });
   } catch (err) {
     const builtSo = builtSoCandidates(rootDir, targetTriple, androidEnv, { platform }).find((p) => existsSync(p));
-    if (platform !== "win32" || !builtSo) throw err;
+    if (err?.signal || err?.code === "ABORT_ERR" || platform !== "win32" || !builtSo) throw err;
     console.log(`[build:android] Windows symlink fallback: copying libvibesquad_desktop_lib.so into jniLibs/arm64-v8a and running Gradle (release)...`);
     const jniDir = join(genAndroidDir, "app", "src", "main", "jniLibs", "arm64-v8a");
     mkdirSync(jniDir, { recursive: true });
     copyFileSync(builtSo, join(jniDir, "libvibesquad_desktop_lib.so"));
     const task = "assembleArm64Release -x rustBuildArm64Release";
-    run("cmd.exe", ["/d", "/s", "/c", `.\\gradlew.bat --no-daemon ${task}`], { cwd: genAndroidDir, env: gradleEnv });
+    await run("cmd.exe", ["/d", "/s", "/c", `.\\gradlew.bat --no-daemon ${task}`], { cwd: genAndroidDir, env: gradleEnv });
   }
 
   // Step 5: locate the built APK (prefer universal, then aarch64) and fail closed on any host path leak before signing/staging.
@@ -1557,49 +1560,24 @@ export function buildAndroidApk({
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename);
 if (isMain) {
-  if (process.argv[2] === "--__vs-redact-exec" && process.argv[3]) {
-    const cfgPath = process.argv[3];
-    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
-    try { unlinkSync(cfgPath); } catch {}
-    const streamFd = cfg.streamPath ? openSync(cfg.streamPath, "a") : null;
-    const writeCaptured = (s) => (chunk) => {
-      writeSync(streamFd, JSON.stringify({ s, d: chunk }) + "\n");
-    };
-    const stdoutWrite = streamFd !== null ? writeCaptured("out") : defaultStdoutWrite;
-    const stderrWrite = streamFd !== null ? writeCaptured("err") : defaultStderrWrite;
-    runRedactedCommand(cfg.cmd, cfg.args, { cwd: cfg.cwd, redactPrefixes: cfg.redactPrefixes, stdoutWrite, stderrWrite })
-      .then(
-        () => ({ pid: 0, status: 0, signal: null, error: null }),
-        (err) => ({
-          pid: err.pid ?? 0,
-          status: err.status ?? null,
-          signal: err.signal ?? null,
-          error: err.code !== undefined
-            ? { message: err.message, code: err.code, errno: err.errno, syscall: err.syscall, path: err.path }
-            : null,
-        }),
-      )
-      .then((meta) => {
-        if (streamFd !== null) closeSync(streamFd);
-        writeFileSync(cfg.metaPath, JSON.stringify(meta), "utf8");
-      })
-      .catch((err) => {
-        if (streamFd !== null) { try { closeSync(streamFd); } catch {} }
-        console.error(err?.message ?? String(err));
-        process.exit(1);
-      });
-  } else {
-    const scanOnly = parseScanOnlyArgs(process.argv.slice(2));
+  let scanOnly;
+  try {
+    scanOnly = parseScanOnlyArgs(process.argv.slice(2));
     if (scanOnly) {
-      try {
-        scanArtifactFile(scanOnly.scanOnly, { home: scanOnly.home, platform: scanOnly.platform });
-      } catch (err) {
-        console.error(err.message);
-        process.exit(1);
-      }
+      scanArtifactFile(scanOnly.scanOnly, { home: scanOnly.home, platform: scanOnly.platform });
     } else {
       const o = parseBuildArgs(process.argv.slice(2));
-      buildAndroidApk({ pinFirst: o.pinFirst, sideload: o.sideload, unsigned: o.unsigned, preview: o.preview, target: o.target, outDir: o.out });
+      await buildAndroidApk({ pinFirst: o.pinFirst, sideload: o.sideload, unsigned: o.unsigned, preview: o.preview, target: o.target, outDir: o.out });
     }
+  } catch (err) {
+    const home = homedir();
+    const prefixes = hostPathPrefixes({ env: process.env, home, repoRoots: [resolve(import.meta.dirname, "..")] });
+    for (const extraHome of [process.env.USERPROFILE, process.env.HOME]) {
+      if (extraHome && extraHome !== home) prefixes.push(...hostPathPrefixes({ home: extraHome }));
+    }
+    if (scanOnly?.home) prefixes.push(...hostPathPrefixes({ home: scanOnly.home, platform: scanOnly.platform }));
+    console.error(redactBuildOutput(err?.message ?? String(err), prefixes));
+    const signalNumber = osConstants.signals[err?.signal];
+    process.exitCode = signalNumber ? 128 + signalNumber : 1;
   }
 }

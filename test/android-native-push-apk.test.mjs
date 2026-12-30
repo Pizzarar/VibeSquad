@@ -85,7 +85,7 @@ describe("build-android.mjs manifest and Kotlin patching (U3)", () => {
 
   test("buildAndroidApk calls push manifest and Kotlin patchers next to deep-link/trust anchors", () => {
     const src = read("server/build-android.mjs");
-    const body = src.slice(src.indexOf("export function buildAndroidApk("));
+    const body = src.slice(src.indexOf("export async function buildAndroidApk("));
     const anchorAt = body.indexOf("ensureAndroidDeepLinkIntentFilter(manifest);");
     assert.ok(anchorAt > 0);
     assert.ok(body.indexOf("ensureAndroidNotificationPermission(manifest);") > anchorAt);
