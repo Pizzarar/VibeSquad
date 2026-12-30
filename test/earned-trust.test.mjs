@@ -6,6 +6,7 @@ import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { readEarnedTrust } from "../server/earned-trust.mjs";
 import { getUsageExport, usageToMarkdown } from "../server/providers-catalog.mjs";
 import { clearAllConfigWarnings, getConfigWarnings } from "../server/user-settings.mjs";
+import { evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
 import { at, earnedTrustFixture as fixture, jsonl } from "./helpers/earned-trust.mjs";
 
 test("v1 replay, live/archive dedupe, 9→10→11 and Usage JSON share the original trigger", async t => {
@@ -374,6 +375,31 @@ test("identical repeated PASS counts once, distinct verdicts fail closed", async
   assert.deepEqual(s.records.map(r => r.verdict), ["PASS", null, "FAIL"]);
   assert.deepEqual(s.records.map(r => r.clean), [true, false, false]);
   assert.equal(s.groups[0].streak, 0);
+});
+
+test("repeated verdict lines use the gate's decision on the original reply", async t => {
+  const f = fixture(t);
+  const tip = f.normal.tip;
+  const pass = "VERDICT: PASS 0/0/0 " + tip;
+  const pending = "CONTINUE: check the remaining cases";
+  const repeats = [pass, pass, pass].join("\n");
+  const unfinished = [pending, repeats, pending].join("\n");
+  for (const [i, reply, code] of [[1, repeats, GATE_EXIT.pass], [2, unfinished, GATE_EXIT.noVerdict]]) {
+    assert.equal(evaluateVerdictGate({ agent: { profile: "Review" }, lastMessage: reply, tip }).code, code);
+    f.unit(i, { reply });
+  }
+  const { records } = await f.read();
+  assert.deepEqual(records.map(r => r.verdict), ["PASS", null]);
+  assert.deepEqual(records.map(r => r.clean), [true, false]);
+});
+
+test("a malformed review base invalidates a tip-only verdict", async t => {
+  const f = fixture(t);
+  f.unit(1);
+  f.unit(2, { labels: { "vs.review-base": "malformed-base" } });
+  const { records } = await f.read();
+  assert.deepEqual(records.map(r => r.verdict), ["PASS", null]);
+  assert.ok(records[1].excludedReasons.includes("stale-verdict"));
 });
 
 test("one branch across lanes, UX and plan reviews cannot take the first code attempt", async t => {
