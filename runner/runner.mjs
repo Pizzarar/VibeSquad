@@ -3615,9 +3615,10 @@ export class Runner {
     const isLead = String(f.meta?.role ?? f.meta?.labels?.role ?? f.created?.meta?.role ?? '').trim().toLowerCase() === 'lead';
     // idea-3109 r16 H2: a Lead goes to gemini-4-hydrogen-* only on an owner config change (ownerPin: admin caller, not the
     // server's profile-enforce), which records the pin; an agent (the Lead itself, its Buddy) is refused.
+    let leadPin;
     if (model !== undefined && isLeadHydrogen(model) && isLead) {
       if (!ownerPin) throw Object.assign(new Error(`a Lead runs ${model} only on an owner pin (the default Lead chain is Opus -> Sol -> Neon)`), { status: 403 });
-      this.store.append(id, 'meta', { patch: { labels: { [LEAD_PIN_LABEL]: String(model).split('/').pop() } }, source });
+      leadPin = String(model).split('/').pop();
     }
     const provider = f.created.provider;
     const e = this.live.get(id);
@@ -3674,6 +3675,7 @@ export class Runner {
         this.store.append(id, 'meta', { patch: { labels: { [LEAD_MODEL_PICK_LABEL]: pick } }, source });
       }
     }
+    if (leadPin !== undefined) patch.labels = { ...patch.labels, [LEAD_PIN_LABEL]: leadPin };
     this.store.append(id, 'meta', { patch, source });
     if (handle) {
       if (patch.thinkingOptionId !== undefined) e.effortPatchRevision = (e.effortPatchRevision ?? 0) + 1;

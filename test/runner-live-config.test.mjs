@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { Runner, configPatch } from '../runner/runner.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { createAcpAdapter } from '../runner/adapters/acp.mjs';
+import { LEAD_PIN_LABEL } from '../server/lead-model-guard.mjs';
 
 const dirs = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -543,6 +544,30 @@ test('idea-3109 r16 H2: a Lead config change to Hydrogen is refused without an o
   assert.equal(runner.status(id).model, 'gemini-4-hydrogen-medium');
   assert.ok(spawnImpl.state.procs.length >= 2);
   assert.deepEqual(setModels(spawnImpl.state.procs.at(-1)), ['gemini-4-hydrogen-medium']);
+});
+
+test('idea-3126: a Lead owner pin is recorded with the model only after config validation succeeds', async () => {
+  const { runner } = leadRunner();
+  const id = runner.create({ provider: 'antigravity-cli', model: 'gemini-4-neon', cwd: '.', prompt: 'hi', meta: LEAD_META() });
+  for (let i = 0; i < 8; i++) await tick();
+  const model = 'gemini-4-hydrogen-medium';
+  const ownerConfig = { source: 'ui-picker', ownerPin: true };
+  const before = runner.timeline(id).filter((event) => event.type === 'meta');
+
+  assert.throws(() => runner.setConfig(id, { ...ownerConfig, model, modeId: 'plan' }), /mode "plan" is not offered/);
+  assert.equal(runner.status(id).meta.labels[LEAD_PIN_LABEL], undefined);
+  assert.deepEqual(runner.timeline(id).filter((event) => event.type === 'meta'), before);
+
+  runner.setConfig(id, { ...ownerConfig, model });
+  assert.deepEqual(runner.status(id).meta.labels, LEAD_META({ [LEAD_PIN_LABEL]: model }).labels);
+  const accepted = runner.timeline(id).filter((event) => event.type === 'meta');
+  assert.equal(accepted.length, before.length + 1);
+  assert.deepEqual(accepted.at(-1).patch, { model, labels: { [LEAD_PIN_LABEL]: model } });
+  assert.equal(accepted.at(-1).source, ownerConfig.source);
+
+  assert.throws(() => runner.setConfig(id, { ...ownerConfig, model: 'gemini-4-hydrogen-low', modeId: 'plan' }), /mode "plan" is not offered/);
+  assert.equal(runner.status(id).meta.labels[LEAD_PIN_LABEL], model);
+  assert.deepEqual(runner.timeline(id).filter((event) => event.type === 'meta'), accepted);
 });
 
 // idea-3109 r16 gap 4b: an admin meta patch (updateMeta) is held to the same rule at write time, not only at the next launch.
