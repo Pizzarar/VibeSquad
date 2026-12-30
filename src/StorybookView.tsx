@@ -19,6 +19,7 @@ import { closeBlueprint, getBlueprintTarget, takeBlueprintReplace } from "./blue
 import { closeDarkroom, getDarkroomTarget, takeDarkroomReplace } from "./darkroomNavigation";
 import { ProjectTabs } from "./ProjectTabs";
 import { StorybookHome } from "./StorybookHome";
+import { StorybookReadBackoff } from "./storybookReadBackoff";
 import { createDefaultVaultUiState, StorybookVault, type VaultStatus, type VaultUiState } from "./StorybookVault";
 import type { TextChanges, TextPreset } from "./StorybookText";
 import { StorybookText, type TextFocus } from "./StorybookText";
@@ -142,9 +143,7 @@ const studioEnabledFor = (projectId: string | null) =>
 /** One shared probe status per project behind the ⋯ menu, the topbar tabs and the phone drawer:
  *  unknown = not fetched yet; present = HEAD 2xx; missing = HEAD 404. Non-2xx / network errors clear the entry so the next read retries. */
 const probe = new Map<string, "unknown" | "present" | "missing">();
-const probeFailed = new Set<string>();
-const probeReprobeAt = new Map<string, number>();
-const PROBE_REPROBE_MS = 5000;
+const probeBackoffs = new Map<string, StorybookReadBackoff>();
 // A probe can resolve after the ⋯ menu / phone drawer first reads it (slow host): notify subscribers so consumers re-render
 // (same subscribe/notify shape as the `target` store above).
 const probeSubs = new Set<() => void>();
@@ -170,15 +169,23 @@ function deferProbe(projectId: string): void {
 export function probeStorybook(projectId: string): boolean {
   if (!teamsSettledNow()) { deferProbe(projectId); return false; }
   if (studioEnabledFor(projectId)) return false;
-  if (!probe.has(projectId)) {
+  const backoff = probeBackoffs.get(projectId);
+  if (!probe.has(projectId) && (!backoff || backoff.retryDue())) {
     probe.set(projectId, "unknown");
-    // An empty probe (204) or a legacy 404 means missing; transient errors let the next read retry.
+    const failed = () => {
+      const retry = probeBackoffs.get(projectId) ?? new StorybookReadBackoff();
+      retry.failed();
+      probeBackoffs.set(projectId, retry);
+      probe.delete(projectId);
+      probeEmit();
+    };
+    // An empty probe (204) or a legacy 404 is a definite answer.
     void fetch(`${api(projectId)}?probe=1`, { method: "HEAD" }).then((r) => {
-      if (r.status === 204 || r.status === 404) { probe.set(projectId, "missing"); probeEmit(); }
-      else if (r.ok) { probe.set(projectId, "present"); probeEmit(); }
-      else { probeFailed.add(projectId); probeReprobeAt.set(projectId, Date.now()); probe.delete(projectId); probeEmit(); }
-      if (probe.has(projectId)) { probeFailed.delete(projectId); probeReprobeAt.delete(projectId); }
-    }).catch(() => { probeFailed.add(projectId); probeReprobeAt.set(projectId, Date.now()); probe.delete(projectId); probeEmit(); });
+      if (!r.ok && r.status !== 204 && r.status !== 404) { failed(); return; }
+      probeBackoffs.delete(projectId);
+      probe.set(projectId, r.status === 204 || r.status === 404 ? "missing" : "present");
+      probeEmit();
+    }, failed);
   }
   return probe.get(projectId) === "missing";
 }
@@ -188,19 +195,9 @@ export function isStorybookMissing(projectId: string): boolean {
   return !studioEnabledFor(projectId) && probe.get(projectId) === "missing";
 }
 
-function reprobeStorybook(projectId: string): void {
-  if (probe.has(projectId) || !probeFailed.has(projectId)) return;
-  const now = Date.now();
-  if (now - (probeReprobeAt.get(projectId) ?? -Infinity) < PROBE_REPROBE_MS) return;
-  probeReprobeAt.set(projectId, now);
-  probeStorybook(projectId);
-}
-
-/** Probe a project if never probed, or re-probe through the 5s throttle if a prior probe failed. Call from effects only. */
+/** Probe a project when its retry window allows. Call from effects only. */
 export function ensureStorybookProbe(projectId: string): void {
-  if (probe.has(projectId)) return;
-  if (probeFailed.has(projectId)) reprobeStorybook(projectId);
-  else probeStorybook(projectId);
+  if (!probe.has(projectId)) probeStorybook(projectId);
 }
 
 /** Subscribe to probe store updates and trigger throttled probes for a list of projects in an effect. */
@@ -218,9 +215,9 @@ export function useStorybookProbes(projectIds: readonly string[], active = true)
 function useStorybookProbe(projectId: string | null): void {
   useEffect(() => {
     if (!projectId) return;
-    probeStorybook(projectId);
-    const onFocus = () => reprobeStorybook(projectId);
-    const onVis = () => { if (document.visibilityState === "visible") reprobeStorybook(projectId); };
+    ensureStorybookProbe(projectId);
+    const onFocus = () => ensureStorybookProbe(projectId);
+    const onVis = () => { if (document.visibilityState === "visible") ensureStorybookProbe(projectId); };
     if (typeof window !== "undefined") window.addEventListener("focus", onFocus);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
     return () => {
@@ -2951,6 +2948,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     const my = ++seq.current;
     const myRefresh = ++refreshSeq.current;
     const myProject = curProjectRef.current;
+    probeBackoffs.delete(myProject);
     const targetRef = selectedRef ?? (marks.authorStale && marks.lastAuthor?.branch ? marks.lastAuthor.branch : null);
     setBusy(true);
     setNotice(null);
@@ -3400,6 +3398,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             </header>
           )}
           <StorybookVault
+            key={projectId}
             projectId={projectId}
             name={name || projectId}
             initialStatus={vaultStatus}
@@ -3498,6 +3497,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     return (
       <div ref={rootRef} className="sb-root" data-testid="storybook-view">
         <StorybookVault
+          key={projectId}
           projectId={projectId}
           name={name || projectId}
           initialStatus={vaultStatus}
