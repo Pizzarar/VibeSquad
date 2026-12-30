@@ -8,6 +8,7 @@ import { join, sep } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { analyzeDirsCreatedBy, dirsCreatedBy, isManagedDir, isVibesquadInternalPath, vibesquadBoundaryRoots, writeGuardRefusal } from "../runner/dir-guard.mjs";
+import { POSIX_SHARED_TEMP_ROOTS, sharedTempRootsOf } from "../runner/git-guard.mjs";
 import { acpGateRefusal, hookRuleRefusal, mktempStateRefusal } from "../runner/rule-gates.mjs";
 import { agyHookDecision } from "../runner/agy-hook.mjs";
 
@@ -63,6 +64,66 @@ test("idea-4340: TMPDIR can be a checkout, but an empty .git does not make it on
   const separate = spawnSync("git", ["init", "--separate-git-dir", join(root, "git-metadata"), gitfileCheckout], { encoding: "utf8" });
   assert.equal(separate.status, 0, separate.stderr);
   assert.equal(isManagedDir(join(gitfileCheckout, "ordinary"), { env: { ...env, TMPDIR: gitfileCheckout } }), true);
+});
+
+test("idea-4135 L1: injected sharedTempRoots excludes checkouts at, under, or enclosing a shared temp root without touching real /tmp", () => {
+  const sharedTmp = join(root, "shared-tmp");
+  mkdirSync(sharedTmp, { recursive: true });
+  const initAt = spawnSync("git", ["init", "-q", sharedTmp], { encoding: "utf8" });
+  assert.equal(initAt.status, 0, initAt.stderr);
+
+  const nestedCheckout = join(sharedTmp, "nested-repo");
+  mkdirSync(nestedCheckout, { recursive: true });
+  const initNested = spawnSync("git", ["init", "-q", nestedCheckout], { encoding: "utf8" });
+  assert.equal(initNested.status, 0, initNested.stderr);
+
+  const enclosingCheckout = join(root, "enclosing-shared");
+  const nestedSharedTmp = join(enclosingCheckout, "tmp");
+  mkdirSync(nestedSharedTmp, { recursive: true });
+  const initEnclosing = spawnSync("git", ["init", "-q", enclosingCheckout], { encoding: "utf8" });
+  assert.equal(initEnclosing.status, 0, initEnclosing.stderr);
+
+  const sharedRoots = [sharedTmp, nestedSharedTmp, "/"];
+  // Even with TMPDIR pointing elsewhere (env.TMPDIR = tmp), the injected shared temp roots block checkout exemption.
+  assert.equal(isManagedDir(join(sharedTmp, "loose", "deep"), { env, sharedTempRoots: sharedRoots }), false);
+  assert.equal(isManagedDir(join(nestedCheckout, "loose"), { env, sharedTempRoots: sharedRoots }), false);
+  assert.equal(isManagedDir(join(nestedSharedTmp, "loose", "deep"), { env, sharedTempRoots: sharedRoots }), false);
+  // Outside the shared temp roots, normal checkouts and TMPDIR/vs-* remain allowed (and "/" in sharedTempRoots is ignored).
+  assert.equal(isManagedDir(join(repo, "new", "deep"), { env, sharedTempRoots: sharedRoots }), true);
+  assert.equal(isManagedDir(join(tmp, "vs-unit", "deep"), { env, sharedTempRoots: sharedRoots }), true);
+
+  if (process.platform !== "win32") {
+    const alias = join(root, "shared-tmp-alias");
+    symlinkSync(sharedTmp, alias, "dir");
+    assert.equal(isManagedDir(join(sharedTmp, "via-alias"), { env, sharedTempRoots: [alias] }), false);
+  }
+});
+
+test("idea-4135 L2: /var/tmp and /dev/shm are shared temp roots reused from git-guard for checkout exemption", () => {
+  const posixRoots = sharedTempRootsOf({ platform: "linux" });
+  assert.deepEqual(posixRoots, [...POSIX_SHARED_TEMP_ROOTS]);
+  for (const required of ["/tmp", "/var/tmp", "/dev/shm"]) {
+    assert.ok(posixRoots.includes(required), `missing ${required} in sharedTempRootsOf`);
+  }
+
+  // Hermetic stand-ins for /tmp, /var/tmp, and /dev/shm with real git checkouts.
+  const fakeVarTmp = join(root, "fake-var-tmp");
+  const fakeDevShm = join(root, "fake-dev-shm");
+  for (const dir of [fakeVarTmp, fakeDevShm]) {
+    mkdirSync(dir, { recursive: true });
+    const init = spawnSync("git", ["init", "-q", dir], { encoding: "utf8" });
+    assert.equal(init.status, 0, init.stderr);
+  }
+  const injected = [fakeVarTmp, fakeDevShm];
+  assert.equal(isManagedDir(join(fakeVarTmp, "loose", "new"), { env, sharedTempRoots: injected }), false);
+  assert.equal(isManagedDir(join(fakeDevShm, "loose", "new"), { env, sharedTempRoots: injected }), false);
+  assert.equal(isManagedDir(join(repo, "still-ok"), { env, sharedTempRoots: injected }), true);
+
+  if (process.platform !== "win32") {
+    // Default sharedTempRoots path (no injection) denies loose dirs under /var/tmp and /dev/shm.
+    assert.equal(isManagedDir("/var/tmp/vs-4135-nonexistent/loose", { env }), false);
+    assert.equal(isManagedDir("/dev/shm/vs-4135-nonexistent/loose", { env }), false);
+  }
 });
 
 test("R19 test temp: ~/.cache/vs-test-tmp is allowed, and so is a $TMPDIR that resolves under it", () => {

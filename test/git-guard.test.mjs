@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { findViolation, gitArgvViolation, gitGuardDecision, isReviewProfile, msysToWin, scratchRootsOf, repoKind, tokenize } from '../runner/git-guard.mjs';
+import { findViolation, gitArgvViolation, gitGuardDecision, isReviewProfile, msysToWin, POSIX_SHARED_TEMP_ROOTS, scratchRootsOf, sharedTempRootsOf, repoKind, tokenize } from '../runner/git-guard.mjs';
 import { createClaudeAdapter, drainHookSettings, DRAIN_HOOK_SCRIPT, isWorkerAgent } from '../runner/adapters/claude.mjs';
 import { LEGACY_PROFILE_ROLES } from '../server/legacy-profile-roles.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
@@ -634,4 +634,15 @@ test('idea-3053: isReviewProfile matches every review/ux-review entry in LEGACY_
   for (const { source, name, expected } of cases) {
     assert.equal(isReviewProfile(name), expected, `${source}: isReviewProfile(${JSON.stringify(name)}) should be ${expected}`);
   }
+});
+
+test('idea-4135: sharedTempRootsOf exposes /tmp, /var/tmp and /dev/shm on POSIX and system temp roots on win32', () => {
+  const posixRoots = sharedTempRootsOf({ platform: 'linux' });
+  assert.deepEqual(posixRoots, [...POSIX_SHARED_TEMP_ROOTS]);
+  for (const r of ['/tmp', '/var/tmp', '/dev/shm', '/private/tmp', '/var/folders', '/private/var/folders']) {
+    assert.ok(posixRoots.includes(r), `expected ${r} in POSIX shared temp roots`);
+  }
+  const winRoots = sharedTempRootsOf({ platform: 'win32', home: 'C:\\Users\\test' });
+  assert.ok(winRoots.some((r) => r.endsWith(path.join('AppData', 'Local', 'Temp'))), 'expected AppData Local Temp');
+  assert.ok(winRoots.includes(String.raw`\\?\GLOBALROOT\SystemRoot\Temp`), 'expected SystemRoot Temp');
 });

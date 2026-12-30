@@ -1519,6 +1519,27 @@ export function scratchRootsOf(env = process.env) {
   return [...roots].filter((r) => path.dirname(r) !== r); // never `/`: TMPDIR=/ must not exempt every repo
 }
 
+/** Fixed POSIX shared temp roots (independent of caller env). */
+export const POSIX_SHARED_TEMP_ROOTS = Object.freeze([
+  '/tmp',
+  '/var/tmp',
+  '/dev/shm',
+  '/private/tmp',
+  '/var/folders',
+  '/private/var/folders',
+]);
+
+/** Fixed platform shared temp roots (independent of caller env). */
+export function sharedTempRootsOf({ platform = process.platform, home } = {}) {
+  if (platform === 'win32') {
+    // Use the NT SystemRoot link, independent of the caller's SystemRoot variable.
+    const roots = [String.raw`\\?\GLOBALROOT\SystemRoot\Temp`];
+    if (home) roots.unshift(path.join(home, 'AppData', 'Local', 'Temp'));
+    return roots;
+  }
+  return [...POSIX_SHARED_TEMP_ROOTS];
+}
+
 // Both Git PATH gates see test subprocesses. The caller controls HOME and
 // even os.tmpdir(), so only trust the account home and fixed system paths.
 function resolveGitScratchPolicy() {
@@ -1529,13 +1550,8 @@ function resolveGitScratchPolicy() {
     testTempRoot(home),
     path.join(home, '.cache', 'vibesquad-tmp'),
     resolveManagedScratchRoot({}, home),
+    ...sharedTempRootsOf({ home }),
   ];
-  if (process.platform === 'win32') {
-    // Use the NT SystemRoot link, independent of the caller's SystemRoot variable.
-    candidates.push(path.join(home, 'AppData', 'Local', 'Temp'), String.raw`\\?\GLOBALROOT\SystemRoot\Temp`);
-  } else {
-    candidates.push('/tmp', '/var/tmp', '/private/tmp', '/var/folders', '/private/var/folders');
-  }
   const roots = new Set();
   for (const candidate of candidates) {
     let base;
