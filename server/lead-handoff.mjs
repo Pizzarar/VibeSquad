@@ -4311,6 +4311,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
 /** Allowlist of handoff triggers an agent caller may invoke on /__vibesquad/lead-handoff (idea-3852, idea-3870). */
 export const AGENT_HANDOFF_TRIGGERS = Object.freeze(new Set(["self", "buddy", "overlord"]));
 
+function handoffRefusalText(value) {
+  return typeof value === "string" ? value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").slice(0, 64) : "";
+}
+
 /** opts: DI-only test/in-process hooks (agentsForTest, baseHome, readCompactOutcome; never read from an HTTP body; X1c, idea-3852, idea-3870). */
 export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { agentsForTest, baseHome, readCompactOutcome } = {}) {
   const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
@@ -4320,12 +4324,16 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
   if (body.action !== undefined && body.action !== null && typeof body.action !== "string") {
     throw Object.assign(new Error("lead-handoff: action must be a string"), { status: 400 });
   }
+  if (body.confirmSuccessorId !== undefined && typeof body.confirmSuccessorId !== "string") {
+    throw Object.assign(new Error("lead-handoff: confirmSuccessorId must be a string"), { status: 400 });
+  }
   const rawAction = body.action ? body.action.trim() : "";
   if (rawAction && rawAction !== "handoff" && rawAction !== "retire" && rawAction !== "confirm") {
     throw Object.assign(new Error(`lead-handoff: unknown action "${rawAction.slice(0, 64)}"`), { status: 400 });
   }
   const hasCallerId = body.callerId !== undefined && body.callerId !== null && body.callerId !== "";
   const isConfirm = rawAction === "confirm" || Boolean(body.confirmSuccessorId);
+  const successorId = body.confirmSuccessorId || body.successorId || body.agentId;
   const isRetire = rawAction === "retire";
   const rawTrigger = typeof body.trigger === "string" ? body.trigger.trim() : "";
   // idea-3852 + idea-3870: refuse bad callerId, unauthorized confirm, non-manual/missing trigger, or usedTokens
@@ -4336,15 +4344,15 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       console.warn(`[vibesquad] lead-handoff: refused ${isConfirm ? "confirm" : "request"} (bad callerId)`);
       throw forbid("bad callerId");
     }
-    if (isConfirm) {
-      const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
-      if (succ !== callerId) {
-        console.warn(`[vibesquad] lead-handoff: refused confirm caller=${callerId} target=${succ || "?"}`);
-        throw forbid(`only the successor (${succ || "?"}) or the owner confirms its takeover, not ${callerId}`);
-      }
-    } else if (!isRetire && !AGENT_HANDOFF_TRIGGERS.has(rawTrigger)) {
-      console.warn(`[vibesquad] lead-handoff: refused agent caller=${callerId.slice(0, 64)} trigger="${rawTrigger.slice(0, 64)}"`);
-      throw forbid(`agent callers may only use trigger self, buddy or overlord (got ${rawTrigger ? `"${rawTrigger}"` : "missing trigger"})`);
+    if (isConfirm && successorId !== callerId) {
+      const target = handoffRefusalText(successorId) || "?";
+      console.warn(`[vibesquad] lead-handoff: refused confirm caller=${callerId} target=${target}`);
+      throw forbid(`only the successor (${target}) or the owner confirms its takeover, not ${callerId}`);
+    }
+    if (!isConfirm && !isRetire && !AGENT_HANDOFF_TRIGGERS.has(rawTrigger)) {
+      const triggerText = handoffRefusalText(rawTrigger);
+      console.warn(`[vibesquad] lead-handoff: refused agent caller=${callerId} trigger="${triggerText}"`);
+      throw forbid(`agent callers may only use trigger self, buddy or overlord (got ${triggerText ? `"${triggerText}"` : "missing trigger"})`);
     }
     if (body.usedTokens !== undefined) {
       console.warn(`[vibesquad] lead-handoff: refused agent caller=${callerId.slice(0, 64)} supplying usedTokens`);
@@ -4448,7 +4456,7 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
     const coordinator = createLeadHandoffCoordinator(deps);
 
     if (isConfirm) {
-      return await coordinator.confirmTakeover(body.confirmSuccessorId || body.successorId || body.agentId);
+      return await coordinator.confirmTakeover(successorId);
     }
 
     if (isRetire) {

@@ -2245,17 +2245,8 @@ async function handleLeadHandoff(req, res, rootDir, actionOverride) {
     return res.end();
   }
   try {
-    // X1c: an agent's callerId is the verified id (performLeadHandoffHttp then re-checks self/Buddy/Overlord from its record);
-    // a takeover is confirmed by the successor itself. The owner keeps today's path.
-    const caller = agentCaller(req);
-    const body = bindCallerId(caller, await readCleanBody(req), "lead-handoff");
-    if (caller && (actionOverride === "confirm" || body.action === "confirm" || body.confirmSuccessorId)) {
-      const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
-      if (succ !== caller.id) {
-        console.warn(`[vibesquad] lead-handoff: refused confirm caller=${caller.id} target=${succ || "?"}`);
-        throw forbidden(`lead-handoff: only the successor (${succ || "?"}) or the owner confirms its takeover, not ${caller.id}`);
-      }
-    }
+    // Bind the verified caller before performLeadHandoffHttp validates the effective action and checks the caller.
+    const body = bindCallerId(agentCaller(req), await readCleanBody(req), "lead-handoff");
     const result = await performLeadHandoffHttp(
       actionOverride ? { ...body, action: actionOverride } : { httpWaitMs: 2000, ...body },
       rootDir,
