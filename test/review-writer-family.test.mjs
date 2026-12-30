@@ -764,6 +764,33 @@ test(
 
 const row = (id, usedPct) => ({ id, status: "ok", usedPct, remainingPct: 100 - usedPct });
 
+test("idea-2936: a capped mid-tier Gemini review takes precedence over a manual-only cheap rung", withEnv(async ({ dir }) => {
+  const pool = "antigravity-cli";
+  const cheapModel = "gemini-helium-medium";
+  const profilesPath = join(dir, "review-wait.json");
+  writeFileSync(profilesPath, JSON.stringify({ providers: { modelModes: {
+    [cheapModel]: "manual-only",
+    "gemini-4-hydrogen-low": "off",
+  } } }));
+  const review = (caps) => roleSpawnProfile("Review", {
+    profilesPath,
+    stakes: "mechanical",
+    writerFamilies: ["claude", "codex", "grok"],
+    caps,
+    advertisedModels: { [pool]: { models: [{ id: cheapModel }, { id: "gemini-4-neon-medium" }] } },
+  });
+  const { reviewWaits } = review([pool, OPENCODE_GO_POOL]);
+  assert.ok(reviewWaits);
+  const message = formatReviewWaits(reviewWaits);
+  assert.match(message, /antigravity-cli capped/);
+  assert.match(message, /retry the Review spawn once a family's cap clears/);
+  assert.doesNotMatch(message, /manual-only|set it active/);
+
+  const { profile, route } = review([OPENCODE_GO_POOL]);
+  assert.equal(profile?.provider, pool);
+  assert.equal(route.tier, "mid");
+}));
+
 test("idea-2731: only a provider switch gives a disabled hint when Sol cannot route", withEnv(async ({ dir }) => {
   const model = "gpt-6.2-sol";
   const review = (mode, disabled = []) => {

@@ -309,7 +309,9 @@ export function resolveRoute(input = {}, opts = {}) {
     if (upEx && route.spill?.exclusions) {
       let merged = null;
       for (const [pool, reason] of Object.entries(upEx)) {
-        if (isTemporaryExclusion(reason) && route.spill.exclusions[pool] === "inactive-or-role-tier") {
+        const quota = input.quota?.[pool];
+        const quotaBlocked = reason === "hard-capped" || reason === "capped" || (quota?.overQuota && reason === quota.reason);
+        if ((isTemporaryExclusion(reason) || quotaBlocked) && route.spill.exclusions[pool] === "inactive-or-role-tier") {
           merged ??= { ...route.spill.exclusions };
           merged[pool] = reason;
         }

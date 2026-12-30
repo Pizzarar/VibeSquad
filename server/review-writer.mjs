@@ -2260,11 +2260,19 @@ export function splitReviewWaits(families, exclusions = {}, opts = {}) {
   const { waitingOn: enabled, disabledOn } = splitDisabledWaits([...pools], opts);
   const waitingOn = [], reservedOn = [], structural = [];
   for (const f of enabled) {
+    const exclusion = exclusions[f];
+    // A quota exclusion can come from an automatic step-up even if the starting rung is manual-only.
+    const quotaBlocked = exclusion !== undefined && exclusion !== "disabled"
+      && !isTemporaryExclusion(exclusion) && !STRUCTURAL_REVIEW_REASONS.has(exclusion);
+    if (quotaBlocked) {
+      waitingOn.push(f);
+      continue;
+    }
     // Legacy spill also uses "disabled" for model restrictions. Provider switches were split out first.
-    const manual = opts.manualRungs?.get(f);
-    const reason = opts.unavailable?.has(f) || exclusions[f] === "disabled"
+    const reason = opts.unavailable?.has(f) || exclusion === "disabled"
       ? "inactive-or-role-tier"
-      : exclusions[f];
+      : exclusion;
+    const manual = opts.manualRungs?.get(f);
     if (manual) {
       const tier = opts.tier === "top" ? "Tier A" : opts.tier;
       structural.push([f, `${tier} review rung ${manual} is manual-only (pin it with owner/Overlord approval or set it active)`]);
