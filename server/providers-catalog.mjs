@@ -2571,7 +2571,7 @@ function firstTryTally(units) {
  * `reviewerRuns` = [{ agentId, verdictLines }] of EVERY Squad's reviewer runs (a squad filter must not hide a verdict). Each entry { verdict, hash, tsMs, reviewer, origin }. A unit takes the entries whose hash is a prefix of one of its branch
  * commits (branchShas), deduped by (reviewer, hash): the attested entry wins over the same reviewer's runner line.
  */
-function buildReviewVerdictIndex(home, reviewerRuns, overrides) {
+function buildReviewVerdictIndex(home, reviewerRuns, overrides, canonSquad) {
   const byPrefix = new Map();
   const add = (e) => getOrSet(byPrefix, e.hash.slice(0, 7), () => []).push(e);
   const dir = home || vibesquadHome();
@@ -2584,7 +2584,7 @@ function buildReviewVerdictIndex(home, reviewerRuns, overrides) {
         for (const e of logLines(p)) {
           const override = e.loggedVerdictOverride;
           if (overrides && override) {
-            getOrSet(overrides, JSON.stringify([t, override.tip.slice(0, 8)]), () => []).push({ ...override, at: e.t });
+            getOrSet(overrides, JSON.stringify([canonSquad(t), override.tip.slice(0, 8)]), () => []).push({ ...override, at: e.t });
           }
           if (e.type !== "done" || !e.verdict) continue;
           const v = entryVerdict({ type: "done", verdict: e.verdict });
@@ -2658,6 +2658,11 @@ function* exportReviewVerdictEvidence(index, runs, overrides, units, parentsByRe
   const byRun = new Map();
   const rootsByCwd = new Map();
   const inWindow = (at) => at != null && at <= now() && (!since || dayOf(at) >= since) && (!until || dayOf(at) <= until);
+  function mergeObservation(row, duplicate) {
+    if (row.at == null || (duplicate.at != null && duplicate.at < row.at)) row.at = duplicate.at;
+    row.conflict ||= duplicate.conflict || !!(row.base && duplicate.base && row.base !== duplicate.base);
+    row.base ??= duplicate.base;
+  }
   let count = 0;
   for (const entries of index.values()) for (const e of entries) {
     if (++count % USAGE_STEP_EVERY === 0) yield;
@@ -2675,29 +2680,38 @@ function* exportReviewVerdictEvidence(index, runs, overrides, units, parentsByRe
     const base = e.reviewBase || stamp?.base;
     const recordedBase = SHA_RE.test(base ?? "") ? base : null;
     const key = JSON.stringify([team, e.reviewer]);
-    const records = getOrSet(byRun, key, () => new Map());
+    const group = getOrSet(byRun, key, () => ({ exact: new Map(), partial: new Map() }));
+    const records = exact ? group.exact : group.partial;
     const identity = JSON.stringify([branch, exact ?? e.hash, e.verdict]);
+    const observation = { reviewer: e.reviewer, team, branch, root, tip: exact, verdict: e.verdict,
+      hash: e.hash, at: e.atMs, base: recordedBase, conflict };
     const old = records.get(identity);
-    if (!old) records.set(identity, { reviewer: e.reviewer, team, branch, root, tip: exact, verdict: e.verdict,
-      at: e.atMs, base: recordedBase, conflict });
-    else {
-      if (old.at == null || (e.atMs != null && e.atMs < old.at)) old.at = e.atMs;
-      if (recordedBase && old.base && old.base !== recordedBase) old.conflict = true;
-      old.base ??= recordedBase;
-      old.conflict ||= conflict;
-    }
+    if (old) mergeObservation(old, observation);
+    else records.set(identity, observation);
   }
 
   const observations = [];
   const history = new Map();
   const unresolvedRepo = new Map();
-  for (const records of byRun.values()) for (const row of records.values()) {
-    row.conflict ||= records.size > 1;
-    if ((!squad || row.team === squad) && (row.at == null ? !since && !until : inWindow(row.at))) observations.push(row);
-    if (!row.branch) continue;
-    const branchKey = JSON.stringify([row.team, row.branch]);
-    if (!row.root) getOrSet(unresolvedRepo, branchKey, () => []).push(row);
-    else getOrSet(history, JSON.stringify([row.root, row.branch]), () => []).push(row);
+  for (const { exact, partial } of byRun.values()) {
+    if (++count % USAGE_STEP_EVERY === 0) yield;
+    const exactRows = [...exact.values()];
+    const records = exactRows.slice();
+    // Resolve abbreviated duplicates only after seeing every exact tip for the run.
+    for (const row of partial.values()) {
+      const matches = exactRows.filter((full) =>
+        full.branch === row.branch && full.verdict === row.verdict && full.tip.startsWith(row.hash));
+      if (matches.length === 1) mergeObservation(matches[0], row);
+      else records.push(row);
+    }
+    for (const row of records) {
+      row.conflict ||= records.length > 1;
+      if ((!squad || row.team === squad) && (row.at == null ? !since && !until : inWindow(row.at))) observations.push(row);
+      if (!row.branch) continue;
+      const branchKey = JSON.stringify([row.team, row.branch]);
+      if (!row.root) getOrSet(unresolvedRepo, branchKey, () => []).push(row);
+      else getOrSet(history, JSON.stringify([row.root, row.branch]), () => []).push(row);
+    }
   }
   const successors = new Map();
   for (const branch of history.values()) {
@@ -6606,7 +6620,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   yield;
   const reviewerRuns = allAgentSquads.filter((a) => classifyJobKind(a.st) === "reviewer");
   const loggedOverrides = includeReviewVerdictEvidence ? new Map() : null;
-  const verdictIndex = buildReviewVerdictIndex(home, reviewerRuns, loggedOverrides); // usa-60
+  const verdictIndex = buildReviewVerdictIndex(home, reviewerRuns, loggedOverrides, canonSquad); // usa-60
   const reviewVerdictEvidence = loggedOverrides && (yield* exportReviewVerdictEvidence(
     verdictIndex, reviewerRuns, loggedOverrides, mergedRawAll, mergedRawAll.commitParentsByRepo,
     { home, now, since, until, squad: squadTarget, canonSquad },

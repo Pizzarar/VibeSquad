@@ -888,7 +888,7 @@ test('E2a: Usage JSON exports attested verdicts and only unambiguous inferred li
   git('clone', '--quiet', repo, mirror);
   const oldRoot = process.env.VIBESQUAD_ROOT;
   process.env.VIBESQUAD_ROOT = repo;
-  const run = async ({ extra, decisions, squad, duplicateLanding, nextAt = 30, until = day, since = day } = {}) => {
+  const run = async ({ extra, decisions, squad, duplicateLanding, usageLogDir = 'usage', beforeNext, nextHash = next, nextAt = 30, until = day, since = day } = {}) => {
     const home = tmp();
     fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [
       { id: 'usage', paths: duplicateLanding ? [repo, mirror] : [repo], lanes: [{ id: 'usage-lane', code: 'usa' }] },
@@ -918,7 +918,8 @@ test('E2a: Usage JSON exports attested verdicts and only unambiguous inferred li
       text: `verdict override (push) by fixture: tip ${refs[0].slice(0, 8)} merge ${refs[1].slice(0, 8)} private decision fixture [idea-883 vs.verdictOverride]`,
     });
     record('fail', 10, 'unit-chain', tip, { kind: 'FAIL' });
-    const pass = record('next', nextAt, 'unit-chain', next, { reviewedBase: tip });
+    beforeNext?.(record);
+    const pass = record('next', nextAt, 'unit-chain', nextHash, { assigned: next, reviewedBase: tip });
     add('usage', { ...pass, ts: iso(nextAt + 1) });
     record('land-fail', 10, 'unit-land', tip, { kind: 'FAIL' });
     record('short', 10, 'unit-short', tip.slice(0, 8), { kind: 'FAIL' });
@@ -928,7 +929,7 @@ test('E2a: Usage JSON exports attested verdicts and only unambiguous inferred li
     if (decisions) decisions(decision, add);
     else { decision(); decision(undefined, 71); }
     for (const [team, rows] of logs) {
-      const dir = path.join(home, 'teams', team);
+      const dir = path.join(home, 'teams', team === 'usage' ? usageLogDir : team);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, 'log.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
     }
@@ -949,6 +950,25 @@ test('E2a: Usage JSON exports attested verdicts and only unambiguous inferred li
     assert.equal(byReviewer(rows, 'short').tip, null);
     assert.equal(byReviewer(rows, 'short').successor, null);
     assert.doesNotMatch(JSON.stringify(rows), /private (finding|decision) fixture/);
+    const aliased = await run({ squad: 'usage', usageLogDir: 'USAGE' });
+    assert.deepEqual(byReviewer(aliased, 'land-fail').override, byReviewer(rows, 'land-fail').override);
+    const shortNext = next.slice(0, 8);
+    const partialNext = (record) => record('next', 29, 'unit-chain', shortNext, { reviewedBase: tip });
+    for (const encounter of [{ beforeNext: partialNext }, { extra: partialNext }]) {
+      const duplicates = await run({ ...encounter, nextHash: shortNext });
+      assert.equal(duplicates.filter((row) => row.reviewer === 'next').length, 1);
+      assert.equal(byReviewer(duplicates, 'next').tip, next);
+      assert.deepEqual(byReviewer(duplicates, 'fail').successor, {
+        provenance: 'inferred', reviewer: 'next', tip: next, at: iso(29),
+      });
+    }
+    const otherExactTip = shortNext + (next[8] === 'a' ? 'b' : 'a').repeat(32);
+    const ambiguous = await run({
+      beforeNext: partialNext, nextHash: shortNext,
+      extra: (record) => record('next', 32, 'unit-chain', shortNext, { assigned: otherExactTip, reviewedBase: tip }),
+    });
+    assert.equal(byReviewer(ambiguous, 'fail').successor, null);
+    assert.deepEqual(ambiguous.filter((row) => row.reviewer === 'next').map((row) => row.tip), [otherExactTip, next, null]);
     assert.deepEqual(await run({ since: '2026-12-21', until: '2026-12-21' }), []);
     const clipped = await run({ nextAt: 86430 });
     assert.equal(byReviewer(clipped, 'next'), undefined);
