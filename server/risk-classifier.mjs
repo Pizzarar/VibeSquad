@@ -33,8 +33,12 @@ function normalizePosix(p) {
 const NARROWED_ZONE_PREFIXES = ["docs/", "test/", "src/"];
 
 function isNarrowedZone(path) {
-  const normalized = normalizePosix(path.replaceAll("\\", "/"));
-  return NARROWED_ZONE_PREFIXES.some(prefix => normalized.startsWith(prefix));
+  // Accept Windows separators and a leading "./". Other normalization must
+  // never move a path into a zone where fewer rules apply.
+  const relative = path.replaceAll("\\", "/").replace(/^\.\//, "");
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(relative) || relative !== normalizePosix(relative)) return false;
+  if (/\.(?:[cm]?[jt]sx?|css)\.[^/]+$/i.test(relative)) return false;
+  return NARROWED_ZONE_PREFIXES.some(prefix => relative.startsWith(prefix));
 }
 
 export const RISK_RULES = [

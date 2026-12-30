@@ -78,6 +78,70 @@ test("idea-3566: a test-only change to a store-named test is normal, the real st
   assert.deepEqual(classifyRisk(["server/desk-answer-store.mjs"]).capabilities, ["persistence"]);
 });
 
+// Static and dynamic imports, side-effect imports, and re-exports.
+const importRe = /(?:^|[\s;])(?:import|export)\b\s*(type\s+)?(?:[^"'`;]*?\bfrom\s*)?["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']/g;
+
+test("idea-3621: release station files and usage helpers stay within their import and fetch baselines", () => {
+  // The classifier narrows all of src/. Pin the release station and usage helpers
+  // here so new dependencies or direct requests in these files require test review.
+  const allowedImports = {
+    "src/stations/release.tsx": [
+      "react", "../BoringDirectionMenu", "../BoringDecisionDesk", "../decideLink", "../demoFlag",
+      "../prefillOverlordChat", "../shellV2BugsHits", "../TeamFeed", "../teams", "../userName",
+      "../useSkin", "./project", "../skyZonesLogic", "../vsGit", "./releaseFinished", "./ReleaseView",
+      "./releaseLogic", "./releaseRecords", "../builderNames", "../demo", "./types",
+    ],
+    "src/stations/release.css": [],
+    "src/stations/ReleaseView.tsx": [
+      "./release.css", "../demo", "../shellV2BugsHits", "../ShellV2StationFrame", "../ownerOnly.ts", "react", "./releaseLogic",
+    ],
+    "src/stations/releaseLogic.ts": ["../demo"],
+    "src/stations/releaseRecords.ts": ["../vsFiles", "./releaseLogic"],
+    "src/stations/releaseFinished.ts": [
+      "react", "../featureTimelineLogic", "../shellV2Logic", "../ownerOnly.ts", "../teams.ts", "./releaseLogic",
+    ],
+    "src/usageHelpers.ts": [
+      "../server/provider-registry.mjs", "../runner/adapters/pricing.mjs", "../server/wf-label.mjs",
+      "../server/coordinator-profiles.mjs", "./types", "./etTime.ts",
+    ],
+  };
+  const allowedFetches = {
+    "src/stations/release.tsx": "fetch(url, { signal: ctrl.signal })",
+    "src/stations/releaseFinished.ts": 'fetch(`${SCHEDULER_STATUS_PATH}?${new URLSearchParams({ project: projectId })}`, { cache: "no-store" })',
+  };
+
+  for (const [path, allowed] of Object.entries(allowedImports)) {
+    assert.equal(classifyRisk([path]).floorStakes, null, path);
+    const source = readFileSync(new URL("../" + path, import.meta.url), "utf8");
+    const imports = Array.from(source.matchAll(importRe), m => m[2] ?? m[3]);
+    assert.deepEqual(imports.filter(spec => !allowed.includes(spec)), [], path + " gained unexpected imports");
+    assert.doesNotMatch(source, /\brequire\s*\(|@import\b/, path + " gained an unexpected import");
+    const existingFetch = allowedFetches[path];
+    const remainder = existingFetch ? source.replace(existingFetch, "") : source;
+    assert.doesNotMatch(remainder, /\bfetch\s*\(|\bmethod["']?\s*:/, path + " gained a direct request or method");
+  }
+});
+
+test("idea-3622: malformed release paths keep the external-release floor", () => {
+  const paths = [
+    "src/stations/../stations/release.tsx",
+    "src/stations//release.tsx",
+    "src/stations/./release.tsx",
+    "src/stations/release.tsx\n",
+    "src/stations/release.css\r",
+    "src/stations/release.tsx\0",
+    "src/stations/release.tsx.mjs",
+    "src/stations/release.css.js",
+  ];
+  for (const path of paths) {
+    assert.deepEqual(classifyRisk([path]), {
+      floorStakes: "tierA-security",
+      capabilities: ["external-release"],
+      matches: [{ path, capability: "external-release", floor: "tierA-security" }],
+    }, JSON.stringify(path));
+  }
+});
+
 test("idea-3614: credentials stay tierA-security on every path and backend/traversal paths stay full-rule", () => {
   const credPaths = [
     "src/pairing.ts",
@@ -138,8 +202,6 @@ test("idea-3656: nothing reachable from src/main.tsx imports a Node builtin", ()
     ];
     return candidates.find(c => existsSync(c) && statSync(c).isFile());
   };
-  // Matches: import x from "s"; import "s"; export ... from "s"; import("s"). `import type` / `export type` are skipped.
-  const importRe = /(?:^|[\s;])(?:import|export)\s+(type\s+)?(?:[^"'`;]*?\s+from\s+)?["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/g;
   const seen = new Set();
   const queue = [join(root, "src/main.tsx")];
   const offenders = [];
