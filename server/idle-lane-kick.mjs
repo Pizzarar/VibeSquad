@@ -51,6 +51,7 @@ export const IDLE_KICK_BLOCKER_TTL_MS = 6 * 3_600_000; // idea-3400: how long a 
 export const BUSY = new Set(["running", "queued", "initializing", "starting", "working"]);
 
 export const kickText = (item) => `You are idle with open work: ${item}. Pick the next and go (R13); if blocked, log needs-you.`;
+const awaitLandText = (item) => `Your queued tips are waiting on the Hub. Start the next independent reversible slice: ${item}.`;
 export const escalateText = (lane, item, mins) => `Lane ${lane} went idle again on "${item}" within ${mins} min of an idle-kick and has not moved. Unblock it or re-route it.`;
 
 /** A freshly fetched agent may be nudged: still live (not archived or retired), idle, and not waiting on the owner. */
@@ -75,10 +76,27 @@ export async function openTaskUnits(tasksPath) {
   return (await openTaskItems(tasksPath)).map(item => item.text);
 }
 
-async function openTaskItems(tasksPath, onBlockedUnit) {
+// Match handoff language, not incidental mentions of a merge or a push.
+const AWAIT_LAND = [
+  /^wait(?:ing)?\s+(?:on\s+|for\s+)?(?:hub\d*|overlord)\s+(?:land(?:ing)?|push|merge)\b/i,
+  /^await(?:ing)?\s+(?:land(?:ing)?|push|merge)\b/i,
+  /^sent\s+(?:to\s+)?(?:hub\d*|overlord)\b[^\n]*?[,;.\s]\s*await(?:ing)?\s+(?:land(?:ing)?|push|merge)\b/i,
+];
+const LAND_HOLD = /\b(?:parked|escalat\w*|held|superseded|dropped|cancelled|owner[- ]hold|needs[- ]you|owner(?:'s)?\s+(?:approval|go|decision|say))\b|\b(?:await(?:ing)?|wait(?:ing)?\s+(?:on|for))\s+(?:the\s+)?owner\b/i;
+
+async function openTaskItems(tasksPath, onBlockedUnit, onAwaitLand) {
   const j = await readJsonAsync(tasksPath, {});
   if (onBlockedUnit && Array.isArray(j?.units) && j.units.some((u) => String(u?.status).toLowerCase() === "blocked")) {
     onBlockedUnit();
+  }
+  if (onAwaitLand && Array.isArray(j?.units)) {
+    const unfinished = j.units.filter((u) => String(u?.status).toLowerCase() !== "done");
+    if (unfinished.length && unfinished.every((u) => {
+      if (String(u?.status).toLowerCase() !== "blocked" || !u.id) return false;
+      const fields = [oneLine(u.goal), oneLine(u.reason)];
+      return fields.every((field) => !LAND_HOLD.test(field)) &&
+        fields.some((field) => AWAIT_LAND.some((pattern) => pattern.test(field)));
+    })) onAwaitLand(JSON.stringify(unfinished.map((u) => u.id).sort()));
   }
   return openUnitsOf(j).map(u => ({
     text: `${u.id}${u.goal ? `: ${String(u.goal).slice(0, GOAL_MAX)}` : ""}`, unit: u,
@@ -327,10 +345,10 @@ export async function laneOpenWork(options) {
 async function laneOpenWorkItems({
   teamId, laneId, rootDir, baseHome, unitsOnly = false, nowMs = Date.now(),
   cappedFamilies = () => readCapFamilies({ baseHome }), inbox = () => readLaneInbox(baseHome),
-  onHeldCard = () => {}, onBlockedUnit, squadInboxOnly = false, includeSpec = false,
+  onHeldCard = () => {}, onBlockedUnit, onAwaitLand, squadInboxOnly = false, unassignedOnly = false, includeSpec = false,
 }) {
   const root = briefRootFor(teamId, laneId, rootDir);
-  const items = squadInboxOnly ? [] : await openTaskItems(join(root, "docs", "lanes", laneId, "TASKS.json"), onBlockedUnit);
+  const items = squadInboxOnly ? [] : await openTaskItems(join(root, "docs", "lanes", laneId, "TASKS.json"), onBlockedUnit, onAwaitLand);
   if (unitsOnly) return items;
   const cards = await inbox();
   // One lazy, shared read of the lane log tail (needs-you holds + planIsComplete); skipped when nothing needs it.
@@ -344,7 +362,8 @@ async function laneOpenWorkItems({
     // status except "accepted" (archived/handed-off/rejected) is not open lane work. A plain new card (status
     // "parked", no marker) and an accepted card still count.
     if (!sameId(c.teamId, teamId)) continue;
-    if (!sameId(c.laneId, laneId) && !(squadInboxOnly && (!c.laneId || c.laneId === UNASSIGNED_LANE))) continue;
+    const unassigned = !c.laneId || c.laneId === UNASSIGNED_LANE;
+    if (unassignedOnly ? !unassigned : !sameId(c.laneId, laneId) && !(squadInboxOnly && unassigned)) continue;
     if (!inboxCardOpen(c)) {
       if (parkedByTriage(c)) onHeldCard(c);
       continue;
@@ -447,6 +466,7 @@ export function createIdleLaneKick({
   const laneWorkers = new Map(); // lane key -> workers turning at the previous observation
   const rearmAt = new Map(); // lane key -> observed completion with follow-up work
   const capacityNudgedAt = new Map(); // Squad id -> last capacity nudge delivered
+  const awaitLandNudged = new Map(); // lane key -> blocked unit IDs from the last await-land nudge
   let capacityIdleSince = new Map(); // standing lane key -> first tick continuously idle
   const noLeadTold = new Map(); // lane key -> the unit list (ids) the Overlord was told has no lead
   const noLeadSince = new Map(); // lane key -> first tick without a live lead (a handoff or restart gap is not a lane without a lead)
@@ -472,6 +492,9 @@ export function createIdleLaneKick({
       for (const [k, at] of Object.entries(doc.capacityNudgedAt ?? {})) {
         if (Number.isFinite(at)) capacityNudgedAt.set(k, Math.min(at, startedAt));
       }
+      for (const [k, ids] of Object.entries(doc.awaitLandNudged ?? {})) {
+        if (typeof ids === "string") awaitLandNudged.set(k, ids);
+      }
     } catch {} // no file yet, or unreadable: start empty
   }
 
@@ -480,6 +503,7 @@ export function createIdleLaneKick({
     const text = JSON.stringify({
       runs: Object.fromEntries(unitRuns), noLeadTold: Object.fromEntries(noLeadTold),
       capacityNudgedAt: Object.fromEntries(capacityNudgedAt),
+      awaitLandNudged: Object.fromEntries(awaitLandNudged),
     });
     if (text === saved) return;
     try {
@@ -547,10 +571,15 @@ export function createIdleLaneKick({
   async function refreshWork(k, teamId, laneId, t0, opts, workerFinished = false) {
     const previous = workCache.get(k)?.items;
     const held = new Set();
-    const items = await openWork(teamId, laneId, { ...opts, onHeldCard: (card) => {
+    let awaitLand;
+    const items = await openWork(teamId, laneId, { ...opts, onAwaitLand: (ids) => { awaitLand = ids; }, onHeldCard: (card) => {
       if (!parkedByTriage(card)) held.add(`card:${card.id}`);
     } });
-    const wc = { at: t0, items };
+    const wc = { at: t0, items, awaitLand };
+    if (awaitLandNudged.has(k) && awaitLandNudged.get(k) !== awaitLand) {
+      awaitLandNudged.delete(k);
+      resetEpisode(k);
+    }
     workCache.set(k, wc);
     if (!opts.unitsOnly && (workerFinished || previous?.some((i) => !i.unit) || items.some((i) => !i.unit))) {
       const current = new Set([...items.map(workKey), ...held]);
@@ -809,6 +838,27 @@ export function createIdleLaneKick({
     return true;
   }
 
+  async function* awaitLandWork(lane, team, byLane, items) {
+    yield* items.filter((i) => i.inboxCardId);
+    const { teamId, laneId } = lane;
+    const hub = team?.lanes.find((l) => isHubLane(team, l));
+    // The Squad inbox uses the hub's card holds and direction. Only unassigned cards may be taken here.
+    if (hub && !isWorkWakeBlocked({ project: teamId, lane: hub.id, role: "kick" }, storage)) {
+      const cards = await openWork(teamId, hub.id, { squadInboxOnly: true, unassignedOnly: true });
+      for (const card of cards) yield { ...card, sourceLane: hub.id };
+    }
+    // Leave another live lane's todo queue with its own agents.
+    for (const def of team?.lanes ?? []) {
+      if (sameId(def.id, laneId) || ["done", "removed", "hidden"].includes(def.state) ||
+          byLane.has(keyOf(teamId, def.id)) || isWorkWakeBlocked({ project: teamId, lane: def.id, role: "kick" }, storage)) continue;
+      const todos = (await openWork(teamId, def.id, { unitsOnly: true }))
+        .filter(({ unit }) => String(unit?.status).toLowerCase() === "todo");
+      if (!todos.length) continue;
+      const held = await heldUnits(teamId, def.id, [], todos.map(({ unit }) => unit));
+      for (const todo of todos) if (!held.has(idOf(todo))) yield { ...todo, sourceLane: def.id };
+    }
+  }
+
   async function tick() {
     try {
       return await runTick();
@@ -971,32 +1021,54 @@ export function createIdleLaneKick({
       else if (await nudgeUnits({ k, lane, target, team, reg, hub, agents, items: wc.items, t0, results, readTickState })) continue;
       if (hub || episode.get(k)?.acted || rearmAt.get(k) === t0) continue;
       wc = workCache.get(k) ?? wc;
-      const work = lead ? wc.items : wc.items.filter((i) => !i.unit); // units are the lead's work, never a Buddy's
-      if (!work.length || await asked()) continue;
+      const awaitLand = lead && wc.awaitLand;
+      if (awaitLand && (busyWorkers || awaitLandNudged.has(k) || t0 - (laneWorkAt.get(k) ?? -Infinity) < idleMs)) continue;
+      const work = awaitLand ? awaitLandWork(lane, team, byLane, wc.items)
+        : lead ? wc.items : wc.items.filter((i) => !i.unit); // units are the lead's work, never a Buddy's
+      if ((!awaitLand && !work.length) || await asked()) continue;
       // Skip work excluded by direction without starving a later allowed item.
       // Re-read the registry at dispatch, independently of the lane/work cache.
-      const fresh = await freshAgent(target.id);
-      if (fresh && !canTakeNudge(fresh)) continue;
       let top, card, inbox;
-      for (const candidate of work) {
+      for await (const candidate of work) {
         card = candidate.inboxCardId
           ? (inbox ??= await readLaneInbox(baseHome)).find(c => c.id === candidate.inboxCardId)
           : undefined;
-        if (candidate.inboxCardId && (!card || !inboxCardOpen(card))) {
+        const cardInScope = !awaitLand || (card && sameId(card.teamId, lane.teamId) &&
+          (candidate.sourceLane ? !card.laneId || card.laneId === UNASSIGNED_LANE : sameId(card.laneId, lane.laneId)));
+        if (candidate.inboxCardId && (!card || !inboxCardOpen(card) || !cardInScope)) {
           await refreshWork(k, lane.teamId, lane.laneId, t0, {});
           break;
         }
-        const gate = checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick",
-          workId: candidate.workId, promiseRef: candidate.promiseRef, kind: candidate.kind,
-          kickItem: card ?? candidate.unit ?? candidate, rootDir, homeDir: baseHome, state: readTickState() });
+        const kickItem = card ?? candidate.unit ?? candidate;
+        const workId = candidate.workId ?? (awaitLand ? kickItem.workId : undefined);
+        const gateFor = (laneId) => checkStudioSpawnGate({ team: lane.teamId, lane: laneId, role: "kick",
+          workId, promiseRef: candidate.promiseRef ?? (awaitLand ? kickItem.promiseRef : undefined),
+          kind: candidate.kind ?? (awaitLand ? kickItem.kind : undefined), kickItem, ...storage, state: readTickState() });
+        if (awaitLand && workId && isWorkWakeBlocked({ ...scope, lane: candidate.sourceLane ?? lane.laneId, workId }, storage)) continue;
+        if (candidate.sourceLane && !gateFor(candidate.sourceLane).allowed) continue;
+        const gate = gateFor(lane.laneId);
         if (gate.allowed) {
           top = candidate;
           break;
         }
         if (!["AUTONOMY_EXPLORE_ONLY", "AUTONOMY_HEALTH_ONLY"].includes(gate.code)) break;
       }
-      if (!top || paused(k, lane, teams()) || isWorkWakeBlocked(scope, storage)) continue;
+      if (!top) continue;
+      const fresh = await freshAgent(target.id);
+      if ((fresh && !canTakeNudge(fresh)) || paused(k, lane, teams()) || isWorkWakeBlocked(scope, storage)) continue;
       const item = typeof top === "string" ? top : top.text;
+      const holdHint = card?.status === "parked"
+        ? ` Inbox card ${card.id} is untriaged. To hold it, run \`vs inbox triage --park ${card.id}\`.`
+        : "";
+      if (awaitLand) {
+        const sent = await send(target.id, awaitLandText(item) + holdHint, { serverPing: true });
+        if (sent?.delivered === false) continue;
+        awaitLandNudged.set(k, awaitLand);
+        episode.set(k, { acted: true, at: t0 });
+        log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-kick lane=${lane.laneId} item=${item} await-land` });
+        results.push({ lane: lane.laneId, action: "kick", item });
+        continue;
+      }
       for (const key of [...itemState.keys()]) if (key.startsWith(`${k}|`) && key !== `${k}|${item}`) itemState.delete(key); // item changed: reset
       const st = itemState.get(`${k}|${item}`);
       if (st) {
@@ -1012,9 +1084,6 @@ export function createIdleLaneKick({
       }
       episode.set(k, { acted: true, at: t0 });
       itemState.set(`${k}|${item}`, { at: t0, escalated: false });
-      const holdHint = card?.status === "parked"
-        ? ` Inbox card ${card.id} is untriaged. To hold it, run \`vs inbox triage --park ${card.id}\`.`
-        : "";
       await send(target.id, kickText(item) + holdHint, { serverPing: true });
       log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-kick lane=${lane.laneId} item=${item}` });
       results.push({ lane: lane.laneId, action: "kick", item });
