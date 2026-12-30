@@ -391,6 +391,7 @@ export function newFoldState() {
     exited: false,
     archivedAt: null,
     hasLast: false,
+    lastSeq: undefined,
     lastTs: undefined,
     lastLiveTs: undefined, // last event that proves a child ran: meta/archive appends happen on lost agents too
     lastPromptTs: undefined, // last input/created event (the "most recent prompt/created" clock for staleness)
@@ -415,6 +416,7 @@ export function feedFoldLine(st, line) {
   try { e = JSON.parse(line); } catch { st.invalidLine = true; return; }
   if (typeof e?.type !== "string") { st.invalidLine = true; return; }
   st.hasLast = true;
+  st.lastSeq = e.seq;
   st.lastTs = e?.ts;
   applyToolEvent(st.tools, e);
   if (e.type !== "meta" && e.type !== "archive") st.lastLiveTs = e.ts;
@@ -469,6 +471,7 @@ export function finishFold(id, st, home, env, liveness) {
   return toAgent({
     id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}),
     status: st.exited ? "exited" : status, createdAt: created.ts, updatedAt: st.hasLast ? st.lastTs : undefined, archivedAt: st.archivedAt,
+    lastSeq: st.lastSeq,
     lastPromptAt: st.lastPromptTs ?? null, lastProgressAt: st.lastProgressTs ?? null,
     usage: st.usage, turns: st.turns ?? 0, pendingPermissions: [...st.perms.values()], resumable, openTool: oldestOpenTool(st.tools), bgHeld: st.bgHeld === true && status === "idle" && !st.exited,
     ...(status === "queued" && !st.exited && st.queued ? { queued: st.queued } : {}),

@@ -8,7 +8,7 @@ import { Runner } from '../runner/runner.mjs';
 import { createServer, writeDiscovery } from '../runner/server.mjs';
 import { killTree } from '../runner/spawn.mjs';
 import { RunnerClient } from '../server/backend/runner-client.mjs';
-import { RunnerBackend, SPAWN_TIMING, isAutoArchivedAgent, isAutoArchivedWorker, isTurnProgressEvent, scanLogProgress, toTimeline, readRunnerAgentSync } from '../server/backend/runner-backend.mjs';
+import { RunnerBackend, SPAWN_TIMING, isAutoArchivedAgent, isAutoArchivedWorker, isTurnProgressEvent, scanLogProgress, toTimeline, readRunnerAgentSync, newFoldState, feedFoldLine, finishFold } from '../server/backend/runner-backend.mjs';
 import { getBackend } from '../server/backend/index.mjs';
 
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'vs-rb-'));
@@ -617,6 +617,18 @@ test('runner API: the timeline route forwards direction + cursor to fetchAgentTi
   await run('/__vibesquad/runner/agents/rn-abc/timeline?limit=60&direction=before&cursor=42');
   assert.deepEqual(calls[0], { limit: 60 });
   assert.deepEqual(calls[1], { limit: 60, direction: 'before', cursor: { epoch: 'runner', seq: 42 } });
+});
+
+test('finishFold exposes the final event sequence when it is usable', () => {
+  const state = newFoldState();
+  const snapshot = () => finishFold('rn-seq', state, undefined, undefined, null);
+  feedFoldLine(state, JSON.stringify({ type: 'created', seq: 0, ts: 1000, provider: 'claude', cwd: '.' }));
+  assert.equal(snapshot().lastSeq, 0);
+  feedFoldLine(state, JSON.stringify({ type: 'meta', seq: 7, ts: 1001, patch: {} }));
+  feedFoldLine(state, '{'); // An incomplete line is not an event.
+  assert.equal(snapshot().lastSeq, 7);
+  feedFoldLine(state, JSON.stringify({ type: 'status', status: 'idle', ts: 1002 }));
+  assert.equal(Object.hasOwn(snapshot(), 'lastSeq'), false, 'an event without a sequence clears the previous cursor');
 });
 
 test('Q1: readRunnerAgentSync exposes queued {ahead} for a queued agent (sync path must not drop it)', () => {

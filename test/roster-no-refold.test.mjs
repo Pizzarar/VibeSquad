@@ -45,6 +45,29 @@ const byId = (xs) => [...xs].sort((a, b) => (a.id < b.id ? -1 : 1));
 const parity = (h, msg) => assert.deepEqual(byId(listRunnerAgentsSync({ env: h.env })), byId(foldAllRunnerAgentsSync({ env: h.env })), msg);
 const indexOf = (h) => JSON.parse(fs.readFileSync(path.join(h.rhome, INDEX_FILE), "utf8"));
 
+test("listRunnerAgentsSync keeps lastSeq across a cached fold and an appended tail", () => {
+  const h = mkHome("vs-rnr-seq-");
+  const file = path.join(h.dir, "rn-seq.jsonl");
+  const snapshot = () => listRunnerAgentsSync({ env: h.env })[0];
+  const saved = () => indexOf(h).entries["rn-seq"].state;
+  const past = new Date(Date.now() - 10_000);
+  fs.writeFileSync(file, created("rn-seq") + line(5, "status", { status: "idle" }));
+  fs.utimesSync(file, past, past);
+
+  assert.equal(snapshot().lastSeq, 5, "cold index");
+  assert.equal(saved().lastSeq, 5, "sequence persisted in the index");
+  assert.equal(snapshot().lastSeq, 5, "warm index");
+
+  const tail = line(9, "meta", { patch: { title: "updated" } });
+  fs.appendFileSync(file, tail.slice(0, -1));
+  assert.equal(snapshot().lastSeq, 9, "resumed fold includes the unterminated event");
+  assert.equal(saved().lastSeq, 5, "unterminated event stays out of the saved fold");
+
+  fs.appendFileSync(file, "\n");
+  assert.equal(snapshot().lastSeq, 9, "complete event advances the saved fold");
+  assert.equal(saved().lastSeq, 9);
+});
+
 test("index parity: appends, rewrite, shrink, and a last line without its newline", () => {
   const h = mkHome("vs-rnr-par-");
   const p = (id) => path.join(h.dir, `${id}.jsonl`);
