@@ -1513,12 +1513,15 @@ function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
     const hLines = heading.split("\n");
     const setext = hLines.length >= 2 ? SETEXT_UNDERLINE_RE.exec(hLines.at(-1)) : null;
     if (!setext) return clipFn(heading, limit, true);
-    const title = hLines.slice(0, -1).join("\n").trimEnd();
+    // A truncated continuation such as "- …(cut)" can start a new Markdown block.
+    const title = hLines.slice(0, -1)
+      .map((line, i) => i === 0 ? line.trimEnd() : line.trim())
+      .join(" ");
     const mark = setext[1][0];
     const clipped = clipFn(title, limit - 4, true);
     if (clipped) return `${clipped}\n${mark.repeat(3)}`;
     const atxPrefix = mark === "=" ? "# " : "## ";
-    const atxTitle = clipFn(title.replace(/\s*\n\s*/g, " "), limit - atxPrefix.length, true);
+    const atxTitle = clipFn(title, limit - atxPrefix.length, true);
     return atxTitle ? `${atxPrefix}${atxTitle}` : "";
   };
   const hPart = clipHeading(piece.heading, hLimit);

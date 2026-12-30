@@ -7994,6 +7994,33 @@ test("Conf149 M2: shortened Setext (=== and ---) headings still parse as heading
   }
 });
 
+test("idea-4030: clipping multiline Setext titles keeps dash continuations on the title line", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  // Saturated excerpts leave 2,400 chars for the baseline. After the Slate label,
+  // the heading gets 953 chars, with 941 available before the cut marker and underline.
+  const headingLimit = 953;
+  for (const { mark, leadLength, continuation } of [
+    { mark: "=", leadLength: 939, continuation: "-continuation " },
+    { mark: "-", leadLength: 900, continuation: "    - continuation " },
+  ]) {
+    const lead = "Baseline ".padEnd(leadLength, "T");
+    const title = `${lead}\n${continuation}${"C".repeat(200)}`;
+    const out = buildChangesPacketWithBaseline({
+      title: "Multiline Setext",
+      lineup: [seat],
+      slate: `${title}\n${mark.repeat(3)}\n${"Detail. ".repeat(350)}\n\n## Proposals\n${"Plan. ".repeat(900)}`,
+      docs: [{ name: "notes.md", text: "Notes. ".repeat(600) }],
+      rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }],
+    });
+    const [titleLine, underline] = out.baselineParts[0].split("\n");
+    const joinedTitle = `${lead} ${continuation.trimStart()}${"C".repeat(200)}`;
+    assert.equal(titleLine, `${joinedTitle.slice(0, headingLimit - 12)} …(cut)`);
+    assert.equal(underline, mark.repeat(3));
+    assert.ok(titleLine.length + 1 + underline.length <= headingLimit);
+    assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  }
+});
+
 test("Conf149 property: depth 2-5 with mixed fence lengths and Setext headings (levels 1 and 2 only)", () => {
   const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
   const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(400) }];
