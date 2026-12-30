@@ -64,7 +64,7 @@ Then **human check**: open `http://localhost:4180` in a browser on the host (or 
 Same as [core/vibesquad.md](../core/vibesquad.md) from the provider check onward: check your provider under **Settings → Models & Providers**, then add or configure your Squad folders.
 
 ## Optional: systemd user service
-To keep VibeSquad running in the background and start it on boot without an interactive login session, save `vibesquad.service` in your user systemd unit directory (UNVERIFIED: not tested in a clean-room Linux install):
+To keep VibeSquad running in the background and start it on boot without an interactive login session, save `~/.config/systemd/user/vibesquad.service` (UNVERIFIED: not tested in a clean-room Linux install):
 
 ```ini
 [Unit]

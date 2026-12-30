@@ -13,7 +13,11 @@ How to use it:
 
 **VibeSquad:** choose the **Review** role. It takes the first eligible family in the Review order that did not write the change and skips routes that have hit their limits. Run `vs profiles --role review` to see the order.
 
-Tier A security review needs an independent family across the full change unless the owner explicitly waives independence. Other stakes can fall back when independent routes are capped or disabled. VibeSquad prefers an eligible model line that did not write the change. If no line is free, an eligible line can give a binding self-review, with a cross-family spot-check queued after merge. For some changes with multiple known writer families, the router can also use a reviewer from one of those families. If no fallback is eligible, review waits.
+Tier A security review needs a different family across the whole change unless the owner waives that requirement.
+
+For other work, VibeSquad can use the writer’s family if every independent provider is capped or disabled. It first looks for an eligible model line that did not write the change. If none is free, it can use the same line. Either way, it queues a check by another family after merge.
+
+If several known families wrote the change, one of them may review it. If no eligible reviewer is available, the review waits.
 
 Used in [Step 3](../Guide/03-back-to-you.md). Part of [ROLO](../ROLO.md): Own.
 
