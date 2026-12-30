@@ -1,6 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -148,4 +148,46 @@ test("all retired coordinator aliases preserve late owner messages", (t) => {
     assert.deepEqual(runs.get(id).prompts, [], role);
   }
   assert.equal(undelivered(runner).length, 5);
+});
+
+test("a queued resend stays undelivered if its coordinator is replaced before dispatch", (t) => {
+  const { runner, runs, lead } = fixture(t);
+  const source = lead({ role: "former-lead" });
+  const target = lead({ ord: "1" });
+  runner.send(source, text, { owner: true });
+  const [{ seq }] = runner.undeliveredOwnerInputs("sample", "sample");
+  runner.setRestartGate(60_000);
+  assert.equal(runner.send(target, text, { owner: true, resendOwnerInput: { agentId: source, seq } }).queued, true);
+  const current = lead({ ord: "2" });
+  runner.clearRestartGate();
+  assert.deepEqual(runs.get(target).prompts, []);
+  const [notice] = runner.undeliveredOwnerInputs("sample", "sample");
+  assert.equal(notice.agentId, target);
+  runner.send(current, text, { owner: true, resendOwnerInput: { agentId: target, seq: notice.seq } });
+  assert.deepEqual(runs.get(current).prompts.map(row => row.text), [text]);
+});
+
+test("a pre-lane ledger entry follows its source lane at the time it was logged", (t) => {
+  const { runner, lead } = fixture(t);
+  const source = lead({ lane: "sample" });
+  const row = runner.store.append(source, "input", { text, ownerInput: { text, team: "sample" } });
+  runner.store.append(source, "owner-input-delivery", { input: row.seq, outcome: "undelivered" });
+  runner.updateMeta(source, { labels: { lane: "other", role: "former-lead" } });
+  assert.deepEqual(runner.undeliveredOwnerInputs("sample", "sample").map(notice => notice.seq), [row.seq]);
+  assert.deepEqual(runner.undeliveredOwnerInputs("sample", "other"), []);
+});
+
+test("registered lane aliases resolve to the same owner notice scope", (t) => {
+  writeFileSync(path.join(process.env.VIBESQUAD_HOME, "teams.json"), JSON.stringify({
+    teams: [{ id: "sample", lanes: [{ id: "sample", aliases: ["former-name"] }, { id: "other" }] }],
+  }));
+  const { runner, lead } = fixture(t);
+  const source = lead({ lane: "former-name", role: "former-lead" });
+  const current = lead();
+  runner.send(source, text, { owner: true });
+  const [notice] = runner.undeliveredOwnerInputs("sample", "sample");
+  assert.equal(notice.lane, "sample");
+  assert.deepEqual(runner.undeliveredOwnerInputs("sample", "other"), []);
+  runner.send(current, text, { owner: true, resendOwnerInput: { agentId: source, seq: notice.seq } });
+  assert.deepEqual(runner.undeliveredOwnerInputs("sample", "sample"), []);
 });

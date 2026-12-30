@@ -21,7 +21,7 @@ import { applyEnvRedactShim, applyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, i
 import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
-import { isRetiredRole, resolveLeadWinner } from '../server/identity.mjs';
+import { isRetiredRole, loadTeamsRegistry, resolveLaneQuery, resolveLeadWinner } from '../server/identity.mjs';
 import { isOwnerInputRow, OWNER_RESEND_CONFLICT } from '../server/input-provenance.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
@@ -47,6 +47,11 @@ const OWNER_COORDINATOR_ROLES = ['lead', 'overlord'];
 const RETIRED_LEAD_ROLES = ['former-lead', 'old-lead', 'retired', 'old'];
 const RETIRED_COORDINATOR_ROLES = [...RETIRED_LEAD_ROLES, 'former-overlord'];
 const scopeKey = value => String(value ?? '').trim().toLowerCase();
+function ownerLaneInTeam(team, lane, teams) {
+  if (!team || !lane) return lane;
+  const hit = resolveLaneQuery(lane, teams, team);
+  return scopeKey(hit?.team?.id) === team ? scopeKey(hit.lane.id) : lane;
+}
 const resendConflict = () => Object.assign(
   new Error('The message or current coordinator changed. Refresh One Chat and try again.'),
   { status: 409, code: OWNER_RESEND_CONFLICT },
@@ -3323,7 +3328,7 @@ export class Runner {
     // An authenticated agent's IDs cannot collide with the owner's or another sender's.
     const receipts = this.#inputReceipts;
     const now = performance.now();
-    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId, ...(source ? [source.agentId, source.seq, opts.ownerText ?? text] : [])]);
+    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId, ...(source ? [source.agentId, source.seq] : [])]);
     const targetKey = redirectedTo ? JSON.stringify([targetId, opts.senderId ?? null, clientMsgId]) : key;
     const previous = receipts.get(key) ?? (targetKey !== key ? receipts.get(targetKey) : undefined);
     if (previous && previous.expiresAt > now) return withRedirect({ ...previous.ack });
@@ -3454,7 +3459,7 @@ export class Runner {
         run: () => this._deliverJob(job),
         ...(g.slash ? { slash: true } : {}),
         ...(ownTurn ? { ownTurn: true } : {}),
-        ...(provenance.ownerInput && i === mineAt ? { ownerInput: seq } : {}),
+        ...(provenance.ownerInput && i === mineAt ? { ownerInput: seq, ...(opts.resendOwnerInput ? { ownerResend: true } : {}) } : {}),
         ...this._turnJob(id, g, ownTurn),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only
@@ -3528,7 +3533,11 @@ export class Runner {
     if (ownerReceipt && !ownerReceipt.pending()) return;
     if (ownerReceipt) {
       const current = this._fold(job.id);
-      if (current.exit || current.archivedAt || isRetiredMeta(current.meta)) { ownerReceipt.settle(false); return; }
+      if (current.exit || current.archived || isRetiredMeta(current.meta) ||
+        (job.ownerResend && !this._isCurrentOwnerCoordinator(job.id, current.ownerInputs.get(job.ownerInput), { dispatching: true }))) {
+        ownerReceipt.settle(false);
+        return;
+      }
     }
     const entry = this.live.get(job.id) ?? this._resume(job.id, job.spec, { yieldHolds: job.yieldHolds !== false, owner: job.owner === true });
     this._noteOverCap(job, entry);
@@ -3548,18 +3557,27 @@ export class Runner {
     this.queue = this.queue.filter((job) => job.id !== id || job.ownerInput === undefined);
   }
 
-  _isCurrentOwnerCoordinator(id, input) {
+  _isCurrentOwnerCoordinator(id, input, { dispatching = false } = {}) {
     if (!input.team || !input.lane) return false;
+    const teams = loadTeamsRegistry(undefined, { rewriteBom: false });
+    const inputLane = ownerLaneInTeam(input.team, input.lane, teams);
     const candidates = [];
     for (const other of this.store.ids()) {
-      const fold = this._fold(other);
-      if (!fold?.created || fold.exit || fold.archivedAt || isRetiredMeta(fold.meta)) continue;
+      const fold = this._foldsWarm ? (this.folds.get(other) ?? this._fold(other)) : this._fold(other);
+      if (!fold?.created || fold.exit || fold.archived || isRetiredMeta(fold.meta)) continue;
       const { role, team, lane, labels } = identityOf(fold.meta);
-      if (!OWNER_COORDINATOR_ROLES.includes(role) || scopeKey(team) !== input.team || scopeKey(lane) !== input.lane ||
-        /^(1|true)$/i.test(String(labels.orphan ?? '').trim()) || /^\s*\(old\)/i.test(fold.meta?.title ?? '')) continue;
-      const status = !this.live.has(other) && fold.status !== 'parked' && !this.queue.some(j => j.id === other) ? 'lost' : fold.status;
-      if (status === 'lost' || status === 'error' || labels['handoff-successor']) continue;
-      candidates.push({ id: other, status, labels: projectedLabels(fold.meta), title: fold.meta?.title, createdAt: new Date(fold.created.ts).toISOString() });
+      const teamKey = scopeKey(team);
+      if (!OWNER_COORDINATOR_ROLES.includes(role) || teamKey !== input.team ||
+        ownerLaneInTeam(teamKey, scopeKey(lane), teams) !== inputLane ||
+        /^(1|true)$/i.test(String(labels.orphan ?? '').trim()) || /^\s*\(old\)/i.test(fold.meta?.title ?? '') ||
+        labels['handoff-successor']) continue;
+      const liveOrQueued = this.live.has(other) || fold.status === 'parked' || this.queue.some(j => j.id === other);
+      // The pump removes this job from the queue just before calling _deliverJob.
+      if ((!liveOrQueued && !(dispatching && other === id)) || fold.status === 'error') continue;
+      candidates.push({
+        id: other, status: fold.status, labels: projectedLabels(fold.meta), title: fold.meta?.title,
+        createdAt: new Date(Number.isFinite(fold.created.ts) ? fold.created.ts : 0).toISOString(),
+      });
     }
     const { winner, conflict } = resolveLeadWinner(candidates);
     return !conflict && winner?.id === id && !this._resolveRetiredLeadTarget(id).inSwap;
@@ -3567,14 +3585,18 @@ export class Runner {
 
   undeliveredOwnerInputs(team, lane) {
     const rows = [];
+    const teams = loadTeamsRegistry(undefined, { rewriteBom: false });
+    const teamKey = scopeKey(team);
+    const wantLane = ownerLaneInTeam(teamKey, scopeKey(lane), teams);
     // Boot folds all logs. A delivery write also folds the source before appending its outcome.
     const ids = this._foldsWarm ? this.folds.keys() : this.store.ids();
     for (const id of ids) {
       if (this._foldsWarm && !this.folds.get(id)?.ownerInputs.size) continue;
       for (const [seq, input] of this._fold(id)?.ownerInputs ?? []) {
-        if (input.undelivered && (team === undefined || scopeKey(team) === input.team) &&
-          (lane === undefined || scopeKey(lane) === input.lane)) {
-          rows.push({ agentId: id, seq, text: input.text, team: input.team, lane: input.lane, ts: input.ts });
+        if (!input.undelivered || (team !== undefined && teamKey !== input.team)) continue;
+        const inputLane = ownerLaneInTeam(input.team, input.lane, teams);
+        if (lane === undefined || wantLane === inputLane) {
+          rows.push({ agentId: id, seq, text: input.text, team: input.team, lane: inputLane, ts: input.ts });
         }
       }
     }
