@@ -17,7 +17,7 @@ import {
   validateFindingEvidenceV1,
 } from "../server/finding-evidence.mjs";
 import { toTimeline } from "../server/backend/runner-backend.mjs";
-import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { appendLog, createPlugin } from "../server/hooks/agent-duties.ts";
 import { handleProvidersApi } from "../server/providers-catalog.mjs";
 import { createVibesquadMiddleware, digestLogRecord } from "../server/vibesquad-api.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
@@ -368,7 +368,7 @@ test(
     const h = createHookHarness(agents, { timelineByAgent });
     const exportDay = "2026-01-15";
     const reviewAt = Date.parse(exportDay);
-    const usageRows = async () => {
+    const usageRows = async (expected = 2) => {
       let response;
       await handleProvidersApi({
         method: "GET",
@@ -381,8 +381,8 @@ test(
       assert.equal(response.status, 200, JSON.stringify(response.json));
       assert.equal(response.json.ok, true);
       const { total, rows } = response.json.reviewVerdictEvidence;
-      assert.equal(total, 2);
-      assert.equal(rows.length, 2);
+      assert.equal(total, expected);
+      assert.equal(rows.length, expected);
       return rows;
     };
 
@@ -568,9 +568,55 @@ test(
         assert.equal(Object.hasOwn(successor, "findingEvidence"), false);
         assert.deepEqual(prior.findingEvidence.findings, ["F1", "F2"]);
       });
+
+      await t.test("a competing done during inline delivery wins without retaining the losing metric", async () => {
+        const reviewer = { ...rev2, id: "rn-rev-race" };
+        const turnId = "47";
+        const winner = {
+          agent: reviewer.id,
+          lane: "usage",
+          type: "done",
+          text: "Competing completion",
+          refs: [reviewer.id],
+          verdict: { ...dones1[1].verdict, reviewer: reviewer.id },
+        };
+        agents.set(reviewer.id, reviewer);
+        timelineByAgent.set(reviewer.id, projectCompletedTurn([
+          `PASS 0/1/0 ${git.tip2}`,
+          "- [M] F3: missing check in app.mjs",
+          "```vs:finding-evidence",
+          JSON.stringify({ v: 1, findings: ["F3"], dispositions: [] }),
+          "```",
+        ].join("\n"), Number(turnId)));
+        writeFileSync(path.join(vsHome, "runner", "agents", `${reviewer.id}.jsonl`), JSON.stringify({
+          seq: 0, type: "created", ts: reviewAt, cwd: reviewer.cwd, provider: "claude", meta: reviewer.labels,
+        }) + "\n");
+        t.mock.timers.setTime(reviewAt + 3000);
+        const race = createHookHarness(agents, {
+          timelineByAgent,
+          deps: {
+            async queueInboxCard() {
+              appendLog("vibesquad", winner);
+              return { ok: true };
+            },
+          },
+        });
+        try {
+          await race.emit("agent.turn_ended", { agent: reviewer, outcome: { kind: "completed" }, turnId });
+        } finally {
+          race.stop?.();
+        }
+        const entries = readSquadLog(vsHome).filter((e) => e.agent === reviewer.id);
+        assert.deepEqual(entries.filter((e) => e.type === "done"), [{ ts: new Date().toISOString(), ...winner }]);
+        const row = (await usageRows(3)).find((e) => e.reviewer === reviewer.id);
+        assert.equal(row.verdict, "PASS");
+        assert.equal(row.tip, git.tip2);
+        assert.equal(Object.hasOwn(row, "findingEvidence"), false);
+        assert.equal(entries.filter((e) => e.text === REVIEW_FINDING_EVIDENCE_TEXT).length, 0);
+      });
       t.mock.timers.reset();
 
-      // 4. Watch / lead-delivery suppression (laneLeadHasFinal = true) still records metric before suppressing done
+      // 4. Watch / lead-delivery suppression (laneLeadHasFinal = true) retains evidence
       const revWatch = {
         ...rev1,
         id: "rn-rev-watch",
@@ -608,7 +654,7 @@ test(
         await hWatch.emit("agent.turn_ended", { agent: revWatch, outcome: { kind: "completed" }, turnId: "51" });
         const watchMetrics = readSquadLog(vsHome).filter((e) => e.type === "metric" && e.text === REVIEW_FINDING_EVIDENCE_TEXT && e.agent === "rn-rev-watch");
         const donesAfterWatch = readSquadLog(vsHome).filter((e) => e.type === "done" && (e.refs ?? []).includes("rn-rev-watch")).length;
-        assert.equal(watchMetrics.length, 1, "metric recorded before laneLeadHasFinal suppression");
+        assert.equal(watchMetrics.length, 1, "metric retained after laneLeadHasFinal suppression");
         assert.equal(donesAfterWatch, donesBeforeWatch, "done suppressed by laneLeadHasFinal");
       } finally {
         hWatch.stop?.();

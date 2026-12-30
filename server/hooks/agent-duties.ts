@@ -8194,8 +8194,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const boundTurnId = verdict && parts?.reviewCompletionTurnId && verdict.reviewer === workerId
           ? parts.reviewCompletionTurnId
           : null;
-        // idea-4392 E2b: record server-bound finding evidence directly before watch/lead delivery suppression.
-        // Validation or persistence failures leave evidence unavailable and preserve the verdict and its delivery.
+        // Prepare server-bound evidence before delivery checks. A competing done owns its own evidence.
+        let findingEvidence: FindingEvidenceV1 | null = null;
         if (isRev && verdict && boundTurnId) {
           try {
             const extracted = extractFindingEvidenceBlock(parts?.boundFinal ?? "");
@@ -8227,7 +8227,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   if (!target) {
                     log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: unresolved-target-binding`);
                   } else if ((turnEpoch.get(workerId) ?? 0) === epoch) {
-                    const findingEvidence = buildFindingEvidenceV1({
+                    findingEvidence = buildFindingEvidenceV1({
                       parsedBlock: extracted.block,
                       reviewer: workerId,
                       turnId: boundTurnId,
@@ -8237,16 +8237,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                     });
                     if (!findingEvidence) {
                       log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: invalid-record`);
-                    } else {
-                      const writeEvidence = deps.appendFindingEvidenceLog ?? appendLog;
-                      writeEvidence(teamId, {
-                        agent: workerId,
-                        lane,
-                        type: "metric",
-                        text: REVIEW_FINDING_EVIDENCE_TEXT,
-                        refs: [workerId],
-                        findingEvidence,
-                      });
                     }
                   }
                 }
@@ -8271,19 +8261,37 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
         // skip writing a duplicate [done] for work it already saw. Only that lead's own delivery counts (idea-450 H1).
-        if (await laneLeadHasFinal(paseo, teamId, lane, workerId, last)) return;
-        // Re-check after awaits: a new turn or an already-logged verdict for this turn wins.
+        const delivered = await laneLeadHasFinal(paseo, teamId, lane, workerId, last);
+        if (delivered && !findingEvidence) return;
+        // A new turn or a competing done suppresses both writes, even when the lead already has the final.
         if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
-        appendLog(teamId, {
-          agent: workerId,
-          lane,
-          type: "done",
-          text,
-          refs: [workerId],
-          ...(verdict ? { verdict } : {}),
-          ...(boundTurnId ? { reviewCompletionTurnId: boundTurnId } : {}),
-        }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
-        if (tid && (turnEpoch.get(workerId) ?? 0) === epoch) persistDigestedTurn(workerId, tid);
+        if (!delivered) {
+          appendLog(teamId, {
+            agent: workerId,
+            lane,
+            type: "done",
+            text,
+            refs: [workerId],
+            ...(verdict ? { verdict } : {}),
+            ...(boundTurnId ? { reviewCompletionTurnId: boundTurnId } : {}),
+          }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
+        }
+        if (findingEvidence) {
+          try {
+            const writeEvidence = deps.appendFindingEvidenceLog ?? appendLog;
+            writeEvidence(teamId, {
+              agent: workerId,
+              lane,
+              type: "metric",
+              text: REVIEW_FINDING_EVIDENCE_TEXT,
+              refs: [workerId],
+              findingEvidence,
+            });
+          } catch (err) {
+            log(`review finding evidence failed for ${workerId} turn ${boundTurnId}: ${err}`);
+          }
+        }
+        if (!delivered && tid && (turnEpoch.get(workerId) ?? 0) === epoch) persistDigestedTurn(workerId, tid);
       } catch (err) {
         log(`inline digest failed for ${workerId}: ${err}`);
       } finally {
