@@ -84,11 +84,34 @@ test("persist: first load writes once and logs leftover drift once; second load 
   assert.equal(log.length, 1);
   assert.equal(log[0].type, "metric");
   assert.match(log[0].text, /^template-drift: bare .*no-hub-lane,no-paths/);
+  const seen = JSON.parse(readFileSync(path.join(dir, "template-drift-seen.json"), "utf8"));
+  assert.equal(seen.bare, "no-hub-lane,no-paths");
   const second = await persistTemplateReconcile(dir);
   assert.equal(second.changed, false);
   assert.deepEqual(second.auto, []);
   assert.equal(readFileSync(file, "utf8"), once);
   assert.equal(readFileSync(path.join(dir, "teams", "bare", "log.jsonl"), "utf8").trim().split(NL).length, 1, "drift metric not repeated");
+});
+
+test("persist: reports drift without writing the seen file to the real home under tests", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "vs-bug-guard-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, "real-home");
+  const file = path.join(dir, "teams.json");
+  const teams = backfillBugLanes([{ id: "bare", name: "bare", lanes: [] }]);
+  writeFileSync(file, JSON.stringify({ teams }));
+  t.mock.property(process, "env", {
+    ...process.env,
+    VIBESQUAD_TEAMS_FILE: file,
+    VIBESQUAD_HOME: home,
+    VS_TEST_REAL_HOME: home,
+    VS_ALLOW_REAL_HOME: "0",
+  });
+
+  const result = await persistTemplateReconcile(dir);
+  assert.equal(result.changed, false);
+  assert.deepEqual(result.logOnly.map(({ rule }) => rule), ["no-hub-lane", "no-paths"]);
+  assert.throws(() => readFileSync(path.join(home, "template-drift-seen.json")), { code: "ENOENT" });
 });
 
 test("vs inbox add --lane bug files into the caller's Squad bug lane; the explicit id works too", (t) => {

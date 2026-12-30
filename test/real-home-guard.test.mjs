@@ -63,6 +63,29 @@ test("idea-1383: '..tmp' children inside VS_TEST_REAL_HOME are forbidden while s
   }
 });
 
+test("guard resolves symlinks into the real home for existing and missing targets", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-guard-links-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, "real-home");
+  fs.mkdirSync(home);
+  const existing = path.join(home, "existing");
+  fs.writeFileSync(existing, "");
+  const alias = path.join(dir, "alias");
+  fs.symlinkSync(home, alias, "junction");
+  t.mock.property(process, "env", { ...process.env, VS_TEST_REAL_HOME: home, VS_ALLOW_REAL_HOME: "0" });
+
+  assert.ok(isForbiddenRealHome(path.join(alias, "existing")));
+  assert.ok(isForbiddenRealHome(path.join(alias, "missing-dir", "missing-file")));
+  assert.ok(!isForbiddenRealHome(path.join(dir, "outside", "missing-file")));
+
+  const dangling = path.join(dir, "dangling");
+  fs.symlinkSync(path.join(home, "missing-dir"), dangling, "junction");
+  assert.ok(isForbiddenRealHome(dangling));
+
+  process.env.VS_TEST_REAL_HOME = alias;
+  assert.ok(isForbiddenRealHome(existing));
+});
+
 test("teams-file never resolves to the real home teams.json when VIBESQUAD_HOME is unset", () => {
   const prev = { h: process.env.VIBESQUAD_HOME, i: process.env.VIBESQUAD_IGNORE_HOME_TEAMS, t: process.env.VIBESQUAD_TEAMS_FILE };
   delete process.env.VIBESQUAD_HOME;
