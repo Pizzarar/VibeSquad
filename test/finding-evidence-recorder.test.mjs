@@ -17,6 +17,7 @@ import {
 } from "../server/finding-evidence.mjs";
 import { toTimeline } from "../server/backend/runner-backend.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { handleProvidersApi } from "../server/providers-catalog.mjs";
 import { createVibesquadMiddleware, digestLogRecord } from "../server/vibesquad-api.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
 
@@ -94,7 +95,7 @@ function readSquadLog(vsHome, teamId = "vibesquad") {
 }
 
 function withIsolatedEnv(fn) {
-  return async () => {
+  return async (t) => {
     const root = testTmpRoot();
     const vsHome = path.join(root, "vs-home");
     mkdirSync(vsHome, { recursive: true });
@@ -106,7 +107,7 @@ function withIsolatedEnv(fn) {
     delete process.env.VIBESQUAD_TEAMS_FILE;
     delete process.env.VIBESQUAD_IGNORE_HOME_TEAMS;
     try {
-      await fn({ root, vsHome });
+      await fn({ root, vsHome }, t);
     } finally {
       if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
       else process.env.VIBESQUAD_HOME = prevHome;
@@ -347,7 +348,7 @@ test("extractFindingEvidenceBlock & validateFindingEvidenceV1 enforce exact V1 s
 
 test(
   "E2b recorder hook: records versioned metric + done reviewCompletionTurnId for prior FAIL and successor PASS, handles watch suppression, replay, multi-turn, failures, and guards",
-  withIsolatedEnv(async ({ root, vsHome }) => {
+  withIsolatedEnv(async ({ root, vsHome }, t) => {
     const git = initGitRepoWithWorktree(root, "unit-demo");
     const unregisteredRepo = initGitRepoWithWorktree(path.join(root, "unreg"), "unit-unreg");
     process.env.VIBESQUAD_ROOT = git.repoDir;
@@ -364,8 +365,28 @@ test(
     const agents = new Map();
     const timelineByAgent = new Map();
     const h = createHookHarness(agents, { timelineByAgent });
+    const exportDay = "2026-01-15";
+    const reviewAt = Date.parse(exportDay);
+    const usageRows = async () => {
+      let response;
+      await handleProvidersApi({
+        method: "GET",
+        url: `/__vibesquad/providers/usage-export?format=json&squad=vibesquad&since=${exportDay}&until=${exportDay}`,
+      }, {}, {
+        home: vsHome,
+        git: () => "",
+        sendJson: (_res, status, body) => { response = { status, json: JSON.parse(JSON.stringify(body)) }; },
+      });
+      assert.equal(response.status, 200, JSON.stringify(response.json));
+      assert.equal(response.json.ok, true);
+      const { total, rows } = response.json.reviewVerdictEvidence;
+      assert.equal(total, 2);
+      assert.equal(rows.length, 2);
+      return rows;
+    };
 
     try {
+      t.mock.timers.enable({ apis: ["Date"], now: reviewAt });
       // 1. Prior Review (FAIL with two local findings F1, F2)
       const rev1Final = [
         `FAIL 0/2/0 ${git.tip1.slice(0, 10)}`,
@@ -442,6 +463,7 @@ test(
       };
       agents.set(rev2.id, rev2);
       timelineByAgent.set(rev2.id, projectCompletedTurn(rev2Final, 27));
+      t.mock.timers.setTime(reviewAt + 1000);
       await h.emit("agent.turn_ended", { agent: rev2, outcome: { kind: "completed" }, turnId: "27" });
 
       const entries1 = readSquadLog(vsHome);
@@ -490,14 +512,62 @@ test(
       });
       assert.equal(dones1[1].reviewCompletionTurnId, "27");
 
+      await t.test("E2b round trip exports fixed and false from persisted inline Review completions", async () => {
+        // The reader uses the runner's creation records to resolve each actor's
+        // checkout. The Review metric and verdict records come from the hook.
+        const runnerDir = path.join(vsHome, "runner", "agents");
+        mkdirSync(runnerDir, { recursive: true });
+        for (const [agent, provider] of [[rev1, "antigravity-cli"], [rev2, "claude"]]) {
+          writeFileSync(path.join(runnerDir, `${agent.id}.jsonl`), JSON.stringify({
+            seq: 0, type: "created", ts: reviewAt, cwd: agent.cwd, provider, meta: agent.labels,
+          }) + "\n");
+        }
+
+        const [successor, prior] = await usageRows();
+        assert.equal(prior.verdict, "FAIL");
+        assert.equal(successor.verdict, "PASS");
+        assert.deepEqual(prior.successor, {
+          provenance: "inferred", reviewer: rev2.id, tip: git.tip2, at: new Date(reviewAt + 1000).toISOString(),
+        });
+        const repo = path.basename(git.repoDir);
+        assert.deepEqual(prior.findingEvidence, {
+          v: 1, reviewer: rev1.id, turnId: "12", repo, branch: git.branch, tip: git.tip1,
+          findings: ["F1", "F2"], dispositions: [],
+        });
+        assert.deepEqual(successor.findingEvidence, {
+          v: 1, reviewer: rev2.id, turnId: "27", repo, branch: git.branch, tip: git.tip2, findings: [],
+          dispositions: [
+            {
+              prior: { reviewer: rev1.id, turnId: "12", findingId: "F1" },
+              state: "fixed", evidence: { kind: "reviewed-tip-file-line", path: "app.mjs", line: 1 },
+            },
+            {
+              prior: { reviewer: rev1.id, turnId: "12", findingId: "F2" },
+              state: "false", evidence: { kind: "reviewed-tip-file-line", path: "app.mjs", line: 1 },
+            },
+          ],
+        });
+      });
+
       // 3. Different turn on same reviewer at same tip and verdict
       await h.emit("agent.turn_started", { agent: rev2 });
       timelineByAgent.set(rev2.id, projectCompletedTurn(rev2Final, 39));
+      t.mock.timers.setTime(reviewAt + 2000);
       await h.emit("agent.turn_ended", { agent: rev2, outcome: { kind: "completed" }, turnId: "39" });
       const rev2Metrics = readSquadLog(vsHome).filter((e) => e.type === "metric" && e.text === REVIEW_FINDING_EVIDENCE_TEXT && e.agent === "rn-rev-2");
       const rev2Dones = readSquadLog(vsHome).filter((e) => e.type === "done" && e.agent === "rn-rev-2");
       assert.deepEqual(rev2Metrics.map((m) => m.findingEvidence.turnId), ["27", "39"]);
       assert.deepEqual(rev2Dones.map((d) => d.reviewCompletionTurnId), ["27", "39"]);
+
+      await t.test("E2b round trip preserves the verdict when competing completion turns block its evidence", async () => {
+        const [successor, prior] = await usageRows();
+        assert.equal(successor.reviewer, rev2.id);
+        assert.equal(successor.tip, git.tip2);
+        assert.equal(successor.verdict, "PASS");
+        assert.equal(Object.hasOwn(successor, "findingEvidence"), false);
+        assert.deepEqual(prior.findingEvidence.findings, ["F1", "F2"]);
+      });
+      t.mock.timers.reset();
 
       // 4. Watch / lead-delivery suppression (laneLeadHasFinal = true) still records metric before suppressing done
       const revWatch = {
