@@ -72,7 +72,8 @@ const STATE_FILE = "credit-alerts.json";
 
 // Auto circuit-breaker reasons written by server/backend/runner-backend.mjs capProviderOnUpstreamExit
 // ("insufficient balance...", "upstream failure...", "binary missing...", "third-party quota..." idea-1077, "provider quota..." idea-1101) plus BALANCE_ERROR_RE patterns.
-const AUTO_FAULT_REASON_RE = /^(?:insufficient balance|upstream failure|binary missing|third-party quota|provider quota)\b|insufficient[ _](?:account[ _])?balance|insufficient_quota|credit balance is too low|exceeded your current quota|\b402\W{0,3}payment required/i;
+// Require past-due billing status to end a clause so file names and report titles don't count.
+const AUTO_FAULT_REASON_RE = /^(?:insufficient balance|upstream failure|binary missing|third-party quota|provider quota)\b|insufficient[ _](?:account[ _])?balance|insufficient_quota|credit balance is too low|exceeded your current quota|\b402\W{0,3}payment required|\b(?:payment|billing|account|subscription)\s+(?:is\s+)?past[ -]due(?=["']?(?:$|[.!?,:;](?:\s|$)|[}\]]))/i;
 const AUTO_CAP_SOURCES = new Set(["auto", "breaker", "circuit-breaker", "balance", "upstream", "fault", "runner"]);
 const DELIBERATE_CAP_SOURCES = new Set(["cli", "manual", "owner", "user"]);
 const DELIBERATE_REASON_RE = /^(?:cli|manual|owner|user)\b|\b(?:cli|manual|owner)\s+cap\b/i;
