@@ -77,12 +77,8 @@ export async function openTaskUnits(tasksPath) {
 }
 
 // Match handoff language, not incidental mentions of a merge or a push.
-const AWAIT_LAND = [
-  /^wait(?:ing)?\s+(?:on\s+|for\s+)?(?:hub\d*|overlord)\s+(?:land(?:ing)?|push|merge)\b/i,
-  /^await(?:ing)?\s+(?:land(?:ing)?|push|merge)\b/i,
-  /^sent\s+(?:to\s+)?(?:hub\d*|overlord)\b[^\n]*?[,;.\s]\s*await(?:ing)?\s+(?:land(?:ing)?|push|merge)\b/i,
-];
-const LAND_HOLD = /\b(?:parked|escalat\w*|held|superseded|dropped|cancelled|owner[- ]hold|needs[- ]you|owner(?:'s)?\s+(?:approval|go|decision|say))\b|\b(?:await(?:ing)?|wait(?:ing)?\s+(?:on|for))\s+(?:the\s+)?owner\b/i;
+const AWAIT_LAND = /^(?:sent hub\d*|wait hub\d* push|await(?:ing)? land(?:ing)?)\b/i;
+const AWAIT_LAND_VETO = /hold|held|fail|park|cancel|escalat|owner/i;
 
 async function openTaskItems(tasksPath, onBlockedUnit, onAwaitLand) {
   const j = await readJsonAsync(tasksPath, {});
@@ -92,10 +88,8 @@ async function openTaskItems(tasksPath, onBlockedUnit, onAwaitLand) {
   if (onAwaitLand && Array.isArray(j?.units)) {
     const unfinished = j.units.filter((u) => String(u?.status).toLowerCase() !== "done");
     if (unfinished.length && unfinished.every((u) => {
-      if (String(u?.status).toLowerCase() !== "blocked" || !u.id) return false;
-      const fields = [oneLine(u.goal), oneLine(u.reason)];
-      return fields.every((field) => !LAND_HOLD.test(field)) &&
-        fields.some((field) => AWAIT_LAND.some((pattern) => pattern.test(field)));
+      return String(u?.status).toLowerCase() === "blocked" && u.id && !Object.hasOwn(u, "reason") &&
+        typeof u.goal === "string" && AWAIT_LAND.test(u.goal) && !AWAIT_LAND_VETO.test(u.goal);
     })) onAwaitLand(JSON.stringify(unfinished.map((u) => u.id).sort()));
   }
   return openUnitsOf(j).map(u => ({
@@ -839,7 +833,7 @@ export function createIdleLaneKick({
   }
 
   async function* awaitLandWork(lane, team, byLane, items) {
-    yield* items.filter((i) => i.inboxCardId);
+    yield* items.filter((i) => !i.unit);
     const { teamId, laneId } = lane;
     const hub = team?.lanes.find((l) => isHubLane(team, l));
     // The Squad inbox uses the hub's card holds and direction. Only unassigned cards may be taken here.
@@ -849,7 +843,7 @@ export function createIdleLaneKick({
     }
     // Leave another live lane's todo queue with its own agents.
     for (const def of team?.lanes ?? []) {
-      if (sameId(def.id, laneId) || ["done", "removed", "hidden"].includes(def.state) ||
+      if (sameId(def.id, laneId) || isHubLane(team, def) || ["done", "removed", "hidden"].includes(def.state) ||
           byLane.has(keyOf(teamId, def.id)) || isWorkWakeBlocked({ project: teamId, lane: def.id, role: "kick" }, storage)) continue;
       const todos = (await openWork(teamId, def.id, { unitsOnly: true }))
         .filter(({ unit }) => String(unit?.status).toLowerCase() === "todo");
@@ -1045,7 +1039,8 @@ export function createIdleLaneKick({
           workId, promiseRef: candidate.promiseRef ?? (awaitLand ? kickItem.promiseRef : undefined),
           kind: candidate.kind ?? (awaitLand ? kickItem.kind : undefined), kickItem, ...storage, state: readTickState() });
         if (awaitLand && workId && isWorkWakeBlocked({ ...scope, lane: candidate.sourceLane ?? lane.laneId, workId }, storage)) continue;
-        if (candidate.sourceLane && !gateFor(candidate.sourceLane).allowed) continue;
+        if (candidate.sourceLane && (laneControllerOf(lane.teamId, candidate.sourceLane, { teams: reg }) === "one-chat" ||
+            !gateFor(candidate.sourceLane).allowed)) continue;
         const gate = gateFor(lane.laneId);
         if (gate.allowed) {
           top = candidate;
@@ -1061,7 +1056,12 @@ export function createIdleLaneKick({
         ? ` Inbox card ${card.id} is untriaged. To hold it, run \`vs inbox triage --park ${card.id}\`.`
         : "";
       if (awaitLand) {
-        const sent = await send(target.id, awaitLandText(item) + holdHint, { serverPing: true });
+        const current = await refreshWork(k, lane.teamId, lane.laneId, t0, {});
+        if (current.awaitLand !== awaitLand ||
+            (!top.sourceLane && !current.items.some((candidate) => workKey(candidate) === workKey(top)))) continue;
+        if (top.sourceLane && laneControllerOf(lane.teamId, top.sourceLane, { teams: teams() }) === "one-chat") continue;
+        const source = top.sourceLane ? `${item} (source lane: ${top.sourceLane})` : item;
+        const sent = await send(target.id, awaitLandText(source) + holdHint, { serverPing: true });
         if (sent?.delivered === false) continue;
         awaitLandNudged.set(k, awaitLand);
         episode.set(k, { acted: true, at: t0 });
