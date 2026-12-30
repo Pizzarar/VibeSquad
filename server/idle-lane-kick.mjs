@@ -447,6 +447,7 @@ export function createIdleLaneKick({
   const laneWorkers = new Map(); // lane key -> workers turning at the previous observation
   const rearmAt = new Map(); // lane key -> observed completion with follow-up work
   const capacityNudgedAt = new Map(); // Squad id -> last capacity nudge delivered
+  let capacityIdleSince = new Map(); // standing lane key -> first tick continuously idle
   const noLeadTold = new Map(); // lane key -> the unit list (ids) the Overlord was told has no lead
   const noLeadSince = new Map(); // lane key -> first tick without a live lead (a handoff or restart gap is not a lane without a lead)
   const resumeClassic = new Set();
@@ -493,7 +494,7 @@ export function createIdleLaneKick({
   /** The clock was set back: move every stored stamp back with it, so elapsed times stay what they were. */
   function clockBack(by) {
     startedAt -= by;
-    for (const m of [idleSince, laneWorkAt, noLeadSince, rearmAt, capacityNudgedAt]) {
+    for (const m of [idleSince, laneWorkAt, noLeadSince, rearmAt, capacityNudgedAt, capacityIdleSince]) {
       for (const [key, at] of m) m.set(key, at - by);
     }
     for (const run of unitRuns.values()) {
@@ -708,63 +709,78 @@ export function createIdleLaneKick({
   async function nudgeIdleCapacity({ reg, agents, byLane, asleep, owners, readTickState, t0, results }) {
     let caps, inboxRead;
     const inbox = () => (inboxRead ??= readLaneInbox(baseHome));
+    const previousIdle = capacityIdleSince;
+    capacityIdleSince = new Map();
+
+    async function eligibleItem(teamId, laneId, items) {
+      for (const item of items) {
+        const card = item.inboxCardId && (await inbox()).find((c) => c.id === item.inboxCardId);
+        const workId = item.workId ?? card?.workId;
+        const scope = { project: teamId, lane: laneId, role: "kick", workId };
+        if (!isWorkWakeBlocked(scope, storage) && checkStudioSpawnGate({ team: teamId, lane: laneId, role: "kick",
+          workId, promiseRef: item.promiseRef, kind: item.kind, kickItem: card || item,
+          ...storage, state: readTickState() }).allowed) return item;
+      }
+    }
+
     for (const team of reg ?? []) {
       const teamKey = String(team.id).toLowerCase();
-      if (asleep.has(teamKey) || t0 - (capacityNudgedAt.get(teamKey) ?? -Infinity) < capacityNudgeMs) continue;
+      if (asleep.has(teamKey)) continue;
       const standing = (team.lanes ?? []).filter((l) => l.standing && !isHubLane(team, l) && !["done", "removed"].includes(l.state));
-      if (standing.length < 2) continue;
+      const settledLanes = [];
+      for (const def of standing) {
+        const k = keyOf(team.id, def.id);
+        const lane = byLane.get(k) ?? { teamId: team.id, laneId: def.id, agents: [] };
+        const target = lane.agents.find(({ role }) => role === "lead")?.a ??
+          lane.agents.find(({ role }) => role === "brainstorm" || role === "buddy")?.a;
+        if (lane.agents.some(({ a, role }) => role !== "worker" && BUSY.has(String(a.status ?? "").toLowerCase())) ||
+            runningLaneWorkers(agents, target, team.id, def.id).length ||
+            (target?.bgHeld && t0 - (idleSince.get(target.id) ?? t0) < BG_HELD_MAX_MS)) continue;
+        const since = previousIdle.get(k);
+        capacityIdleSince.set(k, since ?? t0);
+        if (since !== undefined && t0 - since >= idleMs) settledLanes.push(lane);
+      }
+      if (settledLanes.length < 2 || t0 - (capacityNudgedAt.get(teamKey) ?? -Infinity) < capacityNudgeMs) continue;
       const ov = hubLeadOf(agents, team, team.id, reg);
       if (!ov || ov === "one-chat" || !canTakeNudge(ov)) continue;
       const hub = team.lanes.find((l) => isHubLane(team, l));
+      const hubScope = { project: team.id, lane: hub.id, role: "kick" };
+      if (isWorkWakeBlocked(hubScope, storage)) continue;
       if (quietHoursRefusal({ squad: team.id, nowMs: t0, env, processEnv: env,
         file: baseHome ? join(baseHome, "settings.json") : undefined })) continue;
 
       caps ??= cappedFamilies();
-      const capped = (provider) => capKin(normalizeProviderFamily(provider) || provider).some((f) => caps.includes(f));
+      const capped = (provider) => capKin(String(normalizeProviderFamily(provider) || provider || "").toLowerCase())
+        .some((f) => caps.includes(f));
       if ((ov.provider && capped(ov.provider)) || !ROLE_PROVIDER_CHAINS.implement.some((provider) =>
         !capped(provider) && effectiveProviderMode(provider, baseHome ? { profilesPath: join(baseHome, "profiles.json") } : {}) === "active")) continue;
 
       owners ??= await armedOwners(agents);
       const idle = [];
-      for (const def of standing) {
-        const k = keyOf(team.id, def.id);
-        const scope = { project: team.id, lane: def.id, role: "kick" };
-        const lane = byLane.get(k) ?? { teamId: team.id, laneId: def.id, agents: [] };
-        const target = lane.agents.find(({ role }) => role === "lead")?.a ??
-          lane.agents.find(({ role }) => role === "brainstorm" || role === "buddy")?.a;
-        if (laneControllerOf(team.id, def.id, { teams: reg }) === "one-chat" || isWorkWakeBlocked(scope, storage) ||
-            lane.agents.some(({ a, role }) => a.pendingPermissions?.length || a.requiresAttention === true ||
-              owners.has(a.id) || (role !== "worker" && BUSY.has(String(a.status ?? "").toLowerCase()))) ||
-            runningLaneWorkers(agents, target, team.id, def.id).length ||
-            (target?.bgHeld && t0 - (idleSince.get(target.id) ?? t0) < BG_HELD_MAX_MS)) continue;
+      for (const lane of settledLanes) {
+        const { laneId } = lane;
+        const scope = { project: team.id, lane: laneId, role: "kick" };
+        if (laneControllerOf(team.id, laneId, { teams: reg }) === "one-chat" || isWorkWakeBlocked(scope, storage) ||
+            lane.agents.some(({ a }) => a.pendingPermissions?.length || a.requiresAttention === true || owners.has(a.id))) continue;
         let hasHeldWork = false;
         const markHeld = () => { hasHeldWork = true; };
-        const items = await openWork(team.id, def.id, { inbox, includeSpec: true, onHeldCard: markHeld, onBlockedUnit: markHeld });
+        const items = await openWork(team.id, laneId, { inbox, includeSpec: true, onHeldCard: markHeld, onBlockedUnit: markHeld });
         const units = items.filter((i) => i.unit);
-        const asked = await openNeedsYou(team.id, def.id, lane.agents.map(({ a }) => a));
+        const asked = await openNeedsYou(team.id, laneId, lane.agents.map(({ a }) => a));
         const [unit] = units.length ? await freeUnits(lane, units, readTickState, asked) : [];
-        let top = unit;
-        if (!top && !asked) {
-          for (const item of items.filter((i) => !i.unit)) {
-            const card = item.inboxCardId && (await inbox()).find((c) => c.id === item.inboxCardId);
-            if (checkStudioSpawnGate({ team: team.id, lane: def.id, role: "kick",
-              workId: item.workId, promiseRef: item.promiseRef, kind: item.kind, kickItem: card || item,
-              ...storage, state: readTickState() }).allowed) {
-              top = item;
-              break;
-            }
-          }
-        }
-        if (top || (!items.length && !asked && !hasHeldWork)) idle.push({ lane: def.id, top });
+        const top = unit ?? (asked ? undefined : await eligibleItem(team.id, laneId, items.filter((i) => !i.unit)));
+        if (top || (!items.length && !asked && !hasHeldWork)) idle.push({ lane: laneId, top });
       }
       if (idle.length < 2) continue;
-      const [squadItem] = idle.some(({ top }) => !top)
-        ? await openWork(team.id, hub.id, { inbox, squadInboxOnly: true }) : [];
+      const squadItem = idle.some(({ top }) => !top)
+        ? await eligibleItem(team.id, hub.id, await openWork(team.id, hub.id, { inbox, squadInboxOnly: true }))
+        : undefined;
       if (!squadItem && !idle.some(({ top }) => top)) continue;
       const current = await freshAgent(ov.id) ?? ov;
       const registry = teams();
       const latestTeam = registry?.find((t) => sameId(t.id, team.id));
-      if (!canTakeNudge(current) || hubLeadOf(agents, latestTeam, team.id, registry)?.id !== ov.id) continue;
+      if (!canTakeNudge(current) || hubLeadOf(agents, latestTeam, team.id, registry)?.id !== ov.id ||
+          isWorkWakeBlocked(hubScope, storage)) continue;
       const lines = idle.map(({ lane, top }) =>
         `- ${lane}: ${top ? oneLine(top.text ?? top) : "Available for a Squad item"}`);
       if (squadItem) lines.push(`Squad inbox: ${oneLine(squadItem.text ?? squadItem)}`);

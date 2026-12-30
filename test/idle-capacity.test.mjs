@@ -106,18 +106,58 @@ const capacityMessages = (s) => s.sent.filter(({ id, text }) => id === "OV" && /
 test("two standing idle lanes prompt their Overlord with each lane and top item", async () => {
   const s = capacitySetup();
   await s.tick();
-  await s.tick(IDLE_KICK_MIN);
+  assert.deepEqual(capacityMessages(s), []);
+  await s.tick(IDLE_KICK_MIN - 1);
+  assert.deepEqual(capacityMessages(s), []);
+  await s.tick(1);
   assert.equal(capacityMessages(s).length, 1);
   assert.match(capacityMessages(s)[0].text, /art[^\n]*idea-11 Draw map/);
   assert.match(capacityMessages(s)[0].text, /bug[^\n]*idea-12 Fix picker/);
 });
 
+test("a feature lead finishing a turn starts that lane's idle interval again", async () => {
+  const s = capacitySetup();
+  await s.tick();
+  s.agents[2].status = "running";
+  await s.tick(IDLE_KICK_MIN);
+  s.agents[2].status = "idle";
+  await s.tick(1);
+  await s.tick(IDLE_KICK_MIN - 1);
+  assert.deepEqual(capacityMessages(s), []);
+  await s.tick(1);
+  assert.equal(capacityMessages(s).length, 1);
+});
+
+test("a paused project with two empty lanes and an unassigned card sends no capacity nudge", async () => {
+  const s = capacitySetup();
+  s.cards([card("idea-20", "_unassigned", "Squad queue")]);
+  s.write("studio-scheduler/state.json", {
+    projects: { vs: { held: true } }, work: {}, slots: [],
+    events: [], opLog: {}, opOrder: [], pending: {}, waves: {},
+  });
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.deepEqual(capacityMessages(s), []);
+});
+
+test("an unassigned card must pass the hub's direction gate", async () => {
+  const s = capacitySetup();
+  s.cards([card("idea-20", "_unassigned", "Squad queue")]);
+  s.teams[0].direction = { autonomy: "health" };
+  s.write("teams.json", { teams: s.teams });
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.deepEqual(capacityMessages(s), []);
+});
+
 test("the Squad throttle holds even for changed items and survives a restart", async () => {
   const s = capacitySetup();
   await s.tick();
+  await s.tick(IDLE_KICK_MIN);
   assert.equal(capacityMessages(s).length, 1);
   s.cards([card("idea-11", "art", "Draw map"), card("idea-13", "bug", "Fix queue")]);
   s.restart();
+  await s.tick();
   await s.tick(29);
   assert.equal(capacityMessages(s).length, 1);
   await s.tick(1);
@@ -130,6 +170,7 @@ test("the Squad throttle holds even for changed items and survives a restart", a
 test("the throttle interval can be overridden for a tick test", async () => {
   const s = capacitySetup({ capacityNudgeMs: 2 * MIN });
   await s.tick();
+  await s.tick(IDLE_KICK_MIN);
   await s.tick(1);
   assert.equal(capacityMessages(s).length, 1);
   await s.tick(1);
@@ -139,6 +180,7 @@ test("the throttle interval can be overridden for a tick test", async () => {
 test("another Squad has its own throttle and receives only its own backlog", async () => {
   const s = capacitySetup();
   await s.tick();
+  await s.tick(IDLE_KICK_MIN);
   s.teams.push({ ...s.teams[0], id: "other" });
   for (const a of s.agents.slice()) {
     s.agents.push({ ...a, id: `other-${a.id}`, labels: { ...a.labels, team: "other" } });
@@ -148,6 +190,8 @@ test("another Squad has its own throttle and receives only its own backlog", asy
     { ...card("idea-22", "_unassigned", "Other queue"), teamId: "other" },
   ]);
   await s.tick(1);
+  assert.equal(s.sent.some(({ id }) => id === "other-OV"), false);
+  await s.tick(IDLE_KICK_MIN);
   assert.equal(capacityMessages(s).length, 1);
   const other = s.sent.find(({ id }) => id === "other-OV");
   assert.match(other.text, /idea-22 Other queue/);
@@ -159,6 +203,7 @@ test("two empty lanes can pick up an unassigned Squad card, including a lane wit
   s.agents.pop();
   s.cards([card("idea-20", "_unassigned", "Squad queue")]);
   await s.tick();
+  await s.tick(IDLE_KICK_MIN);
   assert.equal(capacityMessages(s).length, 1);
   assert.match(capacityMessages(s)[0].text, /bug: Available.*\n- art: Available.*\nSquad inbox: idea-20 Squad queue/);
 });
@@ -169,6 +214,7 @@ test("three idle lanes with recorded tasks name the first task in each lane", as
   s.cards([]);
   for (const lane of ["bug", "art", "ui"]) s.tasks([{ id: `${lane}-next`, status: "todo" }], lane);
   await s.tick();
+  await s.tick(IDLE_KICK_MIN);
   assert.equal(capacityMessages(s).length, 1);
   assert.match(capacityMessages(s)[0].text, /bug: bug-next\n- art: art-next\n- ui: ui-next/);
 });
@@ -178,6 +224,7 @@ test("an explicit open spec block counts as work for idle capacity", async () =>
   s.cards([]);
   s.write("docs/lanes/art/SPEC.md", "# Art\n\n- A1 DONE\n- A2 TODO Draw map\n", true);
   await s.tick();
+  await s.tick(IDLE_KICK_MIN);
   assert.equal(capacityMessages(s).length, 1);
   assert.match(capacityMessages(s)[0].text, /art: spec block A2/);
 });
