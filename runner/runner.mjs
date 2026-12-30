@@ -1836,7 +1836,8 @@ export class Runner {
         }
       }
     }
-    const afterCompact = Boolean(resume && this._fold(id)?.usage?.compacted === true);
+    let afterCompact = false;
+    try { afterCompact = Boolean(resume && this._fold(id)?.usage?.compacted === true); } catch { /* unreadable log: resume without the compaction hint */ }
     const shouldResendRules = resume ? (typeof resendRules === 'boolean' ? resendRules : afterCompact) : undefined;
     const shouldResendPrimer = resume && resendPrimer === true ? true : undefined;
     try {

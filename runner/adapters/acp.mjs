@@ -37,26 +37,28 @@ const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null &
 export function agyTranscriptPath(sessionId, home = process.env.VS_AGY_HOME || os.homedir()) {
   return path.join(home, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl');
 }
-// Reads only the tail of the file (a line can hold big tool args, so the window grows up to 4 MB). Returns undefined if
-// the file is missing/unreadable or has no PLANNER_RESPONSE yet.
-export function lastPlannerContext(file) {
+// Reads only the tail of the file (a line can hold big tool args, so the window grows up to 4 MB).
+// With a byte offset, only consider planner responses appended since the start of the turn.
+export function lastPlannerContext(file, since = 0) {
   let fd;
   try {
     fd = openSync(file, 'r');
     const size = fstatSync(fd).size;
+    const available = size - since;
+    if (available <= 0) return undefined;
     for (let win = 64 * 1024; ; win *= 4) {
-      const n = Math.min(size, win);
+      const n = Math.min(available, win);
       const buf = Buffer.alloc(n);
       readSync(fd, buf, 0, n, size - n);
       const lines = buf.toString('utf8').split('\n');
-      if (n < size) lines.shift(); // first line is cut mid-way
+      if (n < available) lines.shift(); // first line is cut mid-way
       for (let i = lines.length - 1; i >= 0; i--) {
         if (!lines[i].includes('"PLANNER_RESPONSE"')) continue;
         let m; try { m = JSON.parse(lines[i]); } catch { continue; }
         if (m.type !== 'PLANNER_RESPONSE' || !Number.isFinite(m.input_tokens)) continue;
         return m.input_tokens + (num(m.cache_read_tokens) ?? 0) + (num(m.output_tokens) ?? 0);
       }
-      if (n >= size || win >= 4 * 1024 * 1024) return undefined;
+      if (n >= available || win >= 4 * 1024 * 1024) return undefined;
     }
   } catch { return undefined; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ } }
 }
@@ -717,8 +719,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const synthCompact = SYNTH_COMPACT_PROVIDERS.has(PROVIDER_ALIASES[provider] ?? provider);
       // idea-3850: after a synthesized /compact (same process or resumed across a park), agy can emit a cached pre-compaction
       // usage_update at the start of the next turn (~100-260ms after session/prompt) before the model produces any output.
-      // Hold back the first pre-output usage_update until model output confirms a real reading; discard it on thought/output,
-      // cancel, or error so no consumer (lead-handoff, token-watch, worker-context-guard, UI meter) ever sees the stale count.
+      // Hold back the first pre-output usage_update. A later update or a fresh transcript reading can replace it.
       let postCompact = Boolean(synthCompact && afterCompact);
       let turnHasModelOutput = false;
       let postCompactHeld = null;
@@ -770,14 +771,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'tool_call': {
               if (promptInFlight && !compacting) {
                 turnHasModelOutput = true;
-                if (postCompact && postCompactHeld) {
-                  // agy emits the LLM call's real usage_update right before tool_call (0-25ms) when there is no preceding thought/output.
-                  const held = postCompactHeld;
-                  postCompactHeld = null;
-                  postCompact = false;
-                  ctxNow = held.used;
-                  emit('usage', { contextTokens: held.used, contextMax: held.size });
-                }
+                postCompactHeld = null; // the tool call alone cannot confirm the held usage_update
               }
               const rawCmd = u.kind === 'execute' ? (u.rawInput?.command ?? u.rawInput?.CommandLine ?? u.rawInput?.cmd ?? (typeof u.rawInput === 'string' ? u.rawInput : null)) : null;
               const command = typeof rawCmd === 'string' && rawCmd.trim() ? maskCommandSecrets(rawCmd).slice(0, 512) : undefined;
@@ -1261,8 +1255,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         compactHeld = null;
         turnHasModelOutput = false;
         postCompactHeld = null;
-        // K2b: where this turn's agy transcript lines start (the summarizing call's output is the fallback `after`).
-        const transcriptStart = compactPrompt && synthCompact && sessionId ? fileSizeOf(agyTranscriptPath(sessionId)) : undefined;
+        const transcript = synthCompact && sessionId ? agyTranscriptPath(sessionId) : undefined;
+        const transcriptStart = transcript && (compactPrompt || postCompact) ? fileSizeOf(transcript) : undefined;
         try {
           // Only here is the actual selection known and every queued turn
           // serialized behind the preceding turn_done, including on resume.
@@ -1318,7 +1312,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             let after = tok?.outputTokens > 0 ? tok.outputTokens : undefined;
             let afterSource = after !== undefined ? 'usage' : undefined;
             if (after === undefined && transcriptStart !== undefined) {
-              after = plannerOutputSince(agyTranscriptPath(sessionId), transcriptStart);
+              after = plannerOutputSince(transcript, transcriptStart);
               if (after !== undefined) afterSource = 'transcript';
             }
             if (!compactSeen) emit('compacted', { before: ctxNow || undefined, after, trigger: 'manual', synthesized: true, ...(afterSource ? { afterSource } : { unmeasured: true }) });
@@ -1333,17 +1327,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             }
           } else {
             const turnCancelled = cancelling || stopped || r?.stopReason === 'cancelled';
-            const heldPostCompact = postCompactHeld;
             postCompactHeld = null;
             if (compactPrompt) compactStarted = false;
             else if (!compactSeen && !compactStarted) compactReArmed = false;
             if (compactHeld) { ctxNow = compactHeld.used; emit('usage', { contextTokens: compactHeld.used, contextMax: compactHeld.size }); } // an ordinary turn after all
-            else if (heldPostCompact && !turnCancelled && r?.stopReason === 'end_turn' && !tok) {
-              // Completed turn with a single usage_update and no PromptResponse.usage (e.g. a real reading without streaming chunks).
-              postCompact = false;
-              ctxNow = heldPostCompact.used;
-              emit('usage', { contextTokens: heldPostCompact.used, contextMax: heldPostCompact.size });
-            }
             let estimated = false;
             if (!tok && ctxNow > 0 && ctxStart !== null) {
               const promptTokens = Math.ceil(text.length / 4);
@@ -1354,14 +1341,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             ctxPrev = postCompact && ctxNow === 0 ? null : ctxNow;
             // agy: exact last-call context from its transcript. Fallback (provider not agy, or no transcript file yet): the
             // turn's summed input+output, an UPPER BOUND that overstates by the number of model calls in the loop.
-            const ctxAgy = ctxNow > 0 || (PROVIDER_ALIASES[provider] ?? provider) !== 'antigravity-cli' || !sessionId ? undefined : lastPlannerContext(agyTranscriptPath(sessionId));
+            // After a compact, read even without totals and skip older lines so an empty turn keeps the compact estimate.
+            const readTranscript = postCompact ? !turnCancelled : Boolean(tok);
+            const ctxAgy = ctxNow === 0 && transcript && readTranscript ? lastPlannerContext(transcript, postCompact ? (transcriptStart ?? 0) : 0) : undefined;
+            const turnTokens = tok ? tok.inputTokens + tok.outputTokens : undefined;
             // contextTokens stays on the event (agy sends no usage_update) so the context meter keeps working
-            if (tok && !(turnCancelled && postCompact && !turnHasModelOutput)) {
+            if (ctxAgy !== undefined || (turnTokens !== undefined && (!postCompact || (!turnCancelled && turnTokens > 0)))) {
               if (postCompact && !turnCancelled) postCompact = false;
-              usage = { contextTokens: ctxNow > 0 ? ctxNow : (ctxAgy ?? tok.inputTokens + tok.outputTokens), ...(estimated ? { estimated: true } : {}) };
-            } else if (postCompact && !turnCancelled && turnHasModelOutput) {
-              // A completed turn that produced model output clears postCompact so later turns are never stuck.
-              postCompact = false;
+              usage = { contextTokens: ctxNow > 0 ? ctxNow : (ctxAgy ?? turnTokens), ...(estimated ? { estimated: true } : {}) };
             }
           }
           let turnCost = null;
