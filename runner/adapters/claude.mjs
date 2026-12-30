@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findBrowser, snapSafeTmpdir } from '../browser-env.mjs';
-import { killTree, spawnNoShell, spawnErrorMessage } from '../spawn.mjs';
+import { killTree, spawnNoShell, spawnErrorMessage, validateClaudeSpawnModel } from '../spawn.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { parseClaudeRateLimit } from '../limits.mjs';
@@ -227,6 +227,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
     lazyResume: true,
     cleanup(id) { for (const f of [promptFile(id), mcpFile(id)]) { try { rmSync(f, { force: true }); } catch { /* best effort */ } } }, // on archive; start rewrites them
     start({ id, model, cwd, meta = {}, systemPrompt, env, emit, onExit, resume }) {
+      validateClaudeSpawnModel(model, env);
       const spawnWarnings = [];
       const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
       if (resume) args.push('--resume', String(resume));
