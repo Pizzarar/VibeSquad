@@ -2,14 +2,15 @@ import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { execFileSync } from "node:child_process";
-import { cpSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { TRACKED_ENTRIES, guardIgnoresDirt, parseSyncArgv, removeTempWorktree, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
 import { guardHandler } from "../server/safe-handler.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { processStart } from "../server/file-lock.mjs";
 
 const git = (cwd, ...a) => execFileSync("git", ["-C", cwd, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
 
@@ -347,6 +348,50 @@ test("idea-404: a failure while removing stale files rolls back the new files an
   assert.equal(read(runtime, "server/gone2.mjs"), "g2");
   assert.ok(!existsSync(join(runtime, "cli/vs.mjs")), "newly placed files are taken out again");
   assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base);
+});
+
+test("idea-4108: sync.lock respects an old live holder and recovers dead or reused holders", { skip: process.platform !== "linux" }, async (t) => {
+  const startedAt = Date.now() - 61 * 60_000;
+  const pid = process.ppid;
+  const identity = processStart(pid);
+  assert.match(identity, /^[^/]+\/\d+$/);
+  const [bootId, startTime] = identity.split("/");
+  const dead = spawnSync(process.execPath, ["-e", ""], { env: process.env });
+  assert.equal(dead.status, 0);
+  const dir = trackedRepo();
+  const ownIdentity = processStart(process.pid);
+  assert.ok(ownIdentity);
+
+  for (const [name, holder, busy] of [
+    ["live identity", { pid, processStart: identity }, true],
+    ["legacy live PID", { pid }, true],
+    ["dead PID", { pid: dead.pid, processStart: identity }, false],
+    ["different boot", { pid, processStart: `${bootId}-previous/${startTime}` }, false],
+    ["different start time", { pid, processStart: `${bootId}/${BigInt(startTime) + 1n}` }, false],
+  ]) {
+    await t.test(name, () => {
+      const { env, runtime } = fakeInstall();
+      const file = join(runtime, "sync.lock");
+      const original = JSON.stringify({ ...holder, startedAt });
+      writeFileSync(file, original);
+      utimesSync(file, startedAt / 1000, startedAt / 1000);
+      let acquired;
+      const result = runSync({
+        repoRoot: dir, env, lockTimeoutMs: 100, log: () => {}, build: okBuild,
+        ensureDeps() { acquired = JSON.parse(readFileSync(file, "utf8")); },
+      });
+      if (busy) {
+        assert.match(result.refused, /another sync holds the runtime lock/);
+        assert.equal(acquired, undefined);
+        assert.equal(readFileSync(file, "utf8"), original);
+      } else {
+        assert.equal(result.synced, true, result.refused);
+        assert.equal(acquired?.pid, process.pid);
+        assert.equal(acquired?.processStart, ownIdentity);
+        assert.equal(existsSync(file), false);
+      }
+    });
+  }
 });
 
 test("idea-1406 (Hub4 #2): runSync --tip builds ONLY in a clean worktree under ~/.cache and never touches main checkout HEAD or dirty files", () => {
