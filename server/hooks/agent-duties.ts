@@ -5257,6 +5257,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           promiseContext?: Record<string, any>;
           loadPromiseContext?: () => Promise<Record<string, any> | null>;
         } | null = null;
+        let writerScopeNote = "";
+        const reviewWriterRefusal = (message: string) => Object.assign(
+          new Error(message + writerScopeNote),
+          { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" },
+        );
         const resolvePromiseContext = async (writers?: string[] | null) => {
           if (!reviewWriter) return null;
           const count = new Set((writers ?? []).map((w) => String(w ?? "").trim()).filter(Boolean)).size;
@@ -5421,6 +5426,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const rf of got.rangeFailures) {
               logProfileMetric(reqLabels, cwd, `review-writer-scope: range-failed branch=${rf.branch} reason=${rf.reason}`, []);
             }
+            const failures = got.rangeFailures.map(({ branch, reason }) => reason === "base-at-tip"
+              ? `Branch ${JSON.stringify(branch)} sits at the review base with no commits in the requested range (${reason}).`
+              : `Branch ${JSON.stringify(branch)} could not use the requested review range (${reason}).`);
+            const workaround = got.rangeFailures.some(({ reason }) => reason === "base-at-tip")
+              ? " Fast-forward it to the review tip if it should track that tip, or label the Review with the real branch and launch it from outside the stale worktree folder."
+              : "";
+            writerScopeNote = `\nWriter scope fallback: ${failures.join(" ")}${workaround}`;
           }
           if (got.scope && (!got.rangeFailures?.length || got.scope.split("+").some((s) => s !== "range-failed"))) {
             logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
@@ -5440,7 +5452,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const text = invalidWriter.length ? formatInvalidWriterRefusal(got.families, invalidWriter)
               : "writer family unknown. Relabel the writer run with the reviewed branch or unit, or supply reviewRange=base..tip with author credits.";
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer-family-unknown invalid=${invalidWriter.map((t) => t || "?").join("+")} writer=${got.families.join("+") || "unknown"} source=${got.source}`, []);
-            throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            throw reviewWriterRefusal(`refused ${name} spawn: ${text}`);
           }
         }
         // idea-1798 claude-cross: a Claude reviewer on a Claude-written scope only on a model line no Claude writer used, and
@@ -5627,7 +5639,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
               }
               const waiverHint = waits.kind !== "unknown" && Array.isArray(waits.writer) && waits.writer.length > 0 ? tierAWaiverHint() : "";
-              throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}${waiverHint ? `\n${waiverHint}` : ""}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+              throw reviewWriterRefusal(`refused ${requestedProfileName} spawn: ${text}${waiverHint ? `\n${waiverHint}` : ""}`);
             }
             if (roleRoute?.override?.refused) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
@@ -5973,7 +5985,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
             const waiverHint = onWriter && !legacyReviewHardCapped && !ownOver ? tierAWaiverHint() : "";
-            throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}${waiverHint ? `\n${waiverHint}` : ""}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            throw reviewWriterRefusal(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}${waiverHint ? `\n${waiverHint}` : ""}`);
           }
         }
 
@@ -6940,9 +6952,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             (!reviewWriter?.families.length || reviewWriter.unresolved || !finalFam ||
               (needsIndependent && (reviewWriter.families.includes(finalFam) ||
                 admission.possibleFamilies.some((f: string) => reviewWriter!.families.includes(f)))))) {
-          throw Object.assign(new Error("Scheduler requires an independent reviewer"), {
-            code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true,
-          });
+          throw reviewWriterRefusal("Scheduler requires an independent reviewer");
         }
         if (admission.review && reviewWriter?.families.length) {
           const finalMaybeWriter = admission.possibleFamilies.filter((f: string) => reviewWriter!.families.includes(f));
@@ -6956,9 +6966,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
             const waiverHint = finalFam && !finalMaybeWriter.length && onWriter && !waiver ? tierAWaiverHint() : "";
-            throw Object.assign(
-              new Error(`Tier A requires an independent reviewer (writer=${reviewWriter.families.join("+")})${note ? `\n${note}` : ""}${waiverHint ? `\n${waiverHint}` : ""}`),
-              { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true },
+            throw reviewWriterRefusal(
+              `Tier A requires an independent reviewer (writer=${reviewWriter.families.join("+")})${note ? `\n${note}` : ""}${waiverHint ? `\n${waiverHint}` : ""}`,
             );
           }
           const callerPinnedReview = Boolean(
@@ -7051,7 +7060,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
-            throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            throw reviewWriterRefusal(`refused ${name} spawn: ${text}`);
           } else if (finalMaybeWriter.length) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
             const promiseContext = await resolvePromiseContext(reviewWriter.families);
@@ -7061,7 +7070,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
-            throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            throw reviewWriterRefusal(`refused ${name} spawn: ${text}`);
           }
         }
 
