@@ -23,6 +23,7 @@ import { OWNER_RESEND_CONFLICT } from '../server/input-provenance.mjs';
 import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { RUNNER_ENTRY, readDiskFilesBatch, runnerImportClosure } from '../server/runner-closure.mjs';
+import { isForbiddenRealHome } from '../server/test-guard.mjs';
 import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
 import { SEAT_PROMPT_FIELD, SEAT_SECURITY, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
@@ -629,11 +630,12 @@ export function hubLaneReader(vsHome, env = process.env) {
   };
 }
 
-// The runner's writer for the VS team log, mirroring server/brainstorm.mjs appendVsLogEntry without importing server
-// code: one JSON line in <vsHome>/logs/<team>--<lane>.jsonl and <vsHome>/teams/<team>/log.jsonl.
+// The runner's writer for the VS team log, mirroring server/brainstorm.mjs appendVsLogEntry:
+// one JSON line in <vsHome>/logs/<team>--<lane>.jsonl and <vsHome>/teams/<team>/log.jsonl.
 export function teamLogWriter(vsHome) {
   const seg = (v) => String(v ?? '').trim().replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'vibesquad';
   return ({ team, lane, agent, type = 'metric', text, refs = [] }) => {
+    if (isForbiddenRealHome(vsHome)) return;
     const t = seg(team);
     const l = seg(lane || team);
     const line = JSON.stringify({ ts: new Date().toISOString(), agent: String(agent || 'runner'), lane: l, type, text: String(text ?? '').trim(), refs: refs.map(String) }) + '\n';
