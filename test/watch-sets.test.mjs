@@ -3781,6 +3781,38 @@ test("idea-883 itemVerdict: the agent's own verdict line, a FAIL anywhere wins, 
   assert.equal(itemVerdict(agent("UNVERIFIED (digest orphaned): PASS 0/0/1 9aa9be4e")), "PASS 0/0/1 9aa9be4e");
 });
 
+test("idea-3853 watch displays a typed PASS around FAIL prose in a review body", () => {
+  const pass = "PASS 0/1/4 194f37cc0..9aa9be4e";
+  const body = "### Findings\nFAIL is the expected result in the negative test.\nOne medium and four low findings.";
+  const item = { kind: "agent", ref: "rv-3853", state: "done" };
+  const done = { type: "done", ts: iso(T0 + 1000), agent: item.ref, text: "Review complete" };
+
+  for (const report of [`${pass}\n${body}\n${pass}`, `${pass}\n${body}`, `${body}\nVERDICT: ${pass}`]) {
+    assert.equal(itemVerdict({ ...item, report }), pass);
+    assert.equal(itemVerdict({ ...item, report: done.text, final: report }), pass);
+
+    const completion = classifyItem(item, { createdAt: iso(T0), stallMin: 5 }, {
+      now: T0 + 2000,
+      agents: new Map([[item.ref, { status: "idle", finalText: report }]]),
+      reports: new Map([[item.ref, [done]]]),
+    });
+    assert.equal(itemVerdict({ ...item, ...completion }), pass, "self-reported completion keeps the final's typed PASS");
+  }
+});
+
+test("idea-3853 watch keeps FAIL verdicts and preserves the untyped fallback", () => {
+  const pass = "PASS 0/1/4 194f37cc0..9aa9be4e";
+  const fail = "FAIL 1/1/4 194f37cc0..9aa9be4e";
+  const untyped = "VERDICT: FAIL 1/1/4";
+  const verdict = (report) => itemVerdict({ kind: "agent", ref: "rv-3853", state: "done", report });
+
+  assert.equal(verdict("FAIL: tests are still red.\n### Findings"), "FAIL (untyped) FAIL: tests are still red.");
+  assert.equal(verdict(`${pass}\n${fail}\n${pass}`), fail);
+  assert.equal(verdict(`${pass}\n${untyped}\n${pass}`), `FAIL (untyped) ${untyped}`);
+  assert.equal(verdict(`${pass}\nFAIL is the expected result in the negative test.\nCONTINUE: check another case`),
+    "FAIL (untyped) FAIL is the expected result in the negative test.");
+});
+
 test("idea-2408 itemVerdict: a 4-count C/H/M/L line reads as the canonical 3-count tag (critical folds into high)", () => {
   const agent = (report) => ({ kind: "agent", ref: "r", state: "done", report });
   assert.equal(itemVerdict(agent("PASS 0/0/0/2 9c961780")), "PASS 0/0/2 9c961780");
