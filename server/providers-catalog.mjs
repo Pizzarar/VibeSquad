@@ -46,7 +46,7 @@ import { MISSING, parsePackedRefs, safeRefName } from "./git-refs-fs.mjs";
 import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { normalizeUsageSubscriptions, readJsonFileWithBom, SUBSCRIPTION_POOL_IDS, vibesquadHome, writeSettingsAtomic } from "./user-settings.mjs";
 import { normalizeWfLabel } from "./wf-label.mjs";
-import { entryVerdict, isDocsTarget, isUnitMergeSubject, parseVerdictLine } from "./verdict.mjs"; // usa-60: read-only reuse of the idea-883 verdict parsers
+import { entryVerdict, isDocsTarget, isUnitMergeSubject, parseVerdictLine, reportsFailure } from "./verdict.mjs";
 import { REVIEW_RANGE_LABEL_KEYS, reviewFamilyOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
 import { WRITE_HANDOFF_PROMPT } from "./lead-handoff.mjs";
@@ -1069,10 +1069,10 @@ function foldOutputLines(st, chunk, ts = null) {
 /** idea-655: environment stops (missing lupa dependency, GPU golden mismatch) on a FAIL line are BLOCKED. Narrow on purpose. */
 const ENV_STOP_RE = /(?:No module named ['"]?lupa|(?:ModuleNotFound|Import)Error[^\n]{0,40}\blupa|\blupa(?:\s+(?:module|package))?\s+(?:is\s+)?(?:not installed|not found|missing|unavailable)\b|\b(?:no|missing)\s+lupa\s+(?:module|package|dependency|installed)\b|\bGPU golden(?:s)?\s+(?:mismatch|diff)|\bgolden(?:s)?\s+(?:mismatch|diff)[^\n]{0,30}\bGPU)/i;
 
-/** Verdict on a single line: any uppercase \bFAIL\b wins over PASS; uppercase PASS/FAIL only with word boundaries (ignores "passes"/"passed"). */
+/** A reported failure wins over a PASS line. Environment stops are classified as BLOCKED (idea-655). */
 function lineVerdict(line) {
   if (!line || typeof line !== "string") return null;
-  if (/\bFAIL\b/.test(line)) return ENV_STOP_RE.test(line) ? "BLOCKED" : "FAIL"; // idea-655: an environment stop is BLOCKED, not FAIL
+  if (reportsFailure(line)) return ENV_STOP_RE.test(line) ? "BLOCKED" : "FAIL";
   if (VERDICT_LINE_PASS_RE.test(line) && /\bPASS\b/.test(line)) return "PASS";
   return null;
 }
@@ -3314,7 +3314,7 @@ function* usageLogSignalsSteps(home, { sinceMs, squad } = {}) {
         && !(type === "metric" && (PLUGIN_METRIC_NOISE_RE.test(textStr) || agent === "plugin"));
       const isFriction = type === "blocker" || type === "restart-feedback"
         || (type === "metric" && textStr.startsWith("restart-feedback:"))
-        || (type === "done" && /\bFAIL\b/i.test(textStr))
+        || (type === "done" && reportsFailure(textStr))
         || (type === "decision" && FRICTION_DECISION_RE.test(textStr));
       if (isNote || isFriction) hits.push({ lane, ts: t, type, text: textStr, agent, note: isNote, friction: isFriction });
     }
@@ -3510,13 +3510,13 @@ const isFailDone = (e) => {
   if (e.type !== "done") return false;
   const v = entryVerdict(e);
   if (v) return v.verdict === "FAIL";
-  return /\bFAIL\b/i.test(e.text);
+  return reportsFailure(e.text);
 };
 const isPassDone = (e) => {
   if (e.type !== "done") return false;
   const v = entryVerdict(e);
   if (v) return v.verdict === "PASS";
-  return /\bPASS\b/i.test(e.text) && !/\bFAIL\b/i.test(e.text);
+  return /\bPASS\b/i.test(e.text) && !reportsFailure(e.text);
 };
 /** Index of the first value > x in an ascending number array (arr.length when none). */
 function firstAfter(arr, x) {
