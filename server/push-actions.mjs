@@ -812,6 +812,7 @@ export async function handlePushAct(req, res, ctx) {
       appendLog,
       pickLiveAgent: ctx.pickLiveAgent,
       ownerName: String(loadUserSettings(ctx.homeDir).userName || "you"),
+      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
       now,
       // H1: answer only the exact raw card that push classified and nonce-bound.
       // Never apply Decision Assistant grouping/superseding (prevents fan-out to protected siblings).

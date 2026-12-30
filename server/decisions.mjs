@@ -1998,6 +1998,24 @@ async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appe
  * into one prompt per recipient, carrying the optional `note` once as "Note for all:". Close and `you` logging stay one per
  * source item; a failed bundle leaves all of its items open.
  */
+function staleRejectionResult(base, id, supersededMap, isOpen) {
+  const supTarget = resolveSupersededTarget(id, supersededMap);
+  if (supTarget) {
+    const targetOpen = isOpen(supTarget);
+    return {
+      ...base,
+      status: "rejected",
+      superseded: true,
+      supersededBy: supTarget,
+      ...(targetOpen ? { currentReplacement: supTarget } : {}),
+      error: targetOpen
+        ? `decision ${id} was superseded by ${supTarget}; answer ${supTarget} instead`
+        : `decision ${id} was superseded by ${supTarget} (which is already closed)`,
+    };
+  }
+  return { ...base, status: "rejected", error: "unknown or closed decision id" };
+}
+
 export async function answerDecisions(answers, deps) {
   const { backend, teams, appendLog, ownerName = "you", pickLiveAgent, now = Date.now(), assistant = decisionAssistant } = deps;
   const note = sanitizeOwnerText(deps.note ?? answers?.note ?? "");
@@ -2034,6 +2052,7 @@ export async function answerDecisions(answers, deps) {
 
   // Phase 1 (synchronous, no awaits): validate and claim every item/source/superseded id across the whole batch so a
   // concurrent POST for any of them cannot race while bundles are being delivered.
+  const isInitialOpen = (id) => open.has(id) || raw.has(id);
   for (const ans of answers) {
     const base = { id: ans.id, choice: ans.choice === "alt" ? `alt:${ans.altIndex}` : ans.choice };
     if (closedHere.has(ans.id)) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "already answered", already: true } }); continue; }
@@ -2041,25 +2060,7 @@ export async function answerDecisions(answers, deps) {
     // A grouped source id answered directly (a stale client) is answered on its own, with its own cached fields.
     const item = open.get(ans.id) ?? (raw.has(ans.id) ? applyAssistCached(assistant, [raw.get(ans.id)])[0] : undefined);
     if (!item) {
-      const supTarget = resolveSupersededTarget(ans.id, supersededMap);
-      if (supTarget) {
-        const targetOpen = open.has(supTarget) || raw.has(supTarget);
-        plans.push({
-          kind: "immediate",
-          result: {
-            ...base,
-            status: "rejected",
-            superseded: true,
-            supersededBy: supTarget,
-            ...(targetOpen ? { currentReplacement: supTarget } : {}),
-            error: targetOpen
-              ? `decision ${ans.id} was superseded by ${supTarget}; answer ${supTarget} instead`
-              : `decision ${ans.id} was superseded by ${supTarget} (which is already closed)`,
-          },
-        });
-        continue;
-      }
-      plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "unknown or closed decision id" } });
+      plans.push({ kind: "immediate", result: staleRejectionResult(base, ans.id, supersededMap, isInitialOpen) });
       continue;
     }
     if (raw.get(ans.id)?.action && ans.choice !== "dismiss" && ans.choice !== "not") { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "use the owner action route" } }); continue; }
@@ -2094,6 +2095,59 @@ export async function answerDecisions(answers, deps) {
   }
 
   try {
+    // Phase 1b (under claim): re-check open/closed + supersededBy while holding inFlight so a supersession or close
+    // that claimed, closed, and released an item between the initial read and Phase 1's claim cannot be delivered to.
+    if (plans.some((p) => p.kind === "work")) {
+      let freshAgents;
+      let freshRaw;
+      let freshSupersededMap = null;
+      try {
+        freshAgents = await backend.listAgents();
+        const freshItems = await collectOpenDecisions({
+          teams,
+          agents: freshAgents,
+          now,
+          ...(deps.homeDir ? { homeDir: deps.homeDir } : {}),
+          closedIds: new Set(closedHere.keys()),
+        });
+        freshRaw = new Map(freshItems.map((i) => [i.id, i]));
+        const hasStale = plans.some((p) => p.kind === "work" && p.units.some((u) => !freshRaw.has(u.id)));
+        if (hasStale) {
+          freshSupersededMap = await collectSupersededDecisions({
+            teams,
+            agents: freshAgents,
+            now,
+            ...(deps.homeDir ? { homeDir: deps.homeDir } : {}),
+          });
+        }
+      } catch (e) {
+        throw Object.assign(new Error(`decisions: could not read agents / logs: ${e?.message ?? e}`), { preSend: true });
+      }
+      agents = freshAgents;
+      dctx.agents = freshAgents;
+      const isFreshOpen = (id) => freshRaw.has(id);
+      for (let i = 0; i < plans.length; i++) {
+        const plan = plans[i];
+        if (plan.kind !== "work") continue;
+        const openUnits = [];
+        const staleMembers = [];
+        for (const u of plan.units) {
+          if (freshRaw.has(u.id)) {
+            u.alsoCloses = u.alsoCloses.filter((id) => freshRaw.has(id));
+            openUnits.push(u);
+          } else {
+            staleMembers.push(staleRejectionResult({ id: u.id }, u.id, freshSupersededMap, isFreshOpen));
+          }
+        }
+        if (openUnits.length === 0) {
+          plans[i] = { kind: "immediate", result: staleRejectionResult(plan.base, plan.ans.id, freshSupersededMap, isFreshOpen) };
+        } else if (staleMembers.length > 0) {
+          plan.units = openUnits;
+          plan.staleMembers = staleMembers;
+        }
+      }
+    }
+
     // Phase 2: resolve recipients and group delivered answers per recipient (one prompt per recipient per request).
     const bundles = new Map(); // recipientId -> { agent, list: [{ unit, via }] }
     for (const plan of plans) {
@@ -2166,13 +2220,14 @@ export async function answerDecisions(answers, deps) {
       }
       const okStatus = ans.choice === "dismiss" ? "dismissed" : "delivered";
       const okCount = per.filter((r) => r.status === okStatus).length;
+      const staleMembers = plan.staleMembers ?? [];
       const skipped = sources.filter((m) => !claimed.includes(m)).map((m) => ({ id: m.id, status: "rejected", error: "already answered or being sent", already: true }));
       results.push({
         ...base,
         status: okCount === per.length ? okStatus : okCount === 0 ? "failed" : "partial",
         ...(okCount > 0 ? { summary: choiceLabel(item, ans), summaryFull: choiceLabel(item, ans, { optMax: Infinity, replyMax: Infinity }) } : {}),
         ...(okCount < per.length ? { error: "some source items were not delivered; they stay open" } : {}),
-        members: [...per, ...skipped],
+        members: [...per, ...staleMembers, ...skipped],
       });
     }
     return results;

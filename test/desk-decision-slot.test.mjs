@@ -30,11 +30,14 @@ const { getLocalToken } = await import("../server/auth.mjs");
 const { localTokenHeaders } = await import("../server/local-token.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
 const {
+  answerDecisions,
+  claimDecision,
   logItemId,
   resetDecisionStateForTest,
   resolveSupersededTarget,
   supersededMapOf,
 } = await import("../server/decisions.mjs");
+const { appendVsLogEntry } = await import("../server/brainstorm.mjs");
 const { createDecisionAssistant, mayGroup } = await import("../server/decision-assistant.mjs");
 const { createPushNonceStore, handlePushAct, handlePushPending } = await import("../server/push-actions.mjs");
 
@@ -408,4 +411,288 @@ test("D1 end-to-end on fe442a168 vs-log: real slot/replaces log representation (
   assert.equal(staleAfterClose.body.results[0].supersededBy, v3);
   assert.equal(staleAfterClose.body.results[0].currentReplacement, undefined);
   assert.match(staleAfterClose.body.results[0].error, /already closed/);
+});
+
+test("L1 race: answerDecisions refuses X when supersession claims/closes/releases X between open read and claim", async () => {
+  const r1 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "L1 sup v1", slot: "l1-sup-slot", do: "ship", kind: "yesno",
+  });
+  assert.equal(r1.status, 200, r1.text);
+  const v1 = r1.body.decisionId;
+
+  let v2 = "";
+  let interleaved = false;
+  const before = deliveredPrompts.length;
+  const results = await answerDecisions([{ id: v1, choice: "lean", altIndex: null, text: "" }], {
+    backend,
+    teams: TEAMS,
+    appendLog: (e) => appendVsLogEntry(e, { homeDir: HOME }),
+    ownerName: "you",
+    pickLiveAgent: () => null,
+    homeDir: HOME,
+    assistant: {
+      applyCached(items) {
+        if (!interleaved) {
+          interleaved = true;
+          assert.ok(items.some((i) => i.id === v1), "initial open read saw v1 as open");
+          const release = claimDecision(v1);
+          assert.ok(release, "v1 not yet claimed before Phase 1");
+          try {
+            const added = appendVsLogEntry({
+              teamId: "sq", laneId: "art", agent: ids.artLead, type: "needs-you",
+              text: "L1 sup v2", do: "ship", kind: "yesno", slot: "l1-sup-slot", askNonce: "l1-sup-v2",
+            }, { homeDir: HOME });
+            v2 = logItemId("sq", added.entry);
+            appendVsLogEntry({
+              teamId: "sq", laneId: "art", agent: ids.artLead, type: "decision",
+              text: `duplicate of ${v2}`, closes: [v1], withdrawn: true, duplicateOf: v2, supersededBy: v2,
+            }, { homeDir: HOME });
+          } finally {
+            release();
+          }
+        }
+        return items;
+      },
+    },
+  });
+  assert.equal(interleaved, true);
+  assert.equal(results[0].status, "rejected");
+  assert.equal(results[0].superseded, true);
+  assert.equal(results[0].supersededBy, v2);
+  assert.equal(results[0].currentReplacement, v2);
+  assert.equal(deliveredPrompts.length, before, "no prompt delivered to superseded v1");
+
+  // Ordinary answer to live replacement v2 still succeeds
+  const liveAns = await post(ownerHeaders(), "/__vibesquad/decisions/answer", { answers: [{ id: v2, choice: "lean" }] });
+  assert.equal(liveAns.status, 200);
+  assert.equal(liveAns.body.ok, true);
+  assert.equal(liveAns.body.results[0].status, "delivered");
+  assert.equal(deliveredPrompts.length, before + 1);
+});
+
+test("L1 race: answerDecisions refuses X when manual close claims/closes/releases X between open read and claim", async () => {
+  const r1 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "L1 manual close v1", do: "ship", kind: "yesno",
+  });
+  assert.equal(r1.status, 200, r1.text);
+  const m1 = r1.body.decisionId;
+
+  let interleaved = false;
+  const before = deliveredPrompts.length;
+  const results = await answerDecisions([{ id: m1, choice: "lean", altIndex: null, text: "" }], {
+    backend,
+    teams: TEAMS,
+    appendLog: (e) => appendVsLogEntry(e, { homeDir: HOME }),
+    ownerName: "you",
+    pickLiveAgent: () => null,
+    homeDir: HOME,
+    assistant: {
+      applyCached(items) {
+        if (!interleaved) {
+          interleaved = true;
+          assert.ok(items.some((i) => i.id === m1));
+          const release = claimDecision(m1);
+          assert.ok(release);
+          try {
+            appendVsLogEntry({
+              teamId: "sq", laneId: "art", agent: ids.artLead, type: "decision",
+              text: "withdrawn manually", closes: [m1], withdrawn: true,
+            }, { homeDir: HOME });
+          } finally {
+            release();
+          }
+        }
+        return items;
+      },
+    },
+  });
+  assert.equal(interleaved, true);
+  assert.equal(results[0].status, "rejected");
+  assert.equal(results[0].superseded, undefined);
+  assert.equal(results[0].supersededBy, undefined);
+  assert.equal(results[0].error, "unknown or closed decision id");
+  assert.equal(deliveredPrompts.length, before, "no prompt delivered to manually closed card");
+});
+
+test("L1 race: answerDecisions holds claim through re-check and dispatch, blocking concurrent supersession", async () => {
+  const r1 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "L1 hold v1", slot: "l1-hold-slot", do: "ship", kind: "yesno",
+  });
+  assert.equal(r1.status, 200, r1.text);
+  const h1 = r1.body.decisionId;
+
+  let listCalls = 0;
+  let claimedDuringRecheck = false;
+  let claimedDuringSend = false;
+  let supRes = null;
+  const wrappedBackend = {
+    async listAgents() {
+      listCalls++;
+      if (listCalls === 2) {
+        claimedDuringRecheck = claimDecision(h1) === null;
+        supRes = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+          teamId: "sq", laneId: "art", type: "needs-you", text: "L1 hold v2", slot: "l1-hold-slot", do: "ship", kind: "yesno",
+        });
+      }
+      return backend.listAgents();
+    },
+    async sendAgentPrompt(id, prompt, opts) {
+      claimedDuringSend = claimDecision(h1) === null;
+      return backend.sendAgentPrompt(id, prompt, opts);
+    },
+    updateAgent: backend.updateAgent?.bind(backend),
+    fetchAgent: backend.fetchAgent?.bind(backend),
+  };
+
+  const before = deliveredPrompts.length;
+  const results = await answerDecisions([{ id: h1, choice: "lean", altIndex: null, text: "" }], {
+    backend: wrappedBackend,
+    teams: TEAMS,
+    appendLog: (e) => appendVsLogEntry(e, { homeDir: HOME }),
+    ownerName: "you",
+    pickLiveAgent: () => null,
+    homeDir: HOME,
+  });
+  assert.equal(listCalls, 2);
+  assert.equal(claimedDuringRecheck, true, "inFlight claim held during Phase 1b re-check");
+  assert.equal(claimedDuringSend, true, "inFlight claim held during Phase 2 sendAgentPrompt");
+  assert.equal(supRes?.status, 200);
+  assert.ok(supRes?.body?.warnings?.some((w) => w.includes(h1) && w.includes("being handled on the Decision Desk")));
+  assert.equal(results[0].status, "delivered");
+  assert.equal(deliveredPrompts.length, before + 1);
+
+  const afterRelease = claimDecision(h1);
+  assert.ok(afterRelease, "claim released in finally after answerDecisions completes");
+  afterRelease();
+});
+
+test("L1 race: denied unauthorized replacement interleaved before claim leaves card independent and answerable", async () => {
+  const r1 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "L1 unauth v1", do: "ship", kind: "yesno",
+  });
+  assert.equal(r1.status, 200, r1.text);
+  const u1 = r1.body.decisionId;
+
+  let interleaved = false;
+  const before = deliveredPrompts.length;
+  const results = await answerDecisions([{ id: u1, choice: "lean", altIndex: null, text: "" }], {
+    backend,
+    teams: TEAMS,
+    appendLog: (e) => appendVsLogEntry(e, { homeDir: HOME }),
+    ownerName: "you",
+    pickLiveAgent: () => null,
+    homeDir: HOME,
+    assistant: {
+      applyCached(items) {
+        if (!interleaved) {
+          interleaved = true;
+          const release = claimDecision(u1);
+          assert.ok(release);
+          try {
+            appendVsLogEntry({
+              teamId: "sq", laneId: "ui", agent: ids.uiLead, type: "decision",
+              text: "unauthorized supersede", closes: [u1], withdrawn: true, supersededBy: "ny-aaaaaaaaaaaaaaaaaaaa",
+            }, { homeDir: HOME });
+          } finally {
+            release();
+          }
+        }
+        return items;
+      },
+    },
+  });
+  assert.equal(interleaved, true);
+  assert.equal(results[0].status, "delivered");
+  assert.equal(deliveredPrompts.length, before + 1);
+});
+
+test("L1 race: push/act refuses X when supersession completes between collectOpenCards and answerDecisions claim", async () => {
+  const r1 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "L1 push v1", slot: "l1-push-slot", do: "yes", kind: "yesno",
+  });
+  assert.equal(r1.status, 200, r1.text);
+  const p1 = r1.body.decisionId;
+
+  const pushStore = createPushNonceStore();
+  const pendingRes = { status: 0, body: null };
+  await handlePushPending(
+    { method: "GET", headers: { "x-vs-push": "1" } },
+    {},
+    {
+      owner: true,
+      sendJson: (_r, s, b) => { pendingRes.status = s; pendingRes.body = b; },
+      backend, rootDir: ROOT, homeDir: HOME, env: { VS_NATIVE_PUSH: "1" }, store: pushStore, deviceId: "dev-l1",
+    },
+  );
+  assert.equal(pendingRes.status, 200);
+  const pendingCard = pendingRes.body.items.find((c) => c.cardId === p1);
+  assert.ok(pendingCard);
+
+  let p2 = "";
+  let listCalls = 0;
+  const wrappedBackend = {
+    async listAgents() {
+      listCalls++;
+      if (listCalls === 2) {
+        // After handlePushAct's collectOpenCards saw p1 open, before answerDecisions claims p1.
+        const r2 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+          teamId: "sq", laneId: "art", type: "needs-you", text: "L1 push v2", slot: "l1-push-slot", do: "yes", kind: "yesno",
+        });
+        assert.equal(r2.status, 200, r2.text);
+        p2 = r2.body.decisionId;
+      }
+      return backend.listAgents();
+    },
+    sendAgentPrompt: backend.sendAgentPrompt.bind(backend),
+    updateAgent: backend.updateAgent?.bind(backend),
+    fetchAgent: backend.fetchAgent?.bind(backend),
+  };
+
+  const before = deliveredPrompts.length;
+  const actRes = { status: 0, body: null };
+  await handlePushAct(
+    { method: "POST", headers: { "content-type": "application/json" } },
+    {},
+    {
+      owner: true,
+      sendJson: (_r, s, b) => { actRes.status = s; actRes.body = b; },
+      readBody: async () => ({ cardId: p1, revision: pendingCard.revision, nonce: pendingCard.nonce, action: "approve" }),
+      backend: wrappedBackend, rootDir: ROOT, homeDir: HOME, env: { VS_NATIVE_PUSH: "1" }, store: pushStore, deviceId: "dev-l1",
+      pickLiveAgent: () => null,
+    },
+  );
+  assert.equal(listCalls, 2);
+  assert.equal(actRes.status, 409);
+  assert.equal(actRes.body.superseded, true);
+  assert.equal(actRes.body.supersededBy, p2);
+  assert.equal(deliveredPrompts.length, before, "push/act delivered 0 prompts after interleaved supersession");
+});
+
+test("L1 audit: owner-action run claims cardId before reading open decisions", async () => {
+  const now = Date.now();
+  const oa1 = writeSquadLog("sq", {
+    ts: new Date(now - 500).toISOString(), agent: "you", lane: "sq", team: "sq",
+    type: "needs-you", text: "L1 owner action", summary: "L1 owner action", kind: "action",
+    action: { verb: "sweep-apply", args: { project: "sq" } }, slot: "l1-oa-slot", refs: [],
+  });
+  const oaid = logItemId("sq", oa1);
+
+  let claimedBeforeOpenRead = false;
+  const origList = backend.listAgents.bind(backend);
+  backend.listAgents = async () => {
+    claimedBeforeOpenRead = claimDecision(oaid) === null;
+    return origList();
+  };
+  try {
+    const res = await post(ownerHeaders(), "/__vibesquad/owner-actions/run", {
+      cardId: oaid, verb: "sweep-apply", previewHash: "0".repeat(64),
+    });
+    assert.equal(res.status, 409, res.text);
+    assert.equal(claimedBeforeOpenRead, true, "handleOwnerAction(run) holds claimDecision(cardId) before listAgents/collectOpenDecisions");
+  } finally {
+    backend.listAgents = origList;
+  }
+  const afterRelease = claimDecision(oaid);
+  assert.ok(afterRelease, "owner-action claim released in finally");
+  afterRelease();
 });
