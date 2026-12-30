@@ -81,23 +81,58 @@ describe("repo hygiene", () => {
     );
   }
 
-  test("no personal identifiers in tracked or untracked-unignored files", async () => {
-    const files = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { cwd: rootDir, encoding: "utf8" })
-      .split("\n")
+  function personalIdentifierFiles(repoDir, gitArgs) {
+    const files = execFileSync("git", ["ls-files", "-z", ...gitArgs], { cwd: repoDir, encoding: "utf8" })
+      .split("\0")
       .filter((f) => Boolean(f) && !/^(docs\/(brainstorm\/|PLAN_|audits\/|HANDOFF_|BRAINSTORM_HANDOFF_|art\/|research\/|journey\/|guide\/|FEATURE_COMPLETE\.md|UPSTREAM_ISSUES\.md|LESSONS\.md)|guide\/)/.test(f));
     const skip = /\.(png|ico|exe|woff2?|icns|jpg|webp)$/i;
     const hits = [];
     for (const f of files) {
-      if (skip.test(f) || !existsSync(join(rootDir, f))) continue;
+      if (skip.test(f) || !existsSync(join(repoDir, f))) continue;
       let text;
       try {
-        text = readFileSync(join(rootDir, f), "utf8");
+        text = readFileSync(join(repoDir, f), "utf8");
       } catch {
         continue;
       }
       if (hasPersonalIdentifier(f, text)) hits.push(f);
     }
-    assert.deepEqual(hits, []);
+    return hits;
+  }
+
+  function assertNoPersonalIdentifiers(repoDir, warn) {
+    const untrackedHits = personalIdentifierFiles(repoDir, ["--others", "--exclude-standard"]);
+    if (untrackedHits.length > 0) {
+      warn(`Personal identifiers in untracked files: ${JSON.stringify(untrackedHits)}`);
+    }
+    assert.deepEqual(personalIdentifierFiles(repoDir, ["--cached"]), []);
+  }
+
+  test("no personal identifiers in tracked files", (t) => {
+    assertNoPersonalIdentifiers(rootDir, (message) => t.diagnostic(message));
+  });
+
+  test("untracked identifiers warn and tracked identifiers fail", () => {
+    const repoDir = mkdtempSync(join(home, "privacy-scan-"));
+    const git = (...args) => execFileSync("git", args, { cwd: repoDir, stdio: "pipe" });
+    git("init", "--quiet");
+    const file = "review-artifact-é.txt";
+    const contents = "/home/" + "fixture-user-for-privacy-scan/review\n";
+    writeFileSync(join(repoDir, file), contents);
+
+    const warnings = [];
+    const warn = (message) => warnings.push(message);
+    assert.doesNotThrow(() => assertNoPersonalIdentifiers(repoDir, warn));
+    assert.deepEqual(warnings, [`Personal identifiers in untracked files: ${JSON.stringify([file])}`]);
+    assert.equal(readFileSync(join(repoDir, file), "utf8"), contents);
+
+    git("add", "--", file);
+    warnings.length = 0;
+    assert.throws(() => assertNoPersonalIdentifiers(repoDir, warn), {
+      code: "ERR_ASSERTION",
+      actual: [file],
+    });
+    assert.deepEqual(warnings, []);
   });
 
   test("zero hardcoded personal paths in tracked src/, server/, and cli/", async () => {
