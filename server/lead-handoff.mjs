@@ -375,7 +375,7 @@ export function highestLaneLeadOrd(agents, laneId, excludeId = "") {
  */
 export function handoffLogText({ oldId, successorId, oldOrd, nextOrd, trigger, plan = "", idleRepointed = 0, watchesReowned = 0, reason = "" }) {
   const planTag = PLAN_PATH_RE.test(String(plan)) ? ` plan=${plan}` : "";
-  const cleanReason = String(reason ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+  const cleanReason = String(reason ?? "").replace(/=/g, "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
   const reasonTag = cleanReason ? ` reason=${cleanReason}` : "";
   return `lead ${oldId} -> ${successorId} (ord${oldOrd} -> ord${nextOrd}): handoff (trigger=${trigger})${planTag}${reasonTag}${
     watchesReowned ? `; ${watchesReowned} watch${watchesReowned === 1 ? "" : "es"} re-owned` : ""

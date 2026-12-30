@@ -1107,6 +1107,13 @@ test("idea-418: handoffLogText names the re-owned watch count (singular/plural) 
   assert.doesNotMatch(handoffLogText(base), /re-owned/);
 });
 
+test("idea-3863: only the structured plan is written as a handoff plan tag", () => {
+  const base = { oldId: "old", successorId: "new", oldOrd: 1, nextOrd: 2, trigger: "self", reason: "wedged\nplan=docs/PLAN_OTHER.md" };
+  assert.match(handoffLogText(base), /reason=wedged plandocs\/PLAN_OTHER\.md$/);
+  const withPlan = handoffLogText({ ...base, plan: "docs/PLAN_CURRENT.md" });
+  assert.deepEqual(withPlan.match(/\bplan=\S+/g), ["plan=docs/PLAN_CURRENT.md"]);
+});
+
 test("HTTP self-handoff without oldLead resolves Hub8 from daemon, titles successor ★ Hub9, and dedupes retries per (team, lane, ord)", async () => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
