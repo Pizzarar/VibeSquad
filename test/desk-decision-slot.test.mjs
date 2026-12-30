@@ -5,7 +5,7 @@ import "./setup/hermetic.mjs";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -88,6 +88,7 @@ const vsPort = await listen(vsSrv);
 after(async () => { await close(vsSrv); await close(runnerSrv); runner.shutdown(); });
 getLocalToken();
 const ownerHeaders = () => ({ ...localTokenHeaders(), "content-type": "application/json" });
+const agentHeaders = (id) => ({ "x-vs-agent-id": id, "x-vs-agent-token": runner.tokensById.get(id) });
 
 function writeSquadLog(teamId, entry) {
   const dir = path.join(HOME, "teams", teamId);
@@ -352,4 +353,59 @@ test("D1 stale-answer guard: push/act and owner-actions preview/run refuse super
   assert.equal(runOld.body.code, "DECISION_SUPERSEDED");
   assert.equal(runOld.body.superseded, true);
   assert.equal(runOld.body.supersededBy, aid2);
+});
+
+test("D1 end-to-end on fe442a168 vs-log: real slot/replaces log representation (closes, supersededBy, duplicateOf) refuses stale answers and returns current open replacement", async () => {
+  const r1 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "live slot v1", slot: "e2e-slot", do: "ship", kind: "yesno",
+  });
+  assert.equal(r1.status, 200, r1.text);
+  const v1 = r1.body.decisionId;
+
+  const r2 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "live slot v2", slot: "e2e-slot", do: "ship", kind: "yesno",
+  });
+  assert.equal(r2.status, 200, r2.text);
+  const v2 = r2.body.decisionId;
+
+  const r3 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "live slot v3", slot: "e2e-slot", do: "ship", kind: "yesno",
+  });
+  assert.equal(r3.status, 200, r3.text);
+  const v3 = r3.body.decisionId;
+
+  // Verify fe442a168 persisted closes:[old], supersededBy:new, duplicateOf:new
+  const logPath = path.join(HOME, "teams", "sq", "log.jsonl");
+  assert.ok(existsSync(logPath));
+  const logEntries = readFileSync(logPath, "utf8").split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+  const w1 = logEntries.find((e) => e.type === "decision" && Array.isArray(e.closes) && e.closes.includes(v1));
+  assert.ok(w1, "v1 withdrawal persisted");
+  assert.equal(w1.supersededBy, v2);
+  assert.equal(w1.duplicateOf, v2);
+
+  // Stale answer to v1 returns current open replacement v3
+  const before = deliveredPrompts.length;
+  const stale1 = await post(ownerHeaders(), "/__vibesquad/decisions/answer", { answers: [{ id: v1, choice: "lean" }] });
+  assert.equal(stale1.status, 200);
+  assert.equal(stale1.body.ok, false);
+  assert.equal(stale1.body.results[0].status, "rejected");
+  assert.equal(stale1.body.results[0].superseded, true);
+  assert.equal(stale1.body.results[0].supersededBy, v3);
+  assert.equal(stale1.body.results[0].currentReplacement, v3);
+  assert.equal(deliveredPrompts.length, before);
+
+  // Answer live replacement v3 -> succeeds
+  const liveAns = await post(ownerHeaders(), "/__vibesquad/decisions/answer", { answers: [{ id: v3, choice: "lean" }] });
+  assert.equal(liveAns.status, 200);
+  assert.equal(liveAns.body.ok, true);
+  assert.equal(liveAns.body.results[0].status, "delivered");
+
+  // After v3 is closed, stale answer to v1 is still refused as superseded (without claiming v3 is open)
+  const staleAfterClose = await post(ownerHeaders(), "/__vibesquad/decisions/answer", { answers: [{ id: v1, choice: "lean" }] });
+  assert.equal(staleAfterClose.status, 200);
+  assert.equal(staleAfterClose.body.results[0].status, "rejected");
+  assert.equal(staleAfterClose.body.results[0].superseded, true);
+  assert.equal(staleAfterClose.body.results[0].supersededBy, v3);
+  assert.equal(staleAfterClose.body.results[0].currentReplacement, undefined);
+  assert.match(staleAfterClose.body.results[0].error, /already closed/);
 });

@@ -2043,6 +2043,7 @@ export async function answerDecisions(answers, deps) {
     if (!item) {
       const supTarget = resolveSupersededTarget(ans.id, supersededMap);
       if (supTarget) {
+        const targetOpen = open.has(supTarget) || raw.has(supTarget);
         plans.push({
           kind: "immediate",
           result: {
@@ -2050,7 +2051,10 @@ export async function answerDecisions(answers, deps) {
             status: "rejected",
             superseded: true,
             supersededBy: supTarget,
-            error: `decision ${ans.id} was superseded by ${supTarget}; answer ${supTarget} instead`,
+            ...(targetOpen ? { currentReplacement: supTarget } : {}),
+            error: targetOpen
+              ? `decision ${ans.id} was superseded by ${supTarget}; answer ${supTarget} instead`
+              : `decision ${ans.id} was superseded by ${supTarget} (which is already closed)`,
           },
         });
         continue;
