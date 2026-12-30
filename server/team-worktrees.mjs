@@ -11,6 +11,7 @@ export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
 import { acquireWorktreeRunLock } from "../runner/lock.mjs";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { isAutoArchivedAgent, isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
+import { isReviewerAgent } from "./verdict.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { gitCommonDirOf } from "./stale-runtime.mjs";
 import {
@@ -2154,16 +2155,21 @@ export function idleFinishedWorker(agent, { now = Date.now(), idleMs = sweepIdle
 
 /**
  * idea-3484: the live cwds the worktree sweep honours (CLI, server auto-sweep, owner sweep card): liveAgentCwds minus
- * idleFinishedWorker records. Holds (holdAgentCwds) keep the full live set.
+ * idleFinishedWorker records. Unarchived Reviews keep their checkout for follow-up even when parked as idle.
+ * Holds (holdAgentCwds) keep the full live set.
  */
 export function sweepLiveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
   const list = Array.isArray(agents) ? agents : [];
-  return liveAgentCwds(list.filter((a) => !idleFinishedWorker(a, { now, idleMs })), { now, holdMs });
+  const holders = list.filter((a) => {
+    if (!idleFinishedWorker(a, { now, idleMs })) return true;
+    // Review runs carry role=worker, and the runner roster reports parked runs as idle.
+    return !a.archivedAt && !a.archived && isReviewerAgent(a);
+  });
+  return liveAgentCwds(holders, { now, holdMs });
 }
 
 /**
- * idea-3793: the live agent IDs the scratch sweep honours: liveAgentIds minus idleFinishedWorker records,
- * reusing the same idleFinishedWorker rule as sweepLiveAgentCwds (idea-3484).
+ * idea-3793: the live agent IDs the scratch sweep honours: liveAgentIds minus idleFinishedWorker records.
  */
 export function sweepLiveAgentIds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
   const list = Array.isArray(agents) ? agents : [];
