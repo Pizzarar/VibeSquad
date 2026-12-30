@@ -1058,10 +1058,14 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
     };
   }, [skinOn, contextOpen, inMockFrame]);
 
-  useEffect(() => {
+  // Move focus into Context on open and when a desktop popover becomes a modal sheet.
+  useLayoutEffect(() => {
     if (!skinOn || !contextOpen) return;
-    contextDrawerRef.current?.focus({ preventScroll: true });
-  }, [skinOn, contextOpen]);
+    const drawer = contextDrawerRef.current;
+    if (drawer && !drawer.contains(document.activeElement)) {
+      drawer.focus({ preventScroll: true });
+    }
+  }, [skinOn, contextOpen, contextNarrow]);
 
   // Move focus inside when the narrow Context sheet becomes modal, then trap Tab.
   useLayoutEffect(() => {
