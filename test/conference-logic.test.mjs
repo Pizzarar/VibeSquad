@@ -33,9 +33,23 @@ test("topicTitle, transcript and file name", () => {
   const s = { label: "Alpha" };
   const text = roomTranscript({ title: "T", slate: "Final", rounds: [{ owner: "Go", status: "stopped", replies: [
     { seat: s, status: "ok", text: "Yes" }, { seat: { label: "Beta" }, status: "error", text: "", error: "quota" }] }] });
-  assert.equal(text, "# T\n\n## Round 1\n\n### Owner\n\nGo\n\n### Alpha\n\nYes\n\n### Beta\n\n_No answer: quota_\n\n_Round stopped._\n\n## Outcome\n\nFinal\n");
+  assert.equal(text, "# T\n\n## Round 1\n\n### Owner\n\nGo\n\n### Alpha\n\nYes\n\n### Beta\n\n_No answer: quota_\n\n_Stopped._\n\n## Outcome\n\nFinal\n");
   assert.equal(transcriptFileName("Été: plan / v2"), "ete-plan-v2.md");
   assert.equal(transcriptFileName("???"), "conference.md");
+});
+
+test("room transcript describes a failed Slate and includes finalizer notices for both outcomes", () => {
+  const failed = "Finalizer (Seat 1) timed out. The retry did not write a Slate.";
+  const recovered = "Finalizer (Seat 1) timed out. The retry wrote the Slate.";
+  const text = roomTranscript({
+    title: "Review",
+    slate: "Agreed plan",
+    rounds: [
+      { owner: "First pitch", status: "error", replies: [], finalizerNotice: failed },
+      { owner: "Second pitch", status: "done", replies: [], finalizerNotice: recovered },
+    ],
+  });
+  assert.equal(text, `# Review\n\n## Round 1\n\n### Owner\n\nFirst pitch\n\n_No new Slate._\n\n${failed}\n\n## Round 2\n\n### Owner\n\nSecond pitch\n\n${recovered}\n\n## Outcome\n\nAgreed plan\n`);
 });
 
 test("readableMarkdown turns headings and bullets into plain marks, never inside code", () => {

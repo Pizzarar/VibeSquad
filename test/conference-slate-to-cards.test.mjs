@@ -211,8 +211,8 @@ test("retry-finalizer re-runs only the last seat with the round's saved context 
         attempt += 1;
         calls.push({ seat: seat.model, prompt });
         if (attempt === 1) return { ok: true, text: "Seat 1 recommends keeping undo simple." };
-        if (attempt === 2) return { ok: false, timedOut: true, error: "timed out" };
-        // Retry call (attempt 3): returns a valid Slate.
+        if (attempt <= 3) return { ok: false, timedOut: true, error: "timed out" };
+        // Manual retry call (attempt 4): returns a valid Slate.
         return {
           ok: true,
           text: "Merged.\n```slate\n## Decisions\n- Keep undo simple and visible\n```",
@@ -232,16 +232,16 @@ test("retry-finalizer re-runs only the last seat with the round's saved context 
     assert.equal(firstRound.room.slateFlagged, true);
     assert.equal(firstRound.round.replies.length, 2);
     assert.equal(firstRound.round.replies[1].status, "timeout");
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
     assert.equal(canRetryFinalizer(firstRound.room), true);
 
     // Retry finalizer via service (re-runs ONLY the last seat).
     const retried = await service.retryFinalizer(room.id);
-    assert.equal(calls.length, 3, "only the last seat should run on retry");
-    assert.equal(calls[2].seat, seats[1].model);
-    assert.match(calls[2].prompt, /How should undo work\?/);
-    assert.match(calls[2].prompt, /Seat 1 recommends keeping undo simple\./);
-    assert.match(calls[2].prompt, /Saved context fact: max 12 cards\./);
+    assert.equal(calls.length, 4, "only the last seat should run on manual retry");
+    assert.equal(calls[3].seat, seats[1].model);
+    assert.match(calls[3].prompt, /How should undo work\?/);
+    assert.match(calls[3].prompt, /Seat 1 recommends keeping undo simple\./);
+    assert.match(calls[3].prompt, /Saved context fact: max 12 cards\./);
     assert.equal(retried.room.slateFlagged, false);
     assert.match(retried.room.slate, /Keep undo simple and visible/);
     assert.equal(retried.round.replies.length, 2);
@@ -273,7 +273,7 @@ test("retry-finalizer is refused (409) while a round is running and works after 
           await hold;
           return { ok: true, text: "Seat 1 done" };
         }
-        if (callCount === 2) {
+        if (callCount <= 3) {
           // Finalizer answered without a ```slate block -> empty Slate.
           return { ok: true, text: "Forgot the fenced block" };
         }
@@ -306,7 +306,7 @@ test("retry-finalizer is refused (409) while a round is running and works after 
     const finalRoom = service.get(room.id);
     assert.equal(finalRoom.slateFlagged, false);
     assert.match(finalRoom.slate, /Recovered outcome/);
-    assert.equal(callCount, 3);
+    assert.equal(callCount, 4);
   } finally {
     rmSync(baseHome, { recursive: true, force: true });
   }
@@ -371,10 +371,10 @@ test("H2: retry-finalizer refuses when owner saved a later outcome and re-checks
       runGuest: async () => {
         attempt += 1;
         if (attempt === 1) return { ok: true, text: "Seat 1 draft" };
-        if (attempt === 2) return { ok: false, timedOut: true, error: "timed out" };
-        // Attempt 3: second room's write-time race
-        if (attempt === 3) return { ok: true, text: "Seat 1 second room" };
-        if (attempt === 4) return { ok: false, timedOut: true, error: "timed out" };
+        if (attempt <= 3) return { ok: false, timedOut: true, error: "timed out" };
+        // Attempt 4: second room's write-time race
+        if (attempt === 4) return { ok: true, text: "Seat 1 second room" };
+        if (attempt <= 6) return { ok: false, timedOut: true, error: "timed out" };
         await waitWrite;
         return { ok: true, text: "Late retry.\n```slate\n- Stale retry slate\n```" };
       },
@@ -616,8 +616,8 @@ test("M1 & M2: retry-finalizer uses only the round's original doc set and replie
         attempt += 1;
         calls.push(prompt);
         if (attempt === 1) return { ok: true, text: "BEFORE_FINALIZER_REPLY_MARKER" };
-        if (attempt === 2) return { ok: false, timedOut: true, error: "timed out" };
-        if (attempt === 3) return { ok: true, text: "AFTER_FINALIZER_REPLY_MARKER" };
+        if (attempt <= 3) return { ok: false, timedOut: true, error: "timed out" };
+        if (attempt === 4) return { ok: true, text: "AFTER_FINALIZER_REPLY_MARKER" };
         return { ok: true, text: "Retried.\n```slate\n- Clean retry\n```" };
       },
     });
