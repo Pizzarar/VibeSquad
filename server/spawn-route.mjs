@@ -116,10 +116,13 @@ export function reviewRouteAvailability(stakes, profilesPath, role = "review") {
   const withoutModelModes = { routingModes: { modes: routingModes.modes } };
   const manualRungs = new Map();
   const tier = stakesTier(stakes) ?? "mid";
+  const canStepUp = tier === "cheap" && REVIEW_ROLES.has(role);
   for (const [pool, levels] of Object.entries(DEFAULT_TIER_LADDER)) {
     if (unavailable.has(pool)) continue;
     const candidates = roleRungs(pool, tier, role, levels[tier]);
     if (!candidates.length || candidates.some(c => !isModelAutoDisabled(pool, c.model, { routingModes }))) continue;
+    if (canStepUp && roleRungs(pool, "mid", role, levels.mid)
+      .some(c => !isModelAutoDisabled(pool, c.model, { routingModes }))) continue;
     unavailable.add(pool);
     // Suggest activating a model only when removing modelModes would open its rung.
     const manual = candidates.find(c => effectiveModelMode(pool, c.model, { routingModes }) === "manual-only"
