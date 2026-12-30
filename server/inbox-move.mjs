@@ -34,6 +34,7 @@ const STRIP_ON_MOVE = new Set([
   "status",
   "parkedAt",
   "parkUntil",
+  "evidenceWaitAt",
   "topicAgentId",
   "summaryNote",
   "source",
@@ -460,6 +461,7 @@ export async function moveInboxCard(body = {}, rootDir = REPO_ROOT, ctx = {}) {
       }
       liveOld.status = "archived";
       delete liveOld.parkedAt;
+      delete liveOld.evidenceWaitAt;
       liveOld.summaryNote = summaryNote;
       liveOld.movedTo = movedTo;
       liveOld.updatedAt = now;
