@@ -114,6 +114,14 @@ test("idle-kick: an accepted card waits for newer, explicitly linked evidence", 
   assert.deepEqual(await laneOpenWork(options), ["idea-4337 idea-4337", "idea-43370 idea-43370"]);
 });
 
+test("idle-kick: an invalid evidence timestamp leaves an accepted card eligible", async () => {
+  const h = home([
+    card("idea-1", { status: "accepted", evidenceWaitAt: "invalid timestamp" }),
+    card("idea-2", { status: "accepted", evidenceWaitAt: "2026-12-30T15:19:00.000Z" }),
+  ]);
+  assert.deepEqual(await laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: h, baseHome: h }), ["idea-1 idea-1"]);
+});
+
 test("accepted inbox cards can start, retain and explicitly clear an evidence wait", async () => {
   const h = home([card("idea-1", { status: "accepted" }), card("idea-2")]);
   const update = (cardId, patch) => triageInboxCards({ action: "update", cardId, patch, baseHome: h }).card;

@@ -345,9 +345,10 @@ const inboxCardOpen = (c) => !parkedByTriage(c) && (!c.status || c.status === "p
 
 async function cardsWaitingForEvidence(file, cards, nowMs) {
   const waiting = new Map(cards.filter((c) => c.status === "accepted" && c.evidenceWaitAt)
-    .map((c) => [`evidence:${c.id}`.toLowerCase(), Date.parse(c.evidenceWaitAt)]));
-  const cutoff = [...waiting.values()].reduce((oldest, ts) => Number.isFinite(ts) ? Math.min(oldest, ts) : oldest, Infinity);
-  if (cutoff === Infinity) return waiting;
+    .map((c) => [`evidence:${c.id}`.toLowerCase(), Date.parse(c.evidenceWaitAt)])
+    .filter(([, ts]) => Number.isFinite(ts)));
+  if (!waiting.size) return waiting;
+  const cutoff = [...waiting.values()].reduce((oldest, ts) => Math.min(oldest, ts), Infinity);
   try {
     // A wait can outlive the regular tail. Use the decision scan's tolerance for out-of-order lines.
     let oldRun = 0;
