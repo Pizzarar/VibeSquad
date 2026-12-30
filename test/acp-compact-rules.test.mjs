@@ -1100,10 +1100,10 @@ test("L1: parked resendRules flag is honoured when systemPrompt is null", async 
   assert.equal(runner._parkedSpec(id2)?.resendRules, false);
 });
 
-test("L2: fallback to session/new, park before first turn, then resume sends rules and primer once", async () => {
+async function checkFallbackResend({ failBeforeReady }) {
   const prompts = [];
+  const resumedSessions = [];
   let spawnCount = 0;
-  let resumeCalls = 0;
   const adapter = createAcpAdapter({
     provider: "antigravity-cli",
     mcp: false,
@@ -1114,7 +1114,7 @@ test("L2: fallback to session/new, park before first turn, then resume sends rul
       child.stdin = new PassThrough();
       child.stdout = new PassThrough();
       child.stderr = new PassThrough();
-      child.kill = () => child.emit("exit", null, "SIGTERM");
+      child.kill = () => child.emit("exit", failBeforeReady && n === 2 ? 1 : null, "SIGTERM");
       child.push = (o) => child.stdout.write(JSON.stringify(o) + "\n");
       child.stdin.on("data", (d) => {
         for (const l of String(d).split("\n").filter(Boolean)) {
@@ -1122,10 +1122,14 @@ test("L2: fallback to session/new, park before first turn, then resume sends rul
           if (m.method === "initialize") {
             child.push({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
           } else if (m.method === "session/new") {
-            child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: n === 1 ? "S-old" : "S-new" } });
+            if (failBeforeReady && n === 2) {
+              child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "429 rate limit exceeded" } });
+            } else {
+              child.push({ jsonrpc: "2.0", id: m.id, result: { sessionId: n === 1 ? "S-old" : "S-new" } });
+            }
           } else if (m.method === "session/resume") {
-            resumeCalls++;
-            if (m.params.sessionId === "S-old") {
+            resumedSessions.push(m.params.sessionId);
+            if (n === 2) {
               child.push({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "session gone" } });
             } else {
               child.push({ jsonrpc: "2.0", id: m.id, result: {} });
@@ -1149,24 +1153,36 @@ test("L2: fallback to session/new, park before first turn, then resume sends rul
   runner.park(id);
   await settle();
 
-  // Promptless resume falls back from S-old to S-new; park before any turn runs in S-new.
+  // Promptless resume falls back to session/new. No turn runs before the next park.
   runner.resume(id);
   await settle();
   assert.equal(spawnCount, 2);
-  assert.equal(runner.status(id).status, "idle");
-  runner.park(id);
-  await settle();
-  const parkedAfterFallback = runner.timeline(id).filter((e) => e.type === "parked").at(-1);
-  assert.equal(parkedAfterFallback?.sessionId, "S-new");
+  if (!failBeforeReady) {
+    assert.equal(runner.status(id).status, "idle");
+    runner.park(id);
+    await settle();
+  }
+  const timeline = runner.timeline(id);
+  const fallback = timeline.findLastIndex((e) => e.type === "resume_fallback");
+  assert.ok(fallback >= 0);
+  const afterFallback = timeline.slice(fallback + 1);
+  assert.equal(runner.status(id).status, "parked");
+  if (failBeforeReady) {
+    assert.ok(afterFallback.some((e) => e.type === "error" && /429/.test(e.message)));
+    assert.ok(afterFallback.every((e) => e.type !== "session"));
+  }
+  const parkedAfterFallback = afterFallback.findLast((e) => e.type === "parked");
+  assert.equal(parkedAfterFallback?.sessionId, failBeforeReady ? "S-old" : "S-new");
   assert.equal(parkedAfterFallback?.resendRules, true);
+  assert.equal(parkedAfterFallback?.resendPrimer, true);
 
-  // Next resume of empty S-new succeeds: rules AND primer must each go out once.
+  // The next resume succeeds and sends rules and primer once.
   runner.send(id, "continue after fallback park");
   await settle();
   runner.send(id, "later turn");
   await settle();
 
-  assert.equal(resumeCalls, 2);
+  assert.deepEqual(resumedSessions, ["S-old", failBeforeReady ? "S-old" : "S-new"]);
   assert.equal(prompts[0], `${RULES}\n\nturn 1`);
   assert.ok(prompts[1].startsWith(`${RULES}\n\n`), "rules must lead first turn after resuming empty fallback session");
   assert.match(prompts[1], /User: turn 1/, "primer must include prior user turn");
@@ -1179,4 +1195,10 @@ test("L2: fallback to session/new, park before first turn, then resume sends rul
   const parkedAfterTurn = runner.timeline(id).filter((e) => e.type === "parked").at(-1);
   assert.equal(parkedAfterTurn?.resendRules, false);
   assert.equal(parkedAfterTurn?.resendPrimer, undefined);
-});
+}
+
+test("L2: fallback to session/new, park before first turn, then resume sends rules and primer once", () =>
+  checkFallbackResend({ failBeforeReady: false }));
+
+test("idea-4115: fallback rate-limited before sessionReady preserves rules and primer for recovery", () =>
+  checkFallbackResend({ failBeforeReady: true }));

@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
-import { readEarnedTrust } from "../server/earned-trust.mjs";
+import { earnedTrustVerdictOf, readEarnedTrust } from "../server/earned-trust.mjs";
 import { getUsageExport, usageToMarkdown } from "../server/providers-catalog.mjs";
 import { clearAllConfigWarnings, getConfigWarnings } from "../server/user-settings.mjs";
-import { evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
+import { evaluateVerdictGate, GATE_EXIT, reviewVerdict } from "../server/verdict.mjs";
 import { at, earnedTrustFixture as fixture, jsonl } from "./helpers/earned-trust.mjs";
 
 test("v1 replay, live/archive dedupe, 9→10→11 and Usage JSON share the original trigger", async t => {
@@ -267,6 +267,42 @@ test("independence, missing writer evidence, high findings and contradictory att
   assert.ok(s.records[12].excludedReasons.includes("missing-original-writer"));
   assert.deepEqual(s.records[13].writerFamilies, ["claude", "codex"]);
   assert.ok(s.records[14].excludedReasons.includes("conflicting-verdict"));
+});
+
+test("a tip-only verdict rejects a malformed review-base stamp", () => {
+  const tip = "a".repeat(40);
+  const reply = reviewVerdict(`PASS 0/0/0 ${tip}`);
+  const check = labels => {
+    const reasons = [];
+    const verdict = earnedTrustVerdictOf({ labels: { "vs.review-tip": tip, ...labels }, reply }, "squad", new Map(), reasons);
+    return { verdict, reasons };
+  };
+
+  for (const base of ["", "abc123", "abcdzyx", "b".repeat(41), 1234567]) {
+    assert.deepEqual(check({ "vs.review-base": base }), { verdict: null, reasons: ["stale-verdict"] });
+  }
+  assert.deepEqual(check({}), { verdict: reply, reasons: [] });
+  assert.deepEqual(check({ "vs.review-base": "b".repeat(40) }), { verdict: reply, reasons: [] });
+});
+
+test("all attested copies must agree beyond short review stamps and reply", () => {
+  const tip = "aaaaaaa", base = "bbbbbbb";
+  const fullTip = tip.padEnd(40, "1"), fullBase = base.padEnd(40, "2");
+  const short = `${base}..${tip}`, full = `${fullBase}..${fullTip}`;
+  const reply = reviewVerdict(`PASS 0/0/0 ${short}`);
+  const run = { id: "review-1", labels: { "vs.review-tip": tip, "vs.review-base": base }, reply };
+  const check = targets => {
+    const copies = targets.map(target => ({ team: "squad", line: `PASS 0/0/0 ${target}` }));
+    const reasons = [];
+    assert.deepEqual(earnedTrustVerdictOf(run, "squad", new Map([[run.id, copies]]), reasons), reply);
+    return reasons;
+  };
+
+  assert.deepEqual(check([full, short, full]), []);
+  for (const conflict of [`${fullBase}..${tip.padEnd(40, "3")}`, `${base.padEnd(40, "3")}..${fullTip}`]) {
+    assert.deepEqual(check([full, short, conflict]), ["conflicting-verdict"]);
+    assert.deepEqual(check([conflict, short, full]), ["conflicting-verdict"]);
+  }
 });
 
 test("a second stamped writer without a run blocks every plausible writer line", async t => {
