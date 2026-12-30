@@ -198,6 +198,8 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
 
   const f = parseArgs(["log", "needs-you", "Spend money?", "--gate", "money"]);
   assert.equal(f.gate, "money");
+  assert.throws(() => parseArgs(["log", "needs-you", "Ask?", "--gate", "--kind", "yesno"]), /--gate needs a value/);
+  assert.throws(() => parseArgs(["log", "needs-you", "Ask?", "--gate"]), /--gate needs a value/);
 
   const gated = await reqJson("POST", "/__vibesquad/log", {
     team: "sq", lane: "desk", type: "needs-you", text: "Buy domain?", gate: "money",
@@ -391,6 +393,22 @@ test("CLI `vs log needs-you` writes structured entry, keeps free-text unchanged,
   );
   assert.notEqual(wrongGateType.status, 0);
   assert.match(wrongGateType.stderr, /needs-you entries only/);
+
+  const bareGateBeforeFlag = spawnSync(
+    process.execPath,
+    [cliPath, "log", "needs-you", "Ask?", "--team", "sq", "--lane", "desk", "--gate", "--kind", "yesno"],
+    { env, encoding: "utf8" },
+  );
+  assert.notEqual(bareGateBeforeFlag.status, 0);
+  assert.match(bareGateBeforeFlag.stderr, /--gate needs a value/);
+
+  const bareGateAtEnd = spawnSync(
+    process.execPath,
+    [cliPath, "log", "needs-you", "Ask?", "--team", "sq", "--lane", "desk", "--gate"],
+    { env, encoding: "utf8" },
+  );
+  assert.notEqual(bareGateAtEnd.status, 0);
+  assert.match(bareGateAtEnd.stderr, /--gate needs a value/);
 
   const wrongType = spawnSync(
     process.execPath,

@@ -504,7 +504,7 @@ export function parseArgs(argv) {
     const proposal = flags._[0] === "proposal";
     const pref = flags._[0] === "pref";
     const review = ["evidence", "version", "judgment", "review-waiver"].includes(flags._[0]);
-    const needsYouReplacement = flags._[0] === "log" && (key === "slot" || key === "replaces");
+    const logFlagNeedsValue = flags._[0] === "log" && (key === "slot" || key === "replaces" || key === "gate");
     if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
     const commandValue = (proposal && (PROPOSAL_FIELDS.has(key) || key === "sha"))
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
@@ -532,7 +532,7 @@ export function parseArgs(argv) {
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || ((proposal || pref || review || needsYouReplacement || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment" || (flags._[0] === "task" && key === "reason")) && value.startsWith("--"))) {
+      if (value === undefined || ((proposal || pref || review || logFlagNeedsValue || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment" || (flags._[0] === "task" && key === "reason")) && value.startsWith("--"))) {
         throw new Error(flags._[0] === "task" && key === "reason" ? '--reason needs a value (use --reason "" to clear)' : `--${rawKey} needs a value`);
       }
     }
