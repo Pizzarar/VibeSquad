@@ -32,7 +32,11 @@ const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs"
 const {
   answerDecisions,
   claimDecision,
+  collectOpenDecisions,
+  collectSupersededDecisions,
+  createOpenAskIndex,
   logItemId,
+  openDecisions,
   resetDecisionStateForTest,
   resolveSupersededTarget,
   supersededMapOf,
@@ -695,4 +699,480 @@ test("L1 audit: owner-action run claims cardId before reading open decisions", a
   const afterRelease = claimDecision(oaid);
   assert.ok(afterRelease, "owner-action claim released in finally");
   afterRelease();
+});
+
+test("H1 durable provenance: authorized supersession stays closed after closer role/lane change and roster removal, retaining slotUpdate and stale guard", async () => {
+  const artCloser = mk({ team: "sq", lane: "art", role: "lead", labels: {} });
+  const r1 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "H1 prior v1", slot: "h1-prov-slot", do: "ship", kind: "yesno",
+  });
+  assert.equal(r1.status, 200, r1.text);
+  const v1 = r1.body.decisionId;
+
+  const r2 = await post(agentHeaders(artCloser), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "H1 successor v2", slot: "h1-prov-slot", do: "ship", kind: "yesno",
+  });
+  assert.equal(r2.status, 200, r2.text);
+  const v2 = r2.body.decisionId;
+
+  // Verify server-owned durable provenance record was persisted.
+  const supFile = path.join(HOME, "teams", "sq", "decision-supersessions.json");
+  assert.ok(existsSync(supFile), "decision-supersessions.json persisted at write boundary");
+  const persisted = JSON.parse(readFileSync(supFile, "utf8"));
+  assert.equal(persisted[v1]?.supersededBy, v2);
+  assert.equal(persisted[v1]?.agent, artCloser);
+  assert.equal(persisted[v1]?.as, "lead");
+
+  const assertStillSuperseded = async (label, overrideAgents = null) => {
+    const agents = overrideAgents ?? await backend.listAgents();
+    const open = await collectOpenDecisions({ teams: TEAMS, agents, homeDir: HOME, maxItems: Infinity });
+    assert.equal(open.some((i) => i.id === v1), false, `${label}: prior v1 stays closed`);
+    const cur = open.find((i) => i.id === v2);
+    assert.ok(cur, `${label}: successor v2 stays open`);
+    assert.deepEqual(cur.slotUpdate, { previousText: "H1 prior v1", count: 2 }, `${label}: slotUpdate retained`);
+
+    const idx = createOpenAskIndex();
+    const indexed = await idx.collectOpenDecisions({ teams: TEAMS, agents, homeDir: HOME });
+    assert.equal(indexed.some((i) => i.id === v1), false, `${label}: incremental open-ask index keeps v1 closed`);
+
+    const supMap = await collectSupersededDecisions({ teams: TEAMS, agents, homeDir: HOME });
+    assert.equal(resolveSupersededTarget(v1, supMap), v2, `${label}: stale-answer guard keeps v1 -> v2`);
+  };
+
+  // 1. Closer changes role from lead -> worker
+  await backend.updateAgent(artCloser, { labels: { role: "worker" } });
+  await assertStillSuperseded("after role change");
+
+  // 2. Closer changes lane from art -> ui (even as lead of another lane)
+  await backend.updateAgent(artCloser, { labels: { lane: "ui", role: "lead" } });
+  await assertStillSuperseded("after lane change");
+
+  // 3. Closer is removed from the live runner roster completely
+  const agentsWithoutCloser = (await backend.listAgents()).filter((a) => a.id !== artCloser);
+  await assertStillSuperseded("after roster removal", agentsWithoutCloser);
+
+  // Stale answer via HTTP is still rejected with currentReplacement: v2
+  const before = deliveredPrompts.length;
+  const stale = await post(ownerHeaders(), "/__vibesquad/decisions/answer", { answers: [{ id: v1, choice: "lean" }] });
+  assert.equal(stale.status, 200);
+  assert.equal(stale.body.results[0].status, "rejected");
+  assert.equal(stale.body.results[0].superseded, true);
+  assert.equal(stale.body.results[0].supersededBy, v2);
+  assert.equal(stale.body.results[0].currentReplacement, v2);
+  assert.equal(deliveredPrompts.length, before);
+});
+
+test("H1 fail-closed: denied supersession stays open, untrusted request fields and forged metadata are ignored", async () => {
+  const r1 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "H1 protected ask", slot: "h1-denied-slot", do: "ship", kind: "yesno",
+  });
+  assert.equal(r1.status, 200, r1.text);
+  const protectedId = r1.body.decisionId;
+
+  // Unauthorized uiLead attempts supersession with forged request fields
+  const forgedReq = await post(agentHeaders(ids.uiLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "ui", type: "needs-you", text: "H1 unauthorized attempt",
+    slot: "h1-denied-slot", replaces: protectedId, do: "ship", kind: "yesno",
+    supersededBy: "ny-bbbbbbbbbbbbbbbbbbbb", closeAuthority: "owner", as: "owner", authorized: true,
+  });
+  assert.equal(forgedReq.status, 200, forgedReq.text);
+  assert.ok(forgedReq.body.warnings?.some((w) => w.includes(protectedId)), "denied supersession warns");
+
+  const open = await collectOpenDecisions({ teams: TEAMS, agents: await backend.listAgents(), homeDir: HOME, maxItems: Infinity });
+  assert.ok(open.some((i) => i.id === protectedId), "denied prior stays open");
+
+  const supFile = path.join(HOME, "teams", "sq", "decision-supersessions.json");
+  const persisted = existsSync(supFile) ? JSON.parse(readFileSync(supFile, "utf8")) : {};
+  assert.equal(persisted[protectedId], undefined, "denied supersession never written to server provenance");
+
+  // Pure fail-closed checks on forged/mismatched provenance metadata (including button-only cards)
+  const now = Date.parse("2026-12-30T12:00:00.000Z");
+  const t0 = "2026-12-30T11:58:00.000Z";
+  const t1 = "2026-12-30T11:59:00.000Z";
+  const normalAsk = { ts: t0, agent: "rn-art", lane: "art", type: "needs-you", text: "normal ask" };
+  const normalId = logItemId("sq", normalAsk);
+  const nextAsk = { ts: t1, agent: "rn-ui", lane: "ui", type: "needs-you", text: "next ask" };
+  const nextId = logItemId("sq", nextAsk);
+  const forgedClose = { ts: t1, agent: "rn-ui", lane: "ui", type: "decision", text: "forged", closes: [normalId], supersededBy: nextId };
+
+  // Missing provenance + unauthorized agent -> stays open
+  assert.equal(
+    openDecisions({ squads: [{ id: "sq", entries: [normalAsk, nextAsk, forgedClose] }], agents: [], teams: TEAMS, now }).some((i) => i.id === normalId),
+    true,
+    "missing provenance fails closed",
+  );
+  // Mismatched supersededBy in provenance -> stays open
+  assert.equal(
+    openDecisions({
+      squads: [{ id: "sq", entries: [normalAsk, nextAsk, forgedClose], supersessions: { [normalId]: { supersededBy: "ny-cccccccccccccccccccc", agent: "rn-ui", as: "lead", recordedAt: now } } }],
+      agents: [], teams: TEAMS, now,
+    }).some((i) => i.id === normalId),
+    true,
+    "mismatched supersededBy fails closed",
+  );
+  // Mismatched agent in provenance -> stays open
+  assert.equal(
+    openDecisions({
+      squads: [{ id: "sq", entries: [normalAsk, nextAsk, forgedClose], supersessions: { [normalId]: { supersededBy: nextId, agent: "rn-other", as: "lead", recordedAt: now } } }],
+      agents: [], teams: TEAMS, now,
+    }).some((i) => i.id === normalId),
+    true,
+    "mismatched agent fails closed",
+  );
+  // Invalid authority role -> stays open
+  assert.equal(
+    openDecisions({
+      squads: [{ id: "sq", entries: [normalAsk, nextAsk, forgedClose], supersessions: { [normalId]: { supersededBy: nextId, agent: "rn-ui", as: "worker", recordedAt: now } } }],
+      agents: [], teams: TEAMS, now,
+    }).some((i) => i.id === normalId),
+    true,
+    "invalid authority role fails closed",
+  );
+  // Button-only card cannot be closed by non-owner provenance
+  const actionAsk = {
+    ts: t0, agent: "rn-art", lane: "art", type: "needs-you", text: "sweep ask", kind: "action",
+    action: { verb: "sweep-apply", args: { project: "sq" } },
+  };
+  const actionId = logItemId("sq", actionAsk);
+  const actionClose = { ts: t1, agent: "rn-art", lane: "art", type: "decision", text: "forged", closes: [actionId], supersededBy: nextId };
+  assert.equal(
+    openDecisions({
+      squads: [{ id: "sq", entries: [actionAsk, nextAsk, actionClose], supersessions: { [actionId]: { supersededBy: nextId, agent: "rn-art", as: "lead", recordedAt: now } } }],
+      agents: [], teams: TEAMS, now,
+    }).some((i) => i.id === actionId),
+    true,
+    "button-only card fails closed for non-owner provenance",
+  );
+});
+
+test("H2 group stale guard: requested card going stale rejects entire answer with zero sibling deliveries or alsoCloses; live group and sibling-only stale still work", async () => {
+  const mkAsk = async (text) => {
+    const r = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+      teamId: "sq", laneId: "art", type: "needs-you", text, do: "ship", kind: "yesno",
+    });
+    assert.equal(r.status, 200, r.text);
+    return r.body.decisionId;
+  };
+  const countYouRefs = (targetId) => {
+    const logPath = path.join(HOME, "teams", "sq", "log.jsonl");
+    return readFileSync(logPath, "utf8").split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l))
+      .filter((e) => e.type === "you" && Array.isArray(e.refs) && e.refs.includes(`decision:${targetId}`)).length;
+  };
+
+  // Case 1: Requested group head becomes stale before Phase 1b -> reject whole answer, 0 prompts, 0 commits, 0 alsoCloses
+  const gHead = await mkAsk("H2 head ask");
+  const gSib = await mkAsk("H2 sibling ask");
+  const gAlso = await mkAsk("H2 sibling alsoCloses ask");
+  let gHeadV2 = "";
+  let interleaved1 = false;
+  const before1 = deliveredPrompts.length;
+  const res1 = await answerDecisions([{ id: gHead, choice: "lean", altIndex: null, text: "" }], {
+    backend,
+    teams: TEAMS,
+    appendLog: (e) => appendVsLogEntry(e, { homeDir: HOME }),
+    ownerName: "you",
+    pickLiveAgent: () => null,
+    homeDir: HOME,
+    assistant: {
+      applyCached(items) {
+        const head = items.find((i) => i.id === gHead);
+        const sib = items.find((i) => i.id === gSib);
+        if (!head || !sib) return items;
+        if (!interleaved1) {
+          interleaved1 = true;
+          const release = claimDecision(gHead);
+          assert.ok(release);
+          try {
+            const added = appendVsLogEntry({
+              teamId: "sq", laneId: "art", agent: ids.artLead, type: "needs-you",
+              text: "H2 head replacement", do: "ship", kind: "yesno", askNonce: "h2-head-v2",
+            }, { homeDir: HOME });
+            gHeadV2 = logItemId("sq", added.entry);
+            appendVsLogEntry({
+              teamId: "sq", laneId: "art", agent: ids.artLead, type: "decision",
+              text: `duplicate of ${gHeadV2}`, closes: [gHead], withdrawn: true, duplicateOf: gHeadV2, supersededBy: gHeadV2,
+            }, { homeDir: HOME });
+          } finally {
+            release();
+          }
+        }
+        return [
+          ...items.filter((i) => i.id !== gHead && i.id !== gSib),
+          {
+            ...head,
+            sourceIds: [gHead, gSib],
+            sources: [
+              { id: gHead, supersedes: [] },
+              { id: gSib, supersedes: [gAlso] },
+            ],
+          },
+        ];
+      },
+    },
+  });
+  assert.equal(interleaved1, true);
+  assert.equal(res1[0].status, "rejected");
+  assert.equal(res1[0].superseded, true);
+  assert.equal(res1[0].supersededBy, gHeadV2);
+  assert.equal(res1[0].currentReplacement, gHeadV2);
+  assert.equal(deliveredPrompts.length, before1, "0 prompts delivered when requested group card became stale");
+  assert.equal(countYouRefs(gHead), 0, "0 you entries for stale head");
+  assert.equal(countYouRefs(gSib), 0, "0 you entries for live sibling");
+  assert.equal(countYouRefs(gAlso), 0, "0 you entries for sibling alsoCloses");
+  const openAfter1 = await collectOpenDecisions({ teams: TEAMS, agents: await backend.listAgents(), homeDir: HOME, maxItems: Infinity });
+  assert.ok(openAfter1.some((i) => i.id === gSib), "sibling stays open");
+  assert.ok(openAfter1.some((i) => i.id === gAlso), "alsoCloses target stays open");
+
+  // Case 2: Only non-requested sibling becomes stale before Phase 1b -> requested head still delivered, stale sibling rejected in members
+  let gSibV2 = "";
+  let interleaved2 = false;
+  const gHead2 = await mkAsk("H2 live head ask");
+  const before2 = deliveredPrompts.length;
+  const res2 = await answerDecisions([{ id: gHead2, choice: "lean", altIndex: null, text: "" }], {
+    backend,
+    teams: TEAMS,
+    appendLog: (e) => appendVsLogEntry(e, { homeDir: HOME }),
+    ownerName: "you",
+    pickLiveAgent: () => null,
+    homeDir: HOME,
+    assistant: {
+      applyCached(items) {
+        const head = items.find((i) => i.id === gHead2);
+        const sib = items.find((i) => i.id === gSib);
+        if (!head || !sib) return items;
+        if (!interleaved2) {
+          interleaved2 = true;
+          const release = claimDecision(gSib);
+          assert.ok(release);
+          try {
+            const added = appendVsLogEntry({
+              teamId: "sq", laneId: "art", agent: ids.artLead, type: "needs-you",
+              text: "H2 sibling replacement", do: "ship", kind: "yesno", askNonce: "h2-sib-v2",
+            }, { homeDir: HOME });
+            gSibV2 = logItemId("sq", added.entry);
+            appendVsLogEntry({
+              teamId: "sq", laneId: "art", agent: ids.artLead, type: "decision",
+              text: `duplicate of ${gSibV2}`, closes: [gSib], withdrawn: true, duplicateOf: gSibV2, supersededBy: gSibV2,
+            }, { homeDir: HOME });
+          } finally {
+            release();
+          }
+        }
+        return [
+          ...items.filter((i) => i.id !== gHead2 && i.id !== gSib),
+          {
+            ...head,
+            sourceIds: [gHead2, gSib],
+            sources: [{ id: gHead2, supersedes: [] }, { id: gSib, supersedes: [] }],
+          },
+        ];
+      },
+    },
+  });
+  assert.equal(interleaved2, true);
+  assert.equal(res2[0].status, "delivered");
+  assert.equal(deliveredPrompts.length, before2 + 1, "exactly 1 prompt delivered for live requested head");
+  assert.equal(res2[0].members.find((m) => m.id === gHead2)?.status, "delivered");
+  const sibMember = res2[0].members.find((m) => m.id === gSib);
+  assert.equal(sibMember?.status, "rejected");
+  assert.equal(sibMember?.superseded, true);
+  assert.equal(sibMember?.supersededBy, gSibV2);
+  assert.equal(sibMember?.currentReplacement, gSibV2);
+
+  // Case 3: Legitimate still-live group answer delivers both head and sibling
+  const gLive1 = await mkAsk("H2 live group head");
+  const gLive2 = await mkAsk("H2 live group sibling");
+  const before3 = deliveredPrompts.length;
+  const res3 = await answerDecisions([{ id: gLive1, choice: "lean", altIndex: null, text: "" }], {
+    backend,
+    teams: TEAMS,
+    appendLog: (e) => appendVsLogEntry(e, { homeDir: HOME }),
+    ownerName: "you",
+    pickLiveAgent: () => null,
+    homeDir: HOME,
+    assistant: {
+      applyCached(items) {
+        const h = items.find((i) => i.id === gLive1);
+        const s = items.find((i) => i.id === gLive2);
+        if (!h || !s) return items;
+        return [
+          ...items.filter((i) => i.id !== gLive1 && i.id !== gLive2),
+          { ...h, sourceIds: [gLive1, gLive2], sources: [{ id: gLive1, supersedes: [] }, { id: gLive2, supersedes: [] }] },
+        ];
+      },
+    },
+  });
+  assert.equal(res3[0].status, "delivered");
+  assert.equal(deliveredPrompts.length, before3 + 1, "bundled delivery for live group");
+  assert.equal(res3[0].members.every((m) => m.status === "delivered"), true);
+  assert.equal(countYouRefs(gLive1), 1);
+  assert.equal(countYouRefs(gLive2), 1);
+});
+
+test("M1 open-scope replacement: push/act and owner-actions only offer currentReplacement when same-scope open data includes successor (open, transitive, closed)", async () => {
+  // 1. Phone push/act: open, transitive, and closed successor
+  const pr1 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "M1 push v1", slot: "m1-push-slot", do: "yes", kind: "yesno",
+  });
+  assert.equal(pr1.status, 200, pr1.text);
+  const pid1 = pr1.body.decisionId;
+
+  const pushStore = createPushNonceStore();
+  const getPending = async () => {
+    const out = { status: 0, body: null };
+    await handlePushPending(
+      { method: "GET", headers: { "x-vs-push": "1" } },
+      {},
+      {
+        owner: true,
+        sendJson: (_r, s, b) => { out.status = s; out.body = b; },
+        backend, rootDir: ROOT, homeDir: HOME, env: { VS_NATIVE_PUSH: "1" }, store: pushStore, deviceId: "dev-m1",
+      },
+    );
+    return out;
+  };
+  const actPush = async (cardId, revision, nonce) => {
+    const out = { status: 0, body: null };
+    await handlePushAct(
+      { method: "POST", headers: { "content-type": "application/json" } },
+      {},
+      {
+        owner: true,
+        sendJson: (_r, s, b) => { out.status = s; out.body = b; },
+        readBody: async () => ({ cardId, revision, nonce, action: "approve" }),
+        backend, rootDir: ROOT, homeDir: HOME, env: { VS_NATIVE_PUSH: "1" }, store: pushStore, deviceId: "dev-m1",
+        pickLiveAgent: () => null,
+      },
+    );
+    return out;
+  };
+
+  const pending1 = (await getPending()).body.items.find((c) => c.cardId === pid1);
+  assert.ok(pending1);
+
+  // Supersede pid1 -> pid2 (open)
+  const pr2 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "M1 push v2", slot: "m1-push-slot", do: "yes", kind: "yesno",
+  });
+  const pid2 = pr2.body.decisionId;
+  const pending2 = (await getPending()).body.items.find((c) => c.cardId === pid2);
+  assert.ok(pending2);
+
+  const actOpen = await actPush(pid1, pending1.revision, pending1.nonce);
+  assert.equal(actOpen.status, 409);
+  assert.equal(actOpen.body.superseded, true);
+  assert.equal(actOpen.body.supersededBy, pid2);
+  assert.equal(actOpen.body.currentReplacement, pid2);
+  assert.match(actOpen.body.error, new RegExp(`answer ${pid2} instead`));
+
+  // Supersede pid2 -> pid3 (transitive open)
+  const pr3 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "art", type: "needs-you", text: "M1 push v3", slot: "m1-push-slot", do: "yes", kind: "yesno",
+  });
+  const pid3 = pr3.body.decisionId;
+  const actTransitive = await actPush(pid2, pending2.revision, pending2.nonce);
+  assert.equal(actTransitive.status, 409);
+  assert.equal(actTransitive.body.superseded, true);
+  assert.equal(actTransitive.body.supersededBy, pid3);
+  assert.equal(actTransitive.body.currentReplacement, pid3);
+  assert.match(actTransitive.body.error, new RegExp(`answer ${pid3} instead`));
+
+  // Close pid3 via owner answer; now acting on pid1 (fresh nonce via new store) must NOT offer pid3 as answerable
+  const ans3 = await post(ownerHeaders(), "/__vibesquad/decisions/answer", { answers: [{ id: pid3, choice: "lean" }] });
+  assert.equal(ans3.status, 200);
+  assert.equal(ans3.body.ok, true);
+
+  const pushStoreClosed = createPushNonceStore();
+  const closedNonceRec = pushStoreClosed.issue("dev-m1-closed", pid1, "rev-old");
+  const actClosed = { status: 0, body: null };
+  await handlePushAct(
+    { method: "POST", headers: { "content-type": "application/json" } },
+    {},
+    {
+      owner: true,
+      sendJson: (_r, s, b) => { actClosed.status = s; actClosed.body = b; },
+      readBody: async () => ({ cardId: pid1, revision: "rev-old", nonce: closedNonceRec.nonce, action: "approve" }),
+      backend, rootDir: ROOT, homeDir: HOME, env: { VS_NATIVE_PUSH: "1" }, store: pushStoreClosed, deviceId: "dev-m1-closed",
+      pickLiveAgent: () => null,
+    },
+  );
+  assert.equal(actClosed.status, 409);
+  assert.equal(actClosed.body.superseded, true);
+  assert.equal(actClosed.body.supersededBy, pid3, "historical supersededBy kept as metadata");
+  assert.equal(actClosed.body.currentReplacement, undefined, "no currentReplacement when successor is closed");
+  assert.match(actClosed.body.error, /already closed/);
+  assert.doesNotMatch(actClosed.body.error, /answer .* instead/);
+
+  // 2. Typed owner actions (preview & run): open, transitive, and closed successor
+  const now = Date.now();
+  const oa1 = writeSquadLog("sq", {
+    ts: new Date(now - 600).toISOString(), agent: "you", lane: "sq", team: "sq",
+    type: "needs-you", text: "M1 sweep v1", summary: "M1 sweep v1", kind: "action",
+    action: { verb: "sweep-apply", args: { project: "sq" } }, slot: "m1-oa-slot", refs: [],
+  });
+  const oaid1 = logItemId("sq", oa1);
+  const oa2 = writeSquadLog("sq", {
+    ts: new Date(now - 500).toISOString(), agent: "you", lane: "sq", team: "sq",
+    type: "needs-you", text: "M1 sweep v2", summary: "M1 sweep v2", kind: "action",
+    action: { verb: "sweep-apply", args: { project: "sq" } }, slot: "m1-oa-slot", refs: [],
+  });
+  const oaid2 = logItemId("sq", oa2);
+  writeSquadLog("sq", {
+    ts: new Date(now - 450).toISOString(), agent: "you", lane: "sq", team: "sq",
+    type: "decision", text: `superseded by ${oaid2}`, closes: [oaid1], withdrawn: true, supersededBy: oaid2, refs: [],
+  });
+
+  // Open successor
+  const prevOpen = await get(ownerHeaders(), `/__vibesquad/owner-actions/preview?cardId=${encodeURIComponent(oaid1)}`);
+  assert.equal(prevOpen.status, 409, prevOpen.text);
+  assert.equal(prevOpen.body.code, "DECISION_SUPERSEDED");
+  assert.equal(prevOpen.body.supersededBy, oaid2);
+  assert.equal(prevOpen.body.currentReplacement, oaid2);
+  assert.match(prevOpen.body.error, new RegExp(`answer ${oaid2} instead`));
+
+  // Transitive open successor (oaid1 -> oaid2 -> oaid3)
+  const oa3 = writeSquadLog("sq", {
+    ts: new Date(now - 400).toISOString(), agent: "you", lane: "sq", team: "sq",
+    type: "needs-you", text: "M1 sweep v3", summary: "M1 sweep v3", kind: "action",
+    action: { verb: "sweep-apply", args: { project: "sq" } }, slot: "m1-oa-slot", refs: [],
+  });
+  const oaid3 = logItemId("sq", oa3);
+  writeSquadLog("sq", {
+    ts: new Date(now - 350).toISOString(), agent: "you", lane: "sq", team: "sq",
+    type: "decision", text: `superseded by ${oaid3}`, closes: [oaid2], withdrawn: true, supersededBy: oaid3, refs: [],
+  });
+
+  const runTrans = await post(ownerHeaders(), "/__vibesquad/owner-actions/run", {
+    cardId: oaid1, verb: "sweep-apply", previewHash: "0".repeat(64),
+  });
+  assert.equal(runTrans.status, 409, runTrans.text);
+  assert.equal(runTrans.body.code, "DECISION_SUPERSEDED");
+  assert.equal(runTrans.body.supersededBy, oaid3);
+  assert.equal(runTrans.body.currentReplacement, oaid3);
+  assert.match(runTrans.body.error, new RegExp(`answer ${oaid3} instead`));
+
+  // Close oaid3 (owner dismiss) -> preview & run on oaid1 must NOT offer oaid3 as answerable
+  const dismiss3 = await post(ownerHeaders(), "/__vibesquad/decisions/answer", { answers: [{ id: oaid3, choice: "dismiss" }] });
+  assert.equal(dismiss3.status, 200);
+  assert.equal(dismiss3.body.ok, true);
+
+  const prevClosed = await get(ownerHeaders(), `/__vibesquad/owner-actions/preview?cardId=${encodeURIComponent(oaid1)}`);
+  assert.equal(prevClosed.status, 409, prevClosed.text);
+  assert.equal(prevClosed.body.code, "DECISION_SUPERSEDED");
+  assert.equal(prevClosed.body.superseded, true);
+  assert.equal(prevClosed.body.supersededBy, oaid3);
+  assert.equal(prevClosed.body.currentReplacement, undefined);
+  assert.match(prevClosed.body.error, /already closed/);
+  assert.doesNotMatch(prevClosed.body.error, /answer .* instead/);
+
+  const runClosed = await post(ownerHeaders(), "/__vibesquad/owner-actions/run", {
+    cardId: oaid1, verb: "sweep-apply", previewHash: "0".repeat(64),
+  });
+  assert.equal(runClosed.status, 409, runClosed.text);
+  assert.equal(runClosed.body.code, "DECISION_SUPERSEDED");
+  assert.equal(runClosed.body.superseded, true);
+  assert.equal(runClosed.body.supersededBy, oaid3);
+  assert.equal(runClosed.body.currentReplacement, undefined);
+  assert.match(runClosed.body.error, /already closed/);
+  assert.doesNotMatch(runClosed.body.error, /answer .* instead/);
 });

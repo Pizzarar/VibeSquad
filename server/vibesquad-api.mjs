@@ -118,7 +118,7 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { addSlotPredecessor, claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, LOG_CLOSE_NOT_OPEN, logItemId, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
+import { addSlotPredecessor, claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, LOG_CLOSE_NOT_OPEN, logItemId, recordDecisionSupersession, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
 import { handlePushAct, handlePushPending } from "./push-actions.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
@@ -1912,6 +1912,14 @@ async function supersedeLogAsks({ entry, decisionId, replaces, caller, owner, te
     try {
       const close = await resolveLogClose({ caller, owner, type: "decision", closes: id, dupOf: decisionId, teamId, homeDir, backend, teams });
       if (close.closed) {
+        await recordDecisionSupersession({
+          teamId,
+          homeDir,
+          closedId: close.id,
+          supersededBy: decisionId,
+          agent: entry.agent,
+          as: close.as,
+        });
         appendVsLogEntry({
           teamId, laneId: entry.lane, agent: entry.agent, type: "decision", text: `duplicate of ${decisionId}`,
           supersededBy: decisionId,
@@ -2100,12 +2108,19 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
       const supersededMap = await collectSupersededDecisions({ teams, agents, homeDir: opts.homeDir });
       const supTarget = resolveSupersededTarget(cardId, supersededMap);
       if (supTarget) {
+        const targetOpen = items.some((item) => item.id === supTarget && item.source === "log" && Boolean(item.action));
+        const targetExistsOpen = targetOpen || items.some((item) => item.id === supTarget);
         return sendJson(res, 409, {
           ok: false,
           code: "DECISION_SUPERSEDED",
           superseded: true,
           supersededBy: supTarget,
-          error: `decision ${cardId} was superseded by ${supTarget}; answer ${supTarget} instead`,
+          ...(targetOpen ? { currentReplacement: supTarget } : {}),
+          error: targetOpen
+            ? `decision ${cardId} was superseded by ${supTarget}; answer ${supTarget} instead`
+            : targetExistsOpen
+              ? `decision ${cardId} was superseded by ${supTarget} (which is not an open owner action card)`
+              : `decision ${cardId} was superseded by ${supTarget} (which is already closed)`,
         });
       }
       return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });

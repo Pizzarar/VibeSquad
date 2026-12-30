@@ -187,8 +187,29 @@ function typedMetaOf(e) {
   return { cardType: t, payload: p };
 }
 
+const VALID_CLOSE_AUTHORITIES = new Set(["asker", "lead", "buddy", "overlord", "owner"]);
+const DECISION_SUPERSESSIONS_FILE = "decision-supersessions.json";
+
+function hasTrustedSupersession(close, item, supersessions) {
+  if (!supersessions || typeof supersessions !== "object" || Array.isArray(supersessions)) return false;
+  if (!close?.supersededBy || !/^ny-[0-9a-f]{20}$/.test(close.supersededBy) || !item?.id) return false;
+  const rec = supersessions[item.id];
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) return false;
+  if (rec.supersededBy !== close.supersededBy) return false;
+  if (rec.agent !== close.agent) return false;
+  if (!VALID_CLOSE_AUTHORITIES.has(rec.as)) return false;
+  if (isButtonOnlyDecision(item) && rec.as !== "owner") return false;
+  return true;
+}
+
+function isAuthorizedClose(close, item, ctx) {
+  if (!close || close.ts < item.ts) return false;
+  if (hasTrustedSupersession(close, item, ctx?.supersessions)) return true;
+  return mayCloseItem(close.agent, item, ctx);
+}
+
 function agentCloseOf(item, closers, ctx) {
-  return closers?.get(item.id)?.find((c) => !(c.ts < item.ts) && mayCloseItem(c.agent, item, ctx));
+  return closers?.get(item.id)?.find((c) => isAuthorizedClose(c, item, ctx));
 }
 
 /** Add a successfully superseded same-slot predecessor. Call in oldest-first order. */
@@ -287,7 +308,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         ts: tsOf(e.ts),
       });
     }
-    squadInfo.set(squad.toLowerCase(), { closed, laneYou, closers, name: sq.name || squad, owners: sq.owners });
+    squadInfo.set(squad.toLowerCase(), { closed, laneYou, closers, name: sq.name || squad, owners: sq.owners, supersessions: sq.supersessions });
+    const squadCloseCtx = { ...closeCtx, supersessions: sq.supersessions };
     for (const c of candidates) logAskText.add(`${c.askerId}\u0000${c.rawText.toLowerCase()}`);
     // A retired lead drops out of the live label roster. Replay its transferred label
     // with the original id so owner answers and explicit closes still apply.
@@ -306,7 +328,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       const owner = owners[c.id];
       if (owner?.askerId && sameText(owner.lane, c.lane)) c.askerId = owner.askerId;
       if (closed.has(c.id) || closedIds.has(c.id)) continue;
-      const close = agentCloseOf(c, closers, closeCtx);
+      const close = agentCloseOf(c, closers, squadCloseCtx);
       if (close) {
         const nextId = close.supersededBy;
         const nextIndex = candidateOrder.get(nextId) ?? -1;
@@ -336,7 +358,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     if (info.owners?.[id] || info.closed.has(id) || closedIds.has(id)) continue;
     const raised = tsOf(ny.at);
     const ts = Number.isFinite(raised) ? raised : tsOf(a.updatedAt) || now;
-    if (agentCloseOf({ id, squad: who.teamId, lane: who.laneId, askerId: a.id, ts }, info.closers, closeCtx)) continue;
+    if (agentCloseOf({ id, squad: who.teamId, lane: who.laneId, askerId: a.id, ts }, info.closers, { ...closeCtx, supersessions: info.supersessions })) continue;
     if ((info.laneYou.get(String(who.laneId).toLowerCase()) ?? 0) > ts) continue;
     if (logAskText.has(`${a.id}\u0000${ny.reason.toLowerCase()}`)) continue; // the same ask is a log item (open or closed)
     items.push({ id, source: "label", squad: who.teamId, lane: who.laneId, askerId: a.id, ask: ny.reason, decides: "", lean: "", alts: [], kind: "", structured: false, rawText: ny.reason, ts });
@@ -409,6 +431,55 @@ function checkedOwners(owners) {
   return owners;
 }
 
+function checkedSupersessions(records) {
+  const invalid = () => { throw new Error(`Invalid ${DECISION_SUPERSESSIONS_FILE}`); };
+  if (!records || typeof records !== "object" || Array.isArray(records)) invalid();
+  for (const [id, rec] of Object.entries(records)) {
+    if (!DECISION_ID_RE.test(id) || !rec || typeof rec !== "object" || Array.isArray(rec)) invalid();
+    if (typeof rec.supersededBy !== "string" || !/^ny-[0-9a-f]{20}$/.test(rec.supersededBy) || rec.supersededBy === id) invalid();
+    if (typeof rec.agent !== "string" || !rec.agent) invalid();
+    if (!VALID_CLOSE_AUTHORITIES.has(rec.as)) invalid();
+    if (!Number.isFinite(rec.recordedAt)) invalid();
+  }
+  return records;
+}
+
+async function readSquadSupersessions(dir, { strict = false, id = "" } = {}) {
+  try {
+    return checkedSupersessions(JSON.parse(await readFile(join(dir, DECISION_SUPERSESSIONS_FILE), "utf8")));
+  } catch (e) {
+    if (e.code !== "ENOENT") {
+      if (strict) throw e;
+      console.warn(`[vibesquad] decisions: ignoring unreadable ${DECISION_SUPERSESSIONS_FILE} for ${id}: ${e.message}`);
+    }
+    return undefined;
+  }
+}
+
+/**
+ * Durable server-owned provenance for authorized deterministic supersessions (H1).
+ * Written only at the server-approved supersession write boundary after resolveLogClose succeeds,
+ * so a closer who later changes lanes/roles or leaves the roster does not reopen the superseded ask.
+ */
+export async function recordDecisionSupersession({ teamId, homeDir = vsHome(), closedId, supersededBy, agent, as, now = Date.now() }) {
+  if (!SQUAD_ID.test(String(teamId ?? ""))) throw new Error("Invalid Squad id for decision supersession");
+  if (!DECISION_ID_RE.test(String(closedId ?? ""))) throw new Error("Invalid closedId for decision supersession");
+  if (typeof supersededBy !== "string" || !/^ny-[0-9a-f]{20}$/.test(supersededBy) || supersededBy === closedId) {
+    throw new Error("Invalid supersededBy for decision supersession");
+  }
+  if (typeof agent !== "string" || !agent) throw new Error("Invalid agent for decision supersession");
+  if (!VALID_CLOSE_AUTHORITIES.has(as)) throw new Error("Invalid close authority for decision supersession");
+  await updateJsonFile(join(homeDir, "teams", teamId, DECISION_SUPERSESSIONS_FILE), (records) => {
+    checkedSupersessions(records);
+    for (const [id, rec] of Object.entries(records)) {
+      if (rec.recordedAt < now - DECISIONS_LOOKBACK_MS) delete records[id];
+    }
+    if (!records[closedId]) {
+      records[closedId] = { supersededBy, agent, as, recordedAt: now };
+    }
+  });
+}
+
 /** Reads every registry Squad's log and returns the open items. */
 export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds = undefined, maxItems = DECISIONS_MAX_ITEMS, lookbackMs = DECISIONS_LOOKBACK_MS, maxLines = DECISIONS_MAX_LINES, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName), strict = false }) {
   const cutoff = Number.isFinite(lookbackMs) ? now - lookbackMs : -Infinity;
@@ -428,7 +499,8 @@ export async function collectOpenDecisions({ teams, selectedTeams = teams, agent
         console.warn(`[vibesquad] decisions: ignoring unreadable decision-owners.json for ${id}: ${e.message}`);
       }
     }
-    squads.push({ id, name: String(t.name ?? id), entries, owners });
+    const supersessions = await readSquadSupersessions(dir, { strict, id });
+    squads.push({ id, name: String(t.name ?? id), entries, owners, supersessions });
   }
   pruneClosed(now);
   return openDecisions({ squads, agents, teams, now, maxItems, lookbackMs, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
@@ -540,7 +612,7 @@ function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }, 
         const owner = closeCtx.owners?.[id];
         const askerId = owner?.askerId && sameText(owner.lane, item.entry.lane) ? owner.askerId : item.entry.agent;
         const closeItem = { ...item.entry, id, squad: closeCtx.squad, ts: item.tsMs, askerId };
-        agentClosed = list.some((c) => !(c.tsMs < item.tsMs) && mayCloseItem(c.agent, closeItem, closeCtx));
+        agentClosed = list.some((c) => isAuthorizedClose({ agent: c.agent, ts: c.tsMs, supersededBy: c.supersededBy }, closeItem, closeCtx));
       }
     } else {
       const sc = state.closes.get(`${item.entry.agent}\u0000${id}`);
@@ -630,10 +702,11 @@ function ingestOpenAskLine(squadId, state, line, ownerCtx = null) {
   const cids = closesOf(e);
   if (cids.length) {
     const agent = String(e.agent ?? "");
+    const supBy = supersededTargetOf(e);
     for (const closeId of cids) {
       const k = `${agent}\u0000${closeId}`;
       const prev = state.closes.get(k);
-      if (!prev || tsMs > prev.tsMs) state.closes.set(k, { agent, closeId, ts: e.ts, tsMs });
+      if (!prev || tsMs > prev.tsMs) state.closes.set(k, { agent, closeId, ts: e.ts, tsMs, ...(supBy ? { supersededBy: supBy } : {}) });
     }
   }
 }
@@ -654,7 +727,7 @@ function materializeOpenAskEntries(squadId, state, extraLines = [], ownerCtx = n
   for (const v of view.needsYou.values()) out.push(v.entry);
   for (const v of view.laneYou.values()) out.push({ type: v.type, agent: v.agent, lane: v.lane, ts: v.ts });
   for (const v of view.youRefs.values()) out.push({ type: v.type, agent: v.agent, lane: "", ts: v.ts, refs: [`${DECISION_REF_PREFIX}${v.refId}`] });
-  for (const v of view.closes.values()) out.push({ type: "decision", agent: v.agent, lane: "", ts: v.ts, closes: [v.closeId] });
+  for (const v of view.closes.values()) out.push({ type: "decision", agent: v.agent, lane: "", ts: v.ts, closes: [v.closeId], ...(v.supersededBy ? { supersededBy: v.supersededBy } : {}) });
   if (view.restartDone) out.push({ type: "metric", agent: view.restartDone.agent, lane: "", ts: view.restartDone.ts, text: view.restartDone.text });
   return out;
 }
@@ -896,9 +969,10 @@ export function createOpenAskIndex({
             console.warn(`[vibesquad] decisions: ignoring unreadable decision-owners.json for ${id}: ${e.message}`);
           }
         }
-        const closeCtx = { squad: id, byId, teams, ownerNames, owners };
+        const supersessions = await readSquadSupersessions(dir, { strict, id });
+        const closeCtx = { squad: id, byId, teams, ownerNames, owners, supersessions };
         const entries = await syncSquadLog(homeDir, id, join(dir, "log.jsonl"), readCap, ownerCtx, closeCtx);
-        squads.push({ id, name: String(t.name ?? id), entries, owners });
+        squads.push({ id, name: String(t.name ?? id), entries, owners, supersessions });
       }
       pruneClosed(now);
       return openDecisions({ squads, agents, teams, now, maxItems: Infinity, lookbackMs: Infinity, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
@@ -1790,12 +1864,13 @@ export function supersededMapOf({ squads = [], agents = [], teams = [], now = Da
         candidates.push({ ...transfer.label, id, squad, lane: transfer.lane, source: "label" });
       }
     }
-    squadClosers.set(squad.toLowerCase(), { closed, closers, owners });
+    squadClosers.set(squad.toLowerCase(), { closed, closers, owners, supersessions: sq.supersessions });
+    const squadCloseCtx = { ...closeCtx, supersessions: sq.supersessions };
     for (const c of candidates) {
       const owner = owners[c.id];
       if (owner?.askerId && sameText(owner.lane, c.lane)) c.askerId = owner.askerId;
       if (closed.has(c.id)) continue;
-      const auth = closers.get(c.id)?.find((cl) => !(cl.ts < c.ts) && mayCloseItem(cl.agent, c, closeCtx));
+      const auth = closers.get(c.id)?.find((cl) => isAuthorizedClose(cl, c, squadCloseCtx));
       if (auth?.supersededBy && auth.supersededBy !== c.id && !out.has(c.id)) {
         out.set(c.id, auth.supersededBy);
       }
@@ -1813,7 +1888,7 @@ export function supersededMapOf({ squads = [], agents = [], teams = [], now = Da
     if (info.owners?.[id] || info.closed.has(id) || out.has(id)) continue;
     const raised = tsOf(ny.at);
     const ts = Number.isFinite(raised) ? raised : tsOf(a.updatedAt) || now;
-    const auth = info.closers.get(id)?.find((cl) => !(cl.ts < ts) && mayCloseItem(cl.agent, { id, squad: who.teamId, lane: who.laneId, askerId: a.id, ts }, closeCtx));
+    const auth = info.closers.get(id)?.find((cl) => isAuthorizedClose(cl, { id, squad: who.teamId, lane: who.laneId, askerId: a.id, ts }, { ...closeCtx, supersessions: info.supersessions }));
     if (auth?.supersededBy && auth.supersededBy !== id) out.set(id, auth.supersededBy);
   }
   return out;
@@ -1836,7 +1911,8 @@ export async function collectSupersededDecisions({ teams, selectedTeams = teams,
         console.warn(`[vibesquad] decisions: ignoring unreadable decision-owners.json for ${id}: ${e.message}`);
       }
     }
-    squads.push({ id, name: String(t.name ?? id), entries, owners });
+    const supersessions = await readSquadSupersessions(dir, { strict: false, id });
+    squads.push({ id, name: String(t.name ?? id), entries, owners, supersessions });
   }
   return supersededMapOf({ squads, agents, teams, now, lookbackMs, ownerNames });
 }
@@ -2111,7 +2187,7 @@ export async function answerDecisions(answers, deps) {
           closedIds: new Set(closedHere.keys()),
         });
         freshRaw = new Map(freshItems.map((i) => [i.id, i]));
-        const hasStale = plans.some((p) => p.kind === "work" && p.units.some((u) => !freshRaw.has(u.id)));
+        const hasStale = plans.some((p) => p.kind === "work" && (!freshRaw.has(p.ans.id) || p.units.some((u) => !freshRaw.has(u.id))));
         if (hasStale) {
           freshSupersededMap = await collectSupersededDecisions({
             teams,
@@ -2129,6 +2205,12 @@ export async function answerDecisions(answers, deps) {
       for (let i = 0; i < plans.length; i++) {
         const plan = plans[i];
         if (plan.kind !== "work") continue;
+        // H2: if the requested card itself became stale before the post-claim read, reject the entire
+        // requested answer before prompts, commits, or alsoCloses so no sibling receives the owner's answer.
+        if (!freshRaw.has(plan.ans.id)) {
+          plans[i] = { kind: "immediate", result: staleRejectionResult(plan.base, plan.ans.id, freshSupersededMap, isFreshOpen) };
+          continue;
+        }
         const openUnits = [];
         const staleMembers = [];
         for (const u of plan.units) {

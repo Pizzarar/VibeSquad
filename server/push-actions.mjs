@@ -696,10 +696,14 @@ export async function handlePushAct(req, res, ctx) {
       });
       const supTarget = resolveSupersededTarget(cardId, supersededMap);
       if (supTarget) {
+        const targetOpen = cards.some((c) => c.cardId === supTarget);
         return sendJson(res, 409, {
-          error: `decision ${cardId} was superseded by ${supTarget}; answer ${supTarget} instead`,
+          error: targetOpen
+            ? `decision ${cardId} was superseded by ${supTarget}; answer ${supTarget} instead`
+            : `decision ${cardId} was superseded by ${supTarget} (which is already closed)`,
           superseded: true,
           supersededBy: supTarget,
+          ...(targetOpen ? { currentReplacement: supTarget } : {}),
         });
       }
     } catch { /* fall through to generic closed refusal */ }
@@ -838,6 +842,7 @@ export async function handlePushAct(req, res, ctx) {
       return sendJson(res, 409, {
         error: outcome.supersededBy ? outcome.error : "card changed or no longer open",
         ...(outcome.supersededBy ? { superseded: true, supersededBy: outcome.supersededBy } : {}),
+        ...(outcome.currentReplacement ? { currentReplacement: outcome.currentReplacement } : {}),
       });
     }
     store.releaseAct(recheck.rec);
