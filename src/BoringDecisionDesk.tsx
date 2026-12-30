@@ -3694,30 +3694,32 @@ export function BoringDecisionDesk({
     }),
     [store.items, store.loaded, store.error, projectsError, chatAsksAuthoritative, chatAsksOk, chatAsksUnreadable, views, folders, chatOffersByProject, proposalCounts],
   );
-  // Single per-project asleep ask count (logged asleep decisions + unlogged chat asks + waiting proposals)
-  // used for asleep pills, aria-labels, the hidden-asleep summary line, and "Show them" target selection.
-  const asleepCountByProject = useMemo(() => {
-    const asleepIds = new Set(
-      views.filter((v) => isViewAsleep(v, folders)).map((v) => v.team.id.toLowerCase()),
-    );
+  const asleepViewIds = useMemo(
+    () => new Set(views.filter((v) => isViewAsleep(v, folders)).map((v) => v.team.id.toLowerCase())),
+    [views, folders],
+  );
+  const asleepProposalCounts = useMemo(() => {
     const counts = new Map<string, number>();
+    for (const [rawKey, rawCount] of Object.entries(proposalCounts)) {
+      const key = rawKey.toLowerCase();
+      if (!asleepViewIds.has(key) || !Number.isFinite(rawCount) || rawCount < 1) continue;
+      counts.set(key, (counts.get(key) ?? 0) + Math.floor(rawCount));
+    }
+    return counts;
+  }, [asleepViewIds, proposalCounts]);
+  // Full per-project count for asleep pills, including asks already revealed by a jump.
+  const asleepCountByProject = useMemo(() => {
+    const counts = new Map(asleepProposalCounts);
     for (const item of decideCounts.asleepDecisions) {
       const key = item.squad.toLowerCase();
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     for (const [key, offers] of decideCounts.unloggedChatOffersByProject) {
-      if (!asleepIds.has(key)) continue;
+      if (!asleepViewIds.has(key)) continue;
       counts.set(key, (counts.get(key) ?? 0) + offers.length);
     }
-    for (const [rawKey, rawCount] of Object.entries(proposalCounts)) {
-      const key = rawKey.toLowerCase();
-      if (!asleepIds.has(key)) continue;
-      const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
-      if (count === 0) continue;
-      counts.set(key, (counts.get(key) ?? 0) + count);
-    }
     return counts;
-  }, [views, folders, decideCounts.asleepDecisions, decideCounts.unloggedChatOffersByProject, proposalCounts]);
+  }, [asleepViewIds, asleepProposalCounts, decideCounts.asleepDecisions, decideCounts.unloggedChatOffersByProject]);
   const asleepAskCount = (squadId: string) => asleepCountByProject.get(squadId.toLowerCase()) ?? 0;
   const pills = useMemo(() => {
     if (!isOneDecide) return scopePills;
@@ -4681,7 +4683,15 @@ export function BoringDecisionDesk({
   const shownAsleepPills = pills.onHold.filter((p) => p.active);
   const hiddenAsleepPills = pills.onHold.filter((p) => !p.active);
   const hiddenAsleepIds = new Set(hiddenAsleepPills.map((p) => p.squadId.toLowerCase()));
-  const hiddenAsleepCount = hiddenAsleepPills.reduce((sum, p) => sum + asleepAskCount(p.squadId), 0);
+  // A direct jump can render an ask while its project pill stays off.
+  const visibleDecisionIds = new Set(visibleItems.map((i) => i.id));
+  const visibleChatOfferIds = new Set(visibleChatAsks.map((c) => c.offer.id));
+  const hiddenAsleepDecisions = decideCounts.asleepDecisions.filter((i) =>
+    hiddenAsleepIds.has(i.squad.toLowerCase()) && !visibleDecisionIds.has(i.id));
+  const hiddenAsleepChatOffers = [...hiddenAsleepIds].flatMap((id) =>
+    (decideCounts.unloggedChatOffersByProject.get(id) ?? []).filter((offer) => !visibleChatOfferIds.has(offer.id)));
+  const hiddenAsleepProposalCount = [...hiddenAsleepIds].reduce((sum, id) => sum + (asleepProposalCounts.get(id) ?? 0), 0);
+  const hiddenAsleepCount = hiddenAsleepDecisions.length + hiddenAsleepChatOffers.length + hiddenAsleepProposalCount;
   const hiddenAsleepWaitingRows = waitingInChat.filter((r) => hiddenAsleepIds.has(r.teamId.toLowerCase()));
   const hiddenAsleepStoppedRows = stoppedAgents.filter((r) => hiddenAsleepIds.has(r.teamId.toLowerCase()));
   const hiddenAsleepHeldRows = dedupedHeldWork.filter((h) => h.projectId && hiddenAsleepIds.has(h.projectId.toLowerCase()));
@@ -4700,20 +4710,20 @@ export function BoringDecisionDesk({
       ? `${hiddenAsleepParts[0]} and ${hiddenAsleepParts[1]}`
       : `${hiddenAsleepParts.slice(0, -1).join(", ")} and ${hiddenAsleepParts[hiddenAsleepParts.length - 1]}`;
   const hiddenAsleepOldest = [
-    ...decideCounts.asleepDecisions.flatMap((item) =>
-      hiddenAsleepIds.has(item.squad.toLowerCase()) && Number.isFinite(item.ts) && item.ts > 0 ? [{ ts: item.ts, label: "ask" }] : []),
-    ...[...(decideCounts.unloggedChatOffersByProject?.entries() ?? [])].flatMap(([projectId, offers]) =>
-      hiddenAsleepIds.has(projectId.toLowerCase())
-        ? offers.flatMap((offer) => {
-          const ts = Date.parse(messageSource(offer.sourceRef)?.timestamp ?? "");
-          return Number.isFinite(ts) && ts > 0 ? [{ ts, label: "ask" }] : [];
-        })
-        : []),
+    ...hiddenAsleepDecisions.flatMap((item) =>
+      Number.isFinite(item.ts) && item.ts > 0 ? [{ ts: item.ts, label: "ask" }] : []),
+    ...hiddenAsleepChatOffers.flatMap((offer) => {
+      const ts = Date.parse(messageSource(offer.sourceRef)?.timestamp ?? "");
+      return Number.isFinite(ts) && ts > 0 ? [{ ts, label: "ask" }] : [];
+    }),
     ...hiddenAsleepWaitingRows.flatMap((r) => (Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "waiting" }] : [])),
     ...hiddenAsleepStoppedRows.flatMap((r) => (Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "stopped" }] : [])),
     ...hiddenAsleepHeldRows.flatMap((r) => (r.since && Number.isFinite(r.since) && r.since > 0 ? [{ ts: r.since, label: "held" }] : [])),
   ].reduce<{ ts: number; label: string } | null>((best, cur) => (best === null || cur.ts < best.ts ? cur : best), null);
   const anyAsleepShown = shownAsleepPills.length > 0;
+  const asleepInView = anyAsleepShown
+    || visibleChatAsks.some((c) => asleepViewIds.has(c.projectId.toLowerCase()))
+    || visibleItems.some((i) => !i.older && asleepViewIds.has(i.squad.toLowerCase()));
 
   useEffect(() => {
     if (!revealSquad || typeof document === "undefined") return;
@@ -5625,7 +5635,7 @@ export function BoringDecisionDesk({
   const asleepHiddenScope = (
     <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-one-decide-scope"} data-testid="decide-asleep-scope">
       <span>
-        {anyAsleepShown ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepSummary} in {anyAsleepShown ? "other " : ""}asleep projects not shown
+        {asleepInView ? "Heading counts awake projects only" : "Awake projects only"} · {hiddenAsleepSummary} in {anyAsleepShown ? "other " : ""}asleep projects not shown
         {hiddenAsleepOldest ? ` (oldest ${hiddenAsleepOldest.label} ${formatAge(hiddenAsleepOldest.ts, now)})` : ""}
         {!useMockLayout && " · "}
       </span>
@@ -6748,13 +6758,21 @@ export function BoringDecisionDesk({
           const activeFeedTotal = prominent.length + activeDeferredCount + visibleChatAsks.length + activeOffscreenCount + waitingProposals;
           const showHead = !isOneDecide || deferred.length > 0 || waitingProposals > 0 || hasChatAsks || activeOffscreenCount > 0;
           if (!showHead) return null;
-          const showExtra = isOneDecide && (waitingProposals > 0 || hasChatAsks || activeOffscreenCount > 0 || olderDeferredCount > 0);
+          const showExtra = isOneDecide && (waitingProposals > 0 || hasChatAsks || activeOffscreenCount > 0 || olderDeferredCount > 0 || asleepInView);
           const leadingPart = hasChatAsks ? `${prominent.length} logged` : `${prominent.length} shown`;
+          const totalUnavailable = decideCounts.total === 0 && decideCounts.unreadableCount > 0;
+          const totalText = totalUnavailable ? "count unavailable" : `${decideCounts.total}${feedPlus}`;
+          const itemLabel = waitingProposals > 0 ? "item" : "ask";
+          const feedScope = asleepInView
+            ? `in view (incl. asleep) · ${totalText} in awake projects`
+            : totalUnavailable ? "in view · count unavailable"
+            : activeFeedTotal === decideCounts.total ? `${itemLabel}${activeFeedTotal === 1 ? "" : "s"}`
+            : `in view of ${totalText} total`;
           const metaContent = showExtra
             ? decideCounts.total === null
               ? `Oldest first · ${[leadingPart, ...extraParts].join(" · ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-              : `Oldest first · ${activeFeedTotal}${feedPlus} ${activeFeedTotal === decideCounts.total && !anyAsleepShown ? (waitingProposals > 0 ? (activeFeedTotal === 1 ? "item" : "items") : (activeFeedTotal === 1 ? "ask" : "asks")) : (anyAsleepShown ? `in view (incl. asleep) · ${decideCounts.total}${feedPlus} in awake projects` : `in view of ${decideCounts.total}${feedPlus} total`)}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
-            : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred", ...(isOneDecide && decideCounts.total !== null && decideCounts.total !== prominent.length + deferred.length ? [` · ${decideCounts.total}${feedPlus} total in ${decideCounts.asleepCount > 0 ? "awake" : "all"} projects`] : [])];
+              : `Oldest first · ${activeFeedTotal}${activeFeedTotal > 0 ? feedPlus : ""} ${feedScope}${hasChatAsks ? " · " : ": "}${[leadingPart, ...extraParts].join(", ")}${olderDeferredCount > 0 ? ` · ${olderDeferredCount} older` : ""}`
+            : ["Oldest first · ", prominent.length, " shown · ", deferred.length, " deferred", ...(isOneDecide && decideCounts.total !== null && decideCounts.total !== prominent.length + deferred.length ? [totalUnavailable ? " · count unavailable" : ` · ${totalText} total in ${decideCounts.asleepCount > 0 ? "awake" : "all"} projects`] : [])];
           return (
             <div className="boring-decision-section-head">
               {!isOneDecide && <h2 className="boring-decision-section-title">Decisions</h2>}
@@ -6804,7 +6822,9 @@ export function BoringDecisionDesk({
               <span>
                 <span id="boring-decision-deferred-title" className="boring-decision-section-title">Deferred · {deferred.length}</span>
                 <span id="boring-decision-deferred-note" className="boring-decision-deferred-note">
-                  {`Held back: one creative question per project, 3 projects at a time${deferred.some((i) => i.older) ? ", and older questions that are probably settled" : ""}. They move up as you answer.`}
+                  {deferred.every((i) => i.older)
+                    ? "Older questions that are probably settled. They are not in the count. Dismiss them or answer to clear them."
+                    : `Held back: one creative question per project, 3 projects at a time${deferred.some((i) => i.older) ? ", and older questions that are probably settled (not in the count)" : ""}. They move up as you answer.`}
                 </span>
               </span>
             </summary>

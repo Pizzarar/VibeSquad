@@ -25,7 +25,7 @@ test("idea-4069 L1: need-a-look resting border is the strong text colour", () =>
 });
 
 test("idea-3603: Decide counts name the total next to shown/deferred and the project remainder", () => {
-  assert.match(desk, /in view of \$\{decideCounts\.total\}\$\{feedPlus\} total/);
+  assert.match(desk, /in view of \$\{totalText\} total/);
   assert.match(desk, /total in \$\{decideCounts\.asleepCount > 0 \? "awake" : "all"\} projects/);
   assert.match(desk, /total in this project, \$\{pillCount - nonOlderHere\} listed elsewhere/);
 });
@@ -73,7 +73,8 @@ test("solid924: filter row and pill group can shrink so a long project name elli
 });
 
 test("solid924: feed summary uses a neutral item label when proposals are included", () => {
-  assert.match(desk, /waitingProposals > 0 \? \(activeFeedTotal === 1 \? "item" : "items"\) : \(activeFeedTotal === 1 \? "ask" : "asks"\)/);
+  assert.match(desk, /const itemLabel = waitingProposals > 0 \? "item" : "ask"/);
+  assert.match(desk, /\$\{itemLabel\}\$\{activeFeedTotal === 1 \? "" : "s"\}/);
 });
 
 test("solid924: deferred breakdown condition uses the non-older count", () => {
@@ -83,12 +84,12 @@ test("solid924: deferred breakdown condition uses the non-older count", () => {
 
 test("idea-4083/4090: feed summary scope names awake projects when asleep is revealed and never hides a partial count", () => {
   // revealed asleep project: never "in view of N total" where view can exceed total
-  assert.match(desk, /anyAsleepShown \? `in view \(incl\. asleep\) · \$\{decideCounts\.total\}\$\{feedPlus\} in awake projects`/);
+  assert.match(desk, /const feedScope = asleepInView\s*\? `in view \(incl\. asleep\) · \$\{totalText\} in awake projects`/);
   // an exact-match "asks"/"items" label is not used while asleep items are in view
-  assert.match(desk, /activeFeedTotal === decideCounts\.total && !anyAsleepShown/);
+  assert.match(desk, /const feedScope = asleepInView[\s\S]*?: activeFeedTotal === decideCounts\.total \? `\$\{itemLabel\}/);
   // "all projects" only when nothing is asleep
   assert.match(desk, /decideCounts\.asleepCount > 0 \? "awake" : "all"/);
   // unreadable chats: same condition as the heading's +
   assert.match(desk, /const feedPlus = decideCounts\.unreadableCount > 0 \? "\+" : ""/);
-  assert.match(desk, /\$\{activeFeedTotal\}\$\{feedPlus\} \$\{activeFeedTotal === decideCounts\.total/);
+  assert.match(desk, /\$\{activeFeedTotal\}\$\{activeFeedTotal > 0 \? feedPlus : ""\} \$\{feedScope\}/);
 });
