@@ -715,10 +715,12 @@ export function createIdleLaneKick({
     async function eligibleItem(teamId, laneId, items) {
       for (const item of items) {
         const card = item.inboxCardId && (await inbox()).find((c) => c.id === item.inboxCardId);
+        const kickItem = card || item;
         const workId = item.workId ?? card?.workId;
         const scope = { project: teamId, lane: laneId, role: "kick", workId };
+        // The gate validates the promise reference before it reads kickItem.
         if (!isWorkWakeBlocked(scope, storage) && checkStudioSpawnGate({ team: teamId, lane: laneId, role: "kick",
-          workId, promiseRef: item.promiseRef, kind: item.kind, kickItem: card || item,
+          workId, promiseRef: kickItem.promiseRef, kind: item.kind, kickItem,
           ...storage, state: readTickState() }).allowed) return item;
       }
     }
