@@ -31,6 +31,7 @@ import {
   latestCompletedRound,
   makeCardId,
   MAX_EXTRACTOR_PACKET_CHARS,
+  MAX_FIELD_LEN,
   mergeChangeMarks,
   pickExtractorSeat,
   replaceModelIds,
@@ -1340,6 +1341,33 @@ test("Conf37 M2: disabling a doc mid-extraction changes roomSourceRevision and d
   assert.equal(afterGet.needsGenerate, true);
   assert.doesNotMatch(JSON.stringify(afterGet.changes), /DISABLED_DOC_TEXT/);
   assert.equal(stored()[0].changes, undefined);
+});
+
+test("idea-4014: Today rejects cut markers copied from the packet or written with three dots", () => {
+  const verbatim = "Camp fires burn for six hours.";
+  const asciiCutQuote = "The storehouse is open ...(cut)";
+  const longQuote = "The camp log lists ".padEnd(MAX_FIELD_LEN - 1, "x") + ".";
+  const room = {
+    docs: [
+      { name: "camp-rules.md", text: `${verbatim}\n\n${"- The camp has an unfinished watchtower.\n".repeat(500)}` },
+      { name: "storehouse.md", text: `${asciiCutQuote}\n\n${longQuote}` },
+    ],
+  };
+  const packet = buildChangesPacketWithBaseline(room);
+  const markedLine = packet.baselineCorpus.match(/^[-*] (.+ …\(cut\))$/m);
+  assert.ok(markedLine, "the clipped document must contribute a marked statement to the baseline");
+
+  const rawCards = [verbatim, "…(cut)", markedLine[1], asciiCutQuote, `${longQuote} …(cut)`]
+    .map((todayQuote, index) => ({ title: `Rule ${index}`, today: todayQuote, todayQuote }));
+  const { cards } = validateChangesPayload(JSON.stringify({ cards: rawCards }), room, packet);
+
+  assert.deepEqual(cards.map(({ today, todayQuote }) => [today, todayQuote]), [
+    [verbatim, verbatim],
+    ["Not stated", undefined],
+    ["Not stated", undefined],
+    ["Not stated", undefined],
+    ["Not stated", undefined],
+  ]);
 });
 
 test("Conf41 M1: todayQuote must match on complete statement boundaries (no mid-sentence slicing)", () => {

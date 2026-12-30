@@ -652,7 +652,11 @@ function hasCompleteStatementMatch(packetNorm, qNorm) {
 function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
   const today = plainText(rawToday, MAX_FIELD_LEN);
   if (!today || /^not\s+stated\.?$/i.test(today)) return { today: "Not stated" };
-  const quote = plainText(rawQuote, MAX_FIELD_LEN);
+  // Keep cut markers in the corpus so truncation cannot look like a statement boundary.
+  // Check the whole quote before clipping the display field.
+  const cleanQuote = plainText(rawQuote, Infinity);
+  if (/(?:…|\.{3})\(cut\)/i.test(cleanQuote)) return { today: "Not stated" };
+  const quote = clipSurrogateSafe(cleanQuote, MAX_FIELD_LEN).trim();
   const qNorm = normQuote(quote);
   if (!qNorm || !packetNorm) return { today: "Not stated" };
   const wordCount = qNorm.split(/\s+/).filter(Boolean).length;
