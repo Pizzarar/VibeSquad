@@ -1519,7 +1519,10 @@ function closeBaselineFence(text) {
 }
 
 function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
-  if (piece.text.length <= share) return closeBaselineFence(piece.text);
+  if (piece.text.length <= share) {
+    const closed = closeBaselineFence(piece.text);
+    if (closed.length <= share) return closed;
+  }
   const headingNeed = piece.hasChildren
     ? piece.heading.length
     : Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
@@ -1542,7 +1545,10 @@ function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
     return atxTitle ? `${atxPrefix}${atxTitle}` : "";
   };
   const hPart = clipHeading(piece.heading, hLimit);
-  if (bodyFits) return closeBaselineFence(hPart ? `${hPart}\n${piece.body}` : piece.body);
+  if (bodyFits) {
+    const closed = closeBaselineFence(hPart ? `${hPart}\n${piece.body}` : piece.body);
+    if (closed.length <= share) return closed;
+  }
   const bodyBudget = share - (hPart ? hPart.length + 1 : 0);
   const clipBody = (limit) => {
     const s = clipFn(piece.body, limit, true);

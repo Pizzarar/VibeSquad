@@ -7461,7 +7461,7 @@ function hasOpenFence(text) {
 
 for (const { name, body, closing } of [
   { name: "unclosed backtick fence", body: "```js\nconst x = 1;", closing: "\n```" },
-  { name: "unclosed tilde fence", body: "   ~~~text\nexample\n```", closing: "\n~~~" },
+  { name: "unclosed tilde fence", body: "   ~~~text\nexample text\n```", closing: "\n~~~" },
   { name: "unclosed longer backtick fence", body: "````js\nconst x = 1;\n```", closing: "\n````" },
   { name: "balanced fence", body: "```js\nconst x = 1;\n  ````\t\nDone.", closing: "" },
   { name: "invalid backtick opener", body: "```js`\nconst x = 1;", closing: "" },
@@ -7474,9 +7474,18 @@ for (const { name, body, closing } of [
       docs: [{ name: "first.md", text: first }, { name: "second.md", text: second }],
     });
 
-    assert.deepEqual(baselineParts, [first + closing, second]);
+    const [firstPart, secondPart] = baselineParts;
+    // With room for both attachments, the allocator caps each share at its raw length.
+    assert.ok(firstPart.length <= first.length, "first attachment must fit its allocated share");
+    assert.equal(secondPart, second);
+    if (closing) {
+      assert.ok(firstPart.startsWith(`## Existing material\n${body.split("\n")[0]}\n`));
+      assert.ok(firstPart.endsWith(` …(cut)${closing}`));
+    } else {
+      assert.equal(firstPart, first);
+    }
     const nextHeading = "\n\n[Doc baseline: second.md]\n" + second;
-    assert.ok(packetText.includes(first + closing + nextHeading));
+    assert.ok(packetText.includes(firstPart + nextHeading));
     assert.equal(hasOpenFence(packetText.slice(0, packetText.indexOf(nextHeading))), false);
   });
 }
