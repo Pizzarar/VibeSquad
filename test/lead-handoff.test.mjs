@@ -2078,9 +2078,9 @@ test("B7: a thrown adoption send waits for owner chat without replaying on hando
 
 // ---- idea-2880 (owner Dec 19): compact-first back on for leads; the handoff ladder is the fallback ----
 import { LEAD_COMPACT_LIFE_CAP } from "../server/lead-handoff.mjs";
-import { COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP } from "../server/compact-crossing.mjs";
+import { COMPACTED_AT, COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, COMPACT_STAGE_LABEL } from "../server/compact-crossing.mjs";
 
-function compactFirstCoordinator(env, compactStep) {
+function compactFirstCoordinator(env, compactStep, now) {
   const agents = new Map();
   const messages = [];
   const created = [];
@@ -2091,6 +2091,7 @@ function compactFirstCoordinator(env, compactStep) {
     usageProviders: () => [],
     // No compactCrossing injected: the coordinator's own default tracker (LEAD_COMPACT_LIFE_CAP) is under test.
     compactStep,
+    now,
     getThresholds: () => ({ flagTokens: LEAD_FLAG_DEFAULT, autoHandoffTokens: LEAD_AUTO_HANDOFF_DEFAULT, hardCapTokens: LEAD_HARD_CAP_DEFAULT }),
     setLabels: async (id, labels) => { const a = agents.get(id); if (a) a.labels = { ...a.labels, ...labels }; },
     clearLabelsIf: casLabelsOn((id) => agents.get(id)),
@@ -2107,6 +2108,31 @@ function compactFirstCoordinator(env, compactStep) {
   };
   return { coordinator, agents, messages, created, addLead };
 }
+
+test("idea-3867 L1: the 250k prompt resumes when the post-compaction grace expires mid-turn", async (t) => {
+  const env = makeTempEnv();
+  t.after(env.cleanup);
+  const compactedAt = Date.now();
+  let now = compactedAt + 1;
+  const h = compactFirstCoordinator(env, undefined, () => now);
+  const lead = h.addLead("lead-post-compact", {
+    [COMPACTED_AT]: new Date(compactedAt).toISOString(),
+    [COMPACT_STAGE_LABEL]: String(LEAD_AUTO_HANDOFF_DEFAULT),
+    [COMPACT_OUTCOME_LABEL]: "ok",
+  });
+  lead.status = "running";
+  const evaluate = () => h.coordinator.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT });
+
+  const early = await evaluate();
+  assert.equal(early.stage, "compact-deferred");
+  assert.deepEqual(h.messages, []);
+  now = compactedAt + 120_000;
+  assert.equal((await evaluate()).stage, "prompt-250");
+  assert.equal(h.messages.length, 1);
+  assert.equal(h.messages[0].text, WRITE_HANDOFF_PROMPT);
+  assert.equal(early.recheckInMs, 119_999);
+  assert.equal((await evaluate()).triggered, false);
+});
 
 test("idea-2880 / idea-3849: lead coordinator default tracker is on (no life cap): compact-first at the flag, no nudge on ok", async () => {
   assert.equal(LEAD_COMPACT_LIFE_CAP, Infinity);

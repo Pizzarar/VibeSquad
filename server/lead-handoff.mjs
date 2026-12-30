@@ -74,6 +74,7 @@ export const LEAD_COMPACT_LIFE_CAP = Infinity;
 // bug-3849b: longest Stage 4 (hard-300) waits when a compaction (explicit /compact or provider auto-compact) is already running.
 // Matches COMPACT_TIMEOUT_MS in server/compact-step.mjs so a hung compaction still ends in a forced handoff.
 export const HARD_CAP_COMPACT_WAIT_MS = 240_000;
+const POST_COMPACT_USAGE_GRACE_MS = 120_000;
 export { COMPACT_OUTCOME_LABEL };
 // idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
 export const CAPPED_HANDOFF_LABEL = "handoff-capped";
@@ -3913,16 +3914,15 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (compactBusy(res)) return { stage: "compact-deferred", triggered: false, usedTokens: used };
         if (res?.outcome === "ok") {
           compactCrossing.record(lead.id, plan.cap, plan.count);
-          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptIso };
+          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt };
           const patch = {
             ...(await softFlagClear("compact soft-flag clear")),
-            ...(labels[COMPACT_OUTCOME_LABEL] !== "ok" ? { [COMPACT_OUTCOME_LABEL]: "ok" } : {}),
+            [COMPACTED_AT]: new Date(nowMs()).toISOString(),
+            [COMPACT_OUTCOME_LABEL]: "ok",
           };
-          if (Object.keys(patch).length) {
-            labels = { ...labels, ...patch };
-            await patchLeadLabels(lead, patch, { what: "compact soft-flag clear" })
-              .catch((e) => console.warn(`[vibesquad] compact soft-flag clear ${lead.id}: ${e?.message ?? e}`));
-          }
+          labels = { ...labels, ...patch };
+          await patchLeadLabels(lead, patch, { what: "compact success stamp" })
+            .catch((e) => console.warn(`[vibesquad] compact success stamp ${lead.id}: ${e?.message ?? e}`));
           let postCompactNote;
           if (pilotLane) {
             const noteKey = compactNoteKey(lead.id);
@@ -4094,17 +4094,18 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     // idea-3850: after an ok compaction (crossing still armed while waiting for a real post-compact reading to re-arm),
     // ACP agents (antigravity-cli) can emit a stale pre-compaction usage_update at the start of the resumed next turn
-    // before the model runs (without estimated:true). Defer soft stages (flag nudge, 250k auto-handoff) while mid-turn
-    // so the turn's real reading can arrive and re-arm; once the turn ends (idle/parked) or if compaction actually failed
-    // / timed out / stayed over, soft stages proceed normally. The raw 300k hard cap above is never deferred.
+    // before the model runs (without estimated:true). Give the meter a bounded grace period to re-arm while mid-turn.
+    // Soft stages proceed when the grace expires, the turn ends, or compaction failed, timed out, or stayed over.
+    // The raw 300k hard cap above skips this grace period.
     if (used >= flagTokens && !handoffUnderway() && !isDeadForCompact(lead) && !isStalePredecessor(lead)) {
       const compactState = compactCrossing.state(lead, [flagTokens, autoHandoffTokens]);
       const compactOutcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
       const compactFailed = compactOutcome === "failed" || compactOutcome === "timeout" || compactOutcome === "still-over";
       const status = String(lead.status ?? "").trim().toLowerCase();
       const midTurn = status === "running" || status === "starting" || status === "initializing" || status === "queued";
-      if (compactState.stage > 0 && !compactFailed && midTurn) {
-        return { stage: "compact-deferred", triggered: false, usedTokens: used };
+      const compactAge = nowMs() - Date.parse(labels[COMPACTED_AT]);
+      if (compactState.stage > 0 && !compactFailed && midTurn && compactAge >= 0 && compactAge < POST_COMPACT_USAGE_GRACE_MS) {
+        return { stage: "compact-deferred", triggered: false, usedTokens: used, postCompactWaiting: true, recheckInMs: POST_COMPACT_USAGE_GRACE_MS - compactAge };
       }
     }
 
