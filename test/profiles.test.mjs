@@ -1,6 +1,7 @@
 import { PREAMBLE } from "../server/conference-room.mjs";
 import { findProfileOrFallback, normalizeProfile } from "../server/profiles.mjs";
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "../server/coordinator-profiles.mjs";
+import { OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
 import { leadContextNote } from "../server/lead-thresholds.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -203,7 +204,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
         "Check - Haiku": PRE_CHECK_ROUTING_TEXT,
         "Senior Reasoning - DSP": CHEAP_REASONING_TEXT,
       }[paseoProf.name];
-      if (["Lead - Claude", "Lead - Gemini", "Brainstorm - Claude", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
+      if (["Lead - Claude", "Lead - Gemini", "Brainstorm - Claude", "Brainstorm - Gemini", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
         // These briefs have evolved since the Paseo snapshot. Check the complete shipped spawn notes.
         assert.equal(vsSpawn.notes, DEFAULT_PACK_PROFILES.find((p) => p.name === paseoProf.name).notes);
       } else if (generatedBrief) assert.ok(vsSpawn.notes.includes(generatedBrief), paseoProf.name);
@@ -238,7 +239,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
     assert.equal(restartCall.config.modeId, bsGemini.modeId);
     assert.equal(restartCall.config.thinkingOptionId, bsGemini.thinkingOptionId);
     assert.deepEqual(restartCall.config.featureValues, bsGemini.featureValues);
-    assert.equal(stripRuleLines(restartCall.config.systemPrompt), stripRuleLines(bsGemini.notes));
+    assert.equal(restartCall.config.systemPrompt, DEFAULT_PACK_PROFILES.find((p) => p.name === bsGemini.name).notes);
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
     else process.env.VIBESQUAD_HOME = prevHome;
@@ -607,7 +608,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_PRECHECK_MODEL,
     GATE_JUSTIFICATION_NOTE, renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
     MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE,
-    leadContextNote,
+    leadContextNote, OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE,
   };
   const evaluated = new Function(...Object.keys(bindings), jsSlice + "\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };")(...Object.values(bindings));
 
@@ -834,15 +835,22 @@ test("P1: saveProfiles({profile:{name,id}}) keeps provider/model/notes/role; not
   }
 });
 
-test("just-send-it rule: identical sentence in all three prompt sources, old ask-to-confirm phrases gone", () => {
-  const SENTENCE =
-    "Once the owner has picked an option or approved the direction, act: hand off, send to another lane, park in the Inbox, then report what you did in one line. Ask only for real choices between options, or before merges the owner hasn't seen, deletes, releases, force-pushes or settings changes.";
-  const root = resolve(import.meta.dirname, "..");
-  for (const rel of ["server/profiles.mjs", "src/profiles.ts", "server/hooks/agent-duties.ts"]) {
-    const src = readFileSync(join(root, rel), "utf8").replace(/\\(['"])/g, "$1");
-    assert.ok(src.includes(SENTENCE), `${rel}: missing the just-send-it sentence`);
-    assert.ok(!src.includes('owner says "send it"'), `${rel}: old send-it trigger`);
-    assert.ok(!src.includes("Send it there?"), `${rel}: old confirm question`);
+test("coordinators act on reversible work discussed in live chat and reserve cards for eligible asks", async () => {
+  const { rolePack } = await import("../server/hooks/agent-duties.ts");
+  for (const prompt of [
+    rolePack("lead", "", false, true),
+    rolePack("lead", ""),
+    rolePack("brainstorm", ""),
+    rolePack("lead", "", true, true),
+    rolePack("brainstorm", "", true, true),
+    ...PACK.filter((profile) => profile.role === "lead" || profile.role === "brainstorm").map((profile) => profile.notes),
+  ]) {
+    assert.match(prompt, /Do reversible work the owner discussed or asked for in live chat right away/);
+    assert.match(prompt, /without a Decide card, a needs-you or an Apply click/);
+    assert.match(prompt, /Use `vs:decision` and `vs log needs-you` only for forks you hit on your own that the owner hasn't addressed, or for hard gates/);
+    assert.match(prompt, /secrets, master push, deletes, money and Tier A security independence/);
+    assert.match(prompt, /one `--alt` per option/);
+    assert.doesNotMatch(prompt, /Once the owner has picked an option or approved the direction/);
   }
 });
 

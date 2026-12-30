@@ -29,7 +29,7 @@ test("Buddy pack is byte-identical with Crunch mode off and gains only the rule 
   assert.equal(VIBE_MODE_BUDDY_RULES, CRUNCH_MODE_RULES);
   assert.match(on, /Crunch mode is ON for this Squad:/);
   assert.match(on, /\(auto\)/);
-  assert.match(on, /ONE needs-you digest/);
+  assert.match(on, /Collect eligible owner asks in ONE needs-you digest/);
   // R0: UX Review runs alongside the merge gates, not as one of them.
   assert.match(on, /Review, suite and merge gates still apply/);
   assert.match(on, /UX Review runs alongside \(not a gate\)/);

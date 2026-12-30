@@ -410,9 +410,9 @@ test("H2 + H1: legacy rows with both owner:true and serverPing:true are treated 
   }
 });
 
-test("part 4: Lead and Buddy packs include concise owner-hold, reversible review, and lean rules", () => {
+test("part 4: Lead and Buddy packs include concise owner-hold, bounded review, and lean rules", () => {
   const rule =
-    "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Failed review on reversible work: start the next fix round, report after. Lean on something free and reversible: do it, don't ask.";
+    "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Lean on something free and reversible: do it, don't ask.";
   assert.ok(LEAD_FALLBACK_PACK.includes(rule));
   assert.ok(BRAINSTORM_PACK.includes(rule));
   assert.ok(rolePack("lead", "", false, false).includes(rule));
