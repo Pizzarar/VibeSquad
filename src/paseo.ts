@@ -252,14 +252,14 @@ export async function stopAgent(agentId: string): Promise<void> {
   return runnerCancel(agentId);
 }
 
-type SendArgs = { images?: Array<{ data: string; mimeType: string }>; opts?: { activeTurnBehavior?: ActiveTurnBehavior } };
+type SendArgs = { images?: Array<{ data: string; mimeType: string }>; opts?: { activeTurnBehavior?: ActiveTurnBehavior; queueAfterTurn?: boolean } };
 const retryableSends = new Map<string, () => Promise<void>>();
 
 async function deliver(agentId: string, text: string, args: SendArgs, clientMsgId: string): Promise<void> {
   const sendOpts = { activeTurnBehavior: "steer" as ActiveTurnBehavior, ...args.opts };
   const lb = (state.agents.get(agentId)?.labels ?? {}) as Record<string, string>;
   perfSendBegin(agentId, lb.team, lb.lane);
-  await runnerSend(agentId, text, { images: args.images, activeTurnBehavior: sendOpts.activeTurnBehavior, clientMsgId });
+  await runnerSend(agentId, text, { images: args.images, ...sendOpts, clientMsgId });
   perfSendResolved(agentId);
 }
 

@@ -208,6 +208,18 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       if (declared > (isInput ? maxInputBytes : maxBodyBytes)) { res.setHeader('connection', 'close'); return json(res, 413, { error: 'request body too large' }); }
       const url = new URL(req.url, 'http://x');
       const parts = url.pathname.split('/').filter(Boolean); // agents, :id, action
+      if (parts[0] === 'undelivered-owner-inputs' && parts.length === 1) {
+        if (isAgent) return forbid(res, 'owner input notices require admin access');
+        if (req.method === 'GET') {
+          res.setHeader('Cache-Control', 'no-store');
+          return json(res, 200, { items: runner.undeliveredOwnerInputs(url.searchParams.get('team')?.toLowerCase()) });
+        }
+        if (req.method === 'POST') {
+          const b = await readBody(req, maxBodyBytes);
+          if (typeof b?.agentId !== 'string' || !/^rn-[A-Za-z0-9_-]{1,64}$/.test(b.agentId) || !Number.isSafeInteger(b?.seq)) return json(res, 400, { error: 'Invalid owner message reference' });
+          return json(res, 200, { dismissed: runner.dismissOwnerInput(b.agentId, b.seq) });
+        }
+      }
       if (req.method === 'GET' && parts[0] === 'health') {
         let running = 0;
         let quiet = 0;
@@ -446,9 +458,18 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         let activeTurnBehavior = b.activeTurnBehavior;
         if (isAgent && activeTurnBehavior === 'interrupt' && !agentMay(caller, 'cancel', target)) activeTurnBehavior = 'steer';
         // steerOnly (idea-169): join the open turn or drop ({ delivered: false, reason }); never starts a turn. Any caller may ask: it is strictly weaker.
+        const resend = owner && !senderId && !serverPing && !b.steerOnly ? b.resendOwnerInput : undefined;
+        if (resend !== undefined && (typeof resend?.agentId !== 'string' || !/^rn-[A-Za-z0-9_-]{1,64}$/.test(resend.agentId) || !Number.isSafeInteger(resend.seq))) {
+          return json(res, 400, { error: 'Invalid owner message reference' });
+        }
         const send = pilotReceipt => runner.send(id, b.text, { images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
           ...(pilotReceipt ? { pilotReceipt } : {}), ...(b.steerOnly === true ? { steerOnly: true } : {}),
-          ...(owner && b.steerOnly !== true ? { includeDeliveryMeta: true } : {}) });
+          ...(owner && b.steerOnly !== true ? {
+            includeDeliveryMeta: true,
+            ownerText: typeof b.ownerText === 'string' ? b.ownerText : undefined,
+            queueAfterTurn: b.queueAfterTurn === true,
+            resendOwnerInput: resend,
+          } : {}) });
         const ticket = !isAgent && !b.steerOnly && b.pilotDelivery;
         const pos = ticket ? await admitPilotInput({ ...ticket, baseHome: path.dirname(path.dirname(runner.store.dir)) }, ticket, id, receipt => {
           const rec = runner.status(id);

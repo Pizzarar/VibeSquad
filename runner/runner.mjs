@@ -2958,6 +2958,7 @@ export class Runner {
     const e = this.live.get(id);
     const cont = e?.continueJob ?? null;
     if (!e || e.status !== 'starting' || (e.inflight > 0 && !cont)) return { action: 'not-wedged', status: this.status(id)?.status ?? null };
+    this._failOwnerInputs(id);
     e.parked = true; // onExit / late emits log nothing for this child
     clearTimeout(e.parkTimer);
     this._clearArchive(e);
@@ -3294,7 +3295,22 @@ export class Runner {
     }
     const { clientMsgId } = opts;
     const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
-    if (!isClientMsgId(clientMsgId)) return withRedirect(this._sendInput(targetId, text, opts));
+    const sendInput = () => {
+      const source = opts.resendOwnerInput;
+      if (!source) return this._sendInput(targetId, text, opts);
+      const sourceInput = this._fold(source.agentId)?.ownerInputs.get(source.seq);
+      const target = this._fold(targetId);
+      const { role, team } = identityOf(target?.meta);
+      if (opts.owner !== true || sourceInput?.undelivered !== true || sourceInput.text !== (opts.ownerText ?? text) ||
+        !target || target.exit || target.archivedAt || isRetiredMeta(target.meta) ||
+        !['lead', 'overlord'].includes(role) || (team ?? '').toLowerCase() !== sourceInput.team.toLowerCase()) {
+        throw Object.assign(new Error('The message or current coordinator changed. Refresh One Chat and try again.'), { status: 409 });
+      }
+      const ack = this._sendInput(targetId, text, opts);
+      this.dismissOwnerInput(source.agentId, source.seq);
+      return ack;
+    };
+    if (!isClientMsgId(clientMsgId)) return withRedirect(sendInput());
 
     // An authenticated agent's IDs cannot collide with the owner's or another sender's.
     const receipts = this.#inputReceipts;
@@ -3305,7 +3321,7 @@ export class Runner {
     if (previous && previous.expiresAt > now) return withRedirect({ ...previous.ack });
 
     // Admission and receipt storage are synchronous, so concurrent HTTP retries see the completed receipt.
-    const ack = this._sendInput(targetId, text, opts);
+    const ack = sendInput();
     const expiresAt = performance.now() + INPUT_RECEIPT_TTL_MS;
     const storeReceipt = (k, v) => {
       receipts.delete(k); // A reused, expired key goes to the back of the eviction order.
@@ -3328,8 +3344,9 @@ export class Runner {
     const fold = opts.owner === true && !opts.senderId && !opts.serverPing ? this._fold(id) : null;
     const { role, team } = identityOf(fold?.meta);
     const tracked = !!fold && ['lead', 'overlord', 'former-lead', 'former-overlord', 'old-lead'].includes(role);
-    if (tracked) provenance.ownerInput = { text: opts.ownerText ?? text, team: team ?? '' };
+    if (tracked) provenance.ownerInput = { text: typeof opts.ownerText === 'string' ? opts.ownerText : text, team: team ?? '' };
     const recordUndelivered = () => {
+      if (opts.resendOwnerInput) throw Object.assign(new Error('The current coordinator cannot receive a message yet.'), { status: 409 });
       const input = this._appendInput(id, text, [], opts, provenance).seq;
       this._settleOwnerInput(id, input, false);
       return { queued: false, undelivered: true };
@@ -3416,7 +3433,7 @@ export class Runner {
     // A job behind another job of this agent, or sent while its agent's turn is open and either side is a slash command (a
     // running /compact takes no other text; a /compact is never steered into a running plain turn), must be a turn of its own.
     const groups = turnGroups([...lead, text]);
-    const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash));
+    const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash || opts.queueAfterTurn === true));
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
     const own = behind || mineAt > 0;
@@ -3440,7 +3457,8 @@ export class Runner {
     if (live?.inflight > 0 && !behind) {
       try { first.run(); } catch (err) {
         if (first.ownerInput === undefined) throw err;
-        this._failJob(first, err);
+        this._settleOwnerInput(id, first.ownerInput, false);
+        this.store.append(id, 'error', { message: err.message });
       }
     } // steering a running turn: it already holds its slot
     else this._admit(first);
@@ -3522,14 +3540,14 @@ export class Runner {
     this.queue = this.queue.filter((job) => job.id !== id || job.ownerInput === undefined);
   }
 
-  undeliveredOwnerInputs() {
+  undeliveredOwnerInputs(team) {
     const rows = [];
     // Boot folds all logs. A delivery write also folds the source before appending its outcome.
     const ids = this._foldsWarm ? this.folds.keys() : this.store.ids();
     for (const id of ids) {
       if (this._foldsWarm && !this.folds.get(id)?.ownerInputs.size) continue;
       for (const [seq, input] of this._fold(id)?.ownerInputs ?? []) {
-        if (input.undelivered) rows.push({ agentId: id, seq, text: input.text, team: input.team, ts: input.ts });
+        if (input.undelivered && (team === undefined || team === input.team.toLowerCase())) rows.push({ agentId: id, seq, text: input.text, team: input.team, ts: input.ts });
       }
     }
     return rows.sort((a, b) => a.ts - b.ts);
@@ -3624,7 +3642,9 @@ export class Runner {
     }
     const apply = () => {
       const event = this.store.append(id, 'meta', { patch: clean });
-      if (isRetiredMeta(this._fold(id)?.meta)) this._failOwnerInputs(id);
+      if (clean.role !== undefined || clean.labels?.role !== undefined) {
+        if (isRetiredMeta(this._fold(id)?.meta)) this._failOwnerInputs(id);
+      }
       return event;
     };
     return clean.model ? this._withBudget(id, clean.model, apply) : apply();

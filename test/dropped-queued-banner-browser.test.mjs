@@ -187,3 +187,110 @@ for (const vp of [
     }
   });
 }
+
+for (const viewport of [{ width: 1920, height: 1080 }, { width: 320, height: 844 }]) {
+  test(`One Chat at ${viewport.width}px resends to the current coordinator and dismisses without sending`, { skip, timeout: 60_000 }, async (t) => {
+    const old = { id: "rn-old", provider: "claude", cwd: "/workspace/project", status: "idle", title: "Old Overlord", labels: { team: "vibesquad", lane: "hub", role: "lead" } };
+    const current = { ...old, id: "rn-current", title: "Overlord" };
+    const teams = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "hub", name: "Hub", hub: true }] }];
+    const sends = [];
+    const dismissals = [];
+    let reject = true;
+    let items = [
+      { agentId: old.id, seq: 4, team: "vibesquad", text: LONG_MSG, ts: 1 },
+      { agentId: old.id, seq: 6, team: "vibesquad", text: SECOND_MSG, ts: 2 },
+    ];
+    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+      const { page } = await openPage({
+        contextOptions: { viewport, ...(viewport.width === 320 ? { isMobile: true, hasTouch: true } : {}) },
+        initScript: makeInitScript([]) + `
+          localStorage.setItem("vs.shell", "v2");
+          localStorage.setItem("vs.firstRunDone", "1");
+          window.EventSource = class {
+            constructor() {
+              window.replaceCoordinator = agents => this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents }) });
+              setTimeout(() => {
+                this.onopen?.();
+                this.onmessage?.({ data: JSON.stringify({ kind: "connected" }) });
+                window.replaceCoordinator(${JSON.stringify([old])});
+              }, 50);
+            }
+            close() {}
+            addEventListener() {}
+          };
+        `,
+        routeHandlers: [
+          ["**/api/teams", route => route.fulfill({ json: { teams, folders: [] } })],
+          ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+          ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+          ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+          [/\/runner\/agents\/[^/]+\/timeline\?/, route => route.fulfill({ json: { entries: [], hasOlder: false } })],
+          [/\/runner\/undelivered-owner-inputs(?:\?|$)/, route => {
+            if (route.request().method() === "GET") return route.fulfill({ json: { items } });
+            const source = route.request().postDataJSON();
+            dismissals.push(source);
+            items = items.filter(item => item.seq !== source.seq);
+            return route.fulfill({ json: { dismissed: true } });
+          }],
+          [/\/runner\/agents\/[^/]+\/input$/, route => {
+            const request = route.request();
+            const body = request.postDataJSON();
+            sends.push({ path: new URL(request.url()).pathname, body });
+            if (reject) {
+              reject = false;
+              return route.fulfill({ status: 409, json: { error: "Coordinator changed. Try again." } });
+            }
+            items = items.filter(item => item.seq !== body.resendOwnerInput.seq);
+            return route.fulfill({ status: 202, json: { ok: true, queued: false } });
+          }],
+        ],
+        url: baseUrl + "/?team=vibesquad&focus=1",
+      });
+      if (viewport.width === 320) {
+        const session = await page.context().newCDPSession(page);
+        await session.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 20, left: 16, right: 16, bottom: 24 } });
+        await page.locator("#shell-v2-phone-tab-chat").click();
+      }
+      const banner = page.getByTestId("undelivered-owner-messages");
+      await banner.waitFor({ timeout: 8000 });
+      assert.match(await banner.textContent(), /Not delivered — resend\?/);
+      assert.equal(sends.length, 0);
+      await page.evaluate(agent => window.replaceCoordinator([agent]), current);
+      if (viewport.width === 1920) {
+        await page.locator('[data-testid="shell-v2-right-chat-to"][data-target-id="rn-current"]').waitFor({ state: "attached", timeout: 8000 });
+      } else {
+        await page.locator(".phone-chat .drawer .composer textarea").waitFor({ timeout: 8000 });
+      }
+
+      const resend = banner.getByTestId("resend-owner-rn-old-4");
+      await resend.click();
+      await banner.getByText("Coordinator changed. Try again.").waitFor();
+      assert.equal(await resend.isEnabled(), true);
+      await resend.click();
+      await resend.waitFor({ state: "detached" });
+      assert.deepEqual(sends.map(({ path, body }) => ({ path, text: body.text, source: body.resendOwnerInput })), [
+        { path: "/__vibesquad/runner/agents/rn-current/input", text: LONG_MSG, source: { agentId: old.id, seq: 4 } },
+        { path: "/__vibesquad/runner/agents/rn-current/input", text: LONG_MSG, source: { agentId: old.id, seq: 4 } },
+      ]);
+      assert.equal(await banner.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.left >= 0 && rect.right <= document.documentElement.clientWidth + 1 && el.scrollWidth <= el.clientWidth + 1;
+      }), true, "banner and actions fit the viewport");
+      const dismiss = banner.getByTestId("dismiss-owner-rn-old-6");
+      if (viewport.width === 320) {
+        assert.equal(await dismiss.evaluate(el => {
+          const rect = el.getBoundingClientRect();
+          return rect.left >= 16 && rect.right <= document.documentElement.clientWidth - 16 && rect.height >= 44;
+        }), true, "phone action respects the simulated safe area and tap target");
+      }
+      await dismiss.click();
+      await banner.waitFor({ state: "detached" });
+      assert.deepEqual(dismissals, [{ agentId: old.id, seq: 6 }]);
+      assert.equal(sends.length, 2);
+      await page.reload();
+      if (viewport.width === 320) await page.locator("#shell-v2-phone-tab-chat").click();
+      await page.waitForFunction(() => !!document.querySelector(".composer textarea"));
+      assert.equal(await banner.count(), 0);
+    });
+  });
+}

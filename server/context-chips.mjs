@@ -94,7 +94,9 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
     });
   const cmtLines = openCommitments.slice(0, CHIPS_MAX_COMMITMENTS).map((c) => {
     const rev = Number.isSafeInteger(c.revision) ? `r${c.revision}${c.buildRevision ? `/b${c.buildRevision}` : ""}` : "r1";
-    const line = `${clip(c.id, 40)} [${clip(c.kind, 16)}/${clip(c.state, 16)}] ${rev} ${clip(c.title, 100)}`
+    // An unclassified owner ask has a title generated from the message itself.
+    const title = c.kind === "ask" && isOwnerIntake(c) ? "Owner message" : clip(c.title, 100);
+    const line = `${clip(c.id, 40)} [${clip(c.kind, 16)}/${clip(c.state, 16)}] ${rev} ${title}`
       + `${c.workId ? ` work=${clip(c.workId, 60)}` : ""}`
       + `${c.sha ? ` sha=${clip(c.sha, 12)}` : ""}`
       + `${c.waitReason ? ` wait=${clip(c.waitReason, 80)}` : ""}`

@@ -722,7 +722,9 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
     setSendError(null);
     lastBehavior.current = behavior;
 
-    if (behavior === "steer" && shouldQueueOnSend(agent.status, forceImmediate) && !stagedSwitch && overrideText === undefined) {
+    const queueAfterTurn = behavior === "steer" && shouldQueueOnSend(agent.status, forceImmediate) && !stagedSwitch && overrideText === undefined;
+    const coordinatorChat = (compactOverlordChat || phoneChat) && (roleLower === "lead" || roleLower === "overlord");
+    if (queueAfterTurn && (!coordinatorChat || DEMO)) {
       // Attachments queue like text: snapshot the composed text + image blobs now, the idle flush sends both.
       try {
         const composed = await composeMessage(formattedBase, sentFiles);
@@ -894,12 +896,12 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
         if (imgs.images.length) {
           const payload = await blobsToPaseoImages(imgs.images);
           pendingBubble = true;
-          await sendMessage(sendTargetId, text, payload, { activeTurnBehavior: behavior });
+          await sendMessage(sendTargetId, text, payload, { activeTurnBehavior: behavior, queueAfterTurn });
           rememberSent(sendTargetId, text, imgs.images);
           if (agentGenRef.current === opGen) imgs.clear();
         } else {
           pendingBubble = true;
-          await sendMessage(sendTargetId, text, undefined, { activeTurnBehavior: behavior });
+          await sendMessage(sendTargetId, text, undefined, { activeTurnBehavior: behavior, queueAfterTurn });
         }
         commitPendingBuildRequests(sendTargetId, text);
         if (dismissPinnedAfterSend && pinnedAnswer && !isDecisionDismissed(pinnedCanonicalId, [], { sourceRef: pinnedAnswer.sourceRef })) {

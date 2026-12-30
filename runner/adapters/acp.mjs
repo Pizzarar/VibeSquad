@@ -615,6 +615,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let reportedMode;
       let wakeModeCheck;
       let promptInFlight = false;
+      let promptOwnerReceipt;
       let imageCapable = false;
       let sessionReprompts = 0; // refusal re-prompts used by this session (cap MAX_REFUSAL_REPROMPTS)
       let turnRefusal = null; // idea-3372: the last command our own policy refused (reject_once) in the running prompt turn
@@ -759,6 +760,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 publishEffortUpdate();
               }
               break;
+            case 'user_message_chunk':
+              if (sessionId && m.params.sessionId === sessionId) promptOwnerReceipt?.settle(true);
+              break;
             case 'agent_message_chunk':
             case 'agent_thought_chunk':
               if (u.content?.type === 'text') {
@@ -771,6 +775,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               }
               break;
             case 'tool_call': {
+              // A tool call for this prompt proves the provider started work before its final RPC response.
+              if (sessionId && m.params.sessionId === sessionId) promptOwnerReceipt?.settle(true);
               if (promptInFlight && !compacting) {
                 turnHasModelOutput = true;
                 if (postCompact && postCompactHeld) {
@@ -1293,8 +1299,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const ctxStart = ctxPrev;
           turnRefusal = null;
           if (real.ownerReceipt && !real.ownerReceipt.pending()) return;
+          promptOwnerReceipt = real.ownerReceipt;
           let r = await request('session/prompt', { sessionId, prompt });
-          real.ownerReceipt?.settle(r?.stopReason !== 'cancelled');
+          real.ownerReceipt?.settle(Boolean(r && r.stopReason !== 'cancelled'));
+          promptOwnerReceipt = undefined;
           // idea-3372: Grok 2.0.21 ends the whole turn (stopReason cancelled) right after a reject_once, on its own, so the Review
           // parked with NO VERDICT. When that cancel follows our own refusal (not a cancel()/kill), re-prompt the same session with
           // the reason, at most MAX_REFUSAL_REPROMPTS times. No reject in the turn: no re-prompt.
@@ -1399,7 +1407,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
         } finally {
-          real.ownerReceipt?.settle(false);
+          promptOwnerReceipt = undefined;
+          if (real.ownerReceipt?.pending()) real.ownerReceipt.settle(false);
           promptInFlight = false;
           if (!stopped) {
             pump();

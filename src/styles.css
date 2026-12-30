@@ -4686,6 +4686,28 @@ button.file-chip { cursor: pointer; font: inherit; }
   color: inherit;
 }
 
+[data-testid="undelivered-owner-messages"] {
+  flex: none;
+  max-height: 25vh;
+  overflow: auto;
+}
+
+[data-testid="undelivered-owner-messages"] .dropped-queued-actions {
+  flex-wrap: wrap;
+}
+
+[data-testid="undelivered-owner-messages"] .dropped-queued-actions [role="status"] {
+  flex-basis: 100%;
+  max-width: 15rem;
+}
+.phone-cockpit [data-testid="undelivered-owner-messages"] {
+  padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right));
+}
+
+.phone-cockpit [data-testid="undelivered-owner-messages"] .btn {
+  min-height: 44px;
+}
+
 @container dropped-queued (max-width: 560px) {
   .dropped-queued-item {
     flex-direction: column;

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
-import { checkLeadSelfHandoff, hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, latestCompactOutcomeFromLog, leadTurns, providerPreambleTokens, resetLeadHandoffState, resolveLeadProfile, selfHandoffVerdict } from "../server/lead-handoff.mjs";
+import { checkLeadSelfHandoff, hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, latestCompactOutcomeFromLog, leadTurns, providerPreambleTokens, resetLeadHandoffState, resolveLeadProfile, selfHandoffVerdict, laneChipsContext } from "../server/lead-handoff.mjs";
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { ROSTER_FOLD, finishFold, scanLogProgress, toAgent } from "../server/backend/runner-backend.mjs";
 import { foldEvent, loadFold, newFold, saveFold } from "../runner/fold-index.mjs";
@@ -1876,6 +1876,13 @@ test("B7 L1/Low: pilot 250k handoff with no packet file hands off from chips, no
     const lead = { id: "lead-p", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
       labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
     agents.set(lead.id, lead);
+    const priorChat = "An owner message for the original coordinator only.";
+    await acceptedChat(lead, [], priorChat, { rootDir: env.dir, baseHome: env.vsHome });
+    const chips = laneChipsContext({ teamId: "vibesquad", laneId: "vibesquad", baseHome: env.vsHome, commitments: [
+      { id: "cmt-1", kind: "ask", origin: "owner-intake", state: "open", title: priorChat },
+    ] });
+    assert.match(chips, /cmt-1 \[ask\/open\] r1 Owner message/);
+    assert.ok(!chips.includes(priorChat));
     const coordinator = createLeadHandoffCoordinator({
       rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
       listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
@@ -1894,6 +1901,12 @@ test("B7 L1/Low: pilot 250k handoff with no packet file hands off from chips, no
     assert.equal(r.triggered, true);
     assert.equal(createdAgents.length, 1);
     assert.match(createdAgents[0].prompt, /Context chips/);
+    assert.ok(!createdAgents[0].prompt.includes(priorChat));
+    const successor = createdAgents[0];
+    assert.equal((await coordinator.confirmTakeover(successor.id)).confirmed, true);
+    assert.ok(!messages.some(message => message.id === successor.id && message.text.includes(priorChat)));
+    const newChat = await acceptedChat(successor, [], "Message for the successor.", { rootDir: env.dir, baseHome: env.vsHome });
+    assert.ok(!newChat.includes(priorChat));
     assert.ok(!messages.some((m) => m.text === WRITE_HANDOFF_PROMPT), "no prose write prompt for a pilot lane");
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;

@@ -2474,3 +2474,39 @@ test('idea-3116/3117: Tier A and non-default attested Review efforts still fail 
     emptyOpts.runner.shutdown();
   }
 });
+
+test('ACP owner receipts follow session/prompt acceptance and rejection', async () => {
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { opencode: fakeAdapter(spawnImpl, 'opencode') } });
+  try {
+    const id = runner.create({ provider: 'opencode', cwd: '.', meta: { labels: { role: 'lead', team: 'sample', lane: 'sample' } } });
+    runner.send(id, 'accepted', { owner: true });
+    await tick();
+    const child = spawnImpl.last;
+    let prompt = child.written.findLast(row => row.method === 'session/prompt');
+    assert.ok(prompt);
+    assert.equal(runner._fold(id).ownerInputs.size, 1, 'writing an RPC only leaves an outstanding receipt');
+    child.push({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } });
+    await tick();
+    assert.equal(runner._fold(id).ownerInputs.size, 0);
+
+    runner.send(id, 'capped', { owner: true });
+    await tick();
+    prompt = child.written.findLast(row => row.method === 'session/prompt');
+    child.push({ jsonrpc: '2.0', id: prompt.id, error: { code: -32603, message: 'quota exhausted' } });
+    await tick();
+    assert.deepEqual(runner.undeliveredOwnerInputs().map(row => row.text), ['capped']);
+
+    runner.send(id, 'started before disconnect', { owner: true });
+    await tick();
+    child.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'S',
+      update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'started before disconnect' } } } });
+    child.kill();
+    assert.deepEqual(runner.undeliveredOwnerInputs().map(row => row.text), ['capped']);
+  } finally {
+    runner.shutdown();
+  }
+});

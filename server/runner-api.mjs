@@ -202,6 +202,20 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
   try {
     const parts = (req.url ?? "").split("?")[0].slice(PREFIX.length).split("/").filter(Boolean);
     const url = new URL(req.url, "http://x");
+    if (parts[0] === "undelivered-owner-inputs" && parts.length === 1) {
+      if (caller?.kind !== "owner") return sendJson(res, 403, { error: "owner-only" });
+      res.setHeader?.("Cache-Control", "no-store");
+      if (req.method === "GET") {
+        const team = url.searchParams.get("team")?.trim().toLowerCase();
+        if (!team) return sendJson(res, 400, { error: "Squad is required" });
+        return sendJson(res, 200, await backend.listUndeliveredOwnerInputs(team));
+      }
+      if (req.method === "POST") {
+        const body = await readBody(req);
+        if (typeof body?.agentId !== "string" || !ID_RE.test(body.agentId) || !Number.isSafeInteger(body.seq)) return sendJson(res, 400, { error: "Invalid owner message reference" });
+        return sendJson(res, 200, await backend.dismissOwnerInput({ agentId: body.agentId, seq: body.seq }));
+      }
+    }
     if (parts[0] === "status") return sendJson(res, 200, await status());
     if (parts[0] === "events" && parts.length === 1 && req.method === "GET") {
       // Connect-only: the VS server's supervisor owns the runner; the stream retries until it is up.
@@ -298,6 +312,10 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           const inputText = String(body?.text ?? "");
           const trimmedInput = inputText.trim();
           const isOwnerChat = caller?.kind === "owner" && !agent && !steerOnly && Boolean(trimmedInput);
+          const resend = body?.resendOwnerInput;
+          if (resend !== undefined && (!isOwnerChat || typeof resend?.agentId !== "string" || !ID_RE.test(resend.agentId) || !Number.isSafeInteger(resend.seq))) {
+            return sendJson(res, 400, { error: "Invalid owner message reference" });
+          }
           let targetAgent = null;
           let targetFetched = false;
           const resolveTargetAgent = async () => {
@@ -356,6 +374,9 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
               // senderId from the verified caller, ignores a body `owner`, and downgrades an interrupt it may not cancel).
               // Also pass the verified agent id as senderId on non-steerOnly sends so same-Squad sends redirect like MCP.
               owner: !agent,
+              ...(isOwnerChat && text !== inputText ? { ownerText: inputText } : {}),
+              ...(isOwnerChat && body?.queueAfterTurn === true ? { queueAfterTurn: true } : {}),
+              ...(resend ? { resendOwnerInput: resend } : {}),
               ...(agent && !steerOnly ? { senderId: agent.id } : {}),
               ...(steerOnly ? { steerOnly: true } : {}),
               ...as,
@@ -367,7 +388,19 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             ...(homeDir ? { baseHome: homeDir } : {}),
             clientMsgId: body?.clientMsgId,
           };
-          const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), deliveredText, send, pilotChatOpts) : await send(deliveredText);
+          let r;
+          if (pilot) {
+            try {
+              r = await sendPilotChat(pilot, () => backend.listAgents(), deliveredText, send, pilotChatOpts);
+            } catch (err) {
+              if (!isOwnerChat || err?.code !== "PILOT_LEAD_CHANGED") throw err;
+              // The roster changed before any pilot ticket was opened. Let the normal send record the stale input.
+              pilot = null;
+              r = await send(deliveredText);
+            }
+          } else {
+            r = await send(deliveredText);
+          }
           if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
           // One Chat K6: auto-create one "ask" commitment per owner message to a lane coordinator.
           // Idempotent on sourceMsgId; skips agent-to-agent sends, slash commands, and empty text.

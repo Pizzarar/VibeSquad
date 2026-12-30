@@ -2234,6 +2234,14 @@ export class RunnerBackend {
     return agents;
   }
 
+  listUndeliveredOwnerInputs(team) {
+    return this.rc.request("GET", `/undelivered-owner-inputs?team=${encodeURIComponent(team)}`);
+  }
+
+  dismissOwnerInput(input) {
+    return this.rc.request("POST", "/undelivered-owner-inputs", input);
+  }
+
   /**
    * opts: { senderId (calling agent, for the retired-lead redirect), images: [{ data (base64), mimeType }], activeTurnBehavior:
    * 'steer' (default) | 'interrupt', owner (a human UI/`vs send` turn that jumps the queue), caller ({ id, token }: forwarded to
@@ -2298,7 +2306,12 @@ export class RunnerBackend {
     if (isClientMsgId(opts.clientMsgId)) body.clientMsgId = opts.clientMsgId;
     if (opts.images?.length) body.images = opts.images;
     if (opts.activeTurnBehavior) body.activeTurnBehavior = opts.activeTurnBehavior;
-    if (opts.owner) body.owner = true;
+    if (opts.owner) {
+      body.owner = true;
+      if (typeof opts.ownerText === "string") body.ownerText = opts.ownerText;
+      if (opts.queueAfterTurn) body.queueAfterTurn = true;
+      if (opts.resendOwnerInput) body.resendOwnerInput = opts.resendOwnerInput;
+    }
     else if (opts.owner === false) body.owner = false;
     if (opts.senderId) body.senderId = opts.senderId;
     if (opts.redirectGuard) body.redirectGuard = opts.redirectGuard;
@@ -2425,7 +2438,7 @@ export class RunnerBackend {
       try {
         revived = await revive();
       } catch (revErr) {
-        if (REDIRECT_REVIVE_CODES.has(revErr?.code) && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {
+        if (REDIRECT_REVIVE_CODES.has(revErr?.code) && revErr.winnerId && !opts.owner && !opts.senderId && !opts.caller && !opts.skipRedirect) {
           const delivered = await this.sendAgentPrompt(revErr.winnerId, text, { ...opts, skipRedirect: true });
           return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo: revErr.winnerId };
         }

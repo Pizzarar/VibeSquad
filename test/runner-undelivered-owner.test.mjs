@@ -83,3 +83,38 @@ test("restart recovers unconfirmed inputs at any age without replaying them", (t
   assert.equal(reboot.runner.dismissOwnerInput(id, notice.seq), false);
   assert.deepEqual(undelivered(reboot.runner), []);
 });
+
+test("resend targets the current coordinator once and keeps the original on a rejected send", (t) => {
+  const { runner, runs, lead } = fixture(t);
+  const old = lead();
+  runner.send(old, text, { owner: true });
+  runner.updateMeta(old, { labels: { role: "former-lead" } });
+  const current = lead();
+  const foreign = runner.create({ provider: "claude", cwd: os.tmpdir(), meta: { labels: { role: "lead", team: "different" } } });
+  const [{ seq }] = runner.undeliveredOwnerInputs();
+  const opts = { owner: true, clientMsgId: "resend-1", resendOwnerInput: { agentId: old, seq } };
+  assert.throws(() => runner.send(old, text, opts), { status: 409 });
+  assert.throws(() => runner.send(foreign, text, opts), { status: 409 });
+  assert.throws(() => runner.send(current, "different text", opts), { status: 409 });
+  assert.deepEqual(undelivered(runner), [text]);
+  runner.send(current, text, opts);
+  runner.send(current, text, opts);
+  assert.throws(() => runner.send(current, text, { ...opts, clientMsgId: "resend-2" }), { status: 409 });
+  assert.deepEqual(runs.get(old).prompts.map(row => row.text), [text]);
+  assert.deepEqual(runs.get(current).prompts.map(row => row.text), [text]);
+  assert.deepEqual(undelivered(runner), []);
+  runs.get(current).onExit({ code: 1 });
+  assert.equal(runner.undeliveredOwnerInputs()[0].agentId, current);
+});
+
+test("queue-after-turn records the message now and waits for its own turn", (t) => {
+  const { runner, runs, lead } = fixture(t);
+  const id = lead();
+  const run = runs.get(id);
+  runner.send(id, 'first', { owner: true });
+  assert.equal(runner.send(id, text, { owner: true, queueAfterTurn: true }).queued, true);
+  assert.deepEqual(run.prompts.map(row => row.text), ['first']);
+  run.prompts[0].receipt.settle(true);
+  run.emit('status', { status: 'idle' });
+  assert.deepEqual(run.prompts.map(row => row.text), ['first', text]);
+});

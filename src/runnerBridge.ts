@@ -46,7 +46,20 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 
 const post = (id: string, action: string, body: unknown = {}) => call<unknown>(`/agents/${id}/${action}`, { method: "POST", body: JSON.stringify(body) });
 
-export type RunnerSendOpts = { images?: Array<{ data: string; mimeType: string }>; activeTurnBehavior?: "steer" | "interrupt"; clientMsgId?: string };
+export type OwnerInputRef = { agentId: string; seq: number };
+export type UndeliveredOwnerInput = OwnerInputRef & { text: string; team: string; ts: number };
+export const runnerListUndeliveredOwnerInputs = (team: string, signal?: AbortSignal) =>
+  call<{ items: UndeliveredOwnerInput[] }>(`/undelivered-owner-inputs?team=${encodeURIComponent(team)}`, { signal });
+export const runnerDismissOwnerInput = (input: OwnerInputRef) =>
+  call<{ dismissed: boolean }>("/undelivered-owner-inputs", { method: "POST", body: JSON.stringify(input) });
+
+export type RunnerSendOpts = {
+  images?: Array<{ data: string; mimeType: string }>;
+  activeTurnBehavior?: "steer" | "interrupt";
+  clientMsgId?: string;
+  queueAfterTurn?: boolean;
+  resendOwnerInput?: OwnerInputRef;
+};
 /** Composer send. Images are base64 (claude: stream-json image blocks; ACP: image content blocks); 'interrupt' cancels the active turn first. */
 export async function runnerSend(id: string, text: string, opts: RunnerSendOpts = {}): Promise<void> {
   const body = {
@@ -54,6 +67,8 @@ export async function runnerSend(id: string, text: string, opts: RunnerSendOpts 
     ...(opts.images?.length ? { images: opts.images } : {}),
     ...(opts.activeTurnBehavior === "interrupt" ? { activeTurnBehavior: "interrupt" } : {}),
     ...(opts.clientMsgId ? { clientMsgId: opts.clientMsgId } : {}),
+    ...(opts.queueAfterTurn ? { queueAfterTurn: true } : {}),
+    ...(opts.resendOwnerInput ? { resendOwnerInput: opts.resendOwnerInput } : {}),
   };
   try {
     await post(id, "input", body);

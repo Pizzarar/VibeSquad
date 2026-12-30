@@ -2,6 +2,7 @@ import { type MouseEvent, type ReactNode, createContext, useCallback, useContext
 import { createPortal } from "react-dom";
 import { needsYouReason, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
+import { UndeliveredOwnerMessages } from "./UndeliveredOwnerMessages";
 import { AgentDrawer } from "./AgentDrawer";
 import { bustUrl } from "./boringBusts";
 import {
@@ -776,6 +777,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               </button>}
             </header>
           )}
+          {canDecide && chatProjectId && <UndeliveredOwnerMessages key={chatProjectId} team={chatProjectId} targetId={overlord?.id} />}
           {overlord
             ? <>
               <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>

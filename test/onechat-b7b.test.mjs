@@ -97,26 +97,25 @@ test("B7b lane key preserves hyphens, team, aliases and accepted owner input onl
   }
 });
 
-test("B7b takeover confirms the late predecessor reply once, even in another coordinator", async t => {
+test("B7b takeover leaves earlier and late owner input on the predecessor", async t => {
   const { lead, successor, coord, chat, sent, restart } = setup(t);
   await chat(lead, "before spawn");
   await coord().triggerSelfHandoff(lead);
-  assert.match(successor.prompt, /before spawn/);
+  assert.doesNotMatch(successor.prompt, /before spawn/);
   await chat(lead, "after spawn");
   const confirm = coord();
   assert.equal((await confirm.confirmTakeover(successor.id)).confirmed, true);
   await confirm.confirmTakeover(successor.id);
   assert.equal(await restart(successor), undefined);
-  assert.equal(sent.filter(s => s.id === successor.id).length, 1);
-  assert.match(sent.at(-1).text, /after spawn/);
-  assert.doesNotMatch(sent.at(-1).text, /before spawn/);
+  assert.equal(sent.filter(s => s.id === successor.id).length, 0);
+  assert.deepEqual(sent.filter(s => s.id === lead.id).map(s => s.text.split("\n").at(-1)), ["before spawn", "after spawn"]);
 });
 
 test("B7b no reply replay on adoption of a freshly spawned successor or handoff retry", async t => {
   const { lead, successor, coord, chat, sent, restart } = setup(t);
   await chat(lead, "prompt only");
   await coord().triggerSelfHandoff(lead);
-  assert.match(successor.prompt, /prompt only/);
+  assert.doesNotMatch(successor.prompt, /prompt only/);
   await coord().triggerSelfHandoff(lead);
   await coord().triggerSelfHandoff(lead);
   await restart(successor);
@@ -151,7 +150,8 @@ test("B7b two independent evaluators and owner chat share one adoption receipt",
   const messages = sent.filter(s => s.id === successor.id);
   assert.equal(messages.length, 2);
   assert.equal(messages[1].text, "next instruction");
-  assert.match(messages[0].text, /adopt me/);
+  assert.match(messages[0].text, /Context chips/);
+  assert.doesNotMatch(messages[0].text, /adopt me/);
   assert.ok(messages[1].options.pilotDelivery.seq > messages[0].options.pilotDelivery.seq);
 });
 
@@ -169,17 +169,19 @@ test("B7b failed adoption is claimed by chat, never re-pended by a retry", async
   await Promise.all([first, owner]);
   await coord().triggerSelfHandoff(lead);
   await chat(successor, "more");
-  assert.match(sent[1].text, /saved answer/);
+  assert.match(sent[1].text, /Context chips[\s\S]*new answer/);
+  assert.doesNotMatch(sent[1].text, /saved answer/);
   assert.equal(sent[2].text, "more");
   assert.equal(sent.length, 3);
   assert.equal(await withReplyLane(scope, l => l.targetFor(successor.id).block), undefined);
 });
 
 test("B7b restart CAS serializes a newer chat and never stamps its reply as primed", async t => {
-  const { lead, successor, roster, chat, send, sent, restart } = setup(t);
+  const { lead, successor, roster, chat, send, sent, restart, coord } = setup(t);
   roster.push(successor);
   await chat(lead, "A-old");
   assert.equal(await restart(lead), undefined);
+  await coord({ sendMessage: async () => ({ ok: false }) }).triggerSelfHandoff(lead);
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
   const first = restart(successor, async (...args) => {
     entered.resolve(); await release.promise; return send(...args);
@@ -189,13 +191,14 @@ test("B7b restart CAS serializes a newer chat and never stamps its reply as prim
   release.resolve();
   await Promise.all([first, newer]);
   await Promise.all([restart(successor), restart(successor)]);
-  assert.deepEqual(sent.map(s => s.options.pilotDelivery.seq), [1, 2, 3]);
-  assert.match(sent[1].text, /A-old/);
+  assert.deepEqual(sent.map(s => s.options.pilotDelivery.seq), [1, 3, 4]);
+  assert.match(sent[1].text, /Context chips/);
+  assert.doesNotMatch(sent[1].text, /A-old/);
   assert.doesNotMatch(sent[2].text, /A-old/);
   assert.match(sent[2].text, /B-new/);
 });
 
-test("B7b Reject re-primes the saved reply with no active work and retries only a refusal", async t => {
+test("B7b Reject re-primes context with no active work and retries only a refusal", async t => {
   const { opts, lead, listAgents, getAgent, chat, sent, flip, send } = setup(t);
   let attempt = 0;
   const kick = createIdleLaneKick({ ...opts, listAgents, freshAgent: getAgent,
@@ -208,7 +211,8 @@ test("B7b Reject re-primes the saved reply with no active work and retries only 
   await kick.tick();
   await kick.tick();
   assert.equal(attempt, 2);
-  assert.match(sent.at(-1).text, /Classic control restored[\s\S]*restore answer/);
+  assert.match(sent.at(-1).text, /Classic control restored/);
+  assert.doesNotMatch(sent.at(-1).text, /restore answer/);
 });
 
 test("B7b actual runner admission fences stale tickets, lost response still acks a queued input", async t => {
@@ -243,9 +247,10 @@ test("B7b actual runner admission fences stale tickets, lost response still acks
 
 for (const receipt of ["complete", "missing", "torn"]) {
   test("B7b restart after sender death with a " + receipt + " runner receipt", async t => {
-    const { lead, successor, roster, chat, scope, restart, sent } = setup(t);
+    const { lead, successor, roster, chat, scope, restart, sent, coord } = setup(t);
     roster.push(successor);
     await chat(lead, "interrupted");
+    await coord({ sendMessage: async () => ({ ok: false }) }).triggerSelfHandoff(lead);
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
       import { appendFileSync } from "node:fs";
       import { withReplyLane } from "./server/owner-replies.mjs";
@@ -255,7 +260,7 @@ for (const receipt of ["complete", "missing", "torn"]) {
       const dir = scope.baseHome + "/runner/agents";
       const store = new LogStore(dir);
       await withReplyLane(scope, lane => lane.deliver({
-        kind: "restart", agent, reply: lane.savedFor(agent), chips: "# Context chips",
+        kind: "restart", agent, chips: "# Context chips",
         send(text, opts) {
           const { nonce } = opts.pilotDelivery;
           if ("${receipt}" === "complete") store.append(agent.id, "input", { text, pilotReceipt: nonce });
@@ -269,7 +274,7 @@ for (const receipt of ["complete", "missing", "torn"]) {
     await restart(successor);
     await restart(successor);
     assert.equal(sent.length, receipt === "complete" ? 1 : 2);
-    assert.equal(await withReplyLane(scope, l => l.targetFor(successor.id).ack), receipt === "complete" ? 2 : 3);
+    assert.equal(await withReplyLane(scope, l => l.targetFor(successor.id).ack), receipt === "complete" ? 3 : 4);
   });
 }
 
@@ -283,16 +288,16 @@ for (const [kind, damaged] of [["torn JSON", '{"seq":'], ["invalid shape", '{"se
     const handoff = await coord().triggerSelfHandoff(lead);
     assert.equal(handoff.successorId, successor.id);
     assert.doesNotMatch(successor.prompt, /before damage/);
+    assert.equal((await chat(successor, "after recovery")).ok, true);
     const quarantined = readdirSync(dir).filter(file => file.startsWith(name + ".corrupt-"));
     assert.equal(quarantined.length, 1);
     assert.equal(readFileSync(join(dir, quarantined[0]), "utf8"), damaged);
-    assert.equal((await chat(successor, "after recovery")).ok, true);
     assert.equal(await withReplyLane(scope, lane => lane.reply.text), "after recovery");
   });
 }
 
 for (const legacy of [false, true]) {
-  test("B7c a rebuilt store can reuse a sequence without suppressing the reply (legacy=" + legacy + ")", async t => {
+  test("B7c a rebuilt store can reuse a sequence without replaying owner messages (legacy=" + legacy + ")", async t => {
     const { lead, successor, coord, chat, scope, restart, sent } = setup(t);
     await chat(lead, "old generation");
     const file = join(scope.baseHome, "owner-replies", "site.mod.json");
@@ -302,16 +307,17 @@ for (const legacy of [false, true]) {
       writeFileSync(file, JSON.stringify(state));
     }
     await coord().triggerSelfHandoff(lead);
-    assert.match(successor.prompt, /old generation/);
-    assert.match(successor.labels["vs.reply-seq"], legacy ? /^1$/ : /^[a-f0-9-]{36}:1$/);
+    assert.doesNotMatch(successor.prompt, /old generation/);
+    assert.equal(successor.labels["vs.reply-seq"], undefined);
     assert.equal(await restart(successor), undefined);
     rmSync(file);
     assert.equal((await chat(lead, "fresh generation")).seq, 1);
     await restart(successor);
     await restart(successor);
     const deliveries = sent.filter(s => s.id === successor.id);
-    assert.equal(deliveries.length, 1);
-    assert.match(deliveries[0].text, /fresh generation/);
+    assert.deepEqual(deliveries, []);
+    assert.equal((await chat(successor, "explicit message")).ok, true);
+    assert.doesNotMatch(sent.at(-1).text, /fresh generation/);
   });
 }
 
@@ -326,11 +332,11 @@ test("B7b chat winning before adoption precludes a later retry even when the blo
   assert.match(sent[0].text, /Context chips/);
 });
 
-test("B7b transfer keeps a saved reply across a second handoff and an interrupted create", async t => {
+test("B7b second handoff and interrupted create keep owner input on the original lead", async t => {
   const { lead, successor, roster, coord, chat, sent, restart, scope } = setup(t);
   await chat(lead, "keep it");
   await coord().triggerSelfHandoff(lead, { retireImmediately: true });
-  assert.equal(await withReplyLane(scope, lane => lane.reply.holder), successor.id);
+  assert.equal(await withReplyLane(scope, lane => lane.reply.agentId), lead.id);
   const third = { ...successor, title: "★ MOD ord3", id: "rn-third" };
   const createAgent = async p => {
     third.labels = p.labels;
@@ -339,11 +345,11 @@ test("B7b transfer keeps a saved reply across a second handoff and an interrupte
     throw new Error("create timeout");
   };
   await assert.rejects(coord({ createAgent }).triggerSelfHandoff(successor), /create timeout/);
-  assert.match(third.prompt, /keep it/);
+  assert.doesNotMatch(third.prompt, /keep it/);
   await coord().triggerSelfHandoff(successor, { retireImmediately: true });
   await restart(third);
   assert.equal(sent.filter(s => s.id === third.id && s.text.includes("keep it")).length, 0);
-  assert.equal(await withReplyLane(scope, lane => lane.reply.holder), third.id);
+  assert.equal(await withReplyLane(scope, lane => lane.reply.agentId), lead.id);
 });
 
 test("B7b two fresh evaluators create one prompt while owner chat stays open", async t => {
@@ -359,18 +365,21 @@ test("B7b two fresh evaluators create one prompt while owner chat stays open", a
   };
   const results = await Promise.all([1, 2].map(() => coord({ createAgent }).triggerSelfHandoff(lead)));
   assert.equal(prompts.length, 1);
-  assert.match(prompts[0], /snapshot/);
+  assert.doesNotMatch(prompts[0], /snapshot/);
   assert.ok(results.every(r => r.successorId === successor.id));
   await coord().confirmTakeover(successor.id);
   const deliveries = sent.filter(s => s.id === successor.id);
   assert.equal(deliveries.length, 1);
-  assert.match(deliveries[0].text, /during create/);
-  assert.doesNotMatch(deliveries[0].text, /snapshot/);
+  assert.match(deliveries[0].text, /Context chips/);
+  assert.doesNotMatch(deliveries[0].text, /during create|snapshot/);
+  assert.match(sent.findLast(entry => entry.id === lead.id).text, /during create/);
 });
 
 test("B7b raw restart roster resolves labels, keeps the cap and ignores a retired lead", async t => {
-  const { lead, successor, chat, sent, opts } = setup(t);
+  const { lead, successor, chat, sent, opts, coord, roster } = setup(t);
   await chat(lead, "owner text " + "x".repeat(7000));
+  roster.push(successor);
+  await coord({ sendMessage: async () => ({ ok: false }) }).triggerSelfHandoff(lead);
   const raw = { id: successor.id, status: "lost", resumable: true,
     meta: { ...successor.labels, labels: { "vs.handoff-from": lead.id } } };
   const result = { resumedAgents: [{ id: successor.id, ok: true }], resumeFailed: [] };
@@ -386,6 +395,7 @@ test("B7b raw restart roster resolves labels, keeps the cap and ignores a retire
   role = "lead";
   await reprimePilotLeads(det, d, result, () => {}, [raw], opts);
   assert.equal(sent.length, 2);
-  assert.match(sent[1].text, /owner text/);
+  assert.match(sent[1].text, /Context chips/);
+  assert.doesNotMatch(sent[1].text, /owner text/);
   assert.ok(sent[1].text.slice(sent[1].text.indexOf("# Context chips")).length <= 6000);
 });

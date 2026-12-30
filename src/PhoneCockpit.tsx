@@ -13,6 +13,7 @@ import { createPortal } from "react-dom";
 import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
+import { UndeliveredOwnerMessages } from "./UndeliveredOwnerMessages";
 import { CouncilAskModal, riffBotMessages } from "./CouncilAskModal";
 import type { ContextMsg, CouncilAsk } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
@@ -1251,14 +1252,17 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   } else if (chatShown === "overlord") {
     const m = zones.overlord.member;
     bodyAgentId = m?.agent.id;
-    body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions compactOverlordChat={mockPhoneChat} composerPrompts={phonePrompts} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
-    ) : (
-      <Empty what={view ? `${view.team.name || view.team.id} has no Overlord running.` : "No Overlord is running."}
-        error={view && !overlordBusy && overlordError?.squadId === view.team.id ? `Could not start the Overlord: ${overlordError.message}` : undefined}
-        hint={view && !canStartOverlord ? "No AI provider is ready to run one. Check Settings." : undefined}
-        action="Start Overlord" busy={overlordBusy} onAction={view && canStartOverlord ? () => onSpinUpOverlord(view) : undefined} />
-    );
+    body = <>
+      {deviceRole === "owner" && !localReadOnly && view && <UndeliveredOwnerMessages key={view.team.id} team={view.team.id} targetId={m?.agent.id} />}
+      {m ? (
+        <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly phoneChat pinDecisions compactOverlordChat={mockPhoneChat} composerPrompts={phonePrompts} onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
+      ) : (
+        <Empty what={view ? `${view.team.name || view.team.id} has no Overlord running.` : "No Overlord is running."}
+          error={view && !overlordBusy && overlordError?.squadId === view.team.id ? `Could not start the Overlord: ${overlordError.message}` : undefined}
+          hint={view && !canStartOverlord ? "No AI provider is ready to run one. Check Settings." : undefined}
+          action="Start Overlord" busy={overlordBusy} onAction={view && canStartOverlord ? () => onSpinUpOverlord(view) : undefined} />
+      )}
+    </>;
   } else if (chatShown === "riffbot") {
     const m = zones.riffbot.member;
     bodyAgentId = m?.agent.id;

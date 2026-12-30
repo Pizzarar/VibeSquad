@@ -6,7 +6,6 @@ import { createReadStream, readFileSync, renameSync, statSync, writeFileSync } f
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { withSavedReply } from "./context-chips.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isLiveAgent, isRemovedLane } from "./identity.mjs";
 import { isClientMsgId } from "../runner/runner.mjs";
@@ -127,8 +126,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
 const accepted = r => !r?.redirectedTo && r?.ok !== false && r?.delivered !== false
   && (r?.ok === true || r?.delivered === true || typeof r?.queued === "boolean");
 
-// A fresh successor receives its first reply in the create prompt. Serialize
-// that choice separately: owner chat must stay open throughout the spawn.
+// Serialize pilot spawns separately so owner chat stays open throughout the spawn.
 const lockOptions = { timeoutMs: 60000, staleMs: Infinity };
 export function withPilotSpawn(scope, run) {
   return withFileLock(fileFor(scope) + ".spawn", run, lockOptions);
@@ -138,7 +136,7 @@ const replySourceId = (gen, seq) => (gen ? `r:${gen}:${seq}` : `r:${seq}`);
 const clientSourceId = (clientMsgId) => `c:${clientMsgId}`;
 
 // seq orders all sends. Each target records its last positive ack, the reply
-// it has seen, and any adoption waiting for an accepted chat or restart.
+// it has seen, and any context waiting for an accepted chat or restart.
 // pending holds a proposed change until runner acceptance is known.
 export function withReplyLane(scope, run) {
   const file = fileFor(scope);
@@ -173,17 +171,7 @@ export function withReplyLane(scope, run) {
     if (state.pending) await settle({ ...state.pending, seq: state.seq }, false);
 
     const targetFor = id => state.targets.find(t => t.id === id) ?? { id };
-    // Move ownership even when the original prompt already contained the
-    // reply. The next handoff can then be recovered from just its immediate
-    // predecessor. Never replace a newer chat to the successor.
-    function transfer(from, to) {
-      const r = state.reply;
-      if (!r || (r.holder ?? r.agentId) !== from) return;
-      r.holder = to;
-      write();
-    }
-    // A create with a lost HTTP response still left the sequence in the
-    // successor's labels, alongside vs.handoff-from, on the original create.
+    // Read legacy receipt ownership and sequence labels for continuity diagnostics.
     function savedFor(agent, { restore = false } = {}) {
       const r = state.reply;
       const from = agent.labels?.["vs.handoff-from"];
@@ -194,7 +182,7 @@ export function withReplyLane(scope, run) {
       if (!restore && (t.seen === r.seq || agent.labels?.["vs.reply-seq"] === sequenceLabel)) return null;
       return { ...r, sequenceLabel };
     }
-    async function deliver({ agent, kind, chips, reply, text, send, clientMsgId }) {
+    async function deliver({ agent, kind, chips, text, send, clientMsgId, repliedSeq }) {
       const id = agent.id;
       const prev = targetFor(id);
       const target = { ...prev };
@@ -210,7 +198,7 @@ export function withReplyLane(scope, run) {
       const unchanged = prev.chips === hash;
       if (kind === "adopt") {
         target.adopted = from;
-        if (unchanged && !reply) {
+        if (unchanged) {
           // Owner chat won the race. Seal this adoption even if a later
           // evaluator rebuilds different chips after the log changes.
           replaceTarget(target);
@@ -225,16 +213,14 @@ export function withReplyLane(scope, run) {
       if (kind !== "reject") delete target.block;
       target.ack = seq;
       target.chips = hash;
-      if (reply) target.seen = reply.seq;
-      if (kind === "reject" && reply) target.rejected = reply.seq;
+      if (kind === "reject" && repliedSeq !== undefined) target.rejected = repliedSeq;
       const offset = statSync(inputLog(scope, id), { throwIfNoEntry: false })?.size ?? 0;
       const nonce = randomUUID();
       state.pending = { id, nonce, offset, target,
         ...(chat ? { reply: { seq, agentId: id, text: text.slice(0, 2000), ...(msgId ? { clientMsgId: msgId } : {}) } } : {}) };
       write();
       const ticket = { teamId: scope.teamId, laneId: scope.laneId, seq, nonce };
-      const context = withSavedReply(block, reply);
-      const message = chat ? (unchanged && !reply ? text : context + "\n\n" + text) : (text ?? "") + context;
+      const message = chat ? (unchanged ? text : block + "\n\n" + text) : (text ?? "") + block;
       let result;
       try { result = await send(message, { pilotDelivery: ticket }); }
       catch (err) {
@@ -244,7 +230,7 @@ export function withReplyLane(scope, run) {
       const ok = await settle({ ...ticket, id }, accepted(result));
       return { ok, seq, sourceMsgId, replySourceMsgId };
     }
-    return run({ savedFor, transfer, deliver, targetFor, reply: state.reply });
+    return run({ savedFor, deliver, targetFor, reply: state.reply });
   }, lockOptions);
 }
 
