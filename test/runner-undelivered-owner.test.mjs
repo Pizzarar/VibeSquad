@@ -1,6 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -59,10 +59,12 @@ test("retirement preserves queued and late owner inputs on the old lead", (t) =>
   runner.setRestartGate(60_000);
   runner.send(id, text, { owner: true });
   runner.updateMeta(id, { labels: { role: "former-lead" } });
-  runner.send(id, "stale tab", { owner: true });
+  assert.equal(runner.send(id, "stale tab", { owner: true, pilotReceipt: "pilot-ticket" }).undelivered, true);
   runner.clearRestartGate();
   assert.deepEqual(undelivered(runner), [text, "stale tab"]);
   assert.deepEqual(runs.get(id).prompts, []);
+  const stale = runner.store.read(id).find(row => row.type === "input" && row.text === "stale tab");
+  assert.equal(stale.pilotReceipt, undefined);
 });
 
 test("restart recovers unconfirmed inputs at any age without replaying them", (t) => {
@@ -105,6 +107,48 @@ test("resend targets the current coordinator once and keeps the original on a re
   assert.deepEqual(undelivered(runner), []);
   runs.get(current).onExit({ code: 1 });
   assert.equal(runner.undeliveredOwnerInputs()[0].agentId, current);
+});
+
+for (const superseded of [false, true]) {
+  test(superseded ? "a live coordinator takes precedence over a superseded lost lead" :
+    "resend resumes the lost coordinator after restart", (t) => {
+    const { runner, runs, lead, dir } = fixture(t);
+    const id = lead({ ord: "2" });
+    runs.get(id).emit("session", { sessionId: "saved-session" });
+    runner.send(id, text, { owner: true });
+    runner.shutdown({ keepResumable: true });
+
+    const reboot = fixture(t, { dir });
+    reboot.runner.recoverQueued();
+    assert.equal(reboot.runner.status(id).status, "lost");
+    assert.equal(reboot.runner.status(id).resumable, true);
+    const [{ seq }] = reboot.runner.undeliveredOwnerInputs();
+    const resend = { owner: true, resendOwnerInput: { agentId: id, seq } };
+    let target = id;
+    if (superseded) {
+      target = reboot.lead({ ord: "1" });
+      assert.throws(() => reboot.runner.send(id, text, resend), { code: "OWNER_RESEND_CONFLICT", status: 409 });
+      assert.deepEqual(undelivered(reboot.runner), [text]);
+      assert.equal(reboot.runs.has(id), false);
+    }
+    reboot.runner.send(target, text, resend);
+    const [prompt] = reboot.runs.get(target).prompts;
+    assert.equal(prompt.text, text);
+    prompt.receipt.settle(true);
+    assert.deepEqual(undelivered(reboot.runner), []);
+  });
+}
+
+test("an unreadable agent log does not block owner notices or resend", (t) => {
+  const { runner, runs, lead } = fixture(t);
+  const source = lead({ role: "former-lead" });
+  const target = lead();
+  runner.send(source, text, { owner: true });
+  const [{ seq }] = runner.undeliveredOwnerInputs();
+  mkdirSync(runner.store.file("rn-bad"));
+  runner.send(target, text, { owner: true, resendOwnerInput: { agentId: source, seq } });
+  assert.deepEqual(runs.get(target).prompts.map(row => row.text), [text]);
+  assert.deepEqual(undelivered(runner), []);
 });
 
 test("queue-after-turn records the message now and waits for its own turn", (t) => {

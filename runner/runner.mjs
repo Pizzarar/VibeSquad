@@ -3363,6 +3363,8 @@ export class Runner {
     if (tracked) provenance.ownerInput = { text: typeof opts.ownerText === 'string' ? opts.ownerText : text, team: scopeKey(team), lane: scopeKey(lane) };
     const recordUndelivered = () => {
       if (opts.resendOwnerInput) throw resendConflict();
+      // Pilot recovery treats a persisted receipt as proof of admission.
+      delete provenance.pilotReceipt;
       const input = this._appendInput(id, text, [], opts, provenance).seq;
       this._settleOwnerInput(id, input, false);
       return { queued: false, undelivered: true };
@@ -3571,7 +3573,8 @@ export class Runner {
     const inputLane = ownerLaneInTeam(input.team, input.lane, teams);
     const candidates = [];
     for (const other of this.store.ids()) {
-      const fold = this._fold(other);
+      let fold;
+      try { fold = this._foldScan(other); } catch { continue; }
       if (!fold?.created || fold.exit || fold.archived || isRetiredMeta(fold.meta)) continue;
       const { role, team, lane, labels } = identityOf(fold.meta);
       const teamKey = scopeKey(team);
@@ -3579,11 +3582,13 @@ export class Runner {
         ownerLaneInTeam(teamKey, scopeKey(lane), teams) !== inputLane ||
         /^(1|true)$/i.test(String(labels.orphan ?? '').trim()) || /^\s*\(old\)/i.test(fold.meta?.title ?? '') ||
         labels['handoff-successor']) continue;
-      const liveOrQueued = this.live.has(other) || fold.status === 'parked' || this.queue.some(j => j.id === other);
       // The pump removes this job from the queue just before calling _deliverJob.
-      if ((!liveOrQueued && !(dispatching && other === id)) || fold.status === 'error') continue;
+      const active = this.live.has(other) || fold.status === 'parked' ||
+        (dispatching && other === id) || this.queue.some(j => j.id === other);
+      const resumable = this._resumable(fold);
+      if ((!active && !resumable) || fold.status === 'error') continue;
       candidates.push({
-        id: other, status: fold.status, labels: projectedLabels(fold.meta), title: fold.meta?.title,
+        id: other, status: active ? fold.status : 'lost', resumable, labels: projectedLabels(fold.meta), title: fold.meta?.title,
         createdAt: new Date(Number.isFinite(fold.created.ts) ? fold.created.ts : 0).toISOString(),
       });
     }
@@ -3600,7 +3605,9 @@ export class Runner {
     const ids = this._foldsWarm ? this.folds.keys() : this.store.ids();
     for (const id of ids) {
       if (this._foldsWarm && !this.folds.get(id)?.ownerInputs.size) continue;
-      for (const [seq, input] of this._fold(id)?.ownerInputs ?? []) {
+      let fold;
+      try { fold = this._foldScan(id); } catch { continue; }
+      for (const [seq, input] of fold?.ownerInputs ?? []) {
         if (!input.undelivered || (team !== undefined && teamKey !== input.team)) continue;
         const inputLane = ownerLaneInTeam(input.team, input.lane, teams);
         if (lane === undefined || wantLane === inputLane) {

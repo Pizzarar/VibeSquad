@@ -123,7 +123,7 @@ export function admitPilotInput(scope, ticket, id, accept) {
 }
 
 const digest = text => createHash("sha256").update(text).digest("hex");
-const accepted = r => !r?.redirectedTo && r?.ok !== false && r?.delivered !== false
+const accepted = r => !r?.redirectedTo && r?.ok !== false && r?.delivered !== false && r?.undelivered !== true
   && (r?.ok === true || r?.delivered === true || typeof r?.queued === "boolean");
 
 // Serialize pilot spawns separately so owner chat stays open throughout the spawn.

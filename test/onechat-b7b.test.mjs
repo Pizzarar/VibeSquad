@@ -98,6 +98,12 @@ test("B7b lane key preserves hyphens, team, aliases and accepted owner input onl
   }
 });
 
+test("B7b does not save an undelivered owner reply", async t => {
+  const { lead, scope, chat } = setup(t);
+  assert.equal((await chat(lead, "undelivered", async () => ({ queued: false, undelivered: true }))).ok, false);
+  assert.equal(await withReplyLane(scope, l => l.reply), undefined);
+});
+
 test("B7b takeover leaves earlier and late owner input on the predecessor", async t => {
   const { lead, successor, coord, chat, sent, restart } = setup(t);
   await chat(lead, "before spawn");

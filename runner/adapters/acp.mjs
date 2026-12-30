@@ -765,6 +765,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               break;
             case 'agent_message_chunk':
             case 'agent_thought_chunk':
+              if (sessionId && m.params.sessionId === sessionId) promptOwnerReceipt?.settle(true);
               if (u.content?.type === 'text') {
                 if (promptInFlight && !compacting) {
                   turnHasModelOutput = true;

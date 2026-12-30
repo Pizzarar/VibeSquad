@@ -2511,6 +2511,31 @@ test('ACP owner receipts follow session/prompt acceptance and rejection', async 
   }
 });
 
+for (const chunk of ['agent_message_chunk', 'agent_thought_chunk']) {
+  test(`ACP confirms an owner receipt on ${chunk} before disconnect`, async () => {
+    const spawnImpl = fakeSpawn((m, child) => {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+    });
+    const runner = new Runner({ dir: tmp(), adapters: { opencode: fakeAdapter(spawnImpl, 'opencode') } });
+    try {
+      const id = runner.create({ provider: 'opencode', cwd: '.', meta: { labels: { role: 'lead', team: 'sample', lane: 'sample' } } });
+      runner.send(id, 'started before disconnect', { owner: true });
+      await tick();
+      const child = spawnImpl.last;
+      assert.ok(child.written.some(row => row.method === 'session/prompt'));
+      const update = { sessionUpdate: chunk, content: { type: 'text', text: 'started' } };
+      child.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'other', update } });
+      assert.equal(runner._fold(id).ownerInputs.size, 1);
+      child.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'S', update } });
+      child.kill();
+      assert.deepEqual(runner.undeliveredOwnerInputs(), []);
+    } finally {
+      runner.shutdown();
+    }
+  });
+}
+
 test('ACP preserves rules and queued steers if an owner receipt settles before dispatch', { timeout: 5000 }, async (t) => {
   const home = tmp();
   writeFileSync(path.join(home, 'profiles.json'), JSON.stringify({ providers: { budgets: { 'opencode-xai': { usdMonth: 1 } } } }));
