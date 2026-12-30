@@ -4208,11 +4208,11 @@ test("round 17 M1: applyReviewVerdictsResponse keeps ref on same rev, replaces o
   assert.equal(olderServer.statusPatch.reviewVerdicts, initialMap);
   assert.equal(olderServer.statusPatch.reviewVerdictsStale, true);
 
-  // Missing verdicts and mismatched rev: must not wipe kept map, marks stale, next request asks for everything.
+  // A different advertised revision invalidates the old snapshot even if the new map was missing.
   const mismatched = applyReviewVerdictsResponse(step1.cache, "proj-a", { reviewVerdictsRev: "rev-other" });
-  assert.equal(mismatched.cache.map, initialMap);
+  assert.equal(mismatched.cache.map, undefined);
   assert.equal(mismatched.cache.rev, "");
-  assert.equal(mismatched.statusPatch.reviewVerdicts, initialMap);
+  assert.equal(mismatched.statusPatch.reviewVerdicts, undefined);
   assert.equal(mismatched.statusPatch.reviewVerdictsStale, true);
 
   // Full map in answer REPLACES kept map (removed verdict disappears) and clears stale.

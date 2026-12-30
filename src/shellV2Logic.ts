@@ -300,7 +300,14 @@ export function applyReviewVerdictsResponse(
   if (base.rev && status.reviewVerdictsRev === base.rev && base.map !== undefined) {
     return { cache: base, statusPatch: { reviewVerdicts: base.map, reviewVerdictsStale: false } };
   }
-  // Missing map with missing or mismatched rev (e.g. older server or failed read): keep existing map (undefined if never received), mark stale, and ask for full map next time.
+  // A different advertised revision invalidates the cached map. Ask for a full snapshot on the next poll.
+  if (status.reviewVerdictsRev) {
+    return {
+      cache: emptyReviewVerdictCache(projectId),
+      statusPatch: { reviewVerdicts: undefined, reviewVerdictsStale: true },
+    };
+  }
+  // Older servers and failed reads omit both fields. Keep the last snapshot marked stale.
   const cache: ReviewVerdictCache = base.rev ? { projectId, rev: "", map: base.map } : base;
   return { cache, statusPatch: { reviewVerdicts: cache.map, reviewVerdictsStale: true } };
 }
