@@ -1845,6 +1845,7 @@ export class Runner {
         onExit: (info) => {
           this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked
+          this._failOwnerInputs(id);
           entry.status = 'exited';
           entry.inflight = 0;
           entry.criticalTools.clear();
@@ -1899,9 +1900,10 @@ export class Runner {
   async _primer(id, maxChars = 8000) {
     const events = await this.store.readAsync(id);
     const dropped = droppedSteerSeqs(events);
+    const deliveredOwnerInputs = new Set(events.filter((e) => e.type === 'owner-input-delivery' && e.outcome === 'delivered').map((e) => e.input));
     const turns = [];
     for (const e of events) {
-      if (e.type === 'input' && typeof e.text === 'string') { if (!dropped.has(e.seq)) turns.push({ who: 'User', text: e.text }); }
+      if (e.type === 'input' && typeof e.text === 'string') { if (!dropped.has(e.seq) && (!e.ownerInput || deliveredOwnerInputs.has(e.seq))) turns.push({ who: 'User', text: e.text }); }
       else if (e.type === 'output' && typeof e.text === 'string') {
         if (turns.at(-1)?.who === 'Assistant') turns.at(-1).text += e.text; else turns.push({ who: 'Assistant', text: e.text });
       }
@@ -2240,6 +2242,7 @@ export class Runner {
   _failJob(job, err) {
     try {
       const id = job.id;
+      if (job.ownerInput !== undefined) this._settleOwnerInput(id, job.ownerInput, false);
       this.store.append(id, 'error', { message: err.message });
       this._consumed(job, 'failed'); // idea-869: a job that failed to start owes nothing after a restart (the status below says so for untagged inputs)
       // idea-1198: a send queued while the agent was live has no job.spec; a parked/lost agent is re-parked from its log all the same.
@@ -2812,6 +2815,7 @@ export class Runner {
       try {
         // Before the generic age cutoff or a fresh slot can hide an expired wait.
         if (seats.has(id)) continue;
+        if (this.folds.get(id)?.ownerInputs.size) this._failOwnerInputs(id);
         if (this.folds.get(id)?.lastState === 'queued' && this._timeoutReview(id, Date.now())) continue;
         plan = this._unstartedPlan(id);
       } catch (err) { console.error('queue recovery failed', id, err); }
@@ -3130,9 +3134,9 @@ export class Runner {
   }
 
   // Hands a prompt to a live agent: from now it holds a turn slot until its turn's idle.
-  _deliver(entry, text, images = []) {
+  _deliver(entry, text, images = [], ownerReceipt) {
     if (!entry?.handle) throw new Error('agent is not running');
-    if (entry.killOnStart) return;
+    if (entry.killOnStart) { ownerReceipt?.settle(false); return; }
     clearTimeout(entry.parkTimer);
     entry.parkTimer = null;
     // inflight counts OPEN TURNS (one per agent at a time), not prompts. A fresh turn takes its slot here — and marks
@@ -3142,13 +3146,17 @@ export class Runner {
       entry.inflight = 1;
       entry.limit = null;
       entry.cancelled = false;
-      if (!entry.sessionId) entry.setupText = text;
+      if (!entry.sessionId) entry.setupText = ownerReceipt ? undefined : text;
       entry.slashTurn = isSlashText(text); // idea-869: a slash-command turn takes no steer; later sends queue behind it (send)
       entry.lastEvent = Date.now();
       entry.quiet = false;
       this._turnStarted(entry);
     }
-    try { entry.handle.send(text, images.length ? { images } : undefined); } catch (err) {
+    try {
+      const sent = entry.handle.send(text, images.length || ownerReceipt ? { images, ownerReceipt } : undefined);
+      if (sent === false && ownerReceipt) throw new Error('adapter refused owner input');
+    } catch (err) {
+      ownerReceipt?.settle(false);
       // The turn never opened: give back its slot and any over-cap owner/digest mark _noteOverCap took for it (marks are
       // only taken for a fresh turn, so this releases exactly that one; every deliver path comes through here).
       if (fresh) { entry.inflight = 0; entry.slashTurn = false; this._releaseOverCap(entry, 1); }
@@ -3317,6 +3325,16 @@ export class Runner {
     if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, provenance);
     // Persist the receipt in the very same event as the accepted input.
     if (opts.pilotReceipt) provenance.pilotReceipt = opts.pilotReceipt;
+    const fold = opts.owner === true && !opts.senderId && !opts.serverPing ? this._fold(id) : null;
+    const { role, team } = identityOf(fold?.meta);
+    const tracked = !!fold && ['lead', 'overlord', 'former-lead', 'former-overlord', 'old-lead'].includes(role);
+    if (tracked) provenance.ownerInput = { text: opts.ownerText ?? text, team: team ?? '' };
+    const recordUndelivered = () => {
+      const input = this._appendInput(id, text, [], opts, provenance).seq;
+      this._settleOwnerInput(id, input, false);
+      return { queued: false, undelivered: true };
+    };
+    if (tracked && (fold.archivedAt || isRetiredMeta(fold.meta))) return recordUndelivered();
     let live = this.live.get(id);
     if (live?.configStale && live.inflight === 0 && this._parkableNow(live)) { this.park(id); live = undefined; } // new model/mode/thinking: the next turn runs in a fresh process (one with background work keeps serving: never killed for a config change)
     // A lost agent (its process died in a runner restart) resumes in place on the next send, same id + session.
@@ -3326,15 +3344,19 @@ export class Runner {
     const mine = this.queue.filter((j) => j.id === id);
     const tail = mine.at(-1);
     const slash = isSlashText(text);
-    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash ? tail : null;
+    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash && !tracked && tail.ownerInput === undefined ? tail : null;
     let spec = null;
     let pending = null; // inputs queued before a runner restart that this send must carry along (they never ran)
     if (!live && !mine.length) {
       pending = this._unstartedPlan(id); // checked even when the agent has a session: those inputs are not in the session yet
+      if (pending?.supersededBy && tracked) return recordUndelivered();
       if (pending?.supersededBy) throw new Error(`agent ${id} is superseded by ${pending.supersededBy}; send to the successor`);
       spec = this._parkedSpec(id) ?? this._lostSpec(id) ?? pending?.spec ?? null;
     }
-    if (!live?.handle && !spec && !mine.length) throw new Error(`agent ${id} is not running`);
+    if (!live?.handle && !spec && !mine.length) {
+      if (tracked) return recordUndelivered();
+      throw new Error(`agent ${id} is not running`);
+    }
     const ctx = { live, mine, tail, slash, queued, spec, pending };
     // idea-3484b: a wake (no live process, nothing queued) runs under the worktree-run lock, its input logged before release.
     if (!live && !mine.length) return this._wakeLocked(id, spec.cwd, () => this._sendQueued(id, text, opts, provenance, ctx));
@@ -3399,7 +3421,7 @@ export class Runner {
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
     const own = behind || mineAt > 0;
     const seq = this._appendInput(id, text, images, opts, provenance, own ? { ownTurn: true } : {}).seq;
-    if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
+    if (!provenance.ownerInput && Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
       const job = {
@@ -3407,6 +3429,7 @@ export class Runner {
         run: () => this._deliverJob(job),
         ...(g.slash ? { slash: true } : {}),
         ...(ownTurn ? { ownTurn: true } : {}),
+        ...(provenance.ownerInput && i === mineAt ? { ownerInput: seq } : {}),
         ...this._turnJob(id, g, ownTurn),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only
@@ -3414,7 +3437,12 @@ export class Runner {
       return job;
     });
     const [first, ...rest] = jobs;
-    if (live?.inflight > 0 && !behind) first.run(); // steering a running turn: it already holds its slot
+    if (live?.inflight > 0 && !behind) {
+      try { first.run(); } catch (err) {
+        if (first.ownerInput === undefined) throw err;
+        this._failJob(first, err);
+      }
+    } // steering a running turn: it already holds its slot
     else this._admit(first);
     for (const job of rest) this._admit(job); // queued behind `first` (same agent): each waits for the turn before it to end
     return finish();
@@ -3467,10 +3495,50 @@ export class Runner {
   // Starts (or resumes) the job's agent and delivers its text, marking an owner job that begins a fresh turn over the
   // family cap as an over-cap owner turn (tracked for the +OWNER_OVER_CAP budget).
   _deliverJob(job) {
+    const ownerReceipt = job.ownerInput === undefined ? undefined : {
+      pending: () => this._fold(job.id)?.ownerInputs.get(job.ownerInput)?.undelivered === false,
+      settle: (delivered) => this._settleOwnerInput(job.id, job.ownerInput, delivered),
+    };
+    if (ownerReceipt && !ownerReceipt.pending()) return;
+    if (ownerReceipt) {
+      const current = this._fold(job.id);
+      if (current.exit || current.archivedAt || isRetiredMeta(current.meta)) { ownerReceipt.settle(false); return; }
+    }
     const entry = this.live.get(job.id) ?? this._resume(job.id, job.spec, { yieldHolds: job.yieldHolds !== false, owner: job.owner === true });
     this._noteOverCap(job, entry);
     this._consumed(job); // idea-869: before the hand-off (a send that throws goes to _failJob, which drops them all the same)
-    this._deliver(entry, job.text, job.images ?? []);
+    this._deliver(entry, job.text, job.images ?? [], ownerReceipt);
+  }
+
+  _settleOwnerInput(id, input, delivered) {
+    if (this._fold(id)?.ownerInputs.get(input)?.undelivered !== false) return;
+    this.store.append(id, 'owner-input-delivery', { input, outcome: delivered ? 'delivered' : 'undelivered' });
+  }
+
+  _failOwnerInputs(id) {
+    const inputs = this._fold(id)?.ownerInputs;
+    if (!inputs?.size) return;
+    for (const [seq] of inputs) this._settleOwnerInput(id, seq, false);
+    this.queue = this.queue.filter((job) => job.id !== id || job.ownerInput === undefined);
+  }
+
+  undeliveredOwnerInputs() {
+    const rows = [];
+    // Boot folds all logs. A delivery write also folds the source before appending its outcome.
+    const ids = this._foldsWarm ? this.folds.keys() : this.store.ids();
+    for (const id of ids) {
+      if (this._foldsWarm && !this.folds.get(id)?.ownerInputs.size) continue;
+      for (const [seq, input] of this._fold(id)?.ownerInputs ?? []) {
+        if (input.undelivered) rows.push({ agentId: id, seq, text: input.text, team: input.team, ts: input.ts });
+      }
+    }
+    return rows.sort((a, b) => a.ts - b.ts);
+  }
+
+  dismissOwnerInput(id, input) {
+    if (this._fold(id)?.ownerInputs.get(input)?.undelivered !== true) return false;
+    this.store.append(id, 'owner-input-delivery', { input, outcome: 'dismissed' });
+    return true;
   }
 
   // An owner/digest job that begins a fresh turn over the family cap is tracked against its over-cap budget
@@ -3554,7 +3622,11 @@ export class Runner {
       const fix = leadLaunchGuard({ meta, model: clean.model });
       if (fix) { clean.model = fix.model; clean.thinkingOptionId = fix.effort; }
     }
-    const apply = () => this.store.append(id, 'meta', { patch: clean });
+    const apply = () => {
+      const event = this.store.append(id, 'meta', { patch: clean });
+      if (isRetiredMeta(this._fold(id)?.meta)) this._failOwnerInputs(id);
+      return event;
+    };
     return clean.model ? this._withBudget(id, clean.model, apply) : apply();
   }
 
@@ -3731,6 +3803,7 @@ export class Runner {
     if (autoArchived === true) {
       this.store.append(id, 'meta', { patch: { labels: { 'vs.auto-archived': '1' } } });
     }
+    this._failOwnerInputs(id);
     this.store.append(id, 'archive', {});
     for (const a of new Set(Object.values(this.adapters))) a.cleanup?.(id); // drop per-agent prompt file; a resume rewrites it
     let seat = false;

@@ -673,7 +673,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let costKnown = false;
       let meterId, allowance, estimatedInput, estimatedOutput, promptEstimate;
       function cancel() {
-        for (const q of queue.splice(0)) if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q)); // logged, so the recap skips it too
+        for (const q of queue.splice(0)) {
+          if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q));
+          q.ownerReceipt?.settle(false);
+        }
         if (promptInFlight) cancelling = true;
         interruptMeter();
         if (sessionId && !stopped) write({ method: 'session/cancel', params: { sessionId } });
@@ -1223,6 +1226,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (stopped) return;
           publishEffortUpdate();
         }
+        // Retirement can happen while a prompt waits for the handshake or an earlier RPC.
+        while (queue[0]?.ownerReceipt && !queue[0].ownerReceipt.pending()) queue.shift();
         dropOrphanSteers();
         if (!queue.length) {
           if (running) {
@@ -1287,7 +1292,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (sentSystem) { pendingSystem = ''; primerPending = false; }
           const ctxStart = ctxPrev;
           turnRefusal = null;
+          if (real.ownerReceipt && !real.ownerReceipt.pending()) return;
           let r = await request('session/prompt', { sessionId, prompt });
+          real.ownerReceipt?.settle(r?.stopReason !== 'cancelled');
           // idea-3372: Grok 2.0.21 ends the whole turn (stopReason cancelled) right after a reject_once, on its own, so the Review
           // parked with NO VERDICT. When that cancel follows our own refusal (not a cancel()/kill), re-prompt the same session with
           // the reason, at most MAX_REFUSAL_REPROMPTS times. No reject in the turn: no re-prompt.
@@ -1392,6 +1399,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
         } finally {
+          real.ownerReceipt?.settle(false);
           promptInFlight = false;
           if (!stopped) {
             pump();
@@ -1423,10 +1431,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         },
         // opts.steerOnly (idea-169): joins the running turn or is dropped (returns false now, or a steer_dropped event later);
         // it never starts a session/prompt of its own.
-        send(text, { images = [], steerOnly = false, inputSeq } = {}) {
+        send(text, { images = [], steerOnly = false, inputSeq, ownerReceipt } = {}) {
           if (failed) throw new Error(`agent session failed to start: ${failed.message}`);
           if (steerOnly && !steerable()) return false;
-          queue.push({ text, images, ...(steerOnly ? { steerOnly: true, inputSeq } : {}) });
+          queue.push({ text, images, ownerReceipt, ...(steerOnly ? { steerOnly: true, inputSeq } : {}) });
           ready.then(pump, () => {});
           return true;
         },

@@ -15,7 +15,7 @@ function fakeSpawn() {
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     child.kill = () => child.emit('exit', null, 'SIGTERM');
-    impl.calls.push({ file, args, opts });
+    impl.calls.push({ file, args, opts, child });
     return child;
   };
   impl.calls = [];
@@ -416,4 +416,24 @@ test('explicit /compact error result and cancel() end promptly without waiting f
   assert.equal(e2.events.filter((e) => e.type === 'status').at(-1).status, 'idle');
   assert.equal(e2.h.steerable(), false);
   e2.h.kill();
+});
+
+test('Claude owner input is acknowledged only by the matching replay UUID', () => {
+  const spawnImpl = fakeSpawn();
+  const handle = createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: false })
+    .start({ id: 'rn-owner-echo', cwd: os.tmpdir(), env: {}, emit() {}, onExit() {} });
+  const { child, args } = spawnImpl.calls[0];
+  assert.ok(args.includes('--replay-user-messages'));
+  const messages = [];
+  const outcomes = [];
+  child.stdin.on('data', line => messages.push(JSON.parse(line)));
+  const write = message => child.stdout.write(JSON.stringify(message) + '\n');
+  handle.send('first', { ownerReceipt: { pending: () => true, settle: accepted => outcomes.push(accepted) } });
+  write({ type: 'user', isReplay: true, uuid: 'unrelated' });
+  assert.deepEqual(outcomes, []);
+  write({ type: 'user', isReplay: true, uuid: messages[0].uuid });
+  assert.deepEqual(outcomes, [true]);
+  handle.send('second', { ownerReceipt: { pending: () => true, settle: accepted => outcomes.push(accepted) } });
+  write({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'limit' });
+  assert.deepEqual(outcomes, [true, false]);
 });

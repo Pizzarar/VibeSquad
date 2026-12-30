@@ -1,6 +1,7 @@
 // Claude NATIVE adapter: one `claude` CLI child per agent in stream-json mode, stdin kept open
 // for multi-turn. Chosen over @anthropic-ai/claude-agent-sdk because the SDK is not a
 // dependency here and the CLI already gives exactly one child per agent.
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -228,7 +229,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
     cleanup(id) { for (const f of [promptFile(id), mcpFile(id)]) { try { rmSync(f, { force: true }); } catch { /* best effort */ } } }, // on archive; start rewrites them
     start({ id, model, cwd, meta = {}, systemPrompt, env, emit, onExit, resume }) {
       const spawnWarnings = [];
-      const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
+      const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages'];
       if (resume) args.push('--resume', String(resume));
       if (model) args.push('--model', model);
       args.push('--permission-mode', effectivePermissionMode(meta));
@@ -276,6 +277,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       let child;
       try { child = spawnNoShell(command, args, { cwd, ...(spawnImpl ? { resolved: { file: command, args: [] } } : {}), ...(env ? { env } : {}) }, spawnImpl); } catch (err) { this.cleanup(id); throw err; } // don't leak the files written above
       for (const line of spawnWarnings) emit('stderr', { line: `warning: ${line}` });
+      const ownerReceipts = new Map(); // input UUID -> matching stream-json replay acknowledgement
       let pending = 0; // open turns written to stdin whose `result` has not arrived yet
       let interrupted = false; // an interrupt was issued: the next send opens its own turn (it does not merge)
       let stopped = false; // set by kill(): a result that lands after we were stopped must not log a follow-up turn
@@ -363,6 +365,13 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       lineReader(child.stdout, (line) => {
         let m;
         try { m = JSON.parse(line); } catch { emit('raw', { line }); return; }
+        if (m.type === 'user' && ownerReceipts.has(m.uuid)) {
+          ownerReceipts.get(m.uuid).settle(true);
+          ownerReceipts.delete(m.uuid);
+          return;
+        }
+        // Echoes are acknowledgements, not autonomous background turns.
+        if (m.type === 'user' && m.isReplay === true) return;
         // idea-112: a turn the CLI opens on its own (a run_in_background task finished while idle: the CLI feeds its
         // completion notice back as a new turn) has no send() behind it. Without a 'running' the runner keeps it idle (a
         // park could cut it) and the server sees idle -> idle, so the turn's final reaches nobody. Any turn message while no
@@ -484,6 +493,10 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             emit('compacting', { active: false });
           }
           pending = Math.max(0, pending - 1);
+          if (pending === 0) {
+            for (const receipt of ownerReceipts.values()) receipt.settle(false);
+            ownerReceipts.clear();
+          }
           interrupted = false; // an interrupt flag lasts only until the turn it interrupts produces its result
           // A failed turn must read as an error (push "Agent Error", UI status), not a normal completion.
           if (isError) {
@@ -558,7 +571,8 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         // True while a send would merge into an open turn (none after an interrupt: that turn is ending).
         steerable() { return pending > 0 && !interrupted && !stopped; },
         // opts.steerOnly (idea-169): merge into the open turn or do nothing (returns false); never opens a turn of its own.
-        send(text, { images = [], steerOnly = false } = {}) {
+        send(text, { images = [], steerOnly = false, ownerReceipt } = {}) {
+          if (ownerReceipt && !ownerReceipt.pending()) return false;
           if (steerOnly && !(pending > 0 && !interrupted && !stopped)) return false;
           // A send into an open, non-interrupted turn merges into it (the CLI emits ONE result for the merged turn), so
           // it must not open another slot. Only a fresh turn (none open) or one after an interrupt/cancel opens its own.
@@ -573,7 +587,9 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           const content = images.length
             ? [...images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mimeType, data: i.data } })), { type: 'text', text }]
             : text;
-          stdin({ type: 'user', message: { role: 'user', content } });
+          const uuid = ownerReceipt ? randomUUID() : undefined;
+          if (uuid) ownerReceipts.set(uuid, ownerReceipt);
+          stdin({ type: 'user', uuid, message: { role: 'user', content } });
           return true;
         },
         // Interrupts the current turn only; prompts already written to stdin still run (the ACP adapter drops its queue).
