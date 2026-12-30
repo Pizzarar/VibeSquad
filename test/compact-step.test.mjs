@@ -502,11 +502,11 @@ test("K2a defaults: 240s /compact turn timeout", () => {
 });
 
 test("K2a C1: snapshot idle but the runner says running (or queued) -> skipped busy, no label, no send, retried at the next idle", async () => {
-  for (const now of [{ status: "running" }, { status: "initializing", queued: { ahead: 2 } }, { status: "idle", queued: { ahead: 0 } }]) {
+  for (const now of [{ status: "running" }, { status: "initializing", queued: { ahead: 2 } }, { status: "idle", queued: { ahead: 0 } }, { status: "error", queued: { ahead: 0 } }]) {
     const a = K("rn-c1");
     let state = now;
     const { c, sends, labelWrites, lines } = scripted(a, { fresh: () => state, onSend: (_n, later) => { later(5, COMPACTED); return { ok: true, queued: false }; }, events: DIRECT_LOG });
-    const res = await c.run(a, { focus: "x", cap: 200_000 });
+    const res = await c.run(a, { focus: "x", cap: 200_000, retryTurnError: true });
     assert.deepEqual(res, { outcome: "skipped", reason: "busy" }, JSON.stringify(now));
     assert.equal(sends.length, 0);
     assert.equal(labelWrites.length, 0);

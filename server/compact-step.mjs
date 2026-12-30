@@ -7,7 +7,7 @@
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { LEAD_COMPACT_FOCUS, leadUsedTokens } from "./lead-handoff.mjs";
-import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, compactPending, parseCompactAttempt } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, compactPending, hasTurnError, isDeadForCompact, parseCompactAttempt } from "./compact-crossing.mjs";
 import { PROVIDERS } from "./provider-registry.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 
@@ -135,8 +135,11 @@ export function isIdleForCompact(agent) {
   return s === "idle" || s === "ready" || s === "";
 }
 
-/** Busy for a /compact: mid-turn, or a turn waiting in the runner's family queue (snapshot `queued`). */
-const busyForCompact = (agent) => !isIdleForCompact(agent) || !!agent?.queued;
+/** A live lead can accept /compact after a turn error. In-flight and queued turns still defer it. */
+const busyForCompact = (agent, retryTurnError) => {
+  const canRetry = retryTurnError && hasTurnError(agent) && !isDeadForCompact(agent, { retryTurnError });
+  return !!agent?.queued || (!isIdleForCompact(agent) && !canRetry);
+};
 
 /**
  * deps: runner (sendAgentPrompt, updateAgent, fetchAgent, subscribeEvents), log({agent, text, teamId, laneId}) (lane-aware),
@@ -281,7 +284,8 @@ export function createCompactor({
    * opts: focus, cap (soft: still-over at or above it), kind, teamId, laneId, plus (K2c) armed: the caller's crossing tracker is
    * the loop guard, so the once-per-life guards (vs.compacted-at label, `tried`) are not checked; labels: the label PATCH written
    * with vs.compacted-at (default: only vs.compacted-at, never first-class keys); hardCap: the raw meter at which a running /compact turn stops
-   * (reason=hard-cap) so the caller's forced handoff is not held behind the compaction.
+   * (reason=hard-cap) so the caller's forced handoff is not held behind the compaction. retryTurnError allows a lead's
+   * handoff evaluation to start a compaction turn after an error.
    */
   async function run(agent, opts = {}) {
     const id = agent?.id;
@@ -295,14 +299,14 @@ export function createCompactor({
     }
   }
 
-  async function runOnce(agent, { focus, cap, kind = "agent", teamId, laneId, armed = false, labels: patch, hardCap } = {}) {
+  async function runOnce(agent, { focus, cap, kind = "agent", teamId, laneId, armed = false, labels: patch, hardCap, retryTurnError = false } = {}) {
     const id = agent.id;
     const labels = agent.labels ?? {};
     if (!armed && (labels[COMPACTED_AT_LABEL] || tried.has(id))) return { outcome: "skipped", reason: "already-compacted" };
-    if (busyForCompact(agent)) return { outcome: "skipped", reason: "busy" };
+    if (busyForCompact(agent, retryTurnError)) return { outcome: "skipped", reason: "busy" };
     // C1: the snapshot that triggered this can be stale (the turn a wake started is already running): the runner decides.
     const now = await freshAgent(id);
-    if (now && busyForCompact(now)) return { outcome: "skipped", reason: "busy" };
+    if (now && busyForCompact(now, retryTurnError)) return { outcome: "skipped", reason: "busy" };
 
     const before = leadUsedTokens(agent);
     tried.add(id);
