@@ -1116,7 +1116,7 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
         }
       }
       card.updatedAt = now;
-      if (patch.waitForEvidence === true) card.evidenceWaitAt ??= now;
+      if (patch.waitForEvidence === true) card.evidenceWaitAt = now;
       else if (patch.status != null) delete card.evidenceWaitAt;
       if (patch.ownerPrinciple === true) card.ownerPrinciple = true;
       else if (patch.ownerPrinciple === false) delete card.ownerPrinciple;

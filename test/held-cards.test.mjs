@@ -122,11 +122,38 @@ test("accepted inbox cards can start, retain and explicitly clear an evidence wa
   const waiting = update("idea-1", { waitForEvidence: true });
   assert.equal(waiting.status, "accepted");
   assert.ok(Number.isFinite(Date.parse(waiting.evidenceWaitAt)));
-  assert.equal(update("idea-1", { waitForEvidence: true }).evidenceWaitAt, waiting.evidenceWaitAt);
   assert.equal(update("idea-1", { title: "Updated" }).evidenceWaitAt, waiting.evidenceWaitAt);
   assert.deepEqual(await laneOpenWork(options), ["idea-2 idea-2"]);
   assert.equal(update("idea-1", { status: "accepted" }).evidenceWaitAt, undefined);
   assert.deepEqual(await laneOpenWork(options), ["idea-1 Updated", "idea-2 idea-2"]);
+});
+
+test("a fresh evidence wait holds the card again after earlier evidence released it", async (t) => {
+  const firstWait = Date.parse("2026-12-30T15:19:00Z");
+  t.mock.timers.enable({ apis: ["Date"], now: firstWait });
+  const h = home([card("idea-1", { status: "accepted" })]);
+  const wait = () => triageInboxCards({
+    action: "update", cardId: "idea-1", patch: { waitForEvidence: true }, baseHome: h,
+  }).card;
+  fs.mkdirSync(path.join(h, "logs"));
+  const logEvidence = () => fs.appendFileSync(path.join(h, "logs", "vs--bug.jsonl"), JSON.stringify({
+    ts: new Date().toISOString(), type: "done", refs: ["evidence:idea-1"],
+  }) + "\n");
+  const open = () => laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: h, baseHome: h });
+
+  wait();
+  assert.deepEqual(await open(), []);
+  t.mock.timers.setTime(firstWait + 1000);
+  logEvidence();
+  assert.deepEqual(await open(), ["idea-1 idea-1"]);
+
+  t.mock.timers.setTime(firstWait + 2000);
+  const renewed = wait();
+  assert.deepEqual(await open(), []);
+  assert.equal(renewed.evidenceWaitAt, new Date().toISOString());
+  t.mock.timers.setTime(firstWait + 3000);
+  logEvidence();
+  assert.deepEqual(await open(), ["idea-1 idea-1"]);
 });
 
 test("archiving a parked card clears the held marker; list never shows an archived card as held", () => {
