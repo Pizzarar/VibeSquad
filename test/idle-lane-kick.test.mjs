@@ -393,7 +393,7 @@ test("idle dispatch rechecks a newly held cached card and kicks it after evidenc
   const startAt = Date.parse("2026-12-30T15:19:00Z");
   const s = setup({ startAt, deps: { baseHome: home, rootDir: home, openWork: undefined } });
   const inbox = path.join(home, "inbox.json");
-  const card = { id: "idea-4337", title: "Review pair", teamId: "vs", laneId: "bug", status: "accepted" };
+  const card = { id: "review-4337", title: "Review pair", teamId: "vs", laneId: "bug", status: "accepted" };
   fs.writeFileSync(inbox, JSON.stringify([card]));
   await s.kick.tick();
   s.advance(10 * MIN);
@@ -408,11 +408,43 @@ test("idle dispatch rechecks a newly held cached card and kicks it after evidenc
   assert.deepEqual(await s.kick.tick(), []);
 
   fs.mkdirSync(path.join(home, "logs"));
-  fs.writeFileSync(path.join(home, "logs", "vs--bug.jsonl"), JSON.stringify({
-    ts: new Date(startAt + 21 * MIN).toISOString(), type: "done", refs: ["evidence:idea-4337"],
-  }) + "\n");
+  fs.writeFileSync(path.join(home, "logs", "vs--bug.jsonl"), [
+    { ts: new Date(startAt + 21 * MIN).toISOString(), type: "done", refs: ["Evidence:REVIEW-4337"] },
+    { ts: new Date(startAt + 10 * MIN).toISOString(), type: "metric" },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   s.advance(10 * MIN);
-  assert.deepEqual(await s.kick.tick(), [{ lane: "bug", action: "kick", item: "idea-4337 Review pair" }]);
+  assert.deepEqual(await s.kick.tick(), [{ lane: "bug", action: "kick", item: "review-4337 Review pair" }]);
+});
+
+test("evidence scanning stops in log history older than every active wait", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify([{
+    id: "idea-1", title: "Review pair", teamId: "vs", laneId: "bug", status: "accepted",
+    evidenceWaitAt: "2026-12-30T15:19:00.000Z",
+  }]));
+  fs.mkdirSync(path.join(home, "logs"));
+  const log = path.join(home, "logs", "vs--bug.jsonl");
+  const olderLine = JSON.stringify({ ts: "2026-12-30T15:18:00.000Z", type: "metric", text: "x".repeat(100) }) + "\n";
+  fs.writeFileSync(log, olderLine.repeat(4000));
+
+  const open = fs.promises.open;
+  const readPositions = [];
+  t.mock.method(fs.promises, "open", async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file === log) {
+      const read = handle.read.bind(handle);
+      t.mock.method(handle, "read", (buf, offset, length, position) => {
+        readPositions.push(position);
+        return read(buf, offset, length, position);
+      });
+    }
+    return handle;
+  });
+  assert.deepEqual(await laneOpenWork({
+    teamId: "vs", laneId: "bug", rootDir: home, baseHome: home, nowMs: Date.parse("2026-12-30T15:20:00Z"),
+  }), []);
+  assert.ok(readPositions.length > 0);
+  assert.ok(readPositions.every((position) => position > 0), "the scan should leave older chunks unread");
 });
 
 for (const { name, refs, answered, other, unscoped, unit, expected } of [

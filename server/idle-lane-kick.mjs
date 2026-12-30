@@ -30,7 +30,7 @@ import { getInboxPath, parkedByTriage, UNASSIGNED_LANE } from "./inbox.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { clearWorkStopped, setWorkStopped } from "./work-stopped.mjs";
 import { quietHoursRefusal } from "./quiet-hours.mjs";
-import { logItemId } from "./decisions.mjs";
+import { DECISIONS_OLD_RUN, logItemId } from "./decisions.mjs";
 import { linesFromEnd } from "./log-tail.mjs";
 
 // C2 (PLAN_CRUNCH_MODE): re-exported for read-only reuse by crunch-toggle.mjs (liveness / role / busy predicates).
@@ -345,16 +345,22 @@ const inboxCardOpen = (c) => !parkedByTriage(c) && (!c.status || c.status === "p
 async function cardsWaitingForEvidence(file, cards, nowMs) {
   const waiting = new Map(cards.filter((c) => c.status === "accepted" && c.evidenceWaitAt)
     .map((c) => [`evidence:${c.id}`.toLowerCase(), Date.parse(c.evidenceWaitAt)]));
-  if (!waiting.size) return waiting;
+  const cutoff = [...waiting.values()].reduce((oldest, ts) => Number.isFinite(ts) ? Math.min(oldest, ts) : oldest, Infinity);
+  if (cutoff === Infinity) return waiting;
   try {
-    // A wait can outlive the regular log tail. Read once for the lane, and stop when all waits have evidence.
+    // A wait can outlive the regular tail. Use the decision scan's tolerance for out-of-order lines.
+    let oldRun = 0;
     for await (const line of linesFromEnd(file)) {
-      if (!/evidence:idea-/i.test(line)) continue;
       let entry;
       try { entry = JSON.parse(line); } catch { continue; }
-      if (entry?.type !== "done" || !Array.isArray(entry.refs)) continue;
-      const ts = Date.parse(entry.ts);
-      if (ts > nowMs) continue;
+      const ts = Date.parse(entry?.ts);
+      if (!Number.isFinite(ts)) continue;
+      if (ts <= cutoff) {
+        if (++oldRun >= DECISIONS_OLD_RUN) break;
+        continue;
+      }
+      oldRun = 0;
+      if (ts > nowMs || entry?.type !== "done" || !Array.isArray(entry.refs) || !/evidence:/i.test(line)) continue;
       for (const ref of entry.refs) {
         const key = String(ref).toLowerCase();
         if (ts > waiting.get(key)) waiting.delete(key);
