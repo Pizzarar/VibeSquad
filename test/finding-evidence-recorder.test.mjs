@@ -6,6 +6,7 @@ import http from "node:http";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
 import {
   buildFindingEvidenceV1,
   extractFindingEvidenceBlock,
@@ -738,6 +739,82 @@ test(
       primaryRoot: "",
     });
     assert.equal(unreg, null);
+  }),
+);
+
+test(
+  "post-Git epoch change preserves the completed review's Medium card and suppresses stale evidence and done",
+  withIsolatedEnv(async ({ root, vsHome }, t) => {
+    const git = initGitRepoWithWorktree(root);
+    process.env.VIBESQUAD_ROOT = git.repoDir;
+    writeFileSync(path.join(vsHome, "teams.json"), JSON.stringify({
+      teams: [{
+        id: "vibesquad",
+        name: "VibeSquad",
+        paths: [git.repoDir],
+        lanes: [{ id: "usage", name: "Usage", code: "Usa", paths: [git.repoDir] }],
+      }],
+    }));
+    const reviewer = {
+      id: "rn-rev-race",
+      title: "Usa1 · Review - Gemini",
+      profile: "Review - Gemini",
+      role: "worker",
+      cwd: git.wtDir,
+      status: "idle",
+      labels: {
+        team: "vibesquad",
+        lane: "usage",
+        role: "worker",
+        job: "review unit-demo",
+        profile: "Review - Gemini",
+        branch: git.branch,
+        "vs.review-base": git.baseTip,
+        "vs.review-tip": git.tip1,
+        "vs.review-branch": git.branch,
+      },
+    };
+    const final = [
+      `PASS 0/1/0 ${git.tip1}`,
+      "- M1 [state] app.mjs:1 missing check",
+      "```vs:finding-evidence",
+      JSON.stringify({ v: 1, findings: ["M1"], dispositions: [] }),
+      "```",
+    ].join("\n");
+    const cards = [];
+    const h = createHookHarness(new Map([[reviewer.id, reviewer]]), {
+      timelineByAgent: new Map([[reviewer.id, projectCompletedTurn(final, 12)]]),
+      deps: {
+        async queueInboxCard(body, scope) {
+          cards.push({ body, scope });
+          return { ok: true };
+        },
+      },
+    });
+    let nextTurn;
+    const postMessage = Worker.prototype.postMessage;
+    // Advance the epoch after dispatching the real Git lookup, before its reply reaches the hook.
+    const dispatch = t.mock.method(Worker.prototype, "postMessage", function (message, ...rest) {
+      const result = postMessage.call(this, message, ...rest);
+      if (message?.cwd === git.repoDir && message.args?.includes(`${git.tip1}^{commit}`)) {
+        nextTurn = h.emit("agent.turn_started", { agent: reviewer });
+      }
+      return result;
+    });
+    try {
+      await h.emit("agent.turn_ended", { agent: reviewer, outcome: { kind: "completed" }, turnId: "12" });
+      assert.ok(nextTurn, "the next turn started during the evidence Git lookup");
+      await nextTurn;
+      const entries = readSquadLog(vsHome).filter((entry) => entry.agent === reviewer.id);
+      assert.equal(entries.some((entry) => entry.type === "done" || entry.text === REVIEW_FINDING_EVIDENCE_TEXT), false);
+      assert.equal(cards.length, 1, "one Medium follow-up survives the epoch change");
+      assert.equal(cards[0].body.source, "review-mediums");
+      assert.equal(cards[0].scope.meta.reviewMediums.tip, git.tip1);
+      assert.match(cards[0].body.ideas[0], /app\.mjs:1 missing check/);
+    } finally {
+      dispatch.mock.restore();
+      h.stop();
+    }
   }),
 );
 

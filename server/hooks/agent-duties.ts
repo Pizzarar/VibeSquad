@@ -8221,10 +8221,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                     repoRoot: repo.repoRoot,
                     git: defaultGit,
                   });
-                  if ((turnEpoch.get(workerId) ?? 0) !== epoch) return;
                   if (!target) {
                     log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: unresolved-target-binding`);
-                  } else {
+                  } else if ((turnEpoch.get(workerId) ?? 0) === epoch) {
                     const findingEvidence = buildFindingEvidenceV1({
                       parsedBlock: extracted.block,
                       reviewer: workerId,
@@ -8254,6 +8253,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             log(`review finding evidence failed for ${workerId} turn ${boundTurnId}: ${err}`);
           }
         }
+        // The completed review's card is keyed by reviewer and range. A new turn only invalidates evidence and done persistence here.
         if (verdict && !continueStep) {
           const finalHasMedium = parts?.final ? extractReviewFindings(parts.final).some((f) => f.severity === "M") : false;
           await queueReviewMediumsCard({
