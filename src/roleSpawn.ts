@@ -112,7 +112,9 @@ export function tierFor(role: RoleLike, stakes: string): string {
 export const TIER_PROVIDER_ORDER: Readonly<Record<string, readonly string[]>> = TIER_PROVIDER_CHAINS;
 
 /** The role's providers in the order the hook walks them for these stakes (server/role-route.mjs resolveRoute). */
-export function walkOrder(role: RoleLike, stakes: string): string[] {
+export function walkOrder(role: RoleLike, stakes: string, roleKey?: string): string[] {
+  const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
+  if (!isRegistryOrder(key, role.providers)) return [...role.providers];
   const forced = stakes === "mechanical" ? "cheap" : stakes === "tierA-security" || stakes === "tierA-invariant" ? "top" : null;
   const chain = forced ? TIER_PROVIDER_ORDER[forced] : undefined;
   if (!chain) return [...role.providers];
@@ -124,7 +126,7 @@ export function walkOrder(role: RoleLike, stakes: string): string[] {
 export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefined, stakes: string, roleKey?: string): string[] {
   const tier = tierFor(role, stakes);
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
-  const order = walkOrder(role, stakes).filter(pool => !ladder || roleRungs(pool, tier, key, ladder[pool]?.[tier]).length);
+  const order = walkOrder(role, stakes, key).filter(pool => !ladder || roleRungs(pool, tier, key, ladder[pool]?.[tier]).length);
   if (!ladder) return order;
   const rank = () => isRegistryOrder(key, role.providers)
     ? rankRoleWalk(order, key, (pool: string) => roleRungs(pool, tier, key, ladder[pool]?.[tier], { stakes })[0])
@@ -267,15 +269,28 @@ function landingPickAt(role: RoleLike, ladder: LadderLike | undefined, stakes: s
   const unknownSet = interruptible ? new Set<string>() : new Set(opts.unknown ?? []);
   const walk = providers;
   const excluded: string[] = [];
-  const useScores = isRegistryOrder(choices.roleKey, role.providers) && walk.every(pool => candidateOf(pool)?.row);
-  const rank = () => rankSpill(walk.map(pool => {
-    const rung = candidateOf(pool, excluded);
-    return {
-      pool, ...rung, margin: opts.margins?.[pool],
-      quota: { softOverQuota: softMap.has(pool) },
-      exclude: (capped.includes(pool) && "capped") || (excluded.length > 0 && !rung && "review-coverage"),
+  const customOrder = !isRegistryOrder(choices.roleKey, role.providers);
+  const useScores = !customOrder && walk.every(pool => candidateOf(pool)?.row);
+  const rank = () => {
+    const candidates = walk.map(pool => {
+      const rung = candidateOf(pool, excluded);
+      return {
+        pool, ...rung, margin: opts.margins?.[pool],
+        quota: { softOverQuota: softMap.has(pool) },
+        exclude: (capped.includes(pool) && "capped") || (excluded.length > 0 && !rung && "review-coverage"),
+      };
+    });
+    const { pick, exclusions } = rankSpill(candidates, { role: choices.roleKey, useScores, unknownSet });
+    if (!customOrder || !pick) return pick;
+
+    // Match the saved-chain server walk: preserve its order within the winning quota bucket.
+    const bucket = (candidate: (typeof candidates)[number]) => {
+      const known = Number.isFinite(candidate.margin);
+      return `${!!candidate.late && !known}/${candidate.quota.softOverQuota}/${known}/${unknownSet.has(candidate.pool)}`;
     };
-  }), { role: choices.roleKey, useScores, unknownSet }).pick;
+    const winningBucket = bucket(pick);
+    return candidates.find(candidate => !exclusions[candidate.pool] && bucket(candidate) === winningBucket) ?? pick;
+  };
   let candidate = rank();
   const firstCandidate = candidate;
   while (candidate && lacksReviewer(candidate.pool, candidate.model ?? "")) {
@@ -312,7 +327,7 @@ function landingPickAt(role: RoleLike, ladder: LadderLike | undefined, stakes: s
     const spatial = !ov ? (SPATIAL_ROLE_MODELS as Record<string, string>)[choices.roleKey] : undefined;
     const pinned = spatial && pick === modelRows().find((r: { id: string; pool?: string }) => r.id === spatial)?.pool && candidate?.model !== spatial
       && !(isReviewRoleKey(role, choices.roleKey) && reviewModelRequiresTierA(spatial, stakes)) ? spatial : undefined;
-    return { provider: pick, model: pinned ?? candidate.model ?? "", via: excluded.length ? "failover (no eligible reviewer)" : via, allCapped: false, ...(soft ? { detail: `${detail.join("; ")}. Runs on ${providerName(pick)}.` } : {}) };
+    return { provider: pick, model: pinned ?? candidate.model ?? "", via: excluded.length ? "review-coverage" : via, allCapped: false, ...(soft ? { detail: `${detail.join("; ")}. Runs on ${providerName(pick)}.` } : {}) };
   }
 
   // Keep the diagnostic provider for the all-capped badge. Admission refuses this route.

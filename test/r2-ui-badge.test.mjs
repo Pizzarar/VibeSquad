@@ -56,10 +56,11 @@ test("landingPick: a CAPPED override provider hops along the role's walk like ro
   const m = landingPick(role, ladder, "normal", { capped: ["antigravity-cli"], override: { provider: "antigravity-cli" } });
   assert.deepEqual([m.provider, m.via], ["claude", "failover (Gemini capped → Claude)"]);
 });
-test("landingPick: mechanical walks A2's cheap order (Gemini Flash first, Claude Haiku next) like the hook", () => {
-  assert.deepEqual(landingPick(role, ladder, "mechanical", { capped: [] }), { provider: "antigravity-cli", model: "g-cheap", via: "ladder", allCapped: false });
-  assert.deepEqual(landingPick(role, ladder, "mechanical", { capped: ["antigravity-cli"] }), { provider: "claude", model: "claude-haiku-5-5", via: "failover (Gemini capped → Claude)", allCapped: false });
-  const all = landingPick(role, ladder, "mechanical", { capped: ["claude", "antigravity-cli"] });
+test("landingPick: the registry chain walks A2's cheap order (Gemini Flash first, Claude Haiku next)", () => {
+  const registryRole = ROLE_TABLE.implement;
+  assert.deepEqual(landingPick(registryRole, ladder, "mechanical", { capped: [] }), { provider: "antigravity-cli", model: "g-cheap", via: "ladder", allCapped: false });
+  assert.deepEqual(landingPick(registryRole, ladder, "mechanical", { capped: ["antigravity-cli"] }), { provider: "claude", model: "claude-haiku-5-5", via: "failover (Gemini capped → Claude)", allCapped: false });
+  const all = landingPick(registryRole, ladder, "mechanical", { capped: ["claude", "antigravity-cli"] });
   assert.deepEqual([all.provider, all.via, all.allCapped], ["antigravity-cli", "all capped (Gemini capped, Claude capped)", true]);
 });
 test("landingPick: all capped stays on the first provider (or the override's) and flags allCapped", () => {
