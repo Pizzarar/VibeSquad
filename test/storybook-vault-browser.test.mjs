@@ -439,7 +439,49 @@ test("StorybookVault look fixes 1-7 & L2-L4: sticky Apply, preserved state, word
   assert.deepEqual(errors, [], `Browser errors: ${errors.join("\n")}`);
 });
 
+test("Storybook guide waits for a slow vault lookup before deciding to open", { skip }, async (t) => {
+  await withBrowserSession(
+    { signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ baseUrl, openPage }) => {
+      for (const configured of [true, false]) {
+        const stateRef = { current: configured ? EMPTY_PAYLOAD : { configured: false } };
+        const { promise: vaultReply, resolve: releaseVault } = Promise.withResolvers();
+        const { page } = await openPage({
+          url: `${baseUrl}/?sb=harbor`,
+          contextOptions: { viewport: { width: configured ? 1920 : 320, height: configured ? 1080 : 740 }, reducedMotion: "reduce" },
+          initScript: makeInitScript(),
+          routeHandlers: [
+            ...makeRouteHandlers(stateRef),
+            ["**/api/storybook/harbor/vault", async (route) => {
+              await vaultReply;
+              await route.fallback();
+            }],
+          ],
+          defaultTimeout: 10_000,
+        });
+        const guide = page.getByTestId("sb-guide-back");
+        try {
+          await page.getByTestId("sb-guide-btn").waitFor({ state: "visible" });
+          // Give the snapshot render and its effects time to paint while the vault route is held.
+          await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          assert.equal(await guide.count(), 0, "guide opened while vault lookup was pending");
+        } finally {
+          releaseVault();
+        }
+        if (configured) {
+          await page.getByTestId("sb-vault-view").waitFor({ state: "visible" });
+          assert.equal(await guide.count(), 0);
+        } else {
+          await guide.waitFor({ state: "visible" });
+        }
+      }
+    },
+  );
+});
+
 test("StorybookVault 409 stale-apply flow: sends hashes, refreshes, unticks and marks changed items, drops stale picks, keeps new ticked", { skip }, async (t) => {
+  const shots = fs.mkdtempSync(path.join(os.tmpdir(), "sb-vault-409-"));
+  t.after(() => fs.rmSync(shots, { recursive: true, force: true }));
   const errors = [];
   let applyBody = null;
   const stateRef = {
@@ -492,17 +534,22 @@ test("StorybookVault 409 stale-apply flow: sends hashes, refreshes, unticks and 
 
       await page.getByTestId("sb-vault-view").waitFor({ state: "visible" });
       await page.getByTestId("sb-vault-conflict-bram_1").locator("input[type=radio]").first().check();
-      await page.getByTestId("sb-vault-apply").click();
+      const [response] = await Promise.all([
+        page.waitForResponse((r) => r.url().endsWith("/vault/apply") && r.request().method() === "POST"),
+        page.getByTestId("sb-vault-apply").click(),
+      ]);
+      assert.equal(response.status(), 409);
 
       // Plain-words banner explaining nothing was applied
       await page.getByTestId("sb-vault-message").waitFor({ state: "visible" });
       assert.match(await page.getByTestId("sb-vault-message").innerText(), /changed while you were looking/i);
 
-      // Client sent beforeHash + afterHash for ready items and hash + baseHash for duplicate pick
+      // Client sent before/after hashes for ready items and option/base/live hashes for the duplicate pick.
       assert.ok(applyBody?.expected?.bram_1?.beforeHash, "expected beforeHash sent for bram_1");
       assert.ok(applyBody?.expected?.bram_1?.afterHash, "expected afterHash sent for bram_1");
       assert.ok(applyBody?.picks?.bram_1?.hash, "expected option hash sent for duplicate pick");
       assert.ok(applyBody?.picks?.bram_1?.baseHash, "expected baseHash sent for duplicate pick");
+      assert.equal(applyBody?.picks?.bram_1?.liveHash, h(CONFLICT_PAYLOAD.conflicts[0].liveText));
 
       // After refresh: bram_1 is unticked and marked "changed since you looked"
       await page.getByTestId("sb-vault-changed-bram_1").waitFor({ state: "visible" });
@@ -520,6 +567,7 @@ test("StorybookVault 409 stale-apply flow: sends hashes, refreshes, unticks and 
       // Duplicate pick on bram_1 was dropped because its option text changed
       assert.equal(await page.getByTestId("sb-vault-conflict-bram_1").locator("input[type=radio]:checked").count(), 0);
       assert.match(await page.getByTestId("sb-vault-conflict-changed-bram_1").innerText(), /changed since you looked/i);
+      await page.screenshot({ path: path.join(shots, "vault-stale-apply-1920x1080.png") });
     },
   );
   assert.deepEqual(errors, [], `Browser errors: ${errors.join("\n")}`);

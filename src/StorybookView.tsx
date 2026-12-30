@@ -2383,10 +2383,12 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   // Vault landing state: when a project has an Obsidian vault configured, land on StorybookVault first
   // and keep the existing views one click behind "Checks & browse".
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const [vaultCheckedFor, setVaultCheckedFor] = useState<string | null>(null);
   const [showBrowse, setShowBrowse] = useState(false);
   const [vaultUi, setVaultUi] = useState<VaultUiState>(() => createDefaultVaultUiState());
   useEffect(() => {
     setVaultStatus(null);
+    setVaultCheckedFor(null);
     setShowBrowse(false);
     setVaultUi(createDefaultVaultUiState());
     if (initial) return;
@@ -2402,7 +2404,10 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         }
       })
       .catch(() => { /* ignore network errors or timeout; vault check is non-blocking */ })
-      .finally(() => { window.clearTimeout(timer); });
+      .finally(() => {
+        window.clearTimeout(timer);
+        if (!cancelled) setVaultCheckedFor(projectId);
+      });
     return () => { cancelled = true; window.clearTimeout(timer); ctrl.abort(); };
   }, [projectId, initial]);
   const vaultConfigured = Boolean(vaultStatus?.configured);
@@ -3033,10 +3038,10 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     if (vaultConfigured) setGuideOpen(false);
   }, [vaultConfigured]);
   useEffect(() => {
-    if (!snap || guideCheckedFor.current === projectId) return;
+    if (!snap || (!initial && vaultCheckedFor !== projectId) || guideCheckedFor.current === projectId) return;
     guideCheckedFor.current = projectId;
     if (!finalMock && !vaultConfigured && shouldAutoOpenGuide(projectId)) setGuideOpen(true);
-  }, [snap, vaultConfigured, projectId, finalMock]);
+  }, [snap, initial, vaultCheckedFor, vaultConfigured, projectId, finalMock]);
   const closeGuide = useCallback(() => {
     setGuideOpen(false);
     setGuideDismissed(projectId);
