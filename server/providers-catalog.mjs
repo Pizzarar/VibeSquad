@@ -2612,6 +2612,8 @@ function unitReviewVerdicts(index, branchShas) {
 }
 
 const FAIL_PRECISION_BASIS = "reviewer-fail-precision";
+// Version the scoring rules independently of the basis label. v1 includes exact Review-range evidence.
+const FAIL_PRECISION_SCORING_VERSION = "reviewer-fail-precision-v1";
 const emptyFailCounts = () => ({ failsConfirmed: 0, failsFalse: 0, failsUnknown: 0 });
 const compatibleTips = (a, b) => a.startsWith(b) || b.startsWith(a);
 const reviewerGitEvidence = new Map(); // [repo, full FAIL tip, full next tip] -> NUL-delimited changed paths
@@ -4864,6 +4866,7 @@ function usageKpisSince(u, sinceAt) {
 let usageReviewInFlight = null; // the in-flight runUsageReview promise, else null
 
 const usageReviewsPath = (home) => join(home || vibesquadHome(), "runner", "usage-reviews.jsonl");
+const USAGE_REVIEW_SCOPE = Symbol("usage review rollup scope");
 
 /** usage-reviews.jsonl -> records, newest last. Missing file / bad lines tolerated. */
 export function readUsageReviews(home) {
@@ -4960,20 +4963,35 @@ function formatRouteChangedLine(rc) {
   return `Routing last changed: ${parts.join(", ")} (window routing findings from latest; do not run git).`;
 }
 
-function reviewerPrecisionText(row) {
-  const precision = row.successBasis === FAIL_PRECISION_BASIS ? row.successRate : "no signal";
-  if (row.failsConfirmed === undefined) return "FAIL precision no signal (counts unavailable)";
-  const n = row.failsConfirmed + row.failsFalse;
-  return `FAIL precision ${precision} (n = ${n}, ${row.failsConfirmed} confirmed, ${row.failsFalse} false). Unknown FAILs = ${row.failsUnknown}`;
+function reviewerPrecisionInput(row) {
+  const { failsConfirmed: confirmed = null, failsFalse: falseCount = null, failsUnknown: unknown = null, successBasis: basis = null } = row;
+  const n = confirmed === null || falseCount === null ? null : confirmed + falseCount;
+  const precision = n > 0 && basis === FAIL_PRECISION_BASIS ? row.successRate ?? null : null;
+  return { basis, precision, confirmed, false: falseCount, unknown, n };
+}
+
+function reviewerPrecisionText({ precision, confirmed, false: falseCount, unknown, n }) {
+  if (n === null) return "FAIL precision no signal (counts unavailable)";
+  return `FAIL precision ${precision ?? "no signal"} (n = ${n}, ${confirmed} confirmed, ${falseCount} false). Unknown FAILs = ${unknown ?? "unavailable"}`;
+}
+
+export function buildUsageReviewPrompt(usage, options) {
+  return buildUsageReviewInput(usage, options).prompt;
 }
 
 /** Compact prompt from the usage payload: totals, limits, loops, spawn storms, by-profile and per-lane review rounds, plus
  * usa-9 context — recent @usa/usage-lane notes, friction signals, mcp-alias counts, recent agent errors, the active
  * profile catalog and runner turn caps — so Opus and Gemini see *why* friction happened. `home` + `sinceMs` scope the
  * log-signal harvest (sinceMs = lastReview.at, so only entries since the prior review are shown). */
-export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, promptPath, runtimeRoot, envRoot, warn } = {}) {
+function buildUsageReviewInput(usage, { home, sinceMs, previousReview, promptPath, runtimeRoot, envRoot, warn } = {}) {
   const u = usage ?? {};
   const totals = u.totals ?? {};
+  const { since = null, until = null } = u[USAGE_REVIEW_SCOPE] ?? {};
+  const reviewerInputs = {
+    scoringVersion: FAIL_PRECISION_SCORING_VERSION,
+    scope: { squad: u.squad ?? null, since, until },
+    rows: [],
+  };
   const out = [];
   out.push(`Usage snapshot: ${totals.turns ?? 0} turns, $${round2(totals.costUsd ?? 0)} cost, ${totals.inputTokens ?? 0} in / ${totals.outputTokens ?? 0} out tokens.`);
   const limits = u.limits ?? [];
@@ -4995,9 +5013,17 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
   out.push("Never rank reviewers on FAIL precision alone. Writers may edit cited files even when a finding was unwarranted. Report FAIL precision (confirmed / n) with n = confirmed + false. Report unknown FAILs separately. PASS share and legacy PASS-line rates are informational only.");
   out.push("By provider/profile/role (runs | turns | costUsd | successRate (basis) | costPerMergedUnit | avgReviewRounds | fixAfterMergeRate):");
   for (const g of bp.slice(0, 30)) {
-    const success = g.jobKind === "reviewer" || g.successBasis === "reviewer-pass-lines" || g.successBasis === FAIL_PRECISION_BASIS
-      ? reviewerPrecisionText(g)
-      : `${g.successRate ?? "-"} (${g.successBasis ?? "no-signal"})`;
+    let success;
+    if (g.jobKind === "reviewer" || g.successBasis === "reviewer-pass-lines" || g.successBasis === FAIL_PRECISION_BASIS) {
+      const row = {
+        provider: g.provider ?? null, model: g.model ?? null, profile: g.profile ?? null,
+        stakes: g.stakes ?? null, role: g.role ?? null, ...reviewerPrecisionInput(g),
+      };
+      reviewerInputs.rows.push(row);
+      success = reviewerPrecisionText(row);
+    } else {
+      success = `${g.successRate ?? "-"} (${g.successBasis ?? "no-signal"})`;
+    }
     out.push(`- ${g.provider} | ${g.profile} | ${g.role} | ${g.runs} | ${g.turns} | ${round2(g.costUsd)} | ${success} | ${g.costPerMergedUnit ?? "-"} | ${g.avgReviewRounds} | ${g.fixAfterMergeRate}`);
   }
   const perLane = u.merged?.perLane ?? [];
@@ -5096,7 +5122,7 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     out.push(`Autonomy scope${u.squad ? ` (${u.squad})` : " (all)"}: touches ${au.ownerTouches.total} (needs-you ${au.ownerTouches.needsYou}, you ${au.ownerTouches.you}, xsquad ${au.ownerTouches.xsquadInput}), streak ${au.unassistedStreak.current}/${au.unassistedStreak.longest}, units/handoff ${au.planAutonomy.unitsPerHandoff ?? "-"}.`);
   }
   out.push(loadUsageReviewPrompt({ promptPath, runtimeRoot, envRoot, warn }));
-  return out.join("\n");
+  return { prompt: out.join("\n"), reviewerInputs };
 }
 
 /** One-shot CLI run, stdout captured, killTree timeout (default 60s; runUsageReview passes runner.usageReview.timeoutMs).
@@ -5396,7 +5422,7 @@ export function runUsageReview({ home, trigger = "manual", usage, promptPath, no
       const { interval, timeoutMs } = loadRunnerSettings(home).usageReview;
       const last = latestUsageReview(home);
       const sinceMs = last ? toMs(last.at) : null;
-      const prompt = buildUsageReviewPrompt(usage, { home, sinceMs, previousReview: last, promptPath });
+      const { prompt, reviewerInputs } = buildUsageReviewInput(usage, { home, sinceMs, previousReview: last, promptPath });
       // idea-319 fix1: retry a provider call once, only on an explicit `timedOut` flag from the killTree timer (never by
       // matching error text), and give the retry half the original budget so the two attempts total <= 1.5x timeoutMs.
       const withTimeoutRetry = (run) => async ({ prompt, timeoutMs }) => {
@@ -5429,6 +5455,7 @@ export function runUsageReview({ home, trigger = "manual", usage, promptPath, no
         kpis: usageKpis(usage),
         kpisSinceLast: usageKpisSince(usage, last?.at),
         window: { since: sinceMs === null ? null : new Date(sinceMs).toISOString(), until: new Date(now()).toISOString() },
+        reviewerInputs,
         ...Object.fromEntries(results),
         sentCardIds,
         ...(inboxError ? { inboxError } : {}),
@@ -6982,6 +7009,7 @@ function* usageRollupSteps({ home, since, until, git, laneCodes, usageReview, sq
   yield;
   const result = {
     squad, squads, autonomy, gitSource,
+    [USAGE_REVIEW_SCOPE]: { since, until },
     ...(meteredSpend && { meteredSpend, [EXPORT_SCOPE]: { since, until, weekStartDay, weekEndDay, weekEnd } }),
     providers,
     planScores,
@@ -7207,7 +7235,7 @@ export function usageToMarkdown(u) {
   const reviewers = (u.byProfile ?? []).filter((row) => row.failsConfirmed !== undefined);
   if (reviewers.length) {
     lines.push("", `## Reviewer FAIL precision — ${scope}`);
-    for (const row of reviewers) lines.push(`- ${markdownHeadingText(row.profile)} (${markdownHeadingText(row.provider)}): ${reviewerPrecisionText(row)}`);
+    for (const row of reviewers) lines.push(`- ${markdownHeadingText(row.profile)} (${markdownHeadingText(row.provider)}): ${reviewerPrecisionText(reviewerPrecisionInput(row))}`);
   }
   if (u.ledgerCoverage?.hasGap) {
     lines.push("", "## Coverage gaps");

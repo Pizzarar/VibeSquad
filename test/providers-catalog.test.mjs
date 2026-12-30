@@ -629,7 +629,7 @@ test('usa-12: lead, Buddy and reviewer without adjudicated FAILs report no signa
   assert.equal(u.byRole.find((r) => r.role === 'lead').successBasis, 'no-signal');
 });
 
-test('idea-4306/4328: reviewer FAIL precision uses the first changed tip and an independent exact-tip PASS', () => {
+test('idea-4306/4328: reviewer FAIL precision uses the first changed tip and an independent exact-tip PASS', async () => {
   const home = tmp();
   const T0 = Date.UTC(2026, 11, 20, 12);
   const sha = (n) => (256 + n).toString(16).padEnd(40, '0');
@@ -706,7 +706,10 @@ test('idea-4306/4328: reviewer FAIL precision uses the first changed tip and an 
   record('no-immediate-pass', 25, 'PASS', 3, { provider: 'claude' });
   record('missing-diff', 18, 'FAIL', 1);
   record('missing-diff', 26, 'PASS', 2, { provider: 'claude' });
-  const u = getUsage({ home, git });
+  const prompts = [];
+  const run = async ({ prompt }) => { prompts.push(prompt); return { ok: true, text: 'review', ms: 1 }; };
+  const day = '2026-12-20';
+  const u = getUsage({ home, git, since: day, until: day, usageReview: { runOpus: run, runGemini: run, now: () => T0 + 60_000 } });
   const p = u.byProfile.find((row) => row.model === 'gpt-6.2-sol');
   assert.deepEqual([p.failsConfirmed, p.failsFalse, p.failsUnknown], [1, 2, 6]);
   assert.deepEqual([p.successRate, p.successBasis, p.passShare], [0.333, 'reviewer-fail-precision', 0.1]);
@@ -717,6 +720,15 @@ test('idea-4306/4328: reviewer FAIL precision uses the first changed tip and an 
   assert.match(prompt, /Never rank reviewers on FAIL precision alone/);
   assert.match(prompt, /Writers may edit cited files even when a finding was unwarranted/);
   assert.match(usageToMarkdown(u), precisionLine);
+  await new Promise((resolve) => setImmediate(resolve));
+  const [saved] = readUsageReviews(home);
+  assert.equal(saved.trigger, 'scheduled');
+  assert.deepEqual(saved.reviewerInputs.scope, { squad: null, since: day, until: day });
+  const row = saved.reviewerInputs.rows.find((r) => r.model === p.model);
+  assert.deepEqual([row.confirmed, row.false, row.unknown, row.n, row.precision], [1, 2, 6, 3, 0.333]);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0], prompts[1]);
+  assert.match(prompts[0], precisionLine);
 });
 
 test('idea-4337: exact Review stamps recover missing ancestry only with independent path evidence', () => {
@@ -1130,6 +1142,50 @@ test('usage review: runUsageReview runs both providers in parallel, survives one
   const lines = fs.readFileSync(path.join(home, 'runner', 'usage-reviews.jsonl'), 'utf8').trim().split('\n');
   assert.equal(lines.length, 1);
   assert.deepEqual(JSON.parse(lines[0]), rec);
+});
+
+test('idea-4392: manual Usage Review saves only the reviewer scores shown to both models', async () => {
+  const home = tmp();
+  const legacyRecord = { at: '2026-12-19T12:00:00.000Z', trigger: 'manual' };
+  const dir = path.join(home, 'runner');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'usage-reviews.jsonl'), JSON.stringify(legacyRecord) + '\n');
+  const reviewer = { provider: 'codex', model: 'gpt-6.2-sol', role: 'worker', jobKind: 'reviewer', costUsd: 1, secret: 'fixture-secret' };
+  const scored = { ...reviewer, profile: 'Sol normal', stakes: 'normal', successBasis: 'reviewer-fail-precision', successRate: 0, failsConfirmed: 0, failsFalse: 2, failsUnknown: 1 };
+  const zero = { ...reviewer, profile: 'Sol invariant', stakes: 'tierA-invariant', successBasis: 'no-signal', successRate: null, failsConfirmed: 0, failsFalse: 0, failsUnknown: 0 };
+  const legacy = { provider: 'claude', profile: 'Legacy review', role: 'worker', costUsd: 1, successBasis: 'reviewer-pass-lines', successRate: 0.9 };
+  const other = { ...reviewer, jobKind: 'implementer', profile: 'Implement', successBasis: 'no-signal' };
+  const omitted = { ...scored, profile: 'Omitted review' };
+  const byProfile = [scored, zero, legacy, ...Array(27).fill(other), omitted];
+  const prompts = [];
+  const runOpus = async ({ prompt }) => {
+    prompts.push(prompt);
+    // The caller's rollup can change after dispatch. The persisted audit must still match this prompt.
+    scored.failsFalse = 20;
+    byProfile.reverse();
+    return { ok: true, text: 'review', ms: 1 };
+  };
+  const runGemini = async ({ prompt }) => { prompts.push(prompt); return { ok: true, text: 'review', ms: 1 }; };
+  await runUsageReview({ home, usage: { squad: 'example', byProfile }, runOpus, runGemini });
+  const [old, saved] = readUsageReviews(home);
+  assert.deepEqual(old, legacyRecord);
+  assert.equal(saved.trigger, 'manual');
+  assert.deepEqual(saved.reviewerInputs, {
+    scoringVersion: 'reviewer-fail-precision-v1',
+    scope: { squad: 'example', since: null, until: null },
+    rows: [
+      { provider: 'codex', model: 'gpt-6.2-sol', profile: 'Sol normal', stakes: 'normal', role: 'worker', basis: 'reviewer-fail-precision', precision: 0, confirmed: 0, false: 2, unknown: 1, n: 2 },
+      { provider: 'codex', model: 'gpt-6.2-sol', profile: 'Sol invariant', stakes: 'tierA-invariant', role: 'worker', basis: 'no-signal', precision: null, confirmed: 0, false: 0, unknown: 0, n: 0 },
+      { provider: 'claude', model: null, profile: 'Legacy review', stakes: null, role: 'worker', basis: 'reviewer-pass-lines', precision: null, confirmed: null, false: null, unknown: null, n: null },
+    ],
+  });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0], prompts[1]);
+  assert.match(prompts[0], /Sol normal .*FAIL precision 0 \(n = 2, 0 confirmed, 2 false\)\. Unknown FAILs = 1/);
+  assert.match(prompts[0], /Sol invariant .*FAIL precision no signal \(n = 0, 0 confirmed, 0 false\)\. Unknown FAILs = 0/);
+  assert.match(prompts[0], /Legacy review .*FAIL precision no signal \(counts unavailable\)/);
+  assert.doesNotMatch(prompts[0], /Omitted review/);
+  assert.doesNotMatch(JSON.stringify(saved), /fixture-secret|Never rank reviewers/);
 });
 
 test('usage review: a second call while one runs returns the in-flight promise (no second spawn)', async () => {
