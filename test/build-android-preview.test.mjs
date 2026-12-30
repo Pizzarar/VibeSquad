@@ -197,12 +197,12 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
     };
     return { calls, exec };
   };
-  test("writes only under --out, never dist-desktop, never touches release dirs; both = two APKs", () => {
+  test("writes only under --out, never dist-desktop, never touches release dirs; both = two APKs", async () => {
     const r = fakeRoot("fd2");
     put(join(apkRootOf(r), "universal", "release", "keep.apk"), "release");
     const { calls, exec } = stub(r);
     const out = join(OUT, "bb");
-    const res = buildAndroidApk({ rootDir: r, exec, preview: true, target: "both", outDir: out, scratchRoot, env: {}, home: "/home/faketestuser", platform: "linux" });
+    const res = await buildAndroidApk({ rootDir: r, exec, preview: true, target: "both", outDir: out, scratchRoot, env: {}, home: "/home/faketestuser", platform: "linux" });
     assert.deepEqual(res.apkPaths, [join(out, "VibeSquad-preview-x86_64.apk"), join(out, "VibeSquad-preview-aarch64.apk")]);
     assert.equal(readSoPayload(res.apkPaths[0]), "apk-x86_64");
     assert.equal(readSoPayload(res.apkPaths[1]), "apk-aarch64"); // no stale pick from the first ABI
@@ -210,10 +210,10 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
     assert.equal(existsSync(join(r, "dist-desktop")), false);
     assert.equal(calls.filter(([, a]) => a.includes("--debug")).length, 2);
   });
-  test("non-Windows tauri failure propagates; Windows with built .so runs the debug gradle task", () => {
+  test("non-Windows tauri failure propagates; Windows with built .so runs the debug gradle task", async () => {
     const r = fakeRoot("fd3");
     const out = join(OUT, "cc");
-    assert.throws(() => buildAndroidApk({ rootDir: r, exec: stub(r, { failTauri: true }).exec, preview: true, target: "x86_64", outDir: out, scratchRoot, env: {}, platform: "linux" }), /symlink/);
+    await assert.rejects(() => buildAndroidApk({ rootDir: r, exec: stub(r, { failTauri: true }).exec, preview: true, target: "x86_64", outDir: out, scratchRoot, env: {}, platform: "linux" }), /symlink/);
     const fb = previewFallback("x86_64", r);
     put(fb.builtSo, "so");
     const calls = [];
@@ -222,13 +222,13 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
       if (args.includes("--target")) throw new Error("symlink");
       if (cmd === "cmd.exe") put(join(apkRootOf(r), "universal", "debug", "app-universal-debug.apk"), makePreviewApk("x86_64", "gradle"));
     };
-    const res = buildAndroidApk({ rootDir: r, exec, preview: true, target: "x86_64", outDir: out, scratchRoot, env: {}, home: "C:\\Users\\faketestuser", platform: "win32" });
+    const res = await buildAndroidApk({ rootDir: r, exec, preview: true, target: "x86_64", outDir: out, scratchRoot, env: {}, home: "C:\\Users\\faketestuser", platform: "win32" });
     assert.equal(readFileSync(join(fb.jniDir, "libvibesquad_desktop_lib.so"), "utf8"), "so");
     assert.ok(calls.some(([c, a]) => c === "cmd.exe" && a[3].includes("assembleX86_64Debug")));
     assert.equal(readSoPayload(res.apkPaths[0]), "gradle");
     assert.equal(existsSync(join(r, "dist-desktop")), false);
   });
-  test("Windows preview symlink fallback finds debug .so in CARGO_TARGET_DIR (idea-3755)", () => {
+  test("Windows preview symlink fallback finds debug .so in CARGO_TARGET_DIR (idea-3755)", async () => {
     const r = fakeRoot("fd3-cargo-target");
     const customTarget = join(work, "preview-cargo-target");
     const out = join(OUT, "cc-cargo-target");
@@ -240,7 +240,7 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
       if (cmd === "cmd.exe") put(join(apkRootOf(r), "universal", "debug", "app-universal-debug.apk"), makePreviewApk("x86_64", "gradle-cache"));
     };
     const fb = previewFallback("x86_64", r);
-    const res = buildAndroidApk({
+    const res = await buildAndroidApk({
       rootDir: r,
       exec,
       preview: true,
@@ -255,7 +255,7 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
     assert.ok(calls.some(([c, a]) => c === "cmd.exe" && a[3].includes("assembleX86_64Debug")));
     assert.equal(readSoPayload(res.apkPaths[0]), "gradle-cache");
   });
-  test("per-ABI stub dirs: the stale debug dir of every flavor is deleted before each ABI; release dirs survive", () => {
+  test("per-ABI stub dirs: the stale debug dir of every flavor is deleted before each ABI; release dirs survive", async () => {
     const r = fakeRoot("fd5");
     const flavorOf = { x86_64: "x86_64", aarch64: "arm64" };
     put(join(apkRootOf(r), "universal", "release", "keep.apk"), "release");
@@ -273,7 +273,7 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
       put(join(apkRootOf(r), flavorOf[abi], "debug", `app-${abi}-debug.apk`), makePreviewApk(abi, `apk-${abi}`));
     };
     const out = join(OUT, "dd");
-    const res = buildAndroidApk({ rootDir: r, exec, preview: true, target: "both", outDir: out, scratchRoot, env: {}, home: "/home/faketestuser", platform: "linux" });
+    const res = await buildAndroidApk({ rootDir: r, exec, preview: true, target: "both", outDir: out, scratchRoot, env: {}, home: "/home/faketestuser", platform: "linux" });
     assert.deepEqual(seenBefore, [["x86_64", []], ["aarch64", []]]); // nothing debug left standing when each ABI starts, the second ABI sees no x86_64 leftovers
     assert.equal(readSoPayload(res.apkPaths[0]), "apk-x86_64");
     assert.equal(readSoPayload(res.apkPaths[1]), "apk-aarch64");
@@ -281,7 +281,7 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
     assert.equal(readFileSync(join(apkRootOf(r), "universal", "release", "keep.apk"), "utf8"), "release");
     assert.equal(readFileSync(join(apkRootOf(r), "x86_64", "release", "keep2.apk"), "utf8"), "release2");
   });
-  test("preview fails closed on a host-path leak in the debug APK or its debug .so and never copies to --out (M1)", () => {
+  test("preview fails closed on a host-path leak in the debug APK or its debug .so and never copies to --out (M1)", async () => {
     const leak = "/home/faketestuser/.cargo/registry/src/foo/lib.rs\0";
     const r1 = fakeRoot("fd-leak-apk");
     const out1 = join(OUT, "leak-apk");
@@ -290,7 +290,7 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
         put(join(apkRootOf(r1), "universal", "debug", "app-universal-debug.apk"), makePreviewApk("aarch64", leak.repeat(4)));
       }
     };
-    assert.throws(
+    await assert.rejects(
       () => buildAndroidApk({ rootDir: r1, exec: exec1, preview: true, target: "aarch64", outDir: out1, scratchRoot, env: {}, home: "/home/faketestuser", platform: "linux" }),
       (err) => {
         assert.match(err.message, /hits by prefix:.*"home":4.*"cargo":4/);
@@ -309,19 +309,19 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
         put(join(apkRootOf(r2), "universal", "debug", "app-universal-debug.apk"), makePreviewApk("aarch64", "/cargo/clean.rs"));
       }
     };
-    assert.throws(
+    await assert.rejects(
       () => buildAndroidApk({ rootDir: r2, exec: exec2, preview: true, target: "aarch64", outDir: out2, scratchRoot, env: {}, home: "/home/faketestuser", platform: "linux" }),
       /hits by prefix:.*"home":1.*"cargo":1/,
     );
     assert.equal(existsSync(join(out2, "VibeSquad-preview-aarch64.apk")), false);
   });
-  test("out dir that escapes via symlink is refused before any write", () => {
+  test("out dir that escapes via symlink is refused before any write", async () => {
     const r = fakeRoot("fd4");
     const outside = join(work, "outside2");
     mkdirSync(outside, { recursive: true });
     symlinkSync(outside, join(scratchRoot, "proj", "unit", "lnk2"));
     const { exec } = stub(r);
-    assert.throws(() => buildAndroidApk({ rootDir: r, exec, preview: true, outDir: join(scratchRoot, "proj", "unit", "lnk2", "o"), scratchRoot, env: {} }), /must be inside/);
+    await assert.rejects(() => buildAndroidApk({ rootDir: r, exec, preview: true, outDir: join(scratchRoot, "proj", "unit", "lnk2", "o"), scratchRoot, env: {} }), /must be inside/);
   });
 });
 

@@ -285,25 +285,25 @@ describe("wiring (source inspection)", () => {
     writeFileSync(join(root, "dist-desktop", "android-build.json"), "{}");
     return { root, sdk, bytes };
   }
-  const quiet = (fn) => {
+  const quiet = async (fn) => {
     const origLog = console.log;
     console.log = () => {};
-    try { return fn(); } finally { console.log = origLog; }
+    try { return await fn(); } finally { console.log = origLog; }
   };
   const SIGNER = "certificate SHA-256 digest: " + "ab".repeat(32);
 
-  test("buildAndroidApk: --debug/--sideload conflict with --unsigned; --unsigned stages raw and drops android-build.json", () => {
-    assert.throws(() => buildAndroidApk({ debug: true, unsigned: true }), /cannot be combined/);
-    assert.throws(() => buildAndroidApk({ sideload: true, unsigned: true }), /cannot be combined/);
+  test("buildAndroidApk: --debug/--sideload conflict with --unsigned; --unsigned stages raw and drops android-build.json", async () => {
+    await assert.rejects(() => buildAndroidApk({ debug: true, unsigned: true }), /cannot be combined/);
+    await assert.rejects(() => buildAndroidApk({ sideload: true, unsigned: true }), /cannot be combined/);
     const { root, sdk, bytes } = stageApkRoot("app-universal-test.apk");
     const calls = [];
-    quiet(() => buildAndroidApk({ rootDir: root, env: { ...process.env, ANDROID_HOME: sdk }, exec: (cmd, args) => { calls.push([cmd, ...args]); }, unsigned: true }));
+    await quiet(() => buildAndroidApk({ rootDir: root, env: { ...process.env, ANDROID_HOME: sdk }, exec: (cmd, args) => { calls.push([cmd, ...args]); }, unsigned: true }));
     assert.deepEqual(readFileSync(join(root, "dist-desktop", "VibeSquad.apk")), bytes);
     assert.equal(existsSync(join(root, "dist-desktop", "android-build.json")), false);
     assert.equal(calls.some((c) => c.includes("sign") || c.includes("verify")), false);
   });
 
-  test("buildAndroidApk: --debug/--sideload builds the release variant (no --debug) and signs with the Android debug keystore via apksigner", () => {
+  test("buildAndroidApk: --debug/--sideload builds the release variant (no --debug) and signs with the Android debug keystore via apksigner", async () => {
     for (const flag of ["debug", "sideload"]) {
       const { root, sdk } = stageApkRoot("app-universal-release-unsigned.apk");
       const home = mkdtempSync(join(tmpdir(), "vs-home-"));
@@ -315,7 +315,7 @@ describe("wiring (source inspection)", () => {
         if (args.includes("verify")) return SIGNER;
         if (args.includes("sign")) writeFileSync(args[args.indexOf("--out") + 1], "signed");
       };
-      const out = quiet(() => buildAndroidApk({ rootDir: root, env: { ...process.env, ANDROID_HOME: sdk }, exec, [flag]: true, debugKeystorePath: join(home, ".android", "debug.keystore") }));
+      const out = await quiet(() => buildAndroidApk({ rootDir: root, env: { ...process.env, ANDROID_HOME: sdk }, exec, [flag]: true, debugKeystorePath: join(home, ".android", "debug.keystore") }));
       assert.equal(out.certSha256, "ab".repeat(32));
       const tauri = calls.find((c) => c.includes("android") && c.includes("build"));
       assert.ok(tauri && !tauri.includes("--debug"), "sideload must build the compact release variant");
@@ -633,7 +633,7 @@ describe("APK sha256 sidecar / runtime sync (B2, B11)", () => {
     return Buffer.concat([...locals, cdBuf, eocd]);
   }
 
-  test("buildAndroidApk stages the sidecar and removes a stale one when staging fails", () => {
+  test("buildAndroidApk stages the sidecar and removes a stale one when staging fails", async () => {
     const sidecarCase = (name) => {
       const root = mkdtempSync(join(tmpdir(), "vs-apk-"));
       const sdk = join(root, "sdk");
@@ -655,10 +655,10 @@ describe("APK sha256 sidecar / runtime sync (B2, B11)", () => {
     console.log = () => {};
     try {
       const ok = sidecarCase("app-universal-test.apk");
-      buildAndroidApk({ rootDir: ok.root, env: { ...process.env, ANDROID_HOME: ok.sdk }, exec: () => {}, unsigned: true });
+      await buildAndroidApk({ rootDir: ok.root, env: { ...process.env, ANDROID_HOME: ok.sdk }, exec: () => {}, unsigned: true });
       assert.equal(readFileSync(join(ok.root, "dist-desktop", "VibeSquad.apk.sha256"), "utf8").trim(), createHash("sha256").update(ok.bytes).digest("hex"));
       const bad = sidecarCase(null);
-      assert.throws(() => buildAndroidApk({ rootDir: bad.root, env: { ...process.env, ANDROID_HOME: bad.sdk }, exec: () => {}, unsigned: true }));
+      await assert.rejects(() => buildAndroidApk({ rootDir: bad.root, env: { ...process.env, ANDROID_HOME: bad.sdk }, exec: () => {}, unsigned: true }));
     } finally {
       console.log = log;
     }
@@ -711,7 +711,7 @@ describe("APK sha256 sidecar / runtime sync (B2, B11)", () => {
     }
   });
 
-  test("buildAndroidApk: a failed cert verify leaves no staged apk or sidecar", () => {
+  test("buildAndroidApk: a failed cert verify leaves no staged apk or sidecar", async () => {
     const root = mkdtempSync(join(tmpdir(), "vs-apk-"));
     const sdk = join(root, "sdk");
     mkdirSync(join(sdk, "build-tools", "1.0.0"), { recursive: true });
@@ -724,7 +724,7 @@ describe("APK sha256 sidecar / runtime sync (B2, B11)", () => {
     const log = console.log;
     console.log = () => {};
     try {
-      assert.throws(() => buildAndroidApk({ rootDir: root, env: { ...process.env, ANDROID_HOME: sdk }, exec: () => { throw new Error("verify failed"); } }), /verify failed/);
+      await assert.rejects(() => buildAndroidApk({ rootDir: root, env: { ...process.env, ANDROID_HOME: sdk }, exec: () => { throw new Error("verify failed"); } }), /verify failed/);
     } finally {
       console.log = log;
     }
