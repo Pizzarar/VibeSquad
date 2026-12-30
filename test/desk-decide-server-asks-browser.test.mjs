@@ -219,10 +219,10 @@ test("idea-4469 D3: Decide renders the server's slot lineage and all remaining o
   const state = makeState();
   state.chatAsks = [];
   const postedAt = Date.UTC(2026, 11, 30, 18);
-  const pushes = [8, 15, 22, 25].map((tips, count, lineage) => ({
+  const pushes = [8, 15, 22, 25].map((tips, index, lineage) => ({
     ...state.decisions[0], id: `push-${tips}`, ask: `Push ${tips} tips?`, lean: "Push", alts: [],
-    sourceRef: undefined, slot: "push-ask", ts: postedAt + count * 60_000,
-    slotUpdate: count ? { previousText: `Push ${lineage[count - 1]} tips?`, count } : undefined,
+    sourceRef: undefined, slot: "push-ask", ts: postedAt + index * 60_000,
+    slotUpdate: index ? { previousText: `Push ${lineage[index - 1]} tips?`, count: index + 1 } : undefined,
   }));
   // Each authoritative response omits the superseded cards in the successful chain.
   state.decisions = [pushes[0]];
@@ -239,13 +239,13 @@ test("idea-4469 D3: Decide renders the server's slot lineage and all remaining o
     const refresh = desk.getByTestId("boring-decision-refresh");
     await cardFor(pushes[0]).waitFor({ timeout: 10_000 });
     assert.equal(await cardFor(pushes[0]).getByTestId("decision-slot-update").count(), 0);
-    for (const item of pushes.slice(1)) {
+    for (const [index, item] of pushes.slice(1).entries()) {
       state.decisions = [item];
       await refresh.click();
       const card = cardFor(item);
       await card.waitFor();
       const update = card.getByTestId("decision-slot-update");
-      assert.match(await update.innerText({ timeout: 2500 }), new RegExp(`updated ${item.slotUpdate.count}×`));
+      assert.match(await update.textContent({ timeout: 2500 }), new RegExp(`updated ${index + 1}×`));
       assert.equal(await askCards.count(), 1);
       assert.equal(parseFirstInt(await desk.getByTestId("one-decide-count").innerText()), 1);
       assert.equal(parseFirstInt(await page.getByTestId("shell-v2-decide-open").innerText()), 1);

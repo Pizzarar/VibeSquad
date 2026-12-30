@@ -114,6 +114,7 @@ export type DecisionItem = {
   asker?: { id: string; title: string; live: boolean };
   ask: string;
   slot?: string;
+  /** The count includes the current card and its successfully superseded lineage. */
   slotUpdate?: { previousText: string; count: number };
   decides?: string;
   lean?: string;
@@ -3103,7 +3104,7 @@ export function AskText({ text }: { text: string | null | undefined }) {
 /** The feed has already resolved the authorized replacement lineage for this card. */
 function DecisionSlotUpdate({ item }: { item: Pick<DecisionItem, "slotUpdate" | "ts"> }) {
   const update = item.slotUpdate;
-  if (!update || typeof update.previousText !== "string" || !Number.isSafeInteger(update.count) || update.count < 1) return null;
+  if (!update || typeof update.previousText !== "string" || !Number.isSafeInteger(update.count) || update.count < 2) return null;
   const previousText = update.previousText.trim();
   if (!previousText) return null;
   const clock = item.ts > 0 ? etClock(item.ts) : "";
@@ -3111,7 +3112,7 @@ function DecisionSlotUpdate({ item }: { item: Pick<DecisionItem, "slotUpdate" | 
     <div className="boring-decision-slot-update" data-testid="decision-slot-update">
       <span className="boring-decision-slot-previous" title={previousText}>Was: {previousText}</span>
       <span className="boring-decision-slot-detail">
-        {` · updated ${update.count}×`}
+        {` · updated ${update.count - 1}×`}
         {clock && <> · <time dateTime={new Date(item.ts).toISOString()} title={etDateTime(item.ts)}>{clock}</time></>}
       </span>
     </div>
