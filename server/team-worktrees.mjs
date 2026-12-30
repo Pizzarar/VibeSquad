@@ -138,7 +138,8 @@ export function selectWin32BackstopTargets({
 
 /**
  * Run git. Options (R1 retention): `env` extra environment (e.g. GIT_INDEX_FILE), `input` stdin, `buffer` returns the raw
- * stdout Buffer (untrimmed, for blob bytes). `timeoutMs` lowers the default timeout (idea-1059: the sweep's per-step budget).
+ * stdout Buffer (untrimmed, for blob bytes). `timeoutMs` lowers the default timeout. `hardTimeout` is for read-only
+ * calls that can be sent SIGKILL immediately on POSIX.
  */
 export function defaultGit(
   args,
@@ -149,6 +150,7 @@ export function defaultGit(
     input,
     buffer = false,
     timeoutMs,
+    hardTimeout = false,
     platform = process.platform,
     exec = execFileSync,
     kill = killTrees,
@@ -232,7 +234,10 @@ export function defaultGit(
   // there too: a child ignoring SIGTERM could hold execFileSync in a blocked stdin write indefinitely (idea-4417).
   let out;
   try {
-    out = exec("git", args, { ...opts, detached: true, timeout, killSignal: "SIGKILL" });
+    out = exec("git", args, {
+      ...opts, detached: true, timeout,
+      ...(hardTimeout || args[0] === "patch-id" ? { killSignal: "SIGKILL" } : {}),
+    });
   } catch (e) {
     if (Number.isInteger(e?.pid) && (e.code === "ETIMEDOUT" || e.code === "ENOBUFS" || e.signal)) {
       kill([e.pid], { sync: true, platform });
@@ -3121,7 +3126,7 @@ export function stepGit(git, step, clock = Date.now) {
   if (!Number.isFinite(step.deadline)) return (args, cwd, opts) => git(args, cwd, withEnv(opts));
   return (args, cwd, opts) => {
     const left = step.deadline - clock();
-    if (left <= 0) {
+    if (step.timedOut || left <= 0) {
       step.timedOut = true;
       throw Object.assign(new Error("Git deadline exceeded"), { code: "ETIMEDOUT" });
     }

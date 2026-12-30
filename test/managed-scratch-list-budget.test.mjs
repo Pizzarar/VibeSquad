@@ -74,6 +74,46 @@ test("remote scratch list keeps partial remote rows and labels unchecked records
   ]);
 });
 
+test("squash ancestry stops at a timed-out base patch-id and keeps subsequent rows unknown", (t) => {
+  const opts = fixture(t);
+  for (const unit of ["a-squash", "b-next"]) createLocalScratch({ ...opts, unit, branch: unit });
+  let now = 100;
+  const commands = [];
+  const head = "a".repeat(40);
+  const base = "1".repeat(40);
+  const missing = Object.assign(new Error("missing"), { status: 1 });
+  const git = (args, _cwd, options) => {
+    commands.push(args[0]);
+    now += 5;
+    if (args.at(-1) === "refs/heads/master^{commit}") return base;
+    if (args.at(-1) === "refs/heads/a-squash^{commit}") return head;
+    if (args.at(-1) === `${head}^{tree}`) return "tree";
+    if (args[0] === "worktree" || args[0] === "config") return "";
+    if (args[0] === "merge-base") {
+      if (args[1] === "--is-ancestor") throw missing;
+      return base;
+    }
+    if (args[0] === "cherry") return `+ ${head}`;
+    if (args[0] === "diff") return Buffer.from("branch diff\n");
+    if (args[0] === "log") return options.buffer ? Buffer.from("base log\n") : "";
+    if (args[0] === "patch-id") {
+      if (options.input.toString() === "branch diff\n") return "id 0";
+      assert.equal(options.input.toString(), "base log\n");
+      assert.equal(options.hardTimeout, true);
+      assert.equal(options.timeoutMs, 200 - (now - 5));
+      throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+    }
+    throw missing;
+  };
+  const rows = listLocalScratch({ ...opts, git, clock: () => now, deadline: 200 });
+  assert.deepEqual(commands.slice(-3), ["patch-id", "log", "patch-id"]);
+  assert.equal(commands.filter(cmd => cmd === "patch-id").length, 2);
+  assert.deepEqual(rows.map(r => [r.unit, r.merged, r.mergedNote]), [
+    ["a-squash", null, "list-timeout"],
+    ["b-next", null, "list-timeout"],
+  ]);
+});
+
 test("a patch-id child that ignores SIGTERM cannot block on unread stdin", { skip: process.platform === "win32" }, () => {
   let killSignal;
   assert.throws(() => defaultGit(["patch-id", "--stable"], process.cwd(), {

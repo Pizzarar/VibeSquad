@@ -1703,12 +1703,12 @@ export async function sweepRemoteScratchPhase({
 
 // ── list ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-export const SCRATCH_LIST_BUDGET_MS = 30_000;
+const SCRATCH_LIST_BUDGET_MS = 30_000;
 
 function scratchListBudget(git, clock, deadline) {
   const step = { deadline, timedOut: false };
   const boundedGit = stepGit(
-    (args, cwd, opts) => git(args, cwd, { ...opts, env: { ...opts.env, GIT_NO_LAZY_FETCH: "1" } }),
+    (args, cwd, opts) => git(args, cwd, { ...opts, hardTimeout: true, env: { ...opts.env, GIT_NO_LAZY_FETCH: "1" } }),
     step,
     clock,
   );
@@ -1752,11 +1752,15 @@ export function listLocalScratch({
     if (rec.host !== LOCAL_HOST) continue;
     const row = { host: LOCAL_HOST, project: rec.project, unit: rec.unit, branch: rec.branch ?? null, registered: !rec.error, path: join(rootR, rec.project, rec.unit) };
     seen.add(`${rec.project}/${rec.unit}`);
-    try {
-      row.path = assertManagedScratchPath(row.path, rootR).real;
-      Object.assign(row, size(row.path));
-    } catch (e) {
-      row.state = e?.code === "ENOENT" ? "missing" : "escape";
+    if (budget.expired) {
+      row.capped = true;
+    } else {
+      try {
+        row.path = assertManagedScratchPath(row.path, rootR).real;
+        Object.assign(row, size(row.path));
+      } catch (e) {
+        row.state = e?.code === "ENOENT" ? "missing" : "escape";
+      }
     }
     if (rec.error) row.state = "record-unreadable";
     else if (merged && isReviewScratch(rec.unit)) {
@@ -1823,9 +1827,9 @@ export async function listRemoteScratch({
 } = {}) {
   const h = hostKey(host);
   const budget = scratchListBudget(git, clock, deadline);
-  const res = budget.expired ? { exitCode: 124, stdout: "" } : await runPs(
-    h, buildRemoteScratchListScript(), { timeoutSec: (deadline - clock()) / 1000 },
-  );
+  const script = buildRemoteScratchListScript();
+  const remainingMs = deadline - clock();
+  const res = remainingMs <= 0 ? { exitCode: 124, stdout: "" } : await runPs(h, script, { timeoutSec: remainingMs / 1000 });
   const remoteTimedOut = res?.exitCode === 124;
   if (res?.exitCode !== 0 && !remoteTimedOut) throw new Error(`vs scratch list on ${h} failed: ${res?.exitCode === 75 ? "host busy (exit 75)" : `exit ${res?.exitCode}`}`);
   const rows = parseRemoteScratchLines(res.stdout);
@@ -1857,7 +1861,7 @@ export async function listRemoteScratch({
 export function formatScratchList(rows) {
   if (!rows.length) return "(no managed scratch)\n";
   const lines = rows.map((r) => {
-    const size = `${r.capped ? ">=" : ""}${formatBytes(r.bytes ?? 0)}`;
+    const size = r.capped && r.bytes === undefined ? "-" : `${r.capped ? ">=" : ""}${formatBytes(r.bytes ?? 0)}`;
     const merged = r.merged === true ? `merged(${r.mergedBy ?? "?"})` : r.merged === false ? "unmerged" : `unknown(${r.mergedNote ?? "?"})`;
     const extra = (r.source ? ` [review source ${r.source}, 48h report only]` : "") + (r.state ? ` [${r.state}]` : "");
     return `${size.padStart(12)}  ${r.host.padEnd(8)} ${`${r.project}/${r.unit}`.padEnd(40)} ${String(r.branch ?? "-").padEnd(32)} ${merged}${extra}`;
