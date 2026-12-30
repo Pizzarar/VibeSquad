@@ -2620,6 +2620,22 @@ html[data-vibe="boring"] .boring-decision-ask {
   font-weight: 600;
   color: var(--text-1);
 }
+html[data-vibe="boring"] .boring-decision-slot-update {
+  display: flex;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-2);
+}
+html[data-vibe="boring"] .boring-decision-slot-previous {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-decision-slot-detail {
+  white-space: pre;
+}
 html[data-vibe="boring"] .boring-decision-decides {
   font-size: 13px;
   line-height: 18px;
