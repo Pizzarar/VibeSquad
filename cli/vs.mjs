@@ -38,7 +38,7 @@ import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYo
 
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
-import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
+import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, readRunnerCwdSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { historyWaiverAudited, waiverAudited } from "../server/review-waiver.mjs";
 import { canonicalOverrideLane, formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
@@ -6422,10 +6422,10 @@ async function commandScratch(flags) {
     return 0;
   }
   if (sub === "list" || sub === "ls") {
-    let creatorCwds = null;
-    if (isLocal) {
-      try { creatorCwds = scratchCreatorCwds(listRunnerAgentsSync()); } catch {}
-    }
+    // Only legacy review rows need the creator's cwd. Resolve it on demand within the listing budget.
+    const creatorCwds = { get(id) {
+      try { return readRunnerCwdSync(id); } catch { return null; }
+    } };
     const rows = isLocal ? listLocalScratch({ root, creatorCwds }) : await listRemoteScratch({ root, host });
     process.stdout.write(flags.json ? JSON.stringify(rows, null, 2) + "\n" : formatScratchList(rows));
     return 0;
