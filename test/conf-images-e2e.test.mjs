@@ -234,15 +234,50 @@ for (const phone of [false, true]) {
       if (shots) await page.screenshot({ path: join(shots, `round-${phone ? "phone" : "desktop"}.png`) });
       // No sideways overflow in the relay (thumbs, note, composer) at the narrowest and widest checked sizes.
       await page.setViewportSize(phone ? { width: 320, height: 700 } : { width: 1920, height: 1080 });
-      for (const selector of [".conf-search-badge", ".conf-img-badge"]) {
-        const badge = replyHead.locator(selector);
-        await badge.waitFor();
-        const overhang = await badge.evaluate(el => {
-          const badge = el.getBoundingClientRect();
-          const relay = el.closest(".conf-panel.conf-relay").getBoundingClientRect();
-          return Math.max(0, relay.left - badge.left, badge.right - relay.right);
+      const singleBadgeHead = screen.locator(`[data-testid="conf-reply"][data-model="${lineup[1].model}"] .conf-reply-head`);
+      const wrap = head => head.evaluate(el => getComputedStyle(el).flexWrap);
+      assert.equal(await wrap(replyHead), phone ? "wrap" : "nowrap");
+      assert.equal(await wrap(singleBadgeHead), "nowrap");
+      const checkBadgeBounds = async () => {
+        for (const selector of [".conf-search-badge", ".conf-img-badge"]) {
+          const badge = replyHead.locator(selector);
+          await badge.waitFor();
+          const overhang = await badge.evaluate(el => {
+            const badge = el.getBoundingClientRect();
+            const relay = el.closest(".conf-panel.conf-relay").getBoundingClientRect();
+            return Math.max(0, relay.left - badge.left, badge.right - relay.right);
+          });
+          assert.equal(overhang, 0, `${selector} overflows the relay`);
+        }
+      };
+      await checkBadgeBounds();
+      if (phone) {
+        // Emulate an engine that rejects :has() in both selectors and feature queries.
+        const replaced = await page.evaluate(() => {
+          for (const sheet of document.styleSheets) {
+            const index = [...sheet.cssRules].findIndex(rule =>
+              rule instanceof CSSMediaRule && rule.cssText.includes(".conf-reply-head:has("));
+            if (index === -1) continue;
+            const legacy = sheet.cssRules[index].cssText.replaceAll(":has(", ":unsupported-pseudo(");
+            sheet.deleteRule(index);
+            sheet.insertRule(legacy, index);
+            return true;
+          }
+          return false;
         });
-        assert.equal(overhang, 0, `${selector} overflows the relay`);
+        assert.ok(replaced, "conference narrow header rules found in the built CSS");
+        assert.equal(await wrap(replyHead), "wrap");
+        await checkBadgeBounds();
+        const singleBadgeLayout = await singleBadgeHead.evaluate(head => {
+          const excerpt = head.querySelector(".conf-seat-excerpt");
+          const badge = head.querySelector(".conf-img-badge");
+          excerpt.textContent = "A long reply preview. ".repeat(30);
+          return {
+            sameLine: excerpt.getBoundingClientRect().top < badge.getBoundingClientRect().bottom,
+            truncated: excerpt.clientWidth > 0 && excerpt.scrollWidth > excerpt.clientWidth,
+          };
+        });
+        assert.deepEqual(singleBadgeLayout, { sameLine: true, truncated: true });
       }
       const overflow = await page.evaluate(() => [".conf-relay", '[data-testid="conf-pitch-form"]', ".conf-img-note"]
         .map(sel => document.querySelector(sel)).filter(Boolean).filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className));
