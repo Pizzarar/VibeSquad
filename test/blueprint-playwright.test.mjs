@@ -313,7 +313,7 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, fit
     assert.equal(await node("Home").count(), 1);
     graphResponse = "empty";
     await root.getByRole("button", { name: "Refresh" }).click();
-    await root.getByText("No screens, controls, or systems found.").waitFor();
+    await root.getByRole("heading", { name: "No map yet" }).waitFor();
     graphResponse = "large";
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(workspace + "&bp=" + project.id);
