@@ -5414,13 +5414,13 @@ function commandWorktree(flags) {
         throw new Error(`unknown option "${cliFlag}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]`);
       }
     }
-    const posUnit = flags._[1];
+    const posUnit = flags._[1]?.trim();
     const hasFlagBranch = Object.hasOwn(flags, "branch");
     const flagBranch = hasFlagBranch ? String(flags.branch ?? "").trim() : "";
     if (hasFlagBranch && !flagBranch) {
       throw new Error("worktree create: --branch requires a non-empty branch name");
     }
-    const branch = flagBranch || String(posUnit ?? "").trim();
+    const branch = flagBranch || posUnit || "";
     if (!branch) {
       throw new Error("worktree create needs a branch: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]");
     }

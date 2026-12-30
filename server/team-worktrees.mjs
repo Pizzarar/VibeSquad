@@ -806,14 +806,16 @@ function* isSameManagedWorktreeSteps(repoRoot, dest, cleanBranch) {
   }
 }
 
-function nodeModulesRetryNote(cleanBranch, status) {
+function nodeModulesRetryNote(unitName, cleanBranch, status) {
+  if (status !== "incomplete" && status !== "lock-timeout") return undefined;
+  const quoteArg = (arg) => /^[\w./-]+$/.test(arg)
+    ? arg
+    : "'" + arg.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
+  const create = `vs worktree create ${quoteArg(unitName)}${unitName === cleanBranch ? "" : ` --branch ${quoteArg(cleanBranch)}`}`;
   if (status === "incomplete") {
-    return `main node_modules is mid-sync (${DEPS_INCOMPLETE_MARKER}); rerun \`vs worktree create ${cleanBranch}\` after sync finishes or run \`npm ci\` in the worktree`;
+    return `main node_modules is mid-sync (${DEPS_INCOMPLETE_MARKER}); rerun \`${create}\` after sync finishes or run \`npm ci\` in the worktree`;
   }
-  if (status === "lock-timeout") {
-    return `timed out waiting for main node_modules dependency lock; rerun \`vs worktree create ${cleanBranch}\` or run \`npm ci\` in the worktree`;
-  }
-  return undefined;
+  return `timed out waiting for main node_modules dependency lock; rerun \`${create}\` or run \`npm ci\` in the worktree`;
 }
 
 function* prepareManagedWorktreeCheckoutSteps(
@@ -844,7 +846,7 @@ function* prepareManagedWorktreeCheckoutSteps(
   }
   const unitName = String(unit ?? cleanBranch).trim();
   const unitSlug = safeSlug(unitName);
-  if (!unitSlug || unitSlug === "." || unitSlug === "..") {
+  if (unitName.startsWith("-") || !unitSlug || unitSlug === "." || unitSlug === "..") {
     throw new Error(`invalid worktree unit: ${JSON.stringify(unit ?? cleanBranch)}`);
   }
   const dest = resolveManagedWorktreePath(repoRoot, unitName, env);
@@ -941,7 +943,7 @@ function* prepareManagedWorktreeCheckoutSteps(
       }
     }
   }
-  return { cleanBranch, dest, sparse, reused, orphan: useOrphan };
+  return { cleanBranch, unitName, dest, sparse, reused, orphan: useOrphan };
 }
 
 function prepareManagedWorktreeCheckout(
@@ -960,8 +962,8 @@ function prepareManagedWorktreeCheckoutAsync(
   return runGitStepsAsync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { unit, baseRef, full, orphan, env, warn, fetchTimeoutMs }), toAsyncGit(git));
 }
 
-function finalizeManagedWorktree(repoRoot, { cleanBranch, dest, sparse, reused, orphan = false }, { git, nodeModules, nodeModulesNote }) {
-  const retryNote = nodeModulesNote ?? nodeModulesRetryNote(cleanBranch, nodeModules);
+function finalizeManagedWorktree(repoRoot, { cleanBranch, unitName, dest, sparse, reused, orphan = false }, { git, nodeModules, nodeModulesNote }) {
+  const retryNote = nodeModulesNote ?? nodeModulesRetryNote(unitName, cleanBranch, nodeModules);
   let venv = "none";
   try {
     venv = linkVenv(repoRoot, dest, git);
