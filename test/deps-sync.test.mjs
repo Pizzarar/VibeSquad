@@ -276,6 +276,67 @@ test("a blocked scope merge warns and never leaves a usable stamp", () => {
   assert.equal(installedLockMatches({ repoRoot: f.repoRoot, lockfileText: f.text }), false);
 });
 
+for (const { code, persistent } of [
+  { code: "EPERM", persistent: false },
+  { code: "EBUSY", persistent: true },
+]) {
+  test(`${code} moving an installed package aside ${persistent ? "rolls back the merge" : "retries successfully"}`, (t) => {
+    const f = fixture();
+    const foo = join(f.dir, "foo");
+    const pending = join(f.dir, ".vs-deps-incomplete");
+    put(join(f.dir, "foo/package.json"), { version: "1" });
+    put(join(f.dir, "foo/bin.js"), "old");
+    put(join(f.dir, "@scope/pkg/package.json"), { version: "0" });
+    const oldLock = JSON.stringify({ packages: { "node_modules/foo": { version: "1" } } });
+    const oldStamp = createHash("sha256").update(oldLock).digest("hex");
+    put(join(f.dir, ".package-lock.json"), oldLock);
+    put(f.stamp, oldStamp);
+    const rootEntries = readdirSync(f.dir);
+    const scopeEntries = readdirSync(join(f.dir, "@scope"));
+    const inode = statSync(foo).ino;
+    let attempts = 0;
+    const rename = fs.renameSync;
+    const mock = t.mock.method(fs, "renameSync", (from, to) => {
+      if (from === foo && to.startsWith(join(f.dir, ".vs-old-"))) {
+        assert.equal(read(join(f.dir, "@scope/pkg/package.json")), '{"version":"1"}');
+        attempts++;
+        if (persistent || attempts === 1) throw Object.assign(new Error("sharing violation"), { code });
+      }
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      if (persistent) {
+        assert.throws(() => ensureMainNodeModules({ ...f, logger() {} }), {
+          code, message: /Stop the running VibeSquad server and runner.*retry/i,
+        });
+      } else {
+        assert.equal(ensureMainNodeModules(f).status, "synced");
+      }
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(existsSync(pending), false);
+    assert.deepEqual(readdirSync(f.lockDir), []);
+    if (persistent) {
+      assert.equal(attempts, 3);
+      assert.deepEqual(readdirSync(f.dir), rootEntries);
+      assert.deepEqual(readdirSync(join(f.dir, "@scope")), scopeEntries);
+      assert.equal(statSync(foo).ino, inode);
+      assert.equal(read(join(foo, "bin.js")), "old");
+      assert.equal(read(join(f.dir, "@scope/pkg/package.json")), '{"version":"0"}');
+      assert.equal(read(f.stamp), oldStamp);
+      assert.equal(read(join(f.dir, ".package-lock.json")), oldLock);
+      assert.equal(installedLockMatches({ repoRoot: f.repoRoot, lockfileText: oldLock }), true);
+      assert.equal(ensureMainNodeModules(f).status, "synced");
+    } else {
+      assert.equal(attempts, 2);
+    }
+    assert.equal(read(join(foo, "bin.js")), "new");
+  });
+}
+
 test("EPERM publishing a replacement restores the previous package, warns, and retries cleanly", (t) => {
   const f = fixture();
   const foo = join(f.dir, "foo");
