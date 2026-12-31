@@ -1469,7 +1469,38 @@ test("Floor supervision opt-in shows one state per card with One Chat and stacks
         { id: "p1", title: "Alarm loop", groupId: "g1", image: null, pieces: [{ id: "pc1", text: "Alarm", done: false }], ready: false, working: [] },
         { id: "p2", title: "Latch check", groupId: "g1", image: null, pieces: [{ id: "pc2", text: "Latch", done: false }], ready: false, working: [] },
       ],
+    }, {
+      id: "prom-saved-ideas",
+      title: "Work through the saved ideas",
+      detail: "Canonical parts for saved ideas coming queue.",
+      order: 3,
+      updatedAt: new Date(now - 10 * 60_000).toISOString(),
+      groups: [{ id: "g1", title: "Ideas" }],
+      parts: Array.from({ length: 9 }, (_, i) => ({
+        id: `p${i + 1}`, title: `Saved idea ${i + 1}`, groupId: "g1", image: null,
+        pieces: [{ id: `pc${i + 1}`, text: `Idea ${i + 1}`, done: i === 0 }], ready: false, working: [],
+      })),
     });
+    for (let p = 3; p <= 9; p++) {
+      const at = new Date(now - (20 + p) * 60_000).toISOString();
+      const unitId = `saved-ideas-sweep-p${p}`;
+      const agentId = `hw-si-${p}`;
+      fx.agents.push({
+        id: agentId, provider: "gemini", model: "gemini-pro", title: "Planner", status: "done", archived: true,
+        cwd: `/home/u/.vibesquad/worktrees/${P}/${unitId}`,
+        lastActivityAt: at, updatedAt: at,
+        lastMessage: `Queued plan notes for saved idea ${p}.`,
+        labels: {
+          team: P, lane: "dock", role: "worker", profile: "implement",
+          part: `prom-saved-ideas/p${p}`,
+        },
+      });
+      fx.status.work.push({
+        workId: unitId, project: P, lane: "dock", state: "queued",
+        nextAction: `Part ${p} of Work through the saved ideas`,
+        dispatch: { attempts: [{ ts: at, agentId, profile: "implement" }] },
+      });
+    }
     const extraMoving = [
       { id: "mv-extra-1", unit: "beacon-relay-1", feat: "Beacon Relay 1", part: "prom-harbor/p1" },
       { id: "mv-extra-2", unit: "beacon-relay-2", feat: "Beacon Relay 2", part: "prom-harbor/p2" },
@@ -1605,6 +1636,7 @@ test("Floor supervision opt-in shows one state per card with One Chat and stacks
       assert.match(await moving.innerText(), /Feature/);
       assert.match(await moving.innerText(), /Part of Gate loop/);
       assert.doesNotMatch(await moving.innerText(), /Reviewing tide lock scroll checks/);
+      assert.doesNotMatch(await preview.innerText(), /Scope unrecorded/);
       assert.equal(await moving.locator("details.floor-supervision-reason").count(), 0, "short reason stays plain text");
       await moving.getByRole("button", { name: "Inspect Tide Lock Controls" }).click();
       const inspector = page.getByTestId("floor-inspector");
@@ -1612,6 +1644,22 @@ test("Floor supervision opt-in shows one state per card with One Chat and stacks
       assert.match(await inspector.innerText(), /Reviewing tide lock scroll checks from an earlier turn\./);
       await page.getByTestId("floor-inspector-close").click();
       assert.equal(await inspector.count(), 0);
+
+      const comingGroup = bands[2].locator("details.floor-supervision-group").filter({ hasText: "Work through the saved ideas" });
+      assert.equal(await comingGroup.count(), 1);
+      assert.match(await comingGroup.locator("summary").innerText(), /Parts 3–9 waiting/);
+      assert.equal(await bands[2].locator(":scope > ul.floor-supervision-cards > li")
+        .filter({ hasText: "Part 3 of Beacon Mirror Calibration" }).count(), 1, "unlinked title-similar parts stay separate");
+      await comingGroup.locator("summary").click();
+      const comingParts = comingGroup.getByTestId("floor-supervision-card");
+      assert.equal(await comingParts.count(), 7);
+      const part3 = comingParts.filter({ hasText: "Part 3 of Work through the saved ideas" });
+      assert.match(await part3.innerText(), /Part of Saved idea 3/);
+      await part3.getByRole("button", { name: "Inspect Part 3 of Work through the saved ideas" }).click();
+      await inspector.waitFor();
+      assert.match(await inspector.innerText(), /Part 3 of Work through the saved ideas/);
+      await page.getByTestId("floor-inspector-close").click();
+      await comingGroup.locator("summary").click();
 
       const frozenMore = bands[1].getByRole("button", { name: /^\d+ more/ });
       if (await frozenMore.count() > 0) await frozenMore.click();

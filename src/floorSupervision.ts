@@ -181,6 +181,7 @@ function recordedScope(kind: string | undefined): FloorSupervisionScope | null {
 
 function completionLookup({ projectId, status }: Options) {
   const works = new Map<string, SchedulerWork | null>();
+  const worksByLane = new Map<string, SchedulerWork | null>();
   const tasks = new Map<string, SchedulerLaneNextUnit | null>();
   const project = idKey(projectId ?? "");
   if (project && status) {
@@ -188,6 +189,8 @@ function completionLookup({ projectId, status }: Options) {
       if (idKey(work.project) !== project) continue;
       const key = idKey(work.workId);
       works.set(key, works.has(key) ? null : work);
+      const laneKey = `${idKey(work.lane)}/${key}`;
+      worksByLane.set(laneKey, worksByLane.has(laneKey) ? null : work);
     }
     for (const [lane, units] of Object.entries(status.laneFeatureUnits ?? {})) {
       const key = idKey(lane);
@@ -198,8 +201,10 @@ function completionLookup({ projectId, status }: Options) {
       }
     }
   }
-  return (workId: string | undefined) => {
-    const work = workId ? works.get(idKey(workId)) : null;
+  return (workId: string | undefined, lane?: string) => {
+    const work = workId
+      ? (lane ? worksByLane.get(`${idKey(lane)}/${idKey(workId)}`) : works.get(idKey(workId)))
+      : null;
     const task = work ? tasks.get(`${project}/${idKey(work.lane)}/${idKey(work.workId)}`) : null;
     const publishedSha = work?.publish?.sha;
     const completion = task && idKey(task.status) === "done" && (!task.commit || !publishedSha || shasMatch(task.commit, publishedSha))
@@ -267,11 +272,13 @@ export function buildFloorSupervision(model: FloorModel, options: Options): Floo
     seen.add(key);
 
     const evidence = options.evidenceByRowKey?.get(key);
+    const nextRef = entry.source === "next" ? /^next:([^:]+):(.+)$/.exec(key) : null;
     const workId = entry.source === "finished" ? entry.item.completionWorkId
       : entry.source === "moving" ? (entry.item.workIds?.length === 1 ? entry.item.workIds[0] : undefined)
         : entry.source === "unblock" ? entry.item.workId ?? undefined
-          : entry.source !== "map" && key.startsWith("work:") ? key.slice(5) : undefined;
-    const recorded = lookupCompletion(workId);
+          : nextRef ? nextRef[2]
+            : entry.source !== "map" && key.startsWith("work:") ? key.slice(5) : undefined;
+    const recorded = lookupCompletion(workId, nextRef?.[1]);
     const feature = textFeature(key) ?? textFeature(inspector?.featureKey);
     const agentId = entry.source === "moving" || entry.source === "unblock" ? entry.item.agentId : inspector?.agentId;
     const exactPart = lookupPart.exact(evidence?.partRef, agentId ? [agentId, ...recorded.agentIds] : recorded.agentIds);
@@ -309,35 +316,58 @@ export type FloorSupervisionRow =
   | { key: string; card: FloorSupervisionCard }
   | { key: string; title: string; summary: string; cards: FloorSupervisionCard[] };
 
-/** Keep the first appearance of each promise in this band's ordering. */
+/** Group contiguous canonical promise parts within the same state, placed at each run's first appearance. */
 export function groupSupervisionRows(cards: readonly FloorSupervisionCard[], promises: readonly TimelinePromise[]): FloorSupervisionRow[] {
   const byId = new Map(promises.map(promise => [promise.id, promise]));
-  const grouped = new Map<string, FloorSupervisionCard[]>();
-  for (const card of cards) {
+  const partIndexByPromise = new Map(promises.map(promise => [
+    promise.id,
+    new Map(promise.parts.map((part, index) => [part.id, index])),
+  ]));
+  type BucketItem = { card: FloorSupervisionCard; partNumber: number; order: number };
+  const buckets = new Map<string, BucketItem[]>();
+  for (const [order, card] of cards.entries()) {
     if (!card.canonicalPart || !card.part) continue;
-    const id = card.part.promiseId;
-    const siblings = grouped.get(id) ?? [];
-    siblings.push(card);
-    grouped.set(id, siblings);
+    const partIndex = partIndexByPromise.get(card.part.promiseId)?.get(card.part.partId);
+    if (partIndex === undefined) continue;
+    const bucketKey = `${card.state}\0${card.part.promiseId}`;
+    const list = buckets.get(bucketKey) ?? [];
+    list.push({ card, partNumber: partIndex + 1, order });
+    buckets.set(bucketKey, list);
+  }
+  const groupByCard = new Map<FloorSupervisionCard, Extract<FloorSupervisionRow, { cards: FloorSupervisionCard[] }>>();
+  for (const list of buckets.values()) {
+    list.sort((a, b) => a.partNumber - b.partNumber || a.order - b.order);
+    let start = 0;
+    while (start < list.length) {
+      let end = start;
+      while (end + 1 < list.length && list[end + 1].partNumber <= list[end].partNumber + 1) end++;
+      const run = list.slice(start, end + 1);
+      start = end + 1;
+      if (run.length < 2) continue;
+      const promise = byId.get(run[0].card.part!.promiseId);
+      if (!promise || !clean(promise.title)) continue;
+      const first = run[0].partNumber;
+      const last = run[run.length - 1].partNumber;
+      const distinctParts = new Set(run.map(item => item.partNumber)).size;
+      const partLabel = first === last ? `Part ${first}` : `Parts ${first}–${last}`;
+      const status = { moving: "moving", frozen: "frozen", coming: "waiting" }[run[0].card.state];
+      const count = distinctParts < run.length ? ` · ${run.length} items` : "";
+      const row: Extract<FloorSupervisionRow, { cards: FloorSupervisionCard[] }> = {
+        key: `promise-group:${run[0].card.state}:${promise.id}:${first}-${last}`,
+        title: promise.title,
+        summary: `${partLabel} ${status}${count}`,
+        cards: run.map(item => item.card),
+      };
+      for (const item of run) groupByCard.set(item.card, row);
+    }
   }
   const emitted = new Set<string>();
   return cards.flatMap<FloorSupervisionRow>(card => {
-    const id = card.canonicalPart && card.part?.promiseId;
-    const promise = id ? byId.get(id) : undefined;
-    const siblings = promise ? grouped.get(promise.id) : undefined;
-    if (!promise || !siblings || siblings.length < 2 || !clean(promise.title)) return [{ key: card.key, card }];
-    if (emitted.has(promise.id)) return [];
-    emitted.add(promise.id);
-    const parts = new Set(siblings.map(sibling => sibling.part?.partId));
-    const numbers = promise.parts.flatMap((part, index) => parts.has(part.id) ? [index + 1] : []);
-    const first = numbers[0];
-    const last = numbers[numbers.length - 1];
-    const partLabel = numbers.length === 1 ? `Part ${first}`
-      : numbers.length === parts.size && last - first + 1 === numbers.length ? `Parts ${first}–${last}`
-        : `${parts.size} parts`;
-    const status = { moving: "moving", frozen: "frozen", coming: "waiting" }[card.state];
-    const count = parts.size < siblings.length ? ` · ${siblings.length} items` : "";
-    return [{ key: `promise-group:${promise.id}`, title: promise.title, summary: `${partLabel} ${status}${count}`, cards: siblings }];
+    const row = groupByCard.get(card);
+    if (!row) return [{ key: card.key, card }];
+    if (emitted.has(row.key)) return [];
+    emitted.add(row.key);
+    return [row];
   });
 }
 

@@ -273,3 +273,72 @@ test("uses exact work scope, leaving title-only and mixed work unclassified", ()
   assert.equal(preview.frozen[0].fullReason, long);
   assert.ok(long.startsWith(preview.frozen[0].reason.replace(/…$/, "") + " "));
 });
+
+test("does not merge gaps in ranges, distinct states, unknown part ids, or cross-lane next rows", () => {
+  const parts = Array.from({ length: 5 }, (_, i) => ({
+    id: `p${i + 1}`, title: `Idea ${i + 1}`, working: [],
+  }));
+  const promise = { id: "saved", title: "Work through the saved ideas", parts };
+  const makeCard = (key, partId, state = "coming", canonicalPart = true) => ({
+    key, title: `Part ${partId} of Work through the saved ideas`, inspectKey: `nx:${key}`,
+    scope: null, outcome: null,
+    part: { promiseId: promise.id, partId, title: `Idea ${partId}` },
+    canonicalPart, state, reason: "Waiting to be scheduled",
+  });
+
+  // Gap at p3 splits [p1, p2] and [p4, p5] into separate groups; out-of-order cards sort canonically.
+  const gapped = groupSupervisionRows([
+    makeCard("a", "p2"), makeCard("b", "p4"), makeCard("c", "p1"), makeCard("d", "p5"),
+    makeCard("u", "missing"), makeCard("t", "p3", "coming", false),
+  ], [promise]);
+  assert.deepEqual(gapped.map(row => "card" in row ? row.card.key : [row.summary, row.cards.map(c => c.key)]), [
+    ["Parts 1–2 waiting", ["c", "a"]],
+    ["Parts 4–5 waiting", ["b", "d"]],
+    "u",
+    "t",
+  ]);
+
+  // Isolated non-contiguous parts [p1, p3] stay standalone; distinct states never merge.
+  const isolated = groupSupervisionRows([
+    makeCard("p1-c", "p1", "coming"),
+    makeCard("p3-c", "p3", "coming"),
+    makeCard("p2-m", "p2", "moving"),
+    makeCard("p3-m", "p3", "moving"),
+  ], [promise]);
+  assert.deepEqual(isolated.map(row => "card" in row ? row.card.key : [row.summary, row.cards.map(c => c.key)]), [
+    "p1-c", "p3-c", ["Parts 2–3 moving", ["p2-m", "p3-m"]],
+  ]);
+
+  // next:<lane>:<unitId> joins only the matching project+lane work entry (never another lane or ambiguous duplicates).
+  const nextRows = [
+    item("nx", "next:dock:saved-p3", { title: "Part 3 of Work through the saved ideas" }),
+    item("nx", "next:dock:other-lane", { title: "Other lane unit" }),
+    item("nx", "next:dock:dup", { title: "Duplicate work id" }),
+    item("nx", "next:dock:unlinked", { title: "Part 4 of Work through the saved ideas" }),
+  ];
+  const views = [{
+    team: { id: "harborworks", name: "HarborWorks", lanes: [{ id: "dock", name: "Dock" }] },
+    lanes: [{ lane: { id: "dock", name: "Dock" }, members: [
+      { agent: { id: "a-p3", labels: { part: "saved/p3" } } },
+      { agent: { id: "a-other", labels: { part: "saved/p4" } } },
+      { agent: { id: "a-dup", labels: { part: "saved/p5" } } },
+    ] }],
+  }];
+  const status = {
+    work: [
+      { workId: "saved-p3", project: "harborworks", lane: "dock", kind: "feature", dispatch: { attempts: [{ agentId: "a-p3" }] } },
+      { workId: "other-lane", project: "harborworks", lane: "yard", kind: "milestone", dispatch: { attempts: [{ agentId: "a-other" }] } },
+      { workId: "dup", project: "harborworks", lane: "dock", kind: "feature", dispatch: { attempts: [{ agentId: "a-dup" }] } },
+      { workId: "dup", project: "harborworks", lane: "dock", kind: "feature", dispatch: { attempts: [{ agentId: "a-dup" }] } },
+    ],
+  };
+  const preview = buildFloorSupervision(model({ nextUp: nextRows }), {
+    now, projectId: "harborworks", status, views, promises: [promise],
+  });
+  assert.deepEqual(preview.coming.map(card => [card.key, card.scope, card.part?.partId ?? null, card.canonicalPart]), [
+    ["next:dock:saved-p3", "Feature", "p3", true],
+    ["next:dock:other-lane", null, null, false],
+    ["next:dock:dup", null, null, false],
+    ["next:dock:unlinked", null, null, false],
+  ]);
+});

@@ -78,21 +78,13 @@
 }
 
 .floor-supervision-count,
-.floor-supervision-missing,
 .floor-supervision-group-summary,
 .floor-supervision-reason {
   color: var(--fl-muted);
 }
 
-.floor-supervision-count,
-.floor-supervision-missing {
+.floor-supervision-count {
   font-size: var(--fl-fs-xs);
-}
-
-.floor-supervision-missing {
-  flex: none;
-  padding-block: 2px;
-  line-height: 1.2;
 }
 
 .floor-supervision-group > summary {

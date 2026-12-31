@@ -34,12 +34,12 @@ function Card({ card, onOpenInspector, compact = false }: {
           </button>
         )}
       </div>
-      <div className="floor-supervision-meta">
-        {card.scope
-          ? <span className="floor-supervision-scope">{card.scope}</span>
-          : <span className="floor-supervision-missing" title="Scope metadata is missing">Scope unrecorded</span>}
-        {card.part && <p title={`Part of ${card.part.title}`}>Part of {card.part.title}</p>}
-      </div>
+      {(card.scope || card.part) && (
+        <div className="floor-supervision-meta">
+          {card.scope && <span className="floor-supervision-scope">{card.scope}</span>}
+          {card.part && <p title={`Part of ${card.part.title}`}>Part of {card.part.title}</p>}
+        </div>
+      )}
       {"reason" in card && (card.fullReason ? (
         <details className="floor-supervision-reason">
           <summary aria-label={`Reason for ${card.title}: ${card.fullReason}`}>{card.reason}</summary>
