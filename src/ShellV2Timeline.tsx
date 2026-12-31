@@ -1026,6 +1026,7 @@ export function PhoneTimeline({
           onOpenAgent={onOpenAgent}
           onOpenDecide={openDecide}
           onAskOverlord={onAskOverlord ? () => onAskOverlord() : undefined}
+          suiteEnabled={role === "owner"}
         />
       </section>
     );
@@ -1128,6 +1129,12 @@ export function ShellV2Timeline({ project }: { project: string }) {
   );
   const groupsExtra = useMemo(() => ({ status: scheduler.status, projectId: project, views: view ? [view] : [], history: scheduler.status?.history ?? null }),
     [scheduler.status, project, view]);
+  const projectRosterAgents = useMemo(() => {
+    const byId = new Map<string, TeamView["members"][number]["agent"]>();
+    for (const m of view?.members ?? []) if (m?.agent?.id) byId.set(m.agent.id, m.agent);
+    for (const l of view?.lanes ?? []) for (const m of l.members ?? []) if (m?.agent?.id) byId.set(m.agent.id, m.agent);
+    return [...byId.values()];
+  }, [view]);
   const overlord = skyZonesFor(view).overlord.member?.agent;
   // A "no Overlord" note is out of date as soon as one appears or the project changes.
   useEffect(() => setAskNote(note => note?.error ? null : note), [overlord?.id]);
@@ -1437,6 +1444,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         onOpenAgent={id => openAgent(id)}
         onOpenDecide={openDecide}
         onAskOverlord={overlord ? askOverlordDirect : undefined}
+        suiteEnabled={role === "owner"}
       />
       {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
     </section>;
@@ -1504,6 +1512,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         onRetry={retryAll}
         askNote={askNote}
         promiseSwitch={promiseSwitchNode}
+        suiteEnabled={role === "owner"}
       />
       {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
     </section>;
@@ -1517,7 +1526,12 @@ export function ShellV2Timeline({ project }: { project: string }) {
         onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} onOpenDecide={() => openDecide()} laneName={laneName}
         asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} loading={scheduler.loading && !scheduler.status}
         problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh.", promiseError].filter((x): x is string => !!x)}
-        onRetry={retryAll} />
+        onRetry={retryAll}
+        suiteEnabled={role === "owner"}
+        suiteWork={scheduler.status?.work ?? []}
+        suiteAgents={projectRosterAgents}
+        timingRows={timing?.rows}
+        now={now} />
       {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
     </>}
     {effectiveClassicViewMode === "board" && <>

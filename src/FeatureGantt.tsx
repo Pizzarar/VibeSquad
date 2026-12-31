@@ -15,7 +15,7 @@ import {
   type TimelineGap,
 } from "./featureTimelineTiming";
 import { ownerText, type ActionableItem, type FeatureRow } from "./featureTimelineLogic";
-import { groupCategory, groupFeatures, uniqItems, type FeatureGroup, type FeatureGroupCategory, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
+import { groupCategory, groupFeatures, groupStatusLine, uniqItems, type FeatureGroup, type FeatureGroupCategory, type FeatureGroupsExtra, type FeaturePiece, type PieceState } from "./featureGroups";
 import {
   buildCalmMissing, buildCalmTimeline, CALM_MAX_ROWS, calmBottomPanels, calmCategory, calmHiddenWaitingCount, calmOpenFeatureLabel, calmRowsThatFit, calmSingleStateWord, calmSplitPieces, calmStatusLine, confirmedBuiltNotLivePieces, frozenPieceCount, selectCalmRows, type CalmFilter, type CalmGroup,
 } from "./featureTimelineCalm";
@@ -29,6 +29,9 @@ import {
   barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, piecesDomId, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
 } from "./featureGanttOrder";
 import { noteOpenedFrom } from "./featurePageBack.ts";
+import { SuiteProgressRow } from "./SuiteProgress.tsx";
+import { matchSuiteProgressForSelection, projectTimingForSuiteMatch, useSuiteProgress } from "./suiteProgress.ts";
+import type { PaseoAgent } from "./agentTypes.ts";
 import "./featureGantt.css";
 
 type RowCategory = "moving" | "frozen" | "waiting" | "planned" | "finished";
@@ -281,11 +284,13 @@ export type FeatureGanttProps = {
   onRetry?: () => void;
   /** Optional Map | Donut | Timeline switch shown when the project has promises. */
   promiseSwitch?: ReactNode;
+  /** True when the viewer is the owner and may poll the owner-only suite-progress feed. */
+  suiteEnabled?: boolean;
 };
 
 export function FeatureGantt({
   timing, groupsExtra, projectName, projectId, live, loading = false, now, asOfMs, selectedKey, onSelect,
-  onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry, promiseSwitch,
+  onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry, promiseSwitch, suiteEnabled = false,
 }: FeatureGanttProps) {
   const calm = useCalmTimeline();
   const [filter, setFilter] = useState<CalmFilter | null>(null);
@@ -321,9 +326,101 @@ export function FeatureGantt({
   }, [inboxCards, projectId]);
 
   const known = live && timing.timeline.known;
-  const grouped = useMemo(() => groupFeatures(timing, groupsExtra), [timing, groupsExtra]);
+  const baseGrouped = useMemo(() => groupFeatures(timing, groupsExtra), [timing, groupsExtra]);
+  const basePiecesByRow = useMemo(() => {
+    const out = new Map<string, { group: FeatureGroup; piece: FeaturePiece }[]>();
+    for (const group of [...baseGrouped.groups, ...baseGrouped.live]) {
+      for (const piece of group.pieces) {
+        if (piece.rowKey) out.set(piece.rowKey, [...(out.get(piece.rowKey) ?? []), { group, piece }]);
+      }
+    }
+    return out;
+  }, [baseGrouped]);
+  const baseOnRow = (selectedKey && basePiecesByRow.get(selectedKey)) || [];
+  const basePicked = (pieceKey ? baseOnRow.find(x => x.piece.key === pieceKey) : baseOnRow.length === 1 ? baseOnRow[0] : undefined) ?? null;
+  const basePickedPiece = basePicked?.piece ?? null;
+
+  const suiteFeed = useSuiteProgress({ enabled: suiteEnabled && !!projectId, projectId });
+  const featureRowByKey = useMemo(() => {
+    const out = new Map<string, FeatureRow>();
+    for (const r of [...timing.timeline.shown, ...timing.timeline.quiet]) out.set(r.key, r);
+    return out;
+  }, [timing.timeline.shown, timing.timeline.quiet]);
+  const suiteRoster = useMemo(() => {
+    const byId = new Map<string, PaseoAgent>();
+    for (const v of groupsExtra?.views ?? []) {
+      for (const m of v.members ?? []) {
+        if (m?.agent?.id) byId.set(m.agent.id, m.agent);
+      }
+      for (const l of v.lanes ?? []) {
+        for (const m of l.members ?? []) {
+          if (m?.agent?.id) byId.set(m.agent.id, m.agent);
+        }
+      }
+    }
+    return { byId, list: [...byId.values()] };
+  }, [groupsExtra?.views]);
+  const pickedRow = basePickedPiece?.rowKey ? featureRowByKey.get(basePickedPiece.rowKey) ?? null : null;
+  const pickedSuiteMatch = useMemo(() => {
+    if (!basePickedPiece || !pickedRow || !projectId || suiteFeed.items.length === 0) return null;
+    const rowWorkIds = pickedRow.workIds ?? (pickedRow.key.startsWith("work:") ? [pickedRow.key.slice(5)] : []);
+    return matchSuiteProgressForSelection({
+      items: suiteFeed.items,
+      projectId,
+      rowKey: pickedRow.key,
+      rowWorkIds,
+      rowAgentIds: basePickedPiece.agentIds,
+      pieceUnit: pieceUnit(basePickedPiece),
+      multiPiece: baseOnRow.length > 1,
+      work: groupsExtra?.status?.work ?? [],
+      agents: suiteRoster.list,
+    });
+  }, [basePickedPiece, pickedRow, projectId, suiteFeed.items, baseOnRow.length, groupsExtra?.status?.work, suiteRoster.list]);
+  const projectedPick = useMemo(() => {
+    if (!basePickedPiece || !pickedRow) return { timing: undefined, clearedQuietBadge: false, clearedQuietFrozen: false };
+    return projectTimingForSuiteMatch({
+      timing: timing.rows[pickedRow.key],
+      row: pickedRow,
+      matched: pickedSuiteMatch,
+      agentsById: suiteRoster.byId,
+      now,
+      feedLive: suiteFeed.live,
+    });
+  }, [basePickedPiece, pickedRow, timing.rows, pickedSuiteMatch, suiteRoster.byId, now, suiteFeed.live]);
+  const quietSuiteCleared = Boolean(basePickedPiece && pickedSuiteMatch && projectedPick.clearedQuietFrozen);
+
+  const effectiveTiming = useMemo(() => {
+    if (!quietSuiteCleared || !pickedRow || baseOnRow.length !== 1 || !projectedPick.timing) return timing;
+    return {
+      ...timing,
+      rows: {
+        ...timing.rows,
+        [pickedRow.key]: projectedPick.timing,
+      },
+    };
+  }, [timing, quietSuiteCleared, pickedRow, baseOnRow.length, projectedPick.timing]);
+
+  const grouped = useMemo(() => {
+    if (!quietSuiteCleared || !basePickedPiece) return baseGrouped;
+    if (baseOnRow.length === 1) return groupFeatures(effectiveTiming, groupsExtra);
+    // Multiple pieces share this row: patch only the exact picked piece so siblings keep their recorded state.
+    const patchGroup = (group: FeatureGroup): FeatureGroup => {
+      if (!group.pieces.some(p => p.key === basePickedPiece.key && p.state === "frozen")) return group;
+      const pieces = group.pieces.map(p => (
+        p.key === basePickedPiece.key && p.state === "frozen"
+          ? { ...p, state: "building" as PieceState }
+          : p
+      ));
+      return { ...group, pieces, statusLine: groupStatusLine(pieces) };
+    };
+    const nextGroups = baseGrouped.groups.map(patchGroup);
+    const counts = { moving: 0, frozen: 0, waiting: 0, builtNotLive: 0, planned: 0 };
+    for (const g of nextGroups) counts[groupCategory(g)] += 1;
+    return { ...baseGrouped, groups: nextGroups, counts };
+  }, [quietSuiteCleared, basePickedPiece, baseGrouped, baseOnRow.length, effectiveTiming, groupsExtra]);
+
   const { groups, live: liveGroups, counts } = grouped;
-  const infoByKey = useMemo(() => rowInfo(timing), [timing]);
+  const infoByKey = useMemo(() => rowInfo(effectiveTiming), [effectiveTiming]);
   const waitingSinceMap = useMemo(() => waitingSinceByRow(infoByKey, groupsExtra), [infoByKey, groupsExtra]);
   const rowOf = (key: string | null) => (key ? infoByKey.get(key) : undefined);
   const calmModel = useMemo(
@@ -579,14 +676,24 @@ export function FeatureGantt({
   };
 
   // The panel speaks for the picked piece, or for the piece that matters most in the open feature.
-  const speaker = selected ? pickedPiece ?? leadPiece(selected.pieces) : null;
-  const speakerRow = rowOf(speaker?.rowKey ?? null);
+  const baseSpeaker = selected ? pickedPiece ?? leadPiece(selected.pieces) : null;
+  const baseSpeakerRow = rowOf(baseSpeaker?.rowKey ?? null);
+  const speaker = baseSpeaker && quietSuiteCleared && baseSpeaker.state === "frozen"
+    ? { ...baseSpeaker, state: "building" as PieceState }
+    : baseSpeaker;
+  const speakerRow = baseSpeakerRow && quietSuiteCleared
+    ? {
+        ...baseSpeakerRow,
+        category: baseSpeakerRow.category === "frozen" ? ("moving" as RowCategory) : baseSpeakerRow.category,
+        plainReason: projectedPick.timing?.plainReason ?? null,
+      }
+    : baseSpeakerRow;
   const onlyPicked = selected && selected.pieces.length > 1 ? pickedPiece : null;
   const panelPieces = onlyPicked ? [onlyPicked] : selected?.pieces ?? [];
   // A row's own facts count only when all its pieces are the ones the panel is about.
   const panelRows = [...new Set(panelPieces.map(p => p.rowKey))].flatMap(key =>
     (key && piecesByRow.get(key)?.every(x => panelPieces.some(p => p.key === x.piece.key)) && rowOf(key)) || []);
-  const buildingPieces = panelPieces.filter(p => p.state === "building");
+  const buildingPieces = panelPieces.filter(p => p.state === "building" || (quietSuiteCleared && pickedPiece && p.key === pickedPiece.key && p.state === "frozen"));
   const buildingIds = new Set(buildingPieces.flatMap(p => p.agentIds));
   const running = agentsWorking(groupsExtra, calm);
   const workersOn = [...buildingIds].filter(id => running.has(id)).length;
@@ -975,11 +1082,18 @@ export function FeatureGantt({
             {!selected ? <p className="fg-quiet-line">Pick a feature to see its details.</p> : (
               <>
                 {panelNote && <p className="fg-note" title={panelNote}>{panelNote}</p>}
+                {pickedSuiteMatch && (
+                  <SuiteProgressRow
+                    item={pickedSuiteMatch.item}
+                    lastKnown={!suiteFeed.live}
+                    compact
+                  />
+                )}
                 <dl className="fg-dl">
                   {guess && <><dt>Time guess</dt><dd>{guess.charAt(0).toUpperCase() + guess.slice(1)}</dd></>}
                   {waitsFor && <><dt>Waits for</dt><dd title={waitsFor}>{waitsFor}</dd></>}
                   {holdsUp && <><dt>Holds up</dt><dd title={holdsUp}>{holdsUp}</dd></>}
-                  {showLastActivity && <><dt>Last activity</dt><dd>{formatAgoShort(lastSign, now)}</dd></>}
+                  {showLastActivity && <><dt>{pickedSuiteMatch ? "Last agent activity" : "Last activity"}</dt><dd>{formatAgoShort(lastSign, now)}</dd></>}
                 </dl>
                 <div className="fg-sel-actions" ref={selActionsRef}>
                   {speaker && speakerRow && renderPrimaryAction(speaker, speakerRow)}

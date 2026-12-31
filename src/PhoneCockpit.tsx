@@ -13,6 +13,7 @@ import { createPortal } from "react-dom";
 import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
+import { FeatureDetailView } from "./FeatureDetailView";
 import { UndeliveredOwnerMessages } from "./UndeliveredOwnerMessages";
 import { CouncilAskModal, riffBotMessages } from "./CouncilAskModal";
 import type { ContextMsg, CouncilAsk } from "./councilAsk";
@@ -24,7 +25,7 @@ import { providerSpec } from "./pixel";
 import { drawerSpawnWhy, spawnReasonLabel } from "./roleSpawn";
 import { setPref, usePref } from "./prefs";
 import { setBoringLandedGen, setBoringShownAgent } from "./pinFocus";
-import { resolveTabKind } from "./panes";
+import { featureTabId, resolveTabKind } from "./panes";
 import { isAndroidUserAgent } from "./remoteSession";
 import { usePhoneQuotaWarnings } from "./phoneQuotaStore";
 import {
@@ -302,6 +303,12 @@ function writeSavedPhoneTab(tab: ShellV2PhoneTab): void {
   try { sessionStorage.setItem(PHONE_TAB_SESSION_KEY, tab); } catch { /* ignore storage errors */ }
 }
 
+function isFeatureFromTimelineHistory(agentId: string | null): boolean {
+  if (typeof history === "undefined" || !history.state?.phoneFeatureFromTimeline) return false;
+  const route = resolveTabKind(agentId);
+  return route?.kind === "feature" && Boolean(route.featureKey?.trim());
+}
+
 function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Timeline" | "Try" | null; decide: boolean } {
   if (!shellV2) return { utility: null, decide: false };
   if (typeof location !== "undefined") {
@@ -351,6 +358,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    featureFromTimelineRef.current = false;
     setFinishedWorkerNote(null);
     setBoringShownAgent(null);
     setCouncilAsk(null);
@@ -458,6 +466,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [finishedWorkerNote, setFinishedWorkerNote] = useState<string | null>(null);
   const workerFromDecideRef = useRef(false);
   workerFromDecideRef.current = workerFromDecide;
+  const [initialFeatureFromTimeline] = useState(() => isFeatureFromTimelineHistory(workerAgentId));
+  const featureFromTimelineRef = useRef(initialFeatureFromTimeline);
   const [menu, setMenu] = useState(false);
   const quotaWarningCount = usePhoneQuotaWarnings();
   const moreBtnRef = useRef<HTMLButtonElement>(null);
@@ -720,6 +730,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         setWorkerAgentId(nextAgent);
         setWorkerTeamParam(nextTeam);
         setWorkerFromDecide(Boolean(history.state?.phoneWorkerFromDecide));
+        featureFromTimelineRef.current = isFeatureFromTimelineHistory(nextAgent);
         setSurface((cur) => (cur === "decide" ? "overlord" : cur));
         if (changed) {
           pendingPopFocusRef.current = "worker";
@@ -727,17 +738,24 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         }
       } else if (workerAgentIdRef.current) {
         const toDecide = workerFromDecideRef.current || urlDecide;
+        const toTimeline = !toDecide && featureFromTimelineRef.current;
         setWorkerAgentId(null);
         setWorkerTeamParam(null);
         setBoringShownAgent(null);
         setWorkerFromDecide(false);
-        setUtilityTab(null);
-        if (toDecide) {
-          setSurface("decide");
-          writeSavedPhoneTab("Needs");
+        featureFromTimelineRef.current = false;
+        if (toTimeline) {
+          setUtilityTab("Timeline");
+          writeSavedPhoneTab("Timeline");
         } else {
-          setSurface((cur) => (cur === "decide" ? "overlord" : cur));
-          writeSavedPhoneTab("Chat");
+          setUtilityTab(null);
+          if (toDecide) {
+            setSurface("decide");
+            writeSavedPhoneTab("Needs");
+          } else {
+            setSurface((cur) => (cur === "decide" ? "overlord" : cur));
+            writeSavedPhoneTab("Chat");
+          }
         }
         pendingPopFocusRef.current = toDecide ? "decide" : "chat";
         setPopFocusSeq((n) => n + 1);
@@ -795,6 +813,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
 
   const stationRoute = shellV2 ? resolveTabKind(workerAgentId) : null;
   const stationId = stationRoute?.kind === "station" ? (stationRoute.stationId?.toLowerCase() ?? null) : null;
+  const featureKey = stationRoute?.kind === "feature" ? (stationRoute.featureKey?.trim() || null) : null;
   const stationTarget: "Try" | "Home" | "Decide" | null =
     stationId === "try" ? "Try" : (stationId === "projects" || stationId === "home") ? "Home" : stationId === "decide" ? "Decide" : null;
   const requestedTeamView = useMemo(() => {
@@ -803,11 +822,11 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   }, [workerTeamParam, views]);
   const requestedTeamKnown = !workerTeamParam || Boolean(requestedTeamView);
   const waitingForTeams = Boolean(shellV2 && workerAgentId && !teamsLoaded);
-  const waitingForRoster = Boolean(shellV2 && workerAgentId && teamsLoaded && requestedTeamKnown && !rosterLoaded && runnerConn !== "down" && !stationTarget);
+  const waitingForRoster = Boolean(shellV2 && workerAgentId && teamsLoaded && requestedTeamKnown && !rosterLoaded && runnerConn !== "down" && !stationTarget && !featureKey);
 
   // Resolve the opened worker (from Waiting in chat or ?agent= deep link) across all loaded squads.
   const workerMatch = useMemo(() => {
-    if (!shellV2 || !workerAgentId || stationId || !teamsLoaded) return null;
+    if (!shellV2 || !workerAgentId || stationId || featureKey || !teamsLoaded) return null;
     if (workerTeamParam && !requestedTeamKnown) return null;
     for (const v of views) {
       const member = v.members.find((m) => m.agent.id === workerAgentId);
@@ -843,6 +862,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    featureFromTimelineRef.current = false;
     setFinishedWorkerNote(null);
     if (stationFallback.target === "Try" || stationFallback.target === "Home") {
       setUtilityTab(stationFallback.target);
@@ -859,7 +879,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   }, [stationFallback, view?.team.id, onSquad]);
 
   // idea-3612: once teams and roster have loaded, a gone worker in a known project opens that project's Overlord chat (or Start Overlord).
-  const workerFallbackView = shellV2 && workerAgentId && !stationId && teamsLoaded && rosterLoaded && !workerMatch && !workerFromDecide
+  const workerFallbackView = shellV2 && workerAgentId && !stationId && !featureKey && teamsLoaded && rosterLoaded && !workerMatch && !workerFromDecide
     ? requestedTeamView
     : null;
 
@@ -882,25 +902,29 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    featureFromTimelineRef.current = false;
     setUtilityTab(null);
     setSurface("overlord");
     setFinishedWorkerNote(targetId);
   }, [workerFallbackView, view?.team.id, onSquad]);
 
-  // When a deep-linked worker belongs to a different squad, align the selected squad pill.
+  // When a deep-linked worker or feature belongs to a different squad, align the selected squad pill.
   useEffect(() => {
     if (workerMatch && view?.team.id !== workerMatch.view.team.id) {
       onSquad(workerMatch.view.team.id);
+    } else if (featureKey && requestedTeamView && view?.team.id !== requestedTeamView.team.id) {
+      onSquad(requestedTeamView.team.id);
     }
-  }, [workerMatch, view?.team.id, onSquad]);
+  }, [workerMatch, featureKey, requestedTeamView, view?.team.id, onSquad]);
 
-  const openWorker = (agentId: string, teamId: string, fromDecide = false) => {
+  const openWorker = (agentId: string, teamId: string, fromDecide = false, fromTimeline = false) => {
     const go = () => {
       setUtilityTab(null);
       setMenu(false);
       setSquadMenu(false);
       setFinishedWorkerNote(null);
       setWorkerFromDecide(fromDecide);
+      featureFromTimelineRef.current = fromTimeline;
       setWorkerAgentId(agentId);
       setWorkerTeamParam(teamId);
       setBoringShownAgent(agentId);
@@ -911,7 +935,14 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         params.delete("view");
         const next = `${location.pathname}?${params.toString()}${location.hash}`;
         const base = withoutPhoneLayers(history.state) ?? {};
-        history.pushState({ ...base, phoneWorkerPushed: true, ...(fromDecide ? { phoneWorkerFromDecide: true } : {}) }, "", next);
+        delete base.phoneWorkerFromDecide;
+        delete base.phoneFeatureFromTimeline;
+        history.pushState({
+          ...base,
+          phoneWorkerPushed: true,
+          ...(fromDecide ? { phoneWorkerFromDecide: true } : {}),
+          ...(fromTimeline ? { phoneFeatureFromTimeline: true } : {}),
+        }, "", next);
       }
       if (view?.team.id !== teamId) onSquad(teamId);
       setSurface((cur) => (cur === "decide" ? "overlord" : cur));
@@ -942,6 +973,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    featureFromTimelineRef.current = false;
     setBoringShownAgent(null);
     setUtilityTab(null);
     if (typeof history !== "undefined" && typeof location !== "undefined") {
@@ -963,6 +995,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    featureFromTimelineRef.current = false;
     setFinishedWorkerNote(null);
     // idea-463: the Bugs lane is a Trinity tab; never open it as a duplicate @<lane> Buddy tab.
     if (isBugsLane(bugs, req.laneId)) {
@@ -994,6 +1027,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (workerAgentId && shellV2 ? "Chat" : shown === "decide" ? "Needs" : "Chat");
   activeTabRef.current = activeTab;
+  const phoneTabHighlight: ShellV2PhoneTab =
+    shellV2 && featureKey && featureFromTimelineRef.current ? "Timeline" : activeTab;
   const [tryCount, setTryCount] = useState<TryBadgeCount>(null);
   useEffect(() => {
     if (!shellV2 || activeTab === "Home" || activeTab === "Try" || tryCount !== null) return;
@@ -1005,7 +1040,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     }).catch(() => {});
     return () => controller.abort();
   }, [shellV2, activeTab, tryCount]);
-  const tabKey = activeTab.toLowerCase();
+  const tabKey = phoneTabHighlight.toLowerCase();
   const needsHidden = activeTab !== "Needs";
   const keepNeedsMounted = shellV2 && (!needsHidden || proposalBusy || Boolean(decisionUndo));
   useEffect(() => {
@@ -1208,6 +1243,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     else {
       setWorkerAgentId(null);
       setWorkerFromDecide(false);
+      featureFromTimelineRef.current = false;
       setFinishedWorkerNote(null);
       setBoringShownAgent(null);
       setPendingTryItem(null);
@@ -1233,8 +1269,67 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const chatShown = mockPhoneChat && shown === "decide" ? lastChatSurfaceRef.current : shown;
   let body: ReactNode;
   let bodyAgentId: string | undefined;
+  const backFromFeature = () => {
+    if (closingWorker.current) return;
+    if (shellV2 && history.state?.phoneWorkerPushed && history.state?.phoneFeatureFromTimeline) {
+      closingWorker.current = true;
+      window.addEventListener("popstate", () => { closingWorker.current = false; }, { once: true });
+      history.back();
+      return;
+    }
+    setWorkerAgentId(null);
+    setWorkerTeamParam(null);
+    setWorkerFromDecide(false);
+    setBoringShownAgent(null);
+    featureFromTimelineRef.current = false;
+    setUtilityTab("Timeline");
+    writeSavedPhoneTab("Timeline");
+    if (typeof history !== "undefined" && typeof location !== "undefined") {
+      const params = new URLSearchParams(location.search);
+      params.delete("agent");
+      params.delete("view");
+      const qs = params.toString();
+      history.replaceState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+    }
+  };
+
+  const openTryFromFeature = () => {
+    setWorkerAgentId(null);
+    setWorkerTeamParam(null);
+    setWorkerFromDecide(false);
+    setBoringShownAgent(null);
+    featureFromTimelineRef.current = false;
+    setUtilityTab("Try");
+    writeSavedPhoneTab("Try");
+    if (typeof history !== "undefined" && typeof location !== "undefined") {
+      const params = new URLSearchParams(location.search);
+      params.delete("agent");
+      params.delete("view");
+      const qs = params.toString();
+      history.replaceState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+    }
+  };
+
   if (teamsLoadError && (activeTab === "Chat" || (shellV2 && workerAgentId))) {
     body = <Empty what={TEAMS_ERROR_TEXT} action="Retry projects" busy={retryingTeams} busyLabel="Retrying…" ariaDisabled onAction={onRetryTeams ? handleRetryTeams : undefined} />;
+  } else if (shellV2 && workerAgentId && featureKey) {
+    const featureView = requestedTeamView ?? view ?? null;
+    body = waitingForTeams ? (
+      <Empty what="Loading…" action="" />
+    ) : workerTeamParam && !requestedTeamKnown ? (
+      <Empty what="Project not found." action="" />
+    ) : featureView ? (
+      <FeatureDetailView
+        project={featureView.team.id}
+        projectName={featureView.team.name || featureView.team.id}
+        featureKey={featureKey}
+        onBack={backFromFeature}
+        onOpenTry={openTryFromFeature}
+        onOpenAgent={(id) => openWorker(id, featureView.team.id)}
+      />
+    ) : (
+      <Empty what="Pick a project to view this feature." action="" />
+    );
   } else if (shellV2 && workerAgentId) {
     const m = waitingForTeams ? null : workerMatch?.member;
     bodyAgentId = m?.agent.id;
@@ -1429,6 +1524,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                         if (nextState && workerAgentId) {
                           delete nextState.phoneWorkerPushed;
                           delete nextState.phoneWorkerFromDecide;
+                          delete nextState.phoneFeatureFromTimeline;
                         }
                         history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
                         armPhoneLayerReplace();
@@ -1771,7 +1867,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             )}
           </div>
         )}
-        {shellV2 && activeTab === "Chat" && workerAgentId && (
+        {shellV2 && activeTab === "Chat" && workerAgentId && !featureKey && (
           <div className="phone-buddy-head" data-testid="phone-worker-head">
             <button type="button" className="phone-back-pill" data-testid="phone-back-decide" onClick={closeWorker}>
               {workerFromDecide ? "← Back to Decide" : "← Back"}
@@ -1939,6 +2035,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 project={view?.team.id}
                 projectName={view?.team.name || view?.team.id || ""}
                 onOpenAgent={view?.team.id ? (id) => openWorker(id, view.team.id) : undefined}
+                onOpenFeature={view?.team.id ? (key) => openWorker(featureTabId(key), view.team.id, false, true) : undefined}
                 onAskOverlord={() => pick("overlord")}
               />
             </div>
@@ -1981,6 +2078,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 setPendingTryItem({ projectId, key: itemKey });
                 setWorkerAgentId(null);
                 setWorkerFromDecide(false);
+                featureFromTimelineRef.current = false;
                 setFinishedWorkerNote(null);
                 setBoringShownAgent(null);
                 setUtilityTab("Try");
@@ -1992,6 +2090,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 setPendingTryItem(null);
                 setWorkerAgentId(null);
                 setWorkerFromDecide(false);
+                featureFromTimelineRef.current = false;
                 setFinishedWorkerNote(null);
                 setBoringShownAgent(null);
                 setUtilityTab("Try");
@@ -2055,7 +2154,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       )}
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} needsCount={attention.total} needsUnreadable={attention.unreadable} tryCount={tryCount} />
+        <ShellV2PhoneTabs active={phoneTabHighlight} onPick={pickShellTab} needsCount={attention.total} needsUnreadable={attention.unreadable} tryCount={tryCount} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}
