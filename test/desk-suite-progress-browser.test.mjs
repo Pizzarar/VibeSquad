@@ -1283,3 +1283,198 @@ test("browser phone (390px): cold ?agent=feature:... link opens FeatureDetailVie
     assert.match(await detail.getByTestId("fd-title").innerText(), /Suite progress piece A/i);
   });
 });
+
+// ─── idea-4521: Phone FeatureDetail subbar overlap, stage labels & Timeline tab highlight ─
+
+test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDetail subbar targets, stage labels, Timeline tab highlight, and Back", { skip, timeout: 120_000 }, async t => {
+  const heldWork = {
+    workId: "work-resume-wide",
+    project: "vibesquad",
+    lane: "desk",
+    state: "held",
+    waveNumber: 12,
+    nextAction: "Wide label held feature",
+    heldAt: new Date(NOW - 600_000).toISOString(),
+  };
+  const runningItem = {
+    key: KEY_R1,
+    phase: "running",
+    agentId: "rn-w1",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-a",
+    archived: false,
+    full: true,
+    startedAt: NOW - 1_320_000,
+    lastEventAt: NOW - 4_000,
+    filesSeen: 127,
+    filesSeenIncomplete: false,
+  };
+  const fixture = makeBrowserFixture({ suiteItems: [runningItem], skin: "final-mock", extraWork: [heldWork] });
+  const baseInit = (theme) => fixture.initScript
+    .replace('localStorage.setItem("vs.theme", "dark");', `localStorage.setItem("vs.theme", ${JSON.stringify(theme)});`)
+    .replace(
+      'localStorage.setItem("vs.timeline.promiseView.v2", "timeline");',
+      'localStorage.setItem("vs.timeline.promiseView.v2", "floor");\n    sessionStorage.setItem("vs.phone.shellTab", "Timeline");',
+    );
+
+  const inspectSubbarAndStages = async (page) => page.evaluate(() => {
+    const rectOf = (sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+    };
+    const overlap = (a, b) => Boolean(a && b && a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5);
+    const hitSelf = (sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return false;
+      const b = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      return Boolean(hit && (hit === el || el.contains(hit)));
+    };
+    const subbar = rectOf(".fd-subbar");
+    const back = rectOf('[data-testid="fd-back"]');
+    const ask = rectOf('[data-testid="fd-ask-overlord"]');
+    const park = rectOf('[data-testid="fd-park"]');
+    const wave = rectOf('[data-testid="fd-wave"]');
+    const inside = (r) => Boolean(r && subbar && r.left >= subbar.left - 1 && r.right <= subbar.right + 1 && r.top >= subbar.top - 1 && r.bottom <= subbar.bottom + 1);
+    const clippedStages = [...document.querySelectorAll(".fd-stage-label")]
+      .filter(el => el.scrollWidth > el.clientWidth + 1)
+      .map(el => ({ text: el.textContent, cw: el.clientWidth, sw: el.scrollWidth }));
+    return {
+      docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      subbarHeight: subbar ? Math.round(subbar.height) : 0,
+      subbarOverflow: (() => {
+        const s = document.querySelector(".fd-subbar");
+        return s ? s.scrollWidth - s.clientWidth : 0;
+      })(),
+      inside: { back: inside(back), ask: inside(ask), park: inside(park), wave: inside(wave) },
+      overlaps: {
+        backAsk: overlap(back, ask),
+        askPark: overlap(ask, park),
+        parkWave: overlap(park, wave),
+        backWave: overlap(back, wave),
+        askWave: overlap(ask, wave),
+      },
+      hits: {
+        back: hitSelf('[data-testid="fd-back"]'),
+        ask: hitSelf('[data-testid="fd-ask-overlord"]'),
+        park: hitSelf('[data-testid="fd-park"]'),
+      },
+      clippedStages,
+      parkText: document.querySelector('[data-testid="fd-park"]')?.textContent?.trim() ?? "",
+      waveText: document.querySelector('[data-testid="fd-wave"]')?.textContent?.trim() ?? "",
+    };
+  });
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    for (const width of [320, 390]) {
+      for (const theme of ["dark", "light"]) {
+        const { page } = await openPage({
+          contextOptions: { viewport: { width, height: width === 320 ? 640 : 844 }, colorScheme: theme },
+          initScript: baseInit(theme),
+          routeHandlers: fixture.routeHandlers,
+          url: baseUrl + "/?team=vibesquad",
+        });
+        await page.getByTestId("phone-floor-shell").waitFor({ timeout: 15_000 });
+        const cardA = page.getByTestId("floor-station-work:work-a");
+        const moreMoving = page.getByTestId("floor-moving-more");
+        await cardA.or(moreMoving).first().waitFor({ timeout: 10_000 });
+        if (!(await cardA.isVisible()) && (await moreMoving.isVisible())) {
+          await moreMoving.click();
+        }
+        await cardA.waitFor({ timeout: 10_000 });
+        await cardA.click();
+        const insp = page.getByTestId("floor-inspector");
+        await insp.waitFor({ timeout: 5_000 });
+        await insp.getByTestId("floor-insp-feature").click();
+
+        const detail = page.getByTestId("feature-detail");
+        await detail.waitFor({ timeout: 10_000 });
+        await detail.getByTestId("fd-park").waitFor({ timeout: 10_000 });
+        await page.waitForTimeout(150);
+
+        // Tab highlight reflects Timeline origin (not misleading Chat), and aria-labelledby agrees.
+        assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true", `${width}/${theme}: Timeline tab should stay selected`);
+        assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "false", `${width}/${theme}: Chat tab must not be selected`);
+        assert.equal(await page.locator("#shell-v2-phone-panel").getAttribute("aria-labelledby"), "shell-v2-phone-tab-timeline");
+
+        const m = await inspectSubbarAndStages(page);
+        assert.ok(m.docOverflow <= 1, `${width}/${theme}: doc overflow ${m.docOverflow}px`);
+        assert.ok(m.subbarOverflow <= 1, `${width}/${theme}: subbar overflow ${m.subbarOverflow}px`);
+        assert.deepEqual(m.inside, { back: true, ask: true, park: true, wave: true }, `${width}/${theme}: all subbar items stay inside`);
+        assert.deepEqual(m.overlaps, { backAsk: false, askPark: false, parkWave: false, backWave: false, askWave: false }, `${width}/${theme}: no subbar overlap`);
+        assert.deepEqual(m.hits, { back: true, ask: true, park: true }, `${width}/${theme}: center pointer targets hit each button`);
+        assert.deepEqual(m.clippedStages, [], `${width}/${theme}: no stage label clipping`);
+
+        // Real pointer click at the center of Park opens and closes the confirmation banner.
+        await detail.getByTestId("fd-park").click();
+        await detail.getByTestId("fd-park-confirm").waitFor({ timeout: 5_000 });
+        await detail.getByTestId("fd-park-no").click();
+        assert.equal(await detail.getByTestId("fd-park-confirm").count(), 0);
+
+        // Back returns to Phone Floor with Timeline still highlighted.
+        await detail.getByTestId("fd-back").click();
+        await page.getByTestId("phone-floor-shell").waitFor({ timeout: 10_000 });
+        assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true");
+
+        // Unrelated Chat tab still switches cleanly.
+        await page.locator("#shell-v2-phone-tab-chat").click();
+        assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
+        assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "false");
+        await page.close();
+      }
+    }
+
+    // Wider labels (Resume + Wave 12) at 320px dark/light must wrap cleanly without overlap or dead center tap.
+    for (const theme of ["dark", "light"]) {
+      const { page } = await openPage({
+        contextOptions: { viewport: { width: 320, height: 640 }, colorScheme: theme },
+        initScript: baseInit(theme),
+        routeHandlers: fixture.routeHandlers,
+        url: baseUrl + "/?team=vibesquad&agent=feature%3Awork%3Awork-resume-wide",
+      });
+      const detail = page.getByTestId("feature-detail");
+      await detail.waitFor({ timeout: 15_000 });
+      await detail.getByTestId("fd-park").waitFor({ timeout: 10_000 });
+      await page.waitForTimeout(150);
+      const m = await inspectSubbarAndStages(page);
+      assert.equal(m.parkText, "Resume");
+      assert.equal(m.waveText, "Wave 12");
+      assert.ok(m.docOverflow <= 1, `wide 320/${theme}: doc overflow ${m.docOverflow}px`);
+      assert.ok(m.subbarOverflow <= 1, `wide 320/${theme}: subbar overflow ${m.subbarOverflow}px`);
+      assert.deepEqual(m.inside, { back: true, ask: true, park: true, wave: true }, `wide 320/${theme}: all subbar items stay inside`);
+      assert.deepEqual(m.overlaps, { backAsk: false, askPark: false, parkWave: false, backWave: false, askWave: false }, `wide 320/${theme}: no overlap`);
+      assert.deepEqual(m.hits, { back: true, ask: true, park: true }, `wide 320/${theme}: center pointer targets hit each button`);
+      assert.deepEqual(m.clippedStages, [], `wide 320/${theme}: no stage label clipping`);
+      await detail.getByTestId("fd-park").click();
+      await detail.getByTestId("fd-park-confirm").waitFor({ timeout: 5_000 });
+      await page.close();
+    }
+
+    // Desktop 1440px subbar stays single-row with no overlap or clipping.
+    {
+      const { page } = await openPage({
+        contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+        initScript: baseInit("dark"),
+        routeHandlers: fixture.routeHandlers,
+        url: baseUrl + "/?team=vibesquad&focus=1&agent=feature%3Awork%3Awork-a",
+      });
+      const detail = page.getByTestId("feature-detail");
+      await detail.waitFor({ timeout: 15_000 });
+      // Under final-mock desktop, StationSubbar portals .fd-subbar into feature-detail-frame's shared subbar slot.
+      await page.getByTestId("fd-park").waitFor({ timeout: 10_000 });
+      await page.waitForTimeout(150);
+      const m = await inspectSubbarAndStages(page);
+      assert.ok(m.subbarHeight <= 36, `desktop 1440: subbar stays single-row (${m.subbarHeight}px)`);
+      assert.deepEqual(m.inside, { back: true, ask: true, park: true, wave: true });
+      assert.deepEqual(m.overlaps, { backAsk: false, askPark: false, parkWave: false, backWave: false, askWave: false });
+      assert.deepEqual(m.hits, { back: true, ask: true, park: true });
+      assert.deepEqual(m.clippedStages, []);
+      await page.getByTestId("fd-park").click();
+      await detail.getByTestId("fd-park-confirm").waitFor({ timeout: 5_000 });
+      await page.close();
+    }
+  });
+});

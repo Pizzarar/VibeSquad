@@ -352,6 +352,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    featureFromTimelineRef.current = false;
     setFinishedWorkerNote(null);
     setBoringShownAgent(null);
     setCouncilAsk(null);
@@ -854,6 +855,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    featureFromTimelineRef.current = false;
     setFinishedWorkerNote(null);
     if (stationFallback.target === "Try" || stationFallback.target === "Home") {
       setUtilityTab(stationFallback.target);
@@ -982,6 +984,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    featureFromTimelineRef.current = false;
     setFinishedWorkerNote(null);
     // idea-463: the Bugs lane is a Trinity tab; never open it as a duplicate @<lane> Buddy tab.
     if (isBugsLane(bugs, req.laneId)) {
@@ -1013,6 +1016,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (workerAgentId && shellV2 ? "Chat" : shown === "decide" ? "Needs" : "Chat");
   activeTabRef.current = activeTab;
+  const phoneTabHighlight: ShellV2PhoneTab =
+    shellV2 && featureKey && featureFromTimelineRef.current ? "Timeline" : activeTab;
   const [tryCount, setTryCount] = useState<TryBadgeCount>(null);
   useEffect(() => {
     if (!shellV2 || activeTab === "Home" || activeTab === "Try" || tryCount !== null) return;
@@ -1024,7 +1029,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     }).catch(() => {});
     return () => controller.abort();
   }, [shellV2, activeTab, tryCount]);
-  const tabKey = activeTab.toLowerCase();
+  const tabKey = phoneTabHighlight.toLowerCase();
   const needsHidden = activeTab !== "Needs";
   const keepNeedsMounted = shellV2 && (!needsHidden || proposalBusy || Boolean(decisionUndo));
   useEffect(() => {
@@ -1227,6 +1232,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     else {
       setWorkerAgentId(null);
       setWorkerFromDecide(false);
+      featureFromTimelineRef.current = false;
       setFinishedWorkerNote(null);
       setBoringShownAgent(null);
       setPendingTryItem(null);
@@ -2134,7 +2140,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       )}
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} needsCount={attention.total} needsUnreadable={attention.unreadable} tryCount={tryCount} />
+        <ShellV2PhoneTabs active={phoneTabHighlight} onPick={pickShellTab} needsCount={attention.total} needsUnreadable={attention.unreadable} tryCount={tryCount} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}
