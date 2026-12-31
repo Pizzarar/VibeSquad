@@ -688,6 +688,65 @@ export type ProjectedTimingResult = {
   clearedQuietFrozen: boolean;
 };
 
+const BLOCKED_WORK_STATES = new Set(["blocked", "parked", "held", "failed", "error", "errored"]);
+
+function applyClearedQuietAgents(input: {
+  timing: FeatureRowTiming;
+  row: { state: WorkState; stopped?: boolean };
+  clearedAgentIds: ReadonlySet<string>;
+  agentsById: ReadonlyMap<string, PaseoAgent>;
+  now: number;
+  keepRowFrozen?: boolean;
+}): ProjectedTimingResult {
+  const { timing, row, clearedAgentIds, agentsById, now, keepRowFrozen = false } = input;
+  if (clearedAgentIds.size === 0) {
+    return { timing, clearedQuietBadge: false, clearedQuietFrozen: false };
+  }
+
+  let clearedQuietBadge = false;
+  const projectedBadges = timing.agentBadges.map(badge => {
+    if (clearedAgentIds.has(badge.id) && badge.frozen) {
+      clearedQuietBadge = true;
+      return { ...badge, frozen: false };
+    }
+    return badge;
+  });
+
+  const liveWorkers = projectedBadges.filter(b => {
+    if (b.role !== "worker" && b.role !== "reviewer") return false;
+    return isLiveRosterAgent(agentsById.get(b.id));
+  });
+  const remainingWorkers = liveWorkers.filter(b => !clearedAgentIds.has(b.id));
+  const allRemainingStalled = remainingWorkers.length > 0 && remainingWorkers.every(b => {
+    const a = agentsById.get(b.id);
+    return a ? stalledReason(a, now) !== null : b.frozen;
+  });
+
+  const hasRealRowError = row.state === "errored" || row.stopped === true;
+  const stillFrozen = !timing.neverStarted && !timing.askOpen && (hasRealRowError || keepRowFrozen || allRemainingStalled);
+  const clearedQuietFrozen = timing.frozenMs !== null && !stillFrozen;
+
+  if (!clearedQuietBadge && !clearedQuietFrozen) {
+    return { timing, clearedQuietBadge: false, clearedQuietFrozen: false };
+  }
+
+  const plainReason =
+    clearedQuietFrozen && timing.plainReason && /^Stalled:\s*no update/i.test(timing.plainReason)
+      ? undefined
+      : timing.plainReason;
+
+  return {
+    timing: {
+      ...timing,
+      frozenMs: stillFrozen ? timing.frozenMs : null,
+      agentBadges: projectedBadges,
+      ...(plainReason !== timing.plainReason ? { plainReason } : {}),
+    },
+    clearedQuietBadge,
+    clearedQuietFrozen,
+  };
+}
+
 /**
  * Derive a presentation-only copy of a single row's FeatureRowTiming that removes ONLY the matched agent's
  * quiet-only stall contribution while a live feed carries a fresh queue beat (120s) or reporter event (10m).
@@ -712,48 +771,145 @@ export function projectTimingForSuiteMatch(input: {
   if (!isQuietOnlyStall(matchedAgent, now)) {
     return { timing, clearedQuietBadge: false, clearedQuietFrozen: false };
   }
-
-  let clearedQuietBadge = false;
-  const projectedBadges = timing.agentBadges.map(badge => {
-    if (badge.id === matched.agentId && badge.frozen) {
-      clearedQuietBadge = true;
-      return { ...badge, frozen: false };
-    }
-    return badge;
+  return applyClearedQuietAgents({
+    timing,
+    row,
+    clearedAgentIds: new Set([matched.agentId]),
+    agentsById,
+    now,
   });
+}
 
-  const liveWorkers = projectedBadges.filter(b => {
-    if (b.role !== "worker" && b.role !== "reviewer") return false;
-    return isLiveRosterAgent(agentsById.get(b.id));
-  });
-  const remainingWorkers = liveWorkers.filter(b => b.id !== matched.agentId);
-  const allRemainingStalled = remainingWorkers.length > 0 && remainingWorkers.every(b => {
-    const a = agentsById.get(b.id);
-    return a ? stalledReason(a, now) !== null : b.frozen;
-  });
+export type SuiteProjectionPiece = {
+  key: string;
+  rowKey: string | null;
+  state: string;
+  agentIds: readonly string[];
+  unit?: string | null;
+  hold?: boolean;
+  hasActionableItems?: boolean;
+};
 
-  const hasRealRowError = row.state === "errored" || row.stopped === true;
-  const stillFrozen = !timing.neverStarted && !timing.askOpen && (hasRealRowError || allRemainingStalled);
-  const clearedQuietFrozen = timing.frozenMs !== null && !stillFrozen;
+export type SuiteProjectionRow = {
+  key: string;
+  workIds?: readonly string[];
+  state: WorkState;
+  stopped?: boolean;
+  errors?: readonly { id: string }[];
+};
 
-  if (!clearedQuietBadge && !clearedQuietFrozen) {
-    return { timing, clearedQuietBadge: false, clearedQuietFrozen: false };
+export type SuiteRowsProjectionResult = {
+  rows: Record<string, FeatureRowTiming>;
+  clearedFrozenRowKeys: Set<string>;
+  changed: boolean;
+};
+
+/**
+ * Apply matching fresh suite evidence to every unambiguously linked frozen piece across timeline rows BEFORE grouping.
+ * Never mutates input timing rows and never clears unrelated, ambiguous, stale, held, blocked, parked, auth/permission,
+ * tool-ceiling, or hard-error pieces or sibling agents.
+ */
+export function projectRowsForSuiteProgress(input: {
+  timingRows: Record<string, FeatureRowTiming>;
+  featureRows: readonly SuiteProjectionRow[];
+  piecesByRow: ReadonlyMap<string, readonly SuiteProjectionPiece[]>;
+  suiteItems: readonly SuiteProgressItem[];
+  projectId: string | null | undefined;
+  work: readonly SchedulerWork[];
+  agents: readonly PaseoAgent[];
+  agentsById: ReadonlyMap<string, PaseoAgent>;
+  now: number;
+  feedLive: boolean;
+}): SuiteRowsProjectionResult {
+  const { timingRows, featureRows, piecesByRow, suiteItems, projectId, work, agents, agentsById, now, feedLive } = input;
+  const clearedFrozenRowKeys = new Set<string>();
+  if (!projectId || !feedLive || suiteItems.length === 0) {
+    return { rows: timingRows, clearedFrozenRowKeys, changed: false };
   }
 
-  const plainReason =
-    clearedQuietFrozen && timing.plainReason && /^Stalled:\s*no update/i.test(timing.plainReason)
-      ? undefined
-      : timing.plainReason;
+  const workById = new Map<string, SchedulerWork>();
+  for (const w of work) {
+    const wid = norm(w?.workId);
+    if (wid) workById.set(wid, w);
+  }
+
+  let nextRows: Record<string, FeatureRowTiming> | null = null;
+
+  for (const row of featureRows) {
+    const rowTiming = timingRows[row.key];
+    if (!rowTiming) continue;
+    const rowPieces = piecesByRow.get(row.key);
+    if (!rowPieces || rowPieces.length === 0) continue;
+
+    const multiPiece = rowPieces.length > 1;
+    const rowWorkIds = row.workIds ?? (row.key.startsWith("work:") ? [row.key.slice(5)] : []);
+    const rowErrorAgentIds = new Set((row.errors ?? []).map(e => clean(e?.id)).filter(Boolean));
+    const agentPieceCount = new Map<string, number>();
+    if (multiPiece) {
+      for (const piece of rowPieces) {
+        for (const rawId of new Set(piece.agentIds.map(clean).filter(Boolean))) {
+          agentPieceCount.set(rawId, (agentPieceCount.get(rawId) ?? 0) + 1);
+        }
+      }
+    }
+
+    const clearedAgentIds = new Set<string>();
+    const clearedPieceKeys = new Set<string>();
+
+    for (const piece of rowPieces) {
+      if (piece.state !== "frozen" || piece.hold || piece.hasActionableItems) continue;
+      const matched = matchSuiteProgressForSelection({
+        items: suiteItems,
+        projectId,
+        rowKey: row.key,
+        rowWorkIds,
+        rowAgentIds: piece.agentIds,
+        pieceUnit: piece.unit ?? null,
+        multiPiece,
+        work,
+        agents,
+      });
+      if (!matched) continue;
+      if (!isFreshSuiteEvidence(matched.item, now, feedLive)) continue;
+      const matchedWork = workById.get(norm(matched.workId));
+      if (matchedWork && BLOCKED_WORK_STATES.has(norm(matchedWork.state))) continue;
+      if (rowErrorAgentIds.has(matched.agentId)) continue;
+      if (multiPiece && (agentPieceCount.get(matched.agentId) ?? 0) > 1) continue;
+      if (!isQuietOnlyStall(agentsById.get(matched.agentId), now)) continue;
+
+      clearedAgentIds.add(matched.agentId);
+      const otherStalledOnPiece = piece.agentIds.some(rawId => {
+        const id = clean(rawId);
+        if (!id || id === matched.agentId) return false;
+        if (rowErrorAgentIds.has(id)) return true;
+        const a = agentsById.get(id);
+        return a ? stalledReason(a, now) !== null : false;
+      });
+      if (!otherStalledOnPiece) clearedPieceKeys.add(piece.key);
+    }
+
+    if (clearedAgentIds.size === 0) continue;
+
+    const keepRowFrozen = multiPiece && rowPieces.some(p => p.state === "frozen" && !clearedPieceKeys.has(p.key));
+    const projected = applyClearedQuietAgents({
+      timing: rowTiming,
+      row,
+      clearedAgentIds,
+      agentsById,
+      now,
+      keepRowFrozen,
+    });
+    if ((projected.clearedQuietBadge || projected.clearedQuietFrozen) && projected.timing) {
+      if (!nextRows) nextRows = { ...timingRows };
+      nextRows[row.key] = projected.timing;
+      if (projected.clearedQuietFrozen) clearedFrozenRowKeys.add(row.key);
+    }
+  }
 
   return {
-    timing: {
-      ...timing,
-      frozenMs: stillFrozen ? timing.frozenMs : null,
-      agentBadges: projectedBadges,
-      ...(plainReason !== timing.plainReason ? { plainReason } : {}),
-    },
-    clearedQuietBadge,
-    clearedQuietFrozen,
+    rows: nextRows ?? timingRows,
+    clearedFrozenRowKeys,
+    changed: nextRows !== null,
   };
 }
 
