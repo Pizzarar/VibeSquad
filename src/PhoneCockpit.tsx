@@ -303,6 +303,12 @@ function writeSavedPhoneTab(tab: ShellV2PhoneTab): void {
   try { sessionStorage.setItem(PHONE_TAB_SESSION_KEY, tab); } catch { /* ignore storage errors */ }
 }
 
+function isFeatureFromTimelineHistory(agentId: string | null): boolean {
+  if (typeof history === "undefined" || !history.state?.phoneFeatureFromTimeline) return false;
+  const route = resolveTabKind(agentId);
+  return route?.kind === "feature" && Boolean(route.featureKey?.trim());
+}
+
 function initialPhoneLocation(shellV2: boolean): { utility: "Home" | "Timeline" | "Try" | null; decide: boolean } {
   if (!shellV2) return { utility: null, decide: false };
   if (typeof location !== "undefined") {
@@ -460,7 +466,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [finishedWorkerNote, setFinishedWorkerNote] = useState<string | null>(null);
   const workerFromDecideRef = useRef(false);
   workerFromDecideRef.current = workerFromDecide;
-  const featureFromTimelineRef = useRef(false);
+  const [initialFeatureFromTimeline] = useState(() => isFeatureFromTimelineHistory(workerAgentId));
+  const featureFromTimelineRef = useRef(initialFeatureFromTimeline);
   const [menu, setMenu] = useState(false);
   const quotaWarningCount = usePhoneQuotaWarnings();
   const moreBtnRef = useRef<HTMLButtonElement>(null);
@@ -723,7 +730,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         setWorkerAgentId(nextAgent);
         setWorkerTeamParam(nextTeam);
         setWorkerFromDecide(Boolean(history.state?.phoneWorkerFromDecide));
-        featureFromTimelineRef.current = Boolean(history.state?.phoneFeatureFromTimeline);
+        featureFromTimelineRef.current = isFeatureFromTimelineHistory(nextAgent);
         setSurface((cur) => (cur === "decide" ? "overlord" : cur));
         if (changed) {
           pendingPopFocusRef.current = "worker";
@@ -895,6 +902,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    featureFromTimelineRef.current = false;
     setUtilityTab(null);
     setSurface("overlord");
     setFinishedWorkerNote(targetId);
@@ -927,6 +935,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         params.delete("view");
         const next = `${location.pathname}?${params.toString()}${location.hash}`;
         const base = withoutPhoneLayers(history.state) ?? {};
+        delete base.phoneWorkerFromDecide;
+        delete base.phoneFeatureFromTimeline;
         history.pushState({
           ...base,
           phoneWorkerPushed: true,
@@ -963,6 +973,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
     setWorkerFromDecide(false);
+    featureFromTimelineRef.current = false;
     setBoringShownAgent(null);
     setUtilityTab(null);
     if (typeof history !== "undefined" && typeof location !== "undefined") {
@@ -1513,6 +1524,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                         if (nextState && workerAgentId) {
                           delete nextState.phoneWorkerPushed;
                           delete nextState.phoneWorkerFromDecide;
+                          delete nextState.phoneFeatureFromTimeline;
                         }
                         history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
                         armPhoneLayerReplace();
@@ -2066,6 +2078,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 setPendingTryItem({ projectId, key: itemKey });
                 setWorkerAgentId(null);
                 setWorkerFromDecide(false);
+                featureFromTimelineRef.current = false;
                 setFinishedWorkerNote(null);
                 setBoringShownAgent(null);
                 setUtilityTab("Try");
@@ -2077,6 +2090,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 setPendingTryItem(null);
                 setWorkerAgentId(null);
                 setWorkerFromDecide(false);
+                featureFromTimelineRef.current = false;
                 setFinishedWorkerNote(null);
                 setBoringShownAgent(null);
                 setUtilityTab("Try");

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { browserSkipReason, findBrowser, REPO_ROOT, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import {
   __resetSuiteProgressStoreForTest,
   formatSuiteProgress,
@@ -1286,7 +1286,7 @@ test("browser phone (390px): cold ?agent=feature:... link opens FeatureDetailVie
 
 // ─── idea-4521: Phone FeatureDetail subbar overlap, stage labels & Timeline tab highlight ─
 
-test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDetail subbar targets, stage labels, Timeline tab highlight, and Back", { skip, timeout: 120_000 }, async t => {
+test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDetail subbar targets, stage labels, Timeline tab highlight, reload/Back/Forward, and shipped fonts", { skip, timeout: 180_000 }, async t => {
   const heldWork = {
     workId: "work-resume-wide",
     project: "vibesquad",
@@ -1311,12 +1311,37 @@ test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDeta
     filesSeenIncomplete: false,
   };
   const fixture = makeBrowserFixture({ suiteItems: [runningItem], skin: "final-mock", extraWork: [heldWork] });
+  const distFontsDir = path.join(REPO_ROOT, "dist", "fonts");
+  const distAssetsDir = path.join(REPO_ROOT, "dist", "assets");
+  const shippedFontRoute = [
+    /\.(woff2?|ttf|otf|eot)(?:\?|$)/i,
+    (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      const baseDir = pathname.startsWith("/fonts/") ? distFontsDir : pathname.startsWith("/assets/") ? distAssetsDir : null;
+      const name = path.basename(pathname);
+      const file = baseDir ? path.join(baseDir, name) : null;
+      if (file && fs.existsSync(file)) {
+        const ext = path.extname(name).toLowerCase();
+        const contentType = ext === ".woff" ? "font/woff" : ext === ".ttf" ? "font/ttf" : "font/woff2";
+        return route.fulfill({ status: 200, contentType, body: fs.readFileSync(file) });
+      }
+      return route.fulfill({ status: 200, contentType: "font/woff2", body: "" });
+    },
+  ];
+  const subbarRoutes = [...fixture.routeHandlers, shippedFontRoute];
   const baseInit = (theme) => fixture.initScript
     .replace('localStorage.setItem("vs.theme", "dark");', `localStorage.setItem("vs.theme", ${JSON.stringify(theme)});`)
     .replace(
       'localStorage.setItem("vs.timeline.promiseView.v2", "timeline");',
       'localStorage.setItem("vs.timeline.promiseView.v2", "floor");\n    sessionStorage.setItem("vs.phone.shellTab", "Timeline");',
     );
+  const assertShippedFontLoaded = async (page, label) => {
+    const loaded = await page.evaluate(async () => {
+      await document.fonts.ready;
+      return [...new Set([...document.fonts].filter(f => f.status === "loaded").map(f => f.family.replace(/^["']|["']$/g, "")))];
+    });
+    assert.ok(loaded.includes("Plus Jakarta Sans"), `${label}: expected shipped Plus Jakarta Sans loaded, got ${JSON.stringify(loaded)}`);
+  };
 
   const inspectSubbarAndStages = async (page) => page.evaluate(() => {
     const rectOf = (sel) => {
@@ -1374,7 +1399,7 @@ test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDeta
         const { page } = await openPage({
           contextOptions: { viewport: { width, height: width === 320 ? 640 : 844 }, colorScheme: theme },
           initScript: baseInit(theme),
-          routeHandlers: fixture.routeHandlers,
+          routeHandlers: subbarRoutes,
           url: baseUrl + "/?team=vibesquad",
         });
         await page.getByTestId("phone-floor-shell").waitFor({ timeout: 15_000 });
@@ -1393,12 +1418,22 @@ test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDeta
         const detail = page.getByTestId("feature-detail");
         await detail.waitFor({ timeout: 10_000 });
         await detail.getByTestId("fd-park").waitFor({ timeout: 10_000 });
+        await assertShippedFontLoaded(page, `${width}/${theme}`);
         await page.waitForTimeout(150);
 
+        const assertTimelineSelected = async (step) => {
+          assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true", `${width}/${theme} (${step}): Timeline tab should be selected`);
+          assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "false", `${width}/${theme} (${step}): Chat tab must not be selected`);
+          assert.equal(await page.locator("#shell-v2-phone-panel").getAttribute("aria-labelledby"), "shell-v2-phone-tab-timeline", `${width}/${theme} (${step}): panel aria-labelledby`);
+        };
+        const assertChatSelected = async (step) => {
+          assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true", `${width}/${theme} (${step}): Chat tab should be selected`);
+          assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "false", `${width}/${theme} (${step}): Timeline tab must not be selected`);
+          assert.equal(await page.locator("#shell-v2-phone-panel").getAttribute("aria-labelledby"), "shell-v2-phone-tab-chat", `${width}/${theme} (${step}): panel aria-labelledby`);
+        };
+
         // Tab highlight reflects Timeline origin (not misleading Chat), and aria-labelledby agrees.
-        assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true", `${width}/${theme}: Timeline tab should stay selected`);
-        assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "false", `${width}/${theme}: Chat tab must not be selected`);
-        assert.equal(await page.locator("#shell-v2-phone-panel").getAttribute("aria-labelledby"), "shell-v2-phone-tab-timeline");
+        await assertTimelineSelected("initial open");
 
         const m = await inspectSubbarAndStages(page);
         assert.ok(m.docOverflow <= 1, `${width}/${theme}: doc overflow ${m.docOverflow}px`);
@@ -1414,60 +1449,142 @@ test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDeta
         await detail.getByTestId("fd-park-no").click();
         assert.equal(await detail.getByTestId("fd-park-confirm").count(), 0);
 
+        // M1: actual browser reload on Feature opened from Timeline restores Timeline highlight, ARIA, and Back -> Floor.
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await detail.waitFor({ timeout: 15_000 });
+        await detail.getByTestId("fd-park").waitFor({ timeout: 10_000 });
+        await assertShippedFontLoaded(page, `${width}/${theme} reload`);
+        assert.equal(await page.evaluate(() => Boolean(history.state?.phoneFeatureFromTimeline)), true, `${width}/${theme}: history entry retains phoneFeatureFromTimeline after reload`);
+        await assertTimelineSelected("after reload");
+        const mReload = await inspectSubbarAndStages(page);
+        assert.deepEqual(mReload.inside, { back: true, ask: true, park: true, wave: true }, `${width}/${theme} reload: all subbar items stay inside`);
+        assert.deepEqual(mReload.overlaps, { backAsk: false, askPark: false, parkWave: false, backWave: false, askWave: false }, `${width}/${theme} reload: no subbar overlap`);
+        assert.deepEqual(mReload.hits, { back: true, ask: true, park: true }, `${width}/${theme} reload: center pointer targets hit each button`);
+        assert.deepEqual(mReload.clippedStages, [], `${width}/${theme} reload: no stage label clipping`);
+
         // Back returns to Phone Floor with Timeline still highlighted.
         await detail.getByTestId("fd-back").click();
         await page.getByTestId("phone-floor-shell").waitFor({ timeout: 10_000 });
-        assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true");
+        await assertTimelineSelected("after fd-back");
 
-        // Unrelated Chat tab still switches cleanly.
+        // Browser Forward returns to Feature with Timeline still highlighted, then Back returns to Floor.
+        await page.goForward();
+        await detail.waitFor({ timeout: 10_000 });
+        await assertTimelineSelected("after goForward");
+        await page.goBack();
+        await page.getByTestId("phone-floor-shell").waitFor({ timeout: 10_000 });
+        await assertTimelineSelected("after goBack");
+
+        // Switching away to Chat tab clears Timeline highlight cleanly.
+        await page.goForward();
+        await detail.waitFor({ timeout: 10_000 });
+        await assertTimelineSelected("before Chat switch");
         await page.locator("#shell-v2-phone-tab-chat").click();
-        assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
-        assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "false");
+        await assertChatSelected("after Chat switch");
+        assert.equal(await detail.count(), 0, `${width}/${theme}: switching to Chat leaves FeatureDetail`);
         await page.close();
       }
     }
 
-    // Wider labels (Resume + Wave 12) at 320px dark/light must wrap cleanly without overlap or dead center tap.
-    for (const theme of ["dark", "light"]) {
+    // M1 extra: child worker opened from Timeline-origin Feature must not inherit phoneFeatureFromTimeline,
+    // and cold link / mismatched stale worker history state must stay on Chat tab.
+    {
       const { page } = await openPage({
-        contextOptions: { viewport: { width: 320, height: 640 }, colorScheme: theme },
-        initScript: baseInit(theme),
-        routeHandlers: fixture.routeHandlers,
-        url: baseUrl + "/?team=vibesquad&agent=feature%3Awork%3Awork-resume-wide",
+        contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: "dark" },
+        initScript: baseInit("dark"),
+        routeHandlers: subbarRoutes,
+        url: baseUrl + "/?team=vibesquad",
       });
+      await page.getByTestId("phone-floor-shell").waitFor({ timeout: 15_000 });
+      const cardA = page.getByTestId("floor-station-work:work-a");
+      const moreMoving = page.getByTestId("floor-moving-more");
+      await cardA.or(moreMoving).first().waitFor({ timeout: 10_000 });
+      if (!(await cardA.isVisible()) && (await moreMoving.isVisible())) {
+        await moreMoving.click();
+      }
+      await cardA.waitFor({ timeout: 10_000 });
+      await cardA.click();
+      await page.getByTestId("floor-inspector").getByTestId("floor-insp-feature").click();
       const detail = page.getByTestId("feature-detail");
-      await detail.waitFor({ timeout: 15_000 });
-      await detail.getByTestId("fd-park").waitFor({ timeout: 10_000 });
-      await page.waitForTimeout(150);
-      const m = await inspectSubbarAndStages(page);
-      assert.equal(m.parkText, "Resume");
-      assert.equal(m.waveText, "Wave 12");
-      assert.ok(m.docOverflow <= 1, `wide 320/${theme}: doc overflow ${m.docOverflow}px`);
-      assert.ok(m.subbarOverflow <= 1, `wide 320/${theme}: subbar overflow ${m.subbarOverflow}px`);
-      assert.deepEqual(m.inside, { back: true, ask: true, park: true, wave: true }, `wide 320/${theme}: all subbar items stay inside`);
-      assert.deepEqual(m.overlaps, { backAsk: false, askPark: false, parkWave: false, backWave: false, askWave: false }, `wide 320/${theme}: no overlap`);
-      assert.deepEqual(m.hits, { back: true, ask: true, park: true }, `wide 320/${theme}: center pointer targets hit each button`);
-      assert.deepEqual(m.clippedStages, [], `wide 320/${theme}: no stage label clipping`);
-      await detail.getByTestId("fd-park").click();
-      await detail.getByTestId("fd-park-confirm").waitFor({ timeout: 5_000 });
+      await detail.waitFor({ timeout: 10_000 });
+      await detail.locator(".fd-worker-name").first().waitFor({ timeout: 10_000 });
+      await detail.locator(".fd-worker-name").first().click();
+      await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "rn-w1", null, { timeout: 10_000 });
+      assert.equal(await page.evaluate(() => Boolean(history.state?.phoneFeatureFromTimeline)), false, "child worker must not inherit phoneFeatureFromTimeline");
+      assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
+      assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "false");
+      await page.goBack();
+      await detail.waitFor({ timeout: 10_000 });
+      assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true", "returning from child worker restores Feature Timeline highlight");
+      await page.goBack();
+      await page.getByTestId("phone-floor-shell").waitFor({ timeout: 10_000 });
+      assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "true");
+
+      // Mismatched stale phoneFeatureFromTimeline on a non-feature worker route is ignored on reload.
+      await page.goto(baseUrl + "/?team=vibesquad&agent=rn-w1", { waitUntil: "domcontentloaded" });
+      await page.waitForTimeout(200);
+      await page.evaluate(() => history.replaceState({ phoneWorkerPushed: true, phoneFeatureFromTimeline: true }, "", location.href));
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.locator("#shell-v2-phone-tab-chat").waitFor({ timeout: 10_000 });
+      assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true", "stale flag on normal worker must keep Chat tab");
+      assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "false");
+      assert.equal(await page.locator("#shell-v2-phone-panel").getAttribute("aria-labelledby"), "shell-v2-phone-tab-chat");
       await page.close();
     }
 
-    // Desktop 1440px subbar stays single-row with no overlap or clipping.
-    {
+    // Wider labels (Resume + Wave 12) at 320px and 390px (dark/light) with shipped fonts.
+    for (const width of [320, 390]) {
+      for (const theme of ["dark", "light"]) {
+        const { page } = await openPage({
+          contextOptions: { viewport: { width, height: width === 320 ? 640 : 844 }, colorScheme: theme },
+          initScript: baseInit(theme),
+          routeHandlers: subbarRoutes,
+          url: baseUrl + "/?team=vibesquad&agent=feature%3Awork%3Awork-resume-wide",
+        });
+        const detail = page.getByTestId("feature-detail");
+        await detail.waitFor({ timeout: 15_000 });
+        await detail.getByTestId("fd-park").waitFor({ timeout: 10_000 });
+        await assertShippedFontLoaded(page, `wide ${width}/${theme}`);
+        await page.waitForTimeout(150);
+        // Cold link stays on Chat tab (no phoneFeatureFromTimeline in history).
+        assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true", `wide ${width}/${theme}: cold link stays on Chat`);
+        assert.equal(await page.locator("#shell-v2-phone-tab-timeline").getAttribute("aria-selected"), "false", `wide ${width}/${theme}: cold link must not select Timeline`);
+        const m = await inspectSubbarAndStages(page);
+        assert.equal(m.parkText, "Resume");
+        assert.equal(m.waveText, "Wave 12");
+        assert.ok(m.docOverflow <= 1, `wide ${width}/${theme}: doc overflow ${m.docOverflow}px`);
+        assert.ok(m.subbarOverflow <= 1, `wide ${width}/${theme}: subbar overflow ${m.subbarOverflow}px`);
+        assert.deepEqual(m.inside, { back: true, ask: true, park: true, wave: true }, `wide ${width}/${theme}: all subbar items stay inside`);
+        assert.deepEqual(m.overlaps, { backAsk: false, askPark: false, parkWave: false, backWave: false, askWave: false }, `wide ${width}/${theme}: no overlap`);
+        assert.deepEqual(m.hits, { back: true, ask: true, park: true }, `wide ${width}/${theme}: center pointer targets hit each button`);
+        assert.deepEqual(m.clippedStages, [], `wide ${width}/${theme}: no stage label clipping`);
+        await detail.getByTestId("fd-park").click();
+        await detail.getByTestId("fd-park-confirm").waitFor({ timeout: 5_000 });
+        await page.close();
+      }
+    }
+
+    // Desktop 1440px subbar stays single-row with no overlap or clipping for both Park and Resume + Wave 12.
+    for (const [label, key, expectedPark, expectedWave] of [
+      ["Park", "work-a", "Park", "Wave 1"],
+      ["Resume", "work-resume-wide", "Resume", "Wave 12"],
+    ]) {
       const { page } = await openPage({
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
         initScript: baseInit("dark"),
-        routeHandlers: fixture.routeHandlers,
-        url: baseUrl + "/?team=vibesquad&focus=1&agent=feature%3Awork%3Awork-a",
+        routeHandlers: subbarRoutes,
+        url: baseUrl + `/?team=vibesquad&focus=1&agent=feature%3Awork%3A${key}`,
       });
       const detail = page.getByTestId("feature-detail");
       await detail.waitFor({ timeout: 15_000 });
       // Under final-mock desktop, StationSubbar portals .fd-subbar into feature-detail-frame's shared subbar slot.
       await page.getByTestId("fd-park").waitFor({ timeout: 10_000 });
+      await assertShippedFontLoaded(page, `desktop 1440 ${label}`);
       await page.waitForTimeout(150);
       const m = await inspectSubbarAndStages(page);
-      assert.ok(m.subbarHeight <= 36, `desktop 1440: subbar stays single-row (${m.subbarHeight}px)`);
+      assert.equal(m.parkText, expectedPark, `desktop 1440 ${label}: button label`);
+      assert.equal(m.waveText, expectedWave, `desktop 1440 ${label}: wave label`);
+      assert.ok(m.subbarHeight <= 36, `desktop 1440 ${label}: subbar stays single-row (${m.subbarHeight}px)`);
       assert.deepEqual(m.inside, { back: true, ask: true, park: true, wave: true });
       assert.deepEqual(m.overlaps, { backAsk: false, askPark: false, parkWave: false, backWave: false, askWave: false });
       assert.deepEqual(m.hits, { back: true, ask: true, park: true });
