@@ -2039,6 +2039,47 @@ test("idea-4130 L2: Vault Apply skips an occupied base folder and reuses the sib
   }
 }));
 
+test("idea-4507: stale-base ensureSession refuses a registered -r02 worktree renamed off storybook/review-* with 409", async () => withGitEnv(async () => {
+  const fake = makeFakeRepo();
+  const base = "storybook/review-2026-12-26";
+  const r02 = `${base}-r02`;
+  const r03 = `${base}-r03`;
+  const wtRoot = path.join(fake.root, "wt");
+  const mp = wtPathFor(wtRoot);
+  const now = new Date("2026-12-26T15:00:00Z");
+  try {
+    const api = marksFor(fake.clone, { now: () => new Date("2026-12-26T10:00:00Z"), autoCommitMs: 0, managedPath: mp });
+    await api.set([{ target: BIO, action: "ok" }]);
+    await api.commit();
+
+    // Advance origin/main so today's base review branch is behind main with no applied edits.
+    fs.writeFileSync(path.join(fake.origin, "README.md"), "afternoon main\n", "utf8");
+    git(fake.origin, "add", "README.md");
+    git(fake.origin, "commit", "-q", "-m", "main afternoon commit");
+    git(fake.clone, "fetch", "-q", "origin");
+
+    // Create numbered sibling -r02, then rename its checked-out branch to an ordinary branch.
+    const sib = await ensureSession(fake.clone, { now, create: true, managedPath: mp });
+    assert.equal(sib.branch, r02);
+    const sibHead = git(sib.path, "rev-parse", "HEAD");
+    git(sib.path, "branch", "-m", "ordinary-branch");
+
+    const readSes = await ensureSession(fake.clone, { now, create: false, managedPath: mp });
+    assert.equal(readSes.freshBranch, r02, "read-only session must not skip registered -r02 to -r03");
+
+    await assert.rejects(
+      ensureSession(fake.clone, { now, create: true, managedPath: mp }),
+      (e) => e.status === 409 && new RegExp(`review worktree folder already exists but is not on ${r02}`).test(e.message),
+    );
+    assert.equal(git(sib.path, "branch", "--show-current"), "ordinary-branch", "ordinary branch left intact");
+    assert.equal(git(sib.path, "rev-parse", "HEAD"), sibHead, "ordinary branch HEAD left intact");
+    assert.equal(fs.existsSync(mp(fake.clone, r03)), false, "no -r03 sibling folder created");
+    assert.equal(git(fake.clone, "for-each-ref", "--format=%(refname:short)", `refs/heads/${r03}`), "", "no -r03 branch created");
+  } finally {
+    fake.cleanup();
+  }
+}));
+
 test("vault-fresh-base: analyzeReviewMarks / applyCarriedMarks handle missing and ambiguous rows", () => {
   const rev = applyMarks(SHEET_TEXT, [
     { target: T.armory, action: "ok" },
