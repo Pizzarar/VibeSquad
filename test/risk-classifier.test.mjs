@@ -4,6 +4,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseSync } from "vite";
 import { classifyRisk, effectiveStakes, reviewRisk, STAKES_VALUES } from "../server/risk-classifier.mjs";
 
 for (const [capability, floor, paths] of [
@@ -78,51 +79,362 @@ test("idea-3566: a test-only change to a store-named test is normal, the real st
   assert.deepEqual(classifyRisk(["server/desk-answer-store.mjs"]).capabilities, ["persistence"]);
 });
 
-// Static and dynamic imports, side-effect imports, and re-exports.
-const importRe = /(?:^|[\s;])(?:import|export)\b\s*(type\s+)?(?:[^"'`;]*?\bfrom\s*)?["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']/g;
+function walkAst(node, visit) {
+  if (!node || typeof node !== "object") return;
+  if (typeof node.type === "string") visit(node);
+  for (const key of Object.keys(node)) {
+    if (key === "start" || key === "end" || key === "type") continue;
+    const val = node[key];
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item && typeof item === "object" && typeof item.type === "string") {
+          walkAst(item, visit);
+        }
+      }
+    } else if (val && typeof val === "object" && typeof val.type === "string") {
+      walkAst(val, visit);
+    }
+  }
+}
+
+function staticStringValue(node) {
+  if (!node || typeof node !== "object") return null;
+  if (node.type === "Literal" && typeof node.value === "string") return node.value;
+  if (node.type === "TemplateLiteral" && node.expressions.length === 0 && node.quasis.length === 1) {
+    return node.quasis[0].value.cooked ?? node.quasis[0].value.raw;
+  }
+  return null;
+}
+
+function unwrapExpr(node) {
+  let cur = node;
+  while (cur && typeof cur === "object") {
+    if (
+      cur.type === "ParenthesizedExpression"
+      || cur.type === "ChainExpression"
+      || cur.type === "TSAsExpression"
+      || cur.type === "TSSatisfiesExpression"
+      || cur.type === "TSNonNullExpression"
+      || cur.type === "TSTypeAssertion"
+    ) {
+      cur = cur.expression;
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
+function calleeName(callee) {
+  const node = unwrapExpr(callee);
+  if (!node) return null;
+  if (node.type === "Identifier") return node.name;
+  if (node.type === "MemberExpression") {
+    if (!node.computed && node.property?.type === "Identifier") return node.property.name;
+    if (node.computed) return staticStringValue(node.property);
+  }
+  return null;
+}
+
+function propertyKeyName(prop) {
+  if (!prop || prop.type !== "Property") return null;
+  if (!prop.computed && prop.key?.type === "Identifier") return prop.key.name;
+  return staticStringValue(prop.key);
+}
+
+// Syntax-aware JS/TS/JSX/TSX dependency and request extractor using Vite's OXC parser.
+function extractJsDependencies(path, source) {
+  const { program, errors } = parseSync(path, source);
+  assert.deepEqual(errors, [], path + " failed to parse");
+  const imports = [];
+  let hasRequire = false;
+  const fetches = [];
+  let hasMethodProp = false;
+
+  walkAst(program, (node) => {
+    if (node.type === "ImportDeclaration" && node.source) {
+      const typeOnly = node.importKind === "type"
+        || (node.specifiers.length > 0 && node.specifiers.every(s => s.importKind === "type"));
+      imports.push({ spec: node.source.value, typeOnly });
+    } else if (node.type === "ExportNamedDeclaration" && node.source) {
+      const typeOnly = node.exportKind === "type"
+        || (node.specifiers.length > 0 && node.specifiers.every(s => s.exportKind === "type"));
+      imports.push({ spec: node.source.value, typeOnly });
+    } else if (node.type === "ExportAllDeclaration" && node.source) {
+      imports.push({ spec: node.source.value, typeOnly: node.exportKind === "type" });
+    } else if (node.type === "ImportExpression") {
+      imports.push({ spec: staticStringValue(node.source) ?? "<dynamic import>", typeOnly: false });
+    } else if (node.type === "TSImportEqualsDeclaration" && node.moduleReference?.type === "TSExternalModuleReference") {
+      hasRequire = true;
+      imports.push({
+        spec: staticStringValue(node.moduleReference.expression) ?? "<dynamic require>",
+        typeOnly: node.importKind === "type",
+      });
+    } else if (node.type === "CallExpression") {
+      const name = calleeName(node.callee);
+      if (name === "require") {
+        hasRequire = true;
+      } else if (name === "fetch") {
+        fetches.push(source.slice(node.start, node.end));
+      }
+    } else if (node.type === "ObjectExpression") {
+      for (const prop of node.properties) {
+        if (propertyKeyName(prop) === "method") hasMethodProp = true;
+      }
+    }
+  });
+
+  return { imports, hasRequire, fetches, hasMethodProp };
+}
+
+function stripCssComments(source) {
+  let out = "";
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i];
+    if (ch === "/" && source[i + 1] === "*") {
+      i += 2;
+      out += " ";
+      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) i++;
+      if (i < len) i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < len) {
+        const c = source[i];
+        out += c;
+        i++;
+        if (c === "\\" && i < len) {
+          out += source[i];
+          i++;
+        } else if (c === quote) {
+          break;
+        }
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function assertUiSource(path, source, allowed, existingFetch) {
+  if (path.endsWith(".css")) {
+    const css = stripCssComments(source);
+    assert.doesNotMatch(css, /@import\b/i, path + " gained an unexpected import");
+    return;
+  }
+  const { imports, hasRequire, fetches, hasMethodProp } = extractJsDependencies(path, source);
+  assert.deepEqual(
+    imports.map(i => i.spec).filter(spec => !allowed.includes(spec)),
+    [],
+    path + " gained unexpected imports",
+  );
+  assert.equal(hasRequire, false, path + " gained an unexpected import");
+  let matchedExisting = false;
+  const unexpectedFetches = fetches.filter((call) => {
+    if (existingFetch && !matchedExisting && call === existingFetch) {
+      matchedExisting = true;
+      return false;
+    }
+    return true;
+  });
+  assert.deepEqual(unexpectedFetches, [], path + " gained a direct request or method");
+  assert.equal(hasMethodProp, false, path + " gained a direct request or method");
+}
+
+const excludedUiImports = {
+  "src/stations/release.tsx": [
+    "react", "../BoringDirectionMenu", "../BoringDecisionDesk", "../decideLink", "../demoFlag",
+    "../prefillOverlordChat", "../shellV2BugsHits", "../TeamFeed", "../teams", "../userName",
+    "../useSkin", "./project", "../skyZonesLogic", "../vsGit", "./releaseFinished", "./ReleaseView",
+    "./releaseLogic", "./releaseRecords", "../builderNames", "../demo", "./types",
+  ],
+  "src/stations/release.css": [],
+  "src/stations/ReleaseView.tsx": [
+    "./release.css", "../demo", "../shellV2BugsHits", "../ShellV2StationFrame", "../ownerOnly.ts", "react", "./releaseLogic",
+  ],
+  "src/stations/releaseLogic.ts": ["../demo"],
+  "src/stations/releaseRecords.ts": ["../vsFiles", "./releaseLogic"],
+  "src/stations/releaseFinished.ts": [
+    "react", "../featureTimelineLogic", "../shellV2Logic", "../ownerOnly.ts", "../teams.ts", "./releaseLogic",
+  ],
+  "src/usageHelpers.ts": [
+    "../server/provider-registry.mjs", "../runner/adapters/pricing.mjs", "../server/wf-label.mjs",
+    "../server/coordinator-profiles.mjs", "./types", "./etTime.ts",
+  ],
+};
+
+const excludedUiFetches = {
+  "src/stations/release.tsx": "fetch(url, { signal: ctrl.signal })",
+  "src/stations/releaseFinished.ts": 'fetch(`${SCHEDULER_STATUS_PATH}?${new URLSearchParams({ project: projectId })}`, { cache: "no-store" })',
+};
 
 test("idea-3621: release station files and usage helpers stay within their import and fetch baselines", () => {
   // The classifier narrows all of src/. Pin the release station and usage helpers
   // here so new dependencies or direct requests in these files require test review.
-  const allowedImports = {
-    "src/stations/release.tsx": [
-      "react", "../BoringDirectionMenu", "../BoringDecisionDesk", "../decideLink", "../demoFlag",
-      "../prefillOverlordChat", "../shellV2BugsHits", "../TeamFeed", "../teams", "../userName",
-      "../useSkin", "./project", "../skyZonesLogic", "../vsGit", "./releaseFinished", "./ReleaseView",
-      "./releaseLogic", "./releaseRecords", "../builderNames", "../demo", "./types",
-    ],
-    "src/stations/release.css": [],
-    "src/stations/ReleaseView.tsx": [
-      "./release.css", "../demo", "../shellV2BugsHits", "../ShellV2StationFrame", "../ownerOnly.ts", "react", "./releaseLogic",
-    ],
-    "src/stations/releaseLogic.ts": ["../demo"],
-    "src/stations/releaseRecords.ts": ["../vsFiles", "./releaseLogic"],
-    "src/stations/releaseFinished.ts": [
-      "react", "../featureTimelineLogic", "../shellV2Logic", "../ownerOnly.ts", "../teams.ts", "./releaseLogic",
-    ],
-    "src/usageHelpers.ts": [
-      "../server/provider-registry.mjs", "../runner/adapters/pricing.mjs", "../server/wf-label.mjs",
-      "../server/coordinator-profiles.mjs", "./types", "./etTime.ts",
-    ],
-  };
-  const allowedFetches = {
-    "src/stations/release.tsx": "fetch(url, { signal: ctrl.signal })",
-    "src/stations/releaseFinished.ts": 'fetch(`${SCHEDULER_STATUS_PATH}?${new URLSearchParams({ project: projectId })}`, { cache: "no-store" })',
-  };
+  assert.ok("src/stations/releaseFinished.ts" in excludedUiImports, "releaseFinished.ts must be pinned");
+  assert.ok("src/stations/releaseRecords.ts" in excludedUiImports, "releaseRecords.ts must be pinned");
 
-  for (const [path, allowed] of Object.entries(allowedImports)) {
+  for (const [path, allowed] of Object.entries(excludedUiImports)) {
     assert.equal(classifyRisk([path]).floorStakes, null, path);
     const source = readFileSync(new URL("../" + path, import.meta.url), "utf8");
-    const imports = Array.from(source.matchAll(importRe), m => m[2] ?? m[3]);
-    assert.deepEqual(imports.filter(spec => !allowed.includes(spec)), [], path + " gained unexpected imports");
-    assert.doesNotMatch(source, /\brequire\s*\(|@import\b/, path + " gained an unexpected import");
-    const existingFetch = allowedFetches[path];
-    const remainder = existingFetch ? source.replace(existingFetch, "") : source;
-    assert.doesNotMatch(remainder, /\bfetch\s*\(|\bmethod["']?\s*:/, path + " gained a direct request or method");
+    assertUiSource(path, source, allowed, excludedUiFetches[path]);
   }
 });
 
-test("idea-3622: malformed release paths keep the external-release floor", () => {
+test("idea-4201 M2/M3: assertUiSource catches re-exports, comment-hiding tricks, and non-GET fetches", () => {
+  // Re-exports must be caught just like imports and require().
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'export { run } from "../server/release.mjs";', []),
+    /unexpected imports/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'export * from "../server/release.mjs";', []),
+    /unexpected imports/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'export * as rel from "../server/release.mjs";', []),
+    /unexpected imports/,
+  );
+
+  // `/*` inside a `//` line comment must NOT erase code before a later `*/`.
+  const lineCommentTrick = [
+    "// note: /*",
+    'import bad from "../server/release.mjs";',
+    "/* closing */",
+  ].join("\n");
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", lineCommentTrick, []),
+    /unexpected imports/,
+  );
+
+  // `/*` inside double, single, or template strings must NOT erase code before a later `*/`.
+  for (const [open, close] of [['"/*"', '"*/"'], ["'/*'", "'*/'"], ["`/*`", "`*/`"]]) {
+    const stringTrick = [
+      `const a = ${open};`,
+      'export { publish } from "../server/release.mjs";',
+      `const b = ${close};`,
+    ].join("\n");
+    assert.throws(
+      () => assertUiSource("src/stations/releaseFinished.ts", stringTrick, []),
+      /unexpected imports/,
+    );
+  }
+
+  // Non-GET fetch or extra fetch in releaseFinished.ts / releaseRecords.ts must fail.
+  assert.throws(
+    () => assertUiSource(
+      "src/stations/releaseFinished.ts",
+      'fetch("/api/release", { method: "POST" });',
+      [],
+      excludedUiFetches["src/stations/releaseFinished.ts"],
+    ),
+    /direct request or method/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'fetch("/api/release");', []),
+    /direct request or method/,
+  );
+
+  // Re-exports with quoted export names (ES2022 string module export names) must be caught.
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'export { "foo" as bar } from "./secret";', []),
+    /unexpected imports/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'export { foo as "bar" } from "./secret";', []),
+    /unexpected imports/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'export { "a" as "b" } from "./secret";', []),
+    /unexpected imports/,
+  );
+
+  // Dynamic imports (literal and non-literal) and require() must be caught.
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'const mod = import("./secret");', []),
+    /unexpected imports/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", "const mod = import(target);", []),
+    /unexpected imports/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'const mod = require("./secret");', []),
+    /unexpected import/,
+  );
+
+  // Code after a `//` comment terminated by CR (\r), U+2028, or U+2029 must NOT be dropped.
+  for (const sep of ["\r", "\u2028", "\u2029"]) {
+    assert.throws(
+      () => assertUiSource("src/stations/releaseRecords.ts", `// comment${sep}import bad from "./secret";`, []),
+      /unexpected imports/,
+    );
+    assert.throws(
+      () => assertUiSource("src/stations/releaseRecords.ts", `// comment${sep}fetch("/api/release");`, []),
+      /direct request or method/,
+    );
+  }
+
+  // `/*` inside a `//` line comment or string literal above a `/** ... */` JSDoc block
+  // must NOT erase code in between.
+  const jsdocLineCommentTrick = [
+    "// note: /*",
+    'import bad from "../server/release.mjs";',
+    "/** JSDoc block */",
+    "export const ok = 1;",
+  ].join("\n");
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", jsdocLineCommentTrick, []),
+    /unexpected imports/,
+  );
+  for (const lit of ['"/*"', "'/*'", "`/*`"]) {
+    const jsdocStringTrick = [
+      `const marker = ${lit};`,
+      'export { "foo" as bar } from "./secret";',
+      "/** JSDoc block */",
+      "export const ok = 1;",
+    ].join("\n");
+    assert.throws(
+      () => assertUiSource("src/stations/releaseFinished.ts", jsdocStringTrick, []),
+      /unexpected imports/,
+    );
+  }
+
+  // Member-expression fetch, quoted/computed method properties, and CSS @import must fail.
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'window.fetch("/api/release");', []),
+    /direct request or method/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'const opts = { ["method"]: "POST" };', []),
+    /direct request or method/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/release.css", '@import "./evil.css";', []),
+    /unexpected import/,
+  );
+
+  // Real comments mentioning import/fetch do not trigger false positives.
+  assert.doesNotThrow(() => assertUiSource(
+    "src/stations/releaseRecords.ts",
+    '// import nope from "x"\n/* export * from "y"; fetch("/z") */\nexport const ok = 1;\n',
+    [],
+  ));
+  assert.doesNotThrow(() => assertUiSource(
+    "src/stations/release.css",
+    '/* @import "./ignored.css"; */\n.station-release { color: red; }\n',
+    [],
+  ));
+});
+
+test("idea-3622 & idea-4201 M1: malformed release paths keep the external-release floor", () => {
   const paths = [
     "src/stations/../stations/release.tsx",
     "src/stations//release.tsx",
@@ -130,8 +442,19 @@ test("idea-3622: malformed release paths keep the external-release floor", () =>
     "src/stations/release.tsx\n",
     "src/stations/release.css\r",
     "src/stations/release.tsx\0",
+    "src/stations/release\t.tsx",
+    "src/stations/release\x1b.tsx",
+    "src/sta\ttions/release.tsx",
+    "src/stations/release\x7f.tsx",
     "src/stations/release.tsx.mjs",
     "src/stations/release.css.js",
+    "src/stations/release.TSX",
+    "src/stations/release.ts-X",
+    "src/stations/release.CSS",
+    "src/stations/release.TSX/",
+    "src/stations/release.tsx.mjs/",
+    "src/stations/release.tsx/",
+    "src/stations/release.tsx\\",
   ];
   for (const path of paths) {
     assert.deepEqual(classifyRisk([path]), {
@@ -210,10 +533,9 @@ test("idea-3656: nothing reachable from src/main.tsx imports a Node builtin", ()
     if (seen.has(file)) continue;
     seen.add(file);
     if (!/\.(?:[cm]?[jt]sx?)$/.test(file)) continue;
-    const src = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-    for (const m of src.matchAll(importRe)) {
-      if (m[1]) continue;
-      const spec = m[2] ?? m[3];
+    const { imports } = extractJsDependencies(relative(root, file), readFileSync(file, "utf8"));
+    for (const { spec, typeOnly } of imports) {
+      if (typeOnly) continue;
       if (spec.startsWith("node:") || builtins.has(spec)) {
         offenders.push(`${relative(root, file)} -> ${spec}`);
       } else if (spec.startsWith(".") || spec.startsWith("/")) {
