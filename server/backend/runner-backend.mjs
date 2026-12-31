@@ -2609,9 +2609,15 @@ export class RunnerBackend {
     const compactSeq = this._rulesCompactSeenSeq.get(id);
     const invalidatedSeq = this._rulesCompactInvalidatedSeq.get(id);
     const compactPending = compactSeq !== undefined && (invalidatedSeq === undefined || compactSeq > invalidatedSeq);
-    // Do not inject on agents that have never received a rules-hash stamp (e.g. unhooked/test agents)
-    // unless a compaction happened (which sets compactPending and/or clears vs.rules-hash to "").
-    if (!hasRulesHash && !compactPending) {
+    // Unstamped agents with VS role labels (e.g. live leads/buddies/workers spawned before vs.rules-hash existed)
+    // count as stale so they refresh once and get stamped on delivery. Unhooked/test agents without VS role labels
+    // keep skipping unless a compaction happened.
+    const hasRefreshableRoleLabel = shouldRefreshRulesForRole({
+      role: labels.role,
+      profile: labels.profile ?? agent.profile,
+      labels,
+    });
+    if (!hasRulesHash && !compactPending && !hasRefreshableRoleLabel) {
       return { inject: false, text };
     }
     if (!compactPending && stampedHash === currentHash) {
