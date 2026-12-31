@@ -200,7 +200,7 @@ const VIEWPORTS = [
 ];
 
 for (const vp of VIEWPORTS) {
-  test(`phone ${vp.width}x${vp.height}: in-app alert toast without OS permission, no double-up when granted, badge, restart recovery, and 2-tap limits`, { skip, timeout: 90_000 }, async (t) => {
+  test(`phone ${vp.width}x${vp.height}: in-app alert toast without OS permission, no double-up when granted, badge, restart recovery, and 2-tap limits`, { skip }, async (t) => {
     const now = Date.now();
     const baseAgents = [
       {
@@ -243,7 +243,8 @@ for (const vp of VIEWPORTS) {
     const baseUrl = await fixture.start();
     t.after(() => fixture.close());
 
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: async () => {}, serve: async () => ({ baseUrl, close: async () => {} }) }, async ({ browser }) => {
+    // withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4530).
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, ensure: async () => {}, serve: async () => ({ baseUrl, close: async () => {} }) }, async ({ browser }) => {
       // 1. OS permission denied: initial waiting agent does NOT spam; new needs-you shows tappable toast above tab bar;
       //    finished reply toast opens worker chat; Needs you badge shows "2"; restart recovery clears health word; limits in 2 taps.
       const ctxDenied = await browser.newContext({ viewport: vp, hasTouch: true, isMobile: true, colorScheme: "dark" });
