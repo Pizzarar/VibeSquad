@@ -317,7 +317,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         lean: structured && typeof e.do === "string" ? norm(e.do) : "",
         alts: structured && Array.isArray(e.alt) ? e.alt.map(norm).filter(Boolean) : [],
         kind: structured && typeof e.kind === "string" ? norm(e.kind) : "",
-        gate: normalizeNeedsYouGate(e.gate) || "none",
+        gate: normalizeNeedsYouGate(e.gate, { allowLegacy: true }) || "none",
         ...(action ? { action } : {}),
         ...(buttonOnly ? { buttonOnly: true } : {}),
         ...(sensitiveRef ? { sensitiveRef: true } : {}),

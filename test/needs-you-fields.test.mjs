@@ -35,6 +35,7 @@ const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs"
 const { parseArgs } = await import("../cli/vs.mjs");
 const {
   validateNeedsYouFields,
+  LEGACY_NEEDS_YOU_GATES,
   needsYouWarnings,
   normalizeNeedsYouGate,
   NEEDS_YOU_GATES,
@@ -172,24 +173,37 @@ test("240-char ask with structured flags succeeds (flags do not eat into text bu
 });
 
 test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Decision Desk visibility", async () => {
-  assert.deepEqual(NEEDS_YOU_GATES, ["secrets", "master-push", "delete", "money", "tierA-security", "scope-change"]);
+  assert.deepEqual(NEEDS_YOU_GATES, ["secrets", "delete", "money", "tierA-security", "irreversible", "public-outward"]);
+  assert.deepEqual(LEGACY_NEEDS_YOU_GATES, ["master-push", "scope-change"]);
   for (const g of NEEDS_YOU_GATES) {
     assert.equal(normalizeNeedsYouGate(g), g);
     assert.equal(normalizeNeedsYouGate(g.toUpperCase()), g);
   }
+  for (const g of LEGACY_NEEDS_YOU_GATES) {
+    assert.equal(normalizeNeedsYouGate(g), "", `legacy gate ${g} rejected for new writes`);
+    assert.equal(normalizeNeedsYouGate(g, { allowLegacy: true }), g, `legacy gate ${g} accepted on read`);
+    assert.equal(normalizeNeedsYouGate(g.toUpperCase(), { allowLegacy: true }), g);
+  }
   for (const bad of ["", "none", "bogus", null, undefined, 42]) {
     assert.equal(normalizeNeedsYouGate(bad), "");
+    assert.equal(normalizeNeedsYouGate(bad, { allowLegacy: true }), "");
   }
 
   assert.equal(validateNeedsYouFields("done", "shipped", { gate: "secrets" }), null);
   assert.deepEqual(validateNeedsYouFields("needs-you", "Rotate key?", { gate: "secrets" }), { gate: "secrets" });
   assert.deepEqual(validateNeedsYouFields("needs-you", "Rotate key?", { gate: "bogus" }), { gate: "none" });
+  assert.deepEqual(validateNeedsYouFields("needs-you", "Push private master?", { gate: "master-push" }), { gate: "none" });
+  assert.deepEqual(validateNeedsYouFields("needs-you", "Tweak scope?", { gate: "scope-change" }), { gate: "none" });
   assert.deepEqual(
     validateNeedsYouFields("needs-you", "Rotate key?", { decides: "d", gate: "tiera-security" }),
     { summary: "Rotate key?", decides: "d", gate: "tierA-security" },
   );
 
   assert.deepEqual(needsYouWarnings("needs-you", "Rotate key?", { gate: "secrets" }), []);
+  assert.deepEqual(needsYouWarnings("needs-you", "Publish release?", { gate: "public-outward" }), []);
+  assert.deepEqual(needsYouWarnings("needs-you", "Drop prod DB?", { gate: "irreversible" }), []);
+  assert.deepEqual(needsYouWarnings("needs-you", "Push private master?", { gate: "master-push" }), [NEEDS_YOU_GATE_WARNING]);
+  assert.deepEqual(needsYouWarnings("needs-you", "Tweak scope?", { gate: "scope-change" }), [NEEDS_YOU_GATE_WARNING]);
   assert.deepEqual(needsYouWarnings("needs-you", "Rotate key?", null), [NEEDS_YOU_GATE_WARNING]);
   assert.deepEqual(needsYouWarnings("needs-you", "Rotate key?", { gate: "none" }), [NEEDS_YOU_GATE_WARNING]);
   assert.deepEqual(needsYouWarnings("needs-you", "Rotate key?", { gate: "bogus" }), [NEEDS_YOU_GATE_WARNING]);
@@ -261,10 +275,15 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
   assert.equal(diskLines.find((e) => e.text === "vs-log valid gate?")?.gate, "tierA-security");
   assert.equal("warning" in diskLines.find((e) => e.text === "vs-log no gate?"), false);
 
-  // Reader fallback: old log entries written without gate still read as "none".
+  // Reader fallback: old log entries written without gate still read as "none",
+  // and legacy master-push/scope-change gates stay preserved on read (idea-4603).
   writeFileSync(
     logPath,
-    readFileSync(logPath, "utf8") + JSON.stringify({ ts: new Date().toISOString(), agent: "you", lane: "desk", team: "sq", type: "needs-you", text: "Old entry without gate", refs: [] }) + "\n",
+    readFileSync(logPath, "utf8") + [
+      { ts: new Date().toISOString(), agent: "you", lane: "desk", team: "sq", type: "needs-you", text: "Old entry without gate", refs: [] },
+      { ts: new Date().toISOString(), agent: "you", lane: "desk", team: "sq", type: "needs-you", text: "Old master-push entry", gate: "master-push", refs: [] },
+      { ts: new Date().toISOString(), agent: "you", lane: "desk", team: "sq", type: "needs-you", text: "Old scope-change entry", gate: "scope-change", refs: [] },
+    ].map((e) => JSON.stringify(e)).join("\n") + "\n",
     "utf8",
   );
 
@@ -278,6 +297,8 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
   const openPlain = open.find((i) => i.rawText === "Plain free-text escalation");
   const openVsMissing = open.find((i) => i.rawText === "vs-log no gate?");
   const openLegacy = open.find((i) => i.rawText === "Old entry without gate");
+  const openLegacyPush = open.find((i) => i.rawText === "Old master-push entry");
+  const openLegacyScope = open.find((i) => i.rawText === "Old scope-change entry");
   assert.equal(openGated?.gate, "money");
   assert.equal(openGated?.structured, false);
   assert.equal(openBad?.gate, "none");
@@ -286,6 +307,8 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
   assert.equal(openVsMissing?.gate, "none");
   assert.equal(openVsMissing?.structured, false);
   assert.equal(openLegacy?.gate, "none");
+  assert.equal(openLegacyPush?.gate, "master-push");
+  assert.equal(openLegacyScope?.gate, "scope-change");
 });
 
 test("parseArgs parses --decides, --lean, repeatable --alt, and --kind", () => {
@@ -325,16 +348,16 @@ test("CLI `vs log needs-you` writes structured entry, keeps free-text unchanged,
 
   const help = spawnSync(process.execPath, [cliPath, "--help"], { env, encoding: "utf8" });
   assert.equal(help.status, 0);
-  assert.match(help.stdout, /vs log needs-you.*--gate secrets\|master-push\|delete\|money\|tierA-security\|scope-change.*--decides.*--lean.*--alt.*--kind/);
+  assert.match(help.stdout, /vs log needs-you.*--gate secrets\|delete\|money\|tierA-security\|irreversible\|public-outward.*--decides.*--lean.*--alt.*--kind/);
 
   const structured = spawnSync(
     process.execPath,
     [
-      cliPath, "log", "needs-you", "Push master after D1?",
+      cliPath, "log", "needs-you", "Publish public release after D1?",
       "--team", "sq", "--lane", "desk",
-      "--gate", "master-push",
-      "--decides", "Whether origin/master gets D1 before D2 starts",
-      "--lean", "Push right after merge",
+      "--gate", "public-outward",
+      "--decides", "Whether the public repo gets D1 before D2 starts",
+      "--lean", "Publish right after merge",
       "--alt", "Batch with D2",
       "--alt", "Hold until D4",
       "--kind", "yesno",
@@ -345,12 +368,12 @@ test("CLI `vs log needs-you` writes structured entry, keeps free-text unchanged,
   assert.doesNotMatch(structured.stderr, /warning/);
   const parsed = JSON.parse(structured.stdout.trim());
   assert.equal(parsed.type, "needs-you");
-  assert.equal(parsed.summary, "Push master after D1?");
-  assert.equal(parsed.decides, "Whether origin/master gets D1 before D2 starts");
-  assert.equal(parsed.do, "Push right after merge");
+  assert.equal(parsed.summary, "Publish public release after D1?");
+  assert.equal(parsed.decides, "Whether the public repo gets D1 before D2 starts");
+  assert.equal(parsed.do, "Publish right after merge");
   assert.deepEqual(parsed.alt, ["Batch with D2", "Hold until D4"]);
   assert.equal(parsed.kind, "yesno");
-  assert.equal(parsed.gate, "master-push");
+  assert.equal(parsed.gate, "public-outward");
 
   const freeText = spawnSync(
     process.execPath,
@@ -386,9 +409,18 @@ test("CLI `vs log needs-you` writes structured entry, keeps free-text unchanged,
   assert.doesNotMatch(canonGate.stderr, /warning/);
   assert.equal(JSON.parse(canonGate.stdout.trim()).gate, "tierA-security");
 
+  const legacyGate = spawnSync(
+    process.execPath,
+    [cliPath, "log", "needs-you", "Push private master?", "--team", "sq", "--lane", "desk", "--gate", "master-push"],
+    { env, encoding: "utf8" },
+  );
+  assert.equal(legacyGate.status, 0, legacyGate.stderr);
+  assert.match(legacyGate.stderr, /warning:.*hard gates only.*R13/);
+  assert.equal(JSON.parse(legacyGate.stdout.trim()).gate, "none");
+
   const wrongGateType = spawnSync(
     process.execPath,
-    [cliPath, "log", "decision", "Decided X", "--team", "sq", "--lane", "desk", "--gate", "master-push"],
+    [cliPath, "log", "decision", "Decided X", "--team", "sq", "--lane", "desk", "--gate", "public-outward"],
     { env, encoding: "utf8" },
   );
   assert.notEqual(wrongGateType.status, 0);
@@ -428,10 +460,10 @@ test("CLI `vs log needs-you` writes structured entry, keeps free-text unchanged,
 
   // Verify the JSONL file on disk persisted the structured fields.
   const lines = readFileSync(path.join(HOME, "teams", "sq", "log.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const stored = lines.find((e) => e.ts === parsed.ts && e.summary === "Push master after D1?");
+  const stored = lines.find((e) => e.ts === parsed.ts && e.summary === "Publish public release after D1?");
   assert.ok(stored, "structured entry persisted in log.jsonl");
   assert.equal(stored.kind, "yesno");
-  assert.equal(stored.gate, "master-push");
+  assert.equal(stored.gate, "public-outward");
   const storedFree = lines.find((e) => e.ts === freeParsed.ts && e.text === "Legacy free text");
   assert.ok(storedFree, "free-text CLI entry persisted in log.jsonl");
   assert.equal(storedFree.gate, "none");

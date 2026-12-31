@@ -77,13 +77,13 @@ test("needs-you posts the slot and replacement as fields in one append and print
 });
 
 test("needs-you accepts either option independently and help describes both", async () => {
-  const slot = await run("log", "needs-you", "Same slot?", "--gate", "master-push", "--slot", "push-ask");
+  const slot = await run("log", "needs-you", "Same slot?", "--gate", "public-outward", "--slot", "push-ask");
   const replacement = await run("log", "needs-you", "Replace this?", "--replaces", older);
   const [slotted, replaced] = requests.splice(0);
   assert.doesNotMatch(slot.stderr, /warning:/);
   assert.match(replacement.stderr, /warning:.*hard gates only/);
   assert.equal(JSON.parse(replacement.stdout).decisionId, decisionId);
-  assert.equal(slotted.entry.gate, "master-push");
+  assert.equal(slotted.entry.gate, "public-outward");
   assert.equal(slotted.entry.slot, "push-ask");
   assert.equal("replaces" in slotted.entry, false);
   assert.equal(replaced.entry.gate, "none");
