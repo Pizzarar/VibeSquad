@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { browserSkipReason, findBrowser, REPO_ROOT, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import {
+  __getSuiteProgressStateForTest,
   __resetSuiteProgressStoreForTest,
   formatSuiteProgress,
   isFreshSuiteEvidence,
@@ -711,6 +712,10 @@ test("refreshSuiteProgress rejects out-of-order snapshots and preserves error st
     const p1 = refreshSuiteProgress();
     const p2 = refreshSuiteProgress();
     await p2;
+    assert.equal(__getSuiteProgressStateForTest().live, true);
+    assert.equal(__getSuiteProgressStateForTest().observedAt, NOW + 10_000);
+    assert.equal(__getSuiteProgressStateForTest().queueTotal, 1);
+
     resolveFirst({
       ok: true,
       json: () => Promise.resolve({
@@ -721,14 +726,210 @@ test("refreshSuiteProgress rejects out-of-order snapshots and preserves error st
       }),
     });
     await p1;
+    assert.equal(__getSuiteProgressStateForTest().live, true);
+    assert.equal(__getSuiteProgressStateForTest().observedAt, NOW + 10_000);
+    assert.equal(__getSuiteProgressStateForTest().queueTotal, 1);
+    assert.equal(__getSuiteProgressStateForTest().items.length, 0);
 
-    // Now test transport loss.
+    // Now test transport loss (real in-order 503 preserves last-known snapshot fields).
     globalThis.fetch = () => Promise.resolve({
       ok: false,
       status: 503,
       json: () => Promise.resolve({ unavailableReason: "roster-unavailable" }),
     });
     await refreshSuiteProgress();
+    const errState = __getSuiteProgressStateForTest();
+    assert.equal(errState.live, false);
+    assert.equal(errState.loaded, true);
+    assert.equal(errState.error, true);
+    assert.equal(errState.unavailableReason, "roster-unavailable");
+    assert.equal(errState.observedAt, NOW + 10_000);
+    assert.equal(errState.queueTotal, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    __resetSuiteProgressStoreForTest();
+  }
+});
+
+test("refreshSuiteProgress drops late gated error bodies after newer live success and preserves in-order errors", async () => {
+  __resetSuiteProgressStoreForTest();
+  const origFetch = globalThis.fetch;
+  const freshItem = {
+    key: KEY_R1,
+    phase: "running",
+    agentId: "rn-w1",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-a",
+    archived: false,
+    full: true,
+    startedAt: NOW - 600_000,
+    lastEventAt: NOW - 2_000,
+    filesSeen: 140,
+    filesSeenIncomplete: false,
+  };
+  const makeDeferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  try {
+    // 1. Late 503 body RESOLVES after newer 200 live snapshot succeeds.
+    for (const mode of ["resolve", "reject", "abort-reject"]) {
+      __resetSuiteProgressStoreForTest();
+      const bodyGate = makeDeferred();
+      const enteredBody = makeDeferred();
+      let call = 0;
+      const observedAt = NOW + 20_000;
+      globalThis.fetch = () => {
+        call += 1;
+        if (call === 1) {
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            json: () => {
+              enteredBody.resolve();
+              return bodyGate.promise;
+            },
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ available: true, observedAt, queueTotal: 0, items: [freshItem] }),
+        });
+      };
+
+      const pOld = refreshSuiteProgress();
+      await enteredBody.promise;
+      const pNew = refreshSuiteProgress();
+      await pNew;
+
+      const beforeRelease = __getSuiteProgressStateForTest();
+      assert.equal(beforeRelease.live, true, `${mode}: newer poll should be live`);
+      assert.equal(beforeRelease.error, false, `${mode}: newer poll should clear error`);
+      assert.equal(beforeRelease.observedAt, observedAt);
+      assert.equal(beforeRelease.items.length, 1);
+      assert.equal(beforeRelease.items[0].filesSeen, 140);
+
+      if (mode === "resolve") {
+        bodyGate.resolve({ unavailableReason: "late-503-reason" });
+      } else if (mode === "reject") {
+        bodyGate.reject(new Error("late body read failed"));
+      } else {
+        const abortErr = new Error("aborted");
+        abortErr.name = "AbortError";
+        bodyGate.reject(abortErr);
+      }
+      await pOld;
+
+      const afterRelease = __getSuiteProgressStateForTest();
+      assert.equal(afterRelease.live, true, `${mode}: late error body must not clobber live state`);
+      assert.equal(afterRelease.error, false, `${mode}: late error body must not set error`);
+      assert.equal(afterRelease.unavailableReason, null, `${mode}: late error body must not set reason`);
+      assert.equal(afterRelease.observedAt, observedAt, `${mode}: newest observedAt retained`);
+      assert.equal(afterRelease.items.length, 1, `${mode}: newest items retained`);
+      assert.equal(afterRelease.items[0].filesSeen, 140);
+    }
+
+    // 2. Superseded in-flight error body cannot publish while newer poll is still pending (even without AbortController).
+    {
+      __resetSuiteProgressStoreForTest();
+      const origAbortController = globalThis.AbortController;
+      globalThis.AbortController = undefined;
+      try {
+        const oldBody = makeDeferred();
+        const oldEntered = makeDeferred();
+        const newFetch = makeDeferred();
+        let call = 0;
+        globalThis.fetch = () => {
+          call += 1;
+          if (call === 1) {
+            return Promise.resolve({
+              ok: false,
+              status: 503,
+              json: () => {
+                oldEntered.resolve();
+                return oldBody.promise;
+              },
+            });
+          }
+          return newFetch.promise;
+        };
+        const pOld = refreshSuiteProgress();
+        await oldEntered.promise;
+        const pNew = refreshSuiteProgress();
+
+        oldBody.resolve({ unavailableReason: "superseded-pending" });
+        await pOld;
+        assert.equal(__getSuiteProgressStateForTest().loaded, false, "superseded 503 must not publish before newer poll settles");
+
+        newFetch.resolve({
+          ok: true,
+          json: () => Promise.resolve({ available: true, observedAt: NOW + 25_000, queueTotal: 0, items: [freshItem] }),
+        });
+        await pNew;
+        const finalState = __getSuiteProgressStateForTest();
+        assert.equal(finalState.live, true);
+        assert.equal(finalState.error, false);
+        assert.equal(finalState.observedAt, NOW + 25_000);
+        assert.equal(finalState.items[0].filesSeen, 140);
+      } finally {
+        globalThis.AbortController = origAbortController;
+      }
+    }
+
+    // 3. Real in-order 503 (resolved reason + rejected body) and genuine offline error still drop live and retain Last known items.
+    globalThis.fetch = () => Promise.resolve({
+      ok: false,
+      status: 503,
+      json: () => Promise.resolve({ unavailableReason: "source-unavailable" }),
+    });
+    await refreshSuiteProgress();
+    let st = __getSuiteProgressStateForTest();
+    assert.equal(st.live, false);
+    assert.equal(st.loaded, true);
+    assert.equal(st.error, true);
+    assert.equal(st.unavailableReason, "source-unavailable");
+    assert.equal(st.items[0]?.filesSeen, 140);
+
+    globalThis.fetch = () => Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({ available: true, observedAt: NOW + 30_000, queueTotal: 0, items: [freshItem] }),
+    });
+    await refreshSuiteProgress();
+    assert.equal(__getSuiteProgressStateForTest().live, true);
+
+    globalThis.fetch = () => Promise.resolve({
+      ok: false,
+      status: 503,
+      json: () => Promise.reject(new SyntaxError("bad json")),
+    });
+    await refreshSuiteProgress();
+    st = __getSuiteProgressStateForTest();
+    assert.equal(st.live, false);
+    assert.equal(st.error, true);
+    assert.equal(st.unavailableReason, "source-unavailable");
+    assert.equal(st.items[0]?.filesSeen, 140);
+
+    globalThis.fetch = () => Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({ available: true, observedAt: NOW + 35_000, queueTotal: 0, items: [freshItem] }),
+    });
+    await refreshSuiteProgress();
+    assert.equal(__getSuiteProgressStateForTest().live, true);
+
+    globalThis.fetch = () => Promise.reject(new TypeError("Failed to fetch"));
+    await refreshSuiteProgress();
+    st = __getSuiteProgressStateForTest();
+    assert.equal(st.live, false);
+    assert.equal(st.error, true);
+    assert.equal(st.unavailableReason, "network-error");
+    assert.equal(st.items[0]?.filesSeen, 140);
   } finally {
     globalThis.fetch = origFetch;
     __resetSuiteProgressStoreForTest();
@@ -1905,5 +2106,158 @@ test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDeta
       await detail.getByTestId("fd-park-confirm").waitFor({ timeout: 5_000 });
       await page.close();
     }
+  });
+});
+
+// ─── M2 rn-b8babd58154d: Gated old error body must not override newer live poll ─
+
+test("browser (1440px): late gated 503 body resolution or rejection does not override newer live snapshot, while real in-order 503 shows Last known", { skip, timeout: 60_000 }, async t => {
+  const item127 = {
+    key: KEY_R1,
+    phase: "running",
+    agentId: "rn-w1",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-a",
+    archived: false,
+    full: true,
+    startedAt: NOW - 1_320_000,
+    lastEventAt: NOW - 4_000,
+    filesSeen: 127,
+    filesSeenIncomplete: false,
+  };
+  const item140 = { ...item127, lastEventAt: NOW - 1_000, filesSeen: 140 };
+  const item155 = { ...item127, lastEventAt: NOW - 500, filesSeen: 155 };
+  const fixture = makeBrowserFixture({ suiteItems: [item127], skin: "final-mock" });
+
+  // Wrap fetch strictly for /__vibesquad/runner/suite-progress so tests can gate response.json() deterministically.
+  const pollGateInit = `${fixture.initScript}
+    (() => {
+      const origFetch = window.fetch.bind(window);
+      const gates = [];
+      let queue = [];
+      window.__spGate = {
+        push(step) { queue.push(step); },
+        waitForBodyEntered(id) {
+          return new Promise((resolve) => {
+            const check = () => {
+              const g = gates.find(x => x.id === id && x.entered);
+              if (g) return resolve(true);
+              setTimeout(check, 5);
+            };
+            check();
+          });
+        },
+        release(id, mode, payload) {
+          const g = gates.find(x => x.id === id);
+          if (!g) throw new Error("missing gate " + id);
+          if (mode === "resolve") g.resolve(payload);
+          else g.reject(new Error(payload));
+        },
+      };
+      window.fetch = function(input, init) {
+        const url = typeof input === "string" ? input : (input && input.url) || "";
+        if (url.includes("/__vibesquad/runner/suite-progress") && queue.length > 0) {
+          const step = queue.shift();
+          if (step.kind === "gated-error") {
+            const gate = { id: step.id, entered: false, resolve: null, reject: null };
+            gates.push(gate);
+            const promise = new Promise((res, rej) => { gate.resolve = res; gate.reject = rej; });
+            return Promise.resolve({
+              ok: false,
+              status: step.status || 503,
+              json: () => {
+                gate.entered = true;
+                return promise;
+              },
+            });
+          }
+          if (step.kind === "ok") {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: () => Promise.resolve(step.body),
+            });
+          }
+          if (step.kind === "error") {
+            return Promise.resolve({
+              ok: false,
+              status: step.status || 503,
+              json: () => Promise.resolve({ unavailableReason: step.reason || "source-unavailable" }),
+            });
+          }
+        }
+        return origFetch(input, init);
+      };
+    })();
+  `;
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: pollGateInit,
+      routeHandlers: fixture.routeHandlers,
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=feature%3Awork%3Awork-a",
+    });
+
+    const detail = page.getByTestId("feature-detail");
+    await detail.waitFor({ timeout: 15_000 });
+    const fdSuite = detail.locator('[data-testid="suite-progress-row"]').first();
+    await fdSuite.waitFor({ timeout: 10_000 });
+    assert.equal(await fdSuite.locator(".sp-headline").innerText(), "Running suite · 127 files seen");
+
+    // Cycle 1: gated old 503 body RESOLVES after newer 200 live (140 files seen).
+    await page.evaluate(({ body }) => {
+      window.__spGate.push({ kind: "gated-error", id: "err-resolve", status: 503 });
+      window.__spGate.push({ kind: "ok", body });
+      window.dispatchEvent(new Event("focus"));
+    }, { body: { available: true, observedAt: NOW + 20_000, queueTotal: 0, items: [item140] } });
+    await page.evaluate(() => window.__spGate.waitForBodyEntered("err-resolve"));
+
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="feature-detail"] [data-testid="suite-progress-row"] .sp-headline')?.textContent === "Running suite · 140 files seen",
+      null,
+      { timeout: 10_000 },
+    );
+
+    await page.evaluate(() => window.__spGate.release("err-resolve", "resolve", { unavailableReason: "late-503" }));
+    await page.waitForTimeout(100);
+    assert.equal(await fdSuite.locator(".sp-headline").innerText(), "Running suite · 140 files seen", "late resolved 503 must not flip live snapshot to Last known");
+    assert.equal(await fdSuite.getAttribute("data-last-known"), null);
+    assert.match(await detail.getByTestId("fd-on-it").innerText(), /On it now/i);
+
+    // Cycle 2: gated old 503 body REJECTS after newer 200 live (155 files seen).
+    await page.evaluate(({ body }) => {
+      window.__spGate.push({ kind: "gated-error", id: "err-reject", status: 503 });
+      window.__spGate.push({ kind: "ok", body });
+      window.dispatchEvent(new Event("focus"));
+    }, { body: { available: true, observedAt: NOW + 30_000, queueTotal: 0, items: [item155] } });
+    await page.evaluate(() => window.__spGate.waitForBodyEntered("err-reject"));
+
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="feature-detail"] [data-testid="suite-progress-row"] .sp-headline')?.textContent === "Running suite · 155 files seen",
+      null,
+      { timeout: 10_000 },
+    );
+
+    await page.evaluate(() => window.__spGate.release("err-reject", "reject", "late body read failure"));
+    await page.waitForTimeout(100);
+    assert.equal(await fdSuite.locator(".sp-headline").innerText(), "Running suite · 155 files seen", "late rejected 503 must not flip live snapshot to Last known");
+    assert.equal(await fdSuite.getAttribute("data-last-known"), null);
+    assert.match(await detail.getByTestId("fd-on-it").innerText(), /On it now/i);
+
+    // Real in-order 503 still transitions to Last known while retaining newest snapshot (155 files seen).
+    await page.evaluate(() => {
+      window.__spGate.push({ kind: "error", status: 503, reason: "source-unavailable" });
+      window.dispatchEvent(new Event("focus"));
+    });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="feature-detail"] [data-testid="suite-progress-row"] .sp-headline')?.textContent === "Last known · Running suite · 155 files seen",
+      null,
+      { timeout: 10_000 },
+    );
+    assert.equal(await fdSuite.getAttribute("data-last-known"), "true");
   });
 });
