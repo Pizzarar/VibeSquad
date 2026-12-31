@@ -45,7 +45,7 @@ import { listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync } from "./backend/index.mjs";
 import { sharedSchedules } from "./schedules.mjs";
 import { reownWatchesAsync } from "./watch-sets.mjs";
-import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, autoCompactPending, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_ATTEMPT_AT_LABEL, COMPACT_COUNT_LABEL, COMPACT_FAILURES_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, COMPACT_RETRY_COOLDOWN_MS, COMPACT_STAGE_LABEL, autoCompactPending, compactBusy, compactNotAttempted, isManagedCompactResult, ownsCompactAttempt, writeWithAttemptPin, COMPACTED_AT, compactPending, createCrossingTracker, formatCompactAttempt, isDeadForCompact, latestCompactAttempt, lifeCapMetric } from "./compact-crossing.mjs";
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
@@ -55,6 +55,7 @@ import { roleSpawnConfig } from "./spawn-route.mjs";
 import { createDispatchSlots } from "./dispatch-slots.mjs";
 import { FAILOVER_FROM_LABEL, availableSpawnModel, effectiveModelMode, defaultCoordinatorProfile, customCoordinatorProfiles, isModelCapUsage, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
+import { canCompact } from "./compact-step.mjs";
 import { PROVIDERS, capBlocksModel, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
@@ -76,6 +77,37 @@ export const LEAD_COMPACT_LIFE_CAP = Infinity;
 export const HARD_CAP_COMPACT_WAIT_MS = 240_000;
 const POST_COMPACT_USAGE_GRACE_MS = 120_000;
 export { COMPACT_OUTCOME_LABEL };
+const COMPACT_STATUS_LABEL = "vs.compact-status";
+const COMPACT_RETRY_LIMIT = 1;
+
+// The lifetime count rolls back failed sends. Track consecutive failures
+// separately so the retry budget survives a watcher restart. A legacy failure
+// with a timestamp counts as one attempt, never as an exhausted retry.
+function compactFailures(labels, cap, flagTokens) {
+  const outcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
+  if (!["failed", "timeout", "still-over"].includes(outcome)) return 0;
+  if (latestCompactAttempt(labels, flagTokens).threshold !== cap) return 0;
+  const count = Number(labels[COMPACT_FAILURES_LABEL]);
+  return Number.isInteger(count) && count > 0 && count <= COMPACT_RETRY_LIMIT + 1 ? count : 1;
+}
+
+function nextCompactFailure(labels, cap, flagTokens, now, { native = false } = {}) {
+  const failures = compactFailures(labels, cap, flagTokens);
+  const attempt = latestCompactAttempt(labels, flagTokens);
+  // Native repeats never spend the explicit retry or move its deadline, even after cooldown.
+  const preserve = failures > 0 && (native || now - attempt.ms < COMPACT_RETRY_COOLDOWN_MS);
+  return {
+    [COMPACT_FAILURES_LABEL]: String(preserve ? failures : Math.min(COMPACT_RETRY_LIMIT + 1, failures + 1)),
+    [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(new Date(preserve ? attempt.ms : now).toISOString(), cap),
+  };
+}
+
+function resetCompactFailures(labels) {
+  return {
+    ...(labels[COMPACT_FAILURES_LABEL] ? { [COMPACT_FAILURES_LABEL]: "" } : {}),
+    ...(labels[COMPACT_STATUS_LABEL] ? { [COMPACT_STATUS_LABEL]: "" } : {}),
+  };
+}
 // idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
 export const CAPPED_HANDOFF_LABEL = "handoff-capped";
 export const CAPPED_RETRY_MS = 10 * 60 * 1000;
@@ -552,12 +584,14 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
   }
   const labelOutcome = String(lead.labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
   const outcome = labelOutcome || String(latestCompactOutcome ?? "").trim().toLowerCase();
-  if (outcome === "failed" || outcome === "timeout" || outcome === "still-over") {
+  // A tracked failure belongs to the retry ladder. A pending or exhausted
+  // retry must not let a bare self-handoff bypass the controller policy.
+  if (!lead.labels[COMPACT_FAILURES_LABEL] && !lead.labels[COMPACT_STATUS_LABEL] &&
+      (outcome === "failed" || outcome === "timeout" || outcome === "still-over")) {
     return { refuse: false, allowReason: "compact-failed", logReason: `compact-${outcome}` };
   }
   const vsAsked =
     lead.labels["handoff-write-prompted"] === "1" ||
-    lead.labels["handoff-auto-250"] === "1" ||
     lead.labels["handoff-hard-300"] === "1" ||
     lead.labels[CAPPED_HANDOFF_LABEL] === "1";
   if (vsAsked) {
@@ -3437,7 +3471,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
       return { stage: "retired", triggered: false };
     }
     // idea-2821: a live lead still carrying an older build's token-flag needs-you loses it (the flag is a lead nudge, not an owner card).
-    if (tokenFlagClearOps(labels).length) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels)) };
+    // A managed attempt must win its outcome CAS before this sweep can clear the flag.
+    const hasTokenFlag = tokenFlagClearOps(labels).length > 0;
+    const deferFlagSweep = hasTokenFlag && typeof deps.compactStep === "function" &&
+      canCompact(lead) && isManagedCompactResult(lead);
+    if (hasTokenFlag && !deferFlagSweep) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels)) };
 
     const { teamId, laneId, teamDef } = resolveTeamAndLane(lead, rootDir);
     const thresholds =
@@ -3447,8 +3485,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
         : loadLeadThresholds(teamDef || teamId, rootDir));
 
     // G2: working tokens (meter minus the provider's fixed preamble) so an agy lead is not handed off for a cost it cannot shed.
-    // Idle seam: the flag nudge is steerOnly, the 250k stage writes the packet and waits for idle, only the 300k hard cap
-    // (used >= hardCapTokens) may act on a running lead, unchanged.
     // The hard cap is a safety net on the RAW meter: the subtraction applies to the soft stages (compact, flag, 250k) only.
     const used = leadWorkingTokens(lead, options.usedTokens);
     let rawUsed = leadUsedTokens(lead, options.usedTokens);
@@ -3504,13 +3540,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
       hardCapWaitSince.delete(lead.id);
     }
 
-    // K2c / idea-2880 / idea-3849: compaction is the default path for all leads with no life cap. Before each soft stage (flag
-    // nudge, 250k packet) a lead whose provider can compact (compact-step COMPACT_PROVIDERS; others skip as no-compact and walk
-    // the ladder) gets one compaction attempt per crossing (server/compact-crossing.mjs: re-armed once the meter is back under
-    // min(90% of the lowest stage, 75% of the stage tried)). Busy = defer to the next idle upsert. Anything else but a clean "ok"
-    // under the stage threshold (failed, timed out, no boundary, still over) falls through to the unchanged ladder, and that
-    // crossing is not tried again. The hard cap (raw meter) is never delayed by an attempt, and a handoff already under way is
-    // not compacted.
+    // Healthy leads with adapter support compact in place at both soft thresholds.
+    // Busy waits for idle. The crossing tracker handles re-arm and cooldown.
+    // Classic lanes without that capability retain the 250k handoff.
+    // Never start compaction during a handoff or at the raw hard cap.
     // A self handoff through ANY coordinator (MCP handoff_lead / vs handoff use the HTTP route's) shows in the shared slot maps
     // (key as in triggerSelfHandoff) until the old lead is retired.
     const slotKey = `${deps.sharedSlots ? `${rootDir}:` : ""}${teamId}:${laneId}:ord${parseLeadOrd(lead)}`;
@@ -3523,10 +3556,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // After an ok compaction / on re-arm the soft flag is stale: clear it (and its nudge stamp, so the next crossing can
     // nudge again). Its needs-you is cleared only if it is still the soft flag's (an owner-facing needs-you set since stays).
     // Returns the stamp patch to write; the needs-you goes through clearTokenFlag (compare-and-clear), never this patch.
-    const softFlagClear = async (what) => {
+    const softFlagKeys = () => {
       const patch = {};
       if (labels["handoff-nudged"]) patch["handoff-nudged"] = "";
       if (labels["handoff-flagged"]) patch["handoff-flagged"] = "";
+      return patch;
+    };
+    const softFlagClear = async (what) => {
+      const patch = softFlagKeys();
       if (tokenFlagClearOps(labels).length) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels, { what })) };
       return patch;
     };
@@ -3870,14 +3907,43 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     };
 
+    // At the handoff threshold, give a live lead a compaction turn after a turn error before replacing it.
+    const retryTurnError = used >= autoHandoffTokens;
     // One Chat N2 / H1: flush a deferred post-compaction note whenever vs.compact-count > vs.compact-note-count
     // (including 150k-249k after a 250k compaction), keeping the idle / not dead / no handoff / under hard cap guards.
     // If a new compaction is due right now, let it run first so compaction/handoff is never delayed and the fresh note covers it.
-    if (pilotLane && rawUsed < hardCapTokens && !handoffUnderway() && !isDeadForCompact(lead)) {
+    const canTryCompact = rawUsed < hardCapTokens && !isDeadForCompact(lead, { retryTurnError }) && !isStalePredecessor(lead);
+    // Resolve once so dispatch and Stage 3 use the same adapter capability.
+    const compactSupported = canCompact(lead);
+    // The watcher consumes the stage, while the UI reads the same status
+    // on the lead. Avoid a write/upsert loop on repeated idle snapshots.
+    const setCompactStatus = async (status) => {
+      if ((labels[COMPACT_STATUS_LABEL] ?? "") === status) return;
+      const applied = await patchLeadLabels(lead, { [COMPACT_STATUS_LABEL]: status }, {
+        pin: stampPin(labels, COMPACT_STATUS_LABEL), what: "compact status",
+      }).catch(e => console.warn(`[vibesquad] compact status ${lead.id}: ${e?.message ?? e}`));
+      if (applied) labels = { ...labels, [COMPACT_STATUS_LABEL]: status };
+    };
+    if (canTryCompact && labels[COMPACT_STATUS_LABEL]) {
+      const currentCap = used >= autoHandoffTokens ? autoHandoffTokens : flagTokens;
+      const stillHeld = labels[COMPACT_STATUS_LABEL] === "compact-unsupported"
+        ? !compactSupported && used >= autoHandoffTokens
+        : compactSupported && used >= flagTokens && compactFailures(labels, currentCap, flagTokens) > COMPACT_RETRY_LIMIT;
+      if (!pilotLane || !stillHeld) await setCompactStatus("");
+    }
+    // Use one dispatch decision so a held retry cannot suppress a pending note.
+    const plan = typeof deps.compactStep === "function" && canTryCompact && !handoffUnderway()
+      ? compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() })
+      : null;
+    const attempt = latestCompactAttempt(labels, flagTokens);
+    const retryCoolingDownFor = (cap) =>
+      attempt.threshold === cap && attempt.ms > 0 && nowMs() - attempt.ms < COMPACT_RETRY_COOLDOWN_MS;
+    const compactDueNow = plan?.action === "compact" && compactSupported && !retryCoolingDownFor(plan.cap) &&
+      (!(pilotLane || plan.cap === autoHandoffTokens) || compactFailures(labels, plan.cap, flagTokens) <= COMPACT_RETRY_LIMIT);
+    if (deferFlagSweep && !compactDueNow) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels)) };
+    if (pilotLane && canTryCompact && !handoffUnderway()) {
       const pendingCompactCount = Number(labels[COMPACT_COUNT_LABEL]) || 0;
       const sentNoteCount = Number(labels[COMPACT_NOTE_COUNT_LABEL]) || 0;
-      const compactDueNow = typeof deps.compactStep === "function" &&
-        compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() }).action === "compact";
       if (pendingCompactCount > 0 && pendingCompactCount > sentNoteCount && !compactDueNow) {
         const flushed = await deliverPostCompactNote(pendingCompactCount);
         if (flushed.sent && used < autoHandoffTokens) {
@@ -3886,24 +3952,20 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    const attempt = latestCompactAttempt(labels, flagTokens);
-    const retryCoolingDownFor = (cap) =>
-      !(Number(labels[COMPACT_STAGE_LABEL]) > 0) && attempt.threshold === cap && attempt.ms > 0 && nowMs() - attempt.ms <= COMPACT_RETRY_COOLDOWN_MS;
-
-    // At the handoff threshold, give a live lead a compaction turn after a turn error before replacing it.
-    const retryTurnError = used >= autoHandoffTokens;
+    // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
+    // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
     // Turn-count lead rotation is retired; leads compact in place at 150k and 250k.
-    // idea-3849: all leads (pilot and non-pilot) have no compaction life cap (150k and 250k both compact indefinitely while
-    // healthy; crossing hysteresis still guards against repeat-every-turn loops, and failed/still-over/300k/dead/capped still hand off).
-    if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !handoffUnderway() && !isDeadForCompact(lead, { retryTurnError })) {
-      const plan = compactCrossing.decide(lead, used, [flagTokens, autoHandoffTokens], { lifeCap: Infinity, nowMs: nowMs() });
-      if (plan.action === "compact" && retryCoolingDownFor(plan.cap)) {
-        // One simple rule: retry only after 10 minutes have passed since the last attempt at this threshold.
+    // Successful compactions have no life cap. Failed attempts have a
+    // threshold-specific cooldown and a bounded retry at the handoff stage.
+    if (plan && !handoffUnderway()) {
+      if (plan.action === "compact" && !compactDueNow) {
+        // Keep walking to the single Stage 3 decision below.
       } else if (plan.action === "rearm") {
         postCompactWaitSince.delete(lead.id);
         compactCrossing.rearm(lead.id, plan.count);
         const patch = {
           ...plan.labels,
+          ...resetCompactFailures(labels),
           ...(labels[COMPACT_ATTEMPT_AT_LABEL] ? { [COMPACT_ATTEMPT_AT_LABEL]: "" } : {}),
           ...(labels[COMPACT_OUTCOME_LABEL] && labels[COMPACT_OUTCOME_LABEL] !== "cleared" ? { [COMPACT_OUTCOME_LABEL]: "cleared" } : {}),
           ...(await softFlagClear("compact re-arm token-flag clear")),
@@ -3925,7 +3987,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
         if (compactPending.has(lead.id) || autoCompactPending.has(lead.id)) {
           return { stage: "compact-deferred", triggered: false, usedTokens: used };
         }
-        const attemptIso = new Date(nowMs()).toISOString();
+        const started = nowMs();
+        const failureCount = nextCompactFailure(labels, plan.cap, flagTokens, started)[COMPACT_FAILURES_LABEL];
+        const attemptIso = new Date(started).toISOString();
         const attemptAt = formatCompactAttempt(attemptIso, plan.cap);
         const res = await deps
           .compactStep(lead, {
@@ -3942,18 +4006,30 @@ export function createLeadHandoffCoordinator(deps = {}) {
           .catch(() => null);
         // Mid-turn or queued (K2a: the runner's status decides): wait for the idle upsert, no stamp, no nudge.
         if (compactBusy(res)) return { stage: "compact-deferred", triggered: false, usedTokens: used };
-        if (!compactNotAttempted(res)) postCompactWaitSince.delete(lead.id);
+        if (compactNotAttempted(res)) {
+          return { stage: "compact-stale-plan", triggered: false, recheck: true, usedTokens: used };
+        }
+        postCompactWaitSince.delete(lead.id);
+        const managed = isManagedCompactResult(lead, res);
+        const rejected = { stage: "compact-deferred", triggered: false, usedTokens: used };
+        const writeOutcome = async (patch, what) => {
+          if (managed) return writeWithAttemptPin(deps.clearLabelsIf, lead.id, patch, res);
+          if (Object.keys(patch).length) {
+            await patchLeadLabels(lead, patch, { what })
+              .catch((e) => console.warn(`[vibesquad] ${what} ${lead.id}: ${e?.message ?? e}`));
+          }
+          return true;
+        };
         if (res?.outcome === "ok") {
-          compactCrossing.record(lead.id, plan.cap, plan.count);
-          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt };
           const patch = {
-            ...(await softFlagClear("compact soft-flag clear")),
-            [COMPACTED_AT]: new Date(nowMs()).toISOString(),
-            [COMPACT_OUTCOME_LABEL]: "ok",
+            ...resetCompactFailures(labels),
+            ...(managed ? softFlagKeys() : await softFlagClear("compact soft-flag clear")),
+            ...(managed || labels[COMPACT_OUTCOME_LABEL] !== "ok" ? { [COMPACT_OUTCOME_LABEL]: "ok" } : {}),
           };
-          labels = { ...labels, ...patch };
-          await patchLeadLabels(lead, patch, { what: "compact success stamp" })
-            .catch((e) => console.warn(`[vibesquad] compact success stamp ${lead.id}: ${e?.message ?? e}`));
+          if (!await writeOutcome(patch, "compact soft-flag clear")) return rejected;
+          if (managed) await softFlagClear("compact soft-flag clear");
+          compactCrossing.record(lead.id, plan.cap, plan.count);
+          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptIso, ...patch };
           let postCompactNote;
           if (pilotLane) {
             const noteKey = compactNoteKey(lead.id);
@@ -3984,33 +4060,32 @@ export function createLeadHandoffCoordinator(deps = {}) {
         // Failed or timed-out compaction (or thrown error): clear stage and save only the attempt time so a later idle retries
         // once 10 minutes have passed. The hard-cap stop below still falls straight through to Stage 4.
         if (res?.reason === "hard-cap") {
-          if (!compactNotAttempted(res)) {
+          if (!managed || ownsCompactAttempt(res)) {
             compactCrossing.record(lead.id, plan.cap, res?.uncounted ? plan.count - 1 : plan.count);
             labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, ...(res?.uncounted ? res.rollback : { [COMPACTED_AT]: attemptIso }) };
           }
           if (Number.isFinite(res.rawUsed)) rawUsed = Math.max(rawUsed, res.rawUsed);
-        } else if (!compactNotAttempted(res) && res?.outcome === "still-over") {
+        } else if (res?.outcome === "still-over") {
+          const failurePatch = { [COMPACT_OUTCOME_LABEL]: "still-over", [COMPACT_FAILURES_LABEL]: failureCount };
+          if (!await writeOutcome(failurePatch, "compact outcome stamp")) return rejected;
           compactCrossing.record(lead.id, plan.cap, plan.count);
-          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptIso, [COMPACT_OUTCOME_LABEL]: "still-over" };
-          await patchLeadLabels(lead, { [COMPACT_OUTCOME_LABEL]: "still-over" }, { what: "compact outcome stamp" })
-            .catch((e) => console.warn(`[vibesquad] compact outcome stamp ${lead.id}: ${e?.message ?? e}`));
-        } else if (!compactNotAttempted(res)) {
-          const nextCount = res?.uncounted ? Math.max(0, plan.count - 1) : plan.count;
-          compactCrossing.rearm(lead.id, nextCount);
+          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptIso, ...failurePatch };
+        } else {
           const savedOutcome = res?.outcome === "timeout" ? "timeout" : "failed";
           const retryPatch = {
             [COMPACT_STAGE_LABEL]: "",
             [COMPACT_ATTEMPT_AT_LABEL]: attemptAt,
-            ...(res?.uncounted && res?.rollback ? res.rollback : {}),
+            ...(!managed && res?.uncounted && res?.rollback ? res.rollback : {}),
             [COMPACT_OUTCOME_LABEL]: savedOutcome,
+            [COMPACT_FAILURES_LABEL]: failureCount,
           };
+          if (!await writeOutcome(retryPatch, "compact retry clear")) return rejected;
+          compactCrossing.rearm(lead.id, res?.uncounted ? Math.max(0, plan.count - 1) : plan.count);
           labels = { ...labels, ...retryPatch };
-          await patchLeadLabels(lead, retryPatch, { what: "compact retry clear" })
-            .catch((e) => console.warn(`[vibesquad] compact retry clear ${lead.id}: ${e?.message ?? e}`));
         }
       } else if (used < flagTokens * 0.9 && labels[COMPACT_OUTCOME_LABEL] && labels[COMPACT_OUTCOME_LABEL] !== "cleared") {
         // After a failed/timed-out attempt already cleared vs.compact-stage for later retry, still mark outcome cleared once back under re-arm.
-        const patch = { [COMPACT_OUTCOME_LABEL]: "cleared" };
+        const patch = { ...resetCompactFailures(labels), [COMPACT_ATTEMPT_AT_LABEL]: "", [COMPACT_OUTCOME_LABEL]: "cleared" };
         labels = { ...labels, ...patch };
         await patchLeadLabels(lead, patch, { what: "compact outcome clear" })
           .catch((e) => console.warn(`[vibesquad] compact outcome clear ${lead.id}: ${e?.message ?? e}`));
@@ -4128,11 +4203,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // before the model runs (without estimated:true). Give the meter a bounded grace period to re-arm while mid-turn.
     // Soft stages proceed when the grace expires, the turn ends, or compaction failed, timed out, or stayed over.
     // The raw 300k hard cap above skips this grace period.
-    if (used >= flagTokens && !handoffUnderway() && !isDeadForCompact(lead) && !isStalePredecessor(lead)) {
+    const compactOutcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
+    const compactFailed = compactOutcome === "failed" || compactOutcome === "timeout" || compactOutcome === "still-over";
+    if (used >= flagTokens && !handoffUnderway() && canTryCompact) {
       const compactState = compactCrossing.state(lead, [flagTokens, autoHandoffTokens]);
-      const compactOutcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
-      const compactFailed = compactOutcome === "failed" || compactOutcome === "timeout" || compactOutcome === "still-over";
-      if (compactState.stage > 0 && !compactFailed && midTurn) {
+      if (compactSupported && compactState.stage > 0 && !compactFailed && midTurn) {
         const now = nowMs();
         let elapsed = now - postCompactWaitSince.get(lead.id);
         if (!Number.isFinite(elapsed) || elapsed < 0) {
@@ -4145,7 +4220,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    // Stage 3: >= 250k and < 300k VS Auto-Handoff.
+    // Stage 3: recover existing claims before deciding whether a new handoff is warranted.
     if (used >= autoHandoffTokens) {
       const blocked = await recoverStaleStageStamp({
         stage: "auto-250",
@@ -4157,6 +4232,21 @@ export function createLeadHandoffCoordinator(deps = {}) {
       if (blocked) return blocked;
       // A stale predecessor (stuck initializing/queued, or silent too long) can't be steered: hand it off now.
       const stalePred = isStalePredecessor(lead);
+      if (!stalePred && !isDeadForCompact(lead)) {
+        if (!compactSupported && pilotLane) {
+          await setCompactStatus("compact-unsupported");
+          return { stage: "compact-unsupported", triggered: false, usedTokens: used };
+        }
+        if (compactSupported) {
+          const failures = compactFailures(labels, autoHandoffTokens, flagTokens);
+          if (!failures) return { stage: "compact-pending", triggered: false, usedTokens: used };
+          if (failures <= COMPACT_RETRY_LIMIT) return { stage: "compact-cooling", triggered: false, usedTokens: used };
+          if (pilotLane) {
+            await setCompactStatus("compact-exhausted");
+            return { stage: "compact-exhausted", triggered: false, usedTokens: used };
+          }
+        }
+      }
       const isRunning = lead.status === "running";
       const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
       // B7 L1: a pilot lane hands off from chips, so it never waits on (or asks for) the prose packet.
@@ -4236,8 +4326,13 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
     }
 
-    // Hub80: no ~150k wrap-up nudge is sent to leads on any provider. Compaction runs above where supported; if it fails or the
-    // provider cannot compact, the lead keeps working and the 250k auto-handoff / 300k hard cap take over on their own.
+    // A lower-threshold hold remains visible until recovery or the next crossing.
+    if (pilotLane && compactSupported && used >= flagTokens && canTryCompact && !handoffUnderway() &&
+        compactFailures(labels, flagTokens, flagTokens) > COMPACT_RETRY_LIMIT) {
+      await setCompactStatus("compact-exhausted");
+      return { stage: "compact-exhausted", triggered: false, usedTokens: used };
+    }
+    // Hub80: no ~150k wrap-up nudge is sent to leads on any provider.
     return { stage: "none", triggered: false, usedTokens: used };
   }
 
@@ -4270,7 +4365,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     if (failed) {
       const reason = error ? `auto-${String(error).replace(/\s+/g, "_").slice(0, 40)}` : "auto-failed";
-      const patch = { [COMPACT_OUTCOME_LABEL]: "failed" };
+      const patch = {
+        ...nextCompactFailure(labels, cap, flagTokens, nowMs(), { native: true }),
+        [COMPACT_OUTCOME_LABEL]: "failed",
+      };
       labels = { ...labels, ...patch };
       await patchLeadLabels(lead, patch, { what: "auto-compact failed outcome" })
         .catch((e) => console.warn(`[vibesquad] auto-compact failed outcome ${lead.id}: ${e?.message ?? e}`));
@@ -4290,9 +4388,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const st = compactCrossing.state(lead, stages);
     const nextCount = st.count + 1;
     compactCrossing.record(lead.id, cap, nextCount);
-    const nowIso = new Date(nowMs()).toISOString();
+    const completed = nowMs();
+    const nowIso = new Date(completed).toISOString();
     const patch = {
       [COMPACTED_AT]: nowIso,
+      ...(outcome === "still-over" ? nextCompactFailure(labels, cap, flagTokens, completed, { native: true }) : {
+        [COMPACT_ATTEMPT_AT_LABEL]: formatCompactAttempt(nowIso, cap),
+        ...resetCompactFailures(labels),
+      }),
       [COMPACT_STAGE_LABEL]: String(cap),
       [COMPACT_COUNT_LABEL]: String(nextCount),
       [COMPACT_OUTCOME_LABEL]: outcome,

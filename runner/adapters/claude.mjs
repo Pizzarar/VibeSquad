@@ -448,6 +448,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             const error = rawError ?? (result === 'failed' && rawResult !== 'failed' ? rawResult : undefined);
             emit('compacting', {
               active: false,
+              trigger: compact ? "manual" : "auto",
               ...(result ? { result } : {}),
               ...(error ? { error } : {}),
             });

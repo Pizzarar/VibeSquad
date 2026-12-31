@@ -6,7 +6,7 @@ import test, { afterEach, beforeEach } from "node:test";
 import { createWork, isWorkWakeBlocked } from "../server/studio-scheduler.mjs";
 import { addWatch, cancelWatch } from "../server/watch-sets.mjs";
 import { startTokenWatcher } from "../server/token-watch.mjs";
-import { WRITE_HANDOFF_PROMPT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, getHandoffPacketPath, resetLeadHandoffState } from "../server/lead-handoff.mjs";
+import { createLeadHandoffCoordinator, WRITE_HANDOFF_PROMPT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, getHandoffPacketPath, resetLeadHandoffState } from "../server/lead-handoff.mjs";
 
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 
@@ -100,7 +100,7 @@ for (const replay of [false, true]) {
     const flush = () => new Promise((resolve) => setImmediate(resolve));
     const rootDir = makeRoot();
     const r = makeRunner();
-    const a = lead("rn-post-compact");
+    const a = { ...lead("rn-post-compact"), provider: "claude" };
     let now = Date.now();
     a.status = "running";
     Object.assign(a.labels, {
@@ -109,11 +109,28 @@ for (const replay of [false, true]) {
       "vs.compact-outcome": "ok",
     });
     r.agents.set(a.id, a);
-    const w = startTokenWatcher({ runner: r, rootDir, now: () => now });
+    const realCoord = createLeadHandoffCoordinator({
+      rootDir,
+      now: () => now,
+      fetchAgents: () => r.fetchAgents(),
+      sendAgentPrompt: (id, text, opts) => r.sendAgentPrompt(id, text, { ...opts, serverPing: true }),
+      updateAgent: (id, patch) => r.updateAgent(id, patch),
+      createAgent: (opts) => r.createAgent(opts),
+    });
+    const stages = [];
+    const coordinator = {
+      evaluateLead: async (...args) => {
+        const res = await realCoord.evaluateLead(...args);
+        stages.push(res?.stage);
+        return res;
+      },
+    };
+    const w = startTokenWatcher({ runner: r, rootDir, now: () => now, coordinator });
     t.after(w.stop);
 
     r.usage(a.id, 250_000);
     await flush();
+    assert.deepEqual(stages, ["compact-deferred"]);
     assert.deepEqual(r.sent, []);
     if (replay) {
       r.emit({ kind: "timeline", type: "compacting", agentId: a.id, active: false });
@@ -123,11 +140,12 @@ for (const replay of [false, true]) {
     now += 119_999;
     t.mock.timers.tick(119_999);
     await flush();
-    assert.deepEqual(r.sent, []);
+    assert.deepEqual(stages, ["compact-deferred"]);
     now += 1;
     t.mock.timers.tick(1);
     await flush();
-    assert.deepEqual(r.sent.map(({ text }) => text), [WRITE_HANDOFF_PROMPT]);
+    assert.deepEqual(stages, ["compact-deferred", "compact-pending"]);
+    assert.deepEqual(r.sent, []);
   });
 }
 

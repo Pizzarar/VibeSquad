@@ -380,6 +380,27 @@ test(
 );
 
 test(
+  "N1 amendment: unrelated settings save preserves leadTurnHandoff zero at both scopes",
+  withEnv(async ({ repo, vsHome }) => {
+    const homeFile = join(vsHome, "teams.json");
+    const team = { id: "vibesquad", name: "VibeSquad", lanes: [], paths: [] };
+    writeJson(homeFile, { leadTurnHandoff: 0, teams: [{ ...team, leadTurnHandoff: 0 }] });
+    await withServer(repo, async (base) => {
+      const { revision } = await (await fetch(`${base}/api/teams`)).json();
+      const saved = await fetch(`${base}/api/teams`, {
+        method: "PUT",
+        headers: ownerHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ teams: [{ ...team, name: "Renamed" }], revision }),
+      });
+      assert.equal(saved.status, 200, await saved.clone().text());
+      const next = readJson(homeFile);
+      assert.equal(next.teams[0].leadTurnHandoff, 0);
+      assert.equal(next.leadTurnHandoff, 0);
+    });
+  }),
+);
+
+test(
   "r5 M5: leftover saved leadTurnHandoff setting is ignored without error",
   withEnv(async ({ repo, vsHome }) => {
     const homeFile = join(vsHome, "teams.json");

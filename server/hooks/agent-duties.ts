@@ -185,7 +185,7 @@ import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model
 import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextFor, maskVerdictWords, openWatchScope, retargetWatchesAsync, verdictBlock } from "../watch-sets.mjs";
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, BLOCKED_ENV_TAG, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewEnvStopReason, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import { findCompletedTurnAssistant } from "../backend/runner-backend.mjs";
 import {
   buildFindingEvidenceV1,
@@ -1241,12 +1241,14 @@ export function unverifiedDigestText(why: string, last: string, worker?: { title
   const scanText = reviewer ? last : nonReviewerVerdictText(last);
   // A lowercase FAIL attempt (`fail crit=1 ...`) states a verdict too (rn-50c9aed38f39 M1).
   const failLine = failureVerdictLine(scanText);
-  if (!statesVerdict(last) && !failLine) return null;
+  const envStop = reviewer ? reviewEnvStopReason(last) : null;
+  if (!statesVerdict(last) && !failLine && !envStop) return null;
   const head = `UNVERIFIED (digest ${why}): `;
   const line = extractVerdictLine(scanText);
   if (line) return head + line;
   const snippetSource = opts?.finalMessage !== undefined && reviewer ? opts.finalMessage : last;
   if (reviewer) {
+    if (envStop) return head + `NO-VERDICT: ${BLOCKED_ENV_TAG} ${envStop}`;
     const continueStep = parseContinueSignal(opts?.finalMessage ?? "") || parseContinueSignal(last);
     if (continueStep) return head + `NO-VERDICT: unfinished review (CONTINUE: ${continueStep})`;
     const first = snippetSource.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
@@ -1812,6 +1814,12 @@ function inlineDigestText(
       const snippet = capDigestLine(extra, room);
       return snippet ? `${stamped} — ${snippet}` : stamped;
     }
+    // idea-3958: a reviewer that stopped at STEP 0 for an offline/network/env reason (no typed verdict line, no findings)
+    // is recorded as NO-VERDICT: blocked (offline/STEP 0), never as an untyped FAIL.
+    const envStop = reviewEnvStopReason(raw);
+    if (envStop) {
+      return capDigestLine(`NO-VERDICT: ${BLOCKED_ENV_TAG} ${envStop}`);
+    }
     // idea-3401: an untyped reviewer FAIL (`VERDICT: FAIL 4/3/0`, no target) carries the same UNTYPED_FAIL_TAG as
     // digestVerdictText, so untypedFailLine (watch/display only) reads FAIL from the digest. Still NO-VERDICT for the gate.
     // idea-3556: a self-contradicting PASS is named CONTRADICTORY_PASS_TAG, matching digestVerdictText.
@@ -1877,6 +1885,28 @@ function inlineDigestText(
 /** idea-2999: the Review spawn names the full tip SHA, so a reviewer never guesses or pads a short one. */
 export const TIP_TARGET_NOTE = (tip: string): string =>
   `Report the individual tip in your verdict: use the full tip SHA ${tip} as the target (or <base>..${tip}).`;
+
+/** idea-3958: supply server-resolved local refs to sandboxed/offline Reviews so they never run git ls-remote/fetch or gh. */
+export function formatOfflineReviewRefsNote(risk: {
+  tip?: string | null;
+  base?: string | null;
+  branch?: string | null;
+  range?: readonly string[] | null;
+}): string {
+  const tip = String(risk?.tip ?? "").trim();
+  if (!tip) return "";
+  const base = String(risk?.base ?? "").trim();
+  const branch = String(risk?.branch ?? "").trim();
+  const range = Array.isArray(risk?.range) ? risk.range.filter(Boolean).join(" ") : "";
+  const parts = [`tip=${tip}`];
+  if (base) parts.push(`base=${base}`);
+  if (range) parts.push(`range=${range}`);
+  if (branch) parts.push(`branch=${branch}`);
+  return (
+    `Verified local refs (offline — resolved before spawn; do NOT run git ls-remote, git fetch, or gh): ` +
+    `${parts.join(", ")}. Use local git only (git show, git diff, git log).`
+  );
+}
 
 /** Role label to stamp on a spawn: a digest is labelled `worker` (digestFor/profile mark it), never `digest`. */
 export function spawnRoleLabel(role: string): string {
@@ -7521,6 +7551,30 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.review-evidence": "non-code" };
           if (config.labels) next.labels = nextReqLabels;
           changed = true;
+        }
+        // idea-3958: supply server-resolved local refs in prompt and env so offline/sandboxed Reviews
+        // never run `git ls-remote`, `git fetch`, or `gh`. Always clear caller-supplied VS_REVIEW_*
+        // keys on every Review spawn unless this spawn injects verified refs.
+        if (reviewSpawn) {
+          const REVIEW_ENV_KEYS = ["VS_REVIEW_OFFLINE", "VS_REVIEW_TIP", "VS_REVIEW_BASE", "VS_REVIEW_RANGE", "VS_REVIEW_BRANCH"] as const;
+          let clearedReviewEnv = false;
+          for (const k of REVIEW_ENV_KEYS) {
+            if (k in nextEnv) { delete nextEnv[k]; clearedReviewEnv = true; }
+          }
+          if (clearedReviewEnv) envChanged = changed = true;
+          if (risk?.tip && !risk.nonCode) {
+            const refsNote = formatOfflineReviewRefsNote(risk);
+            if (refsNote) {
+              next.systemPrompt = `${next.systemPrompt ?? ""}\n${refsNote}`;
+              nextEnv.VS_REVIEW_OFFLINE = "1";
+              nextEnv.VS_REVIEW_TIP = risk.tip;
+              if (risk.base) nextEnv.VS_REVIEW_BASE = risk.base;
+              const rangeStr = Array.isArray(risk.range) ? risk.range.filter(Boolean).join(" ") : "";
+              if (rangeStr) nextEnv.VS_REVIEW_RANGE = rangeStr;
+              if (risk.branch) nextEnv.VS_REVIEW_BRANCH = risk.branch;
+              envChanged = changed = true;
+            }
+          }
         }
         // idea-3109 r16 H4/H5: THE final Lead model chokepoint, after catalog / effort resolution, ladder writes, registry
         // fallback (admission.replaceModel) and every stamp above. The runner re-checks the same rule (leadLaunchGuard) at

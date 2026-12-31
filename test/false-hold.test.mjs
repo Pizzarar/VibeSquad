@@ -105,7 +105,7 @@ test("Hub80: no 150k nudge on any provider; failed compaction retries on a later
 
     // Same idle does not spin
     await coord.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 200 });
-    assert.equal(attempts, provider === "codex" || provider === "grok" ? 2 : 1, `${provider}: no same-idle spin`);
+    assert.equal(attempts, provider === "codex" || provider === "grok" ? 0 : 1, `${provider}: no same-idle spin`);
 
     if (provider === "claude" || provider === "antigravity-cli") {
       // After 10 minutes have passed -> later idle retries compaction and succeeds
@@ -118,8 +118,14 @@ test("Hub80: no 150k nudge on any provider; failed compaction retries on a later
       assert.deepEqual(sent, [], provider);
     }
 
-    // 250k prompt goes out at most once (idle with no packet after compaction fails/skips)
+    // 250k prompt goes out at most once (idle with no packet after compaction fails or is unavailable)
     lead.status = "idle";
+    if (provider === "claude" || provider === "antigravity-cli") {
+      const cooling = await coord.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 100 });
+      assert.equal(cooling.stage, "compact-cooling");
+      assert.equal(sent.length, 0);
+      fakeNow += 11 * 60_000;
+    }
     const p1 = await coord.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 100 });
     const p2 = await coord.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 200 });
     assert.equal(p1.stage, "prompt-250", provider);
@@ -839,6 +845,10 @@ function assertSingleSenderMark(src, file, callee, messages, forwardedOptions) {
   const matched = new Set();
 
   function senderMarks(options, label, forwarded) {
+    if (options?.type === "ParenthesizedExpression") return senderMarks(options.expression, label, forwarded);
+    if (options?.type === "ConditionalExpression") {
+      return [...senderMarks(options.consequent, label, forwarded), ...senderMarks(options.alternate, label, forwarded)];
+    }
     assert.equal(options?.type, "ObjectExpression", `${label} must pass an options object`);
     return options.properties.flatMap((prop, index) => {
       if (prop.type === "SpreadElement") {
@@ -983,12 +993,12 @@ test("r12 M3: 10-minute compaction cooldown belongs to its own threshold across 
     assert.equal(out.res.stage, "compact", `restart=${restartBetween}: upper stage compacts`);
   }
 
-  // Lead fails at 255k, 1 min later 256k -> no second attempt, normal prompt-250 handoff (both same watcher and restarted).
+  // Lead fails at 255k, 1 min later 256k -> no second attempt or handoff (both same watcher and restarted).
   for (const restartBetween of [false, true]) {
     const out = await runLeadScenario({ restartBetween, firstUsed: 255_000, secondUsed: 256_000 });
     assert.deepEqual(out.attempts, [250_000], `restart=${restartBetween}: 250k timeout cools down for 10 min`);
-    assert.equal(out.sent.length, 1, `restart=${restartBetween}: normal handoff prompt sent`);
-    assert.equal(out.res.stage, "prompt-250");
+    assert.equal(out.sent.length, 0, `restart=${restartBetween}: no prompt during cooldown`);
+    assert.equal(out.res.stage, "compact-cooling");
   }
 
   // Legacy plain ISO label defaults to lowest threshold (blocks 155k retry, allows first 250k attempt).
@@ -1074,7 +1084,7 @@ test("r13 M1: latestCompactAttempt picks the newer timestamp (tie goes to attemp
   const nowIso = new Date(baseMs).toISOString();
   const newerIso = new Date(baseMs + 60_000).toISOString();
 
-  // Lead: 15-min-old failed 150k attempt, then native 260k -> 255k (still-over) -> goes straight to prompt-250, no second /compact.
+  // Lead: 15-min-old failed 150k attempt, then native 260k -> 255k (still-over) -> cools down without a prompt or second /compact.
   {
     const rootDir = mkTmp("r13-m1-lead-root-");
     const homeDir = mkTmp("r13-m1-lead-home-");
@@ -1117,8 +1127,8 @@ test("r13 M1: latestCompactAttempt picks the newer timestamp (tie goes to attemp
       await coord.recordAutoCompact({ ...lead, labels: { ...lead.labels } }, { before: 260_000, after: 255_000, trigger: "auto", seq: 1 });
       const res = await coord.evaluateLead({ ...lead, labels: { ...lead.labels } }, { usedTokens: 255_000 });
       assert.deepEqual(compacts, [], "stale 15m-old 150k attempt must not shadow fresh native 250k boundary");
-      assert.equal(res.stage, "prompt-250");
-      assert.equal(sent.length, 1);
+      assert.equal(res.stage, "compact-cooling");
+      assert.equal(sent.length, 0);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
       rmSync(homeDir, { recursive: true, force: true });
@@ -1167,8 +1177,8 @@ test("r13 M1: latestCompactAttempt picks the newer timestamp (tie goes to attemp
       });
       const res = await coord.evaluateLead({ ...lead, labels: { ...lead.labels } }, { usedTokens: 255_000 });
       assert.deepEqual(compacts, [], "newer manual 250k attempt after older native compaction must cool down");
-      assert.equal(res.stage, "prompt-250");
-      assert.equal(sent.length, 1);
+      assert.equal(res.stage, "compact-cooling");
+      assert.equal(sent.length, 0);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
       rmSync(homeDir, { recursive: true, force: true });
