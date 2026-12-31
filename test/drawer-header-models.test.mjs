@@ -17,7 +17,7 @@ async function loadDrawerModelHelpers() {
   const endIdx = drawerSrc.indexOf("export const providerModelsCache");
   assert.ok(startIdx >= 0 && endIdx > startIdx, "Could not locate buildProviderModelOptions in DrawerHeader.tsx");
   const tsSnippet = drawerSrc.slice(startIdx, endIdx);
-  const jsSnippet = `import { customProviders, lineageOfModel, PROVIDERS, registryRow, ROUTE_POOLS } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+  const jsSnippet = `import { customProviders, lineageOfModel, PROVIDERS, registryRow, ROUTE_POOLS, splitThinkingSuffix } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
 import { coordinatorProviderId } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
 ${stripTypeScriptTypes(tsSnippet)}`;
   const mod = await import(`data:text/javascript;charset=utf-8,${encodeURIComponent(jsSnippet)}`);

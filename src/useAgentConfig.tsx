@@ -76,7 +76,10 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const staged = providerOptions.some(option => option.provider === pendingSwitch?.provider) ? pendingSwitch : null;
   const stageSwitch = (target: ProviderSwitchTarget | null) => {
     if (target && providerUsesThinkingSuffixes(normalizeProviderId(target.provider))) {
-      const { base, effort } = splitThinkingSuffix(target.model);
+      const targetModels = liveModelsState.provider === target.provider
+        ? liveModelsState.models
+        : (providerModelsCache.get(target.provider) ?? providerModelsCache.get(normalizeProviderId(target.provider)) ?? []);
+      const { base, effort } = splitThinkingSuffix(target.model, targetModels);
       if (effort) {
         // The destination session resolves the exact variant from its own catalog.
         target = { ...target, model: base, thinkingOptionId: target.thinkingOptionId ?? effort };
@@ -97,7 +100,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       // Staging: pick the model for the *target* provider without touching the old agent.
       setModelValue(next);
       if (providerUsesThinkingSuffixes(normalizeProviderId(effectiveProvider))) {
-        const { base, effort } = splitThinkingSuffix(next);
+        const { base, effort } = splitThinkingSuffix(next, liveModels);
         stageSwitch({ ...staged, model: base, modelPicked: true, thinkingOptionId: effort ?? staged.thinkingOptionId });
         return;
       }
@@ -341,7 +344,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const hasOfferedModels = Array.isArray(offeredModels) && offeredModels.length > 0;
   const rawAvailableModels = hasOfferedModels ? offeredModels : liveModels;
   const rawSelectedModel = staged?.model ?? (modelValue || agent.model || "");
-  const parsedModel = usesThinkingSuffixes ? splitThinkingSuffix(rawSelectedModel) : { base: rawSelectedModel, effort: null };
+  const parsedModel = usesThinkingSuffixes ? splitThinkingSuffix(rawSelectedModel, rawAvailableModels) : { base: rawSelectedModel, effort: null };
   const selectedModelValue = usesThinkingSuffixes
     ? (parsedModel.base || modelOptions[0] || "")
     : (staged?.model ?? (modelValue || modelOptions[0] || ""));
@@ -365,7 +368,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
                 if (usesThinkingSuffixes) {
                   const base = selectedModelValue || modelOptions[0] || "";
                   const resolved = resolveSuffixedModelId(base, nextEffort, rawAvailableModels);
-                  const resolvedEffort = splitThinkingSuffix(resolved).effort ?? (nextEffort || null);
+                  const resolvedEffort = splitThinkingSuffix(resolved, rawAvailableModels).effort ?? (nextEffort || null);
                   setModelValue(resolved);
                   if (staged) {
                     stageSwitch({ ...staged, model: resolved, thinkingOptionId: resolvedEffort, modelPicked: true });
@@ -447,7 +450,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
                 const next = val.trim();
                 if (usesThinkingSuffixes) {
                   const resolved = resolveSuffixedModelId(next, stagedThinking, rawAvailableModels);
-                  const resolvedEffort = splitThinkingSuffix(resolved).effort ?? (stagedThinking || null);
+                  const resolvedEffort = splitThinkingSuffix(resolved, rawAvailableModels).effort ?? (stagedThinking || null);
                   setModelValue(resolved);
                   if (staged) {
                     stageSwitch({ ...staged, model: resolved, thinkingOptionId: resolvedEffort, modelPicked: true });

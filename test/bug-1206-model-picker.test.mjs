@@ -13,7 +13,7 @@ function slice(from, to) {
   return src.slice(a, b);
 }
 async function load() {
-  const js = `import { customProviders, DEFAULT_TIER_LADDER, lineageOfModel, PROVIDERS, registryRow, ROUTE_POOLS } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+  const js = `import { customProviders, DEFAULT_TIER_LADDER, lineageOfModel, PROVIDERS, registryRow, ROUTE_POOLS, splitThinkingSuffix } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
 import { coordinatorProviderId } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
 ${stripTypeScriptTypes(slice("export function thinkingLevelsFor", "export function nextModeInCycle"))}
 ${stripTypeScriptTypes(slice("export function normalizeProviderId", "export const providerModelsCache"))}

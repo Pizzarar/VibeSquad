@@ -30,7 +30,7 @@ function sliceDrawer(from, to) {
 }
 
 async function loadDrawerHelpers() {
-  const js = `import { customProviders, DEFAULT_TIER_LADDER, lineageOfModel, PROVIDERS, registryRow, ROUTE_POOLS } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+  const js = `import { customProviders, DEFAULT_TIER_LADDER, lineageOfModel, PROVIDERS, registryRow, ROUTE_POOLS, splitThinkingSuffix } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
 import { coordinatorProviderId } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
 ${stripTypeScriptTypes(sliceDrawer("export function thinkingLevelsFor", "export function nextModeInCycle"))}
 ${stripTypeScriptTypes(sliceDrawer("export function normalizeProviderId", "export const providerModelsCache"))}`;
@@ -671,4 +671,160 @@ test("12. Solid792: custom model field blur/Enter with the staged model unchange
   // A different model whose entry lacks the level still resets to medium.
   mount({ provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "max" }).modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
   assert.equal(calls.at(-1).thinkingOptionId, "medium");
+});
+
+test("13. idea-4472: DrawerHeader and useAgentConfig pass catalog context to splitThinkingSuffix", async (t) => {
+  const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
+  const catalog = [
+    { id: "custom-model" },
+    { id: "custom-model-low" },
+    { id: "custom-model-high" },
+    { id: "staged-model", thinkingOptions: [{ id: "low" }, { id: "high" }] },
+    { id: "staged-model-high" },
+    ...REAL_AGY_IDS.map((id) => ({ id })),
+  ];
+
+  // buildProviderModelOptions preserves literal IDs and collapses registered + staged-metadata effort variants.
+  const opts = buildProviderModelOptions("antigravity-cli", "staged-model-low", catalog, null);
+  assert.ok(opts.includes("custom-model-low"), "literal custom-model-low stays intact");
+  assert.ok(opts.includes("custom-model-high"), "literal custom-model-high stays intact");
+  assert.ok(opts.includes("staged-model-high"), "literal staged-model-high stays intact");
+  assert.ok(opts.includes("staged-model"), "staged-model-low collapses to staged-model when catalog has thinkingOptions");
+  assert.ok(!opts.includes("staged-model-low"), "staged-model-low is not kept as a separate option");
+  assert.ok(opts.includes("gemini-4-neon"), "real thinking-suffix model collapses to base");
+  assert.ok(!opts.includes("gemini-4-neon-low") && !opts.includes("gemini-4-neon-high"));
+
+  // thinkingLevelsFor ignores literal -low/-high custom models and keeps real thinking-suffix variants.
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli", "custom-model-low", catalog), []);
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli", "custom-model", catalog), []);
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli", "staged-model-high", catalog), []);
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: ["custom-model-low", "custom-model-high"] } }, false, "antigravity-cli", "custom-model-low", catalog),
+    [],
+  );
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: ["custom-model-low", "custom-model-high"] } }, false, "antigravity-cli", "", catalog),
+    [],
+  );
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: REAL_AGY_IDS } }, false, "antigravity-cli", "gemini-4-neon-low", catalog),
+    ["low", "medium", "high", "xhigh"],
+  );
+
+  // useAgentConfig passes catalog context in stageSwitch, submitModel, parsedModel, and onChange handlers.
+  const dir = mkdtempSync(join(tmpdir(), "bug4472-hook-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+    .replace(/^import type .*$/gm, "")
+    .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim4472;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh4472;")
+    .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs4472.${mod};`);
+  writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
+
+  const liveCache = new Map([["antigravity-cli", catalog]]);
+  const submittedModels = [];
+  const stagedCalls = [];
+  const stateValues = new Map();
+  let stateIdx = 0;
+
+  globalThis.__stubs4472 = {
+    paseo: { updateAgent() {}, upsertLocalAgent() {} },
+    demoFlag: { DEMO: false },
+    paseoProviders: { listProviderModels: () => Promise.resolve({ models: catalog }) },
+    runnerBridge: { runnerSpawn() {} },
+    pixel: { providerSpec: () => ({ name: "Gemini", color: "#00f0ff", symbol: "◆" }) },
+    profiles: { useProfiles: () => ({}) },
+    teams: { kindOf: () => "worker" },
+    panes: { openAgentInTab() {} },
+    pinActions: { setLastBrainstormProfile() {} },
+  };
+  globalThis.__dh4472 = {
+    providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
+    buildProviderModelOptions, configNote: () => "", effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
+    modesFor: () => [{ id: "accept-edits", label: "Accept edits" }], nextModeInCycle: () => "accept-edits", normalizeProviderId,
+    nextProviderSwitchTarget: () => null, providerModelsCache: liveCache, providerUsesThinkingSuffixes,
+    resolveProviderSwitchTarget: () => null, resolveSuffixedModelId, setModeHelper: async () => {},
+    setModelHelper: async (_agent, m) => { submittedModels.push(m); },
+    setThinkingHelper: async () => {}, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor,
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.__shim4472 = {
+    useState: (init) => {
+      const idx = stateIdx++;
+      if (!stateValues.has(idx)) stateValues.set(idx, typeof init === "function" ? init() : init);
+      return [stateValues.get(idx), (next) => stateValues.set(idx, typeof next === "function" ? next(stateValues.get(idx)) : next)];
+    },
+    useRef: (v) => ({ current: v }),
+    useEffect: () => {},
+  };
+
+  const { useAgentConfig } = await import(pathToFileURL(join(dir, "Hook.mjs")).href);
+  const render = (args) => { stateIdx = 0; return useAgentConfig(args); };
+
+  // Live literal custom-model-low preserves model value and offers no bogus thinking picker.
+  const customCfg = render({
+    agent: { id: "rn-custom", provider: "antigravity-cli", model: "custom-model-low", currentModeId: "accept-edits", labels: {}, offered: { models: catalog } },
+    active: true, isBs: false, doRestart: async () => {},
+  });
+  assert.equal(customCfg.modelControl.props.value, "custom-model-low");
+  assert.equal(customCfg.thinkingSelect, null);
+  const customOpts = customCfg.modelControl.props.children.flat().filter(Boolean).map((o) => o.props.value);
+  assert.ok(customOpts.includes("custom-model-low") && customOpts.includes("custom-model-high"));
+  assert.ok(customOpts.includes("staged-model-high"));
+  assert.ok(customOpts.includes("gemini-4-neon"));
+
+  // Live gemini-4-neon-low still splits into base model + thinking level.
+  stateValues.clear();
+  const neonCfg = render({
+    agent: { id: "rn-neon", provider: "antigravity-cli", model: "gemini-4-neon-low", currentModeId: "accept-edits", labels: {}, offered: { models: catalog } },
+    active: true, isBs: false, doRestart: async () => {},
+  });
+  assert.equal(neonCfg.modelControl.props.value, "gemini-4-neon");
+  assert.equal(neonCfg.thinkingSelect.props.value, "low");
+  neonCfg.modelControl.props.onChange({ target: { value: "custom-model-low" } });
+  assert.equal(submittedModels.at(-1), "custom-model-low");
+
+  // staged parsedModel passes catalog: staged-model-low splits, staged-model-high stays literal.
+  stateValues.clear();
+  const stagedSplit = render({
+    agent: { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} },
+    active: true, isBs: false, doRestart: async () => {},
+    stagedSwitch: { provider: "antigravity-cli", model: "staged-model-low", modeId: "accept-edits" },
+    onStageSwitch: (x) => stagedCalls.push(x),
+  });
+  assert.equal(stagedSplit.modelControl.props.value, "staged-model");
+  assert.equal(stagedSplit.stagedThinking, "low");
+
+  stateValues.clear();
+  const stagedLit = render({
+    agent: { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} },
+    active: true, isBs: false, doRestart: async () => {},
+    stagedSwitch: { provider: "antigravity-cli", model: "staged-model-high", modeId: "accept-edits", thinkingOptionId: "low" },
+    onStageSwitch: (x) => stagedCalls.push(x),
+  });
+  assert.equal(stagedLit.modelControl.props.value, "staged-model-high");
+  assert.equal(stagedLit.stagedThinking, "low");
+
+  // stageSwitch passes catalog context (including alias lookup via normalizeProviderId).
+  stagedLit.stageSwitch({ provider: "agy", model: "staged-model-low", modeId: "accept-edits" });
+  assert.deepEqual(stagedCalls.at(-1), { provider: "agy", model: "staged-model", modeId: "accept-edits", thinkingOptionId: "low" });
+  stagedLit.stageSwitch({ provider: "antigravity-cli", model: "staged-model-high", modeId: "accept-edits" });
+  assert.deepEqual(stagedCalls.at(-1), { provider: "antigravity-cli", model: "staged-model-high", modeId: "accept-edits" });
+  stagedLit.stageSwitch({ provider: "antigravity-cli", model: "custom-model-low", modeId: "accept-edits" });
+  assert.deepEqual(stagedCalls.at(-1), { provider: "antigravity-cli", model: "custom-model-low", modeId: "accept-edits" });
+
+  // submitModel (custom model input Enter) passes liveModels context.
+  const stagedArgs = {
+    agent: { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} },
+    active: true, isBs: false, doRestart: async () => {},
+    stagedSwitch: { provider: "antigravity-cli", model: "gemini-4-neon", modeId: "accept-edits", thinkingOptionId: "medium" },
+    onStageSwitch: (x) => stagedCalls.push(x),
+  };
+  stateValues.clear();
+  render(stagedArgs).modelControl.props.onChange({ target: { value: "__custom__" } });
+  render(stagedArgs).modelControl.props.children[0].props.onKeyDown({ key: "Enter", target: { value: "staged-model-low" } });
+  assert.deepEqual(stagedCalls.at(-1), { provider: "antigravity-cli", model: "staged-model", modeId: "accept-edits", thinkingOptionId: "low", modelPicked: true });
+  render(stagedArgs).modelControl.props.onChange({ target: { value: "__custom__" } });
+  render(stagedArgs).modelControl.props.children[0].props.onKeyDown({ key: "Enter", target: { value: "custom-model-low" } });
+  assert.deepEqual(stagedCalls.at(-1), { provider: "antigravity-cli", model: "custom-model-low", modeId: "accept-edits", thinkingOptionId: "medium", modelPicked: true });
 });
