@@ -2214,7 +2214,14 @@ for (const source of ['reported', 'estimated']) {
 
 // idea-3024 H1: attested Tier A Codex Review fails closed on unverified reasoning_effort, and starts cleanly when confirmed.
 const codexTierARun = async ({ model = 'gpt-6.2-sol', thinkingOptionId = 'high', attestedEffort = 'high', handler }) => {
-  const spawnImpl = fakeSpawn(handler);
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'session/set_mode') {
+      assert.equal(m.params.modeId, 'read-only');
+      child.push({ jsonrpc: '2.0', id: m.id, result: { currentModeId: 'read-only' } });
+    } else {
+      handler(m, child);
+    }
+  });
   const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
   const id = runner.create({
     provider: 'codex',

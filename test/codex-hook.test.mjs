@@ -341,6 +341,10 @@ test("adapter startup canary queries the installed hook and refuses to open a se
       methods.push(method);
       if (method === "initialize") return { result: {} };
       if (method === "session/new") return { result: { sessionId: "fake" } };
+      if (method === "session/set_mode") {
+        assert.deepEqual(params, { sessionId: "fake", modeId: "workspace-write" });
+        return { result: { currentModeId: "workspace-write" } };
+      }
       assert.equal(method, "_codex/hooks/list");
       assert.deepEqual(params, { cwd: root });
       if (status === "unsupported") return { error: { code: -32601, message: "Method not found" } };
@@ -352,7 +356,7 @@ test("adapter startup canary queries the installed hook and refuses to open a se
     const h = a.start({ cwd: root, meta: { role: "worker" }, env: { ...base }, emit: (kind, event) => events.push([kind, event]), onExit: () => {} });
     if (status === "trusted" || status === "unsupported") {
       await h.ready;
-      assert.deepEqual(methods, ["initialize", "_codex/hooks/list", "session/new"]);
+      assert.deepEqual(methods, ["initialize", "_codex/hooks/list", "session/new", "session/set_mode"]);
       const warnings = events.filter(([kind]) => kind === "warning");
       if (status === "unsupported") assert.match(warnings[0][1].message, /gate trust could not be verified/);
       else assert.deepEqual(warnings, []);
