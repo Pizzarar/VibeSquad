@@ -529,8 +529,9 @@ test("idea-398 / Hub4 #4: a refused sync -> needs-you to the Overlord, restart-d
   const req = readRestartRequest(home);
   assert.equal(req.state, "aborted");
   assert.equal(req.sync.note, note);
-  const ny = w.calls.filter((c) => c[0] === "log" && c[1] === "needs-you");
-  assert.equal(ny.length, 1, "one needs-you");
+  const ny = w.calls.filter((c) => c[0] === "log" && c[1] === "blocker");
+  assert.equal(ny.length, 1, "one blocker");
+  assert.equal(w.calls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 0, "no owner needs-you");
   assert.ok(ny[0][2].includes(note), ny[0][2]);
   assert.deepEqual(ny[0].slice(3), ["--team", "vibesquad", "--lane", "vibesquad"], "logged in the requesting Overlord's lane");
   const toOve = w.calls.filter((c) => c[0] === "send" && c[1] === "rn-ove");
@@ -542,7 +543,7 @@ test("idea-398 / Hub4 #4: a refused sync -> needs-you to the Overlord, restart-d
   assert.ok(doneFail && doneFail.includes("1111111") && doneFail.includes("abc1234"), doneFail);
   const leadNotice = w.calls.filter((c) => c[0] === "send" && c[1] === "rn-bug").at(-1);
   assert.ok(leadNotice[2].includes("restart-done FAILED") && leadNotice[2].includes("1111111") && leadNotice[2].includes("abc1234"), leadNotice[2]);
-  assert.equal(w.calls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 1, "needs-you is not repeated");
+  assert.equal(w.calls.filter((c) => c[0] === "log" && c[1] === "blocker").length, 1, "blocker is not repeated");
 });
 
 test("idea-398 / Hub4 #4: a long refusal reason still fits vs log's 240-char limit, so neither needs-you nor restart-done FAILED is lost", async () => {
@@ -557,7 +558,8 @@ test("idea-398 / Hub4 #4: a long refusal reason still fits vs log's 240-char lim
     assert.ok(stored.length <= LOG_MAX, `${stored.length}: ${stored}`);
   }
   const head = "runtime NOT updated: still 1111111, 3 behind abc1234def, reason refused: working tree not clean (server/file-0.mjs";
-  assert.ok(logs.find((c) => c[1] === "needs-you")[2].includes(head));
+  assert.equal(logs.filter((c) => c[1] === "needs-you").length, 0);
+  assert.ok(logs.find((c) => c[1] === "blocker")[2].includes(head));
   const doneFail = w.logs().find((t) => t.startsWith("restart-done FAILED"));
   assert.ok(doneFail && doneFail.includes("1111111") && doneFail.includes("abc1234"), doneFail);
   assert.ok(w.logs().find((t) => t.startsWith("sync-refused")).includes(head));
@@ -599,6 +601,7 @@ test("idea-398: a clean sync adds no NOT-updated note and no needs-you; the owne
   writeResult(home, T0 + 2 * MIN, { ok: true });
   await w.loop.tick();
   assert.ok(!w.calls.some((c) => c[1] === "needs-you"));
+  assert.ok(!w.calls.some((c) => c[1] === "blocker"));
   assert.ok(!w.calls.some((c) => JSON.stringify(c).includes("NOT updated")));
   assert.equal(notUpdatedNote({ tip: "master", reason: "x" }), "runtime NOT updated: still ?, ? behind master, reason x");
 });

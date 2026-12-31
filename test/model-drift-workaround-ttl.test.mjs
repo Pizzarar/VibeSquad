@@ -62,6 +62,7 @@ test("TTL alerts once per temporary pin, with a matching route log only after 48
     assert.doesNotMatch(s.routeLine(age), /workaround-overdue/);
   }
   assert.equal((await s.tick(49)).raised.length, 1);
+  assert.equal(s.logged[0].type, "blocker");
   assert.equal(s.logged[0].do, "extend 48h");
   assert.deepEqual(Object.keys(readDriftState(s.file).raised), [stateKey]);
   assert.deepEqual(readDriftState(s.file).off, {});

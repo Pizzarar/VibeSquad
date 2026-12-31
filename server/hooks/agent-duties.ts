@@ -5114,7 +5114,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (team && lane && !temporary) {
               try {
                 await slots.noticeOnce(key, () => appendLog(team, {
-                  agent: "plugin", lane, type: "needs-you",
+                  agent: "plugin", lane, type: "blocker",
                   text: `No eligible pool for ${failure.role}. Retry after capacity returns. ${JSON.stringify(failure.exclusions)}`,
                 }));
               } catch (e) { log(`quota notice failed: ${e}`); }
@@ -11406,7 +11406,7 @@ ${detail}` : text, refs: [d.setId] };
           file: driftCfg.file,
           weekly: !boot,
           probe: driftCfg.probe ?? (() => liveLists({ probeModelLists, codexListedModels })),
-          log: (entry: any) => appendLog(team, { agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", ...entry }),
+          log: (entry: any) => appendLog(team, { agent: "model-drift", lane: "vibesquad", type: "blocker", ...entry }),
           queueResearch: async (ideas: string[]) => {
             try {
               const add = deps.queueInboxCard ?? ((body: any, scope: any) => addInboxCardsAsync(body, undefined, scope));
