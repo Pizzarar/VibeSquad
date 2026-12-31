@@ -126,6 +126,33 @@ export function isOwnerCalloutEntry(
   return false;
 }
 
+function hasCleanTurnEnd(
+  entries: readonly BackstageEntryLike[],
+  from: number,
+  first: BackstageEntryLike,
+  compactOverlordChat: boolean,
+  opts: {
+    hasVsFence: (text: string) => boolean;
+    isFailedTool: (item: any) => boolean;
+  },
+): boolean {
+  for (let i = from; i < entries.length; i++) {
+    const e = entries[i];
+    if (isConversationBoundary(e)) return false;
+    if (i > from && e.item?.type === "user_message") return false;
+    if (e.turnOwner === "owner") return false;
+    if (e.turnOwner && first.turnOwner && e.turnOwner !== first.turnOwner) return false;
+    if (isOwnerCalloutEntry(e, opts.hasVsFence)) return false;
+    if (e.item?.type === "error" || e.item?.error || opts.isFailedTool(e.item)) return false;
+    if (e.turnEnd) return true;
+    if (e.ownerBoundary) return false;
+    if (!isInternalStepEntry(e, compactOverlordChat, opts) && e.item?.type !== "assistant_message") {
+      return false;
+    }
+  }
+  return false;
+}
+
 function isUnownedAgentReply(
   entries: readonly BackstageEntryLike[],
   start: number,
@@ -139,12 +166,25 @@ function isUnownedAgentReply(
 ): boolean {
   const first = entries[start];
   const entry = entries[end];
-  if (!firstNonOwner || first.turnOwnerQueued || entry.turnOwner || entry.item?.type !== "assistant_message") return false;
-  // dc212190 fail-open: without an intervening work step, the unowned reply's audience is ambiguous.
-  if (end === start + 1 || !isInternalStepEntry(entries[end - 1], compactOverlordChat, opts)) return false;
+  if (!firstNonOwner || first.turnOwnerQueued || first.turnOwner === "owner") return false;
+  if (entry.turnOwner || entry.item?.type !== "assistant_message") return false;
+  if (!first.turnOwner && isOwnerContextAt(entries, start)) return false;
   if (isOwnerContextAt(entries, end) || isOwnerCalloutEntry(entry, opts.hasVsFence)) return false;
   if (entry.item?.error || opts.isFailedTool(entry.item)) return false;
-  return !entries.slice(start, end).some((e) => e.item?.type === "error" || opts.isFailedTool(e.item));
+  if (entries.slice(start, end).some((e) => e.item?.type === "error" || opts.isFailedTool(e.item))) return false;
+  const prev = entries[end - 1];
+  if (end > start + 1 && isInternalStepEntry(prev, compactOverlordChat, opts)) return true;
+  // Fold direct acks and multi-reply/stream rows without an immediately preceding internal step
+  // only when grounded in a non-owner user_message and a clean turnEnd (still fail-open when
+  // unclosed, interrupted by ownerBoundary/conversation boundary, or clipped).
+  if (first.item?.type !== "user_message") return false;
+  const followsNonOwnerTurn =
+    prev === first ||
+    isInternalStepEntry(prev, compactOverlordChat, opts) ||
+    (prev.item?.type === "assistant_message" &&
+      (!prev.turnOwner || (Boolean(first.turnOwner) && prev.turnOwner === first.turnOwner)));
+  if (!followsNonOwnerTurn) return false;
+  return hasCleanTurnEnd(entries, end, first, compactOverlordChat, opts);
 }
 
 export function classifyBackstageTurn(turn: readonly BackstageEntryLike[]): BackstageCategory[] {
@@ -242,7 +282,7 @@ export function computeBackstageRuns<T extends BackstageEntryLike>(
       start++;
       continue;
     }
-    const firstNonOwner = isNonOwnerEntry(first);
+    const firstNonOwner = isNonOwnerEntry(first) && first.turnOwner !== "owner";
     const unownedNonOwnerStep =
       compactOverlordChat &&
       !first.turnOwner &&
