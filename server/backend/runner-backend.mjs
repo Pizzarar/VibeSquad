@@ -2926,14 +2926,15 @@ export class RunnerBackend {
     if (successor) throw workerSuperseded(id, successor.id);
   }
 
-  /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). A superseded agent requires force: true. */
+  /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). A superseded agent requires force: true (owner/admin only; ignored for agent callers). */
   async unarchiveAgent(id, opts = {}) {
     if (!opts[pairedInputRevive]) requireWake(opts);
     await retryWorktreeCleanup(async () => {
-      if (opts.force !== true) {
+      const caller = opts.caller !== undefined ? opts.caller : this.selfAgentCaller();
+      const force = opts.force === true && caller == null;
+      if (!force) {
         // Match runner scoped() before exposing successor information. Verify first so
         // even a missing target cannot be distinguished with a revoked token.
-        const caller = "caller" in opts ? opts.caller : this.selfAgentCaller();
         const verified = caller != null
           ? await this.rc.request("GET", "/verify-agent", undefined, { caller })
           : null;

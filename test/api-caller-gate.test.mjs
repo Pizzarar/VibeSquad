@@ -729,3 +729,65 @@ test("restricted coordinators cannot release workers through promise reconciliat
     }
   }
 });
+
+test("idea-4637: owner force unarchives superseded worker; agent and read-only callers cannot", async () => {
+  const oldWorker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
+  const newWorker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead, respawnOf: oldWorker } });
+  const peer = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
+  const review = mk({ team: "sq", lane: "art", role: "worker", profile: "Review", labels: { "vs.parent": ids.lead } });
+  await backend.updateAgent(oldWorker, { labels: { respawnedAs: newWorker } });
+  runner.archive(oldWorker);
+  const route = `/__vibesquad/runner/agents/${oldWorker}/unarchive`;
+  const leakRe = new RegExp(`successorId|WORKER_SUPERSEDED|${newWorker}`);
+
+  // Owner without force (or non-boolean force) still hits WORKER_SUPERSEDED.
+  for (const body of [undefined, {}, { force: false }, { force: "true" }]) {
+    const r = await call("header", "POST", route, body);
+    assert.notEqual(r.status, 200, `owner body=${JSON.stringify(body)} must not unarchive`);
+    assert.match(r.body?.error ?? "", new RegExp(`superseded by ${newWorker}`));
+    assert.ok(runner.status(oldWorker).archivedAt);
+  }
+
+  // Authorized agent callers (lead/overlord) with force:true are treated as no-force, even if carrying owner headers.
+  for (const who of [ids.lead, ids.overlord]) {
+    const r = await call(who, "POST", route, { force: true });
+    assert.notEqual(r.status, 200, `${who} with force:true must not unarchive`);
+    assert.match(r.body?.error ?? "", new RegExp(`superseded by ${newWorker}`));
+    assert.ok(runner.status(oldWorker).archivedAt);
+  }
+  const spoofed = await call(ids.lead, "POST", route, { force: true }, { "x-vibesquad-token": OWNER_TOKEN });
+  assert.notEqual(spoofed.status, 200, "agent headers win over owner token for force:true");
+  assert.ok(runner.status(oldWorker).archivedAt);
+
+  // Unauthorized agents with force:true get 403 without learning the successor id.
+  for (const who of [peer, ids.othLead]) {
+    const r = await call(who, "POST", route, { force: true });
+    assert.equal(r.status, 403, `${who} with force:true must be 403`);
+    assert.doesNotMatch(r.text, leakRe, `${who} must not learn successor id`);
+    assert.ok(runner.status(oldWorker).archivedAt);
+  }
+
+  // Read-only agent callers (Review, Pre-check digest) with force:true are still refused with 403 and no leak.
+  for (const who of [review, ids.digest]) {
+    const r = await call(who, "POST", route, { force: true });
+    assert.equal(r.status, 403, `read-only agent ${who} must be 403`);
+    assert.doesNotMatch(r.text, leakRe, `read-only agent ${who} must not learn successor id`);
+    assert.ok(runner.status(oldWorker).archivedAt);
+  }
+
+  // Unauthenticated / read-only HTTP caller with force:true stays 403 read-only.
+  const anon = await call("none", "POST", route, { force: true });
+  assert.equal(anon.status, 403);
+  assert.equal(anon.body?.readOnly, true);
+  assert.doesNotMatch(anon.text, leakRe);
+  assert.ok(runner.status(oldWorker).archivedAt);
+
+  // Owner with explicit { force: true } succeeds (both header token and owner cookie).
+  for (const ownerAuth of ["header", "cookie"]) {
+    const ok = await call(ownerAuth, "POST", route, { force: true });
+    assert.equal(ok.status, 200, `owner (${ownerAuth}) force unarchive: ${ok.text}`);
+    assert.equal(ok.body?.ok, true);
+    assert.equal(runner.status(oldWorker).archivedAt, null);
+    runner.archive(oldWorker);
+  }
+});
