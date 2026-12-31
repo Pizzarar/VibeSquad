@@ -116,7 +116,7 @@ export function validateNeedsYouFields(type, text, raw = {}) {
  */
 export const NEEDS_YOU_LETTERED_WARNING = "this needs-you names lettered/numbered options but has no alt; pass one alt (CLI --alt) \"<option, defined in one line>\" per option so the owner sees each choice";
 export const NEEDS_YOU_BARE_LEAN_WARNING = "this needs-you lean is a bare letter that no alt defines; spell out the lean (\"B: <what it means>\") or pass a matching alt (CLI --alt) starting with that letter";
-export const NEEDS_YOU_GATE_WARNING = "needs-you is for hard gates only (secrets, irreversible deletes, money, Tier A security, irreversible or public-outward actions). Private-repo master pushes and reversible work act on lean and report after (R13).";
+export const NEEDS_YOU_GATE_WARNING = "needs-you is for hard gates only (secrets, irreversible deletes, money, Tier A security, irreversible or public-outward actions incl. messaging third parties/external services). Private-repo master pushes and reversible work act on lean and report after (R13).";
 
 export function namesLetteredOptions(text) {
   const t = String(text ?? "").replace(/\bA\s*\/\s*B[\s-]+test(?:ing|s)?\b/gi, " _ ");

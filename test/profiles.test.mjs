@@ -848,7 +848,7 @@ test("coordinators act on reversible work discussed in live chat and reserve car
     assert.match(prompt, /Act on the owner's reversible live-chat requests and ideas right away/);
     assert.match(prompt, /Skip Decide, needs-you and Apply/);
     assert.match(prompt, /Use `vs:decision` and `vs log needs-you` only for hard gates/);
-    assert.match(prompt, /`public-outward` = public releases\/repos\/posts \(not private-repo master push\)/);
+    assert.match(prompt, /`public-outward` = releases\/repos\/posts\/3rd-party\/ext msgs \(no private push\)/);
     assert.match(prompt, /`--gate secrets\|delete\|money\|tierA-security\|irreversible\|public-outward`/);
     assert.doesNotMatch(prompt, /forks you hit on your own/);
     assert.match(prompt, /Define each option in one `--alt` line/);
