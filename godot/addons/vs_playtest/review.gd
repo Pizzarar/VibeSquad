@@ -55,6 +55,7 @@ func _init() -> void:
 	_receipt.modulate = Color("8fd3c7")
 	_body.add_child(_receipt)
 	# Keep the list and its actions visible even when an encounter covers many library entries.
+	_library.custom_minimum_size = Vector2(0, 96)
 	_library.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_library.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_library.size_flags_stretch_ratio = 0.6
