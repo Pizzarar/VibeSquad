@@ -26,7 +26,7 @@ import { isDigestAgent, isRetiredRole } from "./identity.mjs";
 import { legacyProfileRole } from "./legacy-profile-roles.mjs";
 // rn-f1a71bf4c7cd L1: reportsFailure is the shared failure rule (with agent-duties' archive sweep): a FAIL / NO-VERDICT report,
 // including a lowercase compact `verdict fail crit=1 ...`, is never a covered PASS.
-import { VERDICT_PREFIX_SRC, entryVerdict, isReviewerAgent, reportsFailure, reviewVerdict, stripUnverifiedPrefix, untypedFailLine } from "./verdict.mjs";
+import { VERDICT_PREFIX_SRC, entryVerdict, isReviewerAgent, reportsFailure, reviewEnvStopReason, reviewVerdict, stripUnverifiedPrefix, untypedFailLine } from "./verdict.mjs";
 // idea-3893: from the leaf restart-records.mjs, like lead-handoff.mjs, so a broken restart-coord.mjs cannot crash `vs` at startup.
 import { listRestartRecords } from "./restart-records.mjs";
 
@@ -948,8 +948,9 @@ export function itemVerdict(item) {
   return `${v.verdict} ${v.high}/${v.medium}/${v.low} ${prefix}${v.sha}`;
 }
 
-/** The verdict tag a finished agent item shows: its verdict line, `done (impl)` for known non-reviewers, or NO VERDICT (fail safe). */
+/** The verdict tag a finished agent item shows: its verdict line, `done (impl)` for known non-reviewers, BLOCKED (NO VERDICT) for offline/STEP-0 stops, or NO VERDICT (fail safe). */
 const NO_VERDICT = "NO VERDICT";
+const BLOCKED_NO_VERDICT = "BLOCKED (NO VERDICT)";
 const IMPL_DONE = "done (impl)";
 const REVIEW_ROLE_KEYS = new Set(["review", "reviewer", "ux-review", "pre-check", "precheck", "digest"]);
 const IMPL_ROLE_KEYS = new Set(["implement", "implementer", "planner", "work-order", "art-director", "art-painter", "lead", "brainstorm", "buddy", "overlord"]);
@@ -986,17 +987,22 @@ export function agentVerdictRole(agent) {
 }
 
 const isImplItem = (item) => item?.kind === "agent" && (item.agentRole ? item.agentRole === "impl" : agentVerdictRole(item) === "impl");
-const verdictTag = (item) => itemVerdict(item) ?? (isImplItem(item) ? IMPL_DONE : NO_VERDICT);
+const isBlockedEnvItem = (item) => {
+  if (item?.kind !== "agent" || isImplItem(item)) return false;
+  const source = item.final ?? item.verdictLine ?? stripDigestStamp(item.report);
+  return Boolean(reviewEnvStopReason(source) ?? (item.final == null && item.verdictLine == null ? reviewEnvStopReason(item.report) : null));
+};
+const verdictTag = (item) => itemVerdict(item) ?? (isImplItem(item) ? IMPL_DONE : isBlockedEnvItem(item) ? BLOCKED_NO_VERDICT : NO_VERDICT);
 const finishedAgent = (i) => i.kind === "agent" && (i.state === "done" || i.state === "fail");
 
 /** idea-883 / idea-1126: "2 FAIL, 1 PASS, 3 NO VERDICT" over finished verdict-bearing agent items (FAIL first), "" when none. */
 function verdictTally(set) {
-  const n = { FAIL: 0, PASS: 0, [NO_VERDICT]: 0 };
+  const n = { FAIL: 0, PASS: 0, BLOCKED: 0, [NO_VERDICT]: 0 };
   for (const i of set.items) {
     if (!finishedAgent(i)) continue;
     const v = itemVerdict(i);
     if (v) n[v.split(" ")[0]]++;
-    else if (!isImplItem(i)) n[NO_VERDICT]++;
+    else if (!isImplItem(i)) n[isBlockedEnvItem(i) ? "BLOCKED" : NO_VERDICT]++;
   }
   return Object.entries(n).filter(([, c]) => c).map(([k, c]) => `${c} ${k}`).join(", ");
 }
@@ -1039,7 +1045,8 @@ function itemLine(item) {
     if (at > 0) body = oneLine(item.report.slice(at));
   }
   const impl = finishedAgent(item) && !v && isImplItem(item);
-  const tag = finishedAgent(item) ? (v ?? (impl ? "" : NO_VERDICT)) : "";
+  const blockedEnv = finishedAgent(item) && !v && !impl && isBlockedEnvItem(item);
+  const tag = finishedAgent(item) ? (v ?? (impl ? "" : blockedEnv ? BLOCKED_NO_VERDICT : NO_VERDICT)) : "";
   const lead = tag && !body.startsWith(tag) ? `${tag}${body ? " — " : ""}` : "";
   const rep = lead || body ? ` — ${lead}${body}` : "";
   if (item.state === "done") return `- ${itemLabel(item)}: ${impl ? IMPL_DONE : "done"}${rep}`;
