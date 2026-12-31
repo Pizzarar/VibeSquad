@@ -11,6 +11,7 @@ import {
   isQuietOnlyStall,
   matchSuiteProgressForSelection,
   parseSuiteProgressSnapshot,
+  projectRowsForSuiteProgress,
   projectTimingForSuiteMatch,
   refreshSuiteProgress,
   selectProjectSuiteProgress,
@@ -576,6 +577,121 @@ test("quiet-only projection clears only matched agent's quiet stall while keepin
   assert.equal(planWithSuite.planPicture.legend.find(l => l.state === "stuck")?.count, 1);
 });
 
+test("projectRowsForSuiteProgress applies fresh evidence before grouping while isolating siblings, holds, blocks, auth, errors, and ambiguity", () => {
+  const quietA = makeAgent({ id: "rn-w1", updatedAt: new Date(NOW - 12 * 60_000).toISOString(), labels: { team: "vibesquad", lane: "desk", role: "worker", job: "a", feature: "Suite progress", unit: "unit-a", "vs.work-id": "work-a" } });
+  const quietB = makeAgent({ id: "rn-w2", updatedAt: new Date(NOW - 12 * 60_000).toISOString(), labels: { team: "vibesquad", lane: "desk", role: "worker", job: "b", feature: "Suite progress", unit: "unit-b", "vs.work-id": "work-b" } });
+  const toolCeiling = makeAgent({ id: "rn-tool", updatedAt: new Date(NOW - 12 * 60_000).toISOString(), openToolSince: NOW - 70 * 60_000, openToolName: "Bash npm test", labels: { team: "vibesquad", lane: "desk", role: "worker", job: "tool", "vs.work-id": "work-tool" } });
+  const authAgent = makeAgent({ id: "rn-auth", updatedAt: new Date(NOW - 12 * 60_000).toISOString(), pendingPermissions: [{ id: "p1", provider: "claude", name: "Bash", kind: "tool" }], labels: { team: "vibesquad", lane: "desk", role: "worker", job: "auth", "vs.work-id": "work-auth" } });
+  const errAgent = makeAgent({ id: "rn-err", status: "error", lastError: "Boom", updatedAt: new Date(NOW - 12 * 60_000).toISOString(), labels: { team: "vibesquad", lane: "desk", role: "worker", job: "err", "vs.work-id": "work-err" } });
+  const blockedAgent = makeAgent({ id: "rn-blk", updatedAt: new Date(NOW - 12 * 60_000).toISOString(), labels: { team: "vibesquad", lane: "desk", role: "worker", job: "blk", "vs.work-id": "work-blk" } });
+  const sharedAgent = makeAgent({ id: "rn-shared", updatedAt: new Date(NOW - 12 * 60_000).toISOString(), labels: { team: "vibesquad", lane: "desk", role: "worker", job: "shared", unit: "unit-s1", "vs.work-id": "work-s1" } });
+
+  const makeRowTiming = (key, agentIds, plainReason = "Stalled: no update for 12m") => ({
+    key,
+    kind: null,
+    startedAt: NOW - 20 * 60_000,
+    endedAt: null,
+    lastSignAt: NOW - 12 * 60_000,
+    frozenMs: 12 * 60_000,
+    plainReason,
+    providers: ["Claude"],
+    isChecking: false,
+    agentBadges: agentIds.map(id => ({ id, role: "worker", frozen: true })),
+    estimate: { bucket: null, samples: 0, medianMs: null, projectedEndMs: null, placedAfterMs: null, label: "no guess yet" },
+    dependsOn: [],
+    holdsUp: [],
+  });
+
+  const work = [
+    makeWork({ workId: "work-a", dispatch: { attempts: [{ agentId: "rn-w1", ts: new Date(NOW - 1_800_000).toISOString() }] } }),
+    makeWork({ workId: "work-b", dispatch: { attempts: [{ agentId: "rn-w2", ts: new Date(NOW - 1_800_000).toISOString() }] } }),
+    makeWork({ workId: "work-tool", dispatch: { attempts: [{ agentId: "rn-tool", ts: new Date(NOW - 1_800_000).toISOString() }] } }),
+    makeWork({ workId: "work-auth", dispatch: { attempts: [{ agentId: "rn-auth", ts: new Date(NOW - 1_800_000).toISOString() }] } }),
+    makeWork({ workId: "work-err", dispatch: { attempts: [{ agentId: "rn-err", ts: new Date(NOW - 1_800_000).toISOString() }] } }),
+    makeWork({ workId: "work-blk", state: "blocked", dispatch: { attempts: [{ agentId: "rn-blk", ts: new Date(NOW - 1_800_000).toISOString() }] } }),
+    makeWork({ workId: "work-s1", dispatch: { attempts: [{ agentId: "rn-shared", ts: new Date(NOW - 1_800_000).toISOString() }] } }),
+    makeWork({ workId: "work-s2", dispatch: { attempts: [{ agentId: "rn-shared", ts: new Date(NOW - 1_800_000).toISOString() }] } }),
+  ];
+  const agents = [quietA, quietB, toolCeiling, authAgent, errAgent, blockedAgent, sharedAgent];
+  const agentsById = new Map(agents.map(a => [a.id, a]));
+  const suiteItems = [
+    { key: KEY_R1, phase: "running", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: "work-a", archived: false, full: true, startedAt: NOW - 600_000, lastEventAt: NOW - 5_000, filesSeen: 42 },
+    { key: KEY_R2, phase: "running", agentId: "rn-tool", team: "vibesquad", lane: "desk", workId: "work-tool", archived: false, full: true, startedAt: NOW - 600_000, lastEventAt: NOW - 5_000, filesSeen: 12 },
+    { key: "r_2222333344445555", phase: "running", agentId: "rn-auth", team: "vibesquad", lane: "desk", workId: "work-auth", archived: false, full: true, startedAt: NOW - 600_000, lastEventAt: NOW - 5_000, filesSeen: 8 },
+    { key: "r_3333444455556666", phase: "running", agentId: "rn-err", team: "vibesquad", lane: "desk", workId: "work-err", archived: false, full: true, startedAt: NOW - 600_000, lastEventAt: NOW - 5_000, filesSeen: 3 },
+    { key: "r_4444555566667777", phase: "running", agentId: "rn-blk", team: "vibesquad", lane: "desk", workId: "work-blk", archived: false, full: true, startedAt: NOW - 600_000, lastEventAt: NOW - 5_000, filesSeen: 4 },
+    { key: "r_5555666677779999", phase: "running", agentId: "rn-shared", team: "vibesquad", lane: "desk", workId: "work-s1", archived: false, full: true, startedAt: NOW - 600_000, lastEventAt: NOW - 5_000, filesSeen: 9 },
+  ];
+  const timingRows = {
+    "work:work-a": makeRowTiming("work:work-a", ["rn-w1"]),
+    "feat:mixed": makeRowTiming("feat:mixed", ["rn-w1", "rn-w2"]),
+    "work:work-tool": makeRowTiming("work:work-tool", ["rn-tool"]),
+    "work:work-auth": makeRowTiming("work:work-auth", ["rn-auth"]),
+    "work:work-err": makeRowTiming("work:work-err", ["rn-err"]),
+    "work:work-blk": makeRowTiming("work:work-blk", ["rn-blk"]),
+    "feat:shared-ambig": makeRowTiming("feat:shared-ambig", ["rn-shared"]),
+  };
+  const featureRows = [
+    { key: "work:work-a", workIds: ["work-a"], state: "running", stopped: false, errors: [] },
+    { key: "feat:mixed", workIds: ["work-a", "work-b"], state: "running", stopped: false, errors: [] },
+    { key: "work:work-tool", workIds: ["work-tool"], state: "running", stopped: false, errors: [] },
+    { key: "work:work-auth", workIds: ["work-auth"], state: "needs-owner", stopped: false, errors: [] },
+    { key: "work:work-err", workIds: ["work-err"], state: "errored", stopped: false, errors: [{ id: "rn-err" }] },
+    { key: "work:work-blk", workIds: ["work-blk"], state: "running", stopped: true, errors: [] },
+    { key: "feat:shared-ambig", workIds: ["work-s1", "work-s2"], state: "running", stopped: false, errors: [] },
+  ];
+  const piecesByRow = new Map([
+    ["work:work-a", [{ key: "work:work-a", rowKey: "work:work-a", state: "frozen", agentIds: ["rn-w1"], unit: "unit-a" }]],
+    ["feat:mixed", [
+      { key: "feat:mixed#unit-a", rowKey: "feat:mixed", state: "frozen", agentIds: ["rn-w1"], unit: "unit-a" },
+      { key: "feat:mixed#unit-b", rowKey: "feat:mixed", state: "frozen", agentIds: ["rn-w2"], unit: "unit-b" },
+    ]],
+    ["work:work-tool", [{ key: "work:work-tool", rowKey: "work:work-tool", state: "frozen", agentIds: ["rn-tool"] }]],
+    ["work:work-auth", [{ key: "work:work-auth", rowKey: "work:work-auth", state: "frozen", agentIds: ["rn-auth"], hasActionableItems: true }]],
+    ["work:work-err", [{ key: "work:work-err", rowKey: "work:work-err", state: "frozen", agentIds: ["rn-err"] }]],
+    ["work:work-blk", [{ key: "work:work-blk", rowKey: "work:work-blk", state: "frozen", agentIds: ["rn-blk"] }]],
+    ["feat:shared-ambig", [
+      { key: "feat:shared-ambig#unit-s1", rowKey: "feat:shared-ambig", state: "frozen", agentIds: ["rn-shared"], unit: "unit-s1" },
+      { key: "feat:shared-ambig#unit-s2", rowKey: "feat:shared-ambig", state: "frozen", agentIds: ["rn-shared"], unit: "unit-s2" },
+    ]],
+  ]);
+
+  const res = projectRowsForSuiteProgress({ timingRows, featureRows, piecesByRow, suiteItems, projectId: "vibesquad", work, agents, agentsById, now: NOW, feedLive: true });
+  assert.equal(res.changed, true);
+  // Single-piece quiet-only row clears completely.
+  assert.equal(res.rows["work:work-a"].frozenMs, null);
+  assert.equal(res.rows["work:work-a"].plainReason, undefined);
+  assert.equal(res.rows["work:work-a"].agentBadges[0].frozen, false);
+  assert.equal(res.clearedFrozenRowKeys.has("work:work-a"), true);
+  // Multi-piece row clears only matched agent A; sibling B and row frozenMs stay frozen.
+  assert.equal(res.rows["feat:mixed"].agentBadges.find(b => b.id === "rn-w1")?.frozen, false);
+  assert.equal(res.rows["feat:mixed"].agentBadges.find(b => b.id === "rn-w2")?.frozen, true);
+  assert.equal(res.rows["feat:mixed"].frozenMs, 12 * 60_000);
+  assert.equal(res.clearedFrozenRowKeys.has("feat:mixed"), false);
+  // Tool-ceiling, auth/permission, hard-error, blocked, and ambiguous shared-agent rows stay untouched.
+  for (const key of ["work:work-tool", "work:work-auth", "work:work-err", "work:work-blk", "feat:shared-ambig"]) {
+    assert.equal(res.rows[key], timingRows[key], `${key} must remain unprojected`);
+  }
+  // Originals untouched.
+  assert.equal(timingRows["work:work-a"].frozenMs, 12 * 60_000);
+  assert.equal(timingRows["feat:mixed"].agentBadges[0].frozen, true);
+
+  // Feed loss or expired event drops all overrides.
+  assert.equal(projectRowsForSuiteProgress({ timingRows, featureRows, piecesByRow, suiteItems, projectId: "vibesquad", work, agents, agentsById, now: NOW, feedLive: false }).changed, false);
+  const expired = [{ ...suiteItems[0], lastEventAt: NOW - (SUITE_EVENT_FRESH_MS + 5_000) }];
+  assert.equal(projectRowsForSuiteProgress({ timingRows, featureRows, piecesByRow, suiteItems: expired, projectId: "vibesquad", work, agents, agentsById, now: NOW, feedLive: true }).changed, false);
+
+  // When both pieces on a shared row match fresh suite evidence, both badges and row frozenMs clear.
+  const bothItems = [
+    suiteItems[0],
+    { key: "r_6666777788880000", phase: "running", agentId: "rn-w2", team: "vibesquad", lane: "desk", workId: "work-b", archived: false, full: true, startedAt: NOW - 600_000, lastEventAt: NOW - 5_000, filesSeen: 21 },
+  ];
+  const bothRes = projectRowsForSuiteProgress({ timingRows: { "feat:mixed": timingRows["feat:mixed"] }, featureRows: [featureRows[1]], piecesByRow, suiteItems: bothItems, projectId: "vibesquad", work, agents, agentsById, now: NOW, feedLive: true });
+  assert.equal(bothRes.rows["feat:mixed"].agentBadges.every(b => !b.frozen), true);
+  assert.equal(bothRes.rows["feat:mixed"].frozenMs, null);
+  assert.equal(bothRes.clearedFrozenRowKeys.has("feat:mixed"), true);
+});
+
 test("refreshSuiteProgress rejects out-of-order snapshots and preserves error state", async () => {
   __resetSuiteProgressStoreForTest();
   const origFetch = globalThis.fetch;
@@ -771,6 +887,38 @@ for (const width of [1440, 390, 320]) {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       assert.ok(overflow <= 1, `horizontal overflow ${overflow}px at ${width}px`);
 
+      // Before ANY selection/click: Gantt must already project Piece A to Building (never Frozen / Ask what happened).
+      const featureRow = page.locator(".fg-row").filter({ hasText: "Suite progress" }).first();
+      await featureRow.waitFor({ timeout: 10_000 });
+      await page.waitForFunction(() => {
+        const row = [...document.querySelectorAll(".fg-row")].find(el => el.textContent?.includes("Suite progress"));
+        const seg = row?.querySelector('.fg-bar .fg-seg[title^="Suite progress piece A:"]');
+        return seg?.getAttribute("data-state") === "building";
+      }, null, { timeout: 10_000 });
+      assert.equal(await featureRow.getAttribute("data-cat"), "moving", "unselected Suite progress row must be moving");
+      assert.equal(await featureRow.locator(".fg-frozen-badge").count(), 0, "no false frozen badge before selection");
+      assert.match(await featureRow.locator(".fg-row-sub").innerText(), /^2 building$/i, "row subtitle must read 2 building before selection");
+      const initialSegA = featureRow.locator('.fg-bar .fg-seg[title^="Suite progress piece A:"]');
+      assert.equal(await initialSegA.getAttribute("data-state"), "building", "bar segment A must be building before selection");
+      assert.equal(await initialSegA.getAttribute("title"), "Suite progress piece A: Building");
+      assert.equal(await page.getByTestId("fg-kpi-moving").locator(".fg-kpi-num").innerText(), "1", "KPI moving count before selection");
+      assert.equal(await page.getByTestId("fg-kpi-frozen").locator(".fg-kpi-num").innerText(), "1", "KPI frozen count keeps real Hard error only");
+      const initialSelectedText = await page.getByTestId("fg-selected").innerText();
+      assert.equal(await page.locator('[data-testid="fg-selected"] [data-testid="suite-progress-row"]').count(), 0, "no card match while group has no picked piece");
+      assert.doesNotMatch(initialSelectedText, /Stopped\. No reason recorded|Stalled:\s*no update|Ask what happened/i, "no false intervention cue before selection");
+      const initialErrRow = page.locator(".fg-row").filter({ hasText: "Hard error" }).first();
+      if (await initialErrRow.isVisible()) {
+        assert.equal(await initialErrRow.getAttribute("data-cat"), "frozen", "real hard error row stays frozen before selection");
+      }
+      if (SHOTS) {
+        fs.mkdirSync(SHOTS, { recursive: true });
+        if (narrowPane) {
+          await page.getByTestId("feature-gantt").screenshot({ path: path.join(SHOTS, `gantt-initial-${width}.png`) });
+        } else {
+          await page.screenshot({ path: path.join(SHOTS, `gantt-initial-${width}.png`) });
+        }
+      }
+
       // On narrow layouts, open the chat drawer when checking Agent Traffic.
       const chatSwitch = page.getByTestId("shell-v2-chat-switch");
       const openChatForTraffic = async () => {
@@ -808,15 +956,16 @@ for (const width of [1440, 390, 320]) {
       // Close chat on narrow viewports so we can interact with Gantt.
       await closeChatIfNeeded();
 
-      // Multi-piece feature row "Suite progress": verify NO card match until a piece is picked.
-      const featureRow = page.locator(".fg-row").filter({ hasText: "Suite progress" }).first();
+      // Multi-piece feature row "Suite progress": verify Piece A is already Building and NO card match until a piece is picked.
       const expandedPieces = page.locator(".fg-pieces");
       if (!(await expandedPieces.isVisible())) await featureRow.click();
       await expandedPieces.waitFor({ timeout: 5_000 });
+      const pieceA = page.locator(".fg-piece").filter({ hasText: "Suite progress piece A" }).first();
+      assert.equal(await pieceA.getAttribute("data-state"), "building", "expanded piece A must already be building before pick");
+      assert.equal(await pieceA.locator(".fg-piece-state").innerText(), "Building");
       assert.equal(await page.locator('[data-testid="fg-selected"] [data-testid="suite-progress-row"]').count(), 0, "no card match while group has no picked piece");
 
       // Pick Piece A -> exact match + matches Traffic headline.
-      const pieceA = page.locator(".fg-piece").filter({ hasText: "Suite progress piece A" }).first();
       await pieceA.click();
       const cardSuite = page.locator('[data-testid="fg-selected"] [data-testid="suite-progress-row"]');
       await cardSuite.waitFor({ timeout: 5_000 });
@@ -843,13 +992,15 @@ for (const width of [1440, 390, 320]) {
         assert.equal(await errRow.getAttribute("data-cat"), "frozen", "real hard error row must stay frozen");
       }
 
-      // Switch to sister Piece B -> readout clears.
+      // Switch to sister Piece B -> readout clears, while Piece A STAYS Building (never flips back to Frozen).
       const pieceB = page.locator(".fg-piece").filter({ hasText: "Suite progress piece B" }).first();
       await pieceB.click();
       await page.waitForTimeout(200);
       assert.equal(await cardSuite.count(), 0, "sister piece B must suppress Piece A's suite readout");
-      // Without Piece A selected, the unprojected quiet-only state returns on Piece A's button & segment.
-      assert.equal(await pieceA.getAttribute("data-state"), "frozen", "unselected piece A reverts to unprojected state when not selected");
+      assert.equal(await pieceA.getAttribute("data-state"), "building", "unselected piece A stays building after switching to sibling B");
+      assert.equal(await pieceA.locator(".fg-piece-state").innerText(), "Building");
+      assert.equal(await segA.getAttribute("data-state"), "building", "bar segment A stays building after switching to sibling B");
+      assert.equal(await featureRow.locator(".fg-frozen-badge").count(), 0, "row has no false frozen badge after switching to sibling B");
 
       // Re-pick Piece A for screenshot and verify pane scroll width.
       await pieceA.click();
@@ -870,6 +1021,167 @@ for (const width of [1440, 390, 320]) {
     });
   });
 }
+
+test("browser (1440px): Gantt pre-selection solo + sibling isolation, suite expiry recovers Frozen, and feed loss shows Last known", { skip, timeout: 90_000 }, async t => {
+  const runningItemA = {
+    key: KEY_R1,
+    phase: "running",
+    agentId: "rn-w1",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-a",
+    archived: false,
+    full: true,
+    startedAt: NOW - 1_320_000,
+    lastEventAt: NOW - 4_000,
+    filesSeen: 127,
+    filesSeenIncomplete: false,
+  };
+  const runningItemSolo = {
+    key: KEY_R2,
+    phase: "running",
+    agentId: "rn-solo",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-solo",
+    archived: false,
+    full: true,
+    startedAt: NOW - 900_000,
+    lastEventAt: NOW - 4_000,
+    filesSeen: 44,
+    filesSeenIncomplete: false,
+  };
+  const ambigWait1 = {
+    key: KEY_W1,
+    phase: "waiting",
+    agentId: "rn-ambig",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-ambig",
+    archived: false,
+    full: true,
+    joinedAt: NOW - 300_000,
+    beatAt: NOW - 5_000,
+    position: 1,
+    total: 2,
+  };
+  const ambigWait2 = { ...ambigWait1, key: KEY_W2, position: 2 };
+  const blockedSuite = {
+    key: "r_4444555566667777",
+    phase: "running",
+    agentId: "rn-blk",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-blk",
+    archived: false,
+    full: true,
+    startedAt: NOW - 600_000,
+    lastEventAt: NOW - 4_000,
+    filesSeen: 10,
+    filesSeenIncomplete: false,
+  };
+  const extraAgents = [
+    { provider: "claude", cwd: "/workspace/project", id: "rn-solo", title: "Desk5 · Solo suite check", status: "running", createdAt: new Date(NOW - 3_600_000).toISOString(), updatedAt: new Date(NOW - 12 * 60_000).toISOString(), labels: { team: "vibesquad", lane: "desk", role: "worker", job: "solo-suite-check", feature: "Solo suite", "vs.work-id": "work-solo" } },
+    { provider: "claude", cwd: "/workspace/project", id: "rn-tool", title: "Desk6 · Tool ceiling stall", status: "running", openToolSince: NOW - 70 * 60_000, openToolName: "Bash npm test", createdAt: new Date(NOW - 3_600_000).toISOString(), updatedAt: new Date(NOW - 12 * 60_000).toISOString(), labels: { team: "vibesquad", lane: "desk", role: "worker", job: "tool-ceiling-stall", feature: "Tool stall", "vs.work-id": "work-tool" } },
+    { provider: "claude", cwd: "/workspace/project", id: "rn-auth", title: "Desk7 · Auth prompt", status: "running", pendingPermissions: [{ id: "p-auth", provider: "claude", name: "Bash", kind: "tool" }], createdAt: new Date(NOW - 3_600_000).toISOString(), updatedAt: new Date(NOW - 12 * 60_000).toISOString(), labels: { team: "vibesquad", lane: "desk", role: "worker", job: "auth-prompt", feature: "Auth prompt", "vs.work-id": "work-auth" } },
+    { provider: "claude", cwd: "/workspace/project", id: "rn-blk", title: "Desk8 · Blocked suite", status: "running", createdAt: new Date(NOW - 3_600_000).toISOString(), updatedAt: new Date(NOW - 12 * 60_000).toISOString(), labels: { team: "vibesquad", lane: "desk", role: "worker", job: "blocked-suite", feature: "Blocked suite", "vs.work-id": "work-blk" } },
+    { provider: "claude", cwd: "/workspace/project", id: "rn-ambig", title: "Desk9 · Ambiguous waits", status: "running", createdAt: new Date(NOW - 3_600_000).toISOString(), updatedAt: new Date(NOW - 12 * 60_000).toISOString(), labels: { team: "vibesquad", lane: "desk", role: "worker", job: "ambiguous-waits", feature: "Ambiguous waits", "vs.work-id": "work-ambig" } },
+  ];
+  const extraWork = [
+    { workId: "work-solo", project: "vibesquad", lane: "desk", state: "active", nextAction: "Solo suite check", dispatch: { attempts: [{ agentId: "rn-solo", ts: new Date(NOW - 1_800_000).toISOString() }] } },
+    { workId: "work-tool", project: "vibesquad", lane: "desk", state: "active", nextAction: "Tool ceiling stall", dispatch: { attempts: [{ agentId: "rn-tool", ts: new Date(NOW - 1_800_000).toISOString() }] } },
+    { workId: "work-auth", project: "vibesquad", lane: "desk", state: "active", nextAction: "Auth prompt", dispatch: { attempts: [{ agentId: "rn-auth", ts: new Date(NOW - 1_800_000).toISOString() }] } },
+    { workId: "work-blk", project: "vibesquad", lane: "desk", state: "blocked", nextAction: "Blocked suite", dispatch: { attempts: [{ agentId: "rn-blk", ts: new Date(NOW - 1_800_000).toISOString() }] } },
+    { workId: "work-ambig", project: "vibesquad", lane: "desk", state: "active", nextAction: "Ambiguous waits", dispatch: { attempts: [{ agentId: "rn-ambig", ts: new Date(NOW - 1_800_000).toISOString() }] } },
+  ];
+  const fixture = makeBrowserFixture({
+    suiteItems: [runningItemA, runningItemSolo, ambigWait1, ambigWait2, blockedSuite],
+    skin: "final-mock",
+    extraAgents,
+    extraWork,
+  });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: fixture.initScript,
+      routeHandlers: fixture.routeHandlers,
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Atimeline",
+    });
+    const gantt = page.getByTestId("feature-gantt");
+    await gantt.waitFor({ timeout: 15_000 });
+    await page.waitForFunction(() => {
+      const solo = [...document.querySelectorAll(".fg-row")].find(el => el.textContent?.includes("Solo suite"));
+      return solo?.getAttribute("data-cat") === "moving";
+    }, null, { timeout: 10_000 });
+
+    const rowOf = (name) => gantt.locator(".fg-row").filter({ hasText: name }).first();
+    // Unambiguous healthy suites are Moving before ANY click (default Calm view).
+    assert.equal(await rowOf("Suite progress").getAttribute("data-cat"), "moving");
+    assert.equal(await rowOf("Solo suite").getAttribute("data-cat"), "moving");
+    assert.equal(await rowOf("Auth prompt").getAttribute("data-cat"), "waiting");
+    assert.equal(await gantt.getByTestId("fg-kpi-moving").locator(".fg-kpi-num").innerText(), "2");
+    assert.equal(await gantt.getByTestId("fg-kpi-frozen").locator(".fg-kpi-num").innerText(), "4");
+    // Unrelated / ambiguous / blocked / tool-ceiling / hard-error rows stay Frozen behind the Frozen filter.
+    await gantt.getByTestId("fg-kpi-frozen").click();
+    assert.equal(await rowOf("Hard error").getAttribute("data-cat"), "frozen");
+    assert.equal(await rowOf("Tool stall").getAttribute("data-cat"), "frozen");
+    assert.equal(await rowOf("Blocked suite").getAttribute("data-cat"), "frozen");
+    assert.equal(await rowOf("Ambiguous waits").getAttribute("data-cat"), "frozen");
+    await gantt.getByTestId("fg-filter-clear").click();
+
+    // Expire suite evidence (lastEventAt older than SUITE_EVENT_FRESH_MS) -> recover true Frozen + Ask what happened.
+    const expiredA = { ...runningItemA, lastEventAt: NOW - (SUITE_EVENT_FRESH_MS + 5_000) };
+    const expiredSolo = { ...runningItemSolo, lastEventAt: NOW - (SUITE_EVENT_FRESH_MS + 5_000) };
+    fixture.setSuite({
+      status: 200,
+      body: { available: true, observedAt: NOW + 10_000, queueTotal: 2, items: [expiredA, expiredSolo, ambigWait1, ambigWait2, blockedSuite] },
+    });
+    await page.waitForFunction(() => {
+      const num = document.querySelector('[data-testid="fg-kpi-frozen"] .fg-kpi-num');
+      return num?.textContent === "5";
+    }, null, { timeout: 10_000 });
+    assert.equal(await gantt.getByTestId("fg-kpi-moving").locator(".fg-kpi-num").innerText(), "1");
+    assert.equal(await rowOf("Suite progress").locator(".fg-frozen-badge").innerText(), "1 frozen", "expired Piece A restores frozen badge");
+    const pieceA = gantt.locator(".fg-piece").filter({ hasText: "Suite progress piece A" }).first();
+    if (!(await pieceA.isVisible())) await rowOf("Suite progress").click();
+    await pieceA.waitFor({ timeout: 5_000 });
+    assert.equal(await pieceA.getAttribute("data-state"), "frozen", "expired suite evidence must recover true frozen on piece A");
+    assert.match(await gantt.getByTestId("fg-selected").innerText(), /Ask what happened/i, "expired suite evidence must restore Ask what happened cue");
+    if (SHOTS) {
+      fs.mkdirSync(SHOTS, { recursive: true });
+      await page.screenshot({ path: path.join(SHOTS, "gantt-expired-1440.png") });
+    }
+
+    // Restore fresh suite, select Piece A, then simulate feed loss -> card shows Last known while quiet override drops.
+    fixture.setSuite({
+      status: 200,
+      body: { available: true, observedAt: NOW + 20_000, queueTotal: 2, items: [runningItemA, runningItemSolo, ambigWait1, ambigWait2, blockedSuite] },
+    });
+    await page.waitForFunction(() => {
+      const p = [...document.querySelectorAll(".fg-piece")].find(el => el.textContent?.includes("Suite progress piece A"));
+      return p?.getAttribute("data-state") === "building";
+    }, null, { timeout: 10_000 });
+    await pieceA.click();
+    const cardSuite = gantt.locator('[data-testid="fg-selected"] [data-testid="suite-progress-row"]');
+    await cardSuite.waitFor({ timeout: 5_000 });
+    assert.equal(await cardSuite.locator(".sp-headline").innerText(), "Running suite · 127 files seen");
+
+    fixture.setSuite({
+      status: 503,
+      body: { available: false, observedAt: NOW + 30_000, unavailableReason: "source-unavailable", queueTotal: 0, items: [] },
+    });
+    await page.waitForFunction(() => {
+      const h = document.querySelector('[data-testid="fg-selected"] [data-testid="suite-progress-row"] .sp-headline');
+      return h?.textContent?.startsWith("Last known · ");
+    }, null, { timeout: 10_000 });
+    assert.equal(await cardSuite.locator(".sp-headline").innerText(), "Last known · Running suite · 127 files seen");
+    assert.equal(await pieceA.getAttribute("data-state"), "frozen", "feed loss must drop quiet override and restore frozen");
+    assert.match(await gantt.getByTestId("fg-selected").innerText(), /Ask what happened/i, "feed loss must restore Ask what happened");
+    if (SHOTS) {
+      await page.screenshot({ path: path.join(SHOTS, "gantt-last-known-1440.png") });
+    }
+  });
+});
 
 test("browser (1440px, 320px): skin-off FeatureTimelineView + FeatureDetailView + feed loss + stale holder", { skip, timeout: 90_000 }, async t => {
   const runningItem = {
