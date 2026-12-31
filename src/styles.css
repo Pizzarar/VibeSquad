@@ -4458,7 +4458,7 @@ html, body, #root { overflow-x: hidden; }
   font: inherit;
   cursor: pointer;
 }
-.tl-scratch-download:disabled { opacity: 0.6; cursor: wait; }
+.tl-scratch-download:disabled { color: var(--muted); cursor: wait; }
 
 /* Context refs (`` `msg:-N` `` / `` `idea-N` ``): cyan + clickable like a file link. */
 .tl-ref-link.tl-icode { color: var(--cyan-t); cursor: pointer; }
