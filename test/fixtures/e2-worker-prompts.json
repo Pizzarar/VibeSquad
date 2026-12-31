@@ -1,0 +1,21 @@
+{
+  "note": "sha256[:16] of injectedPrefix(role)+notes after dedupe, per worker-role default pack profile, rendered under test/setup/hermetic.mjs for idea-4496",
+  "profiles": {
+    "Spec - Opus": "2f68f5f22c34a6cc",
+    "Planner - Sonnet": "11e3005f59275246",
+    "Implement - Sonnet": "2bd46bb7d7a0ee60",
+    "Implement - Opus": "ef405b0fb000c8f0",
+    "Work Order - DSP": "6e2d10eec8f085e0",
+    "Mechanical - DSF": "fb243407fef21c27",
+    "Audit - DSF": "baac818b6f20900f",
+    "Review - Sonnet": "df9f4f848549df42",
+    "Review - Gemini": "37a30a414efdc530",
+    "Check - Haiku": "7a980455fed327b2",
+    "Pre-check - Flash": "21e717304cb3f0f0",
+    "Scout - Flash": "18b11c6ce5de32fb",
+    "Art Director - Gemini": "7194a226ae199789",
+    "Art Painter - Opus": "e2f9e90d3242fe41",
+    "Senior Reasoning - DSP": "70a63e2bdd5f18dc",
+    "UX Reviewer - Opus": "66101c949543ef28"
+  }
+}

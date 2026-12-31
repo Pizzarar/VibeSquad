@@ -1,7 +1,7 @@
 import { PREAMBLE } from "../server/conference-room.mjs";
 import { findProfileOrFallback, normalizeProfile } from "../server/profiles.mjs";
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "../server/coordinator-profiles.mjs";
-import { OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
+import { MERGE_SUITE_GUIDANCE, OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
 import { leadContextNote } from "../server/lead-thresholds.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -608,7 +608,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_PRECHECK_MODEL,
     GATE_JUSTIFICATION_NOTE, renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
     MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE,
-    leadContextNote, OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE,
+    leadContextNote, MERGE_SUITE_GUIDANCE, OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE,
   };
   const evaluated = new Function(...Object.keys(bindings), jsSlice + "\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };")(...Object.values(bindings));
 
@@ -835,7 +835,7 @@ test("P1: saveProfiles({profile:{name,id}}) keeps provider/model/notes/role; not
   }
 });
 
-test("coordinators act on reversible work discussed in live chat and reserve cards for eligible asks", async () => {
+test("coordinators act on reversible work discussed in live chat and reserve cards for hard gates", async () => {
   const { rolePack } = await import("../server/hooks/agent-duties.ts");
   for (const prompt of [
     rolePack("lead", "", false, true),
@@ -845,11 +845,13 @@ test("coordinators act on reversible work discussed in live chat and reserve car
     rolePack("brainstorm", "", true, true),
     ...PACK.filter((profile) => profile.role === "lead" || profile.role === "brainstorm").map((profile) => profile.notes),
   ]) {
-    assert.match(prompt, /Do reversible work the owner discussed or asked for in live chat right away/);
-    assert.match(prompt, /without a Decide card, a needs-you or an Apply click/);
-    assert.match(prompt, /Use `vs:decision` and `vs log needs-you` only for forks you hit on your own that the owner hasn't addressed, or for hard gates/);
-    assert.match(prompt, /secrets, master push, deletes, money and Tier A security independence/);
-    assert.match(prompt, /one `--alt` per option/);
+    assert.match(prompt, /Act on the owner's reversible live-chat requests and ideas right away/);
+    assert.match(prompt, /Skip Decide, needs-you and Apply/);
+    assert.match(prompt, /Use `vs:decision` and `vs log needs-you` only for hard gates/);
+    assert.match(prompt, /Use `scope-change` for scope changes, including irreversible or outward actions/);
+    assert.match(prompt, /`--gate secrets\|master-push\|delete\|money\|tierA-security\|scope-change`/);
+    assert.doesNotMatch(prompt, /forks you hit on your own/);
+    assert.match(prompt, /Define each option in one `--alt` line/);
     assert.doesNotMatch(prompt, /Once the owner has picked an option or approved the direction/);
   }
 });
@@ -879,7 +881,7 @@ test("R12 owner-principles rule: same text in the shared prefix of all three sou
 });
 
 test("R13 act-on-lean rule: same text in the shared prefix of all three sources, <=240 chars, after R12", () => {
-  const RULE = "- R13 (Act on your lean): If you have a lean, act on it and report after: inbox triage, next steps, spikes. Ask only for scope changes, outward actions (push to others, release, external post), money, deletes or irreversible steps.";
+  const RULE = "- R13 (Act on your lean): Act on your lean and report after. Ask only at hard gates (secrets, master push, deletes, money, Tier A security review independence, and scope changes including irreversible or outward actions).";
   assert.ok(RULE.length <= 240);
   assert.ok(SHARED_NOTE_PREFIX.includes(RULE), "server SHARED_NOTE_PREFIX missing R13");
   assert.ok(SHARED_NOTE_PREFIX.indexOf("R12 (Owner principles)") < SHARED_NOTE_PREFIX.indexOf(RULE));
