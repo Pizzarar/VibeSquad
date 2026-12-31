@@ -465,7 +465,8 @@ test("L3: refusal hints mark owner-only verbs and closeWork is idempotent when l
   });
   assert.equal(gateHeld.allowed, false);
   assert.equal(gateHeld.code, "NO_STUDIO_SLOT");
-  assert.match(String(gateHeld.hint ?? ""), /owner/i);
+  assert.match(String(gateHeld.hint ?? ""), /Overlord\/scheduler/i);
+  assert.doesNotMatch(String(gateHeld.hint ?? ""), /\bowner\b/i);
   assert.match(String(gateHeld.hint ?? ""), /unhold/);
   assert.match(String(gateHeld.hint ?? ""), /close/);
 

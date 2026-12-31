@@ -300,6 +300,7 @@ test("usa-69: credit needs-you carries structured decides/lean/alt/kind under 24
   assert.ok(entry.decides && entry.decides.length <= NEEDS_YOU_MAX_FIELD);
   assert.ok(entry.do && entry.do.length <= NEEDS_YOU_MAX_FIELD);
   assert.equal(entry.kind, "yesno");
+  assert.equal(entry.gate, "money");
   assert.ok(Array.isArray(entry.alt) && entry.alt.length >= 1);
 
   const validated = validateNeedsYouFields("needs-you", entry.text, entry);
@@ -307,6 +308,7 @@ test("usa-69: credit needs-you carries structured decides/lean/alt/kind under 24
   assert.equal(validated.decides, entry.decides);
   assert.equal(validated.do, entry.do);
   assert.equal(validated.kind, "yesno");
+  assert.equal(validated.gate, "money");
 
   const decisions = openDecisions({
     squads: [{
@@ -319,13 +321,38 @@ test("usa-69: credit needs-you carries structured decides/lean/alt/kind under 24
   assert.equal(decisions.length, 1);
   assert.equal(decisions[0].structured, true);
   assert.equal(decisions[0].kind, "yesno");
+  assert.equal(decisions[0].gate, "money");
   assert.equal(decisions[0].decides, entry.decides);
   assert.equal(decisions[0].lean, entry.do);
   assert.deepEqual(decisions[0].alts, entry.alt);
 
+  // Default log path writes type="needs-you", gate="money", lane="usage" directly to log.jsonl
+  const defaultHome = makeHome();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = defaultHome;
+  try {
+    await evaluateCreditAlerts({
+      credits: [{ provider: "deepseek", balance: 4.5, currency: "USD", checkedAt: new Date(t).toISOString(), status: "ok" }],
+      home: defaultHome,
+      thresholdUsd: 10,
+      now: () => t,
+    });
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+  }
+  const written = readFileSync(path.join(defaultHome, "teams", "vibesquad", "log.jsonl"), "utf8")
+    .trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(written.length, 1);
+  assert.equal(written[0].type, "needs-you");
+  assert.equal(written[0].gate, "money");
+  assert.equal(written[0].lane, "usage");
+  assert.equal(written[0].kind, "yesno");
+
   // formatCreditAlertFields handles negative balance cleanly too
   const negFields = formatCreditAlertFields({ provider: "deepseek", balance: -0.06, currency: "USD", thresholdUsd: 10 });
   assert.equal(negFields.text, "DeepSeek credit -$0.06 < $10 threshold: top up");
+  assert.equal(negFields.gate, "money");
   assert.ok(negFields.text.length <= NEEDS_YOU_MAX_FIELD);
 });
 
