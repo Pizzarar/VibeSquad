@@ -91,28 +91,93 @@ function unavailableSuiteProgressResponse(observedAt, reason) {
   };
 }
 
+function indexRegisteredTeams(validTeams) {
+  const uniqueTeams = new Set();
+  if (!Array.isArray(validTeams) || validTeams.length === 0) return uniqueTeams;
+  const idOwners = new Map();
+  const aliasOwners = new Map();
+  const poisonedNorms = new Set();
+
+  const recordOwner = (map, key, ownerIdx) => {
+    let owners = map.get(key);
+    if (!owners) {
+      owners = new Set();
+      map.set(key, owners);
+    }
+    owners.add(ownerIdx);
+  };
+
+  try {
+    for (let i = 0; i < validTeams.length; i++) {
+      const entry = validTeams[i];
+      let rawId = null;
+      let aliases = null;
+      if (typeof entry === "string") {
+        rawId = entry;
+      } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        if (typeof entry.id !== "string") return new Set();
+        rawId = entry.id;
+        if (entry.aliases !== undefined) {
+          if (!Array.isArray(entry.aliases)) return new Set();
+          aliases = entry.aliases;
+        }
+      } else {
+        return new Set();
+      }
+      if (typeof rawId === "string") {
+        const trimmed = rawId.trim();
+        if (trimmed) {
+          const norm = trimmed.toLowerCase();
+          if (rawId !== trimmed || norm === "_unassigned" || !SUITE_PROGRESS_TEAM_RE.test(norm)) {
+            poisonedNorms.add(norm);
+          } else {
+            recordOwner(idOwners, norm, i);
+          }
+        }
+      }
+      if (aliases) {
+        for (let j = 0; j < aliases.length; j++) {
+          const rawAlias = aliases[j];
+          if (typeof rawAlias !== "string") continue;
+          const trimmedAlias = rawAlias.trim();
+          if (!trimmedAlias) continue;
+          const normAlias = trimmedAlias.toLowerCase();
+          if (rawAlias !== trimmedAlias || normAlias === "_unassigned" || !SUITE_PROGRESS_TEAM_RE.test(normAlias)) {
+            poisonedNorms.add(normAlias);
+          } else {
+            recordOwner(aliasOwners, normAlias, i);
+          }
+        }
+      }
+    }
+  } catch {
+    return new Set();
+  }
+
+  for (const [norm, owners] of idOwners.entries()) {
+    if (poisonedNorms.has(norm)) continue;
+    if (owners.size !== 1) continue;
+    const [soleOwner] = owners;
+    const aOwners = aliasOwners.get(norm);
+    if (aOwners && (aOwners.size > 1 || (aOwners.size === 1 && !aOwners.has(soleOwner)))) continue;
+    uniqueTeams.add(norm);
+  }
+  return uniqueTeams;
+}
+
 /**
  * Project a read-only suite-progress snapshot onto the owner-only minimal allowlist DTO (idea-4491).
  * - Opaque reader keys only; never raw PIDs, queue IDs, host paths, filenames, commands, or output.
- * - Attributes per-job items strictly against a unique canonical verified roster agent with a valid verified team;
- *   rejects ambiguous, non-canonical, unverified, and teamless attribution, and limits archived attribution to
+ * - Attributes per-job items strictly against a unique canonical verified roster agent with exactly one
+ *   registered normalized team match (even without `?team`); rejects ambiguous/duplicate, non-canonical,
+ *   unverified, teamless, and unavailable/empty-registry attribution, and limits archived attribution to
  *   `finished`/`stale` while keeping global machine `queueTotal` and per-waiter `position`/`total` intact.
  */
 export function projectSuiteProgressSnapshot(snapshot, agents, { team = null, lane = null, validTeams = null } = {}) {
   if (!snapshot || snapshot.available !== true) {
     return unavailableSuiteProgressResponse(snapshot?.observedAt, snapshot?.unavailableReason);
   }
-  let validTeamSet = null;
-  if (validTeams !== null && validTeams !== undefined) {
-    validTeamSet = new Set();
-    for (const entry of validTeams) {
-      const raw = typeof entry === "string" ? entry : entry?.id;
-      const norm = suiteNormLabel(raw);
-      if (norm && norm !== "_unassigned" && SUITE_PROGRESS_TEAM_RE.test(norm)) {
-        validTeamSet.add(norm);
-      }
-    }
-  }
+  const validTeamSet = indexRegisteredTeams(validTeams);
   const rosterById = new Map();
   const rosterByNormId = new Map();
   const ambiguousNormIds = new Set();
@@ -160,7 +225,7 @@ export function projectSuiteProgressSnapshot(snapshot, agents, { team = null, la
     if (!labels) continue;
     const agentTeam = suiteNormLabel(labels.team);
     if (!agentTeam || agentTeam === "_unassigned" || !SUITE_PROGRESS_TEAM_RE.test(agentTeam)) continue;
-    if (validTeamSet !== null && !validTeamSet.has(agentTeam)) continue;
+    if (!validTeamSet.has(agentTeam)) continue;
     const archived = Boolean(verified.archivedAt);
     if (archived && !SUITE_PROGRESS_ARCHIVED_PHASES.has(item.phase)) continue;
     const agentLane = suiteNormLabel(labels.lane || labels.lead);
@@ -405,7 +470,7 @@ export async function runnerStatus() {
  * An agent caller is forwarded to the runner as that agent ({ id, token }), so the runner's scope rules decide (team, parent,
  * role, protected meta); `owner: true` on input is only ever set for the owner. The body can never name the caller.
  */
-export async function handleRunnerApi(req, res, { readBody, sendJson, backend = sharedRunnerBackend(), status = runnerStatus, caller = callerOf(req), testerTeams = null, rootDir, appendLog, homeDir, suiteProgressReader = null }) {
+export async function handleRunnerApi(req, res, { readBody, sendJson, backend = sharedRunnerBackend(), status = runnerStatus, caller = callerOf(req), testerTeams = null, rootDir, appendLog, homeDir, suiteProgressReader = null, teamsRegistryReader = null }) {
   // E6a: a bug-tester device never reaches the owner/agent code below (deny-by-default, its own scoped handler).
   if (caller?.kind === "tester") return handleTesterRunnerApi(req, res, { readBody, sendJson, backend, caller, testerTeams });
   const agent = caller?.kind === "agent" ? { id: caller.id, token: caller.token } : null;
@@ -447,13 +512,18 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           return sendJson(res, 503, unavailableSuiteProgressResponse(snapshot.observedAt, "roster-unavailable"));
         }
       }
-      let validTeams = null;
-      if (typeof rootDir === "string" && rootDir) {
+      let validTeams = [];
+      if (agents.length > 0) {
         try {
-          const registered = loadTeamsRegistry(rootDir, { rewriteBom: false });
-          if (Array.isArray(registered) && registered.length > 0) validTeams = registered;
+          let registered = null;
+          if (typeof teamsRegistryReader === "function") {
+            registered = await teamsRegistryReader(rootDir);
+          } else if (typeof rootDir === "string" && rootDir) {
+            registered = loadTeamsRegistry(rootDir, { rewriteBom: false });
+          }
+          if (Array.isArray(registered)) validTeams = registered;
         } catch {
-          validTeams = null;
+          validTeams = [];
         }
       }
       const team = url.searchParams.get("team");
