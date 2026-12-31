@@ -268,6 +268,75 @@ test("only a resolved live hub winner can widen lane hints", async (t) => {
   ]) {
     assert.deepEqual(chatAnswerableDecisionsForAgent([item], target, { teams: TEAMS, agents: [target] }), []);
   }
+  // Stale live.known hub lead (archived, retired, or missing in verified roster) fails closed.
+  for (const staleRoster of [
+    [...ALL_AGENTS, { ...HUB, status: "archived", archived: true }],
+    [...ALL_AGENTS, { ...HUB, labels: { ...HUB.labels, role: "former-lead" } }],
+    ALL_AGENTS,
+  ]) {
+    const res = await postInput({
+      ...env,
+      agents: [...ALL_AGENTS, HUB],
+      agentId: HUB.id,
+      listAgents: async () => staleRoster,
+      body: { text },
+    });
+    assert.equal(res.sent[0].text, text);
+  }
+});
+
+test("hub lead skips roster lookup when no eligible chat-answerable asks exist, and pilot reuses one verified roster read", async (t) => {
+  const env = setupTempEnv(t);
+  const agents = [...ALL_AGENTS, HUB];
+  let reads = 0;
+  const listAgents = async () => { reads += 1; return agents; };
+
+  // 1. Classic hub lead with empty log: 0 roster reads.
+  env.writeSquadLog("alpha", []);
+  const emptyRes = await postInput({ ...env, agents, agentId: HUB.id, listAgents, body: { text: "Status?" } });
+  assert.equal(reads, 0);
+  assert.equal(emptyRes.sent[0].text, "Status?");
+
+  // 2. Classic hub lead with only a button-only ask: 0 roster reads, no annotation.
+  const button = nyEntry(LEAD_API.id, "api", -60, "Sweep stale worktrees", {
+    kind: "action",
+    action: { verb: "sweep-apply", args: { project: "VibeSquad" } },
+  });
+  env.writeSquadLog("alpha", [button]);
+  const btnRes = await postInput({ ...env, agents, agentId: HUB.id, listAgents, body: { text: "Approve it" } });
+  assert.equal(reads, 0);
+  assert.equal(btnRes.sent[0].text, "Approve it");
+
+  // 3. Pilot hub lead with an open Squad ask: annotation + sendPilotChat share ONE verified roster read.
+  const pilotTeams = [
+    {
+      id: "alpha",
+      name: "Alpha",
+      lanes: [
+        { id: "hub", name: "Hub", hub: true, controller: "one-chat" },
+        { id: "ui", name: "UI" },
+        { id: "api", name: "API" },
+      ],
+    },
+  ];
+  writeFileSync(join(env.rootDir, "teams.json"), JSON.stringify({ teams: pilotTeams }, null, 2));
+  const api = nyEntry(LEAD_API.id, "api", -50, "Choose a version");
+  env.writeSquadLog("alpha", [api]);
+  const pilotHub = { ...HUB, createdAt: "2026-11-01T00:00:00.000Z" };
+  const pilotAgents = [...ALL_AGENTS, pilotHub];
+  let pilotReads = 0;
+  const pilotRes = await postInput({
+    ...env,
+    agents: pilotAgents,
+    agentId: pilotHub.id,
+    listAgents: async () => { pilotReads += 1; return pilotAgents; },
+    body: { text: "Use version two" },
+  });
+  assert.equal(pilotRes.statusCode, 200);
+  assert.equal(pilotReads, 1);
+  assert.match(pilotRes.sent[0].text, /^# Context chips/);
+  assert.match(pilotRes.sent[0].text, /in this Squad/);
+  assert.ok(pilotRes.sent[0].text.includes(`--closes ${logItemId("alpha", api)}`));
 });
 
 test("hard security invariant: button-only approvals are NEVER annotated and NEVER closed by chat or --closes", async (t) => {

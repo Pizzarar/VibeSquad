@@ -1324,22 +1324,45 @@ export async function annotateOwnerChatForOpenDecisions({ text, target, agents, 
   if (identity.isOrphan || !identity.teamId) return raw;
   const teamRec = teams.find((t) => sameText(t?.id, identity.teamId));
   if (!teamRec) return raw;
-  // A cached recipient alone cannot establish a unique winner. Use the close path's roster for hub leads.
-  let candidates = agents;
-  if (listAgents && hubLeadSeat({ role: identity.effectiveRole, team: identity.teamId, lane: identity.laneId }, teams)) {
-    try { candidates = await listAgents(); } catch { candidates = []; }
-  }
-  const roster = Array.isArray(candidates) && candidates.length ? candidates : agents?.length ? agents : [target];
-  const open = await collectOpenDecisions({
+  const initialRoster = Array.isArray(agents) && agents.length ? agents : [target];
+  let open = await collectOpenDecisions({
     teams,
     selectedTeams: [teamRec],
-    agents: roster,
+    agents: initialRoster,
     homeDir,
     now,
     maxItems: Infinity,
     closedIds: new Set(closedHere.keys()),
   });
-  const { matched, squadWide, tap } = chatDecisionScope(open, target, teams, candidates);
+  const hasEligibleChatAsk = open.some(
+    (item) => item && DECISION_ID_RE.test(String(item.id ?? "")) && !isButtonOnlyDecision(item) && sameText(item.squad, identity.teamId),
+  );
+  // A cached recipient alone cannot establish a unique winner. Only verify the hub roster when
+  // there is an eligible chat-answerable ask in the Squad and the target is a live hub lead.
+  let candidates = listAgents ? undefined : agents;
+  let scopeTarget = target;
+  if (
+    hasEligibleChatAsk &&
+    typeof listAgents === "function" &&
+    !identity.isRetired &&
+    isLiveAgent(target) &&
+    hubLeadSeat({ role: identity.effectiveRole, team: identity.teamId, lane: identity.laneId }, teams)
+  ) {
+    try { candidates = await listAgents(); } catch { candidates = []; }
+    if (Array.isArray(candidates) && candidates.length > 0) {
+      scopeTarget = candidates.find((a) => a?.id === target.id) ?? null;
+      open = await collectOpenDecisions({
+        teams,
+        selectedTeams: [teamRec],
+        agents: candidates,
+        homeDir,
+        now,
+        maxItems: Infinity,
+        closedIds: new Set(closedHere.keys()),
+      });
+    }
+  }
+  const { matched, squadWide, tap } = chatDecisionScope(open, scopeTarget, teams, candidates);
   const annotation = [
     formatOpenDecisionChatAnnotation(matched, { maxCards, squadWide }),
     tap && "[For button-only asks, the owner must tap the action on the card.]",
