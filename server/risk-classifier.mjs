@@ -36,8 +36,9 @@ function isNarrowedZone(path) {
   // Accept Windows separators and a leading "./". Other normalization must
   // never move a path into a zone where fewer rules apply.
   const relative = path.replaceAll("\\", "/").replace(/^\.\//, "");
+  if (path.endsWith("/") || relative.endsWith("/")) return false;
   if (/[\u0000-\u001f\u007f-\u009f]/.test(relative) || relative !== normalizePosix(relative)) return false;
-  if (/\.(?:[cm]?[jt]sx?|css)\.[^/]+$/i.test(relative)) return false;
+  if (/\.(?:[cm]?[jt]sx?|css)\.[^/]+$/i.test(relative) || /\.[^./]*[A-Z][^./]*$/.test(relative)) return false;
   return NARROWED_ZONE_PREFIXES.some(prefix => relative.startsWith(prefix));
 }
 
