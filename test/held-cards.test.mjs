@@ -13,7 +13,7 @@ import { readInboxCards, triageInboxCards } from "../server/inbox.mjs";
 const CLI = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
 const dirs = [];
 test.after(() => dirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
-const card = (id, extra = {}) => ({ id, title: id, text: id, teamId: "vs", laneId: "bug", scope: "infra", status: "parked", ...extra });
+const card = (id, extra = {}) => ({ id, title: id, text: id, teamId: "vs", laneId: "bug", scope: "infra", ...extra });
 function home(cards, logLines = []) {
   const h = fs.mkdtempSync(path.join(os.tmpdir(), "held-"));
   dirs.push(h);
@@ -43,7 +43,7 @@ test("idle-kick: needs-you ids match whole ids and honor refs; an old (>7d) entr
 });
 
 test("idle-kick: explicit park (parkedAt) is skipped", async () => {
-  const h = home([card("idea-1", { parkedAt: "2026-11-21T00:00:00.000Z" }), card("idea-2")]);
+  const h = home([card("idea-1", { status: "parked", parkedAt: "2026-11-21T00:00:00.000Z" }), card("idea-2")]);
   assert.deepEqual(await laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: h, baseHome: h }), ["idea-2 idea-2"]);
 });
 
@@ -56,7 +56,7 @@ test("triage --park persists the held marker (and a plain new card has none)", (
 });
 
 test("vs inbox list: held cards are marked and listed under their own header after queued ones", () => {
-  const h = home([card("idea-1", { parkedAt: "2026-11-21T00:00:00.000Z" }), card("idea-2")]);
+  const h = home([card("idea-1", { status: "parked", parkedAt: "2026-11-21T00:00:00.000Z" }), card("idea-2", { status: "parked" })]);
   const r = spawnSync(process.execPath, [CLI, "inbox", "list"], { encoding: "utf8", env: { ...process.env, VIBESQUAD_HOME: h } });
   assert.equal(r.status, 0, r.stderr);
   const lines = r.stdout.trim().split("\n");

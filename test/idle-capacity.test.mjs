@@ -9,7 +9,7 @@ import { ROLE_PROVIDER_CHAINS } from "../server/provider-failover.mjs";
 
 const MIN = 60_000;
 const agent = (id, role, lane) => ({ id, status: "idle", provider: "codex", labels: { role, team: "vs", lane } });
-const card = (id, lane, title) => ({ id, title, teamId: "vs", laneId: lane, status: "parked" });
+const card = (id, lane, title) => ({ id, title, teamId: "vs", laneId: lane, status: "accepted" });
 
 function setup({ twoLanes = false, overrides = {} } = {}) {
   const home = mkdtempSync(join(tmpdir(), "idle-capacity-"));
@@ -309,7 +309,7 @@ test("idea-4525: a spec block matched by blocked TASKS units is suppressed", asy
 for (const [reason, hold] of [
   ["triage-parked card", (s) => s.cards([
     card("idea-12", "bug", "Fix picker"),
-    { ...card("idea-11", "art", "Draw map"), parkedAt: "2026-12-30T06:00:00Z" },
+    { ...card("idea-11", "art", "Draw map"), status: "parked", parkedAt: "2026-12-30T06:00:00Z" },
   ])],
   ["card named by an open needs-you", (s) => {
     s.cards([card("idea-12", "bug", "Fix picker"), card("idea-11", "art", "Draw map")]);
@@ -421,7 +421,7 @@ test("a lane-wide hub question holds the Squad inbox until the owner replies", a
 test("the Squad inbox line skips parked, blocked, and owner-held cards", async () => {
   const s = capacitySetup();
   const heldCards = [
-    { ...card("idea-20", "_unassigned", "Parked"), parkedAt: "2026-12-30T06:00:00Z" },
+    { ...card("idea-20", "_unassigned", "Parked"), status: "parked", parkedAt: "2026-12-30T06:00:00Z" },
     card("idea-21", "_unassigned", "Externally blocked"),
     { ...card("idea-22", "vibesquad", "Owner-held"), status: "accepted" },
   ];
@@ -452,7 +452,7 @@ for (const [reason, change, overrides] of [
     s.cards([card("idea-12", "bug", "Fix picker")]);
     s.tasks([{ id: "art-slice", status: "blocked" }], "art");
   }],
-  ["parked card", (s) => s.cards([{ ...card("idea-11", "art", "Draw map"), parkedAt: "2026-12-30T06:00:00Z" }, card("idea-12", "bug", "Fix picker")])],
+  ["parked card", (s) => s.cards([{ ...card("idea-11", "art", "Draw map"), status: "parked", parkedAt: "2026-12-30T06:00:00Z" }, card("idea-12", "bug", "Fix picker")])],
   ["exhausted worker caps", (s) => { delete s.agents[0].provider; }, { cappedFamilies: () => ROLE_PROVIDER_CHAINS.implement }],
   ["capped Overlord", () => {}, { cappedFamilies: () => ["codex"] }],
   ["no open work", (s) => s.cards([])],

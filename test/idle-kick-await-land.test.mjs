@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { createIdleLaneKick, IDLE_KICK_MIN } from "../server/idle-lane-kick.mjs";
 
 const blocked = (goal, reason) => ({ id: "waiting-tip", status: "blocked", goal, reason });
-const nextCard = { id: "idea-4404", title: "Fix independent bug", teamId: "vs", laneId: "bug", status: "parked" };
+const nextCard = { id: "idea-4404", title: "Fix independent bug", teamId: "vs", laneId: "bug", status: "accepted" };
 const lead = { id: "L", status: "idle", labels: { role: "lead", team: "vs", lane: "bug" } };
 
 function setup(overrides = {}) {
@@ -160,7 +160,7 @@ for (const [name, arrange] of [
     s.tasks([{ id: "next-todo", status: "todo", goal: "Independent cleanup" }], "art");
     s.hold("art", "Should we do next-todo?");
   }],
-  ["explicitly parked card", s => s.cards({ ...nextCard, parkedAt: "2026-12-30T11:00:00Z" })],
+  ["explicitly parked card", s => s.cards({ ...nextCard, status: "parked", parkedAt: "2026-12-30T11:00:00Z" })],
   ["no independent work", s => s.cards()],
 ]) {
   test(`no await-land nudge with ${name}`, async () => {
