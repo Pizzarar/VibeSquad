@@ -175,16 +175,19 @@ function revivalFixture(profile, role, labels) {
   let running = false;
   const mutations = [];
   const deliveries = [];
-  const client = new RunnerBackend({ client: {
-    verifyAgent: backend.verifyAgent,
-    request(method, path, body, options) {
-      assert.equal(method, "POST");
-      assert.equal(path, "/agents/rn-child/input");
-      if (!running) throw new Error("agent is not running");
-      deliveries.push({ text: body.text, sender: options.caller?.id });
-      return { ok: true };
+  const client = new RunnerBackend({
+    rulesRenderer: async () => "",
+    client: {
+      verifyAgent: backend.verifyAgent,
+      request(method, path, body, options) {
+        assert.equal(method, "POST");
+        assert.equal(path, "/agents/rn-child/input");
+        if (!running) throw new Error("agent is not running");
+        deliveries.push({ text: body.text, sender: options.caller?.id });
+        return { ok: true };
+      },
     },
-  } });
+  });
   Object.assign(client, {
     hookHost: async () => null,
     fetchAgent: async () => ({ agent: { archivedAt: 1, labels: { role: "worker", "vs.auto-archived": "1" } } }),
@@ -351,7 +354,7 @@ import { agentWakeFields, withWakeOrigins, wakeFields } from "../server/wake-ori
 
 test("admin send, spawn, unarchive and resume check agent authority after async and durable boundaries", async () => {
   const requests = [];
-  const backend = new RunnerBackend({ client: { request: async (_, path) => { requests.push(path); return {}; } } });
+  const backend = new RunnerBackend({ rulesRenderer: async () => "", client: { request: async (_, path) => { requests.push(path); return {}; } } });
   for (const actor of [null, { id }, { id, role: "worker", profile: "Review" }, { id, role: "lead", modeId: "ask" }]) {
     const origin = agentWakeFields(actor);
     const stored = await withWakeOrigins(origin, async () => {
@@ -367,7 +370,7 @@ test("admin send, spawn, unarchive and resume check agent authority after async 
     await withWakeOrigins(actor ? agentWakeFields(actor) : {}, () => backend.sendAgentPrompt(id, "wake", { serverPing: true }));
   }
   await backend.sendAgentPrompt(id, "owner", { owner: true });
-  assert.equal(requests.length, 5);
+  assert.deepEqual(requests, Array(5).fill([`/agents/${id}`, `/agents/${id}/input`]).flat());
 });
 
 test("stored origins guard trusted respawn, forced unarchive and admin sends inside redirect hooks", async () => {

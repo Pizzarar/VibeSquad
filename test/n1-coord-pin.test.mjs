@@ -289,7 +289,11 @@ for (const role of ["brainstorm", "lead"]) {
       const r = await run(t, role, { outcome: "skipped", reason: "dropped-pre-delivery", ownership, change });
       unchanged(r);
       // A lost attempt leaves the newer stage armed, so the fresh read suppresses dispatch.
-      assert.ok(r.reads.includes(change[COMPACT_ATTEMPT_ID_LABEL] ?? ""));
+      const idAfter = change[COMPACT_ATTEMPT_ID_LABEL] ?? "";
+      const expectedReads = role === "lead"
+        ? (ownership === "lost" ? [undefined, undefined, idAfter, idAfter] : [undefined, undefined, "", "", ""])
+        : (ownership === "lost" ? [undefined, idAfter] : [undefined, "", ""]);
+      assert.deepEqual(r.reads, expectedReads);
       assert.equal(r.results.length, ownership === "lost" ? 1 : 2);
       for (const res of r.results) {
         assert.deepEqual(res, { outcome: "skipped", reason: "dropped-pre-delivery", labelOwnership: ownership });
