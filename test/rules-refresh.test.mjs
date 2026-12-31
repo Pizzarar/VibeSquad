@@ -288,13 +288,14 @@ test("RunnerBackend: stale hash -> one refresh note on next turn/resume/post-com
   assert.equal(fake.store.get("rn-qa11").labels[RULES_HASH_LABEL], v3Hash);
 });
 
-test("RunnerBackend: skips Review/Pre-check/steerOnly and keeps ownerText clean", async () => {
+test("RunnerBackend: skips Review/Pre-check/steerOnly/unstamped and keeps ownerText clean", async () => {
   const rulesText = "Team rules v1: current.";
   const oldHash = hashRulesBlock("old");
   const review = makeAgent("rn-rev1", { role: "worker", profile: "Review - Sonnet", labels: { [RULES_HASH_LABEL]: oldHash } });
   const precheck = makeAgent("rn-pc1", { role: "worker", profile: "Pre-check - Haiku", labels: { [RULES_HASH_LABEL]: oldHash } });
-  const lead = makeAgent("rn-lead1", { role: "lead", profile: "Lead - Claude", labels: {} }); // legacy: no hash
-  const fake = makeFakeRunner({ agents: [review, precheck, lead] });
+  const unstamped = makeAgent("rn-unstamped", { role: "lead", profile: "Lead - Claude", labels: {} }); // no prior stamp
+  const lead = makeAgent("rn-lead1", { role: "lead", profile: "Lead - Claude", labels: { [RULES_HASH_LABEL]: oldHash } });
+  const fake = makeFakeRunner({ agents: [review, precheck, unstamped, lead] });
   const backend = new RunnerBackend({
     client: fake.client,
     buildPrefix: async () => "",
@@ -306,15 +307,26 @@ test("RunnerBackend: skips Review/Pre-check/steerOnly and keeps ownerText clean"
   assert.equal(fake.inputs[0].text, "review diff");
   assert.equal(fake.inputs[1].text, "run checks");
 
+  // Unstamped agent (no prior vs.rules-hash key and no compaction) is not refreshed or stamped
+  await backend.sendAgentPrompt("rn-unstamped", "hello");
+  assert.equal(fake.inputs[2].text, "hello");
+  assert.equal(Object.prototype.hasOwnProperty.call(fake.store.get("rn-unstamped").labels, RULES_HASH_LABEL), false);
+
+  // Unstamped agent that compacts DOES get refreshed once and stamped
+  await backend.handleLogEvent({ id: "rn-unstamped", event: { seq: 5, ts: 1, type: "compacted", before: 160000, after: 40000, trigger: "auto" } });
+  await backend.sendAgentPrompt("rn-unstamped", "after compact");
+  assert.equal(fake.inputs[3].text, `${formatRulesRefreshNote(rulesText)}\n\nafter compact`);
+  assert.equal(fake.store.get("rn-unstamped").labels[RULES_HASH_LABEL], hashRulesBlock(rulesText));
+
   // steerOnly does not inject or stamp
   await backend.sendAgentPrompt("rn-lead1", "nudge", { steerOnly: true });
-  assert.equal(fake.inputs[2].text, "nudge");
-  assert.equal(fake.store.get("rn-lead1").labels[RULES_HASH_LABEL], undefined);
+  assert.equal(fake.inputs[4].text, "nudge");
+  assert.equal(fake.store.get("rn-lead1").labels[RULES_HASH_LABEL], oldHash);
 
-  // Legacy agent with no hash gets refreshed on owner turn, keeping body.ownerText clean
+  // Stale agent gets refreshed on owner turn, keeping body.ownerText clean
   await backend.sendAgentPrompt("rn-lead1", "status?", { owner: true });
-  assert.equal(fake.inputs[3].text, `${formatRulesRefreshNote(rulesText)}\n\nstatus?`);
-  assert.equal(fake.inputs[3].ownerText, "status?");
+  assert.equal(fake.inputs[5].text, `${formatRulesRefreshNote(rulesText)}\n\nstatus?`);
+  assert.equal(fake.inputs[5].ownerText, "status?");
   assert.equal(fake.store.get("rn-lead1").labels[RULES_HASH_LABEL], hashRulesBlock(rulesText));
 });
 

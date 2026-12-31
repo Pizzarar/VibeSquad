@@ -2603,10 +2603,17 @@ export class RunnerBackend {
     }
     if (!currentBlock.trim()) return { inject: false, text };
     const currentHash = hashRulesBlock(currentBlock);
-    const stampedHash = String(agent.labels?.[RULES_HASH_LABEL] ?? "").trim();
+    const labels = agent.labels && typeof agent.labels === "object" ? agent.labels : {};
+    const hasRulesHash = Object.prototype.hasOwnProperty.call(labels, RULES_HASH_LABEL);
+    const stampedHash = String(labels[RULES_HASH_LABEL] ?? "").trim();
     const compactSeq = this._rulesCompactSeenSeq.get(id);
     const invalidatedSeq = this._rulesCompactInvalidatedSeq.get(id);
     const compactPending = compactSeq !== undefined && (invalidatedSeq === undefined || compactSeq > invalidatedSeq);
+    // Do not inject on agents that have never received a rules-hash stamp (e.g. unhooked/test agents)
+    // unless a compaction happened (which sets compactPending and/or clears vs.rules-hash to "").
+    if (!hasRulesHash && !compactPending) {
+      return { inject: false, text };
+    }
     if (!compactPending && stampedHash === currentHash) {
       this._rulesHashFallback.delete(id);
       return { inject: false, text };
@@ -2793,11 +2800,13 @@ export class RunnerBackend {
    * write. Resolves { applied }. A runner without the route answers 404 and nothing is written.
    */
   async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
-    const nextLabels = this._withCompactionRulesInvalidation(id, labels);
+    const nextLabels = typeof this._withCompactionRulesInvalidation === "function"
+      ? this._withCompactionRulesInvalidation(id, labels)
+      : labels;
     const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, {
       labels: nextLabels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}),
     });
-    if (nextLabels !== labels && r?.applied === true) this._rulesHashFallback.delete(id);
+    if (nextLabels !== labels && r?.applied === true) this._rulesHashFallback?.delete?.(id);
     return { applied: r?.applied === true };
   }
 
@@ -2817,7 +2826,7 @@ export class RunnerBackend {
       if (hit) throw new RunnerHttpError(403, `an agent may not set ${hit.join(", ")} (admin only)`);
     }
     let invalidatedRules = false;
-    if (!opts.caller?.id && patch.labels) {
+    if (!opts.caller?.id && patch.labels && typeof this._withCompactionRulesInvalidation === "function") {
       const nextLabels = this._withCompactionRulesInvalidation(id, patch.labels);
       if (nextLabels !== patch.labels) {
         patch.labels = nextLabels;
@@ -2830,7 +2839,7 @@ export class RunnerBackend {
     // way): only a write that changes what Who's here reads pays for the full-roster re-read (unit-loop-stall: repoint 41s).
     const before = mayMove ? whosHereKey((await this.fetchAgent(id).catch(() => null))?.agent) : null;
     await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/meta`, patch, asCaller(opts));
-    if (invalidatedRules) this._rulesHashFallback.delete(id);
+    if (invalidatedRules) this._rulesHashFallback?.delete?.(id);
     if (mayMove) {
       const after = (await this.fetchAgent(id).catch(() => null))?.agent;
       if (before === null || before !== whosHereKey(after)) await this.refreshLaneWhosHere(after?.labels?.lane);
