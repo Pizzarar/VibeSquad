@@ -7552,21 +7552,27 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
         }
         // idea-3958: supply server-resolved local refs in prompt and env so offline/sandboxed Reviews
-        // never run `git ls-remote`, `git fetch`, or `gh`.
-        if (reviewSpawn && risk?.tip && !risk.nonCode) {
-          const refsNote = formatOfflineReviewRefsNote(risk);
-          if (refsNote) {
-            next.systemPrompt = `${next.systemPrompt ?? ""}\n${refsNote}`;
-            nextEnv.VS_REVIEW_OFFLINE = "1";
-            nextEnv.VS_REVIEW_TIP = risk.tip;
-            if (risk.base) nextEnv.VS_REVIEW_BASE = risk.base;
-            else delete nextEnv.VS_REVIEW_BASE;
-            const rangeStr = Array.isArray(risk.range) ? risk.range.filter(Boolean).join(" ") : "";
-            if (rangeStr) nextEnv.VS_REVIEW_RANGE = rangeStr;
-            else delete nextEnv.VS_REVIEW_RANGE;
-            if (risk.branch) nextEnv.VS_REVIEW_BRANCH = risk.branch;
-            else delete nextEnv.VS_REVIEW_BRANCH;
-            envChanged = changed = true;
+        // never run `git ls-remote`, `git fetch`, or `gh`. Always clear caller-supplied VS_REVIEW_*
+        // keys on every Review spawn unless this spawn injects verified refs.
+        if (reviewSpawn) {
+          const REVIEW_ENV_KEYS = ["VS_REVIEW_OFFLINE", "VS_REVIEW_TIP", "VS_REVIEW_BASE", "VS_REVIEW_RANGE", "VS_REVIEW_BRANCH"] as const;
+          let clearedReviewEnv = false;
+          for (const k of REVIEW_ENV_KEYS) {
+            if (k in nextEnv) { delete nextEnv[k]; clearedReviewEnv = true; }
+          }
+          if (clearedReviewEnv) envChanged = changed = true;
+          if (risk?.tip && !risk.nonCode) {
+            const refsNote = formatOfflineReviewRefsNote(risk);
+            if (refsNote) {
+              next.systemPrompt = `${next.systemPrompt ?? ""}\n${refsNote}`;
+              nextEnv.VS_REVIEW_OFFLINE = "1";
+              nextEnv.VS_REVIEW_TIP = risk.tip;
+              if (risk.base) nextEnv.VS_REVIEW_BASE = risk.base;
+              const rangeStr = Array.isArray(risk.range) ? risk.range.filter(Boolean).join(" ") : "";
+              if (rangeStr) nextEnv.VS_REVIEW_RANGE = rangeStr;
+              if (risk.branch) nextEnv.VS_REVIEW_BRANCH = risk.branch;
+              envChanged = changed = true;
+            }
           }
         }
         // idea-3109 r16 H4/H5: THE final Lead model chokepoint, after catalog / effort resolution, ladder writes, registry

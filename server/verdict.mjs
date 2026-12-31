@@ -500,22 +500,40 @@ export const BLOCKED_ENV_TAG = "blocked (offline/STEP 0):";
 const UNTYPED_FAIL_DIGEST_RE = /^NO-VERDICT: untyped FAIL \(no PASS\|FAIL H\/M\/L <target> line\): (.+?)(?: — |$)/;
 const BLOCKED_ENV_DIGEST_RE = /^NO-VERDICT: blocked \(offline\/STEP 0\):\s*(.+?)(?: — |$)/;
 const NONZERO_FAIL_COUNTS_RE = /^[ \t]*(?:[-*+#\d.)]+[ \t]+)?(?:[*_`]{1,3})?(?:VERDICT(?:[ \t]*:[ \t]*|[ \t]+))?(?:[*_`]{1,3})?FAIL\b[^\n]{0,200}\b(?:[1-9]\d*\/\d+\/\d+|\d+\/[1-9]\d*\/\d+|(?:crit|major)=[1-9]\d*)/i;
-const REVIEW_FINDING_LINE_RE = /^[ \t]*(?:[-*+][ \t]+)?(?:[*_`]{1,3})?(?:C|H|M)\d+(?:[*_`]{1,3})?(?:[ \t]+\[[a-z-]+\]|[ \t]*[:.)])/;
+const VERDICT_FAIL_LINE_RE = /^[ \t]*(?:(?:[-*+•]|\d{1,3}[.)]|#{1,6})[ \t]+)?(?:[*_`]{1,3})?VERDICT(?:[*_`]{1,3})?(?:[ \t]*:[ \t]*|[ \t]+)(?:[*_`]{1,3})?FAIL\b/i;
+const REVIEW_FINDING_CODE_RE = /^[ \t]*(?:[-*+•][ \t]+|\d+\.[ \t]+)?(?:#{1,6}[ \t]+)?(?:[*_`]{1,3})?(?:C|H|M)\d+(?:[*_`]{1,3})?(?=[ \t]*[:—–\-.)(\[]|[ \t]+`|[ \t]+[A-Za-z_./][A-Za-z0-9_./-]*:\d+|[ \t]*$)/;
+const REVIEW_FINDING_WORD_RE = /^[ \t]*[-*+•][ \t]+(?:[*_`]{1,3})?(?:critical|high|major|medium|med)(?:[*_`]{1,3})?(?:[ \t]*[\[(][^\]\)\n]{1,64}[\])])?[ \t]*(?:[—–:\-][ \t]*|\.[ \t]+).+$/i;
+const INLINE_FINDING_CODE_RE = /(?:^|[\s;,—–-])(?:C|H|M)\d+(?=[ \t]*[:—–\-.(\[]|[ \t]+`|[ \t]+[A-Za-z_./][A-Za-z0-9_./-]*:\d+)/;
+const hasReviewFindingLine = (line) => REVIEW_FINDING_CODE_RE.test(line) || REVIEW_FINDING_WORD_RE.test(line);
 const OFFLINE_ENV_HINT_RE = /step[ \t]*0|resolve host|name resolution|github\.com|unreachable|no network|network (?:is )?(?:disabled|blocked|off)|ls-remote|fetch|pull|\bgh\b/i;
 const STEP_0_STOP_RE = /\bSTEP[ \t]*0\b[^\n]{0,120}\b(?:stop(?:ped)?|block(?:ed)?|fail(?:ed)?|abort(?:ed)?|halt(?:ed)?|cannot|can't|unable|could not|couldn't|unreachable|offline|sandbox|no network|missing)\b|\b(?:stop(?:ped)?|block(?:ed)?|abort(?:ed)?|halt(?:ed)?)\b[^\n]{0,60}\bSTEP[ \t]*0\b/i;
 const OFFLINE_NET_CMD_RE = /(?:could not resolve host|temporary failure in name resolution|could not reach (?:api\.)?github\.com|error connecting to (?:api\.)?github\.com|unable to access ['"]?https?:\/\/[^\s'"]{1,200}['"]?:[^\n]{0,160}(?:resolve host|connect|network|unreachable|refused|timed out)|network is unreachable|no network access|network (?:is )?(?:disabled|blocked|off)(?: in (?:the )?sandbox)?|git[ \t]+(?:ls-remote|fetch|pull)[^\n]{0,160}(?:resolve host|network|unreachable|could not reach|unable to access|failed to connect)|\bgh\b[^\n]{0,160}(?:api\.github\.com|could not reach|error connecting|resolve host|network))/i;
+const isEnvStopFailLine = (line) =>
+  !VERDICT_FAIL_LINE_RE.test(line) &&
+  !INLINE_FINDING_CODE_RE.test(line) &&
+  (OFFLINE_NET_CMD_RE.test(line) || STEP_0_STOP_RE.test(line));
 
-/** idea-3958: when a reviewer stopped at STEP 0 for an offline/network/env reason without a real verdict line or findings,
- * return the one-line stop reason (capped at 160 chars); null for real typed verdicts, findings, or ordinary untyped FAILs. */
+/** idea-3958: when a reviewer stopped at STEP 0 for an offline/network/env reason without a real verdict line,
+ * `VERDICT: FAIL` line, non-env-stop FAIL line, or H/M finding, return the one-line stop reason (capped at 160 chars);
+ * null for real typed verdicts, findings, or ordinary untyped FAILs.
+ * Stricter rule: any `VERDICT: FAIL` line (including `VERDICT: FAIL 0/0/0` alongside STEP 0) is FAIL, never blocked. */
 export function reviewEnvStopReason(text) {
   const s = stripUnverifiedPrefix(String(text ?? ""));
-  if (!s.trim()) return null;
-  const fromDigest = BLOCKED_ENV_DIGEST_RE.exec(s.trim())?.[1]?.trim();
-  if (fromDigest) return fromDigest.slice(0, 160);
-  if (!OFFLINE_ENV_HINT_RE.test(s)) return null;
+  const trimmed = s.trim();
+  if (!trimmed) return null;
+  if (UNTYPED_FAIL_DIGEST_RE.test(trimmed)) return null;
+  const fromDigest = BLOCKED_ENV_DIGEST_RE.exec(trimmed)?.[1]?.trim();
+  if (!fromDigest && !OFFLINE_ENV_HINT_RE.test(s)) return null;
   if (extractVerdictLine(s)) return null;
   const lines = s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.some((l) => NONZERO_FAIL_COUNTS_RE.test(l) || REVIEW_FINDING_LINE_RE.test(l) || contradictoryPass(l))) return null;
+  if (lines.some((l) =>
+    VERDICT_FAIL_LINE_RE.test(l) ||
+    NONZERO_FAIL_COUNTS_RE.test(l) ||
+    hasReviewFindingLine(l) ||
+    contradictoryPass(l) ||
+    (failureVerdictLine(l) !== null && !isEnvStopFailLine(l))
+  )) return null;
+  if (fromDigest) return fromDigest.slice(0, 160);
   const hit = lines.find((l) => OFFLINE_NET_CMD_RE.test(l)) ?? lines.find((l) => STEP_0_STOP_RE.test(l));
   if (!hit) return null;
   return hit.replace(/^[*_`\s]+|[*_`\s]+$/g, "").slice(0, 160) || null;
