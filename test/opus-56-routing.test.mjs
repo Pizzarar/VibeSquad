@@ -1421,7 +1421,7 @@ test("idea-3947 r13: saved note alone decides; owner records every claude-* mode
         writeFileSync(join(pktDir, "packet-vibesquad.md"), "# packet\n");
       }
       const targetId = isOverlord ? "art-lead" : "lead-1";
-      const callerProps = trigger === "self" ? { callerId: "lead-1", reason: "test self handoff" }
+      const callerProps = trigger === "self" ? { callerId: "lead-1", reason: "owner asked for a handoff" }
         : trigger === "buddy" ? { callerId: "buddy" }
         : isOverlord ? { callerId: "lead-1" }
         : { callerId: undefined, usedTokens };

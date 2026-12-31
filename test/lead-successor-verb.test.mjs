@@ -809,6 +809,10 @@ test("idea-3849: MCP handoff_lead and CLI `vs lead handoff` enforce self-handoff
         commandAgentVerb("lead", parseArgs(["handoff"]), () => t.ctx, () => {}),
         /compacts.*in place.*keep working/i,
       );
+      await assert.rejects(
+        commandAgentVerb("lead", parseArgs(["handoff", "--reason", "Context >111k at clean stopping point"]), () => t.ctx, () => {}),
+        /context size.*do not qualify/i,
+      );
       let out = "";
       await commandAgentVerb("lead", parseArgs(["handoff", "--reason", "wedged after rebase"]), () => t.ctx, (s) => { out += s; });
       const res = JSON.parse(out);
@@ -827,7 +831,7 @@ test("idea-3849: MCP handoff_lead and CLI `vs lead handoff` enforce self-handoff
     } finally { t.cleanup(); }
   }
 
-  // 3. MCP fails open when caller state cannot be read (fetchAgent returns null for caller)
+  // 3. MCP forwards unreadable state, then the server independently checks the caller.
   {
     const t = setup({ callerRole: "lead", callerId: "rn-lead" });
     try {
@@ -840,8 +844,7 @@ test("idea-3849: MCP handoff_lead and CLI `vs lead handoff` enforce self-handoff
       const origWithBackend = t.ctx.withBackend;
       t.ctx.withBackend = (opts, fn) =>
         origWithBackend(opts, (b) => fn({ ...b, fetchAgent: async () => ({ agent: null }) }));
-      const r = await callTool(t.ctx, "handoff_lead", {});
-      assert.equal(r.id, "rn-succ-1");
+      await assert.rejects(callTool(t.ctx, "handoff_lead", {}), /self-handoff refused.*healthy/);
       assert.match(seenBodies[0]?.reason ?? "", /state-unreadable/);
     } finally { t.cleanup(); }
   }

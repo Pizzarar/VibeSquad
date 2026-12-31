@@ -1172,6 +1172,7 @@ test("idea-2880: lead notes render leadContextNote() from the thresholds (compac
   assert.doesNotMatch(note, /when VS asks/i);
   assert.match(note, /If unable, keep working/);
   assert.match(note, /Wedged\/owner asks\? `vs lead handoff --reason "<why>"`/);
+  assert.match(note, /Context size, tokens, stopping points, routine handoffs and compaction thresholds never qualify/);
   assert.match(note, /Auto-handoff 250k, hard cap 300k\.$/);
   assert.doesNotMatch(note, /stop dispatching and write a handoff/, "no self-handoff at the flag");
   assert.match(leadContextNote({ flagTokens: 175_000, autoHandoffTokens: 260_000 }), /~175k.*Auto-handoff 260k, hard cap 300k/, "custom thresholds render");

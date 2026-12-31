@@ -2535,6 +2535,10 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
         c.run({ callerId: c.lead.id, force: true }),
         (e) => e.status === 409 && /reason/i.test(e.message),
       );
+      await assert.rejects(
+        c.run({ callerId: c.lead.id, reason: "Context >111k at clean stopping point" }),
+        (e) => e.status === 409 && /context size.*do not qualify/i.test(e.message),
+      );
     } finally { c.env.cleanup(); }
   }
 
@@ -2579,13 +2583,13 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
     } finally { c.env.cleanup(); }
   }
 
-  // 5. Lead declares itself wedged with non-empty reason -> allowed, reason logged
-  {
+  // 5. The lead is wedged or the owner requested the handoff -> allowed, reason logged
+  for (const reason of ["wedged on circular tool error", "owner asked for a handoff"]) {
     const c = mkCase();
     try {
-      const r = await c.run({ callerId: c.lead.id, reason: "wedged on circular tool error" });
+      const r = await c.run({ callerId: c.lead.id, reason });
       assert.equal(r.ok, true);
-      assert.match(c.readLog(), /reason=wedged on circular tool error/);
+      assert.ok(c.readLog().includes(`reason=${reason}`));
     } finally { c.env.cleanup(); }
   }
 
@@ -2607,6 +2611,52 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
       assert.match(c.readLog(), /reason=state-unreadable/);
     } finally { c.env.cleanup(); }
   }
+});
+
+test("idea-3939: healthy leads cannot self-handoff for routine reasons", () => {
+  const lead = { id: "rn-healthy", status: "idle", labels: { role: "lead" } };
+  for (const reason of [
+    "Context >111k at clean stopping point",
+    "Context window is nearly full",
+    "Reached 140,000 tokens",
+    "At a clean stopping point",
+    "Routine handoff after completion",
+    "Approaching the compaction threshold",
+    "Not wedged, just at a clean stopping point",
+    "Owner asked me to keep working",
+  ]) {
+    for (const force of [false, true]) {
+      const verdict = selfHandoffVerdict(lead, { reason, force });
+      assert.equal(verdict.refuse, true, reason);
+      assert.match(verdict.message, /context size.*token count.*stopping point.*routine handoff.*compaction threshold/i);
+      assert.match(verdict.message, /wedged.*owner asked/i);
+    }
+  }
+});
+
+test("idea-3939: a declared wedge or owner request still permits self-handoff", () => {
+  const lead = { id: "rn-healthy", status: "idle", labels: { role: "lead" } };
+  for (const reason of [
+    "wedged on circular tool error",
+    "I'm stuck in a tool loop after compaction",
+    "Owner asked",
+    "The owner asked me to hand off at this stopping point",
+    "Owner-requested handoff",
+  ]) {
+    const verdict = selfHandoffVerdict(lead, { reason, force: true });
+    assert.equal(verdict.refuse, false, reason);
+    assert.equal(verdict.logReason, reason);
+  }
+});
+
+test("idea-3939: a routine reason still checks for an independent handoff condition", () => {
+  const lead = { id: "rn-healthy", status: "idle", labels: { role: "lead" } };
+  const reason = "Reached the compaction threshold";
+  const verdict = checkLeadSelfHandoff(lead, { reason, readCompactOutcome: () => "timeout" });
+  assert.equal(verdict.allowReason, "compact-failed");
+  assert.equal(selfHandoffVerdict(lead, { reason, stateUnreadable: true }).allowReason, "state-unreadable");
+  const promptedLead = { ...lead, labels: { ...lead.labels, "handoff-write-prompted": "1" } };
+  assert.equal(selfHandoffVerdict(promptedLead, { reason }).allowReason, "vs-requested");
 });
 
 test("Bug736 L1-L3: explicit cleared outcome prevents stale log fallback, bounded tail read, and owner-asked hint", async (t) => {

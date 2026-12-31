@@ -513,11 +513,25 @@ export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome, 
   return latest;
 }
 
+// Reasons are self-reported. Require an affirmative declaration rather than treating arbitrary text as a wedge.
+function selfHandoffReasonKind(reason) {
+  const text = String(reason ?? "").replace(/\s+/g, " ").trim();
+  const ownerRequest = text.match(/^(?:the )?owner[ -](?:explicitly )?(?:asked|requested)\b\s*(.*)$/i);
+  const handoffRequest = /^(?:[.!]?$|(?:me )?to hand[ -]?off\b|(?:for )?(?:(?:a|the|this) )?(?:lead )?handoff\b)/i;
+  if ((ownerRequest && handoffRequest.test(ownerRequest[1])) || /^(?:owner-requested handoff|at (?:the )?owner['’]s request)\b/i.test(text)) {
+    return "owner-asked";
+  }
+  if (/^(?:(?:i(?: am|['’]m)|(?:the |my )?(?:lead|runner|session|turn) is) )?(?:wedged\b|stuck (?:in|on)\b)/i.test(text)) {
+    return "wedged";
+  }
+  return null;
+}
+
 /**
  * idea-3849: self-initiated handoff gate (trigger=self). Healthy leads keep compacting in place and are refused.
  * Allowed when:
  *  - state is unreadable (fail-open so a lead is never left stuck; logged),
- *  - the lead declares itself wedged with a non-empty reason,
+ *  - the reason declares a wedge or an owner-requested handoff (idea-3939),
  *  - the lead's latest compaction failed, timed out, or stayed over,
  *  - VS itself asked for the handoff (wrap-up nudge, write-prompt, or active handoff stage stamp),
  *  - the lead is already unhealthy (errored / stale predecessor).
@@ -532,8 +546,9 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
       logReason: cleanReason || (errNote ? `state-unreadable (${errNote})` : "state-unreadable"),
     };
   }
-  if (cleanReason) {
-    return { refuse: false, allowReason: "wedged", logReason: cleanReason };
+  const reasonKind = selfHandoffReasonKind(reason);
+  if (reasonKind) {
+    return { refuse: false, allowReason: reasonKind, logReason: cleanReason };
   }
   const labelOutcome = String(lead.labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
   const outcome = labelOutcome || String(latestCompactOutcome ?? "").trim().toLowerCase();
@@ -552,12 +567,13 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
   if (status === "error" || status === "errored" || isStalePredecessor(lead)) {
     return { refuse: false, allowReason: "unhealthy", logReason: status === "error" || status === "errored" ? "lead-error" : "lead-wedged" };
   }
-  const hint = force === true
-    ? '--force requires a non-empty --reason if you are wedged or the owner asked'
-    : 'pass --reason "<why>" if you are wedged or the owner asked';
+  const hint = force === true ? " --force follows the same rule." : "";
+  const reasonRefusal = cleanReason
+    ? " Context size, token count, a clean stopping point, routine handoff, and compaction thresholds do not qualify."
+    : "";
   return {
     refuse: true,
-    message: `self-handoff refused: lead ${lead.id} is healthy — VS compacts you in place, keep working (${hint})`,
+    message: `self-handoff refused: lead ${lead.id} is healthy. VS compacts you in place, so keep working.${reasonRefusal} Pass --reason "wedged on <blocker>" if you are wedged, or --reason "owner asked for a handoff" if the owner asked.${hint}`,
   };
 }
 
@@ -569,7 +585,7 @@ export function checkLeadSelfHandoff(lead, { reason = "", force = false, rootDir
   let latestCompactOutcome = null;
   let stateUnreadable = false;
   let stateError = "";
-  if (!String(reason ?? "").trim() && !String(lead.labels[COMPACT_OUTCOME_LABEL] ?? "").trim()) {
+  if (!selfHandoffReasonKind(reason) && !String(lead.labels[COMPACT_OUTCOME_LABEL] ?? "").trim()) {
     try {
       if (typeof readCompactOutcome === "function") {
         latestCompactOutcome = readCompactOutcome(lead);
