@@ -3362,6 +3362,7 @@ export class Runner {
     const retired = isRetiredMeta(fold?.meta);
     const tracked = !!fold && (OWNER_COORDINATOR_ROLES.includes(role) || hasRole(fold.meta, RETIRED_COORDINATOR_ROLES));
     if (tracked) provenance.ownerInput = { text: typeof opts.ownerText === 'string' ? opts.ownerText : text, team: scopeKey(team), lane: scopeKey(lane) };
+    if (typeof opts.displayText === 'string' && opts.displayText !== text) provenance.displayText = opts.displayText;
     const recordUndelivered = () => {
       if (opts.resendOwnerInput) throw resendConflict();
       // Pilot recovery treats a persisted receipt as proof of admission.

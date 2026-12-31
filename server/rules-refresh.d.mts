@@ -1,4 +1,6 @@
 export const RULES_HASH_LABEL: "vs.rules-hash";
+export const RULES_REFRESH_PREFIX: string;
+export const RULES_REFRESH_END_MARKER: string;
 export function hashRulesBlock(text: string): string;
 export function isSlashInput(text: unknown): boolean;
 export function shouldRefreshRulesForRole(info?: {
@@ -14,3 +16,4 @@ export function shouldRefreshRules(
 ): boolean;
 export function formatRulesRefreshNote(currentBlock: string): string;
 export function prependRulesRefreshNote(text: string, currentBlock: string): string;
+export function stripRulesRefreshNote(text: unknown): unknown;

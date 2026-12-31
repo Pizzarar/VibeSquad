@@ -76,12 +76,28 @@ export function shouldRefreshRules(agent, text, opts = {}) {
   });
 }
 
+/** Opening line of a prepended rules-refresh note. */
+export const RULES_REFRESH_PREFIX = "Shared rules updated since you started; current rules:\n";
+
+/** Closing delimiter separating a prepended rules-refresh note from the original message body. */
+export const RULES_REFRESH_END_MARKER = "End of updated shared rules.";
+
 /** Prefix note announcing updated shared rules. */
 export function formatRulesRefreshNote(currentBlock) {
-  return `Shared rules updated since you started; current rules:\n${String(currentBlock ?? "").trim()}`;
+  return `${RULES_REFRESH_PREFIX}${String(currentBlock ?? "").trim()}\n\n${RULES_REFRESH_END_MARKER}`;
 }
 
 /** Prepend the refresh note to an outbound prompt. */
 export function prependRulesRefreshNote(text, currentBlock) {
   return `${formatRulesRefreshNote(currentBlock)}\n\n${text}`;
+}
+
+/** Strip a leading rules-refresh note from a persisted/displayed message text when present. */
+export function stripRulesRefreshNote(text) {
+  if (typeof text !== "string" || !text.startsWith(RULES_REFRESH_PREFIX)) return text;
+  const sep = `\n\n${RULES_REFRESH_END_MARKER}\n\n`;
+  const end = text.indexOf(sep, RULES_REFRESH_PREFIX.length);
+  if (end < 0) return text;
+  const rest = text.slice(end + sep.length);
+  return rest.length > 0 ? rest : text;
 }

@@ -252,6 +252,15 @@ export { isFailedTool, isSubAgentTool };
  */
 export function stripBootPreamble(text: string): string {
   if (typeof text !== "string") return text;
+  const rulesPrefix = "Shared rules updated since you started; current rules:\n";
+  const rulesSep = "\n\nEnd of updated shared rules.\n\n";
+  if (text.startsWith(rulesPrefix)) {
+    const end = text.indexOf(rulesSep, rulesPrefix.length);
+    if (end >= 0) {
+      const rest = text.slice(end + rulesSep.length);
+      if (rest.length > 0) text = rest;
+    }
+  }
   const userMarker = "User message to answer now:\n";
   const pendingMarker = "Pending message from the user to answer now:\n";
   if (text.includes(userMarker)) {

@@ -39,7 +39,7 @@ import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, 
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 import { makeServerPortResolver, retryOnConnRefused } from "../local-token.mjs";
 import { COMPACTED_AT } from "../compact-crossing.mjs";
-import { RULES_HASH_LABEL, hashRulesBlock, prependRulesRefreshNote, shouldRefreshRules, shouldRefreshRulesForRole } from "../rules-refresh.mjs";
+import { RULES_HASH_LABEL, hashRulesBlock, prependRulesRefreshNote, shouldRefreshRules, shouldRefreshRulesForRole, stripRulesRefreshNote } from "../rules-refresh.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 // Log event types that change the roster row (everything else is timeline-only).
@@ -877,11 +877,16 @@ export function toTimeline(events, opts = {}) {
       currentTurn = newTurn(undefined, e.seq < wakeTrustedFromSeq);
     }
     switch (e.type) {
-      case "input":
+      case "input": {
         pendingCompletionIdx = -1;
         if (!wasInTurn || e.ownTurn !== true) turnLastAssistantIdx = -1;
+        const itemText = typeof e.displayText === "string"
+          ? e.displayText
+          : typeof e.ownerInput?.text === "string"
+            ? e.ownerInput.text
+            : stripRulesRefreshNote(e.text);
         entries.push({ ...base, item: {
-          type: "user_message", text: e.text, ...(e.images ? { images: e.images } : {}),
+          type: "user_message", text: itemText, ...(e.images ? { images: e.images } : {}),
           ...(e.owner !== undefined ? { owner: e.owner } : {}),
           ...(e.senderId !== undefined ? { senderId: e.senderId } : {}),
           ...(e.serverPing === true ? { serverPing: true } : {}),
@@ -890,6 +895,7 @@ export function toTimeline(events, opts = {}) {
           ...(typeof e.clientMsgId === "string" && e.clientMsgId ? { clientMsgId: e.clientMsgId } : {}),
         } });
         break;
+      }
       case "inputs-consumed":
         if (e.how !== "dropped") {
           pendingCompletionIdx = -1;
@@ -2486,11 +2492,13 @@ export class RunnerBackend {
     };
     const sendWithRulesRefresh = async () => {
       const refresh = await this._prepareRulesRefresh(id, text, opts);
+      const originalDisplayText = typeof body.ownerText === "string" ? body.ownerText : text;
       const bodyToSend = refresh.inject
         ? {
             ...body,
             text: refresh.text,
             ...(opts.owner && typeof body.ownerText !== "string" ? { ownerText: text } : {}),
+            displayText: originalDisplayText,
           }
         : body;
       const result = await postOrRevive(() => retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, bodyToSend, as)));
