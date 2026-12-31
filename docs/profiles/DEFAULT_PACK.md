@@ -39,7 +39,7 @@ VibeSquad owns its portable 20-profile store in `~/.vibesquad/profiles.json` (`s
 - **Prior-Art Check Rule** (included in both Brainstorm and Lead profile notes):
   - Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section.
 - **Lead Context Management (`Lead - Sonnet`, `Lead - Claude`, `Lead - Gemini`)**:
-  - At ~150k (leadFlagTokens) VS compacts you in place where supported. If compaction fails or your provider cannot compact, keep working. For a self-handoff, run `vs lead handoff --reason "<why>"` if you are wedged or the owner asks for a handoff. VS auto-hands off at 250k, hard cap 300k. (Rendered from `server/lead-thresholds.mjs` `leadContextNote()`; idea-2880 / Hub80.)
+  - VS compacts in place at ~150k (leadFlagTokens). If unable, keep working. Wedged/owner asks? `vs lead handoff --reason "<why>"`. Auto-handoff 250k, hard cap 300k. (Rendered from `server/lead-thresholds.mjs` `leadContextNote()`; idea-2880 / Hub80.)
 - **Tier A Review Pre-check (advisory, `idea-3050`)**:
   - Before dispatching a Tier A Review (Sol/Opus), run a cheap Pre-check (`claude-haiku-5-5` / `gemini-4-hydrogen-low`, ~$0.005/run vs $0.60/run) to verify typecheck, diff cleanliness, and targeted tests (or skip only if the lead/fixer already ran them cleanly on the exact tip).
 - **`"Spin up a buddy (for X)"` Trigger Rule** (included in both Brainstorm and Lead profile notes):

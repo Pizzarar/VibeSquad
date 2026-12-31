@@ -21,5 +21,5 @@ export function kTokens(n) {
  * when wedged or when the owner asks. VS auto-hands off at autoHandoffTokens, hard cap hardCapTokens.
  */
 export function leadContextNote({ flagTokens = LEAD_FLAG_DEFAULT, autoHandoffTokens = LEAD_AUTO_HANDOFF_DEFAULT, hardCapTokens = LEAD_HARD_CAP_DEFAULT } = {}) {
-  return `At ~${kTokens(flagTokens)} (leadFlagTokens) VS compacts you in place where supported. If compaction fails or your provider cannot compact, keep working. For a self-handoff, run \`vs lead handoff --reason "<why>"\` if you are wedged or the owner asks for a handoff. VS auto-hands off at ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}.`;
+  return `VS compacts in place at ~${kTokens(flagTokens)} (leadFlagTokens). If unable, keep working. Wedged/owner asks? \`vs lead handoff --reason "<why>"\`. Auto-handoff ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}.`;
 }

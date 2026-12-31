@@ -1168,13 +1168,13 @@ test("idea-2880: lead notes render leadContextNote() from the thresholds (compac
   assert.equal(kTokens(150_000), "150k");
   assert.equal(kTokens(1500), "1.5k");
   const note = leadContextNote();
-  assert.match(note, /~150k \(leadFlagTokens\) VS compacts you in place/);
+  assert.match(note, /VS compacts in place at ~150k \(leadFlagTokens\)/);
   assert.doesNotMatch(note, /when VS asks/i);
-  assert.match(note, /keep working/);
-  assert.match(note, /run `vs lead handoff --reason "<why>"` if you are wedged or the owner asks for a handoff/);
-  assert.match(note, /250k, hard cap 300k\.$/);
+  assert.match(note, /If unable, keep working/);
+  assert.match(note, /Wedged\/owner asks\? `vs lead handoff --reason "<why>"`/);
+  assert.match(note, /Auto-handoff 250k, hard cap 300k\.$/);
   assert.doesNotMatch(note, /stop dispatching and write a handoff/, "no self-handoff at the flag");
-  assert.match(leadContextNote({ flagTokens: 175_000, autoHandoffTokens: 260_000 }), /~175k.*at 260k, hard cap 300k/, "custom thresholds render");
+  assert.match(leadContextNote({ flagTokens: 175_000, autoHandoffTokens: 260_000 }), /~175k.*Auto-handoff 260k, hard cap 300k/, "custom thresholds render");
   const leads = PACK.filter((p) => p.role === "lead");
   assert.ok(leads.length > 0);
   for (const p of leads) {
