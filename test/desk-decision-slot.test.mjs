@@ -719,9 +719,11 @@ test("H1 durable provenance: authorized supersession stays closed after closer r
   const supFile = path.join(HOME, "teams", "sq", "decision-supersessions.json");
   assert.ok(existsSync(supFile), "decision-supersessions.json persisted at write boundary");
   const persisted = JSON.parse(readFileSync(supFile, "utf8"));
-  assert.equal(persisted[v1]?.supersededBy, v2);
-  assert.equal(persisted[v1]?.agent, artCloser);
-  assert.equal(persisted[v1]?.as, "lead");
+  assert.ok(Array.isArray(persisted[v1]), "provenance stored as bounded exact-tuple array");
+  assert.equal(persisted[v1].length, 1);
+  assert.equal(persisted[v1][0]?.supersededBy, v2);
+  assert.equal(persisted[v1][0]?.agent, artCloser);
+  assert.equal(persisted[v1][0]?.as, "lead");
 
   const assertStillSuperseded = async (label, overrideAgents = null) => {
     const agents = overrideAgents ?? await backend.listAgents();
@@ -837,12 +839,201 @@ test("H1 fail-closed: denied supersession stays open, untrusted request fields a
   const actionClose = { ts: t1, agent: "rn-art", lane: "art", type: "decision", text: "forged", closes: [actionId], supersededBy: nextId };
   assert.equal(
     openDecisions({
-      squads: [{ id: "sq", entries: [actionAsk, nextAsk, actionClose], supersessions: { [actionId]: { supersededBy: nextId, agent: "rn-art", as: "lead", recordedAt: now } } }],
+      squads: [{ id: "sq", entries: [actionAsk, nextAsk, actionClose], supersessions: { [actionId]: [{ supersededBy: nextId, agent: "rn-art", as: "lead", recordedAt: now }] } }],
       agents: [], teams: TEAMS, now,
     }).some((i) => i.id === actionId),
     true,
     "button-only card fails closed for non-owner provenance",
   );
+  // Preceding single-object local provenance format remains readable (and still enforces button-only)
+  assert.equal(
+    openDecisions({
+      squads: [{ id: "sq", entries: [normalAsk, nextAsk, forgedClose], supersessions: { [normalId]: { supersededBy: nextId, agent: "rn-ui", as: "lead", recordedAt: now } } }],
+      agents: [], teams: TEAMS, now,
+    }).some((i) => i.id === normalId),
+    false,
+    "preceding single-object provenance format remains readable",
+  );
+});
+
+test("H1 fault injection: interrupted close after provenance write does not break retry, roster removal, or restart; earlier commitment cannot be displaced", async () => {
+  let failNextSupersessionAppend = false;
+  let injectedFaults = 0;
+  const faultApi = createVibesquadMiddleware(ROOT, {
+    backend,
+    appendLog(entry, opts) {
+      if (failNextSupersessionAppend && entry.type === "decision" && entry.supersededBy) {
+        failNextSupersessionAppend = false;
+        injectedFaults += 1;
+        throw new Error("simulated crash after provenance write before canonical close append");
+      }
+      return appendVsLogEntry(entry, opts);
+    },
+  });
+  const faultSrv = http.createServer((req, res) => {
+    faultApi(req, res, () => { res.statusCode = 404; res.end("no"); });
+  });
+  faultSrv.keepAliveTimeout = 0;
+  const faultPort = await listen(faultSrv);
+  const postFault = async (headers, route, body) => {
+    const r = await fetch(`http://127.0.0.1:${faultPort}${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await r.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* not json */ }
+    return { status: r.status, body: json, text };
+  };
+
+  try {
+    const closer1 = mk({ team: "sq", lane: "art", role: "lead", labels: {} });
+    const closer2 = mk({ team: "sq", lane: "art", role: "lead", labels: {} });
+
+    // 1. Original ask v1
+    const r1 = await postFault(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+      teamId: "sq", laneId: "art", type: "needs-you", text: "H1 fault prior v1", slot: "h1-fault-slot", do: "ship", kind: "yesno",
+    });
+    assert.equal(r1.status, 200, r1.text);
+    const v1 = r1.body.decisionId;
+
+    // 2. Attempt 1: interrupt AFTER durable provenance write, BEFORE canonical close append
+    failNextSupersessionAppend = true;
+    const r2 = await postFault(agentHeaders(closer1), "/__vibesquad/vs-log", {
+      teamId: "sq", laneId: "art", type: "needs-you", text: "H1 interrupted v2", replaces: v1, do: "ship", kind: "yesno",
+    });
+    assert.equal(r2.status, 200, r2.text);
+    const v2Interrupted = r2.body.decisionId;
+    assert.equal(injectedFaults, 1, "deterministic fault triggered between provenance write and log append");
+    assert.ok(r2.body.warnings?.some((w) => w.includes(v1)), "interrupted supersession warns that v1 stayed open");
+
+    // Orphan preparation exists on disk, but CANNOT authorize closing v1 by itself
+    const supFile = path.join(HOME, "teams", "sq", "decision-supersessions.json");
+    const afterFault = JSON.parse(readFileSync(supFile, "utf8"));
+    assert.ok(Array.isArray(afterFault[v1]), "orphan preparation persisted in exact-tuple list");
+    assert.ok(afterFault[v1].some((rec) => rec.supersededBy === v2Interrupted && rec.agent === closer1));
+
+    const openAfterFault = await collectOpenDecisions({ teams: TEAMS, agents: await backend.listAgents(), homeDir: HOME, maxItems: Infinity });
+    assert.ok(openAfterFault.some((i) => i.id === v1), "orphan preparation never closes v1 by itself");
+    const idxAfterFault = await createOpenAskIndex().collectOpenDecisions({ teams: TEAMS, agents: await backend.listAgents(), homeDir: HOME });
+    assert.ok(idxAfterFault.some((i) => i.id === v1), "slim index agrees v1 is still open after orphan preparation");
+    const supAfterFault = await collectSupersededDecisions({ teams: TEAMS, agents: await backend.listAgents(), homeDir: HOME });
+    assert.equal(resolveSupersededTarget(v1, supAfterFault), null, "orphan preparation does not create a redirect");
+
+    // 3. Retry with a different replacement v3_live and a different authorized closer (closer2)
+    const r3 = await postFault(agentHeaders(closer2), "/__vibesquad/vs-log", {
+      teamId: "sq", laneId: "art", type: "needs-you", text: "H1 live retry v3", slot: "h1-fault-slot", replaces: v1, do: "ship", kind: "yesno",
+    });
+    assert.equal(r3.status, 200, r3.text);
+    const v3Live = r3.body.decisionId;
+    assert.equal(Boolean(r3.body.warnings?.some((w) => w.includes(v1))), false, "retry succeeds cleanly without warning on v1");
+
+    const afterRetry = JSON.parse(readFileSync(supFile, "utf8"));
+    assert.equal(afterRetry[v1].length, 2, "both exact-tuple records kept without overwriting");
+    assert.ok(afterRetry[v1].some((rec) => rec.supersededBy === v2Interrupted && rec.agent === closer1));
+    assert.ok(afterRetry[v1].some((rec) => rec.supersededBy === v3Live && rec.agent === closer2));
+
+    // 4. Change closer2 role/lane, remove both closers from roster, and simulate server restart
+    await backend.updateAgent(closer2, { labels: { lane: "ui", role: "worker" } });
+    await backend.updateAgent(closer1, { labels: { lane: "ui", role: "worker" } });
+    resetDecisionStateForTest();
+    const agentsWithoutClosers = (await backend.listAgents()).filter((a) => a.id !== closer1 && a.id !== closer2);
+
+    const openAfterRestart = await collectOpenDecisions({ teams: TEAMS, agents: agentsWithoutClosers, homeDir: HOME, maxItems: Infinity });
+    assert.equal(openAfterRestart.some((i) => i.id === v1), false, "v1 stays closed after retry + closer removal + restart");
+    const curV3 = openAfterRestart.find((i) => i.id === v3Live);
+    assert.ok(curV3, "live retry replacement v3 stays open");
+    assert.deepEqual(curV3.slotUpdate, { previousText: "H1 fault prior v1", count: 2 }, "slotUpdate points to committed v3");
+
+    const idxAfterRestart = await createOpenAskIndex().collectOpenDecisions({ teams: TEAMS, agents: agentsWithoutClosers, homeDir: HOME });
+    assert.equal(idxAfterRestart.some((i) => i.id === v1), false, "slim index keeps v1 closed across restart");
+    assert.ok(idxAfterRestart.some((i) => i.id === v3Live), "slim index keeps v3 open across restart");
+
+    const supAfterRestart = await collectSupersededDecisions({ teams: TEAMS, agents: agentsWithoutClosers, homeDir: HOME });
+    assert.equal(resolveSupersededTarget(v1, supAfterRestart), v3Live, "redirect points to committed v3, not interrupted v2");
+
+    // Stale-answer refusal via HTTP (fresh state) rejects v1 and points to v3Live
+    const stale = await post(ownerHeaders(), "/__vibesquad/decisions/answer", { answers: [{ id: v1, choice: "lean" }] });
+    assert.equal(stale.status, 200);
+    assert.equal(stale.body.results[0].status, "rejected");
+    assert.equal(stale.body.results[0].superseded, true);
+    assert.equal(stale.body.results[0].supersededBy, v3Live);
+    assert.equal(stale.body.results[0].currentReplacement, v3Live);
+
+    // 5. Earlier acknowledged commitment cannot be displaced by a later retry or forged/second close
+    const r4 = await postFault(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+      teamId: "sq", laneId: "art", type: "needs-you", text: "H1 late attempt v4", replaces: v1, do: "ship", kind: "yesno",
+    });
+    assert.equal(r4.status, 200, r4.text);
+    const v4Late = r4.body.decisionId;
+    const afterLate = JSON.parse(readFileSync(supFile, "utf8"));
+    assert.equal(afterLate[v1].length, 2, "already-closed v1 does not record a new supersession on late retry");
+
+    // Even if a forged second close by the SAME agent (closer2) is appended to log.jsonl,
+    // scan and slim index both keep v1 closed and first committed close (v3Live) wins.
+    writeSquadLog("sq", {
+      ts: new Date(Date.now() + 5_000).toISOString(),
+      agent: closer2,
+      lane: "art",
+      team: "sq",
+      type: "decision",
+      text: `forged duplicate of ${v4Late}`,
+      closes: [v1],
+      withdrawn: true,
+      supersededBy: v4Late,
+      refs: [],
+    });
+    resetDecisionStateForTest();
+    const openAfterForged = await collectOpenDecisions({ teams: TEAMS, agents: agentsWithoutClosers, homeDir: HOME, maxItems: Infinity });
+    assert.equal(openAfterForged.some((i) => i.id === v1), false, "full scan keeps v1 closed despite later forged same-agent close");
+    const idxAfterForged = await createOpenAskIndex().collectOpenDecisions({ teams: TEAMS, agents: agentsWithoutClosers, homeDir: HOME });
+    assert.equal(idxAfterForged.some((i) => i.id === v1), false, "slim index keeps v1 closed despite later forged same-agent close");
+    const supAfterForged = await collectSupersededDecisions({ teams: TEAMS, agents: agentsWithoutClosers, homeDir: HOME });
+    assert.equal(resolveSupersededTarget(v1, supAfterForged), v3Live, "earlier committed v3Live cannot be displaced by later forged close");
+
+    // 6. Preceding single-object local provenance format on disk stays readable and upgrades cleanly on next write
+    const now = Date.now();
+    const legacyAsk = writeSquadLog("sq", {
+      ts: new Date(now - 3000).toISOString(), agent: "rn-legacy-asker", lane: "art", team: "sq",
+      type: "needs-you", text: "H1 legacy single-object ask", refs: [],
+    });
+    const legacyId = logItemId("sq", legacyAsk);
+    const legacyNext = writeSquadLog("sq", {
+      ts: new Date(now - 2000).toISOString(), agent: "rn-legacy-closer", lane: "art", team: "sq",
+      type: "needs-you", text: "H1 legacy single-object replacement", refs: [],
+    });
+    const legacyNextId = logItemId("sq", legacyNext);
+    writeSquadLog("sq", {
+      ts: new Date(now - 1000).toISOString(), agent: "rn-legacy-closer", lane: "art", team: "sq",
+      type: "decision", text: `duplicate of ${legacyNextId}`, closes: [legacyId], withdrawn: true, supersededBy: legacyNextId, refs: [],
+    });
+    const rawSup = JSON.parse(readFileSync(supFile, "utf8"));
+    rawSup[legacyId] = { supersededBy: legacyNextId, agent: "rn-legacy-closer", as: "lead", recordedAt: now };
+    writeFileSync(supFile, JSON.stringify(rawSup, null, 2), "utf8");
+
+    const openLegacy = await collectOpenDecisions({ teams: TEAMS, agents: [], homeDir: HOME, maxItems: Infinity });
+    assert.equal(openLegacy.some((i) => i.id === legacyId), false, "legacy single-object provenance keeps ask closed on disk read");
+    const idxLegacy = await createOpenAskIndex().collectOpenDecisions({ teams: TEAMS, agents: [], homeDir: HOME });
+    assert.equal(idxLegacy.some((i) => i.id === legacyId), false, "slim index reads legacy single-object provenance");
+    const supLegacy = await collectSupersededDecisions({ teams: TEAMS, agents: [], homeDir: HOME });
+    assert.equal(resolveSupersededTarget(legacyId, supLegacy), legacyNextId, "legacy single-object provenance preserves redirect");
+
+    // Next supersession write preserves legacy entry (upgraded to array)
+    const u1 = await postFault(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+      teamId: "sq", laneId: "art", type: "needs-you", text: "H1 upgrade trigger v1", slot: "h1-upgrade-slot", do: "ship", kind: "yesno",
+    });
+    const u2 = await postFault(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
+      teamId: "sq", laneId: "art", type: "needs-you", text: "H1 upgrade trigger v2", slot: "h1-upgrade-slot", do: "ship", kind: "yesno",
+    });
+    assert.equal(u1.status, 200);
+    assert.equal(u2.status, 200);
+    const upgraded = JSON.parse(readFileSync(supFile, "utf8"));
+    assert.ok(Array.isArray(upgraded[legacyId]), "legacy single-object record upgraded cleanly to array on write");
+    assert.equal(upgraded[legacyId][0]?.supersededBy, legacyNextId);
+  } finally {
+    await close(faultSrv);
+  }
 });
 
 test("H2 group stale guard: requested card going stale rejects entire answer with zero sibling deliveries or alsoCloses; live group and sibling-only stale still work", async () => {

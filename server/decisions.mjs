@@ -189,17 +189,35 @@ function typedMetaOf(e) {
 
 const VALID_CLOSE_AUTHORITIES = new Set(["asker", "lead", "buddy", "overlord", "owner"]);
 const DECISION_SUPERSESSIONS_FILE = "decision-supersessions.json";
+const MAX_SUPERSESSION_RECORDS_PER_ID = 32;
+
+function isValidSupersessionRecord(id, rec) {
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) return false;
+  if (typeof rec.supersededBy !== "string" || !/^ny-[0-9a-f]{20}$/.test(rec.supersededBy) || rec.supersededBy === id) return false;
+  if (typeof rec.agent !== "string" || !rec.agent) return false;
+  if (!VALID_CLOSE_AUTHORITIES.has(rec.as)) return false;
+  if (!Number.isFinite(rec.recordedAt)) return false;
+  return true;
+}
+
+function supersessionRecordsOf(supersessions, id) {
+  if (!supersessions || typeof supersessions !== "object" || Array.isArray(supersessions) || !id) return [];
+  const val = supersessions[id];
+  if (!val || typeof val !== "object") return [];
+  return Array.isArray(val) ? val : [val];
+}
 
 function hasTrustedSupersession(close, item, supersessions) {
-  if (!supersessions || typeof supersessions !== "object" || Array.isArray(supersessions)) return false;
-  if (!close?.supersededBy || !/^ny-[0-9a-f]{20}$/.test(close.supersededBy) || !item?.id) return false;
-  const rec = supersessions[item.id];
-  if (!rec || typeof rec !== "object" || Array.isArray(rec)) return false;
-  if (rec.supersededBy !== close.supersededBy) return false;
-  if (rec.agent !== close.agent) return false;
-  if (!VALID_CLOSE_AUTHORITIES.has(rec.as)) return false;
-  if (isButtonOnlyDecision(item) && rec.as !== "owner") return false;
-  return true;
+  if (!close?.supersededBy || !/^ny-[0-9a-f]{20}$/.test(close.supersededBy) || !item?.id || close.supersededBy === item.id) return false;
+  const list = supersessionRecordsOf(supersessions, item.id);
+  if (!list.length) return false;
+  return list.some((rec) =>
+    rec && typeof rec === "object" && !Array.isArray(rec) &&
+    rec.supersededBy === close.supersededBy &&
+    rec.agent === close.agent &&
+    VALID_CLOSE_AUTHORITIES.has(rec.as) &&
+    (!isButtonOnlyDecision(item) || rec.as === "owner")
+  );
 }
 
 function isAuthorizedClose(close, item, ctx) {
@@ -434,12 +452,16 @@ function checkedOwners(owners) {
 function checkedSupersessions(records) {
   const invalid = () => { throw new Error(`Invalid ${DECISION_SUPERSESSIONS_FILE}`); };
   if (!records || typeof records !== "object" || Array.isArray(records)) invalid();
-  for (const [id, rec] of Object.entries(records)) {
-    if (!DECISION_ID_RE.test(id) || !rec || typeof rec !== "object" || Array.isArray(rec)) invalid();
-    if (typeof rec.supersededBy !== "string" || !/^ny-[0-9a-f]{20}$/.test(rec.supersededBy) || rec.supersededBy === id) invalid();
-    if (typeof rec.agent !== "string" || !rec.agent) invalid();
-    if (!VALID_CLOSE_AUTHORITIES.has(rec.as)) invalid();
-    if (!Number.isFinite(rec.recordedAt)) invalid();
+  for (const [id, val] of Object.entries(records)) {
+    if (!DECISION_ID_RE.test(id) || !val || typeof val !== "object") invalid();
+    if (Array.isArray(val)) {
+      if (val.length === 0 || val.length > MAX_SUPERSESSION_RECORDS_PER_ID) invalid();
+      for (const rec of val) {
+        if (!isValidSupersessionRecord(id, rec)) invalid();
+      }
+    } else if (!isValidSupersessionRecord(id, val)) {
+      invalid();
+    }
   }
   return records;
 }
@@ -459,7 +481,8 @@ async function readSquadSupersessions(dir, { strict = false, id = "" } = {}) {
 /**
  * Durable server-owned provenance for authorized deterministic supersessions (H1).
  * Written only at the server-approved supersession write boundary after resolveLogClose succeeds,
- * so a closer who later changes lanes/roles or leaves the roster does not reopen the superseded ask.
+ * storing bounded exact-tuple records per closedId so an interrupted preparation never blocks a
+ * later committed retry or overwrites/evicts evidence for an already committed withdrawal.
  */
 export async function recordDecisionSupersession({ teamId, homeDir = vsHome(), closedId, supersededBy, agent, as, now = Date.now() }) {
   if (!SQUAD_ID.test(String(teamId ?? ""))) throw new Error("Invalid Squad id for decision supersession");
@@ -471,12 +494,19 @@ export async function recordDecisionSupersession({ teamId, homeDir = vsHome(), c
   if (!VALID_CLOSE_AUTHORITIES.has(as)) throw new Error("Invalid close authority for decision supersession");
   await updateJsonFile(join(homeDir, "teams", teamId, DECISION_SUPERSESSIONS_FILE), (records) => {
     checkedSupersessions(records);
-    for (const [id, rec] of Object.entries(records)) {
-      if (rec.recordedAt < now - DECISIONS_LOOKBACK_MS) delete records[id];
+    const cutoff = now - DECISIONS_LOOKBACK_MS;
+    for (const [id, val] of Object.entries(records)) {
+      const list = (Array.isArray(val) ? val : [val]).filter((rec) => rec.recordedAt >= cutoff);
+      if (list.length === 0) delete records[id];
+      else records[id] = list;
     }
-    if (!records[closedId]) {
-      records[closedId] = { supersededBy, agent, as, recordedAt: now };
+    const existing = Array.isArray(records[closedId]) ? records[closedId] : [];
+    const already = existing.some((rec) => rec.supersededBy === supersededBy && rec.agent === agent && rec.as === as);
+    if (already) return;
+    if (existing.length >= MAX_SUPERSESSION_RECORDS_PER_ID) {
+      throw new Error(`Too many supersession provenance records for ${closedId}`);
     }
+    records[closedId] = [...existing, { supersededBy, agent, as, recordedAt: now }];
   });
 }
 
@@ -590,15 +620,13 @@ function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }, 
     ownerLaneTs.set(lk, Math.max(ownerLaneTs.get(lk) ?? -Infinity, v.tsMs));
   }
   const closersById = new Map();
-  if (closeCtx) {
-    for (const c of state.closes.values()) {
-      let list = closersById.get(c.closeId);
-      if (!list) {
-        list = [];
-        closersById.set(c.closeId, list);
-      }
-      list.push(c);
+  for (const c of state.closes.values()) {
+    let list = closersById.get(c.closeId);
+    if (!list) {
+      list = [];
+      closersById.set(c.closeId, list);
     }
+    list.push(c);
   }
   const restartDoneTs = state.restartDone && isSuccessfulRestartDoneEntry({ type: "metric", agent: state.restartDone.agent, text: state.restartDone.text }, ownerCtx)
     ? state.restartDone.tsMs
@@ -606,17 +634,16 @@ function compactOpenAskState(state, ownerCtx, { maxStateBytes, maxRefEntries }, 
   for (const [id, item] of state.needsYou) {
     const lk = item.entry.lane.toLowerCase();
     let agentClosed = false;
-    if (closeCtx) {
-      const list = closersById.get(id);
-      if (list) {
+    const list = closersById.get(id);
+    if (list) {
+      if (closeCtx) {
         const owner = closeCtx.owners?.[id];
         const askerId = owner?.askerId && sameText(owner.lane, item.entry.lane) ? owner.askerId : item.entry.agent;
         const closeItem = { ...item.entry, id, squad: closeCtx.squad, ts: item.tsMs, askerId };
         agentClosed = list.some((c) => isAuthorizedClose({ agent: c.agent, ts: c.tsMs, supersededBy: c.supersededBy }, closeItem, closeCtx));
+      } else {
+        agentClosed = !isButtonOnlyDecision(item.entry) && list.some((c) => c.agent === item.entry.agent && !(c.tsMs < item.tsMs));
       }
-    } else {
-      const sc = state.closes.get(`${item.entry.agent}\u0000${id}`);
-      agentClosed = Boolean(sc && !(sc.tsMs < item.tsMs) && !isButtonOnlyDecision(item.entry));
     }
     const closed =
       ownerClosedIds.has(id) ||
@@ -704,7 +731,7 @@ function ingestOpenAskLine(squadId, state, line, ownerCtx = null) {
     const agent = String(e.agent ?? "");
     const supBy = supersededTargetOf(e);
     for (const closeId of cids) {
-      const k = `${agent}\u0000${closeId}`;
+      const k = `${agent}\u0000${closeId}\u0000${supBy}`;
       const prev = state.closes.get(k);
       if (!prev || tsMs > prev.tsMs) state.closes.set(k, { agent, closeId, ts: e.ts, tsMs, ...(supBy ? { supersededBy: supBy } : {}) });
     }

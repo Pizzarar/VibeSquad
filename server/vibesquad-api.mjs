@@ -1883,7 +1883,7 @@ async function queueLogSupersession(input) {
   }
 }
 
-async function supersedeLogAsks({ entry, decisionId, replaces, caller, owner, teamId, homeDir, backend, teams }) {
+async function supersedeLogAsks({ entry, decisionId, replaces, caller, owner, teamId, homeDir, backend, teams, appendLog = appendVsLogEntry }) {
   const slotPriors = new Map();
   const warnings = [];
   let slotUpdate;
@@ -1920,7 +1920,7 @@ async function supersedeLogAsks({ entry, decisionId, replaces, caller, owner, te
           agent: entry.agent,
           as: close.as,
         });
-        appendVsLogEntry({
+        appendLog({
           teamId, laneId: entry.lane, agent: entry.agent, type: "decision", text: `duplicate of ${decisionId}`,
           supersededBy: decisionId,
           ...logCloseFields(close, decisionId),
@@ -2006,9 +2006,10 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       // in-flight Desk answer. Taken after the last await before the append, so append runs with no interleaving.
       const releaseClose = close?.closed ? claimDecision(close.id) : () => {};
       if (!releaseClose) return sendJson(res, 409, { ok: false, error: `the owner is answering ${close.id} on the Decision Desk right now; nothing was logged, retry in a moment` });
+      const appendLog = opts.appendLog ?? appendVsLogEntry;
       let resEntry;
       try {
-        resEntry = appendVsLogEntry({
+        resEntry = appendLog({
           teamId,
           laneId,
           agent: who.agent,
@@ -2036,7 +2037,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       // G2: a needs-you answer names its Decision Desk id (so the asker can close it); a close says what it did.
       const decisionId = resEntry.entry?.type === "needs-you" ? logItemId(teamId, resEntry.entry) : undefined;
       const { warnings, slotUpdate } = supersedes && decisionId
-        ? await queueLogSupersession({ entry: resEntry.entry, decisionId, replaces, caller, owner: isVerifiedOwner, teamId, homeDir: opts.homeDir, backend: opts.backend ?? sharedRunnerBackend(), teams })
+        ? await queueLogSupersession({ entry: resEntry.entry, decisionId, replaces, caller, owner: isVerifiedOwner, teamId, homeDir: opts.homeDir, backend: opts.backend ?? sharedRunnerBackend(), teams, appendLog })
         : {};
       const entry = slotUpdate ? { ...resEntry.entry, slotUpdate } : resEntry.entry;
       return sendJson(res, 200, { ok: true, entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
