@@ -492,6 +492,42 @@ function finalizerFailure(reply) {
   if (reply.status === "error") return `${name} failed to answer.`;
   return `${name} answered without a Slate.`;
 }
+const IN_FLIGHT_ASK_RE = /Asking .+ to finalize(?: again)?\.$/i;
+const IN_FLIGHT_RETRY_RE = /Started one retry of this seat\.$/i;
+function clearInFlightFinalizerNotice(room, round, stoppedVerb = "stopped") {
+  const lineup = Array.isArray(room?.lineup) ? room.lineup : [];
+  const finIdx = lineup.length
+    ? (Number.isInteger(room?.finalizer) && room.finalizer >= 0 && room.finalizer < lineup.length ? room.finalizer : lineup.length - 1)
+    : -1;
+  const notices = [round.finalizationNotice, round.finalizerNotice].filter(n => typeof n === "string" && n);
+  if (typeof round.finalizerNotice === "string") {
+    if (IN_FLIGHT_RETRY_RE.test(round.finalizerNotice)) {
+      round.finalizerNotice = round.finalizerNotice.replace(IN_FLIGHT_RETRY_RE, `The retry was ${stoppedVerb}.`);
+    } else if (IN_FLIGHT_ASK_RE.test(round.finalizerNotice)) {
+      delete round.finalizerNotice;
+    }
+  }
+  if (typeof round.finalizationNotice === "string" && (IN_FLIGHT_ASK_RE.test(round.finalizationNotice) || IN_FLIGHT_RETRY_RE.test(round.finalizationNotice))) {
+    delete round.finalizationNotice;
+  }
+  if (Array.isArray(round.replies) && finIdx >= 0) {
+    for (const r of round.replies) {
+      if (!r || r.seatIndex !== finIdx || typeof r.error !== "string") continue;
+      let next = r.error;
+      for (const n of notices) {
+        if (!IN_FLIGHT_ASK_RE.test(n) && !IN_FLIGHT_RETRY_RE.test(n)) continue;
+        if (next === n) next = "";
+        else if (next.endsWith(`. ${n}`)) next = next.slice(0, -(n.length + 2));
+        else if (next.endsWith(` ${n}`)) next = next.slice(0, -(n.length + 1));
+      }
+      next = next.replace(/(?:\.\s+|\s+)(?:The finalizer [^.]+?\.\s+)?Asking .+ to finalize(?: again)?\.$/i, "").trim();
+      if (next !== r.error) {
+        if (next) r.error = next;
+        else delete r.error;
+      }
+    }
+  }
+}
 const hasRunningRound = room => Array.isArray(room?.rounds) && room.rounds.some(r => r?.status === "running");
 /** Only on a running round: whether THIS process holds a live relay for it (false after a restart orphaned it). */
 const withRelay = room => running(room) ? { ...room, relayActive: controllers.has(room.rounds.at(-1).roundId) } : room;
@@ -805,6 +841,8 @@ export function createConferenceRoom(opts = {}) {
         upgradeLegacyChangesRevision(current);
         round.status = "stopped";
         delete round.serverPid;
+        delete round.finalizerRetry;
+        clearInFlightFinalizerNotice(current, round, "stopped");
         current.slateFlagged = !round.slateParseOk;
       }
       return current;
@@ -841,6 +879,8 @@ export function createConferenceRoom(opts = {}) {
         upgradeLegacyChangesRevision(room);
         round.status = "interrupted";
         delete round.serverPid;
+        delete round.finalizerRetry;
+        clearInFlightFinalizerNotice(room, round, "interrupted");
         round.interruptedLabel = INTERRUPTED_LABEL;
         changed = true;
         return room;
@@ -939,9 +979,12 @@ export function createConferenceRoom(opts = {}) {
             .filter(d => d.enabled && d.sentInRound === latest.roundId)
             .map(d => d.id);
         }
-        latest.replies = latest.replies.filter(r => r.seatIndex !== seatIndex);
+        // Preserve any contributing reply until a retry returns a Slate or replacement contribution.
+        latest.replies = latest.replies.filter(r => r.seatIndex !== seatIndex || isContributingReply(r));
         latest.status = "running";
+        latest.finalizerRetry = true;
         delete latest.finalizerNotice;
+        delete latest.finalizationNotice;
         latest.seatStartedAt = timestamp();
         latest.serverPid = process.pid;
         latest.slateParseOk = false;
@@ -993,6 +1036,7 @@ export function createConferenceRoom(opts = {}) {
           if (!controller.signal.aborted) {
             const { reply } = result;
             if (imageSkip) reply.images = { sent: 0, skipped: images.length, reason: imageSkip };
+            let publishedReply = reply;
             room = await write(rooms => {
               const current = roomById(rooms, id);
               const active = current.rounds.at(-1);
@@ -1001,8 +1045,12 @@ export function createConferenceRoom(opts = {}) {
               const ownerSavedDuringRetry = isLaterOwnerSlate(current, active)
                 || current.slate !== expectedSlate
                 || (current.slateEditedAt ?? null) !== expectedEditedAt;
+              const previousReply = active.replies.find(r => r.seatIndex === seatIndex)
+                ?? latestRound.replies.find(r => r.seatIndex === seatIndex);
+              const preserve = !result.slate && !isContributingReply(reply) && isContributingReply(previousReply);
+              publishedReply = preserve ? previousReply : reply;
               active.replies = active.replies.filter(r => r.seatIndex !== seatIndex);
-              active.replies.push(reply);
+              active.replies.push(publishedReply);
               active.replies.sort((a, b) => a.seatIndex - b.seatIndex);
               if (!ownerSavedDuringRetry) {
                 if (result.slate) current.slate = result.slate;
@@ -1018,6 +1066,7 @@ export function createConferenceRoom(opts = {}) {
               }
               active.completedAt = timestamp();
               delete active.serverPid;
+              delete active.finalizerRetry;
               const included = new Set(activeDocs.map(d => d.id));
               for (const doc of current.docs) {
                 if (included.has(doc.id)) doc.sentInRound ??= roundId;
@@ -1031,7 +1080,7 @@ export function createConferenceRoom(opts = {}) {
                   council.recordGuestUsage({ askId: `${roundId}-retry-${seatIndex}`, teamId: room.squad, laneId: room.squad, seat, usage: reply.usage, baseHome: opts.baseHome });
                 } catch (e) { console.warn("conference usage recording failed", e); }
               }
-              try { await opts.onUpdate?.({ type: "reply", roomId: id, roundId, reply }); }
+              try { await opts.onUpdate?.({ type: "reply", roomId: id, roundId, reply: publishedReply }); }
               catch (e) { console.warn("conference update failed", e); }
               if (shouldAutoGenerate && shouldGenerateChangesForRoom(id, room)) {
                 generateChanges(id).catch(e => console.warn("conference changes generation failed", e));
@@ -1098,6 +1147,7 @@ export function createConferenceRoom(opts = {}) {
             const active = current.rounds.at(-1);
             if (active.roundId !== roundId || !running(current)) return current;
             active.finalizerNotice = retryNotice;
+            active.finalizerRetry = true;
             active.seatStartedAt = timestamp();
             return current;
           });
@@ -1107,12 +1157,14 @@ export function createConferenceRoom(opts = {}) {
           result = await runAttempt();
           if (controller.signal.aborted) break;
         }
-        const reply = result.reply.status !== "ok" && firstReply?.status === "ok" ? firstReply : result.reply;
+        const preserveFirst = !result.slate && !isContributingReply(result.reply) && isContributingReply(firstReply);
+        const reply = preserveFirst ? firstReply : (result.reply.status !== "ok" && firstReply?.status === "ok" ? firstReply : result.reply);
         room = await write(rooms => {
           const current = roomById(rooms, id);
           const active = current.rounds.at(-1);
           if (active.roundId !== roundId || !running(current)) return current;
           upgradeLegacyChangesRevision(current);
+          delete active.finalizerRetry;
           active.replies.push(reply);
           if (isFinalizer) {
             if (result.slate) current.slate = result.slate;

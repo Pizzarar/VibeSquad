@@ -105,6 +105,8 @@ export type Round = {
   owner: string;
   status: "running" | "done" | "error" | "stopped" | "interrupted";
   finalizerNotice?: string;
+  finalizationNotice?: string;
+  finalizerRetry?: boolean;
   interruptedLabel?: string;
   replies: Reply[];
   images?: RoomImage[];

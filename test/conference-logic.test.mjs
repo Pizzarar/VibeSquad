@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { conferenceChatPointer, hasConferenceChatPointer, modelName, plainReplyError, plainRoomError, plainTimeoutText, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, visibleUnavailableSeats, readableMarkdown, roomTranscript, seatProblems, shouldShowConferenceComposer, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
+import { conferenceChatPointer, hasConferenceChatPointer, modelName, plainReplyError, plainRoomError, plainTimeoutText, replyPreview, withModelNames, plainSeatReason, unavailableGroups, unavailableLine, visibleUnavailableSeats, readableMarkdown, roomTranscript, roundFinalizerNotice, seatProblems, shouldShowConferenceComposer, slatePoints, topicTitle, transcriptFileName } from "../src/conferenceRoomLogic.ts";
 import { resolveConferenceSeats } from "../src/conferenceLaunch.ts";
 
 test("slatePoints reads only the Slate's own agree/disagree sections and never guesses", () => {
@@ -196,4 +196,68 @@ test("L5: hasConferenceChatPointer matches room pointer as a whole line, not a s
   assert.equal(hasConferenceChatPointer("room: abc extra\n", "abc"), false);
   assert.equal(hasConferenceChatPointer("room: abc", ""), false);
   assert.equal(hasConferenceChatPointer("", "abc"), false);
+});
+
+test("M3(a): roundFinalizerNotice surfaces finalizationNotice and finalizerNotice and hides stale in-flight notices", () => {
+  const asking = "The finalizer timed out. Asking Seat 2 to finalize.";
+  const retrying = "Finalizer (Seat 1) answered without a Slate. Started one retry of this seat.";
+  const failed = "The finalizer answered without a Slate. Asking Seat 2 failed.";
+  assert.equal(roundFinalizerNotice({ status: "running", finalizationNotice: asking }), asking);
+  assert.equal(roundFinalizerNotice({ status: "error", finalizationNotice: failed }), failed);
+  assert.equal(roundFinalizerNotice({ status: "running", finalizerNotice: retrying }), retrying);
+  assert.equal(roundFinalizerNotice({ status: "stopped", finalizationNotice: asking }), undefined);
+  assert.equal(roundFinalizerNotice({ status: "stopped", finalizerNotice: retrying }), undefined);
+  assert.equal(roundFinalizerNotice({ status: "interrupted", finalizationNotice: asking }), undefined);
+  assert.equal(roundFinalizerNotice({ status: "running", finalizationNotice: asking }, true), undefined);
+  assert.match(roomTranscript({
+    title: "T",
+    slate: "",
+    rounds: [
+      { owner: "Go", status: "error", replies: [], finalizationNotice: failed },
+      { owner: "Stop", status: "stopped", replies: [], finalizationNotice: asking },
+    ],
+  }), /Asking Seat 2 failed\./);
+  assert.doesNotMatch(roomTranscript({
+    title: "T",
+    slate: "",
+    rounds: [{ owner: "Stop", status: "stopped", replies: [], finalizationNotice: asking }],
+  }), /Asking Seat 2 to finalize/);
+});
+
+test("M3(b): plainTimeoutText strips trailing outcome clause, recovery notice, and punctuation", () => {
+  assert.equal(
+    plainTimeoutText({ error: "Ran out of time after 20 minutes, so no new outcome was written." }),
+    "Ran out of time after 20 minutes",
+  );
+  assert.equal(
+    plainTimeoutText({ error: "Ran out of time after 20 minutes, so no outcome was written." }),
+    "Ran out of time after 20 minutes",
+  );
+  assert.equal(
+    plainTimeoutText({ error: "Ran out of time after 20 minutes." }),
+    "Ran out of time after 20 minutes",
+  );
+  assert.equal(
+    plainTimeoutText({ error: "Ran out of time after 20 minutes. The finalizer timed out. Asking Seat 2 to finalize." }),
+    "Ran out of time after 20 minutes",
+  );
+});
+
+test("M3(c): plainReplyError does not collapse a non-quota error when a fallback notice mentions usage limit", () => {
+  assert.equal(
+    plainReplyError("socket closed. The fallback seat hit its usage limit."),
+    "socket closed",
+  );
+  assert.equal(
+    plainReplyError("guest CLI exited with code 1. The finalizer failed. Asking Seat 2 to finalize. Seat 2 hit its usage limit."),
+    "guest CLI exited with code 1",
+  );
+  assert.equal(
+    plainReplyError("provider crashed\nFallback hit its usage limit."),
+    "provider crashed",
+  );
+  assert.equal(
+    plainReplyError("error: Individual quota reached. Please upgrade your subscription.\nAGY_ERROR"),
+    "usage limit reached",
+  );
 });
