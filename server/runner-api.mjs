@@ -3,7 +3,8 @@
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
 import { callerOf } from "./auth.mjs";
-import { assertTeamCanStart } from "./teams-file.mjs";
+import { assertTeamCanStart, resolveTeamsRegistry } from "./teams-file.mjs";
+import { readJsonFileWithBom } from "./user-settings.mjs";
 import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
 import { appendTesterThreadLine, onTesterThreadLine, testerThreadLines } from "./tester-thread.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -519,7 +520,16 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           if (typeof teamsRegistryReader === "function") {
             registered = await teamsRegistryReader(rootDir);
           } else if (typeof rootDir === "string" && rootDir) {
-            registered = loadTeamsRegistry(rootDir, { rewriteBom: false });
+            const resolved = resolveTeamsRegistry(rootDir);
+            if (resolved && !resolved.example && typeof resolved.file === "string" && resolved.file) {
+              const res = readJsonFileWithBom(resolved.file, {
+                label: "teams.json",
+                fallback: null,
+                recordWarning: true,
+                rewriteBom: false,
+              });
+              registered = res.ok && Array.isArray(res.data?.teams) ? res.data.teams : [];
+            }
           }
           if (Array.isArray(registered)) validTeams = registered;
         } catch {

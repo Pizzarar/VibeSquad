@@ -1681,3 +1681,222 @@ test("L3: structured privacy assertion allows PID digits inside timestamps/opaqu
   const leakedStringDto = { ...cleanDto, items: [{ ...cleanDto.items[0], reason: `holder ${pid}` }] };
   assert.throws(() => assertNoSensitiveFields(leakedStringDto, { forbiddenPids: [pid] }));
 });
+
+test("M2 (rn-90ddb1f37d00): simulated Windows replacement changing only omitted identity under same PID/time/metadata never reuses pre-replacement cached probe", async () => {
+  const dir = "C:\\Users\\owner\\.cache\\vibesquad-test-lock-m2-identity";
+  const lockPath = `${dir}\\vibesquad-npm-test.lock`;
+  const pid = 67001;
+  const progPath = `${dir}\\vibesquad-npm-test-progress-${pid}.jsonl`;
+  const { fakeFs, setFile } = createSimulatedWin32Fs(dir);
+
+  const tA = 1_767_400_000_000;
+  let clock = tA + 2_000;
+  const sameStat = { dev: 1, ino: 0, birthtimeMs: tA, mtimeMs: tA };
+
+  setFile(
+    progPath,
+    JSON.stringify({ t: tA + 500, file: "C:\\repo\\test\\identity.test.mjs" }) + "\n",
+    { dev: 1, ino: 0, birthtimeMs: tA, mtimeMs: tA + 500 },
+  );
+
+  // 1. Only agentId changes ("agent-a1" -> "agent-a2") with identical PID, startedAt, dev, ino, birthtimeMs, mtimeMs, and byte size.
+  const lockA1 = JSON.stringify({ pid, startedAt: tA, agentId: "agent-a1", full: true }) + "\n";
+  const lockA2 = JSON.stringify({ pid, startedAt: tA, agentId: "agent-a2", full: true }) + "\n";
+  assert.equal(Buffer.byteLength(lockA1), Buffer.byteLength(lockA2), "fixture must keep identical byte size");
+
+  setFile(lockPath, lockA1, sameStat);
+  let probeCalls = 0;
+  const reader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      probeCalls++;
+      if (probeCalls === 1) {
+        // Replace lock mid-probe changing ONLY agentId under identical PID/time/metadata/size.
+        setFile(lockPath, lockA2, sameStat);
+        return { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 };
+      }
+      return { name: "node.exe", createdMs: tA - 500 };
+    },
+  });
+
+  const afterAgentSwap = await reader.readAsync();
+  assert.equal(probeCalls, 2, "new agentId identity must re-probe instead of reusing pre-replacement cached probe");
+  assert.equal(afterAgentSwap.available, true);
+  assert.equal(afterAgentSwap.items.length, 1);
+  assert.equal(afterAgentSwap.items[0].agentId, "agent-a2");
+  assert.equal(afterAgentSwap.items[0].phase, "running");
+  assert.equal(afterAgentSwap.items[0].filesSeen, 1);
+
+  // 2. Only rawAgentId changes (" agent-x1 " -> " agent-x2 ", both normalize agentId to null) under identical PID/time/metadata/size.
+  const lockRaw1 = JSON.stringify({ pid, startedAt: tA, agentId: " agent-x1 ", full: true }) + "\n";
+  const lockRaw2 = JSON.stringify({ pid, startedAt: tA, agentId: " agent-x2 ", full: true }) + "\n";
+  assert.equal(Buffer.byteLength(lockRaw1), Buffer.byteLength(lockRaw2));
+
+  let rawProbeCalls = 0;
+  const rawReader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      rawProbeCalls++;
+      if (rawProbeCalls === 1) {
+        return { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 };
+      }
+      return { name: "node.exe", createdMs: tA - 500 };
+    },
+  });
+
+  setFile(lockPath, lockRaw1, sameStat);
+  const rawSnap1 = await rawReader.readAsync();
+  assert.equal(rawProbeCalls, 1);
+  assert.equal(rawSnap1.items[0].phase, "stale");
+  assert.equal(rawSnap1.items[0].reason, "pid-reused");
+
+  setFile(lockPath, lockRaw2, sameStat);
+  const rawSnap2 = await rawReader.readAsync();
+  assert.equal(rawProbeCalls, 2, "distinct rawAgentId must not reuse cached probe from prior rawAgentId");
+  assert.equal(rawSnap2.items[0].phase, "running");
+  assert.equal(rawSnap2.items[0].agentId, null);
+
+  // 3. Only `full` changes (true -> false, same byte size via JSON whitespace) under identical PID/time/metadata.
+  const lockFullTrue = `{"pid":${pid},"startedAt":${tA},"agentId":"agent-f1","full":true }\n`;
+  const lockFullFalse = `{"pid":${pid},"startedAt":${tA},"agentId":"agent-f1","full":false}\n`;
+  assert.equal(Buffer.byteLength(lockFullTrue), Buffer.byteLength(lockFullFalse));
+
+  let fullProbeCalls = 0;
+  const fullReader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      fullProbeCalls++;
+      if (fullProbeCalls === 1) {
+        return { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 };
+      }
+      return { name: "node.exe", createdMs: tA - 500 };
+    },
+  });
+
+  setFile(lockPath, lockFullTrue, sameStat);
+  const fullSnap1 = await fullReader.readAsync();
+  assert.equal(fullProbeCalls, 1);
+  assert.equal(fullSnap1.items[0].phase, "stale");
+
+  setFile(lockPath, lockFullFalse, sameStat);
+  const fullSnap2 = await fullReader.readAsync();
+  assert.equal(fullProbeCalls, 2, "distinct full flag must not reuse cached probe");
+  assert.equal(fullSnap2.items[0].phase, "running");
+  assert.equal(fullSnap2.items[0].full, false);
+});
+
+test("M2 (rn-90ddb1f37d00): concurrent reads isolate identity-only replacements while preserving dedupe and maxInFlightProbes cap for equivalent inputs", async () => {
+  const dir = "C:\\Users\\owner\\.cache\\vibesquad-test-lock-m2-conc";
+  const lockPath = `${dir}\\vibesquad-npm-test.lock`;
+  const pid = 67002;
+  const progPath = `${dir}\\vibesquad-npm-test-progress-${pid}.jsonl`;
+  const { fakeFs, setFile } = createSimulatedWin32Fs(dir);
+
+  const tA = 1_767_500_000_000;
+  const clock = tA + 2_000;
+  const sameStat = { dev: 1, ino: 0, birthtimeMs: tA, mtimeMs: tA };
+
+  const lockC1 = JSON.stringify({ pid, startedAt: tA, agentId: "agent-c1", full: true }) + "\n";
+  const lockC2 = JSON.stringify({ pid, startedAt: tA, agentId: "agent-c2", full: true }) + "\n";
+  const lockC3 = JSON.stringify({ pid, startedAt: tA, agentId: "agent-c3", full: true }) + "\n";
+  assert.equal(Buffer.byteLength(lockC1), Buffer.byteLength(lockC2));
+  assert.equal(Buffer.byteLength(lockC2), Buffer.byteLength(lockC3));
+
+  setFile(
+    progPath,
+    JSON.stringify({ t: tA + 500, file: "C:\\repo\\test\\conc.test.mjs" }) + "\n",
+    { dev: 1, ino: 0, birthtimeMs: tA, mtimeMs: tA + 500 },
+  );
+
+  const gates = [];
+  let probeCalls = 0;
+  let active = 0;
+  let maxObservedActive = 0;
+
+  const reader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    maxInFlightProbes: 2,
+    inspectAsync: async () => {
+      const idx = ++probeCalls;
+      active++;
+      maxObservedActive = Math.max(maxObservedActive, active);
+      try {
+        let release;
+        const gate = new Promise((resolve) => {
+          release = resolve;
+        });
+        gates[idx] = { release };
+        await gate;
+        // Probe 1 (agent-c1) returns pid-reused (stale); Probe 2 (agent-c2) returns live.
+        if (idx === 1) {
+          return { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 };
+        }
+        return { name: "node.exe", createdMs: tA - 500 };
+      } finally {
+        active--;
+      }
+    },
+  });
+
+  // Two concurrent reads for identical lockC1 deduplicate into 1 in-flight probe.
+  setFile(lockPath, lockC1, sameStat);
+  const r1a = reader.readAsync();
+  const r1b = reader.readAsync();
+  assert.equal(probeCalls, 1, "equivalent concurrent inputs must deduplicate into 1 probe");
+
+  // Replace lock with lockC2 (only agentId differs under same PID/time/metadata/size).
+  // Two concurrent reads for lockC2 must NOT join probe 1, must start probe 2, and must deduplicate onto probe 2.
+  setFile(lockPath, lockC2, sameStat);
+  const r2a = reader.readAsync();
+  const r2b = reader.readAsync();
+  assert.equal(probeCalls, 2, "new lock identity must not reuse in-flight probe of replaced lock");
+  assert.equal(maxObservedActive, 2);
+
+  // Replace lock briefly with lockC3 while both probe slots (maxInFlightProbes = 2) are occupied:
+  // cap must hold, degrading safely to acquired without spawning a 3rd probe.
+  setFile(lockPath, lockC3, sameStat);
+  const r3Cap = await reader.readAsync();
+  assert.equal(probeCalls, 2, "maxInFlightProbes cap must prevent spawning a 3rd concurrent probe");
+  assert.equal(r3Cap.available, true);
+  assert.equal(r3Cap.items[0].agentId, "agent-c3");
+  assert.equal(r3Cap.items[0].phase, "acquired");
+
+  // Restore lockC2 on disk and release Probe 2 (live) then Probe 1 (pid-reused).
+  setFile(lockPath, lockC2, sameStat);
+  gates[2].release();
+  const [s2a, s2b] = await Promise.all([r2a, r2b]);
+  assert.equal(s2a.items[0].agentId, "agent-c2");
+  assert.equal(s2a.items[0].phase, "running");
+  assert.equal(s2b.items[0].agentId, "agent-c2");
+  assert.equal(s2b.items[0].phase, "running");
+
+  // Release Probe 1: r1a and r1b see lock replaced by lockC2, retry, hit lockC2's cached live probe (no 3rd probe!).
+  gates[1].release();
+  const [s1a, s1b] = await Promise.all([r1a, r1b]);
+  assert.equal(probeCalls, 2, "retried reads must reuse lockC2 cached probe without extra probe");
+  assert.equal(s1a.items[0].agentId, "agent-c2");
+  assert.equal(s1a.items[0].phase, "running");
+  assert.equal(s1b.items[0].agentId, "agent-c2");
+  assert.equal(s1b.items[0].phase, "running");
+  assert.equal(maxObservedActive, 2);
+});
