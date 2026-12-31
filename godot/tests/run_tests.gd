@@ -2040,16 +2040,30 @@ func _test_review() -> void:
 	check(dock.tabs.current_tab == 1 and review._list.item_count == 3 and review._index == 1, "review: Tab opens saved encounter")
 	check(dock._intent_toggle.is_visible_in_tree() and dock._bucket_toggle.is_visible_in_tree(), "review: report settings are available beside the Flag action")
 	var saved_vp: Vector2 = root.get_visible_rect().size
-	dock.layout(Vector2(320, 720))
-	await process_frame
-	dock.layout(Vector2(320, 720))
-	await process_frame
-	var narrow_vp := Rect2(Vector2.ZERO, Vector2(320, 720))
-	check(narrow_vp.encloses(dock.get_global_rect()) and narrow_vp.encloses(dock._intent_toggle.note.get_global_rect()) and narrow_vp.encloses(dock._intent_toggle.apply.get_global_rect()), "review: dock and Note/Apply fit inside 320px viewport")
-	dock.set_intent("note")
-	await process_frame
-	check(narrow_vp.encloses(dock._intent_toggle.note.get_global_rect()) and narrow_vp.encloses(dock._bucket_toggle.buttons["change"].get_global_rect()), "review: active Note and bucket fit inside 320px viewport")
-	dock.set_intent("apply")
+	var saved_scale: float = dock.ui_scale
+	for sc in [1.0, 2.0]:
+		dock.apply_scale(sc)
+		for vp_size in [Vector2(320, 720), Vector2(460, 720), Vector2(640, 720), Vector2(1280, 720)]:
+			dock.layout(vp_size)
+			await process_frame
+			dock.layout(vp_size)
+			await process_frame
+			var vp_rect := Rect2(Vector2.ZERO, vp_size)
+			check(vp_rect.encloses(dock.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.note.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.apply.get_global_rect()), "review: dock and Note/Apply fit inside %dx%d at %.0fx scale" % [int(vp_size.x), int(vp_size.y), sc])
+			dock.set_intent("note")
+			await process_frame
+			check(vp_rect.encloses(dock.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.note.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.apply.get_global_rect()), "review: active Note and Apply fit inside %dx%d at %.0fx scale" % [int(vp_size.x), int(vp_size.y), sc])
+			if sc == 1.0 and vp_size.x == 320.0:
+				check(vp_rect.encloses(dock._bucket_toggle.buttons["change"].get_global_rect()), "review: bucket fits inside 320px viewport at 1x scale")
+			if sc == 2.0 and vp_size.x == 320.0:
+				var bucket_btn: Button = dock._bucket_toggle.buttons["change"]
+				review._scroll.ensure_control_visible(bucket_btn)
+				await process_frame
+				check(review._scroll.get_global_rect().encloses(bucket_btn.get_global_rect()) and vp_rect.encloses(bucket_btn.get_global_rect()), "review: bucket is reachable by scrolling at 320px 2x scale")
+				check(vp_rect.encloses(dock._intent_toggle.note.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.apply.get_global_rect()), "review: Note/Apply stay pinned while body is scrolled at 320px 2x scale")
+				review._scroll.scroll_vertical = 0
+			dock.set_intent("apply")
+	dock.apply_scale(saved_scale)
 	dock.layout(saved_vp)
 	await process_frame
 	check(review._links.get_child_count() == 1 and review._links.get_child(0).text == "dial-room:coin-reward-step", "review: only library text shown")

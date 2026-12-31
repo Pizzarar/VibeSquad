@@ -152,7 +152,7 @@ func _init() -> void:
 	chat.add_child(_log)
 
 	_intent_toggle.selected.connect(set_intent)
-	review.report_settings.add_child(_intent_toggle)
+	review.intent_slot.add_child(_intent_toggle)
 	_update_intent_toggle()
 	_bucket_toggle.selected.connect(set_bucket)
 	review.report_settings.add_child(_bucket_toggle)
@@ -273,7 +273,7 @@ func _box(bg: Color, border: Color, bw: int) -> StyleBoxFlat:
 func layout(vp: Vector2) -> void:
 	var w := minf(BASE_WIDTH * ui_scale, maxf(vp.x, 0.0))
 	custom_minimum_size = Vector2(w, 0)
-	size = Vector2(w, vp.y)
+	size = Vector2(w, maxf(vp.y, 0.0))
 	position = Vector2(vp.x - w, 0)
 
 
