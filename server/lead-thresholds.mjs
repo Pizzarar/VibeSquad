@@ -16,10 +16,11 @@ export function kTokens(n) {
 
 /**
  * The lead's context rule, rendered from the thresholds (default: the code defaults above, which the registry matches).
- * Compact-first (idea-2880 / idea-3849 / Hub80): at the flag VS compacts the lead in place where supported with no life cap;
- * if compaction fails or the provider cannot compact, the lead keeps working (no 150k wrap-up nudge; healthy self-handoff refused
- * unless wedged with --reason). VS auto-hands off at autoHandoffTokens, hard cap hardCapTokens.
+ * Compact-first (idea-2880 / idea-3849 / idea-3939 / Hub80): at the flag VS compacts the lead in place where supported with no life cap;
+ * if compaction fails or the provider cannot compact, the lead keeps working. A lead can run `vs lead handoff --reason "<why>"`
+ * when wedged or when the owner asks; context size, tokens, stopping points, routine handoffs and compaction thresholds never qualify.
+ * VS auto-hands off at autoHandoffTokens, hard cap hardCapTokens.
  */
 export function leadContextNote({ flagTokens = LEAD_FLAG_DEFAULT, autoHandoffTokens = LEAD_AUTO_HANDOFF_DEFAULT, hardCapTokens = LEAD_HARD_CAP_DEFAULT } = {}) {
-  return `Context management: at ~${kTokens(flagTokens)} (leadFlagTokens) VS compacts you in place where supported; if compaction fails or your provider cannot compact, keep working (healthy self-handoff refused unless wedged with --reason). VS auto-hands off at ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}.`;
+  return `VS compacts in place at ~${kTokens(flagTokens)} (leadFlagTokens). If unable, keep working. Wedged/owner asks? \`vs lead handoff --reason "<why>"\`. Context size, tokens, stopping points, routine handoffs and compaction thresholds never qualify. Auto-handoff ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}.`;
 }

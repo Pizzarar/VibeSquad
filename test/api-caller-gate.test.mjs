@@ -390,6 +390,22 @@ test("X1c: /lead-handoff and /brainstorm-restart: an agent's callerId must be th
   assert.equal((await call(ids.lead, "POST", "/__vibesquad/brainstorm-restart", { agentId: ids.buddy, callerId: ids.overlord })).status, 403);
 });
 
+test("idea-3861: the HTTP confirm routes share action normalization and refusal validation", async () => {
+  const route = "/__vibesquad/lead-handoff";
+  const body = { successorId: ids.lead };
+  const canonical = await call(ids.worker, "POST", route, { ...body, action: "confirm" });
+  assert.equal(canonical.status, 403);
+  assert.match(canonical.body.error, /only the successor/);
+  for (const [path, action] of [[route, " confirm "], [`${route}/confirm`, "retire"]]) {
+    const res = await call(ids.worker, "POST", path, { ...body, action });
+    assert.equal(res.status, canonical.status);
+    assert.deepEqual(res.body, canonical.body);
+  }
+  const malformed = await call(ids.worker, "POST", `${route}/confirm`, { confirmSuccessorId: {} });
+  assert.equal(malformed.status, 400);
+  assert.match(malformed.body.error, /confirmSuccessorId must be a string/);
+});
+
 test("idea-3870: POST /__vibesquad/lead-handoff refuses non-manual or missing triggers from verified agent callers with 403 and refuses usedTokens", async () => {
   const sameLanePeerLead = mk({ team: "sq", lane: "art", role: "lead", labels: { ord: "2" } });
   const beforeAgents = new Set(runner.list().map((a) => a.id));

@@ -809,6 +809,10 @@ test("idea-3849: MCP handoff_lead and CLI `vs lead handoff` enforce self-handoff
         commandAgentVerb("lead", parseArgs(["handoff"]), () => t.ctx, () => {}),
         /compacts.*in place.*keep working/i,
       );
+      await assert.rejects(
+        commandAgentVerb("lead", parseArgs(["handoff", "--reason", "Context >111k at clean stopping point"]), () => t.ctx, () => {}),
+        /context size.*do not qualify/i,
+      );
       let out = "";
       await commandAgentVerb("lead", parseArgs(["handoff", "--reason", "wedged after rebase"]), () => t.ctx, (s) => { out += s; });
       const res = JSON.parse(out);
@@ -827,7 +831,7 @@ test("idea-3849: MCP handoff_lead and CLI `vs lead handoff` enforce self-handoff
     } finally { t.cleanup(); }
   }
 
-  // 3. MCP fails open when caller state cannot be read (fetchAgent returns null for caller)
+  // 3. MCP forwards unreadable state, then the server independently checks the caller.
   {
     const t = setup({ callerRole: "lead", callerId: "rn-lead" });
     try {
@@ -840,8 +844,7 @@ test("idea-3849: MCP handoff_lead and CLI `vs lead handoff` enforce self-handoff
       const origWithBackend = t.ctx.withBackend;
       t.ctx.withBackend = (opts, fn) =>
         origWithBackend(opts, (b) => fn({ ...b, fetchAgent: async () => ({ agent: null }) }));
-      const r = await callTool(t.ctx, "handoff_lead", {});
-      assert.equal(r.id, "rn-succ-1");
+      await assert.rejects(callTool(t.ctx, "handoff_lead", {}), /self-handoff refused.*healthy/);
       assert.match(seenBodies[0]?.reason ?? "", /state-unreadable/);
     } finally { t.cleanup(); }
   }
@@ -935,6 +938,36 @@ test("idea-3852: agent caller is refused for every server-only trigger and for s
       console.warn = origWarn;
     }
   } finally { t.cleanup(); }
+});
+
+test("idea-3861: refusal messages and warnings show at most 64 characters of trigger or successor on one line", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const input = "sample\n\u0000\u001b\u0085\u2028" + "x".repeat(200);
+  const clipped = "sample" + "x".repeat(58);
+  for (const [body, message, warning] of [
+    [{ trigger: input }, `(got "${clipped}")`, `trigger="${clipped}"`],
+    [{ action: "confirm", confirmSuccessorId: input }, `only the successor (${clipped})`, `target=${clipped}`],
+  ]) {
+    warn.mock.resetCalls();
+    await assert.rejects(performLeadHandoffHttp({ ...body, callerId: "rn-worker-a", skipBackend: true }), (e) => {
+      assert.equal(e.status, 403);
+      assert.ok(e.message.includes(message), e.message);
+      assert.equal(e.message.includes("x".repeat(59)), false);
+      return true;
+    });
+    assert.ok(warn.mock.calls[0].arguments[0].endsWith(warning));
+  }
+});
+
+test("idea-3861: a supplied non-string confirmSuccessorId is rejected before dispatch", async () => {
+  for (const confirmSuccessorId of [null, false, 0, {}, ["rn-worker-a"]]) {
+    for (const callerId of [undefined, "rn-worker-a"]) {
+      await assert.rejects(
+        performLeadHandoffHttp({ action: "confirm", confirmSuccessorId, callerId, skipBackend: true }),
+        { status: 400, message: "lead-handoff: confirmSuccessorId must be a string" },
+      );
+    }
+  }
 });
 
 test("idea-3852: legitimate callers still work (owner without callerId, Buddy, Overlord, lead self with reason, retire)", async () => {

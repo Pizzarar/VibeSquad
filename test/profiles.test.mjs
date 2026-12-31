@@ -1168,17 +1168,23 @@ test("idea-2880: lead notes render leadContextNote() from the thresholds (compac
   assert.equal(kTokens(150_000), "150k");
   assert.equal(kTokens(1500), "1.5k");
   const note = leadContextNote();
-  assert.match(note, /~150k \(leadFlagTokens\) VS compacts you in place/);
+  assert.match(note, /VS compacts in place at ~150k \(leadFlagTokens\)/);
   assert.doesNotMatch(note, /when VS asks/i);
-  assert.match(note, /keep working/);
-  assert.match(note, /250k, hard cap 300k\.$/);
+  assert.match(note, /If unable, keep working/);
+  assert.match(note, /Wedged\/owner asks\? `vs lead handoff --reason "<why>"`/);
+  assert.match(note, /Context size, tokens, stopping points, routine handoffs and compaction thresholds never qualify/);
+  assert.match(note, /Auto-handoff 250k, hard cap 300k\.$/);
   assert.doesNotMatch(note, /stop dispatching and write a handoff/, "no self-handoff at the flag");
-  assert.match(leadContextNote({ flagTokens: 175_000, autoHandoffTokens: 260_000 }), /~175k.*at 260k, hard cap 300k/, "custom thresholds render");
+  assert.match(leadContextNote({ flagTokens: 175_000, autoHandoffTokens: 260_000 }), /~175k.*Auto-handoff 260k, hard cap 300k/, "custom thresholds render");
   const leads = PACK.filter((p) => p.role === "lead");
   assert.ok(leads.length > 0);
   for (const p of leads) {
     assert.ok(p.notes.includes(note), `${p.name}: lead note carries the rendered context sentence`);
     assert.doesNotMatch(p.notes, /~100k/, `${p.name}: no stale 100k`);
+  }
+  const exported = JSON.parse(readFileSync(join(import.meta.dirname, "../docs/profiles/vibesquad-profiles-pack.json"), "utf8"));
+  for (const p of exported.profiles.filter((p) => p.role === "lead")) {
+    assert.ok(p.notes.includes(note), `${p.name}: exported lead note carries the rendered context sentence`);
   }
 });
 

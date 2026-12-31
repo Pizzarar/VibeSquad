@@ -74,6 +74,7 @@ export const LEAD_COMPACT_LIFE_CAP = Infinity;
 // bug-3849b: longest Stage 4 (hard-300) waits when a compaction (explicit /compact or provider auto-compact) is already running.
 // Matches COMPACT_TIMEOUT_MS in server/compact-step.mjs so a hung compaction still ends in a forced handoff.
 export const HARD_CAP_COMPACT_WAIT_MS = 240_000;
+const POST_COMPACT_USAGE_GRACE_MS = 120_000;
 export { COMPACT_OUTCOME_LABEL };
 // idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
 export const CAPPED_HANDOFF_LABEL = "handoff-capped";
@@ -375,7 +376,14 @@ export function highestLaneLeadOrd(agents, laneId, excludeId = "") {
  */
 export function handoffLogText({ oldId, successorId, oldOrd, nextOrd, trigger, plan = "", idleRepointed = 0, watchesReowned = 0, reason = "" }) {
   const planTag = PLAN_PATH_RE.test(String(plan)) ? ` plan=${plan}` : "";
-  const cleanReason = String(reason ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+  const cleanReason = String(reason ?? "")
+    .replace(/=/g, "")
+    .replace(/[\r\n\u0085\u2028\u2029]+/g, " ")
+    .replace(/\[(refs\s*:[^\]]*)\]/gi, "($1)")
+    // The log also infers plan tags from bare plan paths in handoff text.
+    .replace(/\b(docs)\/(?=PLAN_)/gi, "$1 / ")
+    .trim()
+    .slice(0, 120);
   const reasonTag = cleanReason ? ` reason=${cleanReason}` : "";
   return `lead ${oldId} -> ${successorId} (ord${oldOrd} -> ord${nextOrd}): handoff (trigger=${trigger})${planTag}${reasonTag}${
     watchesReowned ? `; ${watchesReowned} watch${watchesReowned === 1 ? "" : "es"} re-owned` : ""
@@ -456,7 +464,7 @@ const COMPACT_OUTCOME_TAIL_BYTES = 2 * 1024 * 1024;
  * lane/team log (avoiding full-file sync reads on large live logs). Missing log files (ENOENT) return null; any other I/O
  * error throws so callers fail open (state-unreadable).
  */
-export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome, maxLines = COMPACT_OUTCOME_TAIL_LINES, maxBytes = COMPACT_OUTCOME_TAIL_BYTES }) {
+export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome, sinceMs = 0, maxLines = COMPACT_OUTCOME_TAIL_LINES, maxBytes = COMPACT_OUTCOME_TAIL_BYTES }) {
   if (!leadId || !teamId) return null;
   const home = getBaseHome(baseHome);
   const safeTeam = safeSegment(teamId);
@@ -484,12 +492,13 @@ export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome, 
               const m = text.match(/\boutcome=([a-z0-9_-]+)/i);
               if (m) {
                 const ts = Date.parse(entry.ts ?? "");
-                const score = Number.isFinite(ts) ? ts : latestTs + 1;
-                if (score >= latestTs) {
-                  latestTs = score;
-                  latest = m[1].toLowerCase();
+                if (Number.isFinite(ts) && ts >= sinceMs) {
+                  if (ts >= latestTs) {
+                    latestTs = ts;
+                    latest = m[1].toLowerCase();
+                  }
+                  break; // linesFromEndSync yields newest first; first eligible match in this file is its latest
                 }
-                break; // linesFromEndSync yields newest first; first match in this file is its latest
               }
             }
           }
@@ -504,11 +513,25 @@ export function latestCompactOutcomeFromLog({ leadId, teamId, laneId, baseHome, 
   return latest;
 }
 
+// Reasons are self-reported. Require an affirmative declaration rather than treating arbitrary text as a wedge.
+function selfHandoffReasonKind(reason) {
+  const text = String(reason ?? "").replace(/\s+/g, " ").trim();
+  const ownerRequest = text.match(/^(?:the )?owner[ -](?:explicitly )?(?:asked|requested)\b\s*(.*)$/i);
+  const handoffRequest = /^(?:[.!]?$|(?:me )?to hand[ -]?off\b|(?:for )?(?:(?:a|the|this) )?(?:lead )?handoff\b)/i;
+  if ((ownerRequest && handoffRequest.test(ownerRequest[1])) || /^(?:owner-requested handoff|at (?:the )?owner['’]s request)\b/i.test(text)) {
+    return "owner-asked";
+  }
+  if (/^(?:(?:i(?: am|['’]m)|(?:the |my )?(?:lead|runner|session|turn) is) )?(?:wedged\b|stuck (?:in|on)\b)/i.test(text)) {
+    return "wedged";
+  }
+  return null;
+}
+
 /**
  * idea-3849: self-initiated handoff gate (trigger=self). Healthy leads keep compacting in place and are refused.
  * Allowed when:
  *  - state is unreadable (fail-open so a lead is never left stuck; logged),
- *  - the lead declares itself wedged with a non-empty reason,
+ *  - the reason declares a wedge or an owner-requested handoff (idea-3939),
  *  - the lead's latest compaction failed, timed out, or stayed over,
  *  - VS itself asked for the handoff (wrap-up nudge, write-prompt, or active handoff stage stamp),
  *  - the lead is already unhealthy (errored / stale predecessor).
@@ -523,8 +546,9 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
       logReason: cleanReason || (errNote ? `state-unreadable (${errNote})` : "state-unreadable"),
     };
   }
-  if (cleanReason) {
-    return { refuse: false, allowReason: "wedged", logReason: cleanReason };
+  const reasonKind = selfHandoffReasonKind(reason);
+  if (reasonKind) {
+    return { refuse: false, allowReason: reasonKind, logReason: cleanReason };
   }
   const labelOutcome = String(lead.labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
   const outcome = labelOutcome || String(latestCompactOutcome ?? "").trim().toLowerCase();
@@ -543,12 +567,13 @@ export function selfHandoffVerdict(lead, { reason = "", force = false, latestCom
   if (status === "error" || status === "errored" || isStalePredecessor(lead)) {
     return { refuse: false, allowReason: "unhealthy", logReason: status === "error" || status === "errored" ? "lead-error" : "lead-wedged" };
   }
-  const hint = force === true
-    ? '--force requires a non-empty --reason if you are wedged or the owner asked'
-    : 'pass --reason "<why>" if you are wedged or the owner asked';
+  const hint = force === true ? " --force follows the same rule." : "";
+  const reasonRefusal = cleanReason
+    ? " Context size, token count, a clean stopping point, routine handoff, and compaction thresholds do not qualify."
+    : "";
   return {
     refuse: true,
-    message: `self-handoff refused: lead ${lead.id} is healthy — VS compacts you in place, keep working (${hint})`,
+    message: `self-handoff refused: lead ${lead.id} is healthy. VS compacts you in place, so keep working.${reasonRefusal} Pass --reason "wedged on <blocker>" if you are wedged, or --reason "owner asked for a handoff" if the owner asked.${hint}`,
   };
 }
 
@@ -560,13 +585,15 @@ export function checkLeadSelfHandoff(lead, { reason = "", force = false, rootDir
   let latestCompactOutcome = null;
   let stateUnreadable = false;
   let stateError = "";
-  if (!String(reason ?? "").trim() && !String(lead.labels[COMPACT_OUTCOME_LABEL] ?? "").trim()) {
+  if (!selfHandoffReasonKind(reason) && !String(lead.labels[COMPACT_OUTCOME_LABEL] ?? "").trim()) {
     try {
       if (typeof readCompactOutcome === "function") {
         latestCompactOutcome = readCompactOutcome(lead);
       } else {
         const { teamId, laneId } = resolveTeamAndLane(lead, rootDir);
-        latestCompactOutcome = latestCompactOutcomeFromLog({ leadId: lead.id, teamId, laneId, baseHome });
+        // A log-only outcome is useful until the next retry is due or a newer attempt is recorded.
+        const sinceMs = Math.max(Date.now() - COMPACT_RETRY_COOLDOWN_MS, latestCompactAttempt(lead.labels).ms);
+        latestCompactOutcome = latestCompactOutcomeFromLog({ leadId: lead.id, teamId, laneId, baseHome, sinceMs });
       }
     } catch (err) {
       stateUnreadable = true;
@@ -2234,6 +2261,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     ? deps.hardCapCompactWaitMs
     : HARD_CAP_COMPACT_WAIT_MS;
   const hardCapWaitSince = new Map();
+  const postCompactWaitSince = new Map();
   const recordedAutoCompactSeq = new Map();
   const pendingTakeover = new Map(); // successorId -> takeover record
   const confirmedTakeovers = new Set();
@@ -3401,7 +3429,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
   async function evaluateLead(lead, options = {}) {
     if (!lead || !lead.id) return { stage: "none", triggered: false };
     let labels = lead.labels ?? {}; // K2c: reassigned after a compaction write, so the stage writes below carry it (labels merge)
+    const status = String(lead.status ?? "").trim().toLowerCase();
+    const midTurn = status === "running" || status === "starting" || status === "initializing" || status === "queued";
+    if (!midTurn) postCompactWaitSince.delete(lead.id);
     if (isRetiredAgent(lead)) {
+      postCompactWaitSince.delete(lead.id);
       return { stage: "retired", triggered: false };
     }
     // idea-2821: a live lead still carrying an older build's token-flag needs-you loses it (the flag is a lead nudge, not an owner card).
@@ -3430,6 +3462,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // falls through to Stage 4 (hard-300) and hands off.
     const activeCompact = compactInFlight.has(lead.id) || autoCompactInFlight.has(lead.id);
     if (activeCompact) {
+      postCompactWaitSince.delete(lead.id);
       if (rawUsed < hardCapTokens) {
         hardCapWaitSince.delete(lead.id);
         return { stage: "compact-deferred", triggered: false, usedTokens: used };
@@ -3867,6 +3900,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       if (plan.action === "compact" && retryCoolingDownFor(plan.cap)) {
         // One simple rule: retry only after 10 minutes have passed since the last attempt at this threshold.
       } else if (plan.action === "rearm") {
+        postCompactWaitSince.delete(lead.id);
         compactCrossing.rearm(lead.id, plan.count);
         const patch = {
           ...plan.labels,
@@ -3908,18 +3942,18 @@ export function createLeadHandoffCoordinator(deps = {}) {
           .catch(() => null);
         // Mid-turn or queued (K2a: the runner's status decides): wait for the idle upsert, no stamp, no nudge.
         if (compactBusy(res)) return { stage: "compact-deferred", triggered: false, usedTokens: used };
+        if (!compactNotAttempted(res)) postCompactWaitSince.delete(lead.id);
         if (res?.outcome === "ok") {
           compactCrossing.record(lead.id, plan.cap, plan.count);
-          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt, [COMPACTED_AT]: attemptIso };
+          labels = { ...labels, ...plan.labels, [COMPACT_ATTEMPT_AT_LABEL]: attemptAt };
           const patch = {
             ...(await softFlagClear("compact soft-flag clear")),
-            ...(labels[COMPACT_OUTCOME_LABEL] !== "ok" ? { [COMPACT_OUTCOME_LABEL]: "ok" } : {}),
+            [COMPACTED_AT]: new Date(nowMs()).toISOString(),
+            [COMPACT_OUTCOME_LABEL]: "ok",
           };
-          if (Object.keys(patch).length) {
-            labels = { ...labels, ...patch };
-            await patchLeadLabels(lead, patch, { what: "compact soft-flag clear" })
-              .catch((e) => console.warn(`[vibesquad] compact soft-flag clear ${lead.id}: ${e?.message ?? e}`));
-          }
+          labels = { ...labels, ...patch };
+          await patchLeadLabels(lead, patch, { what: "compact success stamp" })
+            .catch((e) => console.warn(`[vibesquad] compact success stamp ${lead.id}: ${e?.message ?? e}`));
           let postCompactNote;
           if (pilotLane) {
             const noteKey = compactNoteKey(lead.id);
@@ -4091,17 +4125,23 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     // idea-3850: after an ok compaction (crossing still armed while waiting for a real post-compact reading to re-arm),
     // ACP agents (antigravity-cli) can emit a stale pre-compaction usage_update at the start of the resumed next turn
-    // before the model runs (without estimated:true). Defer soft stages (flag nudge, 250k auto-handoff) while mid-turn
-    // so the turn's real reading can arrive and re-arm; once the turn ends (idle/parked) or if compaction actually failed
-    // / timed out / stayed over, soft stages proceed normally. The raw 300k hard cap above is never deferred.
+    // before the model runs (without estimated:true). Give the meter a bounded grace period to re-arm while mid-turn.
+    // Soft stages proceed when the grace expires, the turn ends, or compaction failed, timed out, or stayed over.
+    // The raw 300k hard cap above skips this grace period.
     if (used >= flagTokens && !handoffUnderway() && !isDeadForCompact(lead) && !isStalePredecessor(lead)) {
       const compactState = compactCrossing.state(lead, [flagTokens, autoHandoffTokens]);
       const compactOutcome = String(labels[COMPACT_OUTCOME_LABEL] ?? "").trim().toLowerCase();
       const compactFailed = compactOutcome === "failed" || compactOutcome === "timeout" || compactOutcome === "still-over";
-      const status = String(lead.status ?? "").trim().toLowerCase();
-      const midTurn = status === "running" || status === "starting" || status === "initializing" || status === "queued";
       if (compactState.stage > 0 && !compactFailed && midTurn) {
-        return { stage: "compact-deferred", triggered: false, usedTokens: used };
+        const now = nowMs();
+        let elapsed = now - postCompactWaitSince.get(lead.id);
+        if (!Number.isFinite(elapsed) || elapsed < 0) {
+          postCompactWaitSince.set(lead.id, now);
+          elapsed = 0;
+        }
+        if (elapsed < POST_COMPACT_USAGE_GRACE_MS) {
+          return { stage: "compact-deferred", triggered: false, usedTokens: used, postCompactWaiting: true, recheckInMs: POST_COMPACT_USAGE_GRACE_MS - elapsed };
+        }
       }
     }
 
@@ -4214,6 +4254,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
     autoCompactInFlight.delete(lead.id);
     hardCapWaitSince.delete(lead.id);
+    postCompactWaitSince.delete(lead.id);
 
     const { teamId, laneId, teamDef } = resolveTeamAndLane(lead, rootDir);
     const thresholds =
@@ -4281,6 +4322,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
   function clearLeadAutoCompactState(leadId) {
     if (!leadId) return;
     hardCapWaitSince.delete(leadId);
+    postCompactWaitSince.delete(leadId);
     recordedAutoCompactSeq.delete(leadId);
   }
 
@@ -4311,6 +4353,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
 /** Allowlist of handoff triggers an agent caller may invoke on /__vibesquad/lead-handoff (idea-3852, idea-3870). */
 export const AGENT_HANDOFF_TRIGGERS = Object.freeze(new Set(["self", "buddy", "overlord"]));
 
+function handoffRefusalText(value) {
+  return typeof value === "string" ? value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").slice(0, 64) : "";
+}
+
 /** opts: DI-only test/in-process hooks (agentsForTest, baseHome, readCompactOutcome; never read from an HTTP body; X1c, idea-3852, idea-3870). */
 export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { agentsForTest, baseHome, readCompactOutcome } = {}) {
   const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
@@ -4320,12 +4366,16 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
   if (body.action !== undefined && body.action !== null && typeof body.action !== "string") {
     throw Object.assign(new Error("lead-handoff: action must be a string"), { status: 400 });
   }
+  if (body.confirmSuccessorId !== undefined && typeof body.confirmSuccessorId !== "string") {
+    throw Object.assign(new Error("lead-handoff: confirmSuccessorId must be a string"), { status: 400 });
+  }
   const rawAction = body.action ? body.action.trim() : "";
   if (rawAction && rawAction !== "handoff" && rawAction !== "retire" && rawAction !== "confirm") {
     throw Object.assign(new Error(`lead-handoff: unknown action "${rawAction.slice(0, 64)}"`), { status: 400 });
   }
   const hasCallerId = body.callerId !== undefined && body.callerId !== null && body.callerId !== "";
   const isConfirm = rawAction === "confirm" || Boolean(body.confirmSuccessorId);
+  const successorId = body.confirmSuccessorId || body.successorId || body.agentId;
   const isRetire = rawAction === "retire";
   const rawTrigger = typeof body.trigger === "string" ? body.trigger.trim() : "";
   // idea-3852 + idea-3870: refuse bad callerId, unauthorized confirm, non-manual/missing trigger, or usedTokens
@@ -4336,15 +4386,15 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       console.warn(`[vibesquad] lead-handoff: refused ${isConfirm ? "confirm" : "request"} (bad callerId)`);
       throw forbid("bad callerId");
     }
-    if (isConfirm) {
-      const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
-      if (succ !== callerId) {
-        console.warn(`[vibesquad] lead-handoff: refused confirm caller=${callerId} target=${succ || "?"}`);
-        throw forbid(`only the successor (${succ || "?"}) or the owner confirms its takeover, not ${callerId}`);
-      }
-    } else if (!isRetire && !AGENT_HANDOFF_TRIGGERS.has(rawTrigger)) {
-      console.warn(`[vibesquad] lead-handoff: refused agent caller=${callerId.slice(0, 64)} trigger="${rawTrigger.slice(0, 64)}"`);
-      throw forbid(`agent callers may only use trigger self, buddy or overlord (got ${rawTrigger ? `"${rawTrigger}"` : "missing trigger"})`);
+    if (isConfirm && successorId !== callerId) {
+      const target = handoffRefusalText(successorId) || "?";
+      console.warn(`[vibesquad] lead-handoff: refused confirm caller=${callerId} target=${target}`);
+      throw forbid(`only the successor (${target}) or the owner confirms its takeover, not ${callerId}`);
+    }
+    if (!isConfirm && !isRetire && !AGENT_HANDOFF_TRIGGERS.has(rawTrigger)) {
+      const triggerText = handoffRefusalText(rawTrigger);
+      console.warn(`[vibesquad] lead-handoff: refused agent caller=${callerId} trigger="${triggerText}"`);
+      throw forbid(`agent callers may only use trigger self, buddy or overlord (got ${triggerText ? `"${triggerText}"` : "missing trigger"})`);
     }
     if (body.usedTokens !== undefined) {
       console.warn(`[vibesquad] lead-handoff: refused agent caller=${callerId.slice(0, 64)} supplying usedTokens`);
@@ -4448,7 +4498,7 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
     const coordinator = createLeadHandoffCoordinator(deps);
 
     if (isConfirm) {
-      return await coordinator.confirmTakeover(body.confirmSuccessorId || body.successorId || body.agentId);
+      return await coordinator.confirmTakeover(successorId);
     }
 
     if (isRetire) {

@@ -11,6 +11,7 @@ import { ROSTER_FOLD, finishFold, scanLogProgress, toAgent } from "../server/bac
 import { foldEvent, loadFold, newFold, saveFold } from "../runner/fold-index.mjs";
 import { workerRepo } from "./helpers/worker-branch.mjs";
 import { LEGACY_NEEDS_LABEL } from "../server/user-settings.mjs";
+import { planLogFields } from "../server/plan-log.mjs";
 
 /** idea-2821: the runner's labels-if (Runner.updateLabelsIf) over an in-memory roster: apply only while every listed label matches. */
 const casLabelsOn = (agentOf) => async (id, { labels, ifLabels }) => {
@@ -1107,6 +1108,23 @@ test("idea-418: handoffLogText names the re-owned watch count (singular/plural) 
   assert.doesNotMatch(handoffLogText(base), /re-owned/);
 });
 
+test("idea-3863: only the structured plan is written as a handoff plan tag", () => {
+  const base = { oldId: "old", successorId: "new", oldOrd: 1, nextOrd: 2, trigger: "self", reason: "wedged\nplan=docs/PLAN_OTHER.md" };
+  assert.match(handoffLogText(base), /reason=wedged plandocs\/PLAN_OTHER\.md$/);
+  const withPlan = handoffLogText({ ...base, plan: "docs/PLAN_CURRENT.md" });
+  assert.deepEqual(withPlan.match(/\bplan=\S+/g), ["plan=docs/PLAN_CURRENT.md"]);
+});
+
+test("idea-3867 L4: handoff reasons cannot add a plan or mimic displayed refs", () => {
+  const base = { oldId: "old", successorId: "new", oldOrd: 1, nextOrd: 2, trigger: "self" };
+  const text = handoffLogText({ ...base, reason: "outcome=failed\r\n[refs: fake]\u2028docs/PLAN_OTHER.md" });
+  assert.equal(planLogFields("handoff", text).plan, "");
+  assert.doesNotMatch(text, /\[refs:|\boutcome=|[\r\n\u2028\u2029]/);
+  assert.match(text, /reason=outcomefailed/);
+  const actualPlan = "docs/PLAN_CURRENT.md";
+  assert.equal(planLogFields("handoff", handoffLogText({ ...base, plan: actualPlan, reason: "docs/PLAN_OTHER.md" })).plan, actualPlan);
+});
+
 test("HTTP self-handoff without oldLead resolves Hub8 from daemon, titles successor ★ Hub9, and dedupes retries per (team, lane, ord)", async () => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
@@ -2071,9 +2089,9 @@ test("B7: a thrown adoption send waits for owner chat without replaying on hando
 
 // ---- idea-2880 (owner Dec 19): compact-first back on for leads; the handoff ladder is the fallback ----
 import { LEAD_COMPACT_LIFE_CAP } from "../server/lead-handoff.mjs";
-import { COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP } from "../server/compact-crossing.mjs";
+import { COMPACTED_AT, COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP, COMPACT_OUTCOME_LABEL, COMPACT_STAGE_LABEL } from "../server/compact-crossing.mjs";
 
-function compactFirstCoordinator(env, compactStep) {
+function compactFirstCoordinator(env, compactStep, now) {
   const agents = new Map();
   const messages = [];
   const created = [];
@@ -2084,6 +2102,7 @@ function compactFirstCoordinator(env, compactStep) {
     usageProviders: () => [],
     // No compactCrossing injected: the coordinator's own default tracker (LEAD_COMPACT_LIFE_CAP) is under test.
     compactStep,
+    now,
     getThresholds: () => ({ flagTokens: LEAD_FLAG_DEFAULT, autoHandoffTokens: LEAD_AUTO_HANDOFF_DEFAULT, hardCapTokens: LEAD_HARD_CAP_DEFAULT }),
     setLabels: async (id, labels) => { const a = agents.get(id); if (a) a.labels = { ...a.labels, ...labels }; },
     clearLabelsIf: casLabelsOn((id) => agents.get(id)),
@@ -2099,6 +2118,62 @@ function compactFirstCoordinator(env, compactStep) {
     return a;
   };
   return { coordinator, agents, messages, created, addLead };
+}
+
+test("idea-3867 L1: the 250k prompt resumes when the post-compaction grace expires mid-turn", async (t) => {
+  const env = makeTempEnv();
+  t.after(env.cleanup);
+  const compactedAt = Date.now();
+  let now = compactedAt + 1;
+  const h = compactFirstCoordinator(env, undefined, () => now);
+  const lead = h.addLead("lead-post-compact", {
+    [COMPACTED_AT]: new Date(compactedAt).toISOString(),
+    [COMPACT_STAGE_LABEL]: String(LEAD_AUTO_HANDOFF_DEFAULT),
+    [COMPACT_OUTCOME_LABEL]: "ok",
+  });
+  lead.status = "running";
+  const evaluate = () => h.coordinator.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT });
+
+  const early = await evaluate();
+  assert.equal(early.stage, "compact-deferred");
+  assert.deepEqual(h.messages, []);
+  now += 120_000;
+  assert.equal((await evaluate()).stage, "prompt-250");
+  assert.equal(h.messages.length, 1);
+  assert.equal(h.messages[0].text, WRITE_HANDOFF_PROMPT);
+  assert.equal(early.recheckInMs, 120_000);
+  assert.equal((await evaluate()).triggered, false);
+});
+
+for (const [lane, makeEnv, stamp] of [
+  ["classic", makeTempEnv, (now) => new Date(now - 180_000).toISOString()],
+  ["pilot", pilotEnv, (now) => new Date(now - 180_000).toISOString()],
+  ["classic with no success timestamp", makeTempEnv, () => ""],
+  ["classic with an invalid success timestamp", makeTempEnv, () => "invalid"],
+]) {
+  test(`idea-3867 L1: ${lane} starts its grace on the first mid-turn deferral`, async (t) => {
+    const env = makeEnv();
+    t.after(env.cleanup);
+    let now = Date.now();
+    const h = compactFirstCoordinator(env, undefined, () => now);
+    const lead = h.addLead("lead-resumed-after-compaction", {
+      [COMPACTED_AT]: stamp(now),
+      [COMPACT_STAGE_LABEL]: String(LEAD_AUTO_HANDOFF_DEFAULT),
+      [COMPACT_OUTCOME_LABEL]: "ok",
+    });
+    lead.status = "running";
+    const evaluate = () => h.coordinator.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT });
+
+    assert.equal((await evaluate()).recheckInMs, 120_000);
+    now -= 500;
+    assert.equal((await evaluate()).recheckInMs, 120_000, "a backward clock step starts a fresh grace");
+    now += 119_999;
+    const waiting = await evaluate();
+    assert.equal(waiting.stage, "compact-deferred");
+    assert.equal(waiting.recheckInMs, 1);
+    assert.deepEqual(h.messages, []);
+    assert.deepEqual(h.created, []);
+  });
 }
 
 test("idea-2880 / idea-3849: lead coordinator default tracker is on (no life cap): compact-first at the flag, no nudge on ok", async () => {
@@ -2460,6 +2535,10 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
         c.run({ callerId: c.lead.id, force: true }),
         (e) => e.status === 409 && /reason/i.test(e.message),
       );
+      await assert.rejects(
+        c.run({ callerId: c.lead.id, reason: "Context >111k at clean stopping point" }),
+        (e) => e.status === 409 && /context size.*do not qualify/i.test(e.message),
+      );
     } finally { c.env.cleanup(); }
   }
 
@@ -2504,13 +2583,13 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
     } finally { c.env.cleanup(); }
   }
 
-  // 5. Lead declares itself wedged with non-empty reason -> allowed, reason logged
-  {
+  // 5. The lead is wedged or the owner requested the handoff -> allowed, reason logged
+  for (const reason of ["wedged on circular tool error", "owner asked for a handoff"]) {
     const c = mkCase();
     try {
-      const r = await c.run({ callerId: c.lead.id, reason: "wedged on circular tool error" });
+      const r = await c.run({ callerId: c.lead.id, reason });
       assert.equal(r.ok, true);
-      assert.match(c.readLog(), /reason=wedged on circular tool error/);
+      assert.ok(c.readLog().includes(`reason=${reason}`));
     } finally { c.env.cleanup(); }
   }
 
@@ -2532,6 +2611,52 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
       assert.match(c.readLog(), /reason=state-unreadable/);
     } finally { c.env.cleanup(); }
   }
+});
+
+test("idea-3939: healthy leads cannot self-handoff for routine reasons", () => {
+  const lead = { id: "rn-healthy", status: "idle", labels: { role: "lead" } };
+  for (const reason of [
+    "Context >111k at clean stopping point",
+    "Context window is nearly full",
+    "Reached 140,000 tokens",
+    "At a clean stopping point",
+    "Routine handoff after completion",
+    "Approaching the compaction threshold",
+    "Not wedged, just at a clean stopping point",
+    "Owner asked me to keep working",
+  ]) {
+    for (const force of [false, true]) {
+      const verdict = selfHandoffVerdict(lead, { reason, force });
+      assert.equal(verdict.refuse, true, reason);
+      assert.match(verdict.message, /context size.*token count.*stopping point.*routine handoff.*compaction threshold/i);
+      assert.match(verdict.message, /wedged.*owner asked/i);
+    }
+  }
+});
+
+test("idea-3939: a declared wedge or owner request still permits self-handoff", () => {
+  const lead = { id: "rn-healthy", status: "idle", labels: { role: "lead" } };
+  for (const reason of [
+    "wedged on circular tool error",
+    "I'm stuck in a tool loop after compaction",
+    "Owner asked",
+    "The owner asked me to hand off at this stopping point",
+    "Owner-requested handoff",
+  ]) {
+    const verdict = selfHandoffVerdict(lead, { reason, force: true });
+    assert.equal(verdict.refuse, false, reason);
+    assert.equal(verdict.logReason, reason);
+  }
+});
+
+test("idea-3939: a routine reason still checks for an independent handoff condition", () => {
+  const lead = { id: "rn-healthy", status: "idle", labels: { role: "lead" } };
+  const reason = "Reached the compaction threshold";
+  const verdict = checkLeadSelfHandoff(lead, { reason, readCompactOutcome: () => "timeout" });
+  assert.equal(verdict.allowReason, "compact-failed");
+  assert.equal(selfHandoffVerdict(lead, { reason, stateUnreadable: true }).allowReason, "state-unreadable");
+  const promptedLead = { ...lead, labels: { ...lead.labels, "handoff-write-prompted": "1" } };
+  assert.equal(selfHandoffVerdict(promptedLead, { reason }).allowReason, "vs-requested");
 });
 
 test("Bug736 L1-L3: explicit cleared outcome prevents stale log fallback, bounded tail read, and owner-asked hint", async (t) => {
@@ -2634,6 +2759,34 @@ test("Bug736 L1-L3: explicit cleared outcome prevents stale log fallback, bounde
     latestCompactOutcomeFromLog({ leadId: "rn-tail-1", teamId: "bigteam", laneId: "biglane", baseHome: env.vsHome }),
     "still-over",
   );
+});
+
+test("idea-3863: self-handoff log fallback ignores stale failures", () => {
+  const env = makeTempEnv();
+  try {
+    const lead = { id: "lead-stale-failure", status: "idle", cwd: env.dir, labels: { role: "lead", team: "vibesquad", lane: "vibesquad" } };
+    const opts = { rootDir: env.dir, baseHome: env.vsHome };
+    const logPath = join(env.vsHome, "teams", "vibesquad", "log.jsonl");
+    mkdirSync(dirname(logPath), { recursive: true });
+    const now = Date.now();
+    const writeFailure = (ms) => writeFileSync(logPath, JSON.stringify({
+      ts: new Date(ms).toISOString(),
+      lane: "vibesquad",
+      agent: lead.id,
+      type: "metric",
+      text: `compact-step lead agent=${lead.id} outcome=failed`,
+    }) + "\n");
+
+    writeFailure(now - 60_000);
+    assert.equal(checkLeadSelfHandoff(lead, opts).allowReason, "compact-failed");
+    lead.labels["vs.compact-attempt-at"] = `${new Date(now).toISOString()}|150000`;
+    assert.equal(checkLeadSelfHandoff(lead, opts).refuse, true, "failure predates the latest attempt");
+    delete lead.labels["vs.compact-attempt-at"];
+    writeFailure(now - 11 * 60_000);
+    assert.equal(checkLeadSelfHandoff(lead, opts).refuse, true, "legacy failure has aged out");
+  } finally {
+    env.cleanup();
+  }
 });
 
 test("idea-3870: agent callers on performLeadHandoffHttp are restricted to manual trigger allowlist, never trust body usedTokens/baseHome/readCompactOutcome, and bare handoff-flagged=1 does not count as vs-requested", async () => {
