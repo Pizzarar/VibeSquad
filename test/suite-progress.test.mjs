@@ -43,14 +43,127 @@ function writeJson(file, value) {
   writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
 }
 
-function assertNoSensitiveFields(dto, forbidden = []) {
-  const json = JSON.stringify(dto);
-  for (const key of ['"pid"', '"file"', '"files"', '"failingFiles"', '"command"', '"cmd"', '"lockFile"', '"progressFile"', '"mirrorOf"', '"output"']) {
-    assert.equal(json.includes(key), false, `DTO must not contain ${key}: ${json}`);
+const SNAPSHOT_ALLOWED_KEYS = new Set([
+  "observedAt",
+  "available",
+  "unavailableReason",
+  "queueTotal",
+  "source",
+  "items",
+]);
+const ITEM_ALLOWED_KEYS = new Set([
+  "key",
+  "phase",
+  "agentId",
+  "full",
+  "source",
+  "reason",
+  "joinedAt",
+  "beatAt",
+  "startedAt",
+  "lastEventAt",
+  "finishedAt",
+  "position",
+  "total",
+  "filesSeen",
+  "filesSeenIncomplete",
+  "result",
+]);
+const RESULT_ALLOWED_KEYS = new Set([
+  "tests",
+  "pass",
+  "fail",
+  "failingFileCount",
+  "exitCode",
+  "signal",
+  "incomplete",
+  "orphaned",
+  "died",
+]);
+const FORBIDDEN_DTO_KEYS = new Set([
+  "pid",
+  "file",
+  "files",
+  "failingFiles",
+  "command",
+  "cmd",
+  "lockFile",
+  "progressFile",
+  "mirrorOf",
+  "output",
+  "dir",
+  "path",
+  "rawAgentId",
+]);
+const TIMESTAMP_KEYS = new Set([
+  "observedAt",
+  "joinedAt",
+  "beatAt",
+  "startedAt",
+  "lastEventAt",
+  "finishedAt",
+]);
+const OPAQUE_KEY_RE = /^[rw]_[0-9a-f]{16}$/;
+
+function assertNoSensitiveFields(dto, { forbiddenStrings = [], forbiddenPids = [] } = {}) {
+  assert.equal(typeof dto, "object");
+  assert.notEqual(dto, null);
+  for (const key of Object.keys(dto)) {
+    assert.equal(SNAPSHOT_ALLOWED_KEYS.has(key), true, `Unexpected snapshot key: ${key}`);
   }
-  for (const needle of forbidden) {
-    assert.equal(json.includes(String(needle)), false, `DTO must not leak ${needle}: ${json}`);
+  assert.equal(Array.isArray(dto.items), true, "snapshot.items must be an array");
+  for (const item of dto.items) {
+    assert.equal(typeof item, "object");
+    assert.notEqual(item, null);
+    for (const key of Object.keys(item)) {
+      assert.equal(ITEM_ALLOWED_KEYS.has(key), true, `Unexpected item key: ${key}`);
+    }
+    assert.match(item.key, OPAQUE_KEY_RE, `item.key must be an opaque hash: ${item.key}`);
+    for (const pid of forbiddenPids) {
+      const pidStr = String(pid);
+      assert.notEqual(item.key, pidStr, `item.key must not equal raw PID ${pidStr}`);
+      assert.notEqual(item.key, `r_${pidStr}`, `item.key must not contain raw PID ${pidStr}`);
+      assert.notEqual(item.key, `w_${pidStr}`, `item.key must not contain raw PID ${pidStr}`);
+    }
+    if (item.result !== null) {
+      assert.equal(typeof item.result, "object");
+      for (const key of Object.keys(item.result)) {
+        assert.equal(RESULT_ALLOWED_KEYS.has(key), true, `Unexpected result key: ${key}`);
+      }
+    }
   }
+
+  const visit = (node, propKey = null) => {
+    if (node === null || node === undefined) return;
+    if (Array.isArray(node)) {
+      for (const entry of node) visit(entry, propKey);
+      return;
+    }
+    if (typeof node === "object") {
+      for (const [k, v] of Object.entries(node)) {
+        assert.equal(FORBIDDEN_DTO_KEYS.has(k), false, `DTO must not contain forbidden key ${k}`);
+        visit(v, k);
+      }
+      return;
+    }
+    if (typeof node === "string") {
+      for (const needle of forbiddenStrings) {
+        assert.equal(node.includes(String(needle)), false, `DTO field ${propKey} must not leak ${needle}: ${node}`);
+      }
+      if (propKey !== "key") {
+        for (const pid of forbiddenPids) {
+          assert.equal(node.includes(String(pid)), false, `DTO field ${propKey} must not leak PID ${pid}: ${node}`);
+        }
+      }
+      return;
+    }
+    if (typeof node === "number" && !TIMESTAMP_KEYS.has(propKey)) {
+      for (const pid of forbiddenPids) {
+        assert.notEqual(node, Number(pid), `DTO numeric field ${propKey} must not equal PID ${pid}`);
+      }
+    }
+  };
+  visit(dto);
 }
 
 test("readQueue default shape is untouched; includeJoined is opt-in and never writes", (t) => {
@@ -119,7 +232,7 @@ test("real fixture lifecycle: join -> beat -> acquire -> report -> finish + rest
   assert.equal(s1.items.find((i) => i.agentId === null).position, 1);
   assert.equal(s1.items.find((i) => i.agentId === "agent-dead").phase, "stale");
   assert.equal(s1.items.find((i) => i.agentId === "agent-dead").reason, "waiter-dead");
-  assertNoSensitiveFields(s1, [dir, PID_MINE, PID_OTHER]);
+  assertNoSensitiveFields(s1, { forbiddenStrings: [dir], forbiddenPids: [PID_MINE, PID_OTHER] });
 
   // 2. Real beat advances beatAt without changing joinedAt
   clock += 30_000;
@@ -161,7 +274,7 @@ test("real fixture lifecycle: join -> beat -> acquire -> report -> finish + rest
   assert.equal(run1.lastEventAt, ev2At);
   assert.equal(run1.filesSeen, 1, "duplicate events count as 1 distinct file");
   assert.equal(run1.filesSeenIncomplete, false);
-  assertNoSensitiveFields(s4, [sampleFile, "alpha.test.mjs", dir, PID_MINE]);
+  assertNoSensitiveFields(s4, { forbiddenStrings: [sampleFile, "alpha.test.mjs", dir], forbiddenPids: [PID_MINE] });
 
   // Repeated read with no new events must NOT derive or advance lastEventAt
   clock += 15_000;
@@ -216,7 +329,7 @@ test("real fixture lifecycle: join -> beat -> acquire -> report -> finish + rest
   assert.equal(fin.result.failingFileCount, 1);
   assert.equal(fin.result.exitCode, 1);
   assert.equal(fin.result.died, false);
-  assertNoSensitiveFields(s5, ["beta.test.mjs", dir, PID_MINE]);
+  assertNoSensitiveFields(s5, { forbiddenStrings: ["beta.test.mjs", dir], forbiddenPids: [PID_MINE] });
 });
 
 test("suspended waiter expires after 120s and recovers with a real later beat", (t) => {
@@ -815,7 +928,7 @@ test("Windows path simulation, CRLF JSONL, and transient EBUSY rename read error
   assert.ok(running);
   assert.equal(running.filesSeen, 2);
   assert.equal(running.lastEventAt, startedAt + 900);
-  assertNoSensitiveFields(snap, ["C:\\repo", "a.test.mjs", "9001", "9002"]);
+  assertNoSensitiveFields(snap, { forbiddenStrings: ["C:\\repo", "a.test.mjs"], forbiddenPids: [9001, 9002] });
 
   // Transient EBUSY during Windows atomic rename returns unavailable without throwing
   const busyFs = {
@@ -1044,4 +1157,527 @@ test("M2: readAsync deduplicates concurrent probes, caches within TTL, and prese
   assert.equal(reused.items[0].phase, "stale");
   assert.equal(reused.items[0].reason, "pid-reused");
   assert.equal(reused.items[0].filesSeen, null);
+});
+
+function createSimulatedWin32Fs(dir) {
+  const entries = new Map();
+  let nextFd = 1;
+  const fdMap = new Map();
+  let injectedOpenError = null;
+
+  const setFile = (p, text, statOverrides = {}) => {
+    const buf = Buffer.from(text, "utf8");
+    const baseStat = {
+      isSymbolicLink: () => false,
+      isDirectory: () => false,
+      isFile: () => true,
+      dev: 1,
+      ino: 0,
+      size: buf.length,
+      mtimeMs: statOverrides.mtimeMs ?? Date.now(),
+      birthtimeMs: statOverrides.birthtimeMs ?? Date.now(),
+      ...statOverrides,
+    };
+    entries.set(p, { buf, stat: { ...baseStat, size: buf.length } });
+  };
+
+  const deleteFile = (p) => {
+    entries.delete(p);
+  };
+
+  const setOpenError = (p, code) => {
+    injectedOpenError = p ? { p, code } : null;
+  };
+
+  const fakeFs = {
+    lstatSync(p) {
+      if (p === dir) {
+        return { isSymbolicLink: () => false, isDirectory: () => true, isFile: () => false, mode: 0o40700 };
+      }
+      const entry = entries.get(p);
+      if (!entry) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return entry.stat;
+    },
+    openSync(p) {
+      if (injectedOpenError && injectedOpenError.p === p) {
+        throw Object.assign(new Error(injectedOpenError.code), { code: injectedOpenError.code });
+      }
+      const entry = entries.get(p);
+      if (!entry) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      const fd = nextFd++;
+      fdMap.set(fd, entry);
+      return fd;
+    },
+    fstatSync(fd) {
+      return fdMap.get(fd).stat;
+    },
+    readSync(fd, buf, offset, length, position) {
+      return fdMap.get(fd).buf.copy(buf, offset, position, position + length);
+    },
+    closeSync(fd) {
+      fdMap.delete(fd);
+    },
+  };
+
+  return { fakeFs, setFile, deleteFile, setOpenError };
+}
+
+test("M2: binds async Windows probe strictly to exact lock identity across multiple replacements and fails closed on churn/unreadable lock", async () => {
+  const dir = "C:\\Users\\owner\\.cache\\vibesquad-test-lock-m2";
+  const lockPath = `${dir}\\vibesquad-npm-test.lock`;
+  const lastPath = `${dir}\\vibesquad-npm-test-last.json`;
+  const progFor = (pid) => `${dir}\\vibesquad-npm-test-progress-${pid}.jsonl`;
+  const { fakeFs, setFile, deleteFile, setOpenError } = createSimulatedWin32Fs(dir);
+
+  let clock = 1_767_100_000_000;
+  const pidA = 63001;
+  const pidB = 63002;
+  const pidC = 63003;
+  const pidD = 63004;
+  const tA = clock - 10_000;
+  const tB = clock - 5_000;
+  const tC = clock - 2_000;
+  const tD = clock - 1_000;
+
+  // 1. Multiple replacements: Lock A -> Lock B -> Lock C while each slow probe is in flight.
+  // Lock A's probe returns pid-reused (stale), Lock B's returns pid-reused (stale), Lock C's returns live.
+  // Neither A's nor B's stale probe may be bound to Lock C.
+  setFile(
+    lockPath,
+    JSON.stringify({ pid: pidA, startedAt: tA, agentId: "agent-a", full: true }) + "\n",
+    { birthtimeMs: tA, mtimeMs: tA },
+  );
+  setFile(progFor(pidC), JSON.stringify({ t: tC + 500, file: "C:\\repo\\test\\c.test.mjs" }) + "\n", {
+    birthtimeMs: tC,
+    mtimeMs: tC + 500,
+  });
+
+  const probedPids = [];
+  const reader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => [pidA, pidB, pidC, pidD].includes(p),
+    fs: fakeFs,
+    maxReadRetries: 2,
+    inspectAsync: async (pid) => {
+      probedPids.push(pid);
+      if (pid === pidA) {
+        clock += 100;
+        setFile(
+          lockPath,
+          JSON.stringify({ pid: pidB, startedAt: tB, agentId: "agent-b", full: true }) + "\n",
+          { birthtimeMs: tB, mtimeMs: tB },
+        );
+        return { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 };
+      }
+      if (pid === pidB) {
+        clock += 100;
+        setFile(
+          lockPath,
+          JSON.stringify({ pid: pidC, startedAt: tC, agentId: "agent-c", full: true }) + "\n",
+          { birthtimeMs: tC, mtimeMs: tC },
+        );
+        return { name: "node.exe", createdMs: tB + PROGRESS_START_SKEW_MS + 10_000 };
+      }
+      return { name: "node.exe", createdMs: tC - 500 };
+    },
+  });
+
+  const afterMultiReplace = await reader.readAsync();
+  assert.deepEqual(probedPids, [pidA, pidB, pidC]);
+  assert.equal(afterMultiReplace.available, true);
+  assert.equal(afterMultiReplace.items.length, 1);
+  assert.equal(afterMultiReplace.items[0].agentId, "agent-c");
+  assert.equal(afterMultiReplace.items[0].phase, "running");
+  assert.equal(afterMultiReplace.items[0].filesSeen, 1);
+  assertNoSensitiveFields(afterMultiReplace, { forbiddenStrings: [dir, "c.test.mjs"], forbiddenPids: [pidA, pidB, pidC] });
+
+  // 2. Continuous churn exceeding retry cap (A -> B -> C -> D with maxReadRetries = 2): fails closed.
+  reader.clearCache();
+  setFile(
+    lockPath,
+    JSON.stringify({ pid: pidA, startedAt: tA, agentId: "agent-a", full: true }) + "\n",
+    { birthtimeMs: tA, mtimeMs: tA },
+  );
+  const churnReader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: () => true,
+    fs: fakeFs,
+    maxReadRetries: 2,
+    inspectAsync: async (pid) => {
+      if (pid === pidA) {
+        setFile(lockPath, JSON.stringify({ pid: pidB, startedAt: tB, agentId: "agent-b", full: true }) + "\n", { birthtimeMs: tB, mtimeMs: tB });
+      } else if (pid === pidB) {
+        setFile(lockPath, JSON.stringify({ pid: pidC, startedAt: tC, agentId: "agent-c", full: true }) + "\n", { birthtimeMs: tC, mtimeMs: tC });
+      } else if (pid === pidC) {
+        setFile(lockPath, JSON.stringify({ pid: pidD, startedAt: tD, agentId: "agent-d", full: true }) + "\n", { birthtimeMs: tD, mtimeMs: tD });
+      }
+      return { name: "node.exe", createdMs: tA - 500 };
+    },
+  });
+  const churnSnap = await churnReader.readAsync();
+  assert.equal(churnSnap.available, false);
+  assert.equal(churnSnap.unavailableReason, "read-error");
+  assert.equal(churnSnap.items.length, 0);
+
+  // 3. Lock finishes (vanishes + last.json written) during slow probe even when probe returns pid-reused -> emits finished, not stale.
+  setFile(
+    lockPath,
+    JSON.stringify({ pid: pidA, startedAt: tA, agentId: "agent-a", full: true }) + "\n",
+    { birthtimeMs: tA, mtimeMs: tA },
+  );
+  deleteFile(lastPath);
+  const finishDuringProbeReader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pidA,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      deleteFile(lockPath);
+      setFile(
+        lastPath,
+        JSON.stringify({
+          pid: pidA,
+          startedAt: tA,
+          finishedAt: clock,
+          agentId: "agent-a",
+          full: true,
+          tests: 4,
+          pass: 4,
+          fail: 0,
+          failingFiles: [],
+          exitCode: 0,
+        }) + "\n",
+      );
+      return { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 };
+    },
+  });
+  const finishedSnap = await finishDuringProbeReader.readAsync();
+  assert.equal(finishedSnap.available, true);
+  assert.equal(finishedSnap.items.length, 1);
+  assert.equal(finishedSnap.items[0].phase, "finished");
+  assert.equal(finishedSnap.items[0].result.pass, 4);
+
+  // 4. Lock becomes unreadable (EBUSY) during slow probe -> identity unavailable -> fails closed.
+  deleteFile(lastPath);
+  setFile(
+    lockPath,
+    JSON.stringify({ pid: pidA, startedAt: tA, agentId: "agent-a", full: true }) + "\n",
+    { birthtimeMs: tA, mtimeMs: tA },
+  );
+  const busyDuringProbeReader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pidA,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      setOpenError(lockPath, "EBUSY");
+      return { name: "node.exe", createdMs: tA - 500 };
+    },
+  });
+  const busySnap = await busyDuringProbeReader.readAsync();
+  setOpenError(null);
+  assert.equal(busySnap.available, false);
+  assert.equal(busySnap.unavailableReason, "read-error");
+  assert.equal(busySnap.items.length, 0);
+
+  // 5. Same PID + startedAt but different lock file identity (birthtimeMs / agentId changed) -> re-probes instead of binding old probe.
+  let samePidProbes = 0;
+  setFile(
+    lockPath,
+    JSON.stringify({ pid: pidA, startedAt: tA, agentId: "agent-a1", full: true }) + "\n",
+    { birthtimeMs: tA, mtimeMs: tA },
+  );
+  const identityShiftReader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pidA,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      samePidProbes++;
+      if (samePidProbes === 1) {
+        setFile(
+          lockPath,
+          JSON.stringify({ pid: pidA, startedAt: tA, agentId: "agent-a2", full: true }) + "\n",
+          { birthtimeMs: tA + 250, mtimeMs: tA + 250 },
+        );
+        return { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 };
+      }
+      return { name: "node.exe", createdMs: tA - 500 };
+    },
+  });
+  const shiftedSnap = await identityShiftReader.readAsync();
+  assert.equal(samePidProbes, 2);
+  assert.equal(shiftedSnap.available, true);
+  assert.equal(shiftedSnap.items[0].agentId, "agent-a2");
+  assert.equal(shiftedSnap.items[0].phase, "acquired");
+});
+
+test("M3: reporter events generated during a permitted slow async probe are compared to post-probe clock and never dropped as future", async () => {
+  const dir = "C:\\Users\\owner\\.cache\\vibesquad-test-lock-m3";
+  const lockPath = `${dir}\\vibesquad-npm-test.lock`;
+  const pid = 64001;
+  const progPath = `${dir}\\vibesquad-npm-test-progress-${pid}.jsonl`;
+  const { fakeFs, setFile } = createSimulatedWin32Fs(dir);
+
+  const startedAt = 1_767_200_000_000;
+  let clock = startedAt + 1_000; // pre-probe clock = T0
+  const preProbeTime = clock;
+
+  setFile(
+    lockPath,
+    JSON.stringify({ pid, startedAt, agentId: "agent-m3", full: true }) + "\n",
+    { birthtimeMs: startedAt, mtimeMs: startedAt },
+  );
+
+  // Permitted slow Windows probe takes 7,000ms (> PROGRESS_FUTURE_SKEW_MS = 5,000ms, < WIN_INSPECT_TIMEOUT_MS = 10,000ms).
+  // Valid reporter events arrive at preProbeTime + 6,000 and preProbeTime + 6,500 while the probe is in flight,
+  // plus one genuinely future event relative to post-probe clock (preProbeTime + 7,000 + PROGRESS_FUTURE_SKEW_MS + 1,000).
+  const ev1 = preProbeTime + PROGRESS_FUTURE_SKEW_MS + 1_000; // +6,000ms (valid at post-probe clock +7,000ms!)
+  const ev2 = preProbeTime + PROGRESS_FUTURE_SKEW_MS + 1_500; // +6,500ms (valid at post-probe clock +7,000ms!)
+  const evTrulyFuture = preProbeTime + 7_000 + PROGRESS_FUTURE_SKEW_MS + 1_000;
+
+  const reader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      // Simulate slow probe elapsed time + reporter events written mid-probe
+      setFile(
+        progPath,
+        [
+          JSON.stringify({ t: ev1, file: "C:\\repo\\test\\one.test.mjs" }),
+          JSON.stringify({ t: ev2, file: "C:\\repo\\test\\two.test.mjs" }),
+          JSON.stringify({ t: evTrulyFuture, file: "C:\\repo\\test\\future.test.mjs" }),
+        ].join("\n") + "\n",
+        { birthtimeMs: startedAt, mtimeMs: ev2 },
+      );
+      clock = preProbeTime + 7_000;
+      return { name: "node.exe", createdMs: startedAt - 200 };
+    },
+  });
+
+  const snap = await reader.readAsync();
+  assert.equal(snap.available, true);
+  assert.equal(snap.observedAt, preProbeTime + 7_000);
+  assert.equal(snap.items.length, 1);
+  assert.equal(snap.items[0].phase, "running");
+  assert.equal(snap.items[0].lastEventAt, ev2, "valid events written during slow probe must not be dropped as future");
+  assert.equal(snap.items[0].filesSeen, 2, "only the 2 valid events count; genuinely future event is still ignored");
+  assert.equal(snap.items[0].filesSeenIncomplete, false);
+  assertNoSensitiveFields(snap, {
+    forbiddenStrings: [dir, "one.test.mjs", "two.test.mjs", "future.test.mjs"],
+    forbiddenPids: [pid],
+  });
+});
+
+test("L1: rejects padded raw agent IDs before attribution and never collapses padded waiter onto null human run", (t) => {
+  const dir = makeLockDir(t, "vs-suite-l1-");
+  const paths = suitePaths(dir);
+  const now = Date.now();
+  const startedAt = now - 5_000;
+
+  // 1. Padded lock agentId -> rejected to null (never trimmed to "agent-desk")
+  writeJson(paths.lock, { pid: 65001, startedAt, agentId: " agent-desk ", full: true, files: [] });
+  appendQueue(paths, { op: "join", id: "q-pad-1", pid: 65002, agentId: "\tagent-desk", at: now - 2_000 });
+  appendQueue(paths, { op: "join", id: "q-pad-2", pid: 65003, agentId: "agent-desk\n", at: now - 1_500 });
+  appendQueue(paths, { op: "join", id: "q-spaces", pid: 65004, agentId: "   ", at: now - 1_000 });
+  appendQueue(paths, { op: "join", id: "q-clean", pid: 65005, agentId: "agent-desk", at: now - 500 });
+
+  const s1 = readSuiteProgress({
+    dir,
+    legacyDir: null,
+    now: () => now,
+    alive: (p) => p >= 65001 && p <= 65005,
+  });
+  assert.equal(s1.available, true);
+  assert.equal(s1.queueTotal, 4);
+  const active = s1.items.find((i) => i.phase === "acquired");
+  assert.equal(active.agentId, null, "padded lock agentId must be rejected before attribution");
+  const waiters = s1.items.filter((i) => i.phase === "waiting");
+  assert.deepEqual(
+    waiters.map((w) => w.agentId),
+    [null, null, null, "agent-desk"],
+    "only exact unpadded agentId is preserved",
+  );
+
+  // 2. Padded waiter must NOT causally collapse onto a human (agentId: null) lock with the same PID
+  rmSync(paths.queue, { force: true });
+  writeJson(paths.lock, { pid: 65010, startedAt: now - 1_000, agentId: null, full: true, files: [] });
+  appendQueue(paths, { op: "join", id: "q-pad-same-pid", pid: 65010, agentId: " agent-human-spoof ", at: now - 2_000 });
+  const s2 = readSuiteProgress({
+    dir,
+    legacyDir: null,
+    now: () => now,
+    alive: (p) => p === 65010,
+  });
+  assert.equal(s2.queueTotal, 1, "padded waiter must not falsely collapse onto null human lock");
+  assert.equal(s2.items.some((i) => i.phase === "waiting" && i.agentId === null), true);
+
+  // 3. Padded last.json agentId -> rejected to null
+  rmSync(paths.lock, { force: true });
+  rmSync(paths.queue, { force: true });
+  writeJson(paths.last, {
+    pid: 65011,
+    startedAt: now - 4_000,
+    finishedAt: now - 1_000,
+    agentId: " agent-finished ",
+    full: true,
+    tests: 2,
+    pass: 2,
+    fail: 0,
+    failingFiles: [],
+    exitCode: 0,
+  });
+  const s3 = readSuiteProgress({ dir, legacyDir: null, now: () => now, alive: () => true });
+  assert.equal(s3.items.length, 1);
+  assert.equal(s3.items[0].phase, "finished");
+  assert.equal(s3.items[0].agentId, null);
+});
+
+test("L2: caps and deduplicates distinct in-flight probes with safe acquired fallback and no cache poisoning", async () => {
+  const dir = "C:\\Users\\owner\\.cache\\vibesquad-test-lock-l2cap";
+  const lockPath = `${dir}\\vibesquad-npm-test.lock`;
+  const progFor = (pid) => `${dir}\\vibesquad-npm-test-progress-${pid}.jsonl`;
+  const { fakeFs, setFile } = createSimulatedWin32Fs(dir);
+
+  const clock = 1_767_300_000_000;
+  const pid1 = 66001;
+  const pid2 = 66002;
+  const pid3 = 66003;
+  const t1 = clock - 3_000;
+  const t2 = clock - 2_000;
+  const t3 = clock - 1_000;
+
+  setFile(progFor(pid3), JSON.stringify({ t: t3 + 200, file: "C:\\repo\\test\\cap.test.mjs" }) + "\n", {
+    birthtimeMs: t3,
+    mtimeMs: t3 + 200,
+  });
+
+  const gates = new Map();
+  let active = 0;
+  let maxObservedActive = 0;
+  const startedPids = [];
+
+  const reader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => [pid1, pid2, pid3].includes(p),
+    fs: fakeFs,
+    maxInFlightProbes: 2,
+    inspectAsync: async (pid) => {
+      startedPids.push(pid);
+      active++;
+      maxObservedActive = Math.max(maxObservedActive, active);
+      try {
+        if (!gates.has(pid)) {
+          let release;
+          const promise = new Promise((r) => {
+            release = r;
+          });
+          gates.set(pid, { promise, release });
+        }
+        await gates.get(pid).promise;
+        return { name: "node.exe", createdMs: t1 - 500 };
+      } finally {
+        active--;
+      }
+    },
+  });
+
+  // Start 2 concurrent reads for pid1 (deduped -> 1 probe)
+  setFile(lockPath, JSON.stringify({ pid: pid1, startedAt: t1, agentId: "agent-1", full: true }) + "\n", { birthtimeMs: t1, mtimeMs: t1 });
+  const r1a = reader.readAsync();
+  const r1b = reader.readAsync();
+  assert.deepEqual(startedPids, [pid1], "same lock identity deduplicates into 1 in-flight probe");
+
+  // Switch lock to pid2 and start read (distinct probe #2, hits cap of 2)
+  setFile(lockPath, JSON.stringify({ pid: pid2, startedAt: t2, agentId: "agent-2", full: true }) + "\n", { birthtimeMs: t2, mtimeMs: t2 });
+  const r2 = reader.readAsync();
+  assert.deepEqual(startedPids, [pid1, pid2]);
+
+  // Switch lock to pid3 while pid1 and pid2 probes are STILL in flight:
+  // Cap (2) is reached -> must NOT spawn a 3rd probe, must NOT block, and must degrade safely to acquired (no unverified reporter).
+  setFile(lockPath, JSON.stringify({ pid: pid3, startedAt: t3, agentId: "agent-3", full: true }) + "\n", { birthtimeMs: t3, mtimeMs: t3 });
+  const r3Fallback = await reader.readAsync();
+  assert.deepEqual(startedPids, [pid1, pid2], "must not spawn beyond maxInFlightProbes cap");
+  assert.equal(maxObservedActive, 2);
+  assert.equal(r3Fallback.available, true);
+  assert.equal(r3Fallback.items.length, 1);
+  assert.equal(r3Fallback.items[0].agentId, "agent-3");
+  assert.equal(r3Fallback.items[0].phase, "acquired", "skipped probe degrades safely to acquired without unverified reporter");
+  assert.equal(r3Fallback.items[0].lastEventAt, null);
+  assert.equal(r3Fallback.items[0].filesSeen, null);
+
+  // Release pid1 and pid2 probes; settle earlier reads
+  gates.get(pid1).release();
+  gates.get(pid2).release();
+  // Provide immediate resolution for pid3 when retried or probed next
+  gates.set(pid3, { promise: Promise.resolve(), release: () => {} });
+  await Promise.all([r1a, r1b, r2]);
+
+  // Now that probe slots are free, reading pid3 MUST actually probe (cache was NOT poisoned by skipped fallback) and attach progress!
+  const r3After = await reader.readAsync();
+  assert.equal(startedPids.includes(pid3), true, "skipped fallback must not poison inspectCache");
+  assert.equal(r3After.available, true);
+  assert.equal(r3After.items[0].agentId, "agent-3");
+  assert.equal(r3After.items[0].phase, "running");
+  assert.equal(r3After.items[0].filesSeen, 1);
+  assert.equal(maxObservedActive <= 2, true);
+});
+
+test("L3: structured privacy assertion allows PID digits inside timestamps/opaque hashes while rejecting actual PID leaks", () => {
+  const pid = 1234;
+  // Valid DTO where observedAt and opaque hash legitimately contain "1234"
+  const cleanDto = {
+    observedAt: 1_767_100_001_234,
+    available: true,
+    unavailableReason: null,
+    queueTotal: 0,
+    source: "primary",
+    items: [
+      {
+        key: "r_0123456789abcdef",
+        phase: "running",
+        agentId: "agent-desk",
+        full: true,
+        source: "primary",
+        reason: null,
+        joinedAt: null,
+        beatAt: null,
+        startedAt: 1_767_100_001_234,
+        lastEventAt: 1_767_100_001_234,
+        finishedAt: null,
+        position: null,
+        total: null,
+        filesSeen: 1,
+        filesSeenIncomplete: false,
+        result: null,
+      },
+    ],
+  };
+  assertNoSensitiveFields(cleanDto, { forbiddenStrings: ["/secret/path"], forbiddenPids: [pid] });
+
+  // Actual PID leak in a forbidden key or non-hash string field MUST fail
+  const leakedKeyDto = { ...cleanDto, items: [{ ...cleanDto.items[0], pid }] };
+  assert.throws(() => assertNoSensitiveFields(leakedKeyDto, { forbiddenPids: [pid] }));
+
+  const leakedStringDto = { ...cleanDto, items: [{ ...cleanDto.items[0], reason: `holder ${pid}` }] };
+  assert.throws(() => assertNoSensitiveFields(leakedStringDto, { forbiddenPids: [pid] }));
 });
