@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { fitSupervisionRows, groupSupervisionRows } from "./floorSupervision";
+import { fitMeasuredSupervisionRows, fitSupervisionRows, groupSupervisionRows } from "./floorSupervision";
 import type { FloorSupervisionCard, FloorSupervisionLandedCard, FloorSupervisionModel } from "./floorSupervision";
 import type { TimelinePromise } from "./timelinePromiseLogic";
 import "./floorSupervision.css";
@@ -63,8 +63,12 @@ function Band({ band, rows, count, onOpenInspector }: {
   const heading = useRef<HTMLHeadingElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [cap, setCap] = useState(PHONE_CAP);
+  const expandedRef = useRef(false);
+  expandedRef.current = expanded;
+  const lastLayoutKey = useRef("");
   const { state, label, empty } = band;
   const total = rows.length;
+  const rowsKey = useMemo(() => rows.map(row => row.key).join("\0"), [rows]);
   const hidden = Math.max(0, total - cap);
 
   useLayoutEffect(() => {
@@ -77,6 +81,7 @@ function Band({ band, rows, count, onOpenInspector }: {
     const pixels = (value: string) => Number.parseFloat(value) || 0;
 
     const measure = () => {
+      if (expandedRef.current || bandEl.querySelector("details[open]")) return;
       const floorStyle = getComputedStyle(floor);
       const rowHeight = pixels(floorStyle.getPropertyValue("--supervision-row-height"));
       if (!rowHeight) {
@@ -94,15 +99,29 @@ function Band({ band, rows, count, onOpenInspector }: {
         - pixels(landedStyle.paddingBottom) - pixels(landedStyle.borderTopWidth) - pixels(landedStyle.borderBottomWidth)
         - (headingEl.getBoundingClientRect().bottom - bandEl.getBoundingClientRect().top) - bandGap
         - pixels(bandStyle.paddingBottom) - pixels(bandStyle.borderBottomWidth);
-      const moreHeight = pixels(floorStyle.getPropertyValue("--supervision-more-height"));
-      // With zero rows only the button remains, with no second band gap.
-      setCap(fitSupervisionRows(total, height, rowHeight, cardGap, moreHeight + bandGap));
+      const moreHeight = pixels(floorStyle.getPropertyValue("--supervision-more-height")) + bandGap;
+      const estimate = fitSupervisionRows(total, height, rowHeight, cardGap, moreHeight);
+      const list = bandEl.querySelector<HTMLUListElement>(":scope > ul.floor-supervision-cards");
+      const layoutKey = `${Math.round(height)}:${rowsKey}`;
+      if (lastLayoutKey.current !== layoutKey) {
+        lastLayoutKey.current = layoutKey;
+        setCap(current => {
+          if (!list || current !== estimate) return estimate;
+          const heights = [...list.children].map(item => item.getBoundingClientRect().height);
+          return Math.min(estimate, fitMeasuredSupervisionRows(heights, total, height, cardGap, moreHeight));
+        });
+        return;
+      }
+      if (!list) return;
+      const heights = [...list.children].map(item => item.getBoundingClientRect().height);
+      const measuredCap = fitMeasuredSupervisionRows(heights, total, height, cardGap, moreHeight);
+      setCap(current => (measuredCap < current ? measuredCap : current));
     };
     measure();
     const observer = new ResizeObserver(measure);
     for (const element of [body, headingEl, summary]) observer.observe(element);
     return () => observer.disconnect();
-  }, [total]);
+  }, [total, rowsKey, cap]);
 
   const open = expanded && hidden > 0;
   const visibleRows = rows.slice(0, open ? total : cap);

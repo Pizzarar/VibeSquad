@@ -3,7 +3,7 @@ import test from "node:test";
 import { buildFloorModel } from "../src/floorLogic.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
-import { buildFloorSupervision, floorSupervisionState, fitSupervisionRows, groupSupervisionRows } from "../src/floorSupervision.ts";
+import { buildFloorSupervision, floorSupervisionState, fitMeasuredSupervisionRows, fitSupervisionRows, groupSupervisionRows } from "../src/floorSupervision.ts";
 
 const now = Date.parse("2026-12-31T16:00:00Z");
 const item = (band, rowKey, fields = {}) => ({
@@ -235,6 +235,11 @@ test("desktop cap fits complete rows and reserves the more control only when nee
   assert.equal(fitSupervisionRows(5, 324, 60, 6, 32), 5);
   assert.equal(fitSupervisionRows(5, 323, 60, 6, 32), 4);
   assert.equal(fitSupervisionRows(5, 10, 60, 6, 32), 0);
+  // Variable-height dense cards shrink cleanly so Show more stays inside the band.
+  assert.equal(fitMeasuredSupervisionRows([82, 82, 82, 82, 82, 82, 82], 26, 670, 6, 32), 7);
+  assert.equal(fitMeasuredSupervisionRows([115, 115, 115, 115, 115, 115, 115], 8, 670, 6, 32), 5);
+  assert.equal(fitMeasuredSupervisionRows([115, 115, 115, 115, 115], 5, 670, 6, 32), 5);
+  assert.equal(fitMeasuredSupervisionRows([700], 3, 670, 6, 32), 0);
 });
 
 test("groups canonical promise parts within a state and preserves their reasons and inspection", () => {

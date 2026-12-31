@@ -376,3 +376,24 @@ export function fitSupervisionRows(total: number, height: number, rowHeight: num
   if (total * (rowHeight + gap) - gap <= height) return total;
   return Math.max(0, Math.floor((height - moreHeight + gap) / (rowHeight + gap)));
 }
+
+/** Fit rendered variable-height rows inside available height, reserving moreHeight unless every row fits. */
+export function fitMeasuredSupervisionRows(
+  heights: readonly number[],
+  total: number,
+  height: number,
+  gap: number,
+  moreHeight: number,
+): number {
+  if (!total || !heights.length) return 0;
+  let used = 0;
+  let fits = 0;
+  for (let i = 0; i < heights.length; i++) {
+    const nextUsed = i === 0 ? heights[i] : used + gap + heights[i];
+    const needed = i + 1 === total ? nextUsed : nextUsed + moreHeight;
+    if (needed > height) break;
+    used = nextUsed;
+    fits = i + 1;
+  }
+  return fits;
+}
