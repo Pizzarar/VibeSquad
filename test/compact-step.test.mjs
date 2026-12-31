@@ -488,15 +488,15 @@ const COMPACTED = { kind: "timeline", type: "compacted" };
 const DIRECT_LOG = () => [ev("status", { status: "idle" }), ev("input", { text: "/compact x" }), ev("status", { status: "running" })];
 const STEERED_LOG = () => [ev("status", { status: "idle" }), ev("input", { text: "New team log event" }), ev("status", { status: "running" }), ev("input", { text: "/compact x" }), ev("status", { status: "running" })];
 
-test("compact-step logs ms=0 when the clock rolls back during a send", async (t) => {
+test("compact-step logs ms=0 when the elapsed clock rolls back during a send", async () => {
   let now = 10_000;
-  t.mock.method(Date, "now", () => now);
   const agent = K("rn-clock-rollback");
   const { c, lines } = scripted(agent, {
     onSend() {
       now -= 1_000;
       throw new Error("runner down");
     },
+    opts: { nowMs: () => now },
   });
 
   const res = await c.run(agent);
@@ -532,9 +532,90 @@ test("compact-step honors a zero settle window after a clock rollback", async (t
 
   const res = await c.run(agent);
   assert.equal(res.outcome, "ok");
-  assert.match(lines[0], /\bms=0\b/);
+  assert.match(lines[0], /\bms=\d+\b/);
   assert.equal(fetches, 2);
   assert.equal(reads, 1);
+});
+
+test("compact-step bounds a positive settle window when Date.now rolls back mid-wait", async (t) => {
+  let wallNow = 10_000;
+  t.mock.method(Date, "now", () => wallNow);
+  let fetches = 0;
+  let reads = 0;
+  const agent = K("rn-settle-positive-rollback");
+  const { c, lines } = scripted(agent, {
+    onSend(_n, later) {
+      later(0, COMPACTED);
+      return { queued: false };
+    },
+    fresh() {
+      fetches++;
+      if (fetches >= 2) wallNow -= 60_000;
+      return {};
+    },
+    events() {
+      reads++;
+      wallNow -= 60_000;
+      return [];
+    },
+    opts: { settleMs: 120 },
+  });
+
+  const t0 = performance.now();
+  const res = await c.run(agent);
+  const elapsed = performance.now() - t0;
+  assert.equal(res.outcome, "ok");
+  assert.ok(fetches >= 3, `expected usedNow to poll across the settle window, got fetches=${fetches}`);
+  assert.ok(reads >= 2, `expected spendOf to poll across the settle window, got reads=${reads}`);
+  assert.ok(elapsed < 1_000, `settle window extended by wall-clock rollback: ${elapsed}ms`);
+  const loggedMs = Number(lines[0].match(/\bms=(\d+)\b/)?.[1]);
+  assert.ok(Number.isFinite(loggedMs) && loggedMs >= 100, `expected monotonic ms in log, got: ${lines[0]}`);
+});
+
+test("compact-step bounds positive turn and queue timeouts when Date.now rolls back mid-wait", async (t) => {
+  let wallNow = 10_000;
+  t.mock.method(Date, "now", () => wallNow);
+
+  const turnAgent = K("rn-turn-timeout-rollback");
+  let turnFetches = 0;
+  const turn = scripted(turnAgent, {
+    onSend() {
+      wallNow -= 60_000;
+      return { queued: false };
+    },
+    fresh() {
+      turnFetches++;
+      wallNow -= 60_000;
+      return {};
+    },
+    opts: { timeoutMs: 80, idlePollMs: 15 },
+  });
+  const t0 = performance.now();
+  const turnRes = await turn.c.run(turnAgent, { hardCap: 999_999 });
+  const turnElapsed = performance.now() - t0;
+  assert.equal(turnRes.outcome, "timeout");
+  assert.equal(turnRes.reason, "turn");
+  assert.ok(turnFetches >= 2, `expected hard-cap poll rollback during turn timeout, got ${turnFetches}`);
+  assert.ok(turnElapsed < 1_000, `turn timeout extended by wall-clock rollback: ${turnElapsed}ms`);
+  const turnLoggedMs = Number(turn.lines[0].match(/\bms=(\d+)\b/)?.[1]);
+  assert.ok(Number.isFinite(turnLoggedMs) && turnLoggedMs >= 50, `expected monotonic ms in turn log, got: ${turn.lines[0]}`);
+
+  const queueAgent = K("rn-queue-timeout-rollback");
+  const queue = scripted(queueAgent, {
+    onSend() {
+      wallNow -= 60_000;
+      return { queued: true };
+    },
+    opts: { queueTimeoutMs: 80 },
+  });
+  const q0 = performance.now();
+  const queueRes = await queue.c.run(queueAgent);
+  const queueElapsed = performance.now() - q0;
+  assert.equal(queueRes.outcome, "timeout");
+  assert.equal(queueRes.reason, "queue");
+  assert.ok(queueElapsed < 1_000, `queue timeout extended by wall-clock rollback: ${queueElapsed}ms`);
+  const queueLoggedMs = Number(queue.lines[0].match(/\bms=(\d+)\b/)?.[1]);
+  assert.ok(Number.isFinite(queueLoggedMs) && queueLoggedMs >= 50, `expected monotonic ms in queue log, got: ${queue.lines[0]}`);
 });
 
 test("K2a defaults: 240s /compact turn timeout", () => {

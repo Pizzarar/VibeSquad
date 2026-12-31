@@ -146,7 +146,7 @@ const busyForCompact = (agent, retryTurnError) => {
  * timeoutMs (from turn start), queueTimeoutMs (while the /compact waits in the runner queue), settleMs, idlePollMs (hard-cap meter
  * poll while the turn runs), readEvents(id) (parsed runner-log events for the spend figure; default reads the agent log under
  * VIBESQUAD_HOME), pending (Set of agent ids with a run in flight; default the shared compactPending, read by lead-handoff
- * evaluateLead). run() never throws; its outcome is one of ok | still-over | failed | timeout | skipped (skipped carries a reason and
+ * evaluateLead), nowMs (monotonic clock in ms; default () => performance.now()). run() never throws; its outcome is one of ok | still-over | failed | timeout | skipped (skipped carries a reason and
  * sends nothing). Non-ok outcomes carry a reason, also on the metric line (reason=, attempts=; K2a / usa-77).
  *
  * One send per run (K2a cleanup, @per unit-per-k2a-drop-guards): the C2 / C3 / C4 retry guards were dropped once Bug idea-868/869
@@ -170,6 +170,7 @@ export function createCompactor({
   idlePollMs = 1_000,
   readEvents = readAgentLogTail,
   pending = compactPending,
+  nowMs = () => performance.now(),
 } = {}) {
   const tried = new Set(); // agent ids: one compaction per agent, even before the label write lands or across a replay
   const overCap = (agent, hardCap) => Number.isFinite(hardCap) && !!agent && leadUsedTokens(agent) >= hardCap;
@@ -215,12 +216,12 @@ export function createCompactor({
   async function awaitCompact(w, queued, id, hardCap) {
     let started = !queued; // a direct delivery opened a turn at send time
     let sawStarted = false; // avoids treating a direct delivery's own turn_started as a foreign turn
-    let deadline = Date.now() + (started ? timeoutMs : queueTimeoutMs);
+    let deadline = nowMs() + (started ? timeoutMs : queueTimeoutMs);
     let sawNoBoundary = false;
     let foreignTurn = false;
     const poll = Number.isFinite(hardCap);
     for (;;) {
-      const left = deadline - Date.now();
+      const left = deadline - nowMs();
       if (left <= 0) return sawNoBoundary ? "no-boundary" : started ? "turn-timeout" : "queue-timeout";
       const s = await w.next(started && poll ? Math.min(left, idlePollMs) : left);
       if (s === "compacted") return "compacted";
@@ -233,7 +234,7 @@ export function createCompactor({
         continue;
       }
       if (s === "started") {
-        if (!started) { started = true; sawStarted = true; deadline = Date.now() + timeoutMs; }
+        if (!started) { started = true; sawStarted = true; deadline = nowMs() + timeoutMs; }
         else if (sawStarted || sawNoBoundary) foreignTurn = true;
         else sawStarted = true;
         continue;
@@ -252,19 +253,19 @@ export function createCompactor({
   }
 
   async function usedNow(id, before) {
-    const t0 = Date.now();
+    const t0 = nowMs();
     let used = before;
     for (;;) {
       const fresh = (await runner.fetchAgent(id).catch(() => null))?.agent;
       if (fresh) used = leadUsedTokens(fresh);
-      if (used < before || Math.max(0, Date.now() - t0) >= settleMs) return used;
+      if (used < before || Math.max(0, nowMs() - t0) >= settleMs) return used;
       await new Promise((r) => setTimeout(r, 100));
     }
   }
 
   /** The /compact turn's spend + summary off the log; waits up to settleMs for its turn_done to land (compacted fires just before it). */
   async function spendOf(id) {
-    const t0 = Date.now();
+    const t0 = nowMs();
     for (;;) {
       let r = null;
       let summary = null;
@@ -273,7 +274,7 @@ export function createCompactor({
         r = compactSpendFromLog(events);
         summary = compactSummaryFromLog(events);
       } catch { /* unreadable log: no spend figure */ }
-      if (r?.costUsd !== undefined || Math.max(0, Date.now() - t0) >= settleMs) {
+      if (r?.costUsd !== undefined || Math.max(0, nowMs() - t0) >= settleMs) {
         return r ? { ...r, ...(summary ? { summary } : {}) } : (summary ? { summary } : null);
       }
       await new Promise((res) => setTimeout(res, 50));
@@ -310,7 +311,7 @@ export function createCompactor({
 
     const before = leadUsedTokens(agent);
     tried.add(id);
-    const startedAt = Date.now();
+    const startedAt = nowMs();
     let attempts = 0;
     const finish = (outcome, extra = {}) => {
       const { costUsd, tokens, ...rest } = extra;
@@ -323,7 +324,7 @@ export function createCompactor({
         ...(tokens != null ? { tokens } : {}),
       };
       try {
-        const elapsed = Math.max(0, Date.now() - startedAt);
+        const elapsed = Math.max(0, Math.round(nowMs() - startedAt));
         // Field order is parsed by providers-catalog readCompactStepEvents: new fields (reason, attempts) go after tokens. Lines
         // written before the K2a cleanup may also end in retries= / c2Ignored=; the parser ignores both.
         log({
