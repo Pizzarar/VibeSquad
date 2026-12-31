@@ -51,7 +51,7 @@ function bindRoot(root, platform) {
 
 /** Each open takes one name relative to an already opened directory. O_NOFOLLOW applies at every hop. */
 function openScratchFile(path, root, { identity, mount }, secretsDir) {
-  assert(typeof path === "string" && path.startsWith(root + "/") && !/[\x00-\x1f\x7f\\]/.test(path));
+  assert(typeof path === "string" && Buffer.byteLength(path) <= 4096 && path.startsWith(root + "/") && !/[\x00-\x1f\x7f\\]/.test(path));
   const segments = path.slice(root.length + 1).split("/");
   assert(segments.every((part) => part && part !== "." && part !== ".."));
   assert(!segments[0].startsWith("."));

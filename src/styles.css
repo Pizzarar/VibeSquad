@@ -4447,6 +4447,18 @@ html, body, #root { overflow-x: hidden; }
 .tl-icode { color: var(--muted); cursor: text; }
 .tl-file-link.tl-icode { color: var(--cyan-t); cursor: pointer; }
 .tl-file-link:hover { text-decoration: underline; }
+.tl-scratch-download {
+  min-height: 24px;
+  margin-inline: 0.4em;
+  padding: 2px 6px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--cyan-t);
+  font: inherit;
+  cursor: pointer;
+}
+.tl-scratch-download:disabled { opacity: 0.6; cursor: wait; }
 
 /* Context refs (`` `msg:-N` `` / `` `idea-N` ``): cyan + clickable like a file link. */
 .tl-ref-link.tl-icode { color: var(--cyan-t); cursor: pointer; }
