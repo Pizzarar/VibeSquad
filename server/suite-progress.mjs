@@ -36,6 +36,8 @@ export const MAX_DISTINCT_FILES = 10_000;
 export const MAX_CACHED_RUNS = 8;
 export const INSPECT_CACHE_TTL_MS = 30_000;
 export const WIN_INSPECT_TIMEOUT_MS = 10_000;
+export const MAX_IN_FLIGHT_PROBES = 4;
+export const MAX_READ_RETRIES = 2;
 
 const MAX_PID = 2_147_483_647;
 const PROGRESS_PREFIX = "vibesquad-npm-test-progress-";
@@ -95,13 +97,39 @@ function positiveNum(value) {
 }
 
 function cleanAgentId(value) {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed ? trimmed : null;
+  if (typeof value !== "string" || value.length === 0) return null;
+  if (value !== value.trim()) return null;
+  return value;
+}
+
+function hasInvalidAgentId(value) {
+  return value !== null && value !== undefined && value !== "" && cleanAgentId(value) === null;
 }
 
 function sameRun(a, b) {
   return !!a && !!b && a.pid === b.pid && a.startedAt === b.startedAt;
+}
+
+function sameLockIdentity(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (!sameRun(a, b)) return false;
+  if (a.source !== b.source || a.lockFile !== b.lockFile) return false;
+  if (a.agentId !== b.agentId || a.rawAgentId !== b.rawAgentId) return false;
+  if (a.full !== b.full || a.mirrorOf !== b.mirrorOf) return false;
+  if (a.ino > 0 || b.ino > 0) {
+    if (a.dev !== b.dev || a.ino !== b.ino) return false;
+  } else if (a.birthtimeMs > 0 || b.birthtimeMs > 0) {
+    if (a.birthtimeMs !== b.birthtimeMs) return false;
+  } else if (a.mtimeMs !== b.mtimeMs) {
+    return false;
+  }
+  if (a.size !== null && b.size !== null && a.size !== b.size) return false;
+  return true;
+}
+
+function probeKeyForHolder(holder) {
+  return `${holder.source}|${holder.lockFile}|${holder.pid}|${holder.startedAt}|${holder.dev}|${holder.ino}|${holder.birthtimeMs}`;
 }
 
 function pathLibFor(platform) {
@@ -261,9 +289,14 @@ function parseLockRecord(data, stat, { dir, lockFile, source }) {
     pid,
     startedAt,
     agentId: cleanAgentId(data.agentId),
+    rawAgentId: typeof data.agentId === "string" ? data.agentId : null,
     full: typeof data.full === "boolean" ? data.full : null,
     mirrorOf: typeof data.mirrorOf === "string" ? data.mirrorOf : null,
+    dev: finiteNum(stat?.dev) ?? 0,
+    ino: finiteNum(stat?.ino) ?? 0,
+    birthtimeMs: finiteNum(stat?.birthtimeMs) ?? 0,
     mtimeMs: finiteNum(stat?.mtimeMs) ?? startedAt,
+    size: finiteNum(stat?.size) ?? null,
   };
 }
 
@@ -279,6 +312,7 @@ function parseLastRecord(data, { source }) {
     startedAt,
     finishedAt,
     agentId: cleanAgentId(data.agentId),
+    rawAgentId: typeof data.agentId === "string" ? data.agentId : null,
     full: typeof data.full === "boolean" ? data.full : null,
     died,
     reason: died ? (data.reason === "stale" ? "holder-stale" : "holder-died") : null,
@@ -386,7 +420,9 @@ function pickNewerLast(primaryLast, legacyLast) {
 
 function isCausalWaitMatch(waitEntry, record) {
   if (!waitEntry || !record) return false;
-  if (cleanAgentId(waitEntry.agentId) !== cleanAgentId(record.agentId)) return false;
+  const recordRawAgentId = record.rawAgentId !== undefined ? record.rawAgentId : record.agentId;
+  if (hasInvalidAgentId(waitEntry.agentId) || hasInvalidAgentId(recordRawAgentId)) return false;
+  if (cleanAgentId(waitEntry.agentId) !== cleanAgentId(recordRawAgentId)) return false;
   if (!isValidPid(waitEntry.pid) || waitEntry.pid !== record.pid) return false;
   const joinedAt = positiveNum(waitEntry.at);
   if (joinedAt === null || !Number.isFinite(record.startedAt)) return false;
@@ -424,7 +460,12 @@ export function createSuiteProgressReader(options = {}) {
     maxDistinctFiles = MAX_DISTINCT_FILES,
     maxCachedRuns = MAX_CACHED_RUNS,
     inspectCacheTtlMs = INSPECT_CACHE_TTL_MS,
+    maxInFlightProbes = MAX_IN_FLIGHT_PROBES,
+    maxReadRetries = MAX_READ_RETRIES,
   } = options;
+
+  const effectiveMaxInFlightProbes = Math.max(1, Math.floor(Number(maxInFlightProbes) || MAX_IN_FLIGHT_PROBES));
+  const effectiveMaxReadRetries = Math.max(0, Math.floor(Number.isFinite(maxReadRetries) ? maxReadRetries : MAX_READ_RETRIES));
 
   const hasCustomInspect = typeof options.inspect === "function";
   const effectiveInspectAsync =
@@ -441,6 +482,7 @@ export function createSuiteProgressReader(options = {}) {
   const runCache = new Map();
   const inspectCache = new Map();
   const inspectInFlight = new Map();
+  let activeInFlightProbes = 0;
   let cacheGen = 0;
 
   function rememberRun(cacheKey, cursor) {
@@ -452,83 +494,106 @@ export function createSuiteProgressReader(options = {}) {
     }
   }
 
-  function inspectProcessCached(pid, startedAt, currentTime) {
-    if (!inspect || !isValidPid(pid)) return null;
-    const key = `${pid}:${startedAt}`;
+  function inspectProcessCached(holder, currentTime) {
+    if (!inspect || !holder || !isValidPid(holder.pid)) return null;
+    const key = probeKeyForHolder(holder);
     const hit = inspectCache.get(key);
     if (hit && currentTime - hit.at < inspectCacheTtlMs) return hit.value;
     let value = null;
     try {
-      const raw = inspect(pid);
+      const raw = inspect(holder.pid);
       if (raw && Number.isFinite(raw.createdMs)) {
         value = { createdMs: raw.createdMs };
       }
     } catch {
       value = null;
     }
-    if (inspectCache.size >= 32) inspectCache.clear();
-    inspectCache.set(key, { at: currentTime, value });
+    if (value !== null) {
+      if (inspectCache.size >= 32) inspectCache.clear();
+      inspectCache.set(key, { at: currentTime, value });
+    }
     return value;
   }
 
-  async function inspectProcessCachedAsync(pid, startedAt, currentTime) {
-    if (!effectiveInspectAsync || !isValidPid(pid)) return null;
-    const key = `${pid}:${startedAt}`;
+  async function inspectProcessCachedAsync(holder, currentTime) {
+    if (!effectiveInspectAsync || !holder || !isValidPid(holder.pid)) {
+      return { proc: null, probeSkipped: false, awaited: false };
+    }
+    const key = probeKeyForHolder(holder);
     const hit = inspectCache.get(key);
-    if (hit && currentTime - hit.at < inspectCacheTtlMs) return hit.value;
+    if (hit && currentTime - hit.at < inspectCacheTtlMs) {
+      return { proc: hit.value, probeSkipped: false, awaited: false };
+    }
     const pending = inspectInFlight.get(key);
-    if (pending) return pending;
+    if (pending) {
+      const proc = await pending;
+      return { proc, probeSkipped: false, awaited: true };
+    }
+    if (activeInFlightProbes >= effectiveMaxInFlightProbes) {
+      return { proc: null, probeSkipped: true, awaited: false };
+    }
 
     const genAtStart = cacheGen;
+    activeInFlightProbes++;
     const probe = (async () => {
       let value = null;
       try {
-        const raw = await effectiveInspectAsync(pid);
+        const raw = await effectiveInspectAsync(holder.pid);
         if (raw && Number.isFinite(raw.createdMs)) {
           value = { createdMs: raw.createdMs };
         }
       } catch {
         value = null;
       }
-      if (cacheGen === genAtStart) {
+      if (cacheGen === genAtStart && value !== null) {
         if (inspectCache.size >= 32) inspectCache.clear();
         inspectCache.set(key, { at: now(), value });
       }
       return value;
     })().finally(() => {
+      activeInFlightProbes = Math.max(0, activeInFlightProbes - 1);
       if (inspectInFlight.get(key) === probe) inspectInFlight.delete(key);
     });
 
     inspectInFlight.set(key, probe);
-    return probe;
+    const proc = await probe;
+    return { proc, probeSkipped: false, awaited: true };
   }
 
   function evaluateHolderWithProc(holder, proc, currentTime) {
     if (proc && proc.createdMs > holder.startedAt + progressStartSkewMs) {
-      return { status: "stale", reason: "pid-reused" };
+      return { status: "stale", reason: "pid-reused", unverified: false };
     }
     if (currentTime - holder.mtimeMs >= staleMs) {
-      return { status: "stale", reason: "holder-stale" };
+      return { status: "stale", reason: "holder-stale", unverified: false };
     }
-    return { status: "live", reason: null };
+    return { status: "live", reason: null, unverified: false };
   }
 
   function evaluateHolder(holder, currentTime) {
     if (!holder) return null;
     if (!alive(holder.pid)) {
-      return { status: "stale", reason: "holder-dead" };
+      return { status: "stale", reason: "holder-dead", unverified: false };
     }
-    const proc = inspectProcessCached(holder.pid, holder.startedAt, currentTime);
+    const proc = inspectProcessCached(holder, currentTime);
     return evaluateHolderWithProc(holder, proc, currentTime);
   }
 
   async function evaluateHolderAsync(holder, currentTime) {
-    if (!holder) return null;
+    if (!holder) return { evaluation: null, awaited: false };
     if (!alive(holder.pid)) {
-      return { status: "stale", reason: "holder-dead" };
+      return { evaluation: { status: "stale", reason: "holder-dead", unverified: false }, awaited: false };
     }
-    const proc = await inspectProcessCachedAsync(holder.pid, holder.startedAt, currentTime);
-    return evaluateHolderWithProc(holder, proc, currentTime);
+    const { proc, probeSkipped, awaited } = await inspectProcessCachedAsync(holder, currentTime);
+    const evalTime = awaited ? Math.max(currentTime, now()) : currentTime;
+    if (awaited && !proc && !alive(holder.pid)) {
+      return { evaluation: { status: "stale", reason: "holder-dead", unverified: false }, awaited };
+    }
+    const ev = evaluateHolderWithProc(holder, proc, evalTime);
+    return {
+      evaluation: probeSkipped ? { ...ev, unverified: true } : ev,
+      awaited,
+    };
   }
 
   function selectHolder(primaryHolder, primaryEval, legacyHolder, legacyEval, paths) {
@@ -663,6 +728,7 @@ export function createSuiteProgressReader(options = {}) {
             }
 
             const lines = text.split("\n");
+            const eventReadTime = Math.max(currentTime, now());
             let sawOldEvent = false;
             let nextLastEventAt = cursor.lastEventAt;
             let nextFilesCapped = cursor.filesCapped;
@@ -684,7 +750,7 @@ export function createSuiteProgressReader(options = {}) {
                 sawOldEvent = true;
                 break;
               }
-              if (t > currentTime + progressFutureSkewMs) {
+              if (t > eventReadTime + progressFutureSkewMs) {
                 continue;
               }
               if (nextLastEventAt === null || t > nextLastEventAt) {
@@ -894,7 +960,7 @@ export function createSuiteProgressReader(options = {}) {
     };
   }
 
-  function finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt, recheckEvalOverride = null) {
+  function finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt) {
     const { paths, primaryHolder, legacyHolder, primaryLast, legacyLast, queueFold } = raw;
     const chosen = selectHolder(primaryHolder, primaryEval, legacyHolder, legacyEval, paths);
 
@@ -917,9 +983,16 @@ export function createSuiteProgressReader(options = {}) {
         activeRunMatchTarget = matchedLast;
         runCache.delete(cacheKey);
       } else if (evaluation.status === "live") {
-        const prog = readProgressForHolder(holder, currentTime);
+        const prog = evaluation.unverified
+          ? {
+              phase: "acquired",
+              lastEventAt: null,
+              filesSeen: null,
+              filesSeenIncomplete: false,
+            }
+          : readProgressForHolder(holder, currentTime);
 
-        // Recheck lock identity after reading reporter before publishing.
+        // Recheck exact lock identity after reading reporter before publishing.
         const recheck = readJsonFile(holder.lockFile, { fs, maxBytes: maxLockBytes });
         if (recheck.status === "ok") {
           const recheckHolder = parseLockRecord(recheck.data, recheck.stat, {
@@ -929,7 +1002,7 @@ export function createSuiteProgressReader(options = {}) {
           });
           if (!recheckHolder) {
             runCache.delete(cacheKey);
-            if (attempt < 1) return { kind: "retry" };
+            if (attempt < effectiveMaxReadRetries) return { kind: "retry" };
             return {
               kind: "done",
               snapshot: {
@@ -942,37 +1015,23 @@ export function createSuiteProgressReader(options = {}) {
               },
             };
           }
-          if (!sameRun(recheckHolder, holder)) {
+          if (!sameLockIdentity(recheckHolder, holder)) {
             runCache.delete(cacheKey);
-            if (attempt < 1) return { kind: "retry" };
-            if (!recheckEvalOverride) {
-              return { kind: "need-recheck-eval", recheckHolder };
-            }
-            activeRunItem = makeBaseItem({
-              key: hashKey("r", `${recheckHolder.pid}:${recheckHolder.startedAt}`),
-              phase: recheckEvalOverride.status === "live" ? "acquired" : "stale",
-              agentId: recheckHolder.agentId,
-              full: recheckHolder.full,
-              source: recheckHolder.source,
-              reason: recheckEvalOverride.reason,
-            });
-            activeRunItem.startedAt = recheckHolder.startedAt;
-            activeRunMatchTarget = recheckHolder;
-          } else {
-            activeRunItem = makeBaseItem({
-              key: hashKey("r", `${holder.pid}:${holder.startedAt}`),
-              phase: prog.phase,
-              agentId: holder.agentId,
-              full: holder.full,
-              source: holder.source,
-            });
-            activeRunItem.startedAt = holder.startedAt;
-            activeRunItem.lastEventAt = prog.lastEventAt;
-            activeRunItem.filesSeen = prog.filesSeen;
-            activeRunItem.filesSeenIncomplete = prog.filesSeenIncomplete;
-            activeRunMatchTarget = holder;
-            if (prog.phase === "running") activeCacheKeys.add(cacheKey);
+            return { kind: "retry" };
           }
+          activeRunItem = makeBaseItem({
+            key: hashKey("r", `${holder.pid}:${holder.startedAt}`),
+            phase: prog.phase,
+            agentId: holder.agentId,
+            full: holder.full,
+            source: holder.source,
+          });
+          activeRunItem.startedAt = holder.startedAt;
+          activeRunItem.lastEventAt = prog.lastEventAt;
+          activeRunItem.filesSeen = prog.filesSeen;
+          activeRunItem.filesSeenIncomplete = prog.filesSeenIncomplete;
+          activeRunMatchTarget = holder;
+          if (prog.phase === "running") activeCacheKeys.add(cacheKey);
         } else if (recheck.status === "missing") {
           // Lock vanished while reading reporter: recheck result before deciding finished vs cleared.
           runCache.delete(cacheKey);
@@ -986,13 +1045,14 @@ export function createSuiteProgressReader(options = {}) {
           }
           // Else: cancelled / vanished with no result -> observation cleared.
         } else {
-          // Transient error rechecking lock: do not publish unverified reporter evidence.
+          // Transient error or unsafe/corrupt lock recheck: fail closed, never publish unverified evidence.
+          const reason = recheck.status === "error" ? "read-error" : "lock-unsafe";
           return {
             kind: "done",
             snapshot: {
               observedAt: currentTime,
               available: false,
-              unavailableReason: "read-error",
+              unavailableReason: reason,
               queueTotal: 0,
               source: "none",
               items: [],
@@ -1110,27 +1170,77 @@ export function createSuiteProgressReader(options = {}) {
     const primaryEval = evaluateHolder(raw.primaryHolder, currentTime);
     const legacyEval = evaluateHolder(raw.legacyHolder, currentTime);
     const step = finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt);
-    if (step.kind === "retry") return readOnce(attempt + 1);
-    if (step.kind === "need-recheck-eval") {
-      const recheckEval = evaluateHolder(step.recheckHolder, currentTime);
-      return finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt, recheckEval).snapshot;
+    if (step.kind === "retry") {
+      if (attempt < effectiveMaxReadRetries) return readOnce(attempt + 1);
+      return {
+        observedAt: Math.max(currentTime, now()),
+        available: false,
+        unavailableReason: "read-error",
+        queueTotal: 0,
+        source: "none",
+        items: [],
+      };
     }
     return step.snapshot;
   }
 
   async function readOnceAsync(attempt = 0) {
-    const currentTime = now();
-    const raw = readRawSources(currentTime);
+    const startTime = now();
+    const raw = readRawSources(startTime);
     if (raw.unavailable) return raw.unavailable;
-    const [primaryEval, legacyEval] = await Promise.all([
-      evaluateHolderAsync(raw.primaryHolder, currentTime),
-      evaluateHolderAsync(raw.legacyHolder, currentTime),
+    const [primaryRes, legacyRes] = await Promise.all([
+      evaluateHolderAsync(raw.primaryHolder, startTime),
+      evaluateHolderAsync(raw.legacyHolder, startTime),
     ]);
-    const step = finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt);
-    if (step.kind === "retry") return readOnceAsync(attempt + 1);
-    if (step.kind === "need-recheck-eval") {
-      const recheckEval = await evaluateHolderAsync(step.recheckHolder, currentTime);
-      return finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt, recheckEval).snapshot;
+
+    const anyAwaited = primaryRes.awaited || legacyRes.awaited;
+    let effectiveTime = startTime;
+    let effectiveRaw = raw;
+    let primaryEval = primaryRes.evaluation;
+    let legacyEval = legacyRes.evaluation;
+
+    if (anyAwaited) {
+      effectiveTime = Math.max(startTime, now());
+      const postRaw = readRawSources(effectiveTime);
+      if (postRaw.unavailable) return postRaw.unavailable;
+
+      const primarySame = sameLockIdentity(raw.primaryHolder, postRaw.primaryHolder);
+      const legacySame = sameLockIdentity(raw.legacyHolder, postRaw.legacyHolder);
+
+      if (!primarySame || !legacySame) {
+        if (attempt < effectiveMaxReadRetries) {
+          return readOnceAsync(attempt + 1);
+        }
+        if (!postRaw.primaryHolder && !postRaw.legacyHolder) {
+          effectiveRaw = postRaw;
+          primaryEval = null;
+          legacyEval = null;
+        } else {
+          return {
+            observedAt: effectiveTime,
+            available: false,
+            unavailableReason: "read-error",
+            queueTotal: 0,
+            source: "none",
+            items: [],
+          };
+        }
+      } else {
+        effectiveRaw = postRaw;
+      }
+    }
+
+    const step = finalizeSnapshot(effectiveTime, effectiveRaw, primaryEval, legacyEval, attempt);
+    if (step.kind === "retry") {
+      if (attempt < effectiveMaxReadRetries) return readOnceAsync(attempt + 1);
+      return {
+        observedAt: Math.max(effectiveTime, now()),
+        available: false,
+        unavailableReason: "read-error",
+        queueTotal: 0,
+        source: "none",
+        items: [],
+      };
     }
     return step.snapshot;
   }
