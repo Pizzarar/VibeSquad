@@ -81,6 +81,8 @@ test("landed data folds once, counts ET today, and keeps restart waits Frozen", 
   assert.deepEqual(preview.frozen.map(card => [card.key, card.reason]), [
     [restart.rowKey, "Waiting for restart"], [mapOnly.key, "Waiting for restart"],
   ]);
+  // A restart wait can roll up a group with unfinished siblings.
+  assert.deepEqual(preview.frozen.map(card => card.outcome), [null, null]);
   assert.deepEqual(preview.coming, []);
 });
 
@@ -197,6 +199,11 @@ test("finished cards reuse exact completion context and promise assignments", ()
   assert.equal(items[0].scope, "Milestone");
   assert.equal(items[0].outcome, "Retry resumes from the saved cursor");
   assert.deepEqual(items[0].part, { promiseId: "p", partId: "retry", title: "Retry" });
+
+  const rawStatus = { ...status, laneFeatureUnits: { "sample/desk": [{
+    ...status.laneFeatureUnits["sample/desk"][0], status: " DONE ",
+  }] } };
+  assert.equal(buildFloorSupervision(base, { ...options, status: rawStatus }).landed.items[0].scope, "Milestone");
 
   const stale = task("exact", "milestone", "Outcome for an earlier landing", "1234567");
   const duplicate = [...status.laneFeatureUnits["sample/desk"], ...status.laneFeatureUnits["sample/desk"]];
