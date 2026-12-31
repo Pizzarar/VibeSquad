@@ -275,6 +275,31 @@ test("readQueue folds join/beat/done and skips dead pids and silent waiters", (t
   const q = readQueue(paths, { now, beatStaleMs: 120_000 });
   assert.deepEqual(q.live.map((e) => e.id), ["beaten", "fresh"]);
   assert.deepEqual([...q.known].sort(), ["beaten", "dead", "fresh", "silent"]);
+  assert.equal(q.live[1].full, undefined, "absent full stays omitted for legacy waiters");
+});
+
+test("waitForSlot records full boolean in queue join lines and readQueue preserves it", { timeout: 30000 }, async (t) => {
+  const paths = suitePaths(tmp(t));
+  const held = tryAcquireSlot(paths, { agentId: "holder", full: true });
+  const waits = [];
+  const fullWait = waitForSlot(paths, { agentId: "w-full", full: true, pollMs: 20, onWait: (w) => waits.push(["full", w.position]) });
+  await until(() => readQueue(paths).live.length === 1, "full waiter queued");
+  const partialWait = waitForSlot(paths, { agentId: "w-partial", full: false, pollMs: 20, onWait: (w) => waits.push(["partial", w.position]) });
+  await until(() => readQueue(paths).live.length === 2, "partial waiter queued");
+  assert.deepEqual(
+    readQueue(paths).live.map((e) => ({ agentId: e.agentId, full: e.full })),
+    [
+      { agentId: "w-full", full: true },
+      { agentId: "w-partial", full: false },
+    ],
+  );
+  finishSlot(paths, held);
+  const s1 = await fullWait;
+  assert.equal(s1.agentId, "w-full");
+  finishSlot(paths, s1);
+  const s2 = await partialWait;
+  assert.equal(s2.agentId, "w-partial");
+  finishSlot(paths, s2);
 });
 
 test("a waiter whose queue line was compacted away re-joins and still gets the slot", { timeout: 30000 }, async (t) => {
