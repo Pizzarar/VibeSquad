@@ -916,3 +916,296 @@ test("laneOpenWork (idea-4525): includeSpec drops S10 rule line and suppresses b
   });
   assert.deepEqual(items, ["spec block S11"]);
 });
+
+// ---- idea-4018: skip idle-lane nudges & escalations for leads drained for an open restart ---------------------------
+
+function setupDrain({ lane = "bug", agents, units = [{ id: "u1", status: "todo", goal: "do work" }], openWork, startAt = Date.parse("2026-12-27T15:16:00Z") } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-4018-"));
+  dirs.push(home);
+  const teams = [{ id: "vs", name: "VS", paths: [home], lanes: [{ id: "vs", hub: true }, { id: "bug" }, { id: "art" }] }];
+  const laneDir = path.join(home, "docs", "lanes", lane);
+  fs.mkdirSync(laneDir, { recursive: true });
+  if (units) fs.writeFileSync(path.join(laneDir, "TASKS.json"), JSON.stringify({ units }));
+  let t = startAt;
+  const sent = [];
+  const logs = [];
+  const results = [];
+  const roster = agents ?? [ag("L", "lead", lane), ag("OV", "lead", "vs", { status: "running" })];
+  const kick = createIdleLaneKick({
+    rootDir: home,
+    baseHome: home,
+    env: {},
+    teams: () => teams,
+    listAgents: async () => roster,
+    send: async (id, text) => { sent.push({ id, text, at: t }); },
+    log: (e) => logs.push(e.text),
+    now: () => t,
+    armedOwners: async () => new Set(),
+    openNeedsYou: () => false,
+    cappedFamilies: () => [],
+    ...(openWork ? { openWork } : {}),
+  });
+  const writeReq = (current) => {
+    fs.writeFileSync(path.join(home, "restart-request.json"), JSON.stringify({ version: 1, current, history: [] }, null, 2));
+  };
+  const writeRestartResult = (stampMs, rec) => {
+    const name = `restart-${new Date(stampMs).toISOString().replace(/[:.]/g, "-")}.json`;
+    fs.writeFileSync(path.join(home, name), JSON.stringify(rec));
+    return name;
+  };
+  const logTeam = (teamId, entry) => {
+    const file = path.join(home, "teams", teamId, "log.jsonl");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, JSON.stringify({ ts: new Date(t).toISOString(), ...entry }) + "\n");
+  };
+  const runMins = async (mins) => {
+    for (let i = 0; i < mins; i++) {
+      results.push(...await kick.tick());
+      t += MIN;
+    }
+  };
+  return { home, sent, logs, results, roster, now: () => t, advance: (ms) => { t += ms; }, tick: () => kick.tick(), runMins, writeReq, writeRestartResult, logTeam };
+}
+
+test("idea-4018: drained lead with open restart request gets no nudge and no escalation; resumes as nudge 1 when done", async () => {
+  const s = setupDrain();
+  const start = s.now();
+  s.writeReq({
+    id: "rr-20261227151631-5a40",
+    tip: "8f2108123",
+    state: "draining",
+    scope: "all",
+    requestedAt: new Date(start).toISOString(),
+    deadline: new Date(start + 180 * MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug", askedAt: new Date(start).toISOString() } },
+    drained: { L: new Date(start + MIN).toISOString() },
+  });
+  await s.runMins(135);
+  assert.deepEqual(s.sent, []);
+  assert.deepEqual(s.logs, []);
+  assert.deepEqual(s.results, []);
+
+  // Restart finishes -> nudging resumes at nudge 1 (no escalation).
+  s.writeReq({
+    id: "rr-20261227151631-5a40",
+    tip: "8f2108123",
+    state: "done",
+    scope: "all",
+    requestedAt: new Date(start).toISOString(),
+    deadline: new Date(start + 180 * MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug" } },
+    drained: { L: new Date(start + MIN).toISOString() },
+  });
+  const resumed = await s.tick();
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0].action, "kick");
+  assert.equal(s.sent.length, 1);
+  assert.equal(s.sent[0].id, "L");
+  assert.equal(s.logs[0].includes("nudge=1"), true);
+});
+
+test("idea-4018: drain logged in team log before req.drained pauses ignored-nudge streak; resumes when restart-*.json completes", async () => {
+  const s = setupDrain();
+  const start = s.now();
+  // Fire nudge 1 before draining.
+  await s.runMins(11);
+  assert.equal(s.sent.length, 1);
+  assert.equal(s.sent[0].id, "L");
+  assert.match(s.logs[0], /nudge=1/);
+
+  // Open restart request (req.drained not yet populated) + lead logs drained restart for this tip.
+  const reqAt = s.now();
+  s.writeReq({
+    id: "rr-20261227151631-5a40",
+    tip: "8f2108123",
+    state: "draining",
+    scope: "all",
+    requestedAt: new Date(reqAt).toISOString(),
+    deadline: new Date(reqAt + 180 * MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug", askedAt: new Date(reqAt).toISOString() } },
+    drained: {},
+  });
+  s.logTeam("vs", { agent: "L", type: "metric", text: "restart-feedback: drained restart 8f2108123" });
+
+  await s.runMins(80);
+  assert.equal(s.sent.length, 1, "no nudge 2 and no escalation while drained");
+  assert.ok(!s.logs.some((l) => l.startsWith("idle-escalate")), "never escalated while drained");
+
+  // Full restart record lands even before restart-request.json transitions to done -> nudge 2 fires, NOT escalation.
+  s.writeRestartResult(s.now(), {
+    startedAt: new Date(s.now() - MIN).toISOString(),
+    finishedAt: new Date(s.now()).toISOString(),
+    dryRun: false,
+    ok: true,
+    mode: "full",
+    serverRestarted: true,
+    runnerRestarted: true,
+  });
+  const resumed = await s.tick();
+  assert.deepEqual(resumed.map((r) => r.action), ["kick"]);
+  assert.equal(s.sent.length, 2);
+  assert.equal(s.sent[1].id, "L");
+  assert.match(s.logs[1], /nudge=2/);
+  assert.ok(start < s.now());
+});
+
+test("idea-4018: non-drained lead in the same restart window is still nudged while drained lead is skipped", async () => {
+  const s = setupDrain({
+    agents: [ag("L1", "lead", "bug"), ag("L2", "lead", "art"), ag("OV", "lead", "vs", { status: "running" })],
+  });
+  const start = s.now();
+  const artDir = path.join(s.home, "docs", "lanes", "art");
+  fs.mkdirSync(artDir, { recursive: true });
+  fs.writeFileSync(path.join(artDir, "TASKS.json"), JSON.stringify({ units: [{ id: "u2", status: "todo", goal: "art work" }] }));
+  s.writeReq({
+    id: "rr-20261227151631-5a40",
+    tip: "8f2108123",
+    state: "draining",
+    scope: "all",
+    requestedAt: new Date(start).toISOString(),
+    deadline: new Date(start + 180 * MIN).toISOString(),
+    asked: {
+      L1: { team: "vs", lane: "bug", askedAt: new Date(start).toISOString() },
+      L2: { team: "vs", lane: "art", askedAt: new Date(start).toISOString() },
+    },
+    drained: { L1: new Date(start).toISOString() },
+  });
+  await s.runMins(35);
+  assert.ok(s.sent.every((m) => m.id === "L2"), `expected only L2 nudged, got ${JSON.stringify(s.sent)}`);
+  assert.equal(s.sent.length, 2);
+});
+
+test("idea-4018: quietly auto-drained lead is still nudged; prompted-then-auto-drained lead is skipped", async () => {
+  const quiet = setupDrain();
+  const start = quiet.now();
+  quiet.writeReq({
+    id: "rr-quiet",
+    tip: "8f2108123",
+    state: "draining",
+    scope: "all",
+    requestedAt: new Date(start).toISOString(),
+    deadline: new Date(start + 60 * MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug", auto: new Date(start).toISOString(), quiet: true } },
+    drained: { L: new Date(start).toISOString() },
+  });
+  await quiet.runMins(12);
+  assert.equal(quiet.sent.length, 1);
+
+  const prompted = setupDrain();
+  const pStart = prompted.now();
+  prompted.writeReq({
+    id: "rr-prompted",
+    tip: "8f2108123",
+    state: "draining",
+    scope: "all",
+    requestedAt: new Date(pStart).toISOString(),
+    deadline: new Date(pStart + 60 * MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug", askedAt: new Date(pStart).toISOString(), auto: new Date(pStart + MIN).toISOString() } },
+    drained: { L: new Date(pStart + MIN).toISOString() },
+  });
+  await prompted.runMins(35);
+  assert.deepEqual(prompted.sent, []);
+});
+
+for (const [name, makeReq, extra] of [
+  ["past deadline", (t) => ({
+    id: "rr-expired", tip: "8f2108123", state: "draining", scope: "all",
+    requestedAt: new Date(t - 40 * MIN).toISOString(),
+    deadline: new Date(t - MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug" } },
+    drained: { L: new Date(t - 35 * MIN).toISOString() },
+  })],
+  ["firing past 3h timeout", (t) => ({
+    id: "rr-hung-fire", tip: "8f2108123", state: "firing", scope: "all",
+    requestedAt: new Date(t - 200 * MIN).toISOString(),
+    firedAt: new Date(t - 181 * MIN).toISOString(),
+    deadline: new Date(t - 170 * MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug" } },
+    drained: { L: new Date(t - 195 * MIN).toISOString() },
+  })],
+  ["stale beyond DONE_CHAIN_MAX_MS despite far deadline", (t) => ({
+    id: "rr-stale", tip: "8f2108123", state: "draining", scope: "all",
+    requestedAt: new Date(t - 25 * 60 * MIN).toISOString(),
+    deadline: new Date(t + 60 * MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug" } },
+    drained: { L: new Date(t - 24 * 60 * MIN).toISOString() },
+  })],
+  ["drained log for a different tip", (t) => ({
+    id: "rr-other-tip", tip: "8f2108123", state: "draining", scope: "all",
+    requestedAt: new Date(t).toISOString(),
+    deadline: new Date(t + 60 * MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug" } },
+    drained: {},
+  }), (s) => s.logTeam("vs", { agent: "L", type: "metric", text: "restart-feedback: drained restart deadbeef" })],
+  ["team-scoped request for a different team", (t) => ({
+    id: "rr-other-team", tip: "8f2108123", state: "draining", scope: "team", team: "efi",
+    requestedAt: new Date(t).toISOString(),
+    deadline: new Date(t + 60 * MIN).toISOString(),
+    asked: {},
+    drained: { L: new Date(t).toISOString() },
+  })],
+]) {
+  test(`idea-4018: stale/non-matching restart request (${name}) still nudges`, async () => {
+    const s = setupDrain();
+    s.writeReq(makeReq(s.now()));
+    extra?.(s);
+    await s.runMins(12);
+    assert.equal(s.sent.length, 1);
+    assert.equal(s.sent[0].id, "L");
+  });
+}
+
+test("idea-4018: card kick and escalation are skipped while drained and resume after restart closes", async () => {
+  const s = setupDrain({ units: null, openWork: () => [{ text: "idea-99 fix thing" }] });
+  const start = s.now();
+  s.writeReq({
+    id: "rr-card",
+    tip: "8f2108123",
+    state: "draining",
+    scope: "all",
+    requestedAt: new Date(start).toISOString(),
+    deadline: new Date(start + 60 * MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug" } },
+    drained: { L: new Date(start).toISOString() },
+  });
+  await s.runMins(25);
+  assert.deepEqual(s.sent, []);
+  s.writeReq({
+    id: "rr-card",
+    tip: "8f2108123",
+    state: "done",
+    scope: "all",
+    requestedAt: new Date(start).toISOString(),
+    deadline: new Date(start + 60 * MIN).toISOString(),
+    asked: { L: { team: "vs", lane: "bug" } },
+    drained: { L: new Date(start).toISOString() },
+  });
+  const resumed = await s.tick();
+  assert.deepEqual(resumed.map((r) => r.action), ["kick"]);
+  assert.equal(s.sent[0].id, "L");
+});
+
+test("idea-4018: direct vs restart deferral pauses nudging for drained named lead until window expires", async () => {
+  const s = setupDrain();
+  const defAt = s.now();
+  s.writeRestartResult(defAt, {
+    startedAt: new Date(defAt - MIN).toISOString(),
+    finishedAt: new Date(defAt).toISOString(),
+    dryRun: false,
+    ok: false,
+    errors: [],
+    deferred: {
+      held: 1,
+      heldAgents: ["w1"],
+      leads: [{ team: "vs", lane: "bug", leadId: "L", heldAgents: ["w1"] }],
+      unresolved: [],
+    },
+  });
+  s.logTeam("vs", { agent: "L", type: "metric", text: "restart-feedback: drained restart" });
+  await s.runMins(25);
+  assert.deepEqual(s.sent, []);
+  // Advance past the 30-min DRAIN_WINDOW_MS -> nudging resumes.
+  await s.runMins(10);
+  assert.equal(s.sent.length, 1);
+  assert.equal(s.sent[0].id, "L");
+});

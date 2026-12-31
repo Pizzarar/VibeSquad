@@ -8,7 +8,7 @@
 // plumbing: listWatches (armed check), findOpenWorkersForLead's worker rule, readLaneLogEntries. All I/O is injected so tests use fake clocks.
 import { open, readFile } from "node:fs/promises";
 import { mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { isOpenUnit, openUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { checkStudioSpawnGate } from "./studio-allocator.mjs";
@@ -31,7 +31,25 @@ import { appendVsLogEntry } from "./brainstorm.mjs";
 import { clearWorkStopped, setWorkStopped } from "./work-stopped.mjs";
 import { quietHoursRefusal } from "./quiet-hours.mjs";
 import { DECISIONS_OLD_RUN, logItemId } from "./decisions.mjs";
-import { linesFromEnd } from "./log-tail.mjs";
+import { linesFromEnd, linesFromEndSync } from "./log-tail.mjs";
+import {
+  coversFull,
+  coversServer,
+  deferralChain,
+  DONE_CHAIN_MAX_MS,
+  DRAIN_LOG_SLACK_MS,
+  DRAIN_WINDOW_MS,
+  isDrainedFeedback,
+  listRestartRecords,
+  matchRestartResult,
+} from "./restart-coord.mjs";
+import {
+  DEFAULT_DEADLINE_MIN,
+  FIRING_TIMEOUT_MS,
+  MAX_DEADLINE_MIN,
+  readRestartRequest,
+  tipMatches,
+} from "./restart-request.mjs";
 
 // C2 (PLAN_CRUNCH_MODE): re-exported for read-only reuse by crunch-toggle.mjs (liveness / role / busy predicates).
 export { effectiveAgentRole, isLiveAgent };
@@ -48,6 +66,8 @@ const WORK_TURN_MS = 5 * 60_000; // ...unless it runs this long
 const BG_HELD_MAX_MS = 60 * 60_000; // a lead parked on its own background shell counts as working this long
 const LOG_TAIL_BYTES = 256 * 1024;
 const NEEDS_YOU_MAX_AGE_MS = 7 * 24 * 3_600_000;
+const OPEN_DRAIN_STATES = new Set(["requested", "draining", "ready", "firing"]);
+const DRAINED_TIP_RE = /^restart-feedback:\s*drained restart\b\s*([^\s,;'"]*)/i;
 export const IDLE_KICK_BLOCKER_TTL_MS = 6 * 3_600_000; // idea-3400: how long a `blocker` entry holds the cards it names from kicks
 export const BUSY = new Set(["running", "queued", "initializing", "starting", "working"]);
 
@@ -654,6 +674,115 @@ function classicResumeContext(active, storage, readTickState) {
   return context;
 }
 
+function drainedIdsInTeamLog(home, teamId, sinceMs, nowMs, acceptedTips = []) {
+  const out = new Set();
+  if (!Number.isFinite(sinceMs) || sinceMs <= 0) return out;
+  const stopMs = sinceMs - DRAIN_LOG_SLACK_MS;
+  const file = join(home, "teams", seg(teamId), "log.jsonl");
+  try {
+    for (const line of linesFromEndSync(file)) {
+      let e;
+      try { e = JSON.parse(line.replace(/^\uFEFF/, "")); } catch { continue; }
+      const ts = Date.parse(e?.ts ?? "");
+      if (ts < stopMs) break; // append-only within DRAIN_LOG_SLACK_MS
+      if (e?.type !== "metric" || !(ts >= sinceMs) || ts > nowMs + DRAIN_LOG_SLACK_MS) continue;
+      const text = String(e.text ?? "");
+      if (!isDrainedFeedback(text)) continue;
+      if (acceptedTips.length) {
+        const m = DRAINED_TIP_RE.exec(text.trim());
+        if (!m || !acceptedTips.some((t) => tipMatches(m[1], t))) continue;
+      }
+      const id = String(e.agent ?? "").trim();
+      if (id) out.add(id);
+    }
+  } catch {}
+  return out;
+}
+
+function requestEndedByResult(req, results, reqStartMs, nowMs) {
+  if (!results.length) return false;
+  if (req.state === "firing") {
+    return Boolean(matchRestartResult(results, req, { now: nowMs }));
+  }
+  const prev = typeof req.previousResult === "string" && req.previousResult ? req.previousResult : "";
+  const prevBase = prev ? basename(prev) : "";
+  const covers = req.mode === "server-only" ? coversServer : coversFull;
+  const reqId = typeof req.id === "string" && req.id ? req.id : "";
+  return results.some((r) => {
+    if (!r || r.dryRun) return false;
+    if (prev && r.file && (r.file === prev || basename(r.file) === prevBase)) return false;
+    if (reqId && typeof r.requestId === "string" && r.requestId === reqId) return true;
+    if (typeof r.requestId === "string" && r.requestId) return false;
+    if (!covers(r)) return false;
+    const finishedMs = Date.parse(r.finishedAt ?? r.startedAt ?? "");
+    return Number.isFinite(reqStartMs) && Number.isFinite(finishedMs) && finishedMs >= reqStartMs;
+  });
+}
+
+function readRestartDrainState(home, nowMs, recordCache) {
+  const results = listRestartRecords(home, { max: 32, cache: recordCache }).map(({ file, rec }) => ({ ...rec, file }));
+  let req = null;
+  try { req = readRestartRequest(home); } catch { req = null; }
+
+  const logCache = new Map();
+  const drainedInLog = (teamId, sinceMs, acceptedTips = []) => {
+    const key = `${seg(teamId)}|${sinceMs}|${acceptedTips.join(",")}`;
+    let set = logCache.get(key);
+    if (!set) {
+      set = drainedIdsInTeamLog(home, teamId, sinceMs, nowMs, acceptedTips);
+      logCache.set(key, set);
+    }
+    return set;
+  };
+
+  if (req && typeof req === "object" && OPEN_DRAIN_STATES.has(req.state)) {
+    const reqStartMs = Date.parse(req.requestedAt ?? req.createdAt ?? "");
+    const expired = (() => {
+      if (req.state === "firing") {
+        const firedMs = Date.parse(req.firedAt ?? req.requestedAt ?? req.createdAt ?? "");
+        return !Number.isFinite(firedMs) || nowMs - firedMs >= FIRING_TIMEOUT_MS;
+      }
+      if (Number.isFinite(reqStartMs) && nowMs - reqStartMs >= DONE_CHAIN_MAX_MS) return true;
+      const deadlineMs = Date.parse(req.deadline ?? "");
+      if (Number.isFinite(deadlineMs)) return nowMs >= deadlineMs;
+      const fallbackMin = Number.isInteger(req.deadlineMin) && req.deadlineMin > 0
+        ? Math.min(req.deadlineMin, MAX_DEADLINE_MIN)
+        : DEFAULT_DEADLINE_MIN;
+      return !Number.isFinite(reqStartMs) || nowMs - reqStartMs >= fallbackMin * 60_000;
+    })();
+    if (!expired && !requestEndedByResult(req, results, reqStartMs, nowMs)) {
+      const acceptedTips = Array.isArray(req.tips) && req.tips.length
+        ? req.tips
+        : req.tip ? [req.tip] : [];
+      return {
+        isDrained(leadId, teamId) {
+          if (!leadId) return false;
+          if (req.scope === "team" && req.team && String(req.team).toLowerCase() !== String(teamId ?? "").toLowerCase()) {
+            return false;
+          }
+          const asked = req.asked?.[leadId];
+          const quietlyAutoDrained = Boolean(asked?.auto && asked?.quiet);
+          if (req.drained?.[leadId] && !quietlyAutoDrained) return true;
+          return drainedInLog(teamId, reqStartMs, acceptedTips).has(String(leadId));
+        },
+      };
+    }
+  }
+
+  // Fallback for direct `vs restart` deferrals (or a just-deferred request) within DRAIN_WINDOW_MS.
+  const chain = deferralChain(home, { now: nowMs, maxAgeMs: DRAIN_WINDOW_MS });
+  if (!chain) return null;
+  const sinceMs = Date.parse(chain.latest.finishedAt ?? chain.latest.startedAt ?? "");
+  const named = new Set((chain.latestLeads ?? []).map((l) => String(l?.leadId ?? "")).filter(Boolean));
+  if (!named.size || !Number.isFinite(sinceMs)) return null;
+  return {
+    isDrained(leadId, teamId) {
+      if (!leadId || !named.has(String(leadId))) return false;
+      return drainedInLog(teamId, sinceMs).has(String(leadId));
+    },
+  };
+}
+
 export function createIdleLaneKick({
   rootDir,
   baseHome,
@@ -697,6 +826,7 @@ export function createIdleLaneKick({
   const noLeadTold = new Map(); // lane key -> the unit list (ids) the Overlord was told has no lead
   const noLeadSince = new Map(); // lane key -> first tick without a live lead (a handoff or restart gap is not a lane without a lead)
   const resumeClassic = new Set();
+  const restartRecordCache = new Map();
   const storage = { rootDir, homeDir: baseHome };
   let startedAt = now(), lastTick = startedAt;
   let saved = "";
@@ -968,7 +1098,7 @@ export function createIdleLaneKick({
     return ov && laneControllerOf(hubId.teamId, hubId.laneId, { teams: teams() }) === "one-chat" ? "one-chat" : ov;
   }
 
-  async function nudgeIdleCapacity({ reg, agents, byLane, asleep, owners, readTickState, t0, results }) {
+  async function nudgeIdleCapacity({ reg, agents, byLane, asleep, owners, readTickState, restartDrain, t0, results }) {
     let caps, inboxRead;
     const inbox = () => (inboxRead ??= readLaneInbox(baseHome));
     const previousIdle = capacityIdleSince;
@@ -1038,7 +1168,7 @@ export function createIdleLaneKick({
         const { laneId } = lane;
         const scope = { project: team.id, lane: laneId, role: "kick" };
         if (laneControllerOf(team.id, laneId, { teams: reg }) === "one-chat" || isWorkWakeBlocked(scope, storage) ||
-            lane.agents.some(({ a }) => a.pendingPermissions?.length || a.requiresAttention === true || owners.has(a.id))) continue;
+            lane.agents.some(({ a, role }) => a.pendingPermissions?.length || a.requiresAttention === true || owners.has(a.id) || (role === "lead" && restartDrain?.isDrained(a.id, team.id)))) continue;
         let hasHeldWork = false;
         const markHeld = () => { hasHeldWork = true; };
         const { items, needsYou } = await capacityWork(team.id, laneId, lane.agents.map(({ a }) => a), {
@@ -1154,6 +1284,12 @@ export function createIdleLaneKick({
     await forgetNoLead(byLane, reg, t0);
     const results = [];
     const asleep = asleepTeams() ?? new Set();
+    let restartDrain = null;
+    try {
+      restartDrain = readRestartDrainState(homeOf(baseHome), t0, restartRecordCache);
+    } catch {
+      restartDrain = null;
+    }
     let tickState;
     const readTickState = () => {
       if (tickState === undefined) {
@@ -1218,6 +1354,9 @@ export function createIdleLaneKick({
       // idea-2587: wait until the Squad can spawn before spending a kick or escalation.
       if (quietHoursRefusal({ squad: lane.teamId, nowMs: t0, env, processEnv: env,
         file: baseHome ? join(baseHome, "settings.json") : undefined })) continue;
+      // idea-4018: a lead drained for an open restart request (or active deferral window) is parked until
+      // restart-done or expiry; skip nudges and escalations without counting toward the ignored-nudge streak.
+      if (lead && target === lead.a && restartDrain?.isDrained(target.id, lane.teamId)) continue;
       // A Reject restores context only. It can coexist with running WF1 workers.
       if (busyWorkers || (target.bgHeld === true && t0 - idleSince.get(target.id) < BG_HELD_MAX_MS)) {
         laneWorkAt.set(k, t0);
@@ -1358,7 +1497,7 @@ export function createIdleLaneKick({
       log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-kick lane=${lane.laneId} item=${item}` });
       results.push({ lane: lane.laneId, action: "kick", item });
     }
-    await nudgeIdleCapacity({ reg, agents, byLane, asleep, owners, readTickState, t0, results });
+    await nudgeIdleCapacity({ reg, agents, byLane, asleep, owners, readTickState, restartDrain, t0, results });
     return results;
   }
   return { tick, restoreClassic };
