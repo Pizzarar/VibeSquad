@@ -283,7 +283,7 @@ test("thinkingSelect onChange while staged makes zero live model or thinking cal
     export function runThinkChange(e, deps) {
       const {
         usesThinkingSuffixes, selectedModelValue, modelOptions, resolveSuffixedModelId,
-        rawAvailableModels, splitThinkingSuffix, setModelValue, staged, stageSwitch,
+        rawAvailableModels, catalogContext, splitThinkingSuffix, setModelValue, staged, stageSwitch,
         agent, modelSubmittedRef, submitModel, setThinkingBusy, setThinkingHelper,
         setReloadError, configNote,
       } = deps;
@@ -301,6 +301,7 @@ test("thinkingSelect onChange while staged makes zero live model or thinking cal
       modelOptions: ["gemini-4-carbon"],
       resolveSuffixedModelId: (base, effort) => `${base}-${effort}`,
       rawAvailableModels: [],
+      catalogContext: [],
       splitThinkingSuffix: (id) => ({ base: id.replace(/-high$/, ""), effort: id.endsWith("-high") ? "high" : null }),
       setModelValue: (v) => calls.setModelValue.push(v),
       staged,
