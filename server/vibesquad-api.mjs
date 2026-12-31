@@ -5031,7 +5031,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleDesktopUpdateJson(req, res, rootDir);
     }
     if (!path.startsWith("/__vibesquad/")) return next?.();
-    if (path.startsWith("/__vibesquad/runner/")) return handleRunnerApi(req, res, { readBody: (r) => readBody(r, bodyLimit), sendJson, caller, rootDir, testerTeams: null, appendLog: appendVsLogEntry, ...(opts.homeDir ? { homeDir: opts.homeDir } : {}), ...(opts.backend ? { backend: opts.backend } : {}) });
+    if (path.startsWith("/__vibesquad/runner/")) return handleRunnerApi(req, res, { readBody: (r) => readBody(r, bodyLimit), sendJson, caller, rootDir, testerTeams: null, appendLog: appendVsLogEntry, ...(opts.homeDir ? { homeDir: opts.homeDir } : {}), ...(opts.backend ? { backend: opts.backend } : {}), ...(opts.suiteProgressReader ? { suiteProgressReader: opts.suiteProgressReader } : {}), ...(opts.teamsRegistryReader ? { teamsRegistryReader: opts.teamsRegistryReader } : {}) });
     if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return handleSchedulesApi(req, res, { readBody, sendJson });
     // idea-343: gh-repos / gh-clone (git-api NO_CWD_ACTIONS) need the owner, by the same gate as every git route and as runner
     // spawn above: GET gh-repos is a gated read (isGatedRead -> isGitPath), POST gh-clone a write, so a local-token owner,
