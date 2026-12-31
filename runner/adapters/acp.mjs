@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { existsSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync, realpathSync } from 'node:fs';
 import { killTree, spawnNoShell, spawnErrorMessage, resolveExecutable } from '../spawn.mjs';
 import { REGION_BLOCKED_RE, redactStderr, formatStderrTail } from '../provider-errors.mjs';
 export { redactStderr };
@@ -28,6 +28,7 @@ import { isRetiredRole } from '../../server/identity.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
+import { testTempRoot } from '../../server/scratch-paths.mjs';
 
 const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : undefined);
 
@@ -160,8 +161,170 @@ const CODEX_POLICY_CONFIG_KEYS = new Set([
   'sandbox_mode', 'sandbox_workspace_write', 'approval_policy', 'approvals_reviewer',
   'default_permissions', 'permissions', 'profile', 'profiles',
 ]);
+const SAFE_TEMP_UNIT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const CODEX_WRITER_PROFILE_RE = /^(?:implement|planner)(?:\s|$)/;
 
-function pinCodexSandboxEnv(env, mode) {
+function isCodexWriterProfile(profile) {
+  const norm = String(profile ?? '').normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+  return CODEX_WRITER_PROFILE_RE.test(norm);
+}
+
+function canonicalPathNoFollowTail(p) {
+  let cur = path.resolve(p);
+  const missing = [];
+  for (;;) {
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (e) {
+      if (e?.code === 'ENOENT') {
+        const parent = path.dirname(cur);
+        if (parent === cur) return null;
+        missing.push(path.basename(cur));
+        cur = parent;
+        continue;
+      }
+      return null;
+    }
+    let realExisting;
+    try {
+      realExisting = realpathSync.native(cur);
+    } catch {
+      return null;
+    }
+    const orderedMissing = missing.length ? [...missing].reverse() : [];
+    const real = orderedMissing.length ? path.join(realExisting, ...orderedMissing) : realExisting;
+    return {
+      real,
+      existingAncestor: realExisting,
+      missing: orderedMissing,
+      exists: orderedMissing.length === 0,
+      isSymlink: orderedMissing.length === 0 && st.isSymbolicLink(),
+      isDirectory: orderedMissing.length === 0 && st.isDirectory(),
+    };
+  }
+}
+
+function hasSymlinkSegment(rootDir, targetDir) {
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(targetDir);
+  const rel = path.relative(rootAbs, targetAbs);
+  if (!rel || rel === '.') return false;
+  if (rel.startsWith(`..${path.sep}`) || rel === '..' || path.isAbsolute(rel)) return true;
+  let cur = rootAbs;
+  for (const seg of rel.split(path.sep)) {
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (e) {
+      if (e?.code === 'ENOENT') continue;
+      return true;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) return true;
+  }
+  return false;
+}
+
+function isSameOrWithin(candidate, dir) {
+  const rel = path.relative(dir, candidate);
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+function ensureDirChainNoLink(targetAbs, expectedReal) {
+  const info = canonicalPathNoFollowTail(targetAbs);
+  if (!info || info.real !== expectedReal) return null;
+  let cur = info.existingAncestor;
+  const rel = path.relative(cur, expectedReal);
+  if (rel.startsWith(`..${path.sep}`) || rel === '..' || path.isAbsolute(rel)) return null;
+  if (rel && rel !== '.') {
+    for (const seg of rel.split(path.sep)) {
+      cur = path.join(cur, seg);
+      let st;
+      try {
+        st = lstatSync(cur);
+      } catch (e) {
+        if (e?.code !== 'ENOENT') return null;
+        try { mkdirSync(cur); } catch (e2) { if (e2?.code !== 'EEXIST') return null; }
+        try { st = lstatSync(cur); } catch { return null; }
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    }
+  }
+  try {
+    const finalReal = realpathSync.native(targetAbs);
+    return finalReal === expectedReal ? finalReal : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * idea-4120b: Resolve and safely provision the single extra writable root for a Codex Implement/Planner writer:
+ * `$HOME/.cache/vs-test-tmp/<agentId>`, derived strictly from runner-owned homeDir + agentId (never caller env/cwd/labels).
+ * Fails closed on Windows or any unverified/symlinked/overlapping path (returns { root: null, reason }).
+ */
+export function resolveCodexWriterTempGrant({ agentId, platform = process.platform, homeDir = os.homedir(), vsHomes = [], provision = true } = {}) {
+  if (platform === 'win32') {
+    return { root: null, reason: 'Codex writer test-temp grant disabled on Windows (fail closed)' };
+  }
+  const unit = typeof agentId === 'string' ? agentId.trim() : '';
+  if (!unit || !SAFE_TEMP_UNIT_RE.test(unit) || unit.includes('..')) {
+    return { root: null, reason: 'Codex writer test-temp grant skipped: missing or invalid runner agent id' };
+  }
+  const rawHome = typeof homeDir === 'string' && homeDir.trim() ? homeDir.trim() : '';
+  if (!rawHome || !path.isAbsolute(rawHome)) {
+    return { root: null, reason: 'Codex writer test-temp grant skipped: runner home directory is not absolute' };
+  }
+  const homeAbs = path.resolve(rawHome);
+  const homeInfo = canonicalPathNoFollowTail(homeAbs);
+  if (!homeInfo || !homeInfo.exists || homeInfo.isSymlink || !homeInfo.isDirectory) {
+    return { root: null, reason: 'Codex writer test-temp grant skipped: runner home directory could not be verified' };
+  }
+  const vsRoots = [];
+  const rawVsRoots = [
+    path.join(homeAbs, '.vibesquad'),
+    path.join(homeInfo.real, '.vibesquad'),
+    ...(Array.isArray(vsHomes) ? vsHomes : []).filter((v) => typeof v === 'string' && v.trim()),
+  ];
+  for (const r of rawVsRoots) {
+    const abs = path.resolve(r);
+    const info = canonicalPathNoFollowTail(abs);
+    if (!info) {
+      return { root: null, reason: 'Codex writer test-temp grant refused: VibeSquad state root could not be verified' };
+    }
+    vsRoots.push(abs, info.real);
+  }
+  const tmpBase = path.resolve(testTempRoot(homeAbs));
+  const unitDir = path.join(tmpBase, unit);
+  if (hasSymlinkSegment(homeAbs, unitDir)) {
+    return { root: null, reason: 'Codex writer test-temp grant refused: symlink or non-directory in test-temp path' };
+  }
+  const unitInfo = canonicalPathNoFollowTail(unitDir);
+  const expectedReal = path.join(homeInfo.real, '.cache', 'vs-test-tmp', unit);
+  if (!unitInfo || unitInfo.real !== expectedReal || (unitInfo.exists && (unitInfo.isSymlink || !unitInfo.isDirectory))) {
+    return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path failed canonical verification' };
+  }
+  for (const p of new Set([unitDir, expectedReal])) {
+    if (path.dirname(p) === p) {
+      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path resolves to filesystem root' };
+    }
+    if (isSameOrWithin(homeAbs, p) || isSameOrWithin(homeInfo.real, p)) {
+      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path encloses home directory' };
+    }
+    if (vsRoots.some((vs) => isSameOrWithin(p, vs) || isSameOrWithin(vs, p))) {
+      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path overlaps protected VibeSquad state' };
+    }
+  }
+  if (!provision) return { root: expectedReal, reason: null };
+  const provisioned = ensureDirChainNoLink(unitDir, expectedReal);
+  if (!provisioned) {
+    return { root: null, reason: 'Codex writer test-temp grant refused: could not safely provision test-temp directory' };
+  }
+  return { root: provisioned, reason: null };
+}
+
+function pinCodexSandboxEnv(env, mode, { writableRoots = [] } = {}) {
   const base = env ?? process.env;
   let config;
   try { config = JSON.parse(base.CODEX_CONFIG || '{}'); } catch (cause) {
@@ -174,17 +337,21 @@ function pinCodexSandboxEnv(env, mode) {
     const table = key.split('.')[0].trim().replace(/^["']|["']$/g, '');
     if (CODEX_POLICY_CONFIG_KEYS.has(table)) delete config[key];
   }
+  const roots = mode === 'workspace-write' && Array.isArray(writableRoots)
+    ? writableRoots.filter((r) => typeof r === 'string' && r.length > 0).slice(0, 1)
+    : [];
   config.sandbox_mode = mode;
   config.approval_policy = 'on-request';
   config.approvals_reviewer = 'user';
   // Supply values explicitly so lower-precedence config cannot fill in writable roots or network access.
   config.sandbox_workspace_write = {
-    writable_roots: [], network_access: false, exclude_tmpdir_env_var: false, exclude_slash_tmp: false,
+    writable_roots: roots, network_access: false, exclude_tmpdir_env_var: false, exclude_slash_tmp: false,
   };
   const pinned = { ...base };
   for (const key of Object.keys(pinned)) {
     if (['CODEX_ACP_EXTERNAL_SANDBOX', 'CODEX_CONFIG', 'INITIAL_AGENT_MODE'].includes(key.toUpperCase())) delete pinned[key];
   }
+  if (mode === 'workspace-write' && roots.length === 1) pinned.VS_TEST_TMPDIR = roots[0];
   return { ...pinned, INITIAL_AGENT_MODE: mode, CODEX_CONFIG: JSON.stringify(config) };
 }
 
@@ -571,7 +738,7 @@ export function stripProviderEnv(provider, env) {
 // roleModes: a readOnlyWorker's per-role modes (default PROVIDERS[id].roleModes); tests pin a readOnlyModes role with it.
 // allowExplicitLead: test override for PROVIDERS[id].allowExplicitLead (default null -> read from registry).
 // platform: tests pin win32, where a readOnlyWorker always runs its strict readOnlyModes mode (no git shim there).
-export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform, readCodexConfig = readFileSync, codexStartupTimeoutMs = CODEX_STARTUP_TIMEOUT_MS } = {}) {
+export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform, homeDir = null, readCodexConfig = readFileSync, codexStartupTimeoutMs = CODEX_STARTUP_TIMEOUT_MS } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
   const providerReadOnly = Boolean(PROVIDERS[id]?.readOnlyWorker);
@@ -653,7 +820,23 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const codexMode = id === 'codex' && (worker || isWorkerAgent(meta, {}) || codexReview)
         ? (codexReview || meta.acpMode === 'read-only' ? 'read-only' : 'workspace-write')
         : null;
-      if (codexMode) env = pinCodexSandboxEnv(env, codexMode);
+      if (codexMode) {
+        let writableRoots = [];
+        if (codexMode === 'workspace-write') {
+          const profile = meta.profile ?? meta.labels?.profile;
+          if (isCodexWriterProfile(profile)) {
+            const grant = resolveCodexWriterTempGrant({
+              agentId,
+              platform,
+              homeDir: homeDir ?? os.homedir(),
+              vsHomes: [process.env.VIBESQUAD_HOME, env?.VIBESQUAD_HOME].filter(Boolean),
+            });
+            if (grant.root) writableRoots = [grant.root];
+            else if (grant.reason) emit?.('warning', { message: grant.reason });
+          }
+        }
+        env = pinCodexSandboxEnv(env, codexMode, { writableRoots });
+      }
       const gate = commandHook !== 'permission' && Boolean(env) && (Boolean(drainFile) || worker || sourceGuard);
       if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
       if (env && editPermissionConfig && (sourceGuard || worker)) guardEditPermissions(env, editPermissionConfig, cwd, worker);
