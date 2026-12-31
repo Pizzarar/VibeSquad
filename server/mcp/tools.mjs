@@ -12,8 +12,9 @@ import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
-import { VS_SERVER_SPAWN_ROUTE, VS_SERVER_SPAWN_TIMEOUT_MS, isRunnerId } from "../backend/runner-backend.mjs";
+import { BALANCE_ERROR_RE, VS_SERVER_SPAWN_ROUTE, VS_SERVER_SPAWN_TIMEOUT_MS, isRunnerId } from "../backend/runner-backend.mjs";
 import { underTestRunner } from "../test-guard.mjs";
+import { PAYMENT_REQUIRED } from "../../runner/provider-limit.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
 import { SERVER_DISCOVERY_FILE, SERVER_RECONNECT_DELAYS_MS, fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, readServerPort, retryOnConnRefused } from "../local-token.mjs";
@@ -517,19 +518,24 @@ async function spawnWorker(ctx, args = {}) {
 
 // idea-820 (dups 660/825): a lane whose last FAIL_STREAK_MAX worker spawns failed at start is held (server/spawn-streak.mjs,
 // recorded by runner-backend handleLogEvent). A worker spawn into a held lane is refused; the first refused caller of each hold
-// writes one non-owner blocker line to wake the lane's lead (claimHoldNotice), later ones only get the error. Lead/Buddy spawns never reach this (exempt).
+// writes one notice (claimHoldNotice): owner needs-you with gate "money" when the last error is a billing/credit/payment failure
+// (idea-4630 M1), otherwise a non-owner blocker to wake the lane's lead. Later callers only get the error. Lead/Buddy spawns never reach this (exempt).
 async function refuseOnLaneHold(ctx, { team, lane }) {
   const file = spawnStreakPath(ctx.env ?? process.env);
   const hold = laneSpawnHold({ team, lane }, { file });
   if (!hold) return;
   const text = holdText(lane, hold);
   // Only a caller that may write lane-level hold notices (lead, Buddy, owner shell) may claim the one notice:
-  // workers must not spend the claim before a lead/Buddy/owner refusal records it. (idea-4630: blocker, never owner needs-you.)
+  // workers must not spend the claim before a lead/Buddy/owner refusal records it.
+  // Billing/credit/402 failures are the owner `money` hard gate; all other holds stay non-owner `blocker` (idea-4630).
   const callerRole = clean(ctx.identity.role).toLowerCase();
   const canNotify = !callerAgentId(ctx) || callerRole === LEAD_ROLE || callerRole === "brainstorm";
+  const lastError = String(hold.lastError ?? "");
+  const isBillingHold = BALANCE_ERROR_RE.test(lastError) || PAYMENT_REQUIRED.test(lastError);
+  const notice = isBillingHold ? { type: "needs-you", text, gate: "money" } : { type: "blocker", text };
   if (canNotify && (await claimHoldNotice({ team, lane }, { file }))) {
     // The owner's shell has no lane of its own: log against the held lane. (An agent's entry is attributed by the server.)
-    try { await ctx.writeLog({ type: "blocker", text, ...(callerAgentId(ctx) ? {} : { team, lane }) }); }
+    try { await ctx.writeLog({ ...notice, ...(callerAgentId(ctx) ? {} : { team, lane }) }); }
     catch { await releaseHoldNotice({ team, lane }, { file }); } // L1: an unsent notice must not burn the hold's one claim; the refusal below still carries the reason
   }
   throw new Error(text);
