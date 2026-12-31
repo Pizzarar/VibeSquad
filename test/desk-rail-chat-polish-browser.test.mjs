@@ -276,6 +276,8 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
         await msg.scrollIntoViewIfNeeded();
         // Move pointer off any message before measuring idle state.
         await page.mouse.move(1, 1);
+        // Wait for layout/scroll observers (e.g. Follow output unmount + stickToBottom) to settle before snapshotting idle geometry.
+        await tl.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
         const idle = await measureMsg(msg);
         if (!idle.hasActions) {
@@ -289,21 +291,25 @@ test("rail chat is container-sized, Follow output never covers text, decision bu
           return;
         }
 
-        const noBtn = await msg.evaluate(el => {
+        const { withBtn, noBtn } = await msg.evaluate(el => {
+          const read = () => {
+            const tl = el.closest(".timeline");
+            const all = [...tl.querySelectorAll(".tl-assistant")];
+            const next = all[all.indexOf(el) + 1] ?? null;
+            const r = el.getBoundingClientRect();
+            const nr = next ? next.getBoundingClientRect() : null;
+            return { height: r.height, gapToNext: nr ? nr.top - r.bottom : null, nextTop: nr ? nr.top : null };
+          };
           const act = el.querySelector(".promise-actions");
           const prev = act.style.display;
+          const withBtn = read();
           act.style.display = "none";
-          const tl = el.closest(".timeline");
-          const all = [...tl.querySelectorAll(".tl-assistant")];
-          const next = all[all.indexOf(el) + 1] ?? null;
-          const r = el.getBoundingClientRect();
-          const nr = next ? next.getBoundingClientRect() : null;
-          const out = { height: r.height, gapToNext: nr ? nr.top - r.bottom : null, nextTop: nr ? nr.top : null };
+          const noBtn = read();
           act.style.display = prev;
-          return out;
+          return { withBtn, noBtn };
         });
-        assert.ok(Math.abs(idle.height - noBtn.height) <= 0.5, `${label}: idle message height ${idle.height.toFixed(1)}px must equal height without Apply button ${noBtn.height.toFixed(1)}px (reserved ${(idle.height - noBtn.height).toFixed(1)}px)`);
-        assert.ok(Math.abs(idle.nextTop - noBtn.nextTop) <= 0.5, `${label}: idle next message top ${idle.nextTop.toFixed(1)}px must equal without Apply button ${noBtn.nextTop.toFixed(1)}px`);
+        assert.ok(Math.abs(withBtn.height - noBtn.height) <= 0.5, `${label}: idle message height ${withBtn.height.toFixed(1)}px must equal height without Apply button ${noBtn.height.toFixed(1)}px (reserved ${(withBtn.height - noBtn.height).toFixed(1)}px)`);
+        assert.ok(Math.abs(withBtn.nextTop - noBtn.nextTop) <= 0.5, `${label}: idle next message top ${withBtn.nextTop.toFixed(1)}px must equal without Apply button ${noBtn.nextTop.toFixed(1)}px`);
 
         await msg.hover();
         const applyBtn = msg.locator(".promise-action");

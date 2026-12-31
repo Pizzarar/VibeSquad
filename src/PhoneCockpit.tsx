@@ -4,13 +4,15 @@ import { blockedWorkNeeds, heldWorkNeeds } from "./ShellV2BuildTimelineStrip";
 import { filterAwakeViews, folderSlug, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { BoringInbox, needsYouRows } from "./BoringInbox";
 import { isCountedAttention } from "./attentionItems";
-import { OPEN_DECIDE_EVENT } from "./decideLink";
+import { clearDecideTarget, getDecideTarget, OPEN_DECIDE_EVENT } from "./decideLink";
+import { canRouteAskToOneChat, OneChatAsks } from "./OneChatAsks";
+import type { RailReveal } from "./shellV2CockpitNeeds";
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope, useOpenDecisions } from "./BoringDecisionDesk";
+import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import { FeatureDetailView } from "./FeatureDetailView";
@@ -367,9 +369,24 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setSquadMenu(false);
     if (shellV2) writeSavedPhoneTab(s === "decide" ? "Needs" : "Chat");
   }, [shellV2]);
+  const [chatAskReveal, setChatAskReveal] = useState<RailReveal>();
+  const chatAskRevealSeq = useRef(0);
+  const openDecisionsRef = useRef<readonly DecisionItem[]>([]);
   useEffect(() => {
-    const onOpenDecide = () => {
+    const onOpenDecide = (event: Event) => {
+      const detail = (event as CustomEvent<{ askId?: string | null }>).detail;
+      const askId = typeof detail?.askId === "string" ? detail.askId.trim() : "";
       const go = () => {
+        const target = getDecideTarget();
+        const isChatOffer = Boolean(target.chatAsk && target.askId === askId);
+        const canDecideNow = getDeviceRole() === "owner" && !getLocalReadOnly();
+        if (askId && !isChatOffer && canRouteAskToOneChat(askId, openDecisionsRef.current, canDecideNow)) {
+          if (target.askId === askId) clearDecideTarget();
+          setAttentionAgentId(undefined);
+          pick("overlord");
+          setChatAskReveal({ id: askId, n: ++chatAskRevealSeq.current });
+          return;
+        }
         if (typeof history !== "undefined" && typeof location !== "undefined") {
           const params = new URLSearchParams(location.search);
           if (params.has("agent")) {
@@ -1183,6 +1200,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [doneLogRev, setDoneLogRev] = useState(0);
   const awakeViews = useMemo(() => filterAwakeViews(views, folders), [views, folders]);
   const allOpenDecisions = useOpenDecisions();
+  openDecisionsRef.current = allOpenDecisions;
   const orderedTeams = useMemo(() => views.map((v) => v.team), [views]);
   const knownFolders = useMemo(() => knownFolderNames(folders), [folders]);
   const decisionLatestTs = useMemo(() => latestDecisionTsByProject(allOpenDecisions), [allOpenDecisions]);
@@ -2044,6 +2062,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             )}
             {shellV2 && (
               <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>
+                <OneChatAsks projectId={view?.team.id ?? null} chatReady={false} reveal={chatAskReveal} slideConfirm={vibe === "boring"} showDecideLink={false} onDecide={() => pick("decide")} />
                 {mockPhoneChat && bodyAgentId ? (
                   <PhoneMockChatFrame active={activeTab === "Chat"} chatKey={bodyAgentId} trafficSlot={phoneTrafficSlot}>
                     {body}
@@ -2051,7 +2070,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 ) : body}
               </div>
             )}
-            {!shellV2 && shown !== "decide" && body}
+            {!shellV2 && shown !== "decide" && <>
+              <OneChatAsks projectId={view?.team.id ?? null} chatReady={false} reveal={chatAskReveal} slideConfirm={vibe === "boring"} showDecideLink={false} onDecide={() => pick("decide")} />
+              {body}
+            </>}
           </PhoneProposalApprovalContext.Provider>
           {shellV2 && activeTab === "Timeline" && (
             <div className="shell-v2-phone-timeline-content" data-testid="phone-timeline-panel">

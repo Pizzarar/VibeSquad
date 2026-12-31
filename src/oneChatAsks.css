@@ -1,0 +1,266 @@
+/* One Chat inline ask strip (D1). */
+.one-chat-asks,
+.shell-v2-phone-chat-content > .one-chat-asks,
+.phone-chat > .one-chat-asks {
+  flex: none;
+  min-width: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text);
+}
+
+.one-chat-asks-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+}
+
+.one-chat-asks-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+}
+
+.one-chat-asks-toggle:hover {
+  background: var(--surface-2);
+}
+
+.one-chat-asks-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.one-chat-asks-chevron::before {
+  content: "▸";
+}
+
+.one-chat-asks-toggle[aria-expanded="true"] .one-chat-asks-chevron::before {
+  content: "▾";
+}
+
+.one-chat-asks-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.one-chat-asks-count {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: var(--st-attn-bg);
+  color: var(--st-attn);
+  font-size: 0.85em;
+  font-weight: 700;
+}
+
+.one-chat-asks-decide-link {
+  flex: none;
+  font-size: 0.85em;
+  color: var(--muted);
+  text-decoration: none;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+
+.one-chat-asks-decide-link:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.one-chat-asks-body {
+  max-height: min(42dvh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--border);
+  background: var(--surface-0);
+}
+
+.one-chat-asks-result {
+  padding: 6px 8px;
+}
+
+.one-chat-asks-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.one-chat-ask-row {
+  padding: 8px;
+  min-width: 0;
+}
+
+.one-chat-ask-row + .one-chat-ask-row {
+  border-top: 1px solid var(--border);
+}
+
+.one-chat-ask-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 2px;
+  color: var(--muted);
+  font-size: 0.78em;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.one-chat-ask-gate {
+  margin-inline-start: auto;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--st-attn-bg);
+  color: var(--st-attn);
+}
+
+.one-chat-ask-row h3 {
+  margin: 0;
+  font-size: inherit;
+}
+
+.one-chat-ask-fold {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+}
+
+.one-chat-ask-fold:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.one-chat-ask-chevron {
+  flex: none;
+}
+
+.one-chat-ask-chevron::before {
+  content: "▸";
+}
+
+.one-chat-ask-fold[aria-expanded="true"] .one-chat-ask-chevron::before {
+  content: "▾";
+}
+
+.one-chat-ask-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.one-chat-ask-row[data-folded] .one-chat-ask-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+
+.one-chat-ask-detail {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.one-chat-ask-decides,
+.one-chat-ask-slot,
+.one-chat-ask-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.88em;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.one-chat-ask-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.one-chat-ask-actions .boring-decision-choice {
+  flex: 1 1 min(100%, 10em);
+  box-sizing: border-box;
+  min-height: 30px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 8px;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.one-chat-ask-reply-chat {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.one-chat-ask-reply-chat > span {
+  font-size: 0.85em;
+  color: var(--muted);
+}
+
+.one-chat-ask-reply {
+  display: grid;
+  gap: 4px;
+}
+
+.one-chat-ask-reply textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  resize: vertical;
+  font: inherit;
+}
+
+.one-chat-ask-reply button {
+  justify-self: end;
+}
+
+.one-chat-ask-error {
+  margin: 0;
+  color: var(--st-err);
+  font-size: 0.88em;
+}
+
+/* Compact bottom drawer (narrow desktop, collapsed): keep only the composer visible. */
+.shell-v2-right-stack[data-compact] .one-chat-asks {
+  display: none;
+}
+
+/* Phone touch targets */
+@media (pointer: coarse), (max-width: 640px) {
+  .one-chat-asks-toggle {
+    min-height: 36px;
+  }
+  .one-chat-ask-actions .boring-decision-choice {
+    min-height: 36px;
+    padding: 7px 10px;
+  }
+}
