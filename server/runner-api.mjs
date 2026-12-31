@@ -25,8 +25,12 @@ const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
 
 const HEARTBEAT_MS = 15000;
 
+const SUITE_PROGRESS_PATH = `${PREFIX}suite-progress`;
 const SUITE_PROGRESS_KEY_RE = /^[wr]_[0-9a-f]{16}$/;
+const SUITE_PROGRESS_AGENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const SUITE_PROGRESS_TEAM_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SUITE_PROGRESS_PHASES = new Set(["waiting", "acquired", "running", "finished", "stale"]);
+const SUITE_PROGRESS_ARCHIVED_PHASES = new Set(["finished", "stale"]);
 const SUITE_PROGRESS_STALE_REASONS = new Set([
   "waiter-dead",
   "waiter-expired",
@@ -90,20 +94,50 @@ function unavailableSuiteProgressResponse(observedAt, reason) {
 /**
  * Project a read-only suite-progress snapshot onto the owner-only minimal allowlist DTO (idea-4491).
  * - Opaque reader keys only; never raw PIDs, queue IDs, host paths, filenames, commands, or output.
- * - Attributes per-job items strictly against the verified roster (including archived agents); unverified/human IDs
- *   are omitted while global machine `queueTotal` and per-waiter `position`/`total` remain intact.
+ * - Attributes per-job items strictly against a unique canonical verified roster agent with a valid verified team;
+ *   rejects ambiguous, non-canonical, unverified, and teamless attribution, and limits archived attribution to
+ *   `finished`/`stale` while keeping global machine `queueTotal` and per-waiter `position`/`total` intact.
  */
-export function projectSuiteProgressSnapshot(snapshot, agents, { team = null, lane = null } = {}) {
+export function projectSuiteProgressSnapshot(snapshot, agents, { team = null, lane = null, validTeams = null } = {}) {
   if (!snapshot || snapshot.available !== true) {
     return unavailableSuiteProgressResponse(snapshot?.observedAt, snapshot?.unavailableReason);
   }
+  let validTeamSet = null;
+  if (validTeams !== null && validTeams !== undefined) {
+    validTeamSet = new Set();
+    for (const entry of validTeams) {
+      const raw = typeof entry === "string" ? entry : entry?.id;
+      const norm = suiteNormLabel(raw);
+      if (norm && norm !== "_unassigned" && SUITE_PROGRESS_TEAM_RE.test(norm)) {
+        validTeamSet.add(norm);
+      }
+    }
+  }
   const rosterById = new Map();
+  const rosterByNormId = new Map();
+  const ambiguousNormIds = new Set();
   if (Array.isArray(agents)) {
     for (let i = 0; i < agents.length; i++) {
       const rec = agents[i]?.agent ?? agents[i];
-      if (!rec || typeof rec !== "object") continue;
-      const id = suiteCleanLabel(rec.id);
-      if (id) rosterById.set(id, rec);
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+      const rawId = typeof rec.id === "string" ? rec.id : null;
+      const trimmed = rawId ? rawId.trim() : "";
+      if (!trimmed) continue;
+      const norm = trimmed.toLowerCase();
+      if (ambiguousNormIds.has(norm)) continue;
+      if (rosterByNormId.has(norm)) {
+        const prev = rosterByNormId.get(norm);
+        if (prev) rosterById.delete(prev);
+        rosterByNormId.delete(norm);
+        ambiguousNormIds.add(norm);
+        continue;
+      }
+      if (rawId !== trimmed || !SUITE_PROGRESS_AGENT_ID_RE.test(rawId)) {
+        ambiguousNormIds.add(norm);
+        continue;
+      }
+      rosterByNormId.set(norm, rawId);
+      rosterById.set(rawId, rec);
     }
   }
   const scopeTeam = suiteNormLabel(team);
@@ -115,11 +149,20 @@ export function projectSuiteProgressSnapshot(snapshot, agents, { team = null, la
     if (!item || typeof item !== "object") continue;
     if (typeof item.key !== "string" || !SUITE_PROGRESS_KEY_RE.test(item.key)) continue;
     if (typeof item.phase !== "string" || !SUITE_PROGRESS_PHASES.has(item.phase)) continue;
-    const rawAgentId = suiteCleanLabel(item.agentId);
-    const verified = rawAgentId ? rosterById.get(rawAgentId) ?? null : null;
+    if (typeof item.agentId !== "string" || !SUITE_PROGRESS_AGENT_ID_RE.test(item.agentId)) continue;
+    if (ambiguousNormIds.has(item.agentId.toLowerCase())) continue;
+    const verified = rosterById.get(item.agentId) ?? null;
     if (!verified) continue;
-    const labels = verified.labels && typeof verified.labels === "object" ? verified.labels : {};
+    const labels =
+      verified.labels && typeof verified.labels === "object" && !Array.isArray(verified.labels)
+        ? verified.labels
+        : null;
+    if (!labels) continue;
     const agentTeam = suiteNormLabel(labels.team);
+    if (!agentTeam || agentTeam === "_unassigned" || !SUITE_PROGRESS_TEAM_RE.test(agentTeam)) continue;
+    if (validTeamSet !== null && !validTeamSet.has(agentTeam)) continue;
+    const archived = Boolean(verified.archivedAt);
+    if (archived && !SUITE_PROGRESS_ARCHIVED_PHASES.has(item.phase)) continue;
     const agentLane = suiteNormLabel(labels.lane || labels.lead);
     if (scopeTeam && agentTeam !== scopeTeam) continue;
     if (scopeLane && agentLane !== scopeLane) continue;
@@ -130,7 +173,7 @@ export function projectSuiteProgressSnapshot(snapshot, agents, { team = null, la
       team: agentTeam,
       lane: agentLane,
       workId: suiteCleanLabel(labels["vs.work-id"]),
-      archived: Boolean(verified.archivedAt),
+      archived,
       full: typeof item.full === "boolean" ? item.full : null,
     };
     if (item.phase === "waiting") {
@@ -368,16 +411,22 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
   const agent = caller?.kind === "agent" ? { id: caller.id, token: caller.token } : null;
   const as = agent ? { caller: agent } : {};
   try {
-    const parts = (req.url ?? "").split("?")[0].slice(PREFIX.length).split("/").filter(Boolean);
+    const rawPathname = (req.url ?? "").split("?")[0];
+    const parts = rawPathname.slice(PREFIX.length).split("/").filter(Boolean);
     const url = new URL(req.url, "http://x");
-    if (parts[0] === "suite-progress" && parts.length === 1) {
+    if (rawPathname === SUITE_PROGRESS_PATH) {
       res.setHeader?.("Cache-Control", "no-store");
       if (caller?.kind !== "owner") return sendJson(res, 403, { error: "owner-only" });
       if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
       let snapshot;
       try {
         const reader = suiteProgressReader ?? sharedSuiteProgressReader();
-        snapshot = typeof reader === "function" ? await reader() : await reader.read();
+        snapshot =
+          typeof reader === "function"
+            ? await reader()
+            : typeof reader.readAsync === "function"
+              ? await reader.readAsync()
+              : await reader.read();
       } catch {
         return sendJson(res, 503, unavailableSuiteProgressResponse(Date.now(), "read-error"));
       }
@@ -398,9 +447,18 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           return sendJson(res, 503, unavailableSuiteProgressResponse(snapshot.observedAt, "roster-unavailable"));
         }
       }
+      let validTeams = null;
+      if (typeof rootDir === "string" && rootDir) {
+        try {
+          const registered = loadTeamsRegistry(rootDir, { rewriteBom: false });
+          if (Array.isArray(registered) && registered.length > 0) validTeams = registered;
+        } catch {
+          validTeams = null;
+        }
+      }
       const team = url.searchParams.get("team");
       const lane = url.searchParams.get("lane");
-      return sendJson(res, 200, projectSuiteProgressSnapshot(snapshot, agents, { team, lane }));
+      return sendJson(res, 200, projectSuiteProgressSnapshot(snapshot, agents, { team, lane, validTeams }));
     }
     if (parts[0] === "undelivered-owner-inputs" && parts.length === 1) {
       if (caller?.kind !== "owner") return sendJson(res, 403, { error: "owner-only" });

@@ -603,4 +603,231 @@ describe("GET /__vibesquad/runner/suite-progress (idea-4491 owner feed)", () => 
     assert.equal("source" in it, false);
     assert.equal("failingFiles" in it.result, false);
   });
+
+  it("M1: rejects ambiguous, non-canonical, teamless, unverified-team, and active-phase archived attribution while keeping global FIFO counts", () => {
+    const snap = {
+      observedAt: 20_000,
+      available: true,
+      queueTotal: 6,
+      source: "primary",
+      items: [
+        // Ambiguous duplicate exact id in roster
+        { key: "w_0000000000000001", phase: "waiting", agentId: "rn-dup", joinedAt: 1000, beatAt: 2000, position: 1, total: 6 },
+        // Ambiguous case-colliding id in roster
+        { key: "w_0000000000000002", phase: "waiting", agentId: "rn-case", joinedAt: 1100, beatAt: 2100, position: 2, total: 6 },
+        // Non-canonical whitespace-padded agentId in item
+        { key: "w_0000000000000003", phase: "waiting", agentId: " rn-good ", joinedAt: 1200, beatAt: 2200, position: 3, total: 6 },
+        // Teamless agent (no team label)
+        { key: "w_0000000000000004", phase: "waiting", agentId: "rn-teamless", joinedAt: 1300, beatAt: 2300, position: 4, total: 6 },
+        // Unassigned team agent
+        { key: "w_0000000000000005", phase: "waiting", agentId: "rn-unassigned", joinedAt: 1400, beatAt: 2400, position: 5, total: 6 },
+        // Unverified team (not in validTeams)
+        { key: "w_0000000000000006", phase: "waiting", agentId: "rn-rogue-team", joinedAt: 1500, beatAt: 2500, position: 6, total: 6 },
+        // Archived agent in waiting / acquired / running -> all rejected
+        { key: "w_0000000000000007", phase: "waiting", agentId: "rn-arch", joinedAt: 1600, beatAt: 2600, position: 6, total: 6 },
+        { key: "r_0000000000000008", phase: "acquired", agentId: "rn-arch", startedAt: 1700 },
+        { key: "r_0000000000000009", phase: "running", agentId: "rn-arch", startedAt: 1700, lastEventAt: 1800, filesSeen: 1, filesSeenIncomplete: false },
+        // Archived agent in finished and stale -> allowed
+        { key: "r_000000000000000a", phase: "finished", agentId: "rn-arch", startedAt: 1700, finishedAt: 1900, result: { tests: 1, pass: 1, fail: 0, failingFileCount: 0, exitCode: 0, signal: null, incomplete: false, orphaned: false, died: false } },
+        { key: "r_000000000000000b", phase: "stale", agentId: "rn-arch", reason: "holder-died", startedAt: 1700 },
+        // Valid canonical active agent with verified team -> allowed, preserves global position/total
+        { key: "w_000000000000000c", phase: "waiting", agentId: "rn-good", joinedAt: 1800, beatAt: 2800, position: 4, total: 6 },
+      ],
+    };
+
+    const agents = [
+      sampleAgent("rn-dup", { team: "vibesquad", lane: "desk" }),
+      sampleAgent("rn-dup", { team: "vibesquad", lane: "bugs" }),
+      sampleAgent("rn-case", { team: "vibesquad", lane: "desk" }),
+      sampleAgent("RN-CASE", { team: "vibesquad", lane: "desk" }),
+      sampleAgent("rn-good", { team: "vibesquad", lane: "desk", workId: "wrk_ok" }),
+      { id: "rn-teamless", title: "NoTeam", status: "running", archivedAt: null, labels: { lane: "desk" } },
+      sampleAgent("rn-unassigned", { team: "_unassigned", lane: "desk" }),
+      sampleAgent("rn-rogue-team", { team: "unlisted", lane: "desk" }),
+      sampleAgent("rn-arch", { team: "vibesquad", lane: "desk", archivedAt: "2026-12-30T20:00:00.000Z" }),
+    ];
+
+    const out = projectSuiteProgressSnapshot(snap, agents, { validTeams: [{ id: "vibesquad" }] });
+    assert.equal(out.available, true);
+    assert.equal(out.queueTotal, 6, "global queueTotal remains intact");
+    assert.deepEqual(
+      out.items.map((it) => `${it.agentId}:${it.phase}`),
+      ["rn-arch:finished", "rn-arch:stale", "rn-good:waiting"],
+    );
+    const waiter = out.items.find((it) => it.agentId === "rn-good");
+    assert.equal(waiter.position, 4);
+    assert.equal(waiter.total, 6);
+    assert.equal(waiter.team, "vibesquad");
+    assert.equal(waiter.archived, false);
+  });
+
+  it("L1: enforces exact pathname /__vibesquad/runner/suite-progress (rejects trailing/double slashes with 404)", async () => {
+    let readerCalls = 0;
+    let rosterCalls = 0;
+    const reader = {
+      readAsync: async () => {
+        readerCalls++;
+        return { observedAt: 1000, available: true, unavailableReason: null, queueTotal: 0, source: "none", items: [] };
+      },
+    };
+    const backend = {
+      async listAgents() {
+        rosterCalls++;
+        return [];
+      },
+    };
+
+    const nonMatches = [
+      "/__vibesquad/runner/suite-progress/",
+      "/__vibesquad/runner//suite-progress",
+      "/__vibesquad/runner/suite-progress//",
+      "/__vibesquad/runner/suite-progress/?team=vibesquad",
+      "/__vibesquad/runner//suite-progress?team=vibesquad",
+      "/__vibesquad/runner/suite-progress/extra",
+    ];
+    for (const badUrl of nonMatches) {
+      const r = await callRunnerApi({ url: badUrl, caller: { kind: "owner" }, backend, suiteProgressReader: reader });
+      assert.equal(r.status, 404, `expected 404 for ${badUrl}`);
+    }
+    assert.equal(readerCalls, 0);
+    assert.equal(rosterCalls, 0);
+
+    // Exact pathname (with and without query string) still succeeds
+    const exact1 = await callRunnerApi({
+      url: "/__vibesquad/runner/suite-progress",
+      caller: { kind: "owner" },
+      backend,
+      suiteProgressReader: reader,
+    });
+    assert.equal(exact1.status, 200);
+    const exact2 = await callRunnerApi({
+      url: "/__vibesquad/runner/suite-progress?team=vibesquad&lane=desk",
+      caller: { kind: "owner" },
+      backend,
+      suiteProgressReader: reader,
+    });
+    assert.equal(exact2.status, 200);
+    assert.equal(readerCalls, 2);
+  });
+
+  it("M2: keeps ordinary second HTTP request responsive while simulated Windows async probe is pending and deduplicates concurrent probes", async () => {
+    const dir = "C:\\Users\\owner\\.cache\\vibesquad-test-lock";
+    const t0 = 1_767_300_000_000;
+    const pid = 53001;
+    const lockPath = `${dir}\\vibesquad-npm-test.lock`;
+    const progPath = `${dir}\\vibesquad-npm-test-progress-${pid}.jsonl`;
+    const files = new Map([
+      [lockPath, Buffer.from(JSON.stringify({ pid, startedAt: t0, agentId: "rn-win-1", full: true }) + "\n")],
+      [progPath, Buffer.from(JSON.stringify({ t: t0 + 1_000, file: "C:\\repo\\test\\win.test.mjs" }) + "\n")],
+    ]);
+    let nextFd = 1;
+    const fdMap = new Map();
+    const makeStat = (size) => ({
+      isSymbolicLink: () => false,
+      isDirectory: () => false,
+      isFile: () => true,
+      size,
+      dev: 1,
+      ino: 0,
+      mtimeMs: t0 + 1_000,
+      birthtimeMs: t0,
+    });
+    const fakeFs = {
+      lstatSync(p) {
+        if (p === dir) return { isSymbolicLink: () => false, isDirectory: () => true, isFile: () => false, mode: 0o40700 };
+        const b = files.get(p);
+        if (!b) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        return makeStat(b.length);
+      },
+      openSync(p) {
+        const b = files.get(p);
+        if (!b) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        const fd = nextFd++;
+        fdMap.set(fd, b);
+        return fd;
+      },
+      fstatSync(fd) {
+        return makeStat(fdMap.get(fd).length);
+      },
+      readSync(fd, buf, offset, length, position) {
+        return fdMap.get(fd).copy(buf, offset, position, position + length);
+      },
+      closeSync(fd) {
+        fdMap.delete(fd);
+      },
+    };
+
+    let probeCount = 0;
+    let probeStarted;
+    const probeStartedP = new Promise((resolve) => {
+      probeStarted = resolve;
+    });
+    let finishProbe;
+    const probeGate = new Promise((resolve) => {
+      finishProbe = resolve;
+    });
+
+    const reader = createSuiteProgressReader({
+      dir,
+      platform: "win32",
+      legacyDir: null,
+      now: () => t0 + 5_000,
+      alive: (p) => p === pid,
+      fs: fakeFs,
+      inspectAsync: async () => {
+        probeCount++;
+        probeStarted();
+        await probeGate;
+        return { name: "node.exe", createdMs: t0 - 500 };
+      },
+    });
+
+    const backend = {
+      async listAgents() {
+        return [sampleAgent("rn-win-1", { team: "vibesquad", lane: "desk", workId: "wrk_win" })];
+      },
+    };
+
+    const srv = http.createServer(async (req, res) => {
+      await handleRunnerApi(req, res, {
+        readBody: async () => ({}),
+        sendJson: (r, code, data) => {
+          r.writeHead(code, { "content-type": "application/json" });
+          r.end(JSON.stringify(data));
+        },
+        backend,
+        caller: { kind: "owner" },
+        suiteProgressReader: reader,
+      });
+    });
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const { port } = srv.address();
+
+    try {
+      // Start two concurrent suite-progress requests; both await the pending simulated Windows probe
+      const feedReq1 = fetch(`http://127.0.0.1:${port}/__vibesquad/runner/suite-progress`);
+      await probeStartedP;
+      const feedReq2 = fetch(`http://127.0.0.1:${port}/__vibesquad/runner/suite-progress`);
+
+      // Ordinary second request (/status) MUST complete immediately while the simulated Windows probe is pending
+      const statusRes = await fetch(`http://127.0.0.1:${port}/__vibesquad/runner/status`);
+      assert.equal(statusRes.status, 200);
+      assert.deepEqual(await statusRes.json(), { enabled: true });
+
+      // Now release the simulated Windows probe; both concurrent feed requests complete and share 1 probe
+      finishProbe();
+      const [r1, r2] = await Promise.all([feedReq1, feedReq2]);
+      assert.equal(r1.status, 200);
+      assert.equal(r2.status, 200);
+      const b1 = await r1.json();
+      const b2 = await r2.json();
+      assert.equal(probeCount, 1, "concurrent requests must deduplicate the Windows probe");
+      assert.equal(b1.items.length, 1);
+      assert.equal(b1.items[0].phase, "running");
+      assert.equal(b1.items[0].agentId, "rn-win-1");
+      assert.equal(b2.items[0].phase, "running");
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
 });

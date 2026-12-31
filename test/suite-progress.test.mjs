@@ -20,6 +20,7 @@ import { SUITE_STALE_MS, suitePaths } from "../cli/suite-slot.mjs";
 import { finishSlot, tryAcquireSlot } from "../scripts/suite-lock.mjs";
 import {
   createSuiteProgressReader,
+  inspectProcessWin32Async,
   PROGRESS_FUTURE_SKEW_MS,
   PROGRESS_START_SKEW_MS,
   readSuiteProgress,
@@ -834,4 +835,213 @@ test("Windows path simulation, CRLF JSONL, and transient EBUSY rename read error
   });
   assert.equal(busy.available, false);
   assert.equal(busy.unavailableReason, "read-error");
+});
+
+test("L2: distinct reporter hashes are charged once per chunk while preserving cap and old-event race handling", (t) => {
+  const dir = makeLockDir(t);
+  const paths = suitePaths(dir);
+  const startedAt = Date.now() - 20_000;
+  let clock = startedAt + 10_000;
+  const pid = 61001;
+  const pid2 = 61002;
+
+  writeJson(paths.lock, { pid, startedAt, agentId: "rn-l2", full: true });
+
+  // Single chunk with 12 lines referencing only 2 distinct files while maxDistinctFiles = 3.
+  // Duplicate file hashes in the same chunk must NOT consume cap slots.
+  const lines = [];
+  for (let i = 0; i < 6; i++) {
+    lines.push(JSON.stringify({ t: startedAt + 1_000 + i * 100, file: "/repo/test/a.test.mjs" }));
+    lines.push(JSON.stringify({ t: startedAt + 1_050 + i * 100, file: "/repo/test/b.test.mjs" }));
+  }
+  writeFileSync(progressFile(dir, pid), lines.join("\n") + "\n");
+
+  const reader = createSuiteProgressReader({
+    dir,
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid || p === pid2,
+    inspect: () => null,
+    maxDistinctFiles: 3,
+  });
+
+  const s1 = reader.read();
+  assert.equal(s1.available, true);
+  assert.equal(s1.items.length, 1);
+  assert.equal(s1.items[0].phase, "running");
+  assert.equal(s1.items[0].filesSeen, 2);
+  assert.equal(s1.items[0].filesSeenIncomplete, false);
+
+  // Add a 3rd distinct file (repeated 5 times in one chunk) -> still within cap (3 of 3).
+  clock += 1_000;
+  const chunk2 = Array.from({ length: 5 }, (_, i) =>
+    JSON.stringify({ t: startedAt + 3_000 + i * 50, file: "/repo/test/c.test.mjs" }),
+  ).join("\n") + "\n";
+  appendFileSync(progressFile(dir, pid), chunk2);
+  const s2 = reader.read();
+  assert.equal(s2.items[0].filesSeen, 3);
+  assert.equal(s2.items[0].filesSeenIncomplete, false);
+
+  // Add a 4th distinct file -> exceeds maxDistinctFiles (3), sets filesSeenIncomplete = true.
+  clock += 1_000;
+  appendFileSync(
+    progressFile(dir, pid),
+    JSON.stringify({ t: startedAt + 5_000, file: "/repo/test/d.test.mjs" }) + "\n",
+  );
+  const s3 = reader.read();
+  assert.equal(s3.items[0].filesSeen, null);
+  assert.equal(s3.items[0].filesSeenIncomplete, true);
+
+  // Old-event race in the same chunk still discards newFileHashes and resets to acquired.
+  clock += 1_000;
+  const startedAt2 = clock - 1_000;
+  writeJson(paths.lock, { pid: pid2, startedAt: startedAt2, agentId: "rn-l2-race", full: true });
+  writeFileSync(
+    progressFile(dir, pid2),
+    [
+      JSON.stringify({ t: startedAt2 + 100, file: "/repo/test/fresh.test.mjs" }),
+      JSON.stringify({ t: startedAt2 - PROGRESS_START_SKEW_MS - 500, file: "/repo/test/stale.test.mjs" }),
+    ].join("\n") + "\n",
+  );
+  const s4 = reader.read();
+  assert.equal(s4.items[0].phase, "acquired");
+  assert.equal(s4.items[0].filesSeen, null);
+});
+
+test("M2: inspectProcessWin32Async parses bounded off-loop stdout and fails closed on invalid PID/errors", async () => {
+  const seen = [];
+  const ok = await inspectProcessWin32Async(4321, {
+    timeoutMs: 2500,
+    spawnCapture: async (file, args, opts) => {
+      seen.push({ file, args, opts });
+      return "node.exe|1767100000123\r\n";
+    },
+  });
+  assert.deepEqual(ok, { name: "node.exe", createdMs: 1767100000123 });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].file, "powershell.exe");
+  assert.equal(seen[0].opts.timeoutMs, 2500);
+  assert.match(seen[0].args.join(" "), /ProcessId=4321/);
+
+  // Invalid PID never spawns
+  let badSpawns = 0;
+  const bad = await inspectProcessWin32Async(-1, {
+    spawnCapture: async () => {
+      badSpawns++;
+      return "node.exe|123";
+    },
+  });
+  assert.equal(bad, null);
+  assert.equal(badSpawns, 0);
+
+  // Timeout/error returns null without throwing
+  const errRes = await inspectProcessWin32Async(4321, {
+    spawnCapture: async () => {
+      throw new Error("powershell.exe timed out");
+    },
+  });
+  assert.equal(errRes, null);
+});
+
+test("M2: readAsync deduplicates concurrent probes, caches within TTL, and preserves PID reuse detection", async () => {
+  const dir = "C:\\Users\\owner\\.cache\\vibesquad-test-lock";
+  const startedAt = Date.now() - 15_000;
+  let clock = startedAt + 5_000;
+  const pid = 62001;
+  const lockPath = `${dir}\\vibesquad-npm-test.lock`;
+  const progPath = `${dir}\\vibesquad-npm-test-progress-${pid}.jsonl`;
+
+  const files = new Map([
+    [lockPath, Buffer.from(JSON.stringify({ pid, startedAt, agentId: "rn-win-async", full: true }) + "\n")],
+    [progPath, Buffer.from(JSON.stringify({ t: startedAt + 1_000, file: "C:\\repo\\test\\win.test.mjs" }) + "\n")],
+  ]);
+  let nextFd = 1;
+  const fdMap = new Map();
+  const makeStat = (size) => ({
+    isSymbolicLink: () => false,
+    isDirectory: () => false,
+    isFile: () => true,
+    size,
+    dev: 1,
+    ino: 0,
+    mtimeMs: startedAt + 1_000,
+    birthtimeMs: startedAt,
+  });
+  const fakeFs = {
+    lstatSync(p) {
+      if (p === dir) return { isSymbolicLink: () => false, isDirectory: () => true, isFile: () => false, mode: 0o40700 };
+      const b = files.get(p);
+      if (!b) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return makeStat(b.length);
+    },
+    openSync(p) {
+      const b = files.get(p);
+      if (!b) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      const fd = nextFd++;
+      fdMap.set(fd, b);
+      return fd;
+    },
+    fstatSync(fd) {
+      return makeStat(fdMap.get(fd).length);
+    },
+    readSync(fd, buf, offset, length, position) {
+      return fdMap.get(fd).copy(buf, offset, position, position + length);
+    },
+    closeSync(fd) {
+      fdMap.delete(fd);
+    },
+  };
+
+  let probeCalls = 0;
+  let releaseProbe;
+  const probeGate = new Promise((resolve) => {
+    releaseProbe = resolve;
+  });
+
+  const reader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      probeCalls++;
+      await probeGate;
+      return { name: "node.exe", createdMs: startedAt - 500 };
+    },
+  });
+
+  const p1 = reader.readAsync();
+  const p2 = reader.readAsync();
+  assert.equal(probeCalls, 1, "concurrent readAsync calls must share one in-flight probe");
+
+  releaseProbe();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.available, true);
+  assert.equal(r2.available, true);
+  assert.equal(r1.items[0].phase, "running");
+  assert.equal(r2.items[0].phase, "running");
+
+  // Cached hit within TTL does not re-probe
+  clock += 1_000;
+  const r3 = await reader.readAsync();
+  assert.equal(probeCalls, 1);
+  assert.equal(r3.items[0].phase, "running");
+
+  // PID reuse detection remains enforced asynchronously
+  const reuseReader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    inspectAsync: async () => ({ name: "node.exe", createdMs: startedAt + PROGRESS_START_SKEW_MS + 2_000 }),
+  });
+  const reused = await reuseReader.readAsync();
+  assert.equal(reused.available, true);
+  assert.equal(reused.items[0].phase, "stale");
+  assert.equal(reused.items[0].reason, "pid-reused");
+  assert.equal(reused.items[0].filesSeen, null);
 });

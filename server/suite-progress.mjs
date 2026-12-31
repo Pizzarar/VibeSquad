@@ -21,6 +21,7 @@ import {
 import { SUITE_STALE_MS, suitePaths } from "../cli/suite-slot.mjs";
 import { inspectProcess, START_TOLERANCE_MS } from "../runner/children.mjs";
 import { pidAlive } from "../runner/lock.mjs";
+import { spawnCaptureOffLoop } from "../runner/spawn-off-loop.mjs";
 
 export { QUEUE_BEAT_STALE_MS, SUITE_STALE_MS };
 export const CARD_QUIET_WINDOW_MS = 10 * 60 * 1000;
@@ -34,6 +35,7 @@ export const MAX_PROGRESS_TOTAL_BYTES = 64 * 1024 * 1024;
 export const MAX_DISTINCT_FILES = 10_000;
 export const MAX_CACHED_RUNS = 8;
 export const INSPECT_CACHE_TTL_MS = 30_000;
+export const WIN_INSPECT_TIMEOUT_MS = 10_000;
 
 const MAX_PID = 2_147_483_647;
 const PROGRESS_PREFIX = "vibesquad-npm-test-progress-";
@@ -59,6 +61,29 @@ function hashFilePath(file) {
 
 function isValidPid(pid) {
   return Number.isInteger(pid) && pid > 0 && pid <= MAX_PID;
+}
+
+/**
+ * Bounded, read-only async Windows process creation-time probe routed off the request/event-loop thread
+ * via `spawnCaptureOffLoop` (idea-545 / idea-4491 M2). Returns `{ name, createdMs }` or `null`.
+ */
+export async function inspectProcessWin32Async(
+  pid,
+  { timeoutMs = WIN_INSPECT_TIMEOUT_MS, spawnCapture = spawnCaptureOffLoop } = {},
+) {
+  if (!isValidPid(pid)) return null;
+  const script = `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { $p.Name + '|' + [DateTimeOffset]::new($p.CreationDate).ToUnixTimeMilliseconds() }`;
+  try {
+    const stdout = await spawnCapture(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      { timeoutMs },
+    );
+    const m = /^(.+)\|(\d+)\s*$/m.exec(String(stdout ?? ""));
+    return m ? { name: m[1].trim().toLowerCase(), createdMs: Number(m[2]) } : null;
+  } catch {
+    return null;
+  }
 }
 
 function finiteNum(value) {
@@ -384,6 +409,8 @@ export function createSuiteProgressReader(options = {}) {
     now = () => Date.now(),
     alive = pidAlive,
     inspect = alive === pidAlive ? inspectProcess : () => null,
+    inspectAsync = null,
+    inspectTimeoutMs = WIN_INSPECT_TIMEOUT_MS,
     fs = DEFAULT_FS,
     beatStaleMs = QUEUE_BEAT_STALE_MS,
     staleMs = SUITE_STALE_MS,
@@ -399,8 +426,22 @@ export function createSuiteProgressReader(options = {}) {
     inspectCacheTtlMs = INSPECT_CACHE_TTL_MS,
   } = options;
 
+  const hasCustomInspect = typeof options.inspect === "function";
+  const effectiveInspectAsync =
+    typeof inspectAsync === "function"
+      ? inspectAsync
+      : hasCustomInspect
+        ? (pid) => inspect(pid)
+        : alive !== pidAlive
+          ? () => null
+          : platform === "win32"
+            ? (pid) => inspectProcessWin32Async(pid, { timeoutMs: inspectTimeoutMs })
+            : (pid) => inspectProcess(pid, { platform });
+
   const runCache = new Map();
   const inspectCache = new Map();
+  const inspectInFlight = new Map();
+  let cacheGen = 0;
 
   function rememberRun(cacheKey, cursor) {
     runCache.delete(cacheKey);
@@ -430,12 +471,39 @@ export function createSuiteProgressReader(options = {}) {
     return value;
   }
 
-  function evaluateHolder(holder, currentTime) {
-    if (!holder) return null;
-    if (!alive(holder.pid)) {
-      return { status: "stale", reason: "holder-dead" };
-    }
-    const proc = inspectProcessCached(holder.pid, holder.startedAt, currentTime);
+  async function inspectProcessCachedAsync(pid, startedAt, currentTime) {
+    if (!effectiveInspectAsync || !isValidPid(pid)) return null;
+    const key = `${pid}:${startedAt}`;
+    const hit = inspectCache.get(key);
+    if (hit && currentTime - hit.at < inspectCacheTtlMs) return hit.value;
+    const pending = inspectInFlight.get(key);
+    if (pending) return pending;
+
+    const genAtStart = cacheGen;
+    const probe = (async () => {
+      let value = null;
+      try {
+        const raw = await effectiveInspectAsync(pid);
+        if (raw && Number.isFinite(raw.createdMs)) {
+          value = { createdMs: raw.createdMs };
+        }
+      } catch {
+        value = null;
+      }
+      if (cacheGen === genAtStart) {
+        if (inspectCache.size >= 32) inspectCache.clear();
+        inspectCache.set(key, { at: now(), value });
+      }
+      return value;
+    })().finally(() => {
+      if (inspectInFlight.get(key) === probe) inspectInFlight.delete(key);
+    });
+
+    inspectInFlight.set(key, probe);
+    return probe;
+  }
+
+  function evaluateHolderWithProc(holder, proc, currentTime) {
     if (proc && proc.createdMs > holder.startedAt + progressStartSkewMs) {
       return { status: "stale", reason: "pid-reused" };
     }
@@ -443,6 +511,24 @@ export function createSuiteProgressReader(options = {}) {
       return { status: "stale", reason: "holder-stale" };
     }
     return { status: "live", reason: null };
+  }
+
+  function evaluateHolder(holder, currentTime) {
+    if (!holder) return null;
+    if (!alive(holder.pid)) {
+      return { status: "stale", reason: "holder-dead" };
+    }
+    const proc = inspectProcessCached(holder.pid, holder.startedAt, currentTime);
+    return evaluateHolderWithProc(holder, proc, currentTime);
+  }
+
+  async function evaluateHolderAsync(holder, currentTime) {
+    if (!holder) return null;
+    if (!alive(holder.pid)) {
+      return { status: "stale", reason: "holder-dead" };
+    }
+    const proc = await inspectProcessCachedAsync(holder.pid, holder.startedAt, currentTime);
+    return evaluateHolderWithProc(holder, proc, currentTime);
   }
 
   function selectHolder(primaryHolder, primaryEval, legacyHolder, legacyEval, paths) {
@@ -580,7 +666,7 @@ export function createSuiteProgressReader(options = {}) {
             let sawOldEvent = false;
             let nextLastEventAt = cursor.lastEventAt;
             let nextFilesCapped = cursor.filesCapped;
-            const newFileHashes = [];
+            const newFileHashes = new Set();
 
             for (const rawLine of lines) {
               const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
@@ -606,9 +692,9 @@ export function createSuiteProgressReader(options = {}) {
               }
               if (typeof ev.file === "string" && ev.file && !nextFilesCapped) {
                 const h = hashFilePath(ev.file);
-                if (!cursor.files.has(h)) {
-                  if (cursor.files.size + newFileHashes.length < maxDistinctFiles) {
-                    newFileHashes.push(h);
+                if (!cursor.files.has(h) && !newFileHashes.has(h)) {
+                  if (cursor.files.size + newFileHashes.size < maxDistinctFiles) {
+                    newFileHashes.add(h);
                   } else {
                     nextFilesCapped = true;
                   }
@@ -671,30 +757,33 @@ export function createSuiteProgressReader(options = {}) {
     }
   }
 
-  function readOnce(attempt = 0) {
-    const currentTime = now();
+  function readRawSources(currentTime) {
     const paths = resolvePaths({ dir, env, legacyDir, platform });
     const pLib = pathLibFor(platform);
 
     const primaryDirStatus = inspectLockDir(paths.dir, { platform, uid, fs });
     if (primaryDirStatus.status === "unsafe") {
       return {
-        observedAt: currentTime,
-        available: false,
-        unavailableReason: "unsafe-lock-dir",
-        queueTotal: 0,
-        source: "none",
-        items: [],
+        unavailable: {
+          observedAt: currentTime,
+          available: false,
+          unavailableReason: "unsafe-lock-dir",
+          queueTotal: 0,
+          source: "none",
+          items: [],
+        },
       };
     }
     if (primaryDirStatus.status === "error") {
       return {
-        observedAt: currentTime,
-        available: false,
-        unavailableReason: "read-error",
-        queueTotal: 0,
-        source: "none",
-        items: [],
+        unavailable: {
+          observedAt: currentTime,
+          available: false,
+          unavailableReason: "read-error",
+          queueTotal: 0,
+          source: "none",
+          items: [],
+        },
       };
     }
 
@@ -715,12 +804,14 @@ export function createSuiteProgressReader(options = {}) {
         });
       } else if (lockRes.status === "error" || lockRes.status === "unsafe" || lockRes.status === "too-large") {
         return {
-          observedAt: currentTime,
-          available: false,
-          unavailableReason: lockRes.status === "error" ? "read-error" : "lock-unsafe",
-          queueTotal: 0,
-          source: "none",
-          items: [],
+          unavailable: {
+            observedAt: currentTime,
+            available: false,
+            unavailableReason: lockRes.status === "error" ? "read-error" : "lock-unsafe",
+            queueTotal: 0,
+            source: "none",
+            items: [],
+          },
         };
       }
     }
@@ -745,12 +836,14 @@ export function createSuiteProgressReader(options = {}) {
         primaryLast = parseLastRecord(lastRes.data, { source: "primary" });
       } else if (lastRes.status === "error" || lastRes.status === "unsafe" || lastRes.status === "too-large") {
         return {
-          observedAt: currentTime,
-          available: false,
-          unavailableReason: lastRes.status === "error" ? "read-error" : "result-unsafe",
-          queueTotal: 0,
-          source: "none",
-          items: [],
+          unavailable: {
+            observedAt: currentTime,
+            available: false,
+            unavailableReason: lastRes.status === "error" ? "read-error" : "result-unsafe",
+            queueTotal: 0,
+            source: "none",
+            items: [],
+          },
         };
       }
     }
@@ -778,19 +871,31 @@ export function createSuiteProgressReader(options = {}) {
         });
       } else if (qRes.status === "error" || qRes.status === "unsafe" || qRes.status === "too-large") {
         return {
-          observedAt: currentTime,
-          available: false,
-          unavailableReason: qRes.status === "error" ? "read-error" : "queue-unsafe",
-          queueTotal: 0,
-          source: "none",
-          items: [],
+          unavailable: {
+            observedAt: currentTime,
+            available: false,
+            unavailableReason: qRes.status === "error" ? "read-error" : "queue-unsafe",
+            queueTotal: 0,
+            source: "none",
+            items: [],
+          },
         };
       }
     }
 
-    // 4. Evaluate primary and legacy holders, preferring a real legacy holder under mirror contention.
-    const primaryEval = evaluateHolder(primaryHolder, currentTime);
-    const legacyEval = evaluateHolder(legacyHolder, currentTime);
+    return {
+      unavailable: null,
+      paths,
+      primaryHolder,
+      legacyHolder,
+      primaryLast,
+      legacyLast,
+      queueFold,
+    };
+  }
+
+  function finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt, recheckEvalOverride = null) {
+    const { paths, primaryHolder, legacyHolder, primaryLast, legacyLast, queueFold } = raw;
     const chosen = selectHolder(primaryHolder, primaryEval, legacyHolder, legacyEval, paths);
 
     const lastCandidates = [primaryLast, legacyLast].filter(Boolean);
@@ -824,27 +929,32 @@ export function createSuiteProgressReader(options = {}) {
           });
           if (!recheckHolder) {
             runCache.delete(cacheKey);
-            if (attempt < 1) return readOnce(attempt + 1);
+            if (attempt < 1) return { kind: "retry" };
             return {
-              observedAt: currentTime,
-              available: false,
-              unavailableReason: "lock-unsafe",
-              queueTotal: 0,
-              source: "none",
-              items: [],
+              kind: "done",
+              snapshot: {
+                observedAt: currentTime,
+                available: false,
+                unavailableReason: "lock-unsafe",
+                queueTotal: 0,
+                source: "none",
+                items: [],
+              },
             };
           }
           if (!sameRun(recheckHolder, holder)) {
             runCache.delete(cacheKey);
-            if (attempt < 1) return readOnce(attempt + 1);
-            const recheckEval = evaluateHolder(recheckHolder, currentTime);
+            if (attempt < 1) return { kind: "retry" };
+            if (!recheckEvalOverride) {
+              return { kind: "need-recheck-eval", recheckHolder };
+            }
             activeRunItem = makeBaseItem({
               key: hashKey("r", `${recheckHolder.pid}:${recheckHolder.startedAt}`),
-              phase: recheckEval.status === "live" ? "acquired" : "stale",
+              phase: recheckEvalOverride.status === "live" ? "acquired" : "stale",
               agentId: recheckHolder.agentId,
               full: recheckHolder.full,
               source: recheckHolder.source,
-              reason: recheckEval.reason,
+              reason: recheckEvalOverride.reason,
             });
             activeRunItem.startedAt = recheckHolder.startedAt;
             activeRunMatchTarget = recheckHolder;
@@ -878,12 +988,15 @@ export function createSuiteProgressReader(options = {}) {
         } else {
           // Transient error rechecking lock: do not publish unverified reporter evidence.
           return {
-            observedAt: currentTime,
-            available: false,
-            unavailableReason: "read-error",
-            queueTotal: 0,
-            source: "none",
-            items: [],
+            kind: "done",
+            snapshot: {
+              observedAt: currentTime,
+              available: false,
+              unavailableReason: "read-error",
+              queueTotal: 0,
+              source: "none",
+              items: [],
+            },
           };
         }
       } else {
@@ -978,20 +1091,58 @@ export function createSuiteProgressReader(options = {}) {
       sources.size === 0 ? "none" : sources.size === 2 ? "both" : [...sources][0];
 
     return {
-      observedAt: currentTime,
-      available: true,
-      unavailableReason: null,
-      queueTotal,
-      source,
-      items,
+      kind: "done",
+      snapshot: {
+        observedAt: currentTime,
+        available: true,
+        unavailableReason: null,
+        queueTotal,
+        source,
+        items,
+      },
     };
+  }
+
+  function readOnce(attempt = 0) {
+    const currentTime = now();
+    const raw = readRawSources(currentTime);
+    if (raw.unavailable) return raw.unavailable;
+    const primaryEval = evaluateHolder(raw.primaryHolder, currentTime);
+    const legacyEval = evaluateHolder(raw.legacyHolder, currentTime);
+    const step = finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt);
+    if (step.kind === "retry") return readOnce(attempt + 1);
+    if (step.kind === "need-recheck-eval") {
+      const recheckEval = evaluateHolder(step.recheckHolder, currentTime);
+      return finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt, recheckEval).snapshot;
+    }
+    return step.snapshot;
+  }
+
+  async function readOnceAsync(attempt = 0) {
+    const currentTime = now();
+    const raw = readRawSources(currentTime);
+    if (raw.unavailable) return raw.unavailable;
+    const [primaryEval, legacyEval] = await Promise.all([
+      evaluateHolderAsync(raw.primaryHolder, currentTime),
+      evaluateHolderAsync(raw.legacyHolder, currentTime),
+    ]);
+    const step = finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt);
+    if (step.kind === "retry") return readOnceAsync(attempt + 1);
+    if (step.kind === "need-recheck-eval") {
+      const recheckEval = await evaluateHolderAsync(step.recheckHolder, currentTime);
+      return finalizeSnapshot(currentTime, raw, primaryEval, legacyEval, attempt, recheckEval).snapshot;
+    }
+    return step.snapshot;
   }
 
   return {
     read: () => readOnce(0),
+    readAsync: () => readOnceAsync(0),
     clearCache: () => {
+      cacheGen++;
       runCache.clear();
       inspectCache.clear();
+      inspectInFlight.clear();
     },
   };
 }
