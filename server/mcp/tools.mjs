@@ -40,6 +40,7 @@ import { MAX_ART_SPRITES, renderArtGallery } from "../art-gallery.mjs";
 import { resolveCanonicalFeature } from "../feature-aliases.mjs";
 import { checkTimelinePromisePartLabel } from "../timeline-promises.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields, validateNeedsYouSlot } from "../needs-you-fields.mjs";
+import { NEEDS_YOU_LABEL_KEYS } from "../token-flag.mjs";
 
 export const MAX_LAST_MESSAGE = 2000;
 /** G2: status/wait return a compact lastMessage by default (a lead polling 26x paid ~20k tokens); `full: true` returns the whole message up to a hard 64KB cap (idea-466 M1). */
@@ -643,8 +644,8 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const requestedRole = clean(labels.role).toLowerCase();
   const requestedTeam = clean(labels.team);
   const requestedLane = clean(labels.lane);
-  // Identity-affecting labels (everything effectiveAgentRole / resolveAgentIdentity read) are never caller-supplied.
-  for (const k of ["role", "digestFor", "lead", "orphan", "topic", "ord", "schedule", "scheduleName", "vs.err-relayed"]) delete labels[k]; // idea-629: schedule marks are the server's
+  // Identity-affecting labels (everything effectiveAgentRole / resolveAgentIdentity read) and owner/server-only needs-you labels (idea-4629) are never caller-supplied.
+  for (const k of ["role", "digestFor", "lead", "orphan", "topic", "ord", "schedule", "scheduleName", "vs.err-relayed", ...NEEDS_YOU_LABEL_KEYS]) delete labels[k]; // idea-629: schedule marks are the server's
   // Handoff and restart bookkeeping are written only by the lead-handoff / Buddy-restart / owner flows; a caller-supplied one could forge a takeover or adopt another agent's open Decide questions.
   for (const k of Object.keys(labels)) if (/^(vs\.handoff|handoff-|vs\.restarted-|vs\.restart-)/i.test(k)) delete labels[k];
   // A Buddy or hub lead may start a lane's lead. Any failed condition is an error, never a downgrade.

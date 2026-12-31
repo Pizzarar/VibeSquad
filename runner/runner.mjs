@@ -27,6 +27,7 @@ import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
 import { LEAD_MODEL_PICK_LABEL } from '../server/coordinator-profiles.mjs';
 import { RULES_HASH_LABEL } from '../server/rules-refresh.mjs';
+import { NEEDS_YOU_LABEL_KEYS } from '../server/token-flag.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { liveQuotaUsage } from '../server/limits-read.mjs';
@@ -360,7 +361,9 @@ const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // The owner's Needs-you hides a worker error that carries it, so no caller may spawn with it or patch it on (forged owner-hide).
 export const ERR_RELAYED_LABEL = 'vs.err-relayed';
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
-export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', ERR_RELAYED_LABEL, RULES_HASH_LABEL, 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS];
+// idea-4629: needs-you (and its reason/at/until + legacy siblings) is an owner/server-only Decide flag;
+// the owner UI (src/paseo.ts) writes as owner/admin, while agents are blocked from patching or spawn-stamping it.
+export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', ERR_RELAYED_LABEL, RULES_HASH_LABEL, 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS, ...NEEDS_YOU_LABEL_KEYS];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -374,7 +377,7 @@ const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-
 const isRestartKey = (k) => /^(?:vs\.restarted-|vs\.restart-)/i.test(k);
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k) || isRestartKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
-const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'vs.auto-archived', ERR_RELAYED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName', LEAD_MODEL_PICK_LABEL]);
+const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'vs.auto-archived', ERR_RELAYED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName', LEAD_MODEL_PICK_LABEL, ...NEEDS_YOU_LABEL_KEYS]);
 
 export function secretEquals(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
