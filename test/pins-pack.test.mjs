@@ -38,8 +38,8 @@ test("(a) packs carry the new rules", () => {
     assert.match(pack, /For an eligible owner decision with a named proposal, you can offer one-tap Apply.*```vs:promise.*proposal: prop-83bab5ab.*optional `lane:`/);
   }
   const overlord = rolePack("lead", "", false, true);
-  assert.match(overlord, /For an eligible owner decision with a recommended action,.*```vs:decision/);
-  assert.match(overlord, /For an eligible owner question that needs a written reply,.*```vs:decision.*`kind: answer`/);
+  assert.match(overlord, /For a hard-gate owner decision with a recommended action,.*```vs:decision/);
+  assert.match(overlord, /For a hard-gate owner question that needs a written reply,.*```vs:decision.*`kind: answer`/);
   // idea-3080 / idea-3081: Brainstorm, Lead, and Overlord (hub Lead) all get the vs:conference docs:/context recipe; workers do not.
   for (const [label, pack] of [
     ["BRAINSTORM_PACK", BRAINSTORM_PACK],
