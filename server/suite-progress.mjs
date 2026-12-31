@@ -113,7 +113,9 @@ function sameRun(a, b) {
 function lockIdentityKey(holder) {
   if (!holder) return null;
   let fileStamp;
-  if (holder.ino > 0) {
+  if (holder.ino > 0 && holder.birthtimeMs > 0) {
+    fileStamp = ["ino-birth", holder.dev, holder.ino, holder.birthtimeMs];
+  } else if (holder.ino > 0) {
     fileStamp = ["ino", holder.dev, holder.ino];
   } else if (holder.birthtimeMs > 0) {
     fileStamp = ["birth", holder.birthtimeMs];
