@@ -207,9 +207,6 @@ const PROBES = String.raw`(() => {
         if (t && (el === t || el.contains(t))) continue;
         if (t) {
           const ov = t.closest(allowSel ? OVERLAY + "," + allowSel : OVERLAY); if (ov && !ov.contains(el)) continue;
-          // Phone drawer's dismiss backdrop intentionally covers controls behind it so outside taps close the drawer instead of
-          // pressing underneath (test/phone-menu-v2-e2e.test.mjs). Still flag it if it ever covers the drawer itself or the open More button.
-          if (t.matches('.phone-drawer-backdrop') && !el.closest('.phone-drawer, .phone-more.is-open')) continue;
           // a wrapping label legitimately receives the click for its input
           if (el.matches('input') && t.closest('label') && t.closest('label') === el.closest('label')) continue;
           if (t.closest('label') && t.closest('label').control === el) continue;

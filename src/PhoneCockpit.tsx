@@ -461,20 +461,81 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const [menu, setMenu] = useState(false);
   const quotaWarningCount = usePhoneQuotaWarnings();
   const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const drawerRef = useRef<HTMLElement>(null);
+  const outsideSwallowCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => outsideSwallowCleanupRef.current?.(), []);
   usePhoneBackLayer(menu, () => {
     setMenu(false);
     moreBtnRef.current?.focus();
   });
   useEffect(() => {
     if (!menu) return;
+    const isInside = (target: EventTarget | null) => {
+      if (!(target instanceof Node)) return false;
+      if (drawerRef.current?.contains(target) || moreBtnRef.current?.contains(target)) return true;
+      const el = target instanceof Element ? target : target.parentElement;
+      return !!el?.closest(".modal-back, .modal, [role='dialog'], [aria-modal='true']");
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       e.preventDefault();
       setMenu(false);
       moreBtnRef.current?.focus();
     };
+    let down: { x: number; y: number; pointerId: number } | null = null;
+    const armClickSwallow = () => {
+      outsideSwallowCleanupRef.current?.();
+      const swallow = (ce: MouseEvent) => {
+        if (ce.target instanceof Node && moreBtnRef.current?.contains(ce.target)) return;
+        ce.preventDefault();
+        ce.stopPropagation();
+        clear();
+      };
+      const cancelOnNextDown = () => clear();
+      const timer = window.setTimeout(() => clear(), 400);
+      const clear = () => {
+        window.clearTimeout(timer);
+        window.removeEventListener("click", swallow, true);
+        window.removeEventListener("pointerdown", cancelOnNextDown, true);
+        if (outsideSwallowCleanupRef.current === clear) outsideSwallowCleanupRef.current = null;
+      };
+      window.addEventListener("click", swallow, true);
+      window.addEventListener("pointerdown", cancelOnNextDown, true);
+      outsideSwallowCleanupRef.current = clear;
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      if (isInside(e.target)) { down = null; return; }
+      down = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+    };
+    const onPointerCancel = () => { down = null; };
+    const onPointerUp = (e: PointerEvent) => {
+      if (isInside(e.target)) { down = null; return; }
+      const d = down;
+      down = null;
+      if (d && d.pointerId === e.pointerId && Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 12) return;
+      // Close on pointerup so disabled outside controls (which emit no click) still dismiss the drawer,
+      // and swallow the trailing click of this same tap so enabled controls underneath are never pressed.
+      armClickSwallow();
+      setMenu(false);
+    };
+    const onOutsideClick = (e: MouseEvent) => {
+      if (isInside(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setMenu(false);
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("pointercancel", onPointerCancel, true);
+    window.addEventListener("pointerup", onPointerUp, true);
+    window.addEventListener("click", onOutsideClick, true);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("pointercancel", onPointerCancel, true);
+      window.removeEventListener("pointerup", onPointerUp, true);
+      window.removeEventListener("click", onOutsideClick, true);
+    };
   }, [menu]);
   const [councilAsk, setCouncilAsk] = useState<{ agentId: string; teamId: string; messages: ContextMsg[] | null } | null>(null);
   const closeCouncilAsk = useCallback((ask?: CouncilAsk) => {
@@ -1640,19 +1701,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         );
       })()}
       {menu && (
-        <div
-          className="phone-drawer-backdrop"
-          data-testid="phone-drawer-backdrop"
-          aria-hidden="true"
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            setMenu(false);
-          }}
-        />
-      )}
-      {menu && (
-        <aside className="phone-drawer" data-testid="phone-drawer" aria-label="Host">
+        <aside ref={drawerRef} className="phone-drawer" data-testid="phone-drawer" aria-label="Host">
           <div className={`phone-health-line ${health.tone}`} data-testid="phone-health-line">
             <span className={`phone-health ${health.tone}`} /> {health.text}
             {host?.headless && <span className="phone-host-badge" data-testid="phone-host-headless">headless</span>}

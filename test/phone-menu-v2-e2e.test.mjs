@@ -346,6 +346,25 @@ test("phone ⋯ menu closes on outside tap (without pressing underneath) and Esc
     await page.getByTestId("phone-more").tap();
     await page.getByTestId("phone-drawer").waitFor();
 
+    // No blocking backdrop may sit over the bar/strip controls while the menu is open; capture-phase dismiss still prevents activation underneath.
+    const hitCheck = await page.evaluate(() => {
+      const check = (tid) => {
+        const el = document.querySelector(`[data-testid="${tid}"]`);
+        if (!el) return { missing: true };
+        const r = el.getBoundingClientRect();
+        const t = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return { sameOrInside: !!t && (el === t || el.contains(t)), hit: t?.getAttribute?.("data-testid") || t?.className || null };
+      };
+      return {
+        backdrop: document.querySelectorAll(".phone-drawer-backdrop").length,
+        pill: check("phone-squad-pill"),
+        strip: check("phone-quota-trigger"),
+      };
+    });
+    assert.equal(hitCheck.backdrop, 0, "no full-screen blocking backdrop while menu is open");
+    assert.equal(hitCheck.pill.sameOrInside, true, `squad pill hit-test must reach itself, got ${hitCheck.pill.hit}`);
+    assert.equal(hitCheck.strip.sameOrInside, true, `limits strip trigger hit-test must reach itself, got ${hitCheck.strip.hit}`);
+
     // Tap directly over the squad pill (outside the drawer); it must close the menu and NOT open the squad menu.
     const pillBox = await page.getByTestId("phone-squad-pill").boundingBox();
     await page.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2);
