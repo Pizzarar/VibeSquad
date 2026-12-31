@@ -674,6 +674,13 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             const target = await resolveTargetAgent();
             if (isPilotLead(target, pilotRootOpts)) pilot = target;
           }
+          let verifiedRosterPromise = null;
+          const readVerifiedRoster = () => {
+            if (!verifiedRosterPromise) {
+              verifiedRosterPromise = Promise.resolve().then(() => backend.listAgents());
+            }
+            return verifiedRosterPromise;
+          };
           // w2-chat-answer-names-card: when the owner chats with an agent that has open non-action needs-you card(s)
           // in its lane/context, annotate the delivered prompt with card IDs and `vs log decision "<why>" --closes <id>`.
           // Button-only approval cards are never annotated or closable by chat.
@@ -691,6 +698,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
                     text: inputText,
                     target,
                     agents: roster,
+                    listAgents: readVerifiedRoster,
                     teams,
                     ...(homeDir ? { homeDir } : {}),
                   });
@@ -728,7 +736,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           let r;
           if (pilot) {
             try {
-              r = await sendPilotChat(pilot, () => backend.listAgents(), deliveredText, send, pilotChatOpts);
+              r = await sendPilotChat(pilot, readVerifiedRoster, deliveredText, send, pilotChatOpts);
             } catch (err) {
               if (!isOwnerChat || err?.code !== "PILOT_LEAD_CHANGED") throw err;
               // The roster changed before any pilot ticket was opened. Let the normal send record the stale input.

@@ -1254,21 +1254,30 @@ export const CHAT_OPEN_CARD_ASK_MAX = 140;
 /**
  * Pure: open chat-answerable (non-button-only) needs-you cards relevant to `target`, newest first.
  * Matches cards asked by `target` itself, plus any non-button-only open card in `target`'s lane when
- * `target` is a non-retired lead or Buddy of that Squad and lane.
+ * `target` is a non-retired lead or Buddy. Only the live hub winner sees the whole Squad.
  */
-export function chatAnswerableDecisionsForAgent(items, target, { teams = [] } = {}) {
-  if (!target?.id || !Array.isArray(items) || items.length === 0) return [];
+export function chatAnswerableDecisionsForAgent(items, target, { teams = [], agents } = {}) {
+  return chatDecisionScope(items, target, teams, agents).matched;
+}
+
+function chatDecisionScope(items, target, teams, agents) {
+  if (!target?.id || !Array.isArray(items) || items.length === 0) return { matched: [] };
   const identity = resolveAgentIdentity(target, { teams, cwd: target.cwd });
-  if (identity.isOrphan || !identity.teamId) return [];
+  if (identity.isOrphan || !identity.teamId) return { matched: [] };
   const isLaneCoordinator = !identity.isRetired && (identity.effectiveRole === "lead" || identity.effectiveRole === "brainstorm");
-  return items
+  const squadWide = isLaneCoordinator && isLiveAgent(target)
+    && !!hubLeadSeat({ role: identity.effectiveRole, team: identity.teamId, lane: identity.laneId }, teams)
+    && isLiveOverlordWinner(agents, teams, identity.teamId, target.id);
+  const matched = items
     .filter((item) => {
       if (!item || !DECISION_ID_RE.test(String(item.id ?? "")) || isButtonOnlyDecision(item)) return false;
       if (!sameText(item.squad, identity.teamId)) return false;
-      if (item.askerId === target.id) return true;
+      if (squadWide || item.askerId === target.id) return true;
       return isLaneCoordinator && sameText(item.lane, identity.laneId);
     })
     .sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0));
+  const tap = squadWide && items.some(i => sameText(i?.squad, identity.teamId) && isButtonOnlyDecision(i));
+  return { matched, squadWide, tap };
 }
 
 const cleanChatCardAsk = (raw, max) => {
@@ -1283,14 +1292,12 @@ const cleanChatCardAsk = (raw, max) => {
  * Pure: compact footer naming each open chat-answerable card and its exact `vs log decision "<why>" --closes <id>` command.
  * Button-only cards are filtered out again here as defense in depth. Returns "" when no eligible cards exist.
  */
-export function formatOpenDecisionChatAnnotation(items, { maxCards = CHAT_OPEN_CARDS_MAX, askMax = CHAT_OPEN_CARD_ASK_MAX } = {}) {
+export function formatOpenDecisionChatAnnotation(items, { maxCards = CHAT_OPEN_CARDS_MAX, askMax = CHAT_OPEN_CARD_ASK_MAX, squadWide = false } = {}) {
   const eligible = (Array.isArray(items) ? items : []).filter((i) => i && DECISION_ID_RE.test(String(i.id ?? "")) && !isButtonOnlyDecision(i));
   if (eligible.length === 0) return "";
   const cap = Math.max(1, Number(maxCards) || CHAT_OPEN_CARDS_MAX);
   const shown = eligible.slice(0, cap);
-  const header = shown.length === 1
-    ? "[Decision Desk — open needs-you card in this lane]"
-    : "[Decision Desk — open needs-you cards in this lane]";
+  const header = `[Decision Desk — open needs-you card${shown.length === 1 ? "" : "s"} in this ${squadWide ? "Squad" : "lane"}]`;
   const intro = shown.length === 1
     ? "If the owner's message above answers this card, close it with:"
     : "If the owner's message above answers any of these cards, close each answered card with:";
@@ -1309,7 +1316,7 @@ export function formatOpenDecisionChatAnnotation(items, { maxCards = CHAT_OPEN_C
  * Annotates an owner chat message with open non-action needs-you card IDs and `--closes <id>` commands
  * for `target`'s lane/context. Never annotates slash commands, empty text, or button-only approval cards.
  */
-export async function annotateOwnerChatForOpenDecisions({ text, target, agents, teams = [], homeDir = vsHome(), now = Date.now(), maxCards = CHAT_OPEN_CARDS_MAX } = {}) {
+export async function annotateOwnerChatForOpenDecisions({ text, target, agents, listAgents, teams = [], homeDir = vsHome(), now = Date.now(), maxCards = CHAT_OPEN_CARDS_MAX } = {}) {
   const raw = String(text ?? "");
   const trimmed = raw.trim();
   if (!trimmed || trimmed.startsWith("/") || !target?.id || !Array.isArray(teams) || teams.length === 0) return raw;
@@ -1317,18 +1324,49 @@ export async function annotateOwnerChatForOpenDecisions({ text, target, agents, 
   if (identity.isOrphan || !identity.teamId) return raw;
   const teamRec = teams.find((t) => sameText(t?.id, identity.teamId));
   if (!teamRec) return raw;
-  const roster = Array.isArray(agents) && agents.length ? agents : [target];
-  const open = await collectOpenDecisions({
+  const initialRoster = Array.isArray(agents) && agents.length ? agents : [target];
+  let open = await collectOpenDecisions({
     teams,
     selectedTeams: [teamRec],
-    agents: roster,
+    agents: initialRoster,
     homeDir,
     now,
     maxItems: Infinity,
     closedIds: new Set(closedHere.keys()),
   });
-  const matched = chatAnswerableDecisionsForAgent(open, target, { teams });
-  const annotation = formatOpenDecisionChatAnnotation(matched, { maxCards });
+  const hasEligibleChatAsk = open.some(
+    (item) => item && DECISION_ID_RE.test(String(item.id ?? "")) && !isButtonOnlyDecision(item) && sameText(item.squad, identity.teamId),
+  );
+  // A cached recipient alone cannot establish a unique winner. Only verify the hub roster when
+  // there is an eligible chat-answerable ask in the Squad and the target is a live hub lead.
+  let candidates = listAgents ? undefined : agents;
+  let scopeTarget = target;
+  if (
+    hasEligibleChatAsk &&
+    typeof listAgents === "function" &&
+    !identity.isRetired &&
+    isLiveAgent(target) &&
+    hubLeadSeat({ role: identity.effectiveRole, team: identity.teamId, lane: identity.laneId }, teams)
+  ) {
+    try { candidates = await listAgents(); } catch { candidates = []; }
+    if (Array.isArray(candidates) && candidates.length > 0) {
+      scopeTarget = candidates.find((a) => a?.id === target.id) ?? null;
+      open = await collectOpenDecisions({
+        teams,
+        selectedTeams: [teamRec],
+        agents: candidates,
+        homeDir,
+        now,
+        maxItems: Infinity,
+        closedIds: new Set(closedHere.keys()),
+      });
+    }
+  }
+  const { matched, squadWide, tap } = chatDecisionScope(open, scopeTarget, teams, candidates);
+  const annotation = [
+    formatOpenDecisionChatAnnotation(matched, { maxCards, squadWide }),
+    tap && "[For button-only asks, the owner must tap the action on the card.]",
+  ].filter(Boolean).join("\n");
   return annotation ? `${raw}\n\n${annotation}` : raw;
 }
 
