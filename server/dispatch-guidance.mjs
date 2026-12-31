@@ -5,4 +5,7 @@ export const PARALLEL_DISPATCH_GUIDANCE =
   "Keep at most one active worker or review per unit (branch). Fan out independent work into separate units in parallel.";
 
 export const OWNER_DECISION_GUIDANCE =
-  "Do reversible work the owner discussed or asked for in live chat right away, without a Decide card, a needs-you or an Apply click. Use `vs:decision` and `vs log needs-you` only for forks you hit on your own that the owner hasn't addressed, or for hard gates (secrets, master push, deletes, money and Tier A security independence). Define each needs-you option on one line with one `--alt` per option.";
+  "Do reversible work the owner discussed or asked for in live chat right away, without a Decide card, a needs-you or an Apply click. Use `vs:decision` and `vs log needs-you` only for hard gates (secrets, master push, deletes, money, Tier A security review independence, and irreversible or outward actions). Pass `--gate <gate>` to `vs log needs-you`. Define each needs-you option on one line with one `--alt` per option.";
+
+export const MERGE_SUITE_GUIDANCE =
+  "Full-suite slot: delegate merge and `npm test -- --queue` to a worker. Arm `vs watch add <worker>` and end your turn. Implement workers run only their own test files.";

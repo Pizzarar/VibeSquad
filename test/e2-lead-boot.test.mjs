@@ -6,9 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { BRAINSTORM_PACK, EVERYONE_LAYER, LEAD_FALLBACK_PACK, dedupeNotesAgainst, injectedPrefix } from "../server/hooks/agent-duties.ts";
+import { BRAINSTORM_PACK, EVERYONE_LAYER, LEAD_FALLBACK_PACK, dedupeNotesAgainst, injectedPrefix, rolePack } from "../server/hooks/agent-duties.ts";
 import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, deriveRole } from "../server/profiles.mjs";
-import { OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
+import { MERGE_SUITE_GUIDANCE, OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
 import { buildSuccessorPrompt, synthesizeHandoffPacket } from "../server/lead-handoff.mjs";
 import { LEAD_BOOT_CLIP_CHARS, LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "../server/exp-lead-boot.mjs";
 
@@ -33,16 +33,16 @@ const LEAD_EST_TOK_LIMIT = BEFORE_LEAD_EST_TOK + 72 + 86;
 test("each shared lead rule appears once in the full lead request; distinct obligations survive", () => {
   for (const name of ["Lead - Claude", "Lead - Gemini", "Lead - Codex"]) {
     const req = leadRequest(name);
-    for (const rule of [STAKES_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, JSON_WRITE_RULE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE, OWNER_DECISION_GUIDANCE]) {
+    for (const rule of [STAKES_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, JSON_WRITE_RULE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE, OWNER_DECISION_GUIDANCE, MERGE_SUITE_GUIDANCE]) {
       assert.equal(count(req, rule), 1, `${name}: ${rule.slice(0, 40)}`);
     }
     // Distinct obligations (profiles.mjs LEAD_NOTE_BODY, not in the pack) still there.
     for (const frag of ["Never write source code.", "Never read sweeps, long logs or raw worker output yourself.", "Routing: spawn by role name",
-      "Durable lane state & failover", "Log eligible asks", "Use `vs watch` instead of heartbeats."]) {
+      "Durable lane state & failover", "Log hard-gate asks", "At handoff, the new lead archives the old lead once takeover is confirmed."]) {
       assert.equal(count(req, frag), 1, `${name}: ${frag}`);
     }
     // Pack-only obligations too.
-    for (const frag of ["Full-suite slot:", "To hand off, run `vs handoff --judgment-file", "Plans carry a parallel table"]) assert.ok(req.includes(frag), frag);
+    for (const frag of ["To hand off, run `vs handoff --judgment-file", "Plans carry a parallel table"]) assert.ok(req.includes(frag), frag);
   }
 });
 
@@ -51,13 +51,23 @@ test("shared rules are the same constants in the pack and the note body", () => 
   assert.ok(LEAD_FALLBACK_PACK.includes("- " + JSON_WRITE_RULE));
 });
 
+test("lane leads and Overlords delegate the merge and full suite, then watch the worker", () => {
+  for (const isHub of [false, true]) {
+    const prompt = rolePack("lead", "", false, isHub);
+    assert.match(prompt, /delegate merge and `npm test -- --queue` to a worker/);
+    assert.match(prompt, /Arm `vs watch add <worker>` and end your turn/);
+    assert.match(prompt, /Implement workers run only their own test files/);
+    assert.doesNotMatch(prompt, /`npm test -- --queue` in FOREGROUND/);
+  }
+});
+
 test("dedupeNotesAgainst ignores the list marker on both sides", () => {
   assert.equal(dedupeNotesAgainst("rule one\n* rule two\n- keep", "- rule one\n- rule two"), "- keep");
   assert.equal(dedupeNotesAgainst("keep", "- other"), "keep");
 });
 
-test("Implement and Review (all worker-role) prompts are byte-identical to 7ccc91dc", () => {
-  const fx = JSON.parse(readFileSync(new URL("./fixtures/e2-worker-prompts-7ccc91dc.json", import.meta.url), "utf8"));
+test("worker-role prompts match the pinned shared rules", () => {
+  const fx = JSON.parse(readFileSync(new URL("./fixtures/e2-worker-prompts.json", import.meta.url), "utf8"));
   const names = DEFAULT_PACK_PROFILES.filter((p) => deriveRole(p.name, p.role) === "worker").map((p) => p.name);
   assert.ok(names.some((n) => /^Implement/.test(n)) && names.some((n) => /Review/.test(n)));
   assert.deepEqual(names.sort(), Object.keys(fx.profiles).sort());

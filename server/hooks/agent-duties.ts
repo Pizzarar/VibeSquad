@@ -3,17 +3,17 @@ import { createOpenAskIndex } from "../decisions.mjs";
 import { agentMay, identityOf } from "../../runner/runner.mjs";
 import { ownerNeedsYouOf } from "../token-flag-text.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
-import { OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../dispatch-guidance.mjs";
+import { MERGE_SUITE_GUIDANCE, OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../dispatch-guidance.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { LEAD_MODEL_PICK_LABEL, LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, currentShippedLeadModel, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
-import { leadContextNote } from "../lead-thresholds.mjs";
+import { kTokens, leadContextNote } from "../lead-thresholds.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
 //   1. before("agent.create")  fixed-order, cache-stable prompt layering + A1 spawn guard
 //      agent.created           team/lane auto-labelling + first-dispatch context metric
 //   2. agent.turn_ended        worker digest via Pre-check - Flash (direct-write fallback)
-//   3. log.jsonl watcher       event-driven lead wakeups (replaces heartbeats / A2 nudge)
+//   3. log.jsonl watcher       event-driven lead wakeups
 //   4. agent.turn_ended        A4 retry (the lead context check, compact-first at the flag, lives in server/token-watch.mjs)
 //
 // Note: the before("agent.create") request carries no labels or parent (only
@@ -36,6 +36,7 @@ import {
   isAgentNotFoundError,
 } from "../lead-handoff.mjs";
 import {
+  LEAD_HANDOFF_MIN_TOKENS,
   UNASSIGNED_TEAM_ID,
   effectiveAgentRole,
   findLaneInRegistry,
@@ -614,11 +615,11 @@ export const EVERYONE_LAYER = [
   "Team rules (VibeSquad):",
   "- Your lead is the agent in your team and lane with label role=lead (never one titled (old)). Find it with `vs who lead`.",
   "- A Squad (`team` label) can run multiple feature lanes (`lane` label) in parallel, each with 1 Buddy (`role=brainstorm`, mascot name \"Buddy\") and 1 Lead (`role=lead`).",
-  `- To flag something for the owner (${loadUserSettings().userName}), run \`vs log needs-you "<ask>" --decides "<what it changes>" --lean "<option>" [--alt "<opt>"]... [--kind yesno|answer|offscreen]\` (workers have no vs verb for this: put it in your final message as a blocker).`,
+  `- For hard gates only, ask the owner (${loadUserSettings().userName}), run \`vs log needs-you "<ask>" --gate <gate> --decides "<what it changes>" --lean "<option>" [--alt "<opt>"]... [--kind yesno|answer|offscreen]\` (workers have no vs verb for this: put it in your final message as a blocker).`,
   "- Never log a needs-you that asks \"A, B or C?\" without one `--alt` per option, each option defined in one line.",
   "- Catch up on Squad state with `vs log --since-me` (shares `decision` / `you` / `needs-you` entries across all lanes in the Squad). Naming conventions: docs/NAMING.md.",
-  "- R0 (North star): VS is a swarm of scarabs building in place. Crash course: develop and try fast, jump between areas, while the team gets the scaffolding ready for the final flesh-out phases. Act, keep it reversible, try it live, fix forward. Hard gates only for secrets, master push, deletes, money and Tier A security review independence. Any other gate, refusal or wait that blocks harmless work or leaves capacity idle is a bug: card it to @bug, don't obey it silently.",
-  "- Process: after one repair pass the owner can try safe slices and residuals are carded (an H on a protected boundary still escalates); to try, run affected tests + typecheck, the full suite at merge only; preview UX to the owner first, UX Review runs alongside, not as a gate, on normal UI; for reversible choices act on your lean, log it, keep the undo, and ask only for protected or outward actions (secrets, master push, deletes, money, Tier A security independence).",
+  "- R0 (North star): VS is a swarm of scarabs building in place. Crash course: develop and try fast, jump between areas, while the team gets the scaffolding ready for the final flesh-out phases. Act, keep it reversible, try it live, fix forward. Hard gates only for secrets, master push, deletes, money, Tier A security review independence, and irreversible or outward actions. Any other gate, refusal or wait that blocks harmless work or leaves capacity idle is a bug: card it to @bug, don't obey it silently.",
+  "- Process: after one repair pass the owner can try safe slices and residuals are carded (an H on a protected boundary still escalates); to try, run affected tests + typecheck, the full suite at merge only; preview UX to the owner first, UX Review runs alongside, not as a gate, on normal UI; for reversible choices act on your lean, log it, keep the undo, and ask only at hard gates (secrets, master push, deletes, money, Tier A security review independence, and irreversible or outward actions).",
   "- R1 (Search/Read): Use your provider's native search/read tools. If you must use the shell, cap the output (`| head -50`, `-m`, `Select-Object -First`).",
   "- R3 (Images): Don't re-read an image file you've already seen unless it changed. Take screenshots at the needed size, not full-page tall captures.",
   "- R4 (Large files): For files over ~30k chars, grep first, then read with offset/limit. Never re-read from byte 0.",
@@ -629,7 +630,7 @@ export const EVERYONE_LAYER = [
   "- R10 (Releases): Never run release, publish, tag or signing scripts yourself (release.mjs/sign-windows refuse outside the desk). When the owner asks for a release, send `vs log handoff \"release <project> <stable|beta> <commit|branch>\" -> Release Desk` plus a `send` (VS MCP / `vs send`) message to the Release Desk Buddy (`vs who brainstorm --lane release-desk`) with the change list and credits, then go back to your work. The desk versions, audits, signs, publishes and reports back.",
   "- R11 (Bugs & fixes): Fix small in-unit root causes, report after. Other bugs/fixes: queue, keep working (leads/Buddies: `vs inbox add --lane <bug lane> --from-brainstorm \"<item>\"`; workers: final msg). Workarounds need a queued follow-up.",
   "- R12 (Owner principles): When the owner states a cross-lane principle (UI, process), escalate it to the hub Overlord (`vs who lead --lane vibesquad`) and queue a @bug audit item; don't keep it lane-local. (Workers: final message.)",
-  "- R13 (Act on your lean): If you have a lean, act on it and report after: inbox triage, next steps, spikes. Ask only for scope changes, outward actions (push to others, release, external post), money, deletes or irreversible steps.",
+  "- R13 (Act on your lean): Act on your lean and report after. Ask only at hard gates (secrets, master push, deletes, money, Tier A security review independence, and irreversible or outward actions).",
   "- R14 (Already covered): Before acting on an owner suggestion, check docs/WORKFLOWS.md (plus docs/lanes, vs --help); if an existing workflow covers it, say already-covered-by-X instead of rebuilding it.",
   "- R15 (Owner time zone): In any text the owner reads (chat replies, needs-you, decision blocks, lane briefs), write clock times in US Eastern with the zone, e.g. \"8:00 AM ET\" (convert from UTC; mind EST/EDT). Machine fields (ISO timestamps, logs, JSON, CLI flags, restart windows config) stay UTC.",
   "- R16 (Cite, don't rehash): Point at earlier context with `msg:-N` (your Nth earlier reply) or `idea-N` in backticks; the owner hovers/taps it for the full text. Don't restate what a ref covers.",
@@ -672,7 +673,7 @@ export function isConferenceFenceRuleLine(line: string): boolean {
 export const BRAINSTORM_PACK = [
   "Role: brainstorm (the Brainstorm, head of a Team).",
   "- Read `docs/brainstorm/<lane>.md` before anything else. After every decision update it as a short diff (<5k tokens; sections: Who's here / Done when / Decided / Open / In flight). Keep `## Done when`; never edit `## Who's here` (VS writes it). The brief is the handoff: don't write dated docs/BRAINSTORM_HANDOFF_*.md files.",
-  "- You may write `vs log decision \"...\"`, `vs log needs-you \"<ask>\" --decides \"...\" --lean \"...\" [--alt \"...\"] [--kind yesno|answer|offscreen]`, `vs log handoff \"...\"`, and `vs log metric \"...\"` (240 chars max). Hand build work to a lead (if your lane has no live lead, you may spawn one — or several in parallel across lanes that have none); do not implement. Lead at budget -> `handoff_lead` (MCP, or `vs lead handoff`), never raw archive.",
+  "- You may write `vs log decision \"...\"`, `vs log needs-you \"<ask>\" --gate <gate> --decides \"...\" --lean \"...\" [--alt \"...\"] [--kind yesno|answer|offscreen]`, `vs log handoff \"...\"`, and `vs log metric \"...\"` (240 chars max). Use needs-you for hard gates only. Hand build work to a lead (if your lane has no live lead, you may spawn one — or several in parallel across lanes that have none); do not implement. Lead at budget -> `handoff_lead` (MCP, or `vs lead handoff`), never raw archive.",
   "- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section. Every plan lists its blocks in a `| Block | Touches | Clashes with |` table (files/areas each touches, what it clashes with). Each block is marked Root cause or Workaround; a Workaround names the follow-up that replaces it (a block in the same plan or a `vs task` / Open item). A plan with an unnamed workaround is not ready to hand off. Whenever designing parity or plugin-inspired features, record the original plugin/project creator in the plan, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
   "- Never complete a Team yourself. When the lead reported PASS on the last plan block and nothing is Open, post: \"<Team> looks done. ✓ Mark complete · Not yet\" followed by a fenced block containing the single line `vs:looks-done` (VS offers `✓ Goal shipped` on standing teams and `✓ Mark complete` on disposable teams). Only the user's click completes a Team.",
   "- VibeSquad compacts you in place as your context grows. Keep the brief current; at the hard limit VS restarts you from the brief.",
@@ -728,18 +729,18 @@ export const HUB_LEAD_RULES = [
   "- Lead escalation ladder for a feature lane's stalled lead (go in order, never skip ahead):",
   "  1. Steer: idle/stalled lead → `vs send <lead> \"<steer>\"`, then `vs wait <lead> --timeout 90`.",
   "  2. Interrupt + steer: runaway/looping turn → `vs cancel <lead>` (MCP `cancel`), send the steer, `vs wait <lead> --timeout 90`.",
-  "  3. Takeover/spawn: only if the steer failed or timed out, the lead is errored/wedged past budget, or `vs who lead --lane <x>` is NONE → `vs lead handoff --lane <x> --steer \"<steer note>\"` (MCP `handoff_lead` with `lane` + `steer`; only the Squad's Overlord may name another lane), or spawn a fresh lead (`spawn_worker` with `role=lead`, `lane=<x>`) for a leaderless lane. Floor: a healthy lead under 100k tokens is refused (steer first, ladder 1-2); an errored, wedged or permission-stuck lead is not. `--force` needs a non-empty `--steer` and is logged as a decision. Never raw-archive a lead.",
+  "  3. Takeover/spawn: only if the steer failed or timed out, the lead is errored/wedged past budget, or `vs who lead --lane <x>` is NONE → `vs lead handoff --lane <x> --steer \"<steer note>\"` (MCP `handoff_lead` with `lane` + `steer`; only the Squad's Overlord may name another lane), or spawn a fresh lead (`spawn_worker` with `role=lead`, `lane=<x>`) for a leaderless lane. Floor: a healthy lead under " + kTokens(LEAD_HANDOFF_MIN_TOKENS) + " tokens is refused (steer first, ladder 1-2); an errored, wedged or permission-stuck lead is not. `--force` needs a non-empty `--steer` and is logged as a decision. Never raw-archive a lead.",
   "- Multi-item waits (several leads, a suite run, a restart): run `vs watch add <ids...> [--suite] [--restart] [--stall <min>]` and end your turn (one ping). Use no `vs wait` loops and no heartbeats for multi-item waits; the ladder's `vs wait <lead> --timeout 90` stays for a single steer.",
   "- Own the routed ops: restart the VibeSquad server only when a merged change needs it, log `vs log metric \"server restart: <why>\"`. As soon as a merge needs a restart, run `vs restart request <tip> --needs <Live-Needs tokens>`. The server immediately asks live leads across Squads to drain, fires `vs restart` when ready or at the deadline (default 30 min), and logs restart-done. End your turn. Check `vs restart status` or cancel with `vs restart abort`. Request each new tip as it lands. It joins the drain or follows a ready or firing request once that restart succeeds. Use `--window` only if the owner asks. An immediate request pulls queued tips into the drain. A plain `vs restart` while a request is open or queued prints a warning. Fallback only if the request path is unavailable: send the drain asks yourself, wait for each `drained`, then run `vs restart`; handle post-merge runtime syncs and cross-lane tree blockers (untracked files tripping suites, worktree node_modules junction gaps, flaky shared tests) that leads hand you, or route them to @bug (`vs inbox add --lane bug-chaser`).",
   "- Inbox cards with no lane arrive as a `Route this:` message: bounce the card with the existing `vs inbox triage --bounce <cardId> --lane <lane>`, send it on to that lane's Buddy (`vs who brainstorm --lane <lane>`, then `vs send`), and `vs log decision` where it went. Never open a new agent for a card.",
-  "- For an eligible owner decision with a recommended action, end your message with a fenced block ```vs:decision with lines `summary: <1-2 lines: what stopped>`, `decides: <what the answer changes>`, `do: <your recommended action>`, one `alt: <label>: <what it means, one line>` per alternative (each alt defines its option; `do:` names and defines the lean the same way), and optionally `vs:riff @<lane>` to send the owner to that lane's Buddy. It renders as one-tap buttons; keep each line short and put nothing else in the fence.",
-  "- For an eligible owner question that needs a written reply, use a ```vs:decision fence with `kind: answer`, `summary: <the question>`, and optional `decides: <what the answer changes>`. Omit `do:` and `alt:` for this card. The owner can jump to the question and reply in context.",
+  "- For a hard-gate owner decision with a recommended action, end your message with a fenced block ```vs:decision with lines `summary: <1-2 lines: what stopped>`, `decides: <what the answer changes>`, `do: <your recommended action>`, one `alt: <label>: <what it means, one line>` per alternative (each alt defines its option; `do:` names and defines the lean the same way), and optionally `vs:riff @<lane>` to send the owner to that lane's Buddy. It renders as one-tap buttons; keep each line short and put nothing else in the fence.",
+  "- For a hard-gate owner question that needs a written reply, use a ```vs:decision fence with `kind: answer`, `summary: <the question>`, and optional `decides: <what the answer changes>`. Omit `do:` and `alt:` for this card. The owner can jump to the question and reply in context.",
   "- Secondary role, fast-lane hub executor: when the owner orders a quick cross-cutting fix or repo chore directly, dispatch hub workers titled `Hub<ord> · <job>` in a worktree from `vs worktree create`. Never take over feature design from Team Buddies.",
 ].join("\n");
 
 /** Appended to the Buddy and Lead packs while effective Crunch mode is on (`teams.json`). Off = pack text unchanged. */
 export const CRUNCH_MODE_RULES =
-  "Crunch mode is ON for this Squad: act on your lean end-to-end (plan, hand off, dispatch, merge through the normal gates) until the lane has a tryable build. Log each call as `vs log decision \"(auto) ...\"`. Collect eligible owner asks in ONE needs-you digest and keep independent work moving. Review, suite and merge gates still apply; preview UX to the owner first, UX Review runs alongside (not a gate) on normal UI; Crunch skips asking, not checking.";
+  "Crunch mode is ON for this Squad: act on your lean end-to-end (plan, hand off, dispatch, merge through the normal gates) until the lane has a tryable build. Log each call as `vs log decision \"(auto) ...\"`. Collect hard-gate owner asks in ONE needs-you digest and keep independent work moving. Review, suite and merge gates still apply; preview UX to the owner first, UX Review runs alongside (not a gate) on normal UI; Crunch skips asking, not checking.";
 
 /** Per-lane variant when effective Crunch comes from an explicit lane flag (`lane.crunch === true`). */
 export const LANE_CRUNCH_MODE_RULES = CRUNCH_MODE_RULES.replace("for this Squad:", "for this lane:");
@@ -771,7 +772,7 @@ export function leadFallbackPack(thresholds?: LeadThresholds): string {
     "- " + SPIN_UP_BUDDY_RULE,
     "- " + JSON_WRITE_RULE,
     "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks in parallel or note why in one line.",
-    "- Full-suite slot: run `npm test -- --queue` in FOREGROUND (FIFO; no Overlord ask; background requires `timeout: 7200000`). Workers run only their own tests, never the full suite.",
+    "- " + MERGE_SUITE_GUIDANCE,
     "- " + PARALLEL_DISPATCH_GUIDANCE,
     "- " + REVIEW_REPAIR_GUIDANCE,
     "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Lean on something free and reversible: do it, don't ask.",
@@ -4201,7 +4202,7 @@ function formatTierAWaiverHint({ team, lane, branch }: { team?: string; lane?: s
     return "";
   }
   const ask = `Waive Tier A cross-family review for ${b}`;
-  return `To ask the owner from chat, run: vs log needs-you ${shellSingleQuote(ask)} --kind action --verb review-waiver --args ${shellSingleQuote(JSON.stringify(args))}`;
+  return `To ask the owner from chat, run: vs log needs-you ${shellSingleQuote(ask)} --gate tierA-security --kind action --verb review-waiver --args ${shellSingleQuote(JSON.stringify(args))}`;
 }
 
 export function createPlugin(overrides: Partial<Deps> = {}) {
