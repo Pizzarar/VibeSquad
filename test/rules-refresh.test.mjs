@@ -10,8 +10,10 @@ import {
   hashRulesBlock,
   shouldRefreshRules,
   shouldRefreshRulesForRole,
+  stripRulesRefreshNote,
 } from "../server/rules-refresh.mjs";
-import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { RunnerBackend, toTimeline } from "../server/backend/runner-backend.mjs";
+import { PROTECTED_LABEL_KEYS, protectedMetaIn } from "../runner/runner.mjs";
 import {
   EVERYONE_LAYER,
   createPlugin,
@@ -288,14 +290,18 @@ test("RunnerBackend: stale hash -> one refresh note on next turn/resume/post-com
   assert.equal(fake.store.get("rn-qa11").labels[RULES_HASH_LABEL], v3Hash);
 });
 
-test("RunnerBackend: skips Review/Pre-check/steerOnly/unstamped and keeps ownerText clean", async () => {
-  const rulesText = "Team rules v1: current.";
+test("RunnerBackend: skips Review/Pre-check/steerOnly/unlabelled; refreshes unstamped role-labelled once; keeps ownerText and timeline clean", async () => {
+  const rulesText = "Team rules v1:\n\ncurrent.";
   const oldHash = hashRulesBlock("old");
+  const v1Hash = hashRulesBlock(rulesText);
   const review = makeAgent("rn-rev1", { role: "worker", profile: "Review - Sonnet", labels: { [RULES_HASH_LABEL]: oldHash } });
   const precheck = makeAgent("rn-pc1", { role: "worker", profile: "Pre-check - Haiku", labels: { [RULES_HASH_LABEL]: oldHash } });
-  const unstamped = makeAgent("rn-unstamped", { role: "lead", profile: "Lead - Claude", labels: {} }); // no prior stamp
+  const unlabelled = makeAgent("rn-unlabelled", { role: "", profile: "", labels: {} });
+  delete unlabelled.labels.role;
+  delete unlabelled.meta.role;
+  const unstampedLead = makeAgent("rn-unstamped", { role: "lead", profile: "Lead - Claude", labels: {} }); // no prior stamp
   const lead = makeAgent("rn-lead1", { role: "lead", profile: "Lead - Claude", labels: { [RULES_HASH_LABEL]: oldHash } });
-  const fake = makeFakeRunner({ agents: [review, precheck, unstamped, lead] });
+  const fake = makeFakeRunner({ agents: [review, precheck, unlabelled, unstampedLead, lead] });
   const backend = new RunnerBackend({
     client: fake.client,
     buildPrefix: async () => "",
@@ -307,27 +313,62 @@ test("RunnerBackend: skips Review/Pre-check/steerOnly/unstamped and keeps ownerT
   assert.equal(fake.inputs[0].text, "review diff");
   assert.equal(fake.inputs[1].text, "run checks");
 
-  // Unstamped agent (no prior vs.rules-hash key and no compaction) is not refreshed or stamped
-  await backend.sendAgentPrompt("rn-unstamped", "hello");
+  // Unhooked/test agent without VS role labels keeps skipping and is not stamped
+  await backend.sendAgentPrompt("rn-unlabelled", "hello");
   assert.equal(fake.inputs[2].text, "hello");
-  assert.equal(Object.prototype.hasOwnProperty.call(fake.store.get("rn-unstamped").labels, RULES_HASH_LABEL), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(fake.store.get("rn-unlabelled").labels, RULES_HASH_LABEL), false);
 
-  // Unstamped agent that compacts DOES get refreshed once and stamped
-  await backend.handleLogEvent({ id: "rn-unstamped", event: { seq: 5, ts: 1, type: "compacted", before: 160000, after: 40000, trigger: "auto" } });
-  await backend.sendAgentPrompt("rn-unstamped", "after compact");
-  assert.equal(fake.inputs[3].text, `${formatRulesRefreshNote(rulesText)}\n\nafter compact`);
-  assert.equal(fake.store.get("rn-unstamped").labels[RULES_HASH_LABEL], hashRulesBlock(rulesText));
+  // Unstamped agent WITH VS role labels gets ONE refresh note and is stamped, then NONE on the next turn
+  await backend.sendAgentPrompt("rn-unstamped", "first turn");
+  assert.equal(fake.inputs[3].text, `${formatRulesRefreshNote(rulesText)}\n\nfirst turn`);
+  assert.equal(fake.inputs[3].displayText, "first turn");
+  assert.equal(fake.store.get("rn-unstamped").labels[RULES_HASH_LABEL], v1Hash);
+  await backend.sendAgentPrompt("rn-unstamped", "second turn");
+  assert.equal(fake.inputs[4].text, "second turn");
+  assert.equal(fake.inputs[4].displayText, undefined);
 
   // steerOnly does not inject or stamp
   await backend.sendAgentPrompt("rn-lead1", "nudge", { steerOnly: true });
-  assert.equal(fake.inputs[4].text, "nudge");
+  assert.equal(fake.inputs[5].text, "nudge");
   assert.equal(fake.store.get("rn-lead1").labels[RULES_HASH_LABEL], oldHash);
 
-  // Stale agent gets refreshed on owner turn, keeping body.ownerText clean
+  // Stale agent gets refreshed on owner turn, keeping ownerText/displayText and timeline text clean
   await backend.sendAgentPrompt("rn-lead1", "status?", { owner: true });
-  assert.equal(fake.inputs[5].text, `${formatRulesRefreshNote(rulesText)}\n\nstatus?`);
-  assert.equal(fake.inputs[5].ownerText, "status?");
-  assert.equal(fake.store.get("rn-lead1").labels[RULES_HASH_LABEL], hashRulesBlock(rulesText));
+  assert.equal(fake.inputs[6].text, `${formatRulesRefreshNote(rulesText)}\n\nstatus?`);
+  assert.equal(fake.inputs[6].ownerText, "status?");
+  assert.equal(fake.inputs[6].displayText, "status?");
+  assert.equal(fake.store.get("rn-lead1").labels[RULES_HASH_LABEL], v1Hash);
+
+  // M1: timeline displays original owner/worker text across displayText, ownerInput.text, and marker-strip fallback
+  const [ownerWithDisplay, ownerWithInput, workerFallback] = toTimeline([
+    { seq: 1, ts: 1, type: "input", owner: true, text: fake.inputs[6].text, ownerInput: { text: "status?" }, displayText: fake.inputs[6].displayText },
+    { seq: 2, ts: 2, type: "input", owner: true, text: fake.inputs[6].text, ownerInput: { text: "status?" } },
+    { seq: 3, ts: 3, type: "input", senderId: "rn-lead1", text: `${formatRulesRefreshNote(rulesText)}\n\ndo work` },
+  ]);
+  assert.equal(ownerWithDisplay.item.text, "status?");
+  assert.equal(ownerWithInput.item.text, "status?");
+  assert.equal(workerFallback.item.text, "do work");
+  assert.equal(stripRulesRefreshNote("plain message"), "plain message");
+  assert.equal(stripRulesRefreshNote(`${formatRulesRefreshNote(rulesText)}\n\nactual body`), "actual body");
+});
+
+test("L1: vs.rules-hash is protected from agent meta patches (set, clear, delete)", () => {
+  assert.ok(PROTECTED_LABEL_KEYS.includes(RULES_HASH_LABEL));
+  assert.deepEqual(protectedMetaIn({ labels: { [RULES_HASH_LABEL]: "deadbeef00000000" } }), [`labels.${RULES_HASH_LABEL}`]);
+  assert.deepEqual(protectedMetaIn({ labels: { [RULES_HASH_LABEL]: "" } }), [`labels.${RULES_HASH_LABEL}`]);
+  assert.deepEqual(protectedMetaIn({ labels: { [RULES_HASH_LABEL]: null } }), [`labels.${RULES_HASH_LABEL}`]);
+});
+
+test("M1: Timeline stripBootPreamble strips rules-refresh blocks alone and ahead of boot preambles", async () => {
+  const timelineSrc = fs.readFileSync(new URL("../src/Timeline.tsx", import.meta.url), "utf8");
+  const m = timelineSrc.match(/export function stripBootPreamble[\s\S]*?\n}/);
+  assert.ok(m, "could not locate stripBootPreamble in src/Timeline.tsx");
+  const js = m[0].replace("(text: string): string", "(text)").replace("export function", "function");
+  const strip = new Function(`${js}; return stripBootPreamble;`)();
+  const rulesText = "Team rules v1:\n\nR0 north star.";
+  assert.equal(strip(`${formatRulesRefreshNote(rulesText)}\n\nowner ask`), "owner ask");
+  assert.equal(strip(`${formatRulesRefreshNote(rulesText)}\n\nboot\nUser message to answer now:\nreal ask`), "real ask");
+  assert.equal(strip("plain owner ask"), "plain owner ask");
 });
 
 test("RunnerBackend: failed send does not stamp; concurrent sends inject only once; failed meta write falls back in memory", async () => {
