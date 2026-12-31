@@ -634,15 +634,25 @@ export function classifyItem(item, set, ctx) {
     // The run this item tracks (item.tracked, stored when a live full lock of ours was seen; survives a queued phase and a restart).
     const isTracked = (x) => Boolean(item.tracked) && sameRun(item.tracked, x);
     const counts = cand && (cand.died === true ? timeOf(cand.startedAt) >= created || isTracked(cand) : timeOf(cand.finishedAt) >= created);
-    // A saved verdict is replaced only by a run that started strictly later (never by a record of the same or an older run).
-    const replaces = !item.run || timeOf(cand?.startedAt) > timeOf(item.run.startedAt);
+    // A saved verdict is replaced only by a run that started strictly later, except a legacy-sourced died verdict may be
+    // superseded by a finished primary record of the same run (idea-4055: mixed primary/legacy snapshot during mirror reap).
+    const supersedesLegacyDied =
+      item.run?.source === "legacy" &&
+      item.state === "stalled" &&
+      item.reason === "died" &&
+      Boolean(cand) &&
+      cand.died !== true &&
+      ctx.suite?.resultSource !== "legacy" &&
+      sameRun(item.run, cand);
+    const replaces = !item.run || timeOf(cand?.startedAt) > timeOf(item.run.startedAt) || supersedesLegacyDied;
     const rec = counts && replaces ? cand : null;
     // A live lock of ours counts if it started after registration or its holder is still alive (armed mid-run), unless that run
     // already published its record.
     const lock = ctx.suite?.lock;
     const liveLock = mine(lock) && !(cand && sameRun(cand, lock)) && (timeOf(lock.startedAt) >= created || isTracked(lock) || ctx.alive(Number(lock.pid))) ? lock : null;
     if (rec) {
-      const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt };
+      const fromLegacy = ctx.suite?.resultSource === "legacy";
+      const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt, ...(rec.died && fromLegacy ? { source: "legacy" } : {}) };
       if (rec.died) return { phase: "died", state: "stalled", reason: "died", run, report: `suite holder pid ${rec.pid ?? "?"} died with no result` };
       const fail = Number(rec.fail) || 0;
       const files = Array.isArray(rec.failingFiles) && rec.failingFiles.length ? `; failing: ${rec.failingFiles.join(", ")}` : "";
@@ -1550,6 +1560,21 @@ export function createWatchEngine({
     return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock };
   }
 
+  /**
+   * Read legacy before primary (idea-4055): a runner publishes primary/last before releasing primary/lock,
+   * and a successor takes primary/lock before reaping a leftover legacy mirror (writing legacy/last died).
+   * Reading primary after legacy pairs a reaped-mirror died record with the already-published primary result.
+   * Marks `resultSource: "legacy"` (keeping newerSuite's return shape unchanged) when the chosen result came from legacy.
+   */
+  function readSuitePair(primaryDir, legacyDir) {
+    const legacy = legacyDir ? readSuite(legacyDir) : {};
+    const primary = readSuite(primaryDir);
+    const suite = newerSuite(primary, legacy);
+    return suite.result && suite.result === legacy.result && suite.result !== primary.result
+      ? { ...suite, resultSource: "legacy" }
+      : suite;
+  }
+
   function readRestarts() {
     return listRestartRecords(vsHome(home), { cache: restartCache })
       .map(({ name, rec }) => ({ name, rec }))
@@ -1669,7 +1694,7 @@ export function createWatchEngine({
       alive,
       // An unsafe lock dir (symlink, another user's, group/other-writable: checkTestLockDir) reads as no result and no lock,
       // so a forged last-run record never satisfies a suite item. Each dir (new, idea-1644 legacy) is checked on its own.
-      suite: kinds.has("suite") ? newerSuite(readSuite(td), legacyTmpdir ? readSuite(legacyTmpdir) : {}) : {},
+      suite: kinds.has("suite") ? readSuitePair(td, legacyTmpdir) : {},
       restarts: kinds.has("restart") ? readRestarts() : [],
       restartRequests: kinds.has("restart") ? readRestartRequests() : [],
     };

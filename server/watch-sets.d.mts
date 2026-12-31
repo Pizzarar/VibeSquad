@@ -20,7 +20,7 @@ export interface WatchItem {
   nudgeDueAt?: string;
   nudgeSentAt?: string;
   /** suite: the full run whose record set the verdict */
-  run?: { pid: number | null; startedAt: number | string };
+  run?: { agentId?: string | null; pid: number | null; startedAt: number | string; source?: "legacy" };
   /** idea-1101: earlier agent refs before respawn/mid-run quota resume retargeted this item. */
   retargeted?: Array<{ from: string; to: string; at: string; reason?: string }>;
   /** idea-1126: resolved verdict expectation for an agent item ("review" | "impl"); absent when role is unknown (fail safe). */

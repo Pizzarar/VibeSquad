@@ -5395,3 +5395,125 @@ test("solid810 L1: an agent-scoped watch does not read the nested lastFull of a 
   const r = classifyItem(item, set, { now: NOW, startedAt: created, agents: new Map(), reports: new Map(), restarts: [], alive: () => false, suite: { result: outer, lock: null } });
   assert.notEqual(r.state, "done");
 });
+
+test("idea-4055: mixed primary/legacy snapshot during mirror reap does not mask a published PASS with stalled/died", async () => {
+  const sb = sandbox();
+  const legacy = join(sb.dir, "legacy");
+  const orig = fsDefault.readFileSync;
+  try {
+    mkdirSync(legacy, { mode: 0o700 });
+    const mine = suitePaths(sb.tmp);
+    const old = suitePaths(legacy);
+    const run = FULL(111, { startedAt: NOW - 3 * MIN });
+    const next = FULL(222, { startedAt: NOW + 1000 });
+    writeFileSync(mine.lock, JSON.stringify(run));
+    writeFileSync(old.lock, JSON.stringify({ ...run, mirrorOf: mine.lock }));
+
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW - 10 * MIN });
+    const ctl = engineFor(sb, { clock: { t: NOW + 2000 }, alive: (pid) => pid === 111 || pid === 222, legacyTmpdir: legacy });
+    await ctl.engine.tick();
+    assert.equal(ctl.engine.get(a.id).items[0].phase, "running");
+
+    // Simulate the race at mirror reap: while reading legacy, the runner publishes PASS to primary/last and drops
+    // primary/lock (exiting before releasing legacy/lock), then the next runner takes primary/lock and reaps the mirror.
+    fsDefault.readFileSync = function (f, ...rest) {
+      const out = orig.call(this, f, ...rest);
+      if (String(f) === old.lock) {
+        fsDefault.readFileSync = orig;
+        writeFileSync(mine.last, JSON.stringify({ ...run, finishedAt: NOW + 2500, tests: 9, pass: 9, fail: 0, failingFiles: [] }));
+        rmSync(mine.lock, { force: true });
+        writeFileSync(mine.lock, JSON.stringify(next));
+        recordDied(old, run);
+        writeFileSync(old.lock, JSON.stringify({ ...next, mirrorOf: mine.lock }));
+      }
+      return out;
+    };
+    ctl.clock.t = NOW + 3000;
+    await ctl.engine.tick();
+    const settled = ctl.engine.get(a.id);
+    assert.equal(settled.items[0].state, "done");
+    assert.match(settled.items[0].report, /^PASS 9\/9/);
+    assert.ok(settled.firedAt, "watch set fires completion ping");
+    assert.equal(ctl.delivered.length, 1);
+    assert.match(ctl.delivered[0].text, /PASS 9\/9/);
+  } finally {
+    fsDefault.readFileSync = orig;
+    sb.cleanup();
+  }
+});
+
+test("idea-4055: a saved legacy-sourced died verdict is superseded by a primary PASS of the same run (fires done)", async () => {
+  const sb = sandbox();
+  const legacy = join(sb.dir, "legacy");
+  const orig = fsDefault.readFileSync;
+  try {
+    mkdirSync(legacy, { mode: 0o700 });
+    const mine = suitePaths(sb.tmp);
+    const old = suitePaths(legacy);
+    const run = FULL(111, { startedAt: NOW - 3 * MIN });
+    writeFileSync(mine.last, JSON.stringify({ ...run, finishedAt: NOW + 2000, tests: 7, pass: 7, fail: 0, failingFiles: [] }));
+    recordDied(old, run);
+
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW - 10 * MIN });
+    const ctl = engineFor(sb, { clock: { t: NOW + 3000 }, alive: () => false, legacyTmpdir: legacy });
+
+    // Force a one-tick mixed snapshot where primary/last fails transiently while legacy/last shows the reaped mirror's died record.
+    fsDefault.readFileSync = function (f, ...rest) {
+      if (String(f) === mine.last) {
+        fsDefault.readFileSync = orig;
+        const err = new Error("ENOENT");
+        err.code = "ENOENT";
+        throw err;
+      }
+      return orig.call(this, f, ...rest);
+    };
+    await ctl.engine.tick();
+    const stalled = ctl.engine.get(a.id);
+    assert.equal(stalled.items[0].state, "stalled");
+    assert.equal(stalled.items[0].reason, "died");
+    assert.equal(stalled.items[0].run?.source, "legacy");
+    assert.equal(stalled.firedAt, undefined);
+
+    // Next tick sees the published PASS from primary -> transitions stalled/died -> done, PASS, fired=true.
+    ctl.clock.t = NOW + 4000;
+    await ctl.engine.tick();
+    const done = ctl.engine.get(a.id);
+    assert.equal(done.items[0].state, "done");
+    assert.equal(done.items[0].phase, "finished");
+    assert.equal(done.items[0].reason, undefined);
+    assert.equal(done.items[0].run?.source, undefined);
+    assert.match(done.items[0].report, /^PASS 7\/7/);
+    assert.ok(done.firedAt, "watch set must fire after PASS supersedes legacy died");
+    assert.equal(ctl.delivered.filter((d) => /PASS 7\/7/.test(d.text)).length, 1);
+  } finally {
+    fsDefault.readFileSync = orig;
+    sb.cleanup();
+  }
+});
+
+test("idea-4055: a legacy died verdict stays stalled/died against another legacy record or a still-died primary record", () => {
+  const created = NOW - 10 * MIN;
+  const startedAt = NOW - 4 * MIN;
+  const item = {
+    kind: "suite",
+    ref: "rn-a",
+    phase: "died",
+    state: "stalled",
+    reason: "died",
+    report: "suite holder pid 22 died with no result",
+    run: { agentId: "rn-a", pid: 22, startedAt, source: "legacy" },
+  };
+  const set = { id: "w", createdAt: created, items: [item] };
+  const baseCtx = { now: NOW, startedAt: created, agents: new Map(), reports: new Map(), restarts: [], alive: () => false };
+  const passSame = FULL(22, { startedAt, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] });
+
+  // Still from legacy: must not supersede.
+  const fromLegacy = classifyItem(item, set, { ...baseCtx, suite: { result: passSame, lock: null, resultSource: "legacy" } });
+  assert.equal(fromLegacy.state, "stalled");
+  assert.equal(fromLegacy.reason, "died");
+
+  // Still died in primary: must not supersede.
+  const stillDied = classifyItem(item, set, { ...baseCtx, suite: { result: { ...FULL(22, { startedAt }), died: true }, lock: null } });
+  assert.equal(stillDied.state, "stalled");
+  assert.equal(stillDied.reason, "died");
+});
