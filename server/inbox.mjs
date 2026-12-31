@@ -13,6 +13,7 @@ import { backupDamagedJsonFile, clearConfigWarning, readJsonFileStrict, readJson
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { thenMaybe, updateJsonFile, updateJsonFileSync } from "./file-lock.mjs";
 import { appendTesterThreadLine, isTesterCard } from "./tester-thread.mjs";
+import { NEEDS_YOU_GATES, NEEDS_YOU_GATE_WARNING, normalizeNeedsYouGate } from "./needs-you-fields.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 
@@ -39,6 +40,15 @@ export function normalizeCardType(body = {}) {
   }
   const clean = forcedCardMeta(payload);
   if (JSON.stringify(clean).length > 4096) throw new Error("payload too large (4096 chars max)");
+  if (type === "owner-confirm") {
+    const gate = normalizeNeedsYouGate(clean.gate);
+    if (!gate) {
+      throw new Error(
+        `owner-confirm card payload needs a valid "gate" (${NEEDS_YOU_GATES.join("|")}). ${NEEDS_YOU_GATE_WARNING} Use \`vs log needs-you --gate <gate>\` for owner hard gates or \`vs log blocker\` to escalate to your lead.`,
+      );
+    }
+    clean.gate = gate;
+  }
   return { cardType: type, payload: clean };
 }
 
