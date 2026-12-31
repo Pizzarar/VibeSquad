@@ -10,7 +10,7 @@ import { open, readFile } from "node:fs/promises";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { openUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
+import { isOpenUnit, openUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { checkStudioSpawnGate } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, listWakeWork, readSchedulerState, teams as schedulerTeams } from "./studio-scheduler.mjs";
 import { laneControllerOf, onClassicRestored, resolveTeamsWritePath } from "./teams-file.mjs";
@@ -99,6 +99,112 @@ async function openTaskItems(tasksPath, { onBlockedUnit, onAwaitLand, onTaskUnit
   }));
 }
 
+const STATE_CLOSED = "landed|done|merged";
+const STATE_OPEN = "todo|open|pending|not started|queued|running|in progress";
+const STATE_HELD = "blocked|held|parked";
+const BLOCK_STATE_RE = new RegExp(
+  `(?<![\\w-])(?:not\\s+(?:yet\\s+)?(?:done|merged|landed|blocked|held|parked)|(${STATE_CLOSED})|(${STATE_OPEN})|(${STATE_HELD}))(?![\\w-])`,
+  "gi"
+);
+const SPEC_BLOCK_HEADING_RE = /^#{2,3}[ \t]+(?:in[ \t]+flight|units|plan|(?:(?:plan|spec|open|active|current)[ \t]+)?blocks)\b/i;
+const SPEC_CLOSED_UNIT = new Set(["blocked", "done", "superseded", "dropped"]);
+const SPEC_SEP_RE = /^\s*(?:[:|—–]|-(?=\s))\s*/;
+const SPEC_HEAD_STATE_RE = new RegExp(
+  `^(?:\\*\\*|\\\`|_)?(?:(?:status|state)\\s*:\\s*)?(?:(${STATE_CLOSED})|(${STATE_OPEN})|(${STATE_HELD}))(?![\\w-])`,
+  "i"
+);
+const SPEC_PURE_STATUS_RE = new RegExp(
+  `^(?:(?:status|state)\\s*:\\s*)?(?:(${STATE_CLOSED})|(${STATE_OPEN})|(${STATE_HELD}))\\.?$`,
+  "i"
+);
+const SPEC_LABELED_STATE_RE = new RegExp(
+  `\\b(?:status|state)\\s*:\\s*(?:\\*\\*|\\\`|_)?(?:(${STATE_CLOSED})|(${STATE_OPEN})|(${STATE_HELD}))(?![\\w-])`,
+  "gi"
+);
+const SPEC_MARKED_TOKEN_RE = /\*\*([^*\n]+)\*\*|`([^`\n]+)`/g;
+const SPEC_TRAILING_MARKED_RE = new RegExp(
+  `^(?:(?:status|state)\\s*:\\s*)?(?:(${STATE_CLOSED})|(${STATE_OPEN})|(${STATE_HELD}))(?:\\s*\\([^)]*\\))?\\.?$`,
+  "i"
+);
+
+const isProseVerb = (text, index, word) => {
+  const w = String(word ?? "").toLowerCase();
+  const tail = text.slice(index + w.length);
+  return (w === "open" && /^\s+with\b/i.test(tail)) || (w === "queued" && /^\s+through\b/i.test(tail));
+};
+const stateKindOf = (m) => (m?.[1] ? "closed" : m?.[2] ? "open" : m?.[3] ? "held" : null);
+const firstBlockState = (text) => [...text.matchAll(BLOCK_STATE_RE)].find((x) => x[1] || x[2] || x[3]);
+const firstSpecBlockState = (text) => [...text.matchAll(BLOCK_STATE_RE)].find((x) => (x[1] || x[2] || x[3]) && !isProseVerb(text, x.index, x[2]));
+
+function specFieldState(after, hasBold) {
+  const hits = [];
+  const push = (index, kind) => { if (kind) hits.push({ index, kind }); };
+
+  // 1. State word directly after a separator (:, —, –, -, |), bold close, or directly after the ID.
+  const sep = SPEC_SEP_RE.exec(after);
+  if (sep || hasBold || /^\s+/.test(after)) {
+    const start = sep ? sep[0].length : after.length - after.trimStart().length;
+    const rest = after.slice(start);
+    const m = SPEC_HEAD_STATE_RE.exec(rest);
+    const word = m?.[1] || m?.[2] || m?.[3];
+    if (m && word && !isProseVerb(rest, m.index + m[0].length - word.length, m[2])) {
+      push(start, stateKindOf(m));
+    }
+  }
+
+  // 2. Explicit labeled status field (e.g. "Status: todo", "State: open").
+  for (const m of after.matchAll(SPEC_LABELED_STATE_RE)) {
+    const word = m[2];
+    if (word && isProseVerb(after, m.index + m[0].length - word.length, word)) continue;
+    push(m.index, stateKindOf(m));
+    break;
+  }
+
+  // 3. Bold or backticked status token (e.g. "**todo**", "`pending`", "**DONE (merged abc)**").
+  for (const m of after.matchAll(SPEC_MARKED_TOKEN_RE)) {
+    const inner = (m[1] ?? m[2] ?? "").trim();
+    const sm = SPEC_TRAILING_MARKED_RE.exec(inner);
+    if (sm) {
+      push(m.index, stateKindOf(sm));
+      break;
+    }
+  }
+
+  // 4. Trailing sentence/clause that is only a status (e.g. ". Not started.", ". Status: todo.", "(pending)").
+  const tailClause = /(?:^|[.!?;—–|]\s+)([^.!?;—–|]+\.?[*`_]*)\s*$/.exec(after);
+  if (tailClause) {
+    const unwrapped = tailClause[1].trim()
+      .replace(/\.$/, "")
+      .replace(/^\*\*([\s\S]*)\*\*$/, "$1")
+      .replace(/^`([\s\S]*)`$/, "$1")
+      .replace(/^_([\s\S]*)_$/, "$1")
+      .trim();
+    const sm = SPEC_PURE_STATUS_RE.exec(unwrapped);
+    if (sm) push(after.length - tailClause[1].length, stateKindOf(sm));
+  }
+  const tailParen = /\(([^()]+)\)\.?\s*$/.exec(after);
+  if (tailParen) {
+    const sm = SPEC_PURE_STATUS_RE.exec(tailParen[1].trim());
+    if (sm) push(tailParen.index, stateKindOf(sm));
+  }
+
+  if (!hits.length) return null;
+  hits.sort((a, b) => a.index - b.index);
+  return hits[0].kind;
+}
+
+function specBlockSuppressedByTasks(blockId, taskUnits) {
+  if (!taskUnits?.length) return false;
+  const re = new RegExp(`(?<![A-Za-z0-9])${blockId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9])`, "i");
+  let closed = false;
+  for (const u of taskUnits) {
+    if (!re.test(String(u?.id ?? ""))) continue;
+    if (isOpenUnit(u)) return false;
+    if (SPEC_CLOSED_UNIT.has(String(u?.status ?? "").trim().toLowerCase())) closed = true;
+  }
+  return closed;
+}
+
 /** Plan blocks in the lane brief not PASS: list lines starting with a block id (K1, T2a ...) that say todo/open/pending/not started/running. */
 export function openPlanBlocks(briefText, onHeldBlock) {
   const out = [];
@@ -112,9 +218,40 @@ export function openPlanBlocks(briefText, onHeldBlock) {
     if (!m || /\bPASS\b/.test(line)) continue;
     // idea-1233: the FIRST state word after the block id decides (whole words: "board-open"/"not-started" are not states;
     // "not done/merged/landed" is no state at all). LANDED/DONE/MERGED closes the block, the open words keep it.
-    const first = [...line.slice(m[0].length).matchAll(/(?<![\w-])(?:not\s+(?:yet\s+)?(?:done|merged|landed|blocked|held|parked)|(landed|done|merged)|(todo|open|pending|not started|queued|running|in progress)|(blocked|held|parked))(?![\w-])/gi)].find((x) => x[1] || x[2] || x[3]);
+    const first = firstBlockState(line.slice(m[0].length));
     if (first?.[3]) onHeldBlock?.();
     if (first?.[2]) out.push(`plan block ${m[1]}`);
+  }
+  return out;
+}
+
+/** Open block lines in a lane SPEC.md (idea-4525). Under block headings (## In flight, ## Units, ## Blocks, ## Plan), any
+ * line with a state word counts. Outside them, a state counts only in an explicit state field: directly after a separator
+ * (:, —, –, -, |), bold close or ID; a labeled Status:/State: field; a bold/backticked status token; or a trailing status
+ * sentence/parenthetical. Ordinary prose verbs ("open with", "queues/queued through") never count. Blocks matched by a closed
+ * TASKS.json unit (blocked/done/superseded/dropped) with no matching open unit are dropped. */
+export function openSpecBlocks(specText, onHeldBlock, taskUnits = []) {
+  const out = [];
+  let inBlockSection = false;
+  let blockLevel = 0;
+  for (const line of String(specText ?? "").split(/\r?\n/)) {
+    const h = /^(#{1,6})[ \t]+/.exec(line);
+    if (h) {
+      if (SPEC_BLOCK_HEADING_RE.test(line)) {
+        inBlockSection = true;
+        blockLevel = h[1].length;
+      } else if (h[1].length <= blockLevel) {
+        inBlockSection = false;
+      }
+      continue;
+    }
+    const m = /^\s*[-*]\s*(\**)([A-Z]{1,3}\d+[a-z]?)\b(\**)/.exec(line);
+    if (!m || /\bPASS\b/.test(line)) continue;
+    const after = line.slice(m[0].length);
+    const hasBold = m[1].length > 0 && m[3].length > 0;
+    const kind = inBlockSection ? stateKindOf(firstSpecBlockState(after)) : specFieldState(after, hasBold);
+    if (kind === "held") onHeldBlock?.();
+    if (kind === "open" && !specBlockSuppressedByTasks(m[2], taskUnits)) out.push(`spec block ${m[2]}`);
   }
   return out;
 }
@@ -420,8 +557,10 @@ async function laneOpenWorkItems({
   squadInboxOnly = false, unassignedOnly = false, includeSpec = false, capacityCardHolds, laneLogText,
 }) {
   const root = briefRootFor(teamId, laneId, rootDir);
+  let taskUnits = [];
   const taskItems = !squadInboxOnly || onTaskUnits ? await openTaskItems(join(root, "docs", "lanes", laneId, "TASKS.json"), {
-    onBlockedUnit, onAwaitLand, onTaskUnits,
+    onBlockedUnit, onAwaitLand,
+    onTaskUnits: (units) => { taskUnits = units; onTaskUnits?.(units); },
   }) : [];
   const items = squadInboxOnly ? [] : taskItems;
   if (unitsOnly) return items;
@@ -494,7 +633,7 @@ async function laneOpenWorkItems({
   if (includeSpec) {
     try {
       const spec = await readFile(join(root, "docs", "lanes", laneId, "SPEC.md"), "utf8");
-      items.push(...openPlanBlocks(spec, onHeldBlock).map((text) => ({ text: text.replace("plan block", "spec block") })));
+      items.push(...openSpecBlocks(spec, onHeldBlock, taskUnits).map((text) => ({ text })));
     } catch {}
   }
   return items;

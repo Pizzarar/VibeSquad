@@ -2,13 +2,17 @@
 import { useEffect, useRef } from "react";
 import { QuotaAlertBanner } from "./QuotaAlertBanner";
 import { UsageDashboard } from "./UsageDashboard";
-import { closePhoneUsage, openPhoneUsage, usePhoneUsageOpen } from "./phoneUsageStore";
+import { navigateFromPhoneLayers } from "./phoneBack";
+import { closePhoneUsage, isPhoneUsageOpen, openPhoneUsage, usePhoneUsageOpen } from "./phoneUsageStore";
 import { OPEN_USAGE_EVENT } from "./usageHelpers";
 
 export function PhoneUsageView() {
   const open = usePhoneUsageOpen();
   useEffect(() => {
-    const onOpen = () => openPhoneUsage();
+    const onOpen = () => {
+      if (isPhoneUsageOpen()) return;
+      navigateFromPhoneLayers((replace) => openPhoneUsage({ replace }), { closeLayers: true });
+    };
     window.addEventListener(OPEN_USAGE_EVENT, onOpen);
     return () => window.removeEventListener(OPEN_USAGE_EVENT, onOpen);
   }, []);

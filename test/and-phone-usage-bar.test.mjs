@@ -30,7 +30,7 @@ function baseRoutes(getPayload) {
 for (const vp of [{ width: 320, height: 640 }, { width: 360, height: 640 }, { width: 390, height: 844 }]) {
   const tag = `${vp.width}x${vp.height}`;
 
-  test(`phone ${tag}: early warnings show no top row, badge on ⋯ and Usage item, open full Usage list`, { skip, timeout: 120_000 }, async (t) => {
+  test(`phone ${tag}: early warnings show no top row, badge on ⋯ and Usage item, open full Usage list`, { skip }, async (t) => {
     const resetsAt = futureIso(10);
     const payload = {
       quotaAlerts: [
@@ -86,7 +86,7 @@ for (const vp of [{ width: 320, height: 640 }, { width: 360, height: 640 }, { wi
     });
   });
 
-  test(`phone ${tag}: stopped row has >=44px X, dismiss persists across % change & reload, escalation re-shows`, { skip, timeout: 120_000 }, async (t) => {
+  test(`phone ${tag}: stopped row has >=44px X, dismiss persists across % change & reload, escalation re-shows`, { skip }, async (t) => {
     const resetsAt = futureIso(6);
     let payload = {
       quotaAlerts: [
@@ -141,7 +141,7 @@ for (const vp of [{ width: 320, height: 640 }, { width: 360, height: 640 }, { wi
       await usage.waitFor();
       await usage.getByTestId("quota-alert-dismiss").click();
       await usage.getByTestId("phone-usage-back").click();
-      await page.waitForTimeout(100);
+      await page.getByTestId("phone-more-warn-badge").waitFor({ state: "detached" });
       assert.equal(await page.getByTestId("phone-more-warn-badge").count(), 0, "dismissed warning removed from ⋯ badge");
 
       payload = {
@@ -172,7 +172,7 @@ for (const vp of [{ width: 320, height: 640 }, { width: 360, height: 640 }, { wi
   });
 }
 
-test("phone: blocked/capped level field also shows top row even below 100%", { skip, timeout: 120_000 }, async (t) => {
+test("phone: blocked/capped level field also shows top row even below 100%", { skip }, async (t) => {
   const payload = {
     quotaAlerts: [{ provider: "codex", window: "5h", usedPct: 99, resetsAt: futureIso(2), level: "blocked" }],
     tripwireAlerts: [],
@@ -190,7 +190,7 @@ test("phone: blocked/capped level field also shows top row even below 100%", { s
   });
 });
 
-test("desktop 1280x800: unchanged (warnings and stopped still appear in desktop banner)", { skip, timeout: 120_000 }, async (t) => {
+test("desktop 1280x800: unchanged (warnings and stopped still appear in desktop banner)", { skip }, async (t) => {
   const resetsAt = futureIso(3);
   const payload = {
     quotaAlerts: [

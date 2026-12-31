@@ -264,6 +264,48 @@ test("an explicit open spec block counts as work for idle capacity", async () =>
   assert.match(capacityMessages(s)[0].text, /art: spec block A2/);
 });
 
+test("idea-4525: SPEC narrative rule bullets (S10, R12) do not count, while state fields and ## Units entries (U2/U3) do", async () => {
+  const s = capacitySetup();
+  s.cards([card("idea-12", "bug", "Fix picker")]);
+  s.write("docs/lanes/art/SPEC.md", [
+    "# Economy Balance",
+    "",
+    "## Rules",
+    "- S10 runs on the forge (Linux) ONLY via `tools/run_godot.sh s10 --seed N ...` (queues through the vs slot pool; ... never cancel/retry a queued run; ...)",
+    "- R12: worker prompts open with `cd <abs worktree> || exit; pwd`; no reset/checkout/stash/clean in the shared main checkout.",
+  ].join("\n"), true);
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.equal(capacityMessages(s).length, 1);
+  assert.match(capacityMessages(s)[0].text, /art: Available for a Squad item/);
+  assert.doesNotMatch(capacityMessages(s)[0].text, /spec block (S10|R12)/);
+
+  s.write("docs/lanes/art/SPEC.md", [
+    "# Wireframe",
+    "",
+    "## Units",
+    "- U1 (this): layout spec format + first spec. Plain JSON, one file per screen under `docs/lanes/drawing-board/specs/`, validated by `src/wireframeSpec.ts`.",
+    "- U2: canvas UI (reuse `Bbox`/`Point` from `src/darkroomAnnotate.ts`). Not started.",
+    "- U3: mockup-vs-built diff + @blueprint link (`src/BlueprintView.tsx`). Not started.",
+  ].join("\n"), true);
+  await s.tick(30);
+  assert.equal(capacityMessages(s).length, 2);
+  assert.match(capacityMessages(s)[1].text, /art: spec block U2/);
+});
+
+test("idea-4525: a spec block matched by blocked TASKS units is suppressed", async () => {
+  const s = capacitySetup();
+  s.cards([card("idea-12", "bug", "Fix picker")]);
+  s.write("docs/lanes/art/SPEC.md", "# Economy Balance\n\n- S10: todo run suite\n", true);
+  s.tasks([
+    { id: "ECO-T5-S10-SPEC", status: "blocked" },
+    { id: "ECO-T5-S10-RUNS", status: "blocked" },
+  ], "art");
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.deepEqual(capacityMessages(s), []);
+});
+
 for (const [reason, hold] of [
   ["triage-parked card", (s) => s.cards([
     card("idea-12", "bug", "Fix picker"),

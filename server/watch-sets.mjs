@@ -19,7 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { pidAlive } from "../runner/lock.mjs";
-import { checkTestLockDir, legacyTestLockDir, testLockDir } from "../cli/fifo-queue.mjs";
+import { checkTestLockDir, legacyTestLockDir, readQueue, testLockDir } from "../cli/fifo-queue.mjs";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { isDigestAgent, isRetiredRole } from "./identity.mjs";
@@ -38,6 +38,7 @@ export const DEFAULT_ESCALATE_MIN = 25;
 export const IDLE_NUDGE_TEXT = "You went idle without a report. WIP-commit your work on your task branch (never push: leads push), run your tests in the FOREGROUND, then report.";
 export const SUITE_RESULT_FILE = "vibesquad-npm-test-last.json";
 export const SUITE_LOCK_FILE = "vibesquad-npm-test.lock";
+export const SUITE_QUEUE_FILE = "vibesquad-npm-test.queue";
 /**
  * Fired / cancelled sets whose pings are all attempted are dropped from the file after this long (idea-575: was 24h, which kept
  * ~400 sets / 3MB that every locked mutation re-parsed). Readers of closed sets: onLogEntry's late-digest coverage reads firedAt
@@ -181,7 +182,11 @@ export function newerSuite(primary, legacy) {
     const tb = timeOf(b.startedAt);
     return Number.isFinite(tb) && !(ta >= tb) ? b : a;
   };
-  return { result: pick(primary.result, legacy.result), lock: pick(primary.lock, legacy.lock) };
+  return {
+    result: pick(primary.result, legacy.result),
+    lock: pick(primary.lock, legacy.lock),
+    ...(primary.queue !== undefined ? { queue: primary.queue } : {}),
+  };
 }
 const oneLine = (s, cap = REPORT_CAP) => {
   const t = String(s ?? "").replace(/\s+/g, " ").trim();
@@ -634,16 +639,20 @@ export function classifyItem(item, set, ctx) {
     // The run this item tracks (item.tracked, stored when a live full lock of ours was seen; survives a queued phase and a restart).
     const isTracked = (x) => Boolean(item.tracked) && sameRun(item.tracked, x);
     const counts = cand && (cand.died === true ? timeOf(cand.startedAt) >= created || isTracked(cand) : timeOf(cand.finishedAt) >= created);
-    // A saved verdict is replaced only by a run that started strictly later, except a legacy-sourced died verdict may be
-    // superseded by a finished primary record of the same run (idea-4055: mixed primary/legacy snapshot during mirror reap).
+    // A saved verdict is replaced only by a run that started strictly later, except a legacy-sourced died verdict (or a
+    // pre-upgrade died verdict missing run.source) may be superseded by a finished primary record of the same run
+    // (idea-4055 / idea-4519: mixed primary/legacy snapshot during mirror reap; pre-upgrade items lack run.source).
+    const isPass = cand?.died !== true && cand?.fail === 0;
     const supersedesLegacyDied =
-      item.run?.source === "legacy" &&
+      Boolean(item.run) &&
       item.state === "stalled" &&
       item.reason === "died" &&
       Boolean(cand) &&
       cand.died !== true &&
-      ctx.suite?.resultSource !== "legacy" &&
-      sameRun(item.run, cand);
+      sameRun(item.run, cand) &&
+      (item.run.source === "legacy"
+        ? ctx.suite?.resultSource !== "legacy"
+        : item.run.source === undefined && ctx.suite?.resultSource === "primary" && isPass);
     const replaces = !item.run || timeOf(cand?.startedAt) > timeOf(item.run.startedAt) || supersedesLegacyDied;
     const rec = counts && replaces ? cand : null;
     // A live lock of ours counts if it started after registration or its holder is still alive (armed mid-run), unless that run
@@ -651,8 +660,10 @@ export function classifyItem(item, set, ctx) {
     const lock = ctx.suite?.lock;
     const liveLock = mine(lock) && !(cand && sameRun(cand, lock)) && (timeOf(lock.startedAt) >= created || isTracked(lock) || ctx.alive(Number(lock.pid))) ? lock : null;
     if (rec) {
-      const fromLegacy = ctx.suite?.resultSource === "legacy";
-      const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt, ...(rec.died && fromLegacy ? { source: "legacy" } : {}) };
+      const source = rec.died && (ctx.suite?.resultSource === "legacy" || ctx.suite?.resultSource === "primary")
+        ? ctx.suite.resultSource
+        : undefined;
+      const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt, ...(source ? { source } : {}) };
       if (rec.died) return { phase: "died", state: "stalled", reason: "died", run, report: `suite holder pid ${rec.pid ?? "?"} died with no result` };
       const fail = Number(rec.fail) || 0;
       const files = Array.isArray(rec.failingFiles) && rec.failingFiles.length ? `; failing: ${rec.failingFiles.join(", ")}` : "";
@@ -667,6 +678,25 @@ export function classifyItem(item, set, ctx) {
       if (!ctx.alive(Number(lock.pid))) return { phase: "running", tracked, state: "stalled", reason: "holder-dead", report: `suite holder pid ${lock.pid} is gone and wrote no result` };
       const lockAt = timeOf(lock.startedAt);
       return { phase: "running", phaseSince: Number.isFinite(lockAt) ? iso(lockAt) : undefined, tracked, state: "waiting" };
+    }
+    // idea-4325: a live FIFO ticket waiting behind an active suite holder is distinct from a missing dispatch,
+    // bounded by stallMs at the current position and 2 * stallMs from enqueue time so a live-but-stuck queue still pings.
+    // Only explicit `full: true` tickets count (pre-change tickets omit `full` for both full and targeted runs).
+    const activeHolder = Boolean(lock && Number.isInteger(Number(lock.pid)) && Number(lock.pid) > 0 && ctx.alive(Number(lock.pid)));
+    if (activeHolder) {
+      const liveQueue = (Array.isArray(ctx.suite?.queue) ? ctx.suite.queue : []).filter(
+        (e) => e && Number.isInteger(Number(e.pid)) && Number(e.pid) > 0 && ctx.alive(Number(e.pid)),
+      );
+      const qIdx = liveQueue.findIndex((e) => (anyRun || String(e.agentId ?? "") === item.ref) && e.full === true);
+      if (qIdx >= 0) {
+        const phase = `queued (position ${qIdx + 1})`;
+        const ps = since(phase);
+        const enqAt = timeOf(liveQueue[qIdx].at);
+        const enq = Number.isFinite(enqAt) && enqAt <= t ? enqAt : ps;
+        return t - ps > stallMs || t - enq > 2 * stallMs
+          ? { phase, phaseSince: iso(ps), state: "stalled", reason: "queue-stalled" }
+          : { phase, phaseSince: iso(ps), state: "waiting" };
+      }
     }
     const ps = since("queued");
     return t - ps > stallMs ? { phase: "queued", state: "stalled", reason: "not-started" } : { phase: "queued", state: "waiting" };
@@ -1552,27 +1582,30 @@ export function createWatchEngine({
     }
   }
 
-  /** The suite result + lock in `dir`; an unsafe dir (checkTestLockDir) reads as neither. */
-  function readSuite(dir) {
+  /** The suite result + lock (+ primary FIFO queue) in `dir`; an unsafe dir (checkTestLockDir) reads as none. */
+  function readSuite(dir, includeQueue = true) {
     if (checkTestLockDir(dir)) return {};
     // Lock first, then the record: a finish or a death writes the record before it removes the lock, so a lock seen gone comes with its record.
+    // The FIFO queue is read between them so a live waiter behind an active holder reports its position without breaking lock-before-result.
     const lock = readJson(path.join(dir, SUITE_LOCK_FILE));
-    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock };
+    const queue = includeQueue ? readQueue({ queue: path.join(dir, SUITE_QUEUE_FILE) }, { alive, now: now() }).live : undefined;
+    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock, ...(queue !== undefined ? { queue } : {}) };
   }
 
   /**
-   * Read legacy before primary (idea-4055): a runner publishes primary/last before releasing primary/lock,
+   * Read legacy before primary (idea-4055 / idea-4519): a runner publishes primary/last before releasing primary/lock,
    * and a successor takes primary/lock before reaping a leftover legacy mirror (writing legacy/last died).
    * Reading primary after legacy pairs a reaped-mirror died record with the already-published primary result.
-   * Marks `resultSource: "legacy"` (keeping newerSuite's return shape unchanged) when the chosen result came from legacy.
+   * Marks `resultSource: "legacy" | "primary"` (keeping newerSuite's return shape unchanged) when a result is present.
    */
   function readSuitePair(primaryDir, legacyDir) {
-    const legacy = legacyDir ? readSuite(legacyDir) : {};
+    const legacy = legacyDir ? readSuite(legacyDir, false) : {};
     const primary = readSuite(primaryDir);
     const suite = newerSuite(primary, legacy);
-    return suite.result && suite.result === legacy.result && suite.result !== primary.result
+    if (!suite.result) return suite;
+    return suite.result === legacy.result && suite.result !== primary.result
       ? { ...suite, resultSource: "legacy" }
-      : suite;
+      : { ...suite, resultSource: "primary" };
   }
 
   function readRestarts() {

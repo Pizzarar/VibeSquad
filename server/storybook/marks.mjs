@@ -1804,6 +1804,11 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
 
   // 1. Existing branch(es) from today
   const skippedTodayBranches = [];
+  const isSkippedWorktree = (dest) => skippedTodayBranches.some((b) => {
+    const wt = wtMap.get(b);
+    return typeof wt === "string" && samePath(wt, dest);
+  });
+  const isUnownedWorktree = (dest) => isRegisteredWorktree(dest) && !isSkippedWorktree(dest);
   for (const todayB of existing) {
     const wt = lookupWorktree(wtMap, todayB);
     const live = wt && fs.existsSync(wt) ? wt : null;
@@ -1911,7 +1916,7 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     const visibleStale = filterDismissedStale(info.staleMarks, dismissed);
     const hasCarry = info.carryMarks.length > 0 || visibleStale.length > 0;
     const carrySource = hasCarry ? { ...info, staleMarks: visibleStale } : null;
-    const freshBranch = nextTodayBranchName(base, existing, wtPath ? null : makeDest);
+    const freshBranch = nextTodayBranchName(base, existing, wtPath ? null : makeDest, isUnownedWorktree);
     if (!create) {
       return {
         skipBranches: [todayB, ...skippedTodayBranches],
@@ -1944,6 +1949,9 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
     }
     assertNoGitRedirections(repoInfo.gitDirReal, repoInfo.commonDirReal, freshBranch);
     const dest = makeDest(freshBranch);
+    if (fs.lstatSync(dest, { throwIfNoEntry: false }) && isUnownedWorktree(dest)) {
+      throw new MarkError(`review worktree folder already exists but is not on ${freshBranch}; remove it or finish that session`, 409);
+    }
     await addWorktree(repo, dest, freshBranch, main);
     const wtInfo = assertSafeRepo(dest, { expectedCommonDir: repoInfo.commonDirReal });
     assertNoGitRedirections(wtInfo.gitDirReal, wtInfo.commonDirReal, freshBranch);
@@ -1980,12 +1988,6 @@ async function resolveSession(repo, { now = new Date(), create = true, wtPath, m
       },
     };
   }
-
-  const isSkippedWorktree = (dest) => skippedTodayBranches.some((b) => {
-    const wt = wtMap.get(b);
-    return typeof wt === "string" && samePath(wt, dest);
-  });
-  const isUnownedWorktree = (dest) => isRegisteredWorktree(dest) && !isSkippedWorktree(dest);
 
   // 2. No usable branch from today yet: look for the newest review branch with real open work.
   const targetBranch = nextTodayBranchName(base, existing, wtPath ? null : makeDest, isUnownedWorktree);

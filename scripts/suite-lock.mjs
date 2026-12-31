@@ -240,7 +240,7 @@ export async function waitForSlot(
   } = {},
 ) {
   const id = `${pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
-  const join = () => appendQueue(paths, { op: "join", id, pid, agentId, at: Date.now() });
+  const join = () => appendQueue(paths, { op: "join", id, pid, agentId, full: full === true, at: Date.now() });
   let left = false;
   const leave = () => {
     if (left) return;

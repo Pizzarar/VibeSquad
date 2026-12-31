@@ -319,12 +319,13 @@ export function thinkingLevelsFor(
         return typeof raw === "string" && raw.trim().length > 0;
       })
       : [];
-    const available: ReadonlyArray<string | { id: string; thinkingOptions?: ReadonlyArray<{ id: string }> }> =
-      offeredModels.length
-        ? offeredModels
-        : (Array.isArray(liveModels) ? liveModels.filter((m) => typeof m?.id === "string" && m.id.trim().length > 0) : []);
+    const live = Array.isArray(liveModels)
+      ? liveModels.filter((m) => typeof m?.id === "string" && m.id.trim().length > 0)
+      : [];
+    const available = mergeModelCatalogs(live, offeredModels);
+    const sourceModels = offeredModels.length ? offeredModels : live;
     const rawIds: string[] = [];
-    for (const m of available) {
+    for (const m of sourceModels) {
       const raw = typeof m === "string" ? m : m?.id;
       if (typeof raw === "string" && raw.trim()) rawIds.push(raw.trim());
     }
@@ -423,6 +424,32 @@ export function normalizeProviderId(provider: string): string {
   return coordinatorProviderId(provider ?? "");
 }
 
+type ModelCatalogEntry = string | { id: string; thinkingOptions?: ReadonlyArray<{ id: string }> };
+
+/** Combine live and session-offered model catalogs for splitThinkingSuffix.
+ *  Entries carrying thinkingOptions come first (offered before live) so a bare id
+ *  in one catalog never shadows effort metadata in the other. */
+export function mergeModelCatalogs(
+  liveModels?: ReadonlyArray<ModelCatalogEntry> | null,
+  offeredModels?: ReadonlyArray<ModelCatalogEntry> | null,
+): ModelCatalogEntry[] {
+  const withMeta: ModelCatalogEntry[] = [];
+  const bare: ModelCatalogEntry[] = [];
+  for (const list of [offeredModels, liveModels]) {
+    if (!Array.isArray(list)) continue;
+    for (const m of list) {
+      const raw = typeof m === "string" ? m : m?.id;
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      if (typeof m === "object" && m && Array.isArray(m.thinkingOptions) && m.thinkingOptions.length > 0) {
+        withMeta.push(m);
+      } else {
+        bare.push(m);
+      }
+    }
+  }
+  return [...withMeta, ...bare];
+}
+
 export function buildProviderModelOptions(
   provider: string,
   currentModel?: string | null,
@@ -434,10 +461,7 @@ export function buildProviderModelOptions(
   const providerId = normalizeProviderId(provider);
   const metadata = PROVIDERS[providerId];
   const usesSuffixes = Boolean(metadata?.modelDrift?.thinkingSuffixes);
-  const available: ReadonlyArray<string | { id: string; thinkingOptions?: ReadonlyArray<{ id: string }> }> = [
-    ...(Array.isArray(liveModels) ? liveModels : []),
-    ...(Array.isArray(offeredModels) ? offeredModels : []),
-  ];
+  const available = mergeModelCatalogs(liveModels, offeredModels);
   const collapse = (val: string) => (usesSuffixes ? splitThinkingSuffix(val, available).base : val);
   const routedFamilies = new Set(Object.values<{ runner: string; direct?: string; family: string }>(ROUTE_POOLS)
     .filter(pool => pool.runner === providerId && pool.direct)

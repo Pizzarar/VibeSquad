@@ -48,7 +48,7 @@ export function plainReplyError(error?: string, quotaExhausted?: boolean): strin
   const text = error?.trim() ?? "";
   // Strip appended recovery/fallback notices so a fallback seat's quota hit never collapses the original error.
   const withoutFallback = text
-    .replace(/(?:\.\s+|\r?\n\s*)(?:The finalizer|Finalizer)\s+(?:timed out|failed|hit its usage limit|answered without a Slate)\b[\s\S]*$/i, "")
+    .replace(/(?:\.\s+|\r?\n\s*)(?:The finalizer|Finalizer)(?:\s*\([^)]*\))?\s+(?:timed out|failed|hit its usage limit|answered without a Slate)\b[\s\S]*$/i, "")
     .replace(/(?:\.\s+|\r?\n\s*)Asking\s+.+?\s+to\s+finalize(?:\s+again)?\b[\s\S]*$/i, "")
     .replace(/(?:\.\s+|\r?\n\s*)(?:The\s+)?(?:retry|fallback|backup)(?:\s+seat|\s*\([^)]*\)|\s+\S+)?\s+(?:hit|reached|exceeded)\b[\s\S]*?(?:usage limit|quota|\bcapped\b)[\s\S]*$/i, "")
     .trim();

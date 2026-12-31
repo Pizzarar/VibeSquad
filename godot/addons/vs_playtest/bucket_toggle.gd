@@ -1,4 +1,4 @@
-extends HBoxContainer
+extends HFlowContainer
 ## Riff-and-Return bucket choice (keep | change | next), shared by the dock and the F3 composer.
 ## Same pattern as intent_toggle.gd: native pressed state, visible label, one ButtonGroup.
 
@@ -11,6 +11,7 @@ var buttons := {}
 
 
 func _init() -> void:
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var group := ButtonGroup.new()
 	var label := Label.new()
 	label.text = "Bucket:"

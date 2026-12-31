@@ -158,7 +158,8 @@ export function readQueue(paths, { alive = pidAlive, now = Date.now(), beatStale
     }
     if (!rec || typeof rec.id !== "string") continue;
     // squad: written only by a slot pool with reservations (idea-578); the npm-test slot's entries never carry it.
-    if (rec.op === "join" && !joined.has(rec.id)) joined.set(rec.id, { id: rec.id, pid: rec.pid, agentId: rec.agentId ?? null, ...(rec.squad ? { squad: rec.squad } : {}), at: rec.at, beat: rec.at });
+    // full: written by scripts/suite-lock.mjs waitForSlot (idea-4325); absent on older waiters and slot pools.
+    if (rec.op === "join" && !joined.has(rec.id)) joined.set(rec.id, { id: rec.id, pid: rec.pid, agentId: rec.agentId ?? null, ...(rec.squad ? { squad: rec.squad } : {}), ...(typeof rec.full === "boolean" ? { full: rec.full } : {}), at: rec.at, beat: rec.at });
     else if (rec.op === "beat" && joined.has(rec.id)) joined.get(rec.id).beat = rec.at;
     else if (rec.op === "done") joined.delete(rec.id);
   }
