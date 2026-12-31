@@ -5517,3 +5517,123 @@ test("idea-4055: a legacy died verdict stays stalled/died against another legacy
   assert.equal(stillDied.state, "stalled");
   assert.equal(stillDied.reason, "died");
 });
+
+test("idea-4519: pre-upgrade stalled/died without run.source recovers on same-run primary PASS only", () => {
+  const created = NOW - 10 * MIN;
+  const startedAt = NOW - 4 * MIN;
+  const item = {
+    kind: "suite",
+    ref: "rn-a",
+    phase: "died",
+    state: "stalled",
+    reason: "died",
+    report: "suite holder pid 22 died with no result",
+    run: { agentId: "rn-a", pid: 22, startedAt },
+  };
+  const set = { id: "w", createdAt: created, items: [item] };
+  const baseCtx = { now: NOW, startedAt: created, agents: new Map(), reports: new Map(), restarts: [], alive: () => false };
+  const passSame = FULL(22, { agentId: "rn-a", startedAt, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] });
+
+  // Authoritative primary PASS of the same run recovers a pre-upgrade stalled/died item.
+  const recovered = classifyItem(item, set, { ...baseCtx, suite: { result: passSame, lock: null, resultSource: "primary" } });
+  assert.equal(recovered.state, "done");
+  assert.equal(recovered.phase, "finished");
+  assert.equal(recovered.reason, undefined);
+  assert.equal(recovered.run?.source, undefined);
+  assert.match(recovered.report, /^PASS 5\/5/);
+
+  // Same-run primary FAIL must not supersede a pre-upgrade died verdict.
+  const failSame = FULL(22, { agentId: "rn-a", startedAt, finishedAt: NOW - MIN, tests: 5, pass: 4, fail: 1, failingFiles: ["a.test.mjs"] });
+  const fromFail = classifyItem(item, set, { ...baseCtx, suite: { result: failSame, lock: null, resultSource: "primary" } });
+  assert.equal(fromFail.state, "stalled");
+  assert.equal(fromFail.reason, "died");
+
+  // Same-run primary record with missing/null fail count must not falsely settle as PASS.
+  for (const badFail of [null, undefined]) {
+    const unknownFail = FULL(22, { agentId: "rn-a", startedAt, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: badFail, failingFiles: [] });
+    const res = classifyItem(item, set, { ...baseCtx, suite: { result: unknownFail, lock: null, resultSource: "primary" } });
+    assert.equal(res.state, "stalled");
+    assert.equal(res.reason, "died");
+  }
+
+  // Same-run legacy PASS must not supersede.
+  const fromLegacy = classifyItem(item, set, { ...baseCtx, suite: { result: passSame, lock: null, resultSource: "legacy" } });
+  assert.equal(fromLegacy.state, "stalled");
+  assert.equal(fromLegacy.reason, "died");
+
+  // Same-run still-died primary record must not supersede.
+  const stillDied = classifyItem(item, set, { ...baseCtx, suite: { result: { ...FULL(22, { agentId: "rn-a", startedAt }), died: true }, lock: null, resultSource: "primary" } });
+  assert.equal(stillDied.state, "stalled");
+  assert.equal(stillDied.reason, "died");
+
+  // Different run (different pid, same startedAt) must not supersede.
+  const diffRun = FULL(99, { agentId: "rn-a", startedAt, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] });
+  const fromDiff = classifyItem(item, set, { ...baseCtx, suite: { result: diffRun, lock: null, resultSource: "primary" } });
+  assert.equal(fromDiff.state, "stalled");
+  assert.equal(fromDiff.reason, "died");
+
+  // Post-upgrade primary-sourced died verdict stays stalled/died even against a same-run primary PASS.
+  const primaryDied = { ...item, run: { ...item.run, source: "primary" } };
+  const fromPrimaryDied = classifyItem(primaryDied, { ...set, items: [primaryDied] }, { ...baseCtx, suite: { result: passSame, lock: null, resultSource: "primary" } });
+  assert.equal(fromPrimaryDied.state, "stalled");
+  assert.equal(fromPrimaryDied.reason, "died");
+});
+
+test("idea-4519: pre-upgrade stalled/died saved on disk settles to done PASS after restart when primary PASS is present; new primary died is tagged", async () => {
+  const sb = sandbox();
+  const legacy = join(sb.dir, "legacy");
+  try {
+    mkdirSync(legacy, { mode: 0o700 });
+    const mine = suitePaths(sb.tmp);
+    const old = suitePaths(legacy);
+    const run = FULL(111, { agentId: "rn-pre", startedAt: NOW - 3 * MIN });
+    writeFileSync(mine.last, JSON.stringify({ ...run, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] }));
+    recordDied(old, run);
+
+    // Seed an open pre-upgrade watch set whose stalled/died item has no run.source.
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW - 10 * MIN });
+    const regFile = watchesPath({ home: sb.home });
+    const doc = JSON.parse(readFileSync(regFile, "utf8"));
+    const saved = doc.sets.find((s) => s.id === a.id);
+    const stalledAt = iso(NOW - 2 * MIN);
+    Object.assign(saved.items[0], {
+      phase: "died",
+      state: "stalled",
+      reason: "died",
+      since: stalledAt,
+      phaseSince: stalledAt,
+      stallFiredAt: stalledAt,
+      report: "suite holder pid 111 died with no result",
+      run: { agentId: "rn-pre", pid: 111, startedAt: run.startedAt },
+    });
+    saved.lastPingAt = stalledAt;
+    saved.pings = [{ key: "stall-1", at: stalledAt, text: "stalled", attemptedAt: stalledAt, deliveredAt: stalledAt }];
+    writeFileSync(regFile, JSON.stringify(doc, null, 2));
+
+    // Fresh engine after restart sees primary PASS and settles the pre-upgrade stalled/died item.
+    const ctl = engineFor(sb, { clock: { t: NOW + 1000 }, alive: () => false, legacyTmpdir: legacy });
+    await ctl.engine.tick();
+    const done = ctl.engine.get(a.id);
+    assert.equal(done.items[0].state, "done");
+    assert.equal(done.items[0].phase, "finished");
+    assert.equal(done.items[0].reason, undefined);
+    assert.equal(done.items[0].run?.source, undefined);
+    assert.match(done.items[0].report, /^PASS 5\/5/);
+    assert.ok(done.firedAt, "watch set fires completion ping after recovery");
+    assert.equal(ctl.delivered.filter((d) => /PASS 5\/5/.test(d.text)).length, 1);
+
+    // A new primary-sourced died record is tagged source: "primary".
+    const deadRun = FULL(222, { agentId: "rn-dead", startedAt: NOW + 2000 });
+    rmSync(old.last, { force: true });
+    recordDied(mine, deadRun);
+    const b = addWatch({ owner: "lead-b", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW });
+    ctl.clock.t = NOW + 3000;
+    await ctl.engine.tick();
+    const stalled = ctl.engine.get(b.id);
+    assert.equal(stalled.items[0].state, "stalled");
+    assert.equal(stalled.items[0].reason, "died");
+    assert.equal(stalled.items[0].run?.source, "primary");
+  } finally {
+    sb.cleanup();
+  }
+});
