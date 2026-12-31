@@ -4,6 +4,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseSync } from "vite";
 import { classifyRisk, effectiveStakes, reviewRisk, STAKES_VALUES } from "../server/risk-classifier.mjs";
 
 for (const [capability, floor, paths] of [
@@ -78,46 +79,124 @@ test("idea-3566: a test-only change to a store-named test is normal, the real st
   assert.deepEqual(classifyRisk(["server/desk-answer-store.mjs"]).capabilities, ["persistence"]);
 });
 
-// Single-pass string-aware JS/TS/CSS comment stripper: `/*` inside a `//`
-// comment or string/template literal cannot erase code before a later `*/`.
-function stripJsComments(source) {
+function walkAst(node, visit) {
+  if (!node || typeof node !== "object") return;
+  if (typeof node.type === "string") visit(node);
+  for (const key of Object.keys(node)) {
+    if (key === "start" || key === "end" || key === "type") continue;
+    const val = node[key];
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item && typeof item === "object" && typeof item.type === "string") {
+          walkAst(item, visit);
+        }
+      }
+    } else if (val && typeof val === "object" && typeof val.type === "string") {
+      walkAst(val, visit);
+    }
+  }
+}
+
+function staticStringValue(node) {
+  if (!node || typeof node !== "object") return null;
+  if (node.type === "Literal" && typeof node.value === "string") return node.value;
+  if (node.type === "TemplateLiteral" && node.expressions.length === 0 && node.quasis.length === 1) {
+    return node.quasis[0].value.cooked ?? node.quasis[0].value.raw;
+  }
+  return null;
+}
+
+function unwrapExpr(node) {
+  let cur = node;
+  while (cur && typeof cur === "object") {
+    if (
+      cur.type === "ParenthesizedExpression"
+      || cur.type === "ChainExpression"
+      || cur.type === "TSAsExpression"
+      || cur.type === "TSSatisfiesExpression"
+      || cur.type === "TSNonNullExpression"
+      || cur.type === "TSTypeAssertion"
+    ) {
+      cur = cur.expression;
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
+function calleeName(callee) {
+  const node = unwrapExpr(callee);
+  if (!node) return null;
+  if (node.type === "Identifier") return node.name;
+  if (node.type === "MemberExpression") {
+    if (!node.computed && node.property?.type === "Identifier") return node.property.name;
+    if (node.computed) return staticStringValue(node.property);
+  }
+  return null;
+}
+
+function propertyKeyName(prop) {
+  if (!prop || prop.type !== "Property") return null;
+  if (!prop.computed && prop.key?.type === "Identifier") return prop.key.name;
+  return staticStringValue(prop.key);
+}
+
+// Syntax-aware JS/TS/JSX/TSX dependency and request extractor using Vite's OXC parser.
+function extractJsDependencies(path, source) {
+  const { program, errors } = parseSync(path, source);
+  assert.deepEqual(errors, [], path + " failed to parse");
+  const imports = [];
+  let hasRequire = false;
+  const fetches = [];
+  let hasMethodProp = false;
+
+  walkAst(program, (node) => {
+    if (node.type === "ImportDeclaration" && node.source) {
+      const typeOnly = node.importKind === "type"
+        || (node.specifiers.length > 0 && node.specifiers.every(s => s.importKind === "type"));
+      imports.push({ spec: node.source.value, typeOnly });
+    } else if (node.type === "ExportNamedDeclaration" && node.source) {
+      const typeOnly = node.exportKind === "type"
+        || (node.specifiers.length > 0 && node.specifiers.every(s => s.exportKind === "type"));
+      imports.push({ spec: node.source.value, typeOnly });
+    } else if (node.type === "ExportAllDeclaration" && node.source) {
+      imports.push({ spec: node.source.value, typeOnly: node.exportKind === "type" });
+    } else if (node.type === "ImportExpression") {
+      imports.push({ spec: staticStringValue(node.source) ?? "<dynamic import>", typeOnly: false });
+    } else if (node.type === "TSImportEqualsDeclaration" && node.moduleReference?.type === "TSExternalModuleReference") {
+      hasRequire = true;
+      imports.push({
+        spec: staticStringValue(node.moduleReference.expression) ?? "<dynamic require>",
+        typeOnly: node.importKind === "type",
+      });
+    } else if (node.type === "CallExpression") {
+      const name = calleeName(node.callee);
+      if (name === "require") {
+        hasRequire = true;
+      } else if (name === "fetch") {
+        fetches.push(source.slice(node.start, node.end));
+      }
+    } else if (node.type === "ObjectExpression") {
+      for (const prop of node.properties) {
+        if (propertyKeyName(prop) === "method") hasMethodProp = true;
+      }
+    }
+  });
+
+  return { imports, hasRequire, fetches, hasMethodProp };
+}
+
+function stripCssComments(source) {
   let out = "";
   let i = 0;
   const len = source.length;
-  const templateDepths = [];
-  const readTemplateChunk = () => {
-    while (i < len) {
-      const c = source[i];
-      if (c === "\\" && i + 1 < len) {
-        out += c + source[i + 1];
-        i += 2;
-      } else if (c === "$" && source[i + 1] === "{") {
-        out += "${";
-        i += 2;
-        templateDepths.push(1);
-        return;
-      } else {
-        out += c;
-        i++;
-        if (c === "`") return;
-      }
-    }
-  };
   while (i < len) {
     const ch = source[i];
-    const next = source[i + 1];
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < len && source[i] !== "\n") i++;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
+    if (ch === "/" && source[i + 1] === "*") {
       i += 2;
       out += " ";
-      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
-        if (source[i] === "\n") out += "\n";
-        i++;
-      }
+      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) i++;
       if (i < len) i += 2;
       continue;
     }
@@ -138,42 +217,35 @@ function stripJsComments(source) {
       }
       continue;
     }
-    if (ch === "`") {
-      out += ch;
-      i++;
-      readTemplateChunk();
-      continue;
-    }
-    if (templateDepths.length) {
-      if (ch === "{") {
-        templateDepths[templateDepths.length - 1]++;
-      } else if (ch === "}") {
-        templateDepths[templateDepths.length - 1]--;
-        if (templateDepths[templateDepths.length - 1] === 0) {
-          templateDepths.pop();
-          out += "}";
-          i++;
-          readTemplateChunk();
-          continue;
-        }
-      }
-    }
     out += ch;
     i++;
   }
   return out;
 }
 
-// Static and dynamic imports, side-effect imports, and re-exports.
-const importRe = /(?:^|[\s;])(?:import|export)\b\s*(type\s+)?(?:[^"'`;]*?\bfrom\s*)?["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']/g;
-
 function assertUiSource(path, source, allowed, existingFetch) {
-  const code = stripJsComments(source);
-  const imports = Array.from(code.matchAll(importRe), m => m[2] ?? m[3]);
-  assert.deepEqual(imports.filter(spec => !allowed.includes(spec)), [], path + " gained unexpected imports");
-  assert.doesNotMatch(code, /\brequire\s*\(|@import\b/, path + " gained an unexpected import");
-  const remainder = existingFetch ? code.replace(existingFetch, "") : code;
-  assert.doesNotMatch(remainder, /\bfetch\s*\(|\bmethod["']?\s*:/, path + " gained a direct request or method");
+  if (path.endsWith(".css")) {
+    const css = stripCssComments(source);
+    assert.doesNotMatch(css, /@import\b/i, path + " gained an unexpected import");
+    return;
+  }
+  const { imports, hasRequire, fetches, hasMethodProp } = extractJsDependencies(path, source);
+  assert.deepEqual(
+    imports.map(i => i.spec).filter(spec => !allowed.includes(spec)),
+    [],
+    path + " gained unexpected imports",
+  );
+  assert.equal(hasRequire, false, path + " gained an unexpected import");
+  let matchedExisting = false;
+  const unexpectedFetches = fetches.filter((call) => {
+    if (existingFetch && !matchedExisting && call === existingFetch) {
+      matchedExisting = true;
+      return false;
+    }
+    return true;
+  });
+  assert.deepEqual(unexpectedFetches, [], path + " gained a direct request or method");
+  assert.equal(hasMethodProp, false, path + " gained a direct request or method");
 }
 
 const excludedUiImports = {
@@ -270,10 +342,94 @@ test("idea-4201 M2/M3: assertUiSource catches re-exports, comment-hiding tricks,
     /direct request or method/,
   );
 
+  // Re-exports with quoted export names (ES2022 string module export names) must be caught.
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'export { "foo" as bar } from "./secret";', []),
+    /unexpected imports/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'export { foo as "bar" } from "./secret";', []),
+    /unexpected imports/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'export { "a" as "b" } from "./secret";', []),
+    /unexpected imports/,
+  );
+
+  // Dynamic imports (literal and non-literal) and require() must be caught.
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'const mod = import("./secret");', []),
+    /unexpected imports/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", "const mod = import(target);", []),
+    /unexpected imports/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'const mod = require("./secret");', []),
+    /unexpected import/,
+  );
+
+  // Code after a `//` comment terminated by CR (\r), U+2028, or U+2029 must NOT be dropped.
+  for (const sep of ["\r", "\u2028", "\u2029"]) {
+    assert.throws(
+      () => assertUiSource("src/stations/releaseRecords.ts", `// comment${sep}import bad from "./secret";`, []),
+      /unexpected imports/,
+    );
+    assert.throws(
+      () => assertUiSource("src/stations/releaseRecords.ts", `// comment${sep}fetch("/api/release");`, []),
+      /direct request or method/,
+    );
+  }
+
+  // `/*` inside a `//` line comment or string literal above a `/** ... */` JSDoc block
+  // must NOT erase code in between.
+  const jsdocLineCommentTrick = [
+    "// note: /*",
+    'import bad from "../server/release.mjs";',
+    "/** JSDoc block */",
+    "export const ok = 1;",
+  ].join("\n");
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", jsdocLineCommentTrick, []),
+    /unexpected imports/,
+  );
+  for (const lit of ['"/*"', "'/*'", "`/*`"]) {
+    const jsdocStringTrick = [
+      `const marker = ${lit};`,
+      'export { "foo" as bar } from "./secret";',
+      "/** JSDoc block */",
+      "export const ok = 1;",
+    ].join("\n");
+    assert.throws(
+      () => assertUiSource("src/stations/releaseFinished.ts", jsdocStringTrick, []),
+      /unexpected imports/,
+    );
+  }
+
+  // Member-expression fetch, quoted/computed method properties, and CSS @import must fail.
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'window.fetch("/api/release");', []),
+    /direct request or method/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/releaseRecords.ts", 'const opts = { ["method"]: "POST" };', []),
+    /direct request or method/,
+  );
+  assert.throws(
+    () => assertUiSource("src/stations/release.css", '@import "./evil.css";', []),
+    /unexpected import/,
+  );
+
   // Real comments mentioning import/fetch do not trigger false positives.
   assert.doesNotThrow(() => assertUiSource(
     "src/stations/releaseRecords.ts",
     '// import nope from "x"\n/* export * from "y"; fetch("/z") */\nexport const ok = 1;\n',
+    [],
+  ));
+  assert.doesNotThrow(() => assertUiSource(
+    "src/stations/release.css",
+    '/* @import "./ignored.css"; */\n.station-release { color: red; }\n',
     [],
   ));
 });
@@ -377,10 +533,9 @@ test("idea-3656: nothing reachable from src/main.tsx imports a Node builtin", ()
     if (seen.has(file)) continue;
     seen.add(file);
     if (!/\.(?:[cm]?[jt]sx?)$/.test(file)) continue;
-    const src = stripJsComments(readFileSync(file, "utf8"));
-    for (const m of src.matchAll(importRe)) {
-      if (m[1]) continue;
-      const spec = m[2] ?? m[3];
+    const { imports } = extractJsDependencies(relative(root, file), readFileSync(file, "utf8"));
+    for (const { spec, typeOnly } of imports) {
+      if (typeOnly) continue;
       if (spec.startsWith("node:") || builtins.has(spec)) {
         offenders.push(`${relative(root, file)} -> ${spec}`);
       } else if (spec.startsWith(".") || spec.startsWith("/")) {
