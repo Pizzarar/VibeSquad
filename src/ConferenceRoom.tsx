@@ -12,7 +12,7 @@ import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import { InPageConfirm } from "./ResetConfirm";
 import { useSkin } from "./useSkin";
 import { ArchivedRooms, ConferenceStartForm } from "./ConferenceStart";
-import { canRetryFinalizer, clipWords, conferenceChatPointer, filterRooms, hasConferenceChatPointer, mergeCreatedInboxCards, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, seatProblems, shouldShowConferenceComposer, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
+import { canRetryFinalizer, clipWords, conferenceChatPointer, filterRooms, hasConferenceChatPointer, mergeCreatedInboxCards, modelName, plainLine, plainReplyError, plainRoomError, plainSeatReason, plainTimeoutText, previewSlateCards, readableMarkdown, replyPreview, roomTranscript, roundFinalizerNotice, seatProblems, shouldShowConferenceComposer, slateCardFullText, slatePoints, transcriptFileName, visibleUnavailableSeats, withModelNames } from "./conferenceRoomLogic";
 import { openAgent } from "./panes";
 import { parkIdeasInInbox } from "./IdeaInbox";
 import { StationSubbar, useStationFrameTitle, useStationMockFrame } from "./ShellV2StationFrame";
@@ -458,7 +458,8 @@ function RoundCard({ roomId, round, number, current, thinking, openSeat, onSeat,
   const relaying = round.status === "running";
   const unanswered = round.replies.filter(reply => reply.status !== "ok").length;
   const open = relaying || (override?.current === current ? override.open : current);
-  const finalizerNotice = open && round.finalizerNotice && <p role="status" className="conf-warning">{round.finalizerNotice}</p>;
+  const notice = roundFinalizerNotice(round, orphaned);
+  const finalizerNotice = open && notice && <p role="status" className="conf-warning" data-testid="conf-finalizer-notice">{notice}</p>;
 
   function toggleRound() {
     if (relaying) return;
@@ -1243,7 +1244,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   const finalizerReply = latest?.replies.find(r => r.seatIndex === finalizer);
   const finalizerHitLimit = Boolean(room.slateFlagged && finalizerReply?.status === "error" && finalizerReply.quotaExhausted === true);
   const finalizerTimedOut = Boolean(room.slateFlagged && finalizerReply?.status === "timeout");
-  const finalizerTimeoutClause = finalizerTimedOut && finalizerReply ? plainTimeoutText(finalizerReply).replace(/^R/, "r") : "";
+  const finalizerTimeoutClause = finalizerTimedOut && finalizerReply
+    ? plainTimeoutText(finalizerReply).replace(/^R/, "r").replace(/[.!?]+$/, "")
+    : "";
 
   async function retryFinalizer() {
     if (!showRetryFinalizer || lock.current) return;
@@ -1496,7 +1499,9 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
   }
 
   const pending = room.pendingImages ?? [];
-  const thinking = running && latest && !(skinOn && room.relayActive === false) ? lineup[latest.replies.length] : undefined;
+  const thinking = running && latest && !(skinOn && room.relayActive === false)
+    ? (latest.finalizerRetry ? lineup[finalizer] : lineup[latest.replies.length])
+    : undefined;
 
   const slateCardPreview = canGraduate ? previewSlateCards(room.slate) : { items: [], fallback: false, omitted: 0 };
 
@@ -2297,6 +2302,7 @@ function RoomWorkspace({ id, squad, onEdit, mockNav }: { id: string; squad: stri
             {room.rounds.map((round, index) => (
               <RoundCard key={round.roundId} roomId={id} round={round} number={index + 1} current={round === latest}
                 thinking={round === latest ? thinking : undefined}
+                orphaned={round === latest && running && room.relayActive === false}
                 openSeat={openReply && openReply.latestId === latest?.roundId && openReply.roundId === round.roundId ? openReply.seatIndex : undefined}
                 onSeat={seatIndex => setOpenReply(seatIndex === undefined ? undefined : { latestId: latest?.roundId, roundId: round.roundId, seatIndex })} />
             ))}

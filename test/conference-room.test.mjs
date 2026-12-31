@@ -299,7 +299,91 @@ test("stop cancels an automatic finalizer retry and a second round cannot start 
   assert.equal(calls, 2);
   assert.equal(round.status, "stopped");
   assert.equal(room.slate, "old");
-  assert.match(round.finalizerNotice, /Seat 1.*failed to answer.*Started one retry/);
+  assert.equal(round.finalizerRetry, undefined);
+  assert.match(round.finalizerNotice, /Seat 1.*failed to answer.*retry was stopped/i);
+  assert.doesNotMatch(round.finalizerNotice, /Started one retry/);
+});
+
+test("M2: manual and automatic finalizer retries preserve a contributing reply and Changes revision on empty slate fence", async () => {
+  const emptySlate = answer("```slate\n \n```");
+  let calls = 0;
+  let extractedCalls = 0;
+  const runExtractor = async () => {
+    extractedCalls += 1;
+    return JSON.stringify({
+      cards: [{ section: "Keep", title: "Preserved card", change: "Keep contributing prose", modelsFor: [guest.label] }],
+      questions: [],
+    });
+  };
+  const svc = createConferenceRoom({
+    ...opts,
+    baseHome: mkdtempSync(join(tmpdir(), "conf-m2-")),
+    autoGenerateChanges: false,
+    runExtractor,
+    runGuest: () => {
+      calls += 1;
+      if (calls === 1) return answer("First seat context");
+      if (calls === 2) return answer("Useful prose without a Slate");
+      return emptySlate; // both automatic retry (3) and manual retry (4) return empty slate fence
+    },
+  });
+  const { id } = await svc.create({ ...spec, lineup: lineup(2) });
+  const r1 = await svc.round(id, { message: "pitch" });
+  assert.equal(calls, 3);
+  assert.equal(r1.round.status, "error");
+  assert.equal(r1.round.replies[1].text, "Useful prose without a Slate");
+
+  const changesBefore = await svc.generateChanges(id);
+  assert.equal(extractedCalls, 1);
+  assert.equal(changesBefore.source, "model");
+  assert.equal(changesBefore.cards.length, 1);
+
+  const retried = await svc.retryFinalizer(id);
+  assert.equal(calls, 4);
+  assert.equal(retried.round.status, "error");
+  assert.equal(retried.round.replies[1].status, "ok");
+  assert.equal(retried.round.replies[1].text, "Useful prose without a Slate");
+  assert.equal(retried.round.finalizerRetry, undefined);
+
+  const changesAfter = svc.getChanges(id);
+  assert.equal(changesAfter.needsGenerate, undefined);
+  assert.equal(changesAfter.changes.final, true);
+  assert.equal(changesAfter.changes.source, "model");
+  assert.equal(changesAfter.changes.sourceRevision, changesBefore.sourceRevision);
+  assert.equal(changesAfter.changes.cards[0].title, "Preserved card");
+});
+
+test("M2/M3(d): stop during manual retry preserves contributing reply and clears in-flight finalizationNotice and error suffix", async () => {
+  const started = Promise.withResolvers();
+  let calls = 0;
+  opts.runGuest = ({ signal }) => {
+    calls += 1;
+    if (calls <= 2) return answer("Useful finalizer prose");
+    started.resolve(signal);
+    return new Promise(() => {});
+  };
+  const { id } = await service.create({ ...spec, lineup: lineup(1), slate: "old" });
+  await service.round(id, { message: "start" });
+  const retry = await service.startRetryFinalizer(id);
+  await started.promise;
+  // Simulate persisted present-tense recovery notice and appended reply error suffix.
+  updateJsonFile(join(opts.baseHome, "conference-rooms.json"), doc => {
+    const r = doc.rooms.find(x => x.id === id).rounds.at(-1);
+    r.finalizationNotice = "The finalizer timed out. Asking Seat 1 to finalize.";
+    r.replies[0].error = "Ran out of time after 20 minutes. The finalizer timed out. Asking Seat 1 to finalize.";
+    return doc;
+  }, { fallback: { rooms: [] } });
+  const midRound = service.get(id).rounds.at(-1);
+  assert.equal(midRound.replies[0].text, "Useful finalizer prose");
+  assert.equal(midRound.finalizerRetry, true);
+
+  await service.stop(id);
+  const { round } = await retry.done;
+  assert.equal(round.status, "stopped");
+  assert.equal(round.finalizerRetry, undefined);
+  assert.equal(round.finalizationNotice, undefined);
+  assert.equal(round.replies[0].text, "Useful finalizer prose");
+  assert.equal(round.replies[0].error, "Ran out of time after 20 minutes");
 });
 
 test("missing, empty, failed or timed out finalizer retains old slate and flags it", async () => {

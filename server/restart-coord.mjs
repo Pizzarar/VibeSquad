@@ -734,7 +734,11 @@ export function liveConferenceRounds(vsHome, { now = Date.now(), alive = pidAliv
       ? (Number.isInteger(room.finalizer) && room.finalizer >= 0 && room.finalizer < lineup.length ? room.finalizer : lineup.length - 1)
       : -1;
     const hasFinalizerReply = finIdx >= 0 && replies.some((r) => r && r.seatIndex === finIdx);
-    const isFinalizer = lineup.length === 0 || (!hasFinalizerReply && (replies.length >= finIdx || replies.length >= lineup.length - 1));
+    // Active finalizer recovery or manual retry keeps the 20m budget even when a contributing reply is preserved.
+    const recovering = round.finalizerRetry === true
+      || Boolean(round.finalizationNotice)
+      || (lineup.length > 0 && replies.length >= lineup.length);
+    const isFinalizer = recovering || lineup.length === 0 || (!hasFinalizerReply && (replies.length >= finIdx || replies.length >= lineup.length - 1));
     const seatLimitMs = isFinalizer ? CONFERENCE_FINALIZER_TIMEOUT_MS : CONFERENCE_SEAT_TIMEOUT_MS;
     const startedIso = typeof round.seatStartedAt === "string" && round.seatStartedAt
       ? round.seatStartedAt
@@ -754,7 +758,7 @@ export function liveConferenceRounds(vsHome, { now = Date.now(), alive = pidAliv
       squad: String(room.squad ?? ""),
       roundId: String(round.roundId ?? ""),
       seatStartedAt: startedIso,
-      seatIndex: lineup.length ? Math.min(replies.length, lineup.length - 1) : 0,
+      seatIndex: recovering && finIdx >= 0 ? finIdx : Math.max(0, Math.min(replies.length, lineup.length - 1)),
       seatCount: lineup.length,
       isFinalizer,
       seatLimitMs,
