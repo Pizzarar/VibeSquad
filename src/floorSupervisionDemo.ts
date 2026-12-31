@@ -1,5 +1,7 @@
 // Isolated client-side preview fixture for ?demo&floor-supervision.
 // Zero React or server imports; never touches ~/.vibesquad or live stores.
+// @ts-expect-error The shared JS module has no declarations.
+import { ANTIGRAVITY_PROVIDER_ID, PROVIDERS } from "../server/provider-registry.mjs";
 import type { PaseoAgent } from "./agentTypes.ts";
 import { startOfTodayEtMs } from "./featureTimelineTiming.ts";
 import type { SchedulerLaneNextUnit, SchedulerStatus, SchedulerWork, TimelineHistoryUnit } from "./shellV2Logic.ts";
@@ -231,7 +233,7 @@ function demoAgent(spec: {
 }): PaseoAgent {
   return {
     id: spec.id,
-    provider: spec.provider ?? "antigravity-cli",
+    provider: spec.provider ?? ANTIGRAVITY_PROVIDER_ID,
     model: spec.model ?? "gemini-4-neon-medium",
     title: spec.title,
     status: spec.status,
@@ -319,7 +321,7 @@ export function demoFloorSupervisionData(projectId: string, now = Date.now()): {
       id: agentId,
       title: `Review - ${spec.title}`,
       status: "closed",
-      provider: "claude",
+      provider: PROVIDERS.claude.id,
       model: "claude-sonnet-4-6",
       cwd: `${DEMO_WT_BASE}${spec.unit}`,
       at,

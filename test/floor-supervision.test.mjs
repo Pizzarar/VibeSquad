@@ -194,6 +194,7 @@ test("finished cards reuse exact completion context and promise assignments", ()
     },
   });
   const timing = buildFeatureTimelineTiming({ status, projectId, pending: [], views: [], now });
+  assert.equal(Object.hasOwn(timing.finishedRows[0], "completionWorkId"), false);
   const base = buildFloorModel({ timing, status, projectId, views: [], now, disconnected: false, lastSyncedMs: now });
   const options = { now, projectId, status, promises, views };
   const { items } = buildFloorSupervision(base, options).landed;
@@ -229,6 +230,29 @@ test("finished cards reuse exact completion context and promise assignments", ()
   assert.equal(combined.length, 1);
   assert.equal(combined[0].outcome, "Added to the project");
   assert.equal(combined[0].part, null);
+
+  const sharedHistoryStatus = {
+    ...status,
+    history: {
+      generatedAt: now,
+      runningVersionState: "checked",
+      workRunning: { exact: true },
+      units: [{ unit: "other", workId: "other", feature: null, kind: null, writerStartAt: null, lastEventAt: now, landedAt: now - 60_000, landedSha: sha }],
+    },
+  };
+  const sharedHistoryModel = buildFloorModel({
+    timing, status: sharedHistoryStatus, projectId, views: [], now, disconnected: false, lastSyncedMs: now,
+  });
+  assert.equal(sharedHistoryModel.finished[0].completionWorkId, undefined);
+
+  const bundledPromiseStatus = {
+    ...status,
+    promises: [{ project: projectId, lane: lane.id, proposalId: "bundle", title: "Bundle", state: "landed", workIds: ["exact", "other"] }],
+  };
+  const bundledPromiseModel = buildFloorModel({
+    timing, status: bundledPromiseStatus, projectId, views: [], now, disconnected: false, lastSyncedMs: now,
+  });
+  assert.equal(bundledPromiseModel.finished[0].completionWorkId, undefined);
 });
 
 test("desktop cap fits complete rows and reserves the more control only when needed", () => {
