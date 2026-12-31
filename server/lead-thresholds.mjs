@@ -16,11 +16,12 @@ export function kTokens(n) {
 
 /**
  * The lead's context rule, rendered from the thresholds (default: the code defaults above, which the registry matches).
- * Compact-first (idea-2880 / idea-3849 / idea-3939 / Hub80): at the flag VS compacts the lead in place where supported with no life cap;
- * if compaction fails or the provider cannot compact, the lead keeps working. A lead can run `vs lead handoff --reason "<why>"`
- * when wedged or when the owner asks; context size, tokens, stopping points, routine handoffs and compaction thresholds never qualify.
- * VS auto-hands off at autoHandoffTokens, hard cap hardCapTokens.
+ * Compact-first (idea-2880 / idea-3849 / idea-3937 N1-amend / idea-3939 / Hub80): at the flag VS compacts the lead in place
+ * where supported with no life cap; if compaction fails or the provider cannot compact, the lead keeps working in One Chat.
+ * Only Classic uses the fallback handoff at autoHandoffTokens; both controllers enforce hardCapTokens. A lead can run
+ * `vs lead handoff --reason "<why>"` when wedged or when the owner asks; context size, tokens, stopping points, routine
+ * handoffs and compaction thresholds never qualify.
  */
 export function leadContextNote({ flagTokens = LEAD_FLAG_DEFAULT, autoHandoffTokens = LEAD_AUTO_HANDOFF_DEFAULT, hardCapTokens = LEAD_HARD_CAP_DEFAULT } = {}) {
-  return `VS compacts in place at ~${kTokens(flagTokens)} (leadFlagTokens). If unable, keep working. Wedged/owner asks? \`vs lead handoff --reason "<why>"\`. Context size, tokens, stopping points, routine handoffs and compaction thresholds never qualify. Auto-handoff ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}.`;
+  return `VS compacts in place at ~${kTokens(flagTokens)} (leadFlagTokens). If unable, keep working in One Chat. Classic then hands off at ${kTokens(autoHandoffTokens)}, hard cap ${kTokens(hardCapTokens)}. Wedged/owner asks? \`vs lead handoff --reason "<why>"\`. Context, tokens, stopping points, routine/compaction never qualify.`;
 }
