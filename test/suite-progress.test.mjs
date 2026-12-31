@@ -859,7 +859,7 @@ test("security: missing dir is empty; unsafe dirs, symlinks, and invalid PIDs ar
 });
 
 test("Windows path simulation, CRLF JSONL, and transient EBUSY rename read error", () => {
-  const dir = "C:\\Users\\aub\\AppData\\Local\\vibesquad-test-lock";
+  const dir = "C:\\Users\\owner\\AppData\\Local\\vibesquad-test-lock";
   const lockPath = `${dir}\\vibesquad-npm-test.lock`;
   const queuePath = `${dir}\\vibesquad-npm-test.queue`;
   const progPath = `${dir}\\vibesquad-npm-test-progress-9001.jsonl`;
