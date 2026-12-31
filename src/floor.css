@@ -426,9 +426,11 @@ html[data-theme="light"] .floor-win .floor-st-pill.state-stalled {
 
 .floor-disconn-text {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+.floor-disconn-banner > .floor-btn {
+  flex-shrink: 0;
 }
 
 /* =========================
