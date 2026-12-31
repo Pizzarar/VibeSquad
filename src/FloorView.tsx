@@ -37,7 +37,6 @@ import type { TimelinePromise } from "./timelinePromiseLogic";
 import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
 import { isTypingTarget } from "./squadFloorLogic";
 import { providerBoxes, USAGE_LIMITS_URL, type UsageLimits } from "./usageHelpers";
-import { adaptFloorSupervision, FloorSupervisionView } from "./FloorSupervisionView";
 import "./floor.css";
 
 function hasOtherOpenOverlay(ownDrawer: HTMLElement | null): boolean {
@@ -449,15 +448,6 @@ export function FloorView({
   onOpenDecide,
   onAskOverlord,
 }: FloorViewProps) {
-  // URL opt-in inside the existing Shell v2 preview. No persisted Floor preference.
-  const [previewAvailable] = useState(() =>
-    typeof window !== "undefined" && new URLSearchParams(window.location.search).has("floor-supervision"),
-  );
-  const [floorPage, setFloorPage] = useState<"classic" | "supervision" | "map">(
-    () => previewAvailable ? "supervision" : "classic",
-  );
-  const showClassicFloor = floorPage === "classic";
-
   // Single shared clock — runs while mounted and the tab is visible; activity elapsed/age labels freeze at lastSyncedMs when disconnected.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -839,7 +829,7 @@ export function FloorView({
   }, []);
   useEffect(() => {
     updateMapHidden();
-  }, [activeMapTiles.length, liveMapTiles.length, liveGroupExpanded, rootSize.w, rootSize.h, updateMapHidden, floorPage]);
+  }, [activeMapTiles.length, liveMapTiles.length, liveGroupExpanded, rootSize.w, rootSize.h, updateMapHidden]);
   const showUnblock = model.unblock.length > 0;
   const showApprovedBand = model.approved.length > 0;
   const linkedTileCount = model.counts.total - (model.counts.unmapped > 0 ? 1 : 0);
@@ -895,7 +885,7 @@ export function FloorView({
       }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [isPhone, phoneMovingExpanded, phoneCapKey, model.moving.length, showClassicFloor]);
+  }, [isPhone, phoneMovingExpanded, phoneCapKey, model.moving.length]);
   const oneMovingFillLeft = model.moving.length === 1 && !showUnblock && model.nextUp.length > 0 && model.finished.length > 0;
   const soloHasDetails = model.moving.length === 1 && (model.moving[0].pieces.length >= 2 || model.moving[0].waitsOn.length > 0 || model.moving[0].unblocks.length > 0);
   const soloCompactBox = model.moving.length === 1 && !soloHasDetails;
@@ -1086,7 +1076,7 @@ export function FloorView({
 
   useLayoutEffect(() => {
     updateLayout();
-  }, [updateLayout, rootSize.w, rootSize.h, model.nextUp.length, model.finished.length, model.moving.length, nextCols, doneCols, showClassicFloor]);
+  }, [updateLayout, rootSize.w, rootSize.h, model.nextUp.length, model.finished.length, model.moving.length, nextCols, doneCols]);
 
   // Watch each list scroll container and its card elements so live content growth
   // (without count or window changes) refreshes both the split and "more below" cues.
@@ -1128,7 +1118,7 @@ export function FloorView({
       mo?.disconnect();
       ro.disconnect();
     };
-  }, [isStackedWork, oneMovingFillLeft, model.moving.length, model.nextUp.length, model.finished.length, updateLayout, showClassicFloor]);
+  }, [isStackedWork, oneMovingFillLeft, model.moving.length, model.nextUp.length, model.finished.length, updateLayout]);
 
   useEffect(() => {
     const id = window.requestAnimationFrame(updateScrollCues);
@@ -1185,7 +1175,7 @@ export function FloorView({
   useEffect(() => {
     const id = window.requestAnimationFrame(updateBelowCue);
     return () => window.cancelAnimationFrame(id);
-  }, [updateBelowCue, rootSize.w, rootSize.h, model.nextUp.length, model.finished.length, model.unblock.length, model.moving.length, showClassicFloor]);
+  }, [updateBelowCue, rootSize.w, rootSize.h, model.nextUp.length, model.finished.length, model.unblock.length, model.moving.length]);
 
   const scrollToBelow = () => {
     const scroller = workScrollRef.current;
@@ -1195,20 +1185,12 @@ export function FloorView({
     scroller.scrollTo({ top, behavior: "smooth" });
   };
 
-  const changeFloorPage = (page: typeof floorPage) => {
-    setSelectedKey(null);
-    setFeedOpen(false);
-    setListDrawer(null);
-    setFloorPage(page);
-  };
-
   return (
     <section
       ref={attachRootRef}
       tabIndex={-1}
       className="floor-win"
       data-testid="floor-view"
-      data-supervision-preview={previewAvailable ? floorPage : undefined}
       data-disconnected={disconnected ? "true" : undefined}
       data-quiet={model.isQuiet ? "true" : undefined}
       data-readonly={!canEdit ? "true" : undefined}
@@ -1221,7 +1203,7 @@ export function FloorView({
           <span className="floor-title" data-testid="floor-title">{titleText}</span>
         </div>
         <div className="floor-head-right">
-          {showClassicFloor && fuel && (
+          {fuel && (
             <div
               className="floor-fuel"
               data-testid="floor-account-fuel"
@@ -1236,24 +1218,12 @@ export function FloorView({
               ))}
             </div>
           )}
-          {previewAvailable && (
-            <button type="button" className="floor-btn" data-testid="floor-supervision-toggle"
-              onClick={() => changeFloorPage(showClassicFloor ? "supervision" : "classic")}>
-              {showClassicFloor ? "Try Floor preview" : "Classic Floor"}
-            </button>
-          )}
-          {!showClassicFloor && (
-            <button type="button" className="floor-btn" data-testid="floor-supervision-map"
-              onClick={() => changeFloorPage(floorPage === "map" ? "supervision" : "map")}>
-              {floorPage === "map" ? "Back to Floor" : "Project Map"}
-            </button>
-          )}
           {promiseSwitch}
         </div>
       </header>
 
       {/* One-line ticker bar + on-demand Feed button + sync readout */}
-      {showClassicFloor && <div className="floor-ticker-bar">
+      <div className="floor-ticker-bar">
         <div className="floor-ticker-wrap" role="status" aria-live="polite" data-testid="floor-ticker">
           <span className={`floor-ticker-pip tone-${model.tickerTone}`} aria-hidden="true" />
           <span className="floor-ticker-text" title={model.tickerText}>
@@ -1279,7 +1249,7 @@ export function FloorView({
           <span className="floor-sync-dot" aria-hidden="true" />
           {lastSyncedLabel}
         </span>
-      </div>}
+      </div>
 
       {/* Disconnected banner — distinct from stalled worker styling */}
       {disconnected && (
@@ -1296,15 +1266,9 @@ export function FloorView({
       )}
 
       {/* Main body */}
-      <div key={floorPage} className={`floor-body${showClassicFloor && model.isEmpty ? " is-empty" : ""}`}>
-        {floorPage === "supervision" && (
-          <FloorSupervisionView key={projectId} data={adaptFloorSupervision(model, timing.todayStartEtMs, now)} />
-        )}
-        {floorPage === "map" && model.mapTiles.length === 0 && (
-          <p className="floor-supervision-empty">No tracked features on the map yet</p>
-        )}
+      <div className={`floor-body${model.isEmpty ? " is-empty" : ""}`}>
         {/* Zone A: Fixed-position Project Map */}
-        {floorPage !== "supervision" && model.mapTiles.length > 0 && (
+        {model.mapTiles.length > 0 && (
           <section className="floor-map" aria-label="Project map" data-testid="floor-map">
             <div className="floor-map-head">
               <div className="floor-map-head-left">
@@ -1446,7 +1410,6 @@ export function FloorView({
           </section>
         )}
 
-        {showClassicFloor && <>
         {/* Empty state when project has zero tracked items */}
         {model.isEmpty && (
           <div className="floor-empty-box is-centered" data-testid="floor-empty">
@@ -2284,7 +2247,6 @@ export function FloorView({
           onOpenInspector={openInspector}
           onOpenMore={(kind) => openListDrawer(kind)}
         />
-        </>}
       </div>
 
       {/* Overlay Inspector drawer — ~320px wide, never moves the Project Map */}
