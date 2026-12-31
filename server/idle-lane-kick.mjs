@@ -99,12 +99,99 @@ async function openTaskItems(tasksPath, { onBlockedUnit, onAwaitLand, onTaskUnit
   }));
 }
 
-const BLOCK_STATE_RE = /(?<![\w-])(?:not\s+(?:yet\s+)?(?:done|merged|landed|blocked|held|parked)|(landed|done|merged)|(todo|open|pending|not started|queued|running|in progress)|(blocked|held|parked))(?![\w-])/gi;
-const SPEC_BLOCK_HEADING_RE = /^#{2,3}[ \t]+(?:in[ \t]+flight|(?:(?:plan|spec|open|active|current)[ \t]+)?blocks)\b/i;
+const STATE_CLOSED = "landed|done|merged";
+const STATE_OPEN = "todo|open|pending|not started|queued|running|in progress";
+const STATE_HELD = "blocked|held|parked";
+const BLOCK_STATE_RE = new RegExp(
+  `(?<![\\w-])(?:not\\s+(?:yet\\s+)?(?:done|merged|landed|blocked|held|parked)|(${STATE_CLOSED})|(${STATE_OPEN})|(${STATE_HELD}))(?![\\w-])`,
+  "gi"
+);
+const SPEC_BLOCK_HEADING_RE = /^#{2,3}[ \t]+(?:in[ \t]+flight|units|plan|(?:(?:plan|spec|open|active|current)[ \t]+)?blocks)\b/i;
 const SPEC_CLOSED_UNIT = new Set(["blocked", "done", "superseded", "dropped"]);
-const SPEC_LEADING_TOKENS = 2;
+const SPEC_SEP_RE = /^\s*(?:[:|—–]|-(?=\s))\s*/;
+const SPEC_HEAD_STATE_RE = new RegExp(
+  `^(?:\\*\\*|\\\`|_)?(?:(?:status|state)\\s*:\\s*)?(?:(${STATE_CLOSED})|(${STATE_OPEN})|(${STATE_HELD}))(?![\\w-])`,
+  "i"
+);
+const SPEC_PURE_STATUS_RE = new RegExp(
+  `^(?:(?:status|state)\\s*:\\s*)?(?:(${STATE_CLOSED})|(${STATE_OPEN})|(${STATE_HELD}))\\.?$`,
+  "i"
+);
+const SPEC_LABELED_STATE_RE = new RegExp(
+  `\\b(?:status|state)\\s*:\\s*(?:\\*\\*|\\\`|_)?(?:(${STATE_CLOSED})|(${STATE_OPEN})|(${STATE_HELD}))(?![\\w-])`,
+  "gi"
+);
+const SPEC_MARKED_TOKEN_RE = /\*\*([^*\n]+)\*\*|`([^`\n]+)`/g;
+const SPEC_TRAILING_MARKED_RE = new RegExp(
+  `^(?:(?:status|state)\\s*:\\s*)?(?:(${STATE_CLOSED})|(${STATE_OPEN})|(${STATE_HELD}))(?:\\s*\\([^)]*\\))?\\.?$`,
+  "i"
+);
 
+const isProseVerb = (text, index, word) => {
+  const w = String(word ?? "").toLowerCase();
+  const tail = text.slice(index + w.length);
+  return (w === "open" && /^\s+with\b/i.test(tail)) || (w === "queued" && /^\s+through\b/i.test(tail));
+};
+const stateKindOf = (m) => (m?.[1] ? "closed" : m?.[2] ? "open" : m?.[3] ? "held" : null);
 const firstBlockState = (text) => [...text.matchAll(BLOCK_STATE_RE)].find((x) => x[1] || x[2] || x[3]);
+const firstSpecBlockState = (text) => [...text.matchAll(BLOCK_STATE_RE)].find((x) => (x[1] || x[2] || x[3]) && !isProseVerb(text, x.index, x[2]));
+
+function specFieldState(after, hasBold) {
+  const hits = [];
+  const push = (index, kind) => { if (kind) hits.push({ index, kind }); };
+
+  // 1. State word directly after a separator (:, —, –, -, |), bold close, or directly after the ID.
+  const sep = SPEC_SEP_RE.exec(after);
+  if (sep || hasBold || /^\s+/.test(after)) {
+    const start = sep ? sep[0].length : after.length - after.trimStart().length;
+    const rest = after.slice(start);
+    const m = SPEC_HEAD_STATE_RE.exec(rest);
+    const word = m?.[1] || m?.[2] || m?.[3];
+    if (m && word && !isProseVerb(rest, m.index + m[0].length - word.length, m[2])) {
+      push(start, stateKindOf(m));
+    }
+  }
+
+  // 2. Explicit labeled status field (e.g. "Status: todo", "State: open").
+  for (const m of after.matchAll(SPEC_LABELED_STATE_RE)) {
+    const word = m[2];
+    if (word && isProseVerb(after, m.index + m[0].length - word.length, word)) continue;
+    push(m.index, stateKindOf(m));
+    break;
+  }
+
+  // 3. Bold or backticked status token (e.g. "**todo**", "`pending`", "**DONE (merged abc)**").
+  for (const m of after.matchAll(SPEC_MARKED_TOKEN_RE)) {
+    const inner = (m[1] ?? m[2] ?? "").trim();
+    const sm = SPEC_TRAILING_MARKED_RE.exec(inner);
+    if (sm) {
+      push(m.index, stateKindOf(sm));
+      break;
+    }
+  }
+
+  // 4. Trailing sentence/clause that is only a status (e.g. ". Not started.", ". Status: todo.", "(pending)").
+  const tailClause = /(?:^|[.!?;—–|]\s+)([^.!?;—–|]+\.?[*`_]*)\s*$/.exec(after);
+  if (tailClause) {
+    const unwrapped = tailClause[1].trim()
+      .replace(/\.$/, "")
+      .replace(/^\*\*([\s\S]*)\*\*$/, "$1")
+      .replace(/^`([\s\S]*)`$/, "$1")
+      .replace(/^_([\s\S]*)_$/, "$1")
+      .trim();
+    const sm = SPEC_PURE_STATUS_RE.exec(unwrapped);
+    if (sm) push(after.length - tailClause[1].length, stateKindOf(sm));
+  }
+  const tailParen = /\(([^()]+)\)\.?\s*$/.exec(after);
+  if (tailParen) {
+    const sm = SPEC_PURE_STATUS_RE.exec(tailParen[1].trim());
+    if (sm) push(tailParen.index, stateKindOf(sm));
+  }
+
+  if (!hits.length) return null;
+  hits.sort((a, b) => a.index - b.index);
+  return hits[0].kind;
+}
 
 function specBlockSuppressedByTasks(blockId, taskUnits) {
   if (!taskUnits?.length) return false;
@@ -138,10 +225,11 @@ export function openPlanBlocks(briefText, onHeldBlock) {
   return out;
 }
 
-/** Open block lines in a lane SPEC.md (idea-4525). SPEC.md holds narrative rule bullets, so outside an "## In flight" /
- * blocks-style heading a line counts only when block-shaped: an ID followed by a separator (:, —, –, -, |) or bold close
- * and a state word within the first few tokens (or a state word right after the ID). Blocks matched by a closed TASKS.json
- * unit (blocked/done/superseded/dropped) with no matching open unit are dropped. */
+/** Open block lines in a lane SPEC.md (idea-4525). Under block headings (## In flight, ## Units, ## Blocks, ## Plan), any
+ * line with a state word counts. Outside them, a state counts only in an explicit state field: directly after a separator
+ * (:, —, –, -, |), bold close or ID; a labeled Status:/State: field; a bold/backticked status token; or a trailing status
+ * sentence/parenthetical. Ordinary prose verbs ("open with", "queues/queued through") never count. Blocks matched by a closed
+ * TASKS.json unit (blocked/done/superseded/dropped) with no matching open unit are dropped. */
 export function openSpecBlocks(specText, onHeldBlock, taskUnits = []) {
   const out = [];
   let inBlockSection = false;
@@ -161,21 +249,9 @@ export function openSpecBlocks(specText, onHeldBlock, taskUnits = []) {
     if (!m || /\bPASS\b/.test(line)) continue;
     const after = line.slice(m[0].length);
     const hasBold = m[1].length > 0 && m[3].length > 0;
-    let first;
-    if (inBlockSection) {
-      first = firstBlockState(after);
-    } else {
-      const sepMatch = /^\s*(?:[:|—–]|-(?=\s))\s*(?:\**\s*)?/.exec(after);
-      const rest = sepMatch ? after.slice(sepMatch[0].length) : after;
-      const cand = firstBlockState(rest);
-      if (!cand) continue;
-      const prefix = rest.slice(0, cand.index).trim();
-      const tokens = prefix ? prefix.split(/[\s—–|:,\-()[\]]+/).filter(Boolean).length : 0;
-      if (sepMatch || hasBold ? tokens > SPEC_LEADING_TOKENS : tokens > 0) continue;
-      first = cand;
-    }
-    if (first?.[3]) onHeldBlock?.();
-    if (first?.[2] && !specBlockSuppressedByTasks(m[2], taskUnits)) out.push(`spec block ${m[2]}`);
+    const kind = inBlockSection ? stateKindOf(firstSpecBlockState(after)) : specFieldState(after, hasBold);
+    if (kind === "held") onHeldBlock?.();
+    if (kind === "open" && !specBlockSuppressedByTasks(m[2], taskUnits)) out.push(`spec block ${m[2]}`);
   }
   return out;
 }
