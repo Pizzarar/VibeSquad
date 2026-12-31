@@ -44,9 +44,9 @@ const catchItem = { id: "ny-00000000000000000902", kind: "action", source: "log"
 
 const waiverItem = { id: "ny-00000000000000000903", kind: "action", source: "log", ask: "Tier A review needs a waiver", squad: "vibesquad", lane: "desk", ts: Date.now(), structured: true, action: { verb: "review-waiver", args: { team: "vibesquad", lane: "desk", branch: "desk-phone-actions", reason: "Reviewer family capped" } } };
 
-async function openPhone(theme, width, height, items, setup, { demo = true, shell = "v2" } = {}) {
+async function openPhone(theme, width, height, items, setup, { demo = true, shell = "v2", vibe = "boring" } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: theme, hasTouch: true, isMobile: true });
-  await context.addInitScript(`try{ localStorage.setItem("vs.skin", ${JSON.stringify(shell === "v2" ? "final-mock" : "off")}); localStorage.setItem("vs.shell", ${JSON.stringify(shell)}); localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}","app.vibe":"boring"})); }catch{}`);
+  await context.addInitScript(`try{ localStorage.setItem("vs.skin", ${JSON.stringify(shell === "v2" && vibe === "boring" ? "final-mock" : "off")}); localStorage.setItem("vs.shell", ${JSON.stringify(shell)}); localStorage.setItem("vs.vibePicked","1"); ${vibe === "fun" ? 'localStorage.setItem("vs.vibeMigratedNormal","1");' : ""} const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}","app.vibe":${JSON.stringify(vibe)}})); }catch{}`);
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
   const live = [...items];
@@ -595,3 +595,96 @@ test("phone Standing waivers list wraps a 110-character branch name at 390x844 (
     } finally { await context.close(); }
   }
 });
+
+// idea-4031: an unbroken 110-char branch name (no hyphens/spaces) must wrap inside the 390px pane in BOTH fun (styles.css)
+// and boring vibes; overflow-wrap: break-word lets an implicit CSS grid track grow to the token's min-content width.
+for (const cfg of [
+  { shell: "classic", vibe: "fun" },
+  { shell: "classic", vibe: "boring" },
+  { shell: "v2", vibe: "boring" },
+]) {
+  test(`phone Decide waiver card, preview, and receipt wrap an unbroken 110-char branch at 390x844 (${cfg.shell}/${cfg.vibe}, idea-4031)`, { timeout: 120_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const longBranch = `solidw143_${"a".repeat(100)}`;
+    assert.equal(longBranch.length, 110);
+    const item = {
+      ...waiverItem,
+      id: "ny-00000000000000004031",
+      ask: `Skip review for ${longBranch}`,
+      action: { verb: "review-waiver", args: { ...waiverItem.action.args, branch: longBranch, reason: "r".repeat(110) } },
+    };
+    const { context, page, live } = await openPhone("dark", 390, 844, [item], async (p) => {
+      await p.addInitScript(() => localStorage.setItem("vs.firstRunDone", "1"));
+      await p.route("**/api/teams*", (route) => route.fulfill({ json: { revision: "fixture", teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "desk", name: "Desk" }] }] } }));
+      await p.route("**/__vibesquad/proposals/find*", (route) => route.fulfill({ json: { ok: true, items: [] } }));
+      await p.route("**/__vibesquad/runner/review-waiver", (route) => route.fulfill({ json: { grants: [] } }));
+    }, { demo: false, shell: cfg.shell, vibe: cfg.vibe });
+    try {
+      page.setDefaultTimeout(8000);
+      const target = item.action.args;
+      await page.route("**/__vibesquad/owner-actions/preview?*", (route) => route.fulfill({ json: { preview: { cardId: item.id, verb: "review-waiver", previewHash: H3, targets: [target], reviewerGate: "Tier A reviewer independence", expiresAfterMs: 3600000, existingGrants: [] } } }));
+      await page.route("**/__vibesquad/owner-actions/run", (route) => {
+        live.splice(0, live.length);
+        return route.fulfill({ json: { result: { grant: { id: "g1", expires: Date.now() + 3600000 } } } });
+      });
+      await (cfg.shell === "v2" ? needsTab(page) : page.getByTestId("phone-tab-decide")).click();
+      if (cfg.shell === "v2") {
+        const qBtn = page.getByTestId(`decide-mock-q-${item.id}`);
+        if (await qBtn.count()) await qBtn.click();
+        const fold = page.getByTestId("decide-more-fold");
+        if (await fold.count() && (await fold.getAttribute("open")) === null) await fold.locator(":scope > summary").click();
+      }
+      const checkOverflow = (stage) => page.evaluate((s) => {
+        const pane = document.querySelector(".phone-actions") ?? document.querySelector('[data-testid="decide-mock-focus"]');
+        const targets = [
+          ["doc", document.documentElement],
+          ["pane", pane],
+          ["card", document.querySelector('[data-testid="boring-decision-card-ny-00000000000000004031"]')],
+          ["receipt", document.querySelector('[data-testid="phone-action-result"], [data-testid="waiver-result"]')],
+          ["confirm", document.querySelector(".boring-owner-confirm")],
+          ["facts", document.querySelector(".boring-waiver-facts")],
+        ];
+        const problems = [];
+        for (const [name, el] of targets) {
+          if (!el) continue;
+          if (el.scrollWidth > el.clientWidth + 1) problems.push(`${name}: scrollWidth=${el.scrollWidth} clientWidth=${el.clientWidth}`);
+        }
+        return { stage: s, vibe: document.documentElement.dataset.vibe, problems };
+      }, stage);
+      const card = page.getByTestId(`boring-decision-card-${item.id}`);
+      await card.getByRole("button", { name: "Review waiver" }).waitFor();
+      const initial = await checkOverflow("initial");
+      assert.equal(initial.vibe, cfg.vibe);
+      assert.deepEqual(initial.problems, [], `${cfg.shell}/${cfg.vibe} initial overflow`);
+      await card.getByRole("button", { name: "Review waiver" }).click();
+      await card.getByRole("button", { name: "Approve", exact: true }).click();
+      const confirmBtn = card.getByRole("button", { name: "Confirm waiver" });
+      await confirmBtn.waitFor();
+      const preview = await checkOverflow("preview");
+      assert.deepEqual(preview.problems, [], `${cfg.shell}/${cfg.vibe} preview overflow`);
+      await confirmBtn.press("Enter");
+      const receiptLoc = page.locator('[data-testid="phone-action-result"], [data-testid="waiver-result"]').first();
+      await receiptLoc.waitFor();
+      const receipt = await checkOverflow("receipt");
+      assert.deepEqual(receipt.problems, [], `${cfg.shell}/${cfg.vibe} receipt overflow`);
+      // Verify normal words stay intact on single lines rather than splitting mid-word.
+      const normalWords = await page.evaluate(() => {
+        const el = document.querySelector('[data-testid="phone-action-result"] strong, [data-testid="waiver-result"] h3');
+        if (!el || !el.firstChild) return null;
+        const text = el.firstChild.textContent ?? "";
+        const check = (word) => {
+          const idx = text.indexOf(word);
+          if (idx < 0) return null;
+          const r = document.createRange();
+          r.setStart(el.firstChild, idx);
+          r.setEnd(el.firstChild, idx + word.length);
+          return r.getClientRects().length;
+        };
+        return { waiver: check("Waiver"), granted: check("granted"), wordBreak: getComputedStyle(el).wordBreak };
+      });
+      assert.equal(normalWords.waiver, 1, "word 'Waiver' must not break mid-word");
+      assert.equal(normalWords.granted, 1, "word 'granted' must not break mid-word");
+      assert.equal(normalWords.wordBreak, "normal");
+    } finally { await context.close(); }
+  });
+}
