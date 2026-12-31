@@ -818,6 +818,20 @@ export function withHeadlessGpuFlag(options) {
 }
 
 /**
+ * idea-4522: Playwright's default Chromium args include --enable-unsafe-swiftshader, so headless snap
+ * Chromium still spawns a separate --type=gpu-process even with --disable-gpu. Under parallel suite
+ * load, snap confinement can fail that child launch with error_code=1002 and kill the browser fatally.
+ * Running SwiftShader in-process avoids spawning the GPU child process while keeping WebGL and screenshots working.
+ */
+export function withSnapInProcessGpuFlag(options) {
+  const opts = options ?? {};
+  if (opts.headless === false || opts.ignoreDefaultArgs === true) return options;
+  const args = Array.isArray(opts.args) ? opts.args : [];
+  if (args.some((a) => /^--(?:in-process-gpu|enable-gpu)(?:=|$)/.test(String(a)))) return options;
+  return { ...opts, args: [...args, "--in-process-gpu"] };
+}
+
+/**
  * Wrap a loaded Playwright module so plain `chromium.launch()` / `launchPersistentContext()` / `launchServer()` and
  * `chromium.executablePath()` default to the resolved host/snap-safe `exe` instead of Playwright's cached binary under
  * `~/.cache/ms-playwright` (idea-3031). Explicit `executablePath` or `channel` options are always respected.
@@ -886,6 +900,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     try {
       let launchInput = withGpu;
       if (iso.isSnap) {
+        launchInput = withSnapInProcessGpuFlag(launchInput);
         const snapTmpFallback = iso.overrideTmpdir || iso.parentDir || (iso.isoDir ? path.dirname(iso.isoDir) : null);
         const forceTmpdir = Boolean(iso.overrideTmpdir);
         const isoHome = iso.home ?? os.homedir();

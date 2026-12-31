@@ -25,6 +25,7 @@ import {
   withBrowserSession,
   withDefaultBrowserExecutable,
   withHeadlessGpuFlag,
+  withSnapInProcessGpuFlag,
   withStepTimeout,
 } from "../scripts/ui-overlap/env.mjs";
 
@@ -487,6 +488,13 @@ test("idea-3395 / idea-2924: headless launches add --disable-gpu, openPage close
   assert.deepEqual(withHeadlessGpuFlag({ headless: false, args: ["--no-sandbox"] }).args, ["--no-sandbox"]);
   assert.deepEqual(withHeadlessGpuFlag({ headless: true, ignoreDefaultArgs: true, args: ["--no-sandbox"] }).args, ["--no-sandbox"]);
 
+  // 1b. idea-4522: withSnapInProcessGpuFlag adds --in-process-gpu for headless snap launches so Chromium skips spawning a gpu-process child.
+  assert.deepEqual(withSnapInProcessGpuFlag({ headless: true, args: ["--no-sandbox", "--disable-gpu"] }).args, ["--no-sandbox", "--disable-gpu", "--in-process-gpu"]);
+  assert.deepEqual(withSnapInProcessGpuFlag({ headless: true, args: ["--disable-gpu", "--in-process-gpu"] }).args, ["--disable-gpu", "--in-process-gpu"]);
+  assert.deepEqual(withSnapInProcessGpuFlag({ headless: true, args: ["--enable-gpu"] }).args, ["--enable-gpu"]);
+  assert.deepEqual(withSnapInProcessGpuFlag({ headless: false, args: ["--no-sandbox", "--disable-gpu"] }).args, ["--no-sandbox", "--disable-gpu"]);
+  assert.deepEqual(withSnapInProcessGpuFlag({ headless: true, ignoreDefaultArgs: true, args: ["--no-sandbox", "--disable-gpu"] }).args, ["--no-sandbox", "--disable-gpu"]);
+
   // 2. openPage closes the context if newPage times out instead of leaking it.
   let contextClosed = false;
   const fakeChromiumOpen = {
@@ -592,4 +600,20 @@ test("idea-3395 / idea-2924: headless launches add --disable-gpu, openPage close
   await closeBrowser(b4, { force: true });
   await assert.rejects(() => b4.newContext(), /has been closed/, "force closeBrowser() marks wrapper closed");
   assert.equal(seenOpts.length, launchesBefore + 2, "neither closeBrowser path triggers a relaunch");
+
+  // 4. idea-4522: withDefaultBrowserExecutable injects --in-process-gpu when createIsolation reports a snap browser.
+  const snapSeen = [];
+  const snapWrapped = withDefaultBrowserExecutable(
+    { chromium: { launch: async (opts) => { snapSeen.push(opts); return makeFakeBrowser(made.length); } } },
+    {
+      exe: "/snap/bin/chromium",
+      applyTmpdir: () => {},
+      isolateBrowser: true,
+      createIsolation: () => ({ isSnap: true, applyOptions: (o) => o, cleanup: () => {} }),
+    },
+  );
+  await snapWrapped.chromium.launch({ headless: true, args: ["--no-sandbox"] });
+  assert.deepEqual(snapSeen[0].args, ["--no-sandbox", "--disable-gpu", "--in-process-gpu"]);
+  await snapWrapped.chromium.launch({ headless: false, args: ["--no-sandbox"] });
+  assert.deepEqual(snapSeen[1].args, ["--no-sandbox"]);
 });
