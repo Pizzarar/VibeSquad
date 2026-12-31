@@ -33,5 +33,12 @@ export function isProtectedPath(path, { scratchRoot, secretsDir } = {}) {
   if (contains(state) && !allowedDefaultScratch) return true;
   const customHome = process.env.VIBESQUAD_HOME;
   if (customHome && resolve(customHome) !== state && contains(customHome)) return true;
-  return [join(homedir(), ".paseo"), join(homedir(), ".ssh"), resolveSecretsDir(), secretsDir].filter(Boolean).some(contains);
+  return [
+    join(state, "tls"),
+    customHome && join(customHome, "tls"),
+    join(homedir(), ".paseo"),
+    join(homedir(), ".ssh"),
+    resolveSecretsDir(),
+    secretsDir,
+  ].filter(Boolean).some(contains);
 }

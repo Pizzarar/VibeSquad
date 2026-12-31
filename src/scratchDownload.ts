@@ -62,7 +62,10 @@ export async function loadScratchRoot() {
   requestedRoot = true;
   try {
     const res = await fetch("/__vibesquad/fs/download-root", { method: "POST" });
-    if (!res.ok) return;
+    if (!res.ok) {
+      requestedRoot = false;
+      return;
+    }
     const data = await res.json();
     if (typeof data?.root !== "string" || !data.root.startsWith("/") || data.root === "/") return;
     root = data.root;

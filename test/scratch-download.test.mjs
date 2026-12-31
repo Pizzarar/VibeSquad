@@ -117,18 +117,37 @@ test("owner credentials grant access and origin checks follow the credential use
 });
 
 test("symlinked, missing-at-boot, and replaced roots fail closed", linux, async (t) => {
-  const { createScratchDownloadRoute, file, root, request } = await fixture(t);
+  const { createScratchDownloadRoute, file, root, request, SCRATCH_ROOT_PATH } = await fixture(t);
   const oldRoot = `${root}-old`;
   renameSync(root, oldRoot);
   const missing = createScratchDownloadRoute({ root });
   symlinkSync(oldRoot, root);
   const symlinked = createScratchDownloadRoute({ root });
   assert.equal((await request(file, { handler: symlinked })).status, 403);
+  for (const handler of [missing, symlinked]) {
+    const out = await request(file, { handler, url: SCRATCH_ROOT_PATH });
+    assert.equal(out.status, 200);
+    assert.deepEqual(JSON.parse(out.body), { root: null });
+  }
   rmSync(root);
   mkdirSync(join(root, "Project", "unit"), { recursive: true });
   writeFileSync(file, "replacement");
   assert.equal((await request(file)).status, 403);
   assert.equal((await request(file, { handler: missing })).status, 403);
+});
+
+test("rejects files in TLS directories aliased into scratch", linux, async (t) => {
+  const { home, state, project, request } = await fixture(t);
+  for (const [stateDir, key] of [[join(home, ".vibesquad"), "server.key"], [state, "ca.key"]]) {
+    const target = join(project, key + "-dir");
+    mkdirSync(target);
+    symlinkSync(target, join(stateDir, "tls"));
+    const path = join(target, key);
+    writeFileSync(path, "synthetic private key");
+    const out = await request(path);
+    assert.equal(out.status, 403, path);
+    assert.doesNotMatch(out.body.toString(), /synthetic private key/);
+  }
 });
 
 test("symlinks, hard links, FIFOs, traversal and directories are refused", linux, async (t) => {
@@ -200,6 +219,10 @@ test("size is capped and the response aborts on shrink but excludes bytes append
 });
 
 test("non-Linux refuses downloads", async (t) => {
-  const { createScratchDownloadRoute, root, file, request } = await fixture(t);
-  assert.equal((await request(file, { handler: createScratchDownloadRoute({ root, platform: "darwin" }) })).status, 403);
+  const { createScratchDownloadRoute, root, file, request, SCRATCH_ROOT_PATH } = await fixture(t);
+  const handler = createScratchDownloadRoute({ root, platform: "darwin" });
+  assert.equal((await request(file, { handler })).status, 403);
+  const out = await request(file, { handler, url: SCRATCH_ROOT_PATH });
+  assert.equal(out.status, 200);
+  assert.deepEqual(JSON.parse(out.body), { root: null });
 });

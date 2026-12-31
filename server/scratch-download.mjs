@@ -139,7 +139,7 @@ export function createScratchDownloadRoute({ root = resolveManagedScratchRoot(),
     // The POST owner gate checks cookie origin inside the credential lookup. Relay uses its authenticated device.
     useReadOnlyAuth(req);
     if (!ownerProof(req)) return json(res, 403, { error: "Owner access required" });
-    if (req.url === SCRATCH_ROOT_PATH) return json(res, 200, { root });
+    if (req.url === SCRATCH_ROOT_PATH) return json(res, 200, { root: binding ? root : null });
 
     let file;
     let opened;

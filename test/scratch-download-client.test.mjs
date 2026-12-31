@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bareScratchPattern, downloadScratchFile, scratchDeliveryPath, scratchDownloadFilename, SCRATCH_DOWNLOAD_REFUSAL } from "../src/scratchDownload.ts";
+import { bareScratchPattern, downloadScratchFile, loadScratchRoot, scratchDeliveryPath, scratchDownloadFilename, scratchRootSnapshot, subscribeScratchRoot, SCRATCH_DOWNLOAD_REFUSAL } from "../src/scratchDownload.ts";
 
 test("recognizes literal, linked and bare paths within the server's scratch root", () => {
   const root = "/home/test/.cache/scratch+[managed]";
@@ -39,4 +39,23 @@ test("a refused response or an incomplete payload never triggers a browser downl
     headers: { "content-disposition": 'attachment; filename="kit.zip"', "content-length": "100" },
   }));
   await assert.rejects(downloadScratchFile(path, signal), { message: "Download interrupted" });
+});
+
+test("scratch root can load after auth and transient HTTP failures", async (t) => {
+  const root = "/scratch";
+  const responses = [new Response(null, { status: 403 }), new Response(null, { status: 503 }), Response.json({ root })];
+  const fetch = t.mock.method(globalThis, "fetch", async () => responses.shift());
+  const listener = t.mock.fn();
+  t.after(subscribeScratchRoot(listener));
+
+  await loadScratchRoot();
+  await loadScratchRoot();
+  assert.equal(scratchRootSnapshot(), null);
+  assert.equal(listener.mock.callCount(), 0);
+
+  await Promise.all([loadScratchRoot(), loadScratchRoot()]);
+  await loadScratchRoot();
+  assert.equal(scratchRootSnapshot(), root);
+  assert.equal(listener.mock.callCount(), 1);
+  assert.equal(fetch.mock.callCount(), 3);
 });
