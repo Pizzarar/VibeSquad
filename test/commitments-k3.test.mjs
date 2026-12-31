@@ -699,7 +699,7 @@ test("H1 integration (lead-handoff): handoff reconciles commitments before laneC
       provider: "claude",
       model: "claude-opus-5-5",
       cwd: dir,
-      status: "running",
+      status: "errored",
       createdAt: "2026-12-21T01:00:00.000Z",
       labels: { team: "vibesquad", lane: "mod", role: "lead", ord: "1", profile: "Lead" },
     };

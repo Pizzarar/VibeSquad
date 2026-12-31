@@ -1,3 +1,4 @@
+import { failedCompactRetry } from "./helpers/compact-retry.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -353,8 +354,9 @@ test("Done-when #1: simulated lead stepping flag -> 250k -> 300k triggers flag, 
     assert.equal(r180.triggered, false);
     assert.equal(messages.length, 0);
 
-    // Step 2a: 250k while lead is running -> sends write-handoff prompt ONCE and waits for idle
+    // Step 2a: failed compaction at 250k while lead is running -> sends write-handoff prompt ONCE and waits for idle
     lead.status = "running";
+    Object.assign(lead.labels, failedCompactRetry);
     const r250RunningA = await coordinator.evaluateLead(lead, { usedTokens: 250_000 });
     assert.equal(r250RunningA.triggered, true);
     assert.equal(r250RunningA.stage, "prompt-250");
@@ -765,7 +767,7 @@ test("Plugin integration: successor turn_ended automatically confirms takeover a
       model: "claude-opus-5-5",
       cwd: env.dir,
       status: "idle",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
+      labels: { ...failedCompactRetry, team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
       lastUsage: { contextWindowUsedTokens: 255_000 },
     };
     store.set(oldLead.id, oldLead);
@@ -1891,7 +1893,7 @@ test("B7 L1/Low: pilot 250k handoff with no packet file hands off from chips, no
     const agents = new Map();
     const messages = [];
     const createdAgents = [];
-    const lead = { id: "lead-p", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
+    const lead = { id: "lead-p", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "errored", createdAt: "2026-11-01T00:00:00.000Z",
       labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
     agents.set(lead.id, lead);
     const priorChat = "An owner message for the original coordinator only.";
@@ -1968,7 +1970,7 @@ test("B7 r3: adopted pilot successor gets one plain send with zero inherited dec
     const agents = new Map();
     const messages = [];
     const createdAgents = [];
-    const lead = { id: "lead-r3", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
+    const lead = { id: "lead-r3", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "errored", createdAt: "2026-11-01T00:00:00.000Z",
       labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
     agents.set(lead.id, lead);
     const coordinator = createLeadHandoffCoordinator({
@@ -2031,7 +2033,7 @@ test("B7: a thrown adoption send waits for owner chat without replaying on hando
     const warn = t.mock.method(console, "warn", () => {});
     const lead = {
       id: "lead-adoption-failure", title: "★ VIBESQUAD ord1", provider: "claude",
-      model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
+      model: "claude-opus-5-5", cwd: env.dir, status: "errored", createdAt: "2026-11-01T00:00:00.000Z",
       labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
     };
     const agents = new Map([[lead.id, lead]]);
@@ -2120,7 +2122,7 @@ function compactFirstCoordinator(env, compactStep, now) {
   return { coordinator, agents, messages, created, addLead };
 }
 
-test("idea-3867 L1: the 250k prompt resumes when the post-compaction grace expires mid-turn", async (t) => {
+test("idea-3867 L1: Stage 3 resumes when the post-compaction grace expires mid-turn", async (t) => {
   const env = makeTempEnv();
   t.after(env.cleanup);
   const compactedAt = Date.now();
@@ -2136,13 +2138,15 @@ test("idea-3867 L1: the 250k prompt resumes when the post-compaction grace expir
 
   const early = await evaluate();
   assert.equal(early.stage, "compact-deferred");
+  assert.equal(early.postCompactWaiting, true);
+  assert.equal(early.recheckInMs, 120_000);
   assert.deepEqual(h.messages, []);
   now += 120_000;
-  assert.equal((await evaluate()).stage, "prompt-250");
-  assert.equal(h.messages.length, 1);
-  assert.equal(h.messages[0].text, WRITE_HANDOFF_PROMPT);
-  assert.equal(early.recheckInMs, 120_000);
-  assert.equal((await evaluate()).triggered, false);
+  // idea-3937 N1-amend: once grace expires, a healthy compactable lead stays in place at 250k (compact-pending, no 250k prompt).
+  const afterGrace = await evaluate();
+  assert.equal(afterGrace.stage, "compact-pending");
+  assert.equal(afterGrace.triggered, false);
+  assert.deepEqual(h.messages, []);
 });
 
 for (const [lane, makeEnv, stamp] of [
@@ -2564,6 +2568,13 @@ test("idea-3849: HTTP trigger=self gate refuses healthy lead and allows failed/s
       const r = await c.run({ callerId: c.lead.id });
       assert.equal(r.ok, true);
       assert.match(c.readLog(), /reason=compact-still-over/);
+    } finally { c.env.cleanup(); }
+  }
+
+  {
+    const c = mkCase({ "handoff-auto-250": "1" });
+    try {
+      await assert.rejects(() => c.run({ callerId: c.lead.id }), /VS compacts you in place/);
     } finally { c.env.cleanup(); }
   }
 

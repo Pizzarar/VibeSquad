@@ -1,3 +1,4 @@
+import { failedCompactRetry } from "./helpers/compact-retry.mjs";
 // idea-3048: non-owner senders (vs watch, restart-request, agent-to-agent vs send, burn-rate alerts)
 // always stamp a non-owner turnOwner (including on antigravity-cli and across server restarts) so
 // Timeline backstageRuns collapses them, while genuine owner turns keep turnOwner: "owner" (idea-2837).
@@ -594,10 +595,7 @@ test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, c
     assert.notEqual(compactRes.outcome, "skipped", `compact-step skipped unexpectedly: ${compactRes.reason}`);
 
     // 5. server/token-watch.mjs (Buddy 150k compaction sends /compact with serverPing: true; no 80k warning after r5 H3)
-    // Pass a short-timeout compactor: idea-3849 removed the lead compaction life cap (Infinity), and
-    // step 4 stamps vs.compacted-at on leadId (0 tokens), which token-watch's roster replay re-arms in
-    // memory. Without a short timeoutMs, step 6's evaluateLead would wait COMPACT_TIMEOUT_MS (240s) for
-    // a compacted boundary fakeAdapter never emits before falling through to lead-handoff.
+    // The fake adapter never emits a compacted boundary. Keep its timeout short.
     const tw = startTokenWatcher({
       runner: backend,
       rootDir: root,
@@ -621,7 +619,7 @@ test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, c
         provider: "claude",
         status: "idle",
         cwd,
-        labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", "vs.compact-count": "2" },
+        labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", ...failedCompactRetry },
         lastUsage: { contextWindowUsedTokens: 260_000, contextWindowTokens: 200_000 },
       });
     } finally {
