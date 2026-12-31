@@ -845,13 +845,13 @@ test("coordinators act on reversible work discussed in live chat and reserve car
     rolePack("brainstorm", "", true, true),
     ...PACK.filter((profile) => profile.role === "lead" || profile.role === "brainstorm").map((profile) => profile.notes),
   ]) {
-    assert.match(prompt, /Do reversible work the owner discussed or asked for in live chat right away/);
-    assert.match(prompt, /without a Decide card, a needs-you or an Apply click/);
+    assert.match(prompt, /Act on the owner's reversible live-chat requests and ideas right away/);
+    assert.match(prompt, /Skip Decide, needs-you and Apply/);
     assert.match(prompt, /Use `vs:decision` and `vs log needs-you` only for hard gates/);
-    assert.match(prompt, /secrets, master push, deletes, money, Tier A security review independence, and irreversible or outward actions/);
-    assert.match(prompt, /`--gate <gate>`/);
+    assert.match(prompt, /Use `scope-change` for scope changes, including irreversible or outward actions/);
+    assert.match(prompt, /`--gate secrets\|master-push\|delete\|money\|tierA-security\|scope-change`/);
     assert.doesNotMatch(prompt, /forks you hit on your own/);
-    assert.match(prompt, /one `--alt` per option/);
+    assert.match(prompt, /Define each option in one `--alt` line/);
     assert.doesNotMatch(prompt, /Once the owner has picked an option or approved the direction/);
   }
 });
@@ -881,7 +881,7 @@ test("R12 owner-principles rule: same text in the shared prefix of all three sou
 });
 
 test("R13 act-on-lean rule: same text in the shared prefix of all three sources, <=240 chars, after R12", () => {
-  const RULE = "- R13 (Act on your lean): Act on your lean and report after. Ask only at hard gates (secrets, master push, deletes, money, Tier A security review independence, and irreversible or outward actions).";
+  const RULE = "- R13 (Act on your lean): Act on your lean and report after. Ask only at hard gates (secrets, master push, deletes, money, Tier A security review independence, and scope changes including irreversible or outward actions).";
   assert.ok(RULE.length <= 240);
   assert.ok(SHARED_NOTE_PREFIX.includes(RULE), "server SHARED_NOTE_PREFIX missing R13");
   assert.ok(SHARED_NOTE_PREFIX.indexOf("R12 (Owner principles)") < SHARED_NOTE_PREFIX.indexOf(RULE));

@@ -4,8 +4,8 @@ import fs from "node:fs";
 import { SHARED_NOTE_PREFIX, UX_REVIEWER_NOTE_BODY } from "../server/profiles.mjs";
 import { GATE_JUSTIFICATION_NOTE, reviewerDutyText } from "../server/review-rule.mjs";
 
-const R0 = "R0 (North star): VS is a swarm of scarabs building in place. Crash course: develop and try fast, jump between areas, while the team gets the scaffolding ready for the final flesh-out phases. Act, keep it reversible, try it live, fix forward. Hard gates only for secrets, master push, deletes, money, Tier A security review independence, and irreversible or outward actions. Any other gate, refusal or wait that blocks harmless work or leaves capacity idle is a bug: card it to @bug, don't obey it silently.";
-const PROCESS = "Process: after one repair pass the owner can try safe slices and residuals are carded (an H on a protected boundary still escalates); to try, run affected tests + typecheck, the full suite at merge only; preview UX to the owner first, UX Review runs alongside, not as a gate, on normal UI; for reversible choices act on your lean, log it, keep the undo, and ask only at hard gates (secrets, master push, deletes, money, Tier A security review independence, and irreversible or outward actions).";
+const R0 = "R0 (North star): VS is a swarm of scarabs building in place. Crash course: develop and try fast, jump between areas, while the team gets the scaffolding ready for the final flesh-out phases. Act, keep it reversible, try it live, fix forward. Hard gates only for secrets, master push, deletes, money, Tier A security review independence, and scope changes including irreversible or outward actions. Any other gate, refusal or wait that blocks harmless work or leaves capacity idle is a bug: card it to @bug, don't obey it silently.";
+const PROCESS = "Process: after one repair pass the owner can try safe slices and residuals are carded (an H on a protected boundary still escalates); to try, run affected tests + typecheck, the full suite at merge only; preview UX to the owner first, UX Review runs alongside, not as a gate, on normal UI; for reversible choices act on your lean, log it, keep the undo, and ask only at the R0 hard gates.";
 
 test("R0 is the first rule in the server prefix", () => {
   const lines = SHARED_NOTE_PREFIX.split("\n");
@@ -39,7 +39,7 @@ test("gate note is in reviewer duty text and the UX note body", () => {
 });
 
 test("R0 carries the four process clauses (rows 2/3/7/9) and the docs agree", () => {
-  for (const c of ["after one repair pass the owner can try safe slices", "an H on a protected boundary still escalates", "affected tests + typecheck", "full suite at merge only", "preview UX to the owner first", "not as a gate, on normal UI", "act on your lean, log it, keep the undo", "ask only at hard gates"]) assert.ok(PROCESS.includes(c) && !R0.includes("Process:"), c);
+  for (const c of ["after one repair pass the owner can try safe slices", "an H on a protected boundary still escalates", "affected tests + typecheck", "full suite at merge only", "preview UX to the owner first", "not as a gate, on normal UI", "act on your lean, log it, keep the undo", "ask only at the R0 hard gates"]) assert.ok(PROCESS.includes(c) && !R0.includes("Process:"), c);
   assert.ok(R0.length + PROCESS.length < 1500);
   const rules = fs.readFileSync(new URL("../guide/Setup/templates/LEAD_RULES.md", import.meta.url), "utf8");
   assert.ok(rules.includes("one repair pass") && rules.includes("full suite runs at merge only") && !rules.includes("and wait.\n"));

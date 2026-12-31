@@ -35,7 +35,7 @@ test("(a) packs carry the new rules", () => {
   assert.ok(LEAD_FALLBACK_PACK.includes("## In flight"));
   assert.ok(LEAD_FALLBACK_PACK.includes("PASS"));
   for (const pack of [BRAINSTORM_PACK, LEAD_FALLBACK_PACK]) {
-    assert.match(pack, /For an eligible owner decision with a named proposal, you can offer one-tap Apply.*```vs:promise.*proposal: prop-83bab5ab.*optional `lane:`/);
+    assert.match(pack, /For a hard-gate owner decision with a named proposal, you can offer one-tap Apply.*```vs:promise.*proposal: prop-83bab5ab.*optional `lane:`/);
   }
   const overlord = rolePack("lead", "", false, true);
   assert.match(overlord, /For a hard-gate owner decision with a recommended action,.*```vs:decision/);
