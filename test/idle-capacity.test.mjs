@@ -264,6 +264,46 @@ test("an explicit open spec block counts as work for idle capacity", async () =>
   assert.match(capacityMessages(s)[0].text, /art: spec block A2/);
 });
 
+test("idea-4525: SPEC narrative rule bullets do not count as open spec blocks, while block-shaped lines do", async () => {
+  const s = capacitySetup();
+  s.cards([card("idea-12", "bug", "Fix picker")]);
+  s.write("docs/lanes/art/SPEC.md", [
+    "# Economy Balance",
+    "",
+    "## Rules",
+    "- S10 runs on the forge (Linux) ONLY via `tools/run_godot.sh s10 --seed N ...` (queues through the vs slot pool; ... never cancel/retry a queued run; ...)",
+  ].join("\n"), true);
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.equal(capacityMessages(s).length, 1);
+  assert.match(capacityMessages(s)[0].text, /art: Available for a Squad item/);
+  assert.doesNotMatch(capacityMessages(s)[0].text, /spec block S10/);
+
+  s.write("docs/lanes/art/SPEC.md", [
+    "# Economy Balance",
+    "",
+    "## Rules",
+    "- S10 runs on the forge (Linux) ONLY via `tools/run_godot.sh s10 --seed N ...` (queues through the vs slot pool; ... never cancel/retry a queued run; ...)",
+    "- S11: todo calibrate curves",
+  ].join("\n"), true);
+  await s.tick(30);
+  assert.equal(capacityMessages(s).length, 2);
+  assert.match(capacityMessages(s)[1].text, /art: spec block S11/);
+});
+
+test("idea-4525: a spec block matched by blocked TASKS units is suppressed", async () => {
+  const s = capacitySetup();
+  s.cards([card("idea-12", "bug", "Fix picker")]);
+  s.write("docs/lanes/art/SPEC.md", "# Economy Balance\n\n- S10: todo run suite\n", true);
+  s.tasks([
+    { id: "ECO-T5-S10-SPEC", status: "blocked" },
+    { id: "ECO-T5-S10-RUNS", status: "blocked" },
+  ], "art");
+  await s.tick();
+  await s.tick(IDLE_KICK_MIN);
+  assert.deepEqual(capacityMessages(s), []);
+});
+
 for (const [reason, hold] of [
   ["triage-parked card", (s) => s.cards([
     card("idea-12", "bug", "Fix picker"),

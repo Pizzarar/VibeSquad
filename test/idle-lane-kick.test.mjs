@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { routesOfFamily } from "../server/provider-registry.mjs";
 import { quotaWindowCaps } from "../server/provider-failover.mjs";
-import { createIdleLaneKick, openPlanBlocks, runningLaneWorkers, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
+import { createIdleLaneKick, openPlanBlocks, openSpecBlocks, runningLaneWorkers, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
 import { readSchedulerState } from "../server/studio-scheduler.mjs";
 
 const TEAMS = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug" }, { id: "art" }] }];
@@ -762,4 +762,90 @@ test("runningLaneWorkers (idea-2871): a whitespace-only team or lane label count
   assert.equal(runningLaneWorkers([mk({ team: "   ", lane: "solid" })], target, blankTeam, "solid").length, 0);
   assert.equal(runningLaneWorkers([mk({ team: "t", lane: "   " })], target, "t", safeSegment("   ")).length, 0);
   assert.equal(runningLaneWorkers([mk({ team: "t", lane: "solid" })], target, "t", "solid").length, 1);
+});
+
+test("openSpecBlocks (idea-4525): ignores narrative rule bullets and accepts block-shaped lines and block headings", () => {
+  const s10Rule = "- S10 runs on the forge (Linux) ONLY via `tools/run_godot.sh s10 --seed N ...` (queues through the vs slot pool; ... never cancel/retry a queued run; ...)";
+  const md = [
+    "# Economy Balance",
+    "",
+    "## Rules",
+    s10Rule,
+    "- S10: runs on the forge ONLY via `tools/run_godot.sh` (queues through pool; never retry a queued run)",
+    "- S11: todo calibrate",
+    "- **S12**: pending review",
+    "- **S13** open slice",
+    "- S14 — running",
+    "- S15 - in progress",
+    "- S16 | queued",
+    "- S17-RUNS: todo not a separator",
+    "",
+    "## In flight",
+    "- B1 running narrative description ok",
+    "",
+    "## Plan blocks",
+    "- P2 some notes then pending",
+    "",
+    "## Accepted residuals",
+    "- R12 rule note saying queued later in the line",
+  ].join("\n");
+  assert.deepEqual(openSpecBlocks(md), [
+    "spec block S11",
+    "spec block S12",
+    "spec block S13",
+    "spec block S14",
+    "spec block S15",
+    "spec block S16",
+    "spec block B1",
+    "spec block P2",
+  ]);
+  // Brainstorm-brief openPlanBlocks behavior stays unchanged on the same rule line.
+  assert.deepEqual(openPlanBlocks(s10Rule), ["plan block S10"]);
+});
+
+test("openSpecBlocks (idea-4525): suppresses blocks matched by closed TASKS units when no open unit matches", () => {
+  const md = [
+    "- S10: todo spec",
+    "- S1: todo check whole token",
+    "- S11: todo done unit",
+    "- S12: todo superseded unit",
+    "- S13: todo dropped unit",
+    "- S14: todo mixed open and blocked",
+    "- S15: todo partial id only",
+  ].join("\n");
+  const units = [
+    { id: "ECO-T5-S10-SPEC", status: "blocked" },
+    { id: "ECO-T5-S10-RUNS", status: "blocked" },
+    { id: "eco_s11_impl", status: "done" },
+    { id: "ECO-S12", status: "superseded" },
+    { id: "ECO-S13-OLD", status: "dropped" },
+    { id: "ECO-S14-A", status: "blocked" },
+    { id: "ECO-S14-B", status: "todo" },
+    { id: "ECO-S150-SPEC", status: "blocked" },
+  ];
+  assert.deepEqual(openSpecBlocks(md, undefined, units), [
+    "spec block S1",
+    "spec block S14",
+    "spec block S15",
+  ]);
+});
+
+test("laneOpenWork (idea-4525): includeSpec drops S10 rule line and suppresses blocked TASKS matches", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-spec-"));
+  dirs.push(home);
+  fs.mkdirSync(path.join(home, "docs", "lanes", "eco"), { recursive: true });
+  fs.writeFileSync(path.join(home, "docs", "lanes", "eco", "SPEC.md"), [
+    "# ECO",
+    "- S10 runs on the forge (Linux) ONLY via `tools/run_godot.sh s10 --seed N ...` (queues through the vs slot pool; ... never cancel/retry a queued run; ...)",
+    "- S11: todo open block",
+    "- S12: todo closed by tasks",
+  ].join("\n"));
+  fs.writeFileSync(path.join(home, "docs", "lanes", "eco", "TASKS.json"), JSON.stringify({
+    units: [{ id: "ECO-T5-S12-SPEC", status: "blocked" }],
+  }));
+  const items = await laneOpenWork({
+    teamId: "vs", laneId: "eco", rootDir: home, baseHome: home,
+    includeSpec: true, inbox: async () => [],
+  });
+  assert.deepEqual(items, ["spec block S11"]);
 });
