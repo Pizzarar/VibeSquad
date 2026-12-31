@@ -261,3 +261,26 @@ test("M3(c): plainReplyError does not collapse a non-quota error when a fallback
     "usage limit reached",
   );
 });
+
+test("idea-4515 L1: plainReplyError strips parenthesized seat labels from Finalizer notices", () => {
+  assert.equal(
+    plainReplyError("socket closed. Finalizer (Seat 2) hit its usage limit."),
+    "socket closed",
+  );
+  assert.equal(
+    plainReplyError("socket closed. Finalizer (Seat 2) timed out. Seat 2 hit its usage limit."),
+    "socket closed",
+  );
+  assert.equal(
+    plainReplyError("socket closed\nFinalizer (Seat 1) failed to answer. Quota reached."),
+    "socket closed",
+  );
+  assert.equal(
+    plainReplyError("socket closed. Finalizer (Seat 2) answered without a Slate."),
+    "socket closed",
+  );
+  assert.equal(
+    plainReplyError("Finalizer (Seat 2) hit its usage limit."),
+    "usage limit reached",
+  );
+});

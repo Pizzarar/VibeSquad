@@ -698,6 +698,7 @@ export const CONFERENCE_ROOMS_FILE = "conference-rooms.json";
 export const CONFERENCE_SEAT_TIMEOUT_MS = 10 * 60_000;
 export const CONFERENCE_FINALIZER_TIMEOUT_MS = 20 * 60_000;
 export const CONFERENCE_SEAT_GRACE_MS = 2 * 60_000;
+const IN_FLIGHT_FINALIZER_NOTICE_RE = /(?:Asking .+ to finalize(?: again)?|Started one retry of this seat|Retrying the finalizer once)\.$/i;
 
 /**
  * idea-3830: active running conference rounds from `<vsHome>/conference-rooms.json`.
@@ -735,8 +736,10 @@ export function liveConferenceRounds(vsHome, { now = Date.now(), alive = pidAliv
       : -1;
     const hasFinalizerReply = finIdx >= 0 && replies.some((r) => r && r.seatIndex === finIdx);
     // Active finalizer recovery or manual retry keeps the 20m budget even when a contributing reply is preserved.
+    const inFlightFinalizationNotice = typeof round.finalizationNotice === "string"
+      && IN_FLIGHT_FINALIZER_NOTICE_RE.test(round.finalizationNotice.trim());
     const recovering = round.finalizerRetry === true
-      || Boolean(round.finalizationNotice)
+      || inFlightFinalizationNotice
       || (lineup.length > 0 && replies.length >= lineup.length);
     const isFinalizer = recovering || lineup.length === 0 || (!hasFinalizerReply && (replies.length >= finIdx || replies.length >= lineup.length - 1));
     const seatLimitMs = isFinalizer ? CONFERENCE_FINALIZER_TIMEOUT_MS : CONFERENCE_SEAT_TIMEOUT_MS;
