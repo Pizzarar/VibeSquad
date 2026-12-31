@@ -151,14 +151,14 @@ export function formatCreditAlertMessage({ provider, balance, currency = "USD", 
   return `${providerDisplayName(provider)} credit ${formatBalance(balance, currency)} < ${formatMoney(thresholdUsd, currency)} threshold: top up`;
 }
 
-/** Build structured needs-you fields (summary/decides/do/alt/kind) so Decision Desk renders this as a yes/no decision. */
+/** Build structured needs-you fields (summary/decides/do/alt/kind/gate) so Decision Desk renders this as a yes/no money-gate decision. */
 export function formatCreditAlertFields({ provider, balance, currency = "USD", thresholdUsd = DEFAULT_CREDIT_THRESHOLD_USD }) {
   const name = providerDisplayName(provider);
   const text = formatCreditAlertMessage({ provider, balance, currency, thresholdUsd });
   const decides = `Whether to top up ${name} prepaid credit now or keep it paused/capped`;
   const lean = `Top up ${name} above ${formatMoney(thresholdUsd, currency)}`;
   const alt = [`Cap ${name} until ready to top up`];
-  return { text, summary: text, decides, do: lean, alt, kind: "yesno" };
+  return { text, summary: text, decides, do: lean, alt, kind: "yesno", gate: "money" };
 }
 
 function statePath(home) {
@@ -205,7 +205,7 @@ export async function evaluateCreditAlerts({
   readCaps,
   thresholdUsd = DEFAULT_CREDIT_THRESHOLD_USD,
   now = Date.now,
-  log = async ({ text, summary, decides, do: leanDo, alt, kind }) =>
+  log = async ({ text, summary, decides, do: leanDo, alt, kind, gate = "money" }) =>
     (await import("./brainstorm.mjs")).appendVsLogEntry({
       teamId: CREDIT_GUARD_TEAM,
       laneId: CREDIT_GUARD_LANE,
@@ -217,6 +217,7 @@ export async function evaluateCreditAlerts({
       do: leanDo,
       alt,
       kind,
+      gate,
     }),
 } = {}) {
   const threshold = Number.isFinite(Number(thresholdUsd)) && Number(thresholdUsd) >= 0 ? Number(thresholdUsd) : DEFAULT_CREDIT_THRESHOLD_USD;
