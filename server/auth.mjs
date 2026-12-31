@@ -3395,12 +3395,12 @@ export function ownOrigin(req) {
 }
 
 /**
- * Why a state-changing request must NOT be authenticated by its vs_device cookie, or null when it may be. Safe methods
- * (GET/HEAD) always pass: reads are not CSRF targets and the SSE/WebSocket upgrades are GETs. See the table above.
+ * Same-origin proof for a vs_device cookie request regardless of HTTP method. See the decision table above:
+ *   Origin present -> must equal this listener's own origin (scheme://Host); "null" or any other value is refused.
+ *   Origin absent  -> Sec-Fetch-Site absent, "none" or "same-origin" passes; "cross-site" / "same-site" / other is refused.
  */
-export function cookieWriteRefusal(req) {
-  if (SAFE_METHODS.has(String(req.method ?? "GET").toUpperCase())) return null;
-  const h = req.headers ?? {};
+export function cookieOriginRefusal(req) {
+  const h = req?.headers ?? {};
   const origin = singleHeader(h, "origin");
   if (origin !== undefined) {
     const own = ownOrigin(req);
@@ -3410,6 +3410,28 @@ export function cookieWriteRefusal(req) {
   const site = singleHeader(h, "sec-fetch-site");
   if (site === undefined || site === "none" || site === "same-origin") return null;
   return `Sec-Fetch-Site ${site} without an Origin`;
+}
+
+/**
+ * Why a state-changing request must NOT be authenticated by its vs_device cookie, or null when it may be. Safe methods
+ * (GET/HEAD) always pass: reads are not CSRF targets and the SSE/WebSocket upgrades are GETs. See the table above.
+ */
+export function cookieWriteRefusal(req) {
+  if (SAFE_METHODS.has(String(req.method ?? "GET").toUpperCase())) return null;
+  return cookieOriginRefusal(req);
+}
+
+/**
+ * Same-origin proof for an opt-in sensitive owner read authenticated by the vs_device cookie (idea-4533).
+ * Preserves E5 relay channel auth, header-token auth (x-vs-device-token / Bearer), proven local owners (loopback +
+ * local token / vs_local, already checked by isLocalBrowserSafe), and expected no-Origin clients per cookieOriginRefusal.
+ */
+export function cookieReadOriginRefusal(req) {
+  if (!req || isRelayRequest(req)) return null;
+  const { token, fromHeader } = extractDeviceToken(req);
+  if (!token || fromHeader) return null;
+  if (req.socket && isLocalOwner(req)) return null;
+  return cookieOriginRefusal(req);
 }
 
 /**

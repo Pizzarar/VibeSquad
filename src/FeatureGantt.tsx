@@ -29,6 +29,9 @@ import {
   barPieces, FINISHED_FOLD_KEY, foldedLabel, leadPiece, MORE_FOLD_KEY, pieceUnit, piecesDomId, plural, readFold, rowsThatFit, shownPieces, splitGroups, writeFold,
 } from "./featureGanttOrder";
 import { noteOpenedFrom } from "./featurePageBack.ts";
+import { SuiteProgressRow } from "./SuiteProgress.tsx";
+import { matchSuiteProgressForSelection, projectRowsForSuiteProgress, useSuiteProgress, type SuiteProjectionPiece } from "./suiteProgressStore.ts";
+import type { PaseoAgent } from "./agentTypes.ts";
 import "./featureGantt.css";
 
 type RowCategory = "moving" | "frozen" | "waiting" | "planned" | "finished";
@@ -281,11 +284,13 @@ export type FeatureGanttProps = {
   onRetry?: () => void;
   /** Optional Map | Donut | Timeline switch shown when the project has promises. */
   promiseSwitch?: ReactNode;
+  /** True when the viewer is the owner and may poll the owner-only suite-progress feed. */
+  suiteEnabled?: boolean;
 };
 
 export function FeatureGantt({
   timing, groupsExtra, projectName, projectId, live, loading = false, now, asOfMs, selectedKey, onSelect,
-  onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry, promiseSwitch,
+  onAskOverlord, onOpenDecide, onOpenTry, onOpenFeature, problems, askNote, onRetry, promiseSwitch, suiteEnabled = false,
 }: FeatureGanttProps) {
   const calm = useCalmTimeline();
   const [filter, setFilter] = useState<CalmFilter | null>(null);
@@ -321,9 +326,101 @@ export function FeatureGantt({
   }, [inboxCards, projectId]);
 
   const known = live && timing.timeline.known;
-  const grouped = useMemo(() => groupFeatures(timing, groupsExtra), [timing, groupsExtra]);
+  const baseGrouped = useMemo(() => groupFeatures(timing, groupsExtra), [timing, groupsExtra]);
+  const basePiecesByRow = useMemo(() => {
+    const out = new Map<string, SuiteProjectionPiece[]>();
+    for (const group of [...baseGrouped.groups, ...baseGrouped.live]) {
+      for (const piece of group.pieces) {
+        if (!piece.rowKey) continue;
+        const entry: SuiteProjectionPiece = {
+          key: piece.key,
+          rowKey: piece.rowKey,
+          state: piece.state,
+          agentIds: piece.agentIds,
+          unit: pieceUnit(piece),
+          hold: piece.hold,
+          hasActionableItems: piece.actionableItems.length > 0,
+        };
+        const list = out.get(piece.rowKey);
+        if (list) list.push(entry);
+        else out.set(piece.rowKey, [entry]);
+      }
+    }
+    return out;
+  }, [baseGrouped]);
+
+  const suiteFeed = useSuiteProgress({ enabled: suiteEnabled && !!projectId, projectId });
+  const suiteEvalNow = Math.max(now, suiteFeed.observedAt ?? 0);
+  const activeFeatureRows = useMemo(
+    () => [...timing.timeline.shown, ...timing.timeline.quiet],
+    [timing.timeline.shown, timing.timeline.quiet],
+  );
+  const featureRowByKey = useMemo(() => {
+    const out = new Map<string, FeatureRow>();
+    for (const r of activeFeatureRows) out.set(r.key, r);
+    return out;
+  }, [activeFeatureRows]);
+  const suiteRoster = useMemo(() => {
+    const byId = new Map<string, PaseoAgent>();
+    for (const v of groupsExtra?.views ?? []) {
+      for (const m of v.members ?? []) {
+        if (m?.agent?.id) byId.set(m.agent.id, m.agent);
+      }
+      for (const l of v.lanes ?? []) {
+        for (const m of l.members ?? []) {
+          if (m?.agent?.id) byId.set(m.agent.id, m.agent);
+        }
+      }
+    }
+    return { byId, list: [...byId.values()] };
+  }, [groupsExtra?.views]);
+
+  const suiteProjection = useMemo(
+    () => projectRowsForSuiteProgress({
+      timingRows: timing.rows,
+      featureRows: activeFeatureRows,
+      piecesByRow: basePiecesByRow,
+      suiteItems: suiteFeed.items,
+      projectId,
+      work: groupsExtra?.status?.work ?? [],
+      agents: suiteRoster.list,
+      agentsById: suiteRoster.byId,
+      now: suiteEvalNow,
+      feedLive: live && suiteFeed.live,
+    }),
+    [timing.rows, activeFeatureRows, basePiecesByRow, suiteFeed.items, projectId, groupsExtra?.status?.work, suiteRoster, suiteEvalNow, live, suiteFeed.live],
+  );
+
+  const effectiveTiming = useMemo(() => {
+    if (!suiteProjection.changed) return timing;
+    const clearQuietReason = (r: FeatureRow): FeatureRow => (
+      suiteProjection.clearedFrozenRowKeys.has(r.key) && r.reason && !r.reasonCode && /^Stalled:\s*no update/i.test(r.reason)
+        ? { ...r, reason: null }
+        : r
+    );
+    const hasQuietReason = activeFeatureRows.some(
+      r => suiteProjection.clearedFrozenRowKeys.has(r.key) && r.reason && !r.reasonCode && /^Stalled:\s*no update/i.test(r.reason),
+    );
+    return {
+      ...timing,
+      rows: suiteProjection.rows,
+      ...(hasQuietReason ? {
+        timeline: {
+          ...timing.timeline,
+          shown: timing.timeline.shown.map(clearQuietReason),
+          quiet: timing.timeline.quiet.map(clearQuietReason),
+        },
+      } : {}),
+    };
+  }, [timing, suiteProjection, activeFeatureRows]);
+
+  const grouped = useMemo(
+    () => (suiteProjection.changed ? groupFeatures(effectiveTiming, groupsExtra) : baseGrouped),
+    [suiteProjection.changed, effectiveTiming, groupsExtra, baseGrouped],
+  );
+
   const { groups, live: liveGroups, counts } = grouped;
-  const infoByKey = useMemo(() => rowInfo(timing), [timing]);
+  const infoByKey = useMemo(() => rowInfo(effectiveTiming), [effectiveTiming]);
   const waitingSinceMap = useMemo(() => waitingSinceByRow(infoByKey, groupsExtra), [infoByKey, groupsExtra]);
   const rowOf = (key: string | null) => (key ? infoByKey.get(key) : undefined);
   const calmModel = useMemo(
@@ -351,6 +448,22 @@ export function FeatureGantt({
   const onRow = (selectedKey && piecesByRow.get(selectedKey)) || [];
   const picked = (pieceKey ? onRow.find(x => x.piece.key === pieceKey) : onRow.length === 1 ? onRow[0] : undefined) ?? null;
   const pickedPiece = picked?.piece ?? null;
+  const pickedRow = pickedPiece?.rowKey ? featureRowByKey.get(pickedPiece.rowKey) ?? null : null;
+  const pickedSuiteMatch = useMemo(() => {
+    if (!pickedPiece || !pickedRow || !projectId || suiteFeed.items.length === 0) return null;
+    const rowWorkIds = pickedRow.workIds ?? (pickedRow.key.startsWith("work:") ? [pickedRow.key.slice(5)] : []);
+    return matchSuiteProgressForSelection({
+      items: suiteFeed.items,
+      projectId,
+      rowKey: pickedRow.key,
+      rowWorkIds,
+      rowAgentIds: pickedPiece.agentIds,
+      pieceUnit: pieceUnit(pickedPiece),
+      multiPiece: onRow.length > 1,
+      work: groupsExtra?.status?.work ?? [],
+      agents: suiteRoster.list,
+    });
+  }, [pickedPiece, pickedRow, projectId, suiteFeed.items, onRow.length, groupsExtra?.status?.work, suiteRoster.list]);
   const selected: FeatureGroup | null = picked?.group ?? allGroups.find(g => g.key === openKey) ?? null;
   const selectedLive = !!selected && (calm ? calmModel.live.some(g => g.key === selected.key) : liveGroups.includes(selected));
   useEffect(() => { setAllPieces(false); setShowFinishedPieces(false); }, [selected?.key]);
@@ -975,11 +1088,18 @@ export function FeatureGantt({
             {!selected ? <p className="fg-quiet-line">Pick a feature to see its details.</p> : (
               <>
                 {panelNote && <p className="fg-note" title={panelNote}>{panelNote}</p>}
+                {pickedSuiteMatch && (
+                  <SuiteProgressRow
+                    item={pickedSuiteMatch.item}
+                    lastKnown={!suiteFeed.live}
+                    compact
+                  />
+                )}
                 <dl className="fg-dl">
                   {guess && <><dt>Time guess</dt><dd>{guess.charAt(0).toUpperCase() + guess.slice(1)}</dd></>}
                   {waitsFor && <><dt>Waits for</dt><dd title={waitsFor}>{waitsFor}</dd></>}
                   {holdsUp && <><dt>Holds up</dt><dd title={holdsUp}>{holdsUp}</dd></>}
-                  {showLastActivity && <><dt>Last activity</dt><dd>{formatAgoShort(lastSign, now)}</dd></>}
+                  {showLastActivity && <><dt>{pickedSuiteMatch ? "Last agent activity" : "Last activity"}</dt><dd>{formatAgoShort(lastSign, now)}</dd></>}
                 </dl>
                 <div className="fg-sel-actions" ref={selActionsRef}>
                   {speaker && speakerRow && renderPrimaryAction(speaker, speakerRow)}

@@ -790,6 +790,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
                 <MockChatContext.Provider value={mockChat}><AgentDrawer key={handoffMountKey(overlord)} agent={overlord} onClose={() => setChatClosed(true)}
                   chatOnly pinDecisions compactOverlordChat decisionsInRail={skinOn || !hubFallback} compactTarget={isOverlord ? undefined : target.label}
+                  compactProjectId={chatProjectId ?? undefined}
                   onSuccessor={onSuccessor ? (profileName, draft) => {
                     // A picked provider switches in place; without one, the Classic dialog asks which.
                     const lead = chatView?.members.find(m => m.agent.id === overlord.id);

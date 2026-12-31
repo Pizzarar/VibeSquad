@@ -80,6 +80,8 @@ import {
 import { readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
 import { usePhoneBackLayer } from "./phoneBack";
 import { cleanTitle } from "./ui";
+import { SuiteProgressList } from "./SuiteProgress";
+import { selectProjectSuiteProgress, useSuiteProgress } from "./suiteProgressStore";
 import "./oneChat.css";
 
 const LiveCommitmentsContext = createContext<readonly OneChatCommitment[]>([]);
@@ -3152,6 +3154,8 @@ type TimelineProps = {
   phoneChat?: boolean;
   /** Speaker label shown on assistant replies in compact/mock mode (defaults to "Overlord"). */
   assistantSpeaker?: string;
+  /** Canonical project id used to scope live suite-progress rows in compact Agent Traffic. */
+  trafficProjectId?: string;
   entries: Entry[];
   error: string | null;
   onParkText?: (text: string) => void;
@@ -3205,6 +3209,7 @@ export function Timeline({
   compactOverlordChat = false,
   phoneChat = false,
   assistantSpeaker,
+  trafficProjectId,
 }: TimelineProps) {
   const scopeKey = conversationKey || agentId;
   const cleanedAgentTitle = agentTitle?.trim() ? cleanTitle(agentTitle) : "";
@@ -3399,6 +3404,15 @@ export function Timeline({
   const readOnly = useLocalReadOnly();
   const canDecide = role === "owner" && !readOnly;
   const isReadOnlyViewer = (role === "owner" && readOnly) || role === "read-only";
+  const suiteFeed = useSuiteProgress({
+    enabled: compactOverlordChat && role === "owner" && !!trafficProjectId,
+    projectId: trafficProjectId,
+  });
+  const trafficSuiteItems = useMemo(
+    () => (compactOverlordChat && trafficProjectId ? selectProjectSuiteProgress(suiteFeed.items, trafficProjectId) : []),
+    [compactOverlordChat, trafficProjectId, suiteFeed.items],
+  );
+  const hasTraffic = agentTraffic.length > 0 || trafficSuiteItems.length > 0;
   const [retainedWaiversState, setRetainedWaiversState] = useState<{
     scope: string;
     map: ReadonlyMap<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>;
@@ -3831,13 +3845,18 @@ export function Timeline({
     ? { teamId: pin.squad.id, laneId: pin.lane.id } : undefined;
 
   const trafficButton = (
-    <button type="button" aria-expanded={agentTrafficOpen} onClick={() => {
-      pinned.current = false;
-      setIsPinned(false);
-      setAgentTrafficOpen(open => !open);
-      // The button sits away from the rows it opens, so bring them into view.
-      if (mockOn && !agentTrafficOpen) requestAnimationFrame(() => trafficList.current?.scrollIntoView({ block: "start" }));
-    }}>
+    <button
+      type="button"
+      aria-expanded={agentTrafficOpen}
+      title={trafficSuiteItems.length > 0 ? "Includes suite progress" : undefined}
+      onClick={() => {
+        pinned.current = false;
+        setIsPinned(false);
+        setAgentTrafficOpen(open => !open);
+        // The button sits away from the rows it opens, so bring them into view.
+        if (mockOn && !agentTrafficOpen) requestAnimationFrame(() => trafficList.current?.scrollIntoView({ block: "start" }));
+      }}
+    >
       {mockOn ? `Agent traffic ${agentTraffic.length}` : `Agent traffic (${agentTraffic.length})`}
     </button>
   );
@@ -4150,13 +4169,21 @@ export function Timeline({
           ...(receiptSlots.before[i] ?? []).map((r) => <ReceiptLine key={r.id} receipt={r} />),
           ...(agentTrafficRows.has(i) ? [] : [renderShownRow(e, i)]),
         ])}
-        {agentTraffic.length > 0 && (!mock?.trafficSlot || agentTrafficOpen) && (
+        {hasTraffic && (!mock?.trafficSlot || agentTrafficOpen) && (
           <div className="shell-v2-chat-traffic" ref={trafficList}>
             {!mock?.trafficSlot && trafficButton}
+            {agentTrafficOpen && trafficSuiteItems.length > 0 && (
+              <SuiteProgressList
+                items={trafficSuiteItems}
+                lastKnown={!suiteFeed.live}
+                compact
+                label="Suite progress"
+              />
+            )}
             {agentTrafficOpen && agentTraffic.map(i => renderShownRow(shown[i], i))}
           </div>
         )}
-        {agentTraffic.length > 0 && mock?.trafficSlot && createPortal(trafficButton, mock.trafficSlot)}
+        {hasTraffic && mock?.trafficSlot && createPortal(trafficButton, mock.trafficSlot)}
       </ProposalTimelineContext.Provider>
       {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
       {receiptSlots.tail.map((r) => <ReceiptLine key={r.id} receipt={r} />)}

@@ -16,6 +16,12 @@ import {
   type FeatureRowTiming,
 } from "./featureTimelineTiming.ts";
 import { formatTokens, formatUsd, type SchedulerPromise, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
+import {
+  matchSuiteProgressForSelection,
+  projectTimingForSuiteMatch,
+  type MatchedSuiteProgress,
+  type SuiteProgressItem,
+} from "./suiteProgressStore.ts";
 import type { Member, TeamView } from "./teams.ts";
 
 export const FEATURE_STAGES = [
@@ -124,6 +130,8 @@ export type FeatureDetailModel = {
   proposalId: string | null;
   proposalRevision: number | null;
   askContext: string;
+  /** Exact matched suite progress item for the selected work item / current attempt, if unique and verified. */
+  suiteProgress?: MatchedSuiteProgress | null;
 };
 
 const same = (a: string | null | undefined, b: string | null | undefined) =>
@@ -885,8 +893,10 @@ export function buildFeatureDetailModel(input: {
   view: TeamView | null | undefined;
   now: number;
   live: boolean;
+  suiteProgressItems?: readonly SuiteProgressItem[];
+  suiteProgressLive?: boolean;
 }): FeatureDetailModel {
-  const { featureKey, projectId, status, pending, view, now, live } = input;
+  const { featureKey, projectId, status, pending, view, now, live, suiteProgressItems = [], suiteProgressLive = false } = input;
   const views = view ? [view] : [];
   const timeline = buildFeatureTimeline({ status, projectId, pending, views, now });
   const timingData = buildFeatureTimelineTiming({
@@ -979,7 +989,28 @@ export function buildFeatureDetailModel(input: {
   const listName = activeRow?.name ?? comingRow?.name ?? finishedRow?.name ?? "Feature";
   const title = fullName(listName, [...linkedWork.map(w => w.nextAction), ...(status?.promises ?? []).filter(p => same(p.project, projectId)).map(p => p.title)]);
 
-  const { stageIndex, stageId, stageTone, subtitle } = featureStageFor({ activeRow, comingRow, finishedRow, timing, linkedWork, live });
+  const suiteMatch = activeRow && suiteProgressItems.length > 0
+    ? matchSuiteProgressForSelection({
+        items: suiteProgressItems,
+        projectId,
+        rowKey: activeRow.key,
+        rowWorkIds: [...workIds],
+        rowAgentIds: activeRow.agentIds,
+        work: projectWork,
+        agents: [...agentById.values()],
+      })
+    : null;
+  const projected = projectTimingForSuiteMatch({
+    timing,
+    row: activeRow,
+    matched: suiteMatch,
+    agentsById: agentById,
+    now,
+    feedLive: suiteProgressLive,
+  });
+  const effectiveTiming = projected.timing;
+
+  const { stageIndex, stageId, stageTone, subtitle } = featureStageFor({ activeRow, comingRow, finishedRow, timing: effectiveTiming, linkedWork, live });
   const canTryEarly = stageIndex >= 2;
   const tryLabel = stageIndex >= 4 ? "Try it" : "Try it early";
 
@@ -995,16 +1026,19 @@ export function buildFeatureDetailModel(input: {
   const proposalId = proposalIds.length === 1 ? proposalIds[0] : null;
   const proposalPromises = (status?.promises ?? []).filter(p => same(p.project, projectId) && proposalIdOf(p.proposalId) === proposalId);
 
+  const effectiveTimingData = projected.clearedQuietFrozen && effectiveTiming
+    ? { ...timingData, rows: { ...timingData.rows, [resolvedKey]: effectiveTiming } }
+    : timingData;
   const planPicture = buildPlanPicture({
     resolvedKey,
     proposalId,
     projectId,
     status,
-    timingData,
+    timingData: effectiveTimingData,
     view,
   });
 
-  const workers = buildWorkerItems(activeRow, timing, agentById);
+  const workers = buildWorkerItems(activeRow, effectiveTiming, agentById);
   const events = buildEventsForWork(linkedWork, timing, finishedRow?.endedAt ?? null, now, activeRow?.built?.lastAt ?? null);
   const spend = computeSpend(linkedWork);
 
@@ -1045,12 +1079,13 @@ export function buildFeatureDetailModel(input: {
     touches,
     waitsFor: waitsForRefs,
     holdsUp: holdsUpRefs,
-    holdUp: buildHoldUp({ activeRow, comingRow, stageId, stageTone, linkedWork, waitsFor: waitsForRefs, lastSignAt: timing?.lastSignAt ?? null, now }),
+    holdUp: buildHoldUp({ activeRow, comingRow, stageId, stageTone, linkedWork, waitsFor: waitsForRefs, lastSignAt: effectiveTiming?.lastSignAt ?? null, now }),
     outputs: buildOutputs({ featureKey: resolvedKey, linkedWork, promises: proposalId ? proposalPromises : [], status, finishedRow, now }),
     touchesText: touches ? touchesSentences(touches) : null,
     workIds: linkedWork.map(w => w.workId),
     proposalId,
     proposalRevision: Math.max(0, ...proposalPromises.map(p => p.revision ?? 0)) || null,
     askContext: `About "${title}": `,
+    suiteProgress: suiteMatch,
   };
 }
