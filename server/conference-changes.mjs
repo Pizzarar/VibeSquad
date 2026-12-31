@@ -1535,20 +1535,29 @@ function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
     : Math.min(piece.heading.length, Math.max(headingNeed, Math.floor(share * HEADING_SHARE_RATIO)));
   const bodyFits = piece.body.length <= share - headingCap - 1;
   const hLimit = bodyFits ? Math.min(piece.heading.length, share - piece.body.length - 1) : headingCap;
+  const isSafeSetextTitleLine = (line) => Boolean(
+    line
+    && line.trim()
+    && !parseAtxHeading(line)
+    && !isFenceBoundary(line)
+    && !NON_PARAGRAPH_BOUNDARY_RE.test(line)
+    && !INDENTED_CODE_LINE_RE.test(line),
+  );
   const clipHeading = (heading, limit) => {
     if (heading.length <= limit) return heading;
     const hLines = heading.split("\n");
     const setext = hLines.length >= 2 ? SETEXT_UNDERLINE_RE.exec(hLines.at(-1)) : null;
     if (!setext) return clipFn(heading, limit, true);
-    // A truncated continuation such as "- …(cut)" can start a new Markdown block.
+    // A truncated continuation (e.g. "- …(cut)") or block-like prefix (e.g. "### …(cut)"
+    // or a backtick fence stripped of its closing backtick) can start a new Markdown block.
     const title = hLines.slice(0, -1)
       .map((line, i) => i === 0 ? line.trimEnd() : line.trim())
       .join(" ");
     const mark = setext[1][0];
     const clipped = clipFn(title, limit - 4, true);
-    if (clipped) return `${clipped}\n${mark.repeat(3)}`;
+    if (isSafeSetextTitleLine(clipped)) return `${clipped}\n${mark.repeat(3)}`;
     const atxPrefix = mark === "=" ? "# " : "## ";
-    const atxTitle = clipFn(title, limit - atxPrefix.length, true);
+    const atxTitle = clipFn(title, limit - atxPrefix.length, false);
     return atxTitle ? `${atxPrefix}${atxTitle}` : "";
   };
   const hPart = clipHeading(piece.heading, hLimit);

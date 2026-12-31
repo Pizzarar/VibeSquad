@@ -8080,6 +8080,82 @@ test("idea-4030: clipping multiline Setext titles keeps dash continuations on th
   }
 });
 
+test("idea-4029: clipped multiline and fence-prefixed Setext headings preserve heading level under budget pressure", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(600) }];
+  const fillerReplies = [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }];
+  const proposals = "\n\n## Proposals\n" + "Plan. ".repeat(900);
+
+  const parseLevelViaModule = (part) => {
+    const underL1 = buildChangesPacketWithBaseline({ title: "P1", lineup: [seat], slate: `# Proposals\n\n${part}`, docs: [], rounds: [] });
+    const underL2 = buildChangesPacketWithBaseline({ title: "P2", lineup: [seat], slate: `## Proposals\n\n${part}`, docs: [], rounds: [] });
+    const firstLine = part.split("\n")[0];
+    if (underL1.baselineCorpus.includes(firstLine)) return 1;
+    if (underL2.baselineCorpus.includes(firstLine)) return 2;
+    return 0;
+  };
+
+  // (a) Multiline Setext title "Existing material target!!\n-QQQ…" above "---" (and similar
+  // block-marker continuations) must never split into a separate list/rule line when shortened.
+  const sibs = Array.from({ length: 28 }, (_, i) => `Existing material sib ${i} ${"x".repeat(40)}\n===\n${"Body. ".repeat(20)}`);
+  let sawClippedMultiline = false;
+  for (const [mark, wantLevel] of [["-", 2], ["=", 1]]) {
+    for (const cont of ["-QQQ", "+QQQ", "*QQQ", "#QQQ", "1.QQQ", "1)QQQ", "    -QQQ", "    +QQQ", "    *QQQ", "    >QQQ", "    #QQQ", "    1.QQQ"]) {
+      const targetHeading = `Existing material target!!\n${cont}${"Q".repeat(200)}\n${mark.repeat(3)}`;
+      assert.equal(parseLevelViaModule(targetHeading), wantLevel, `setup must be valid Setext L${wantLevel} for ${JSON.stringify(cont)}`);
+      const out = buildChangesPacketWithBaseline({
+        title: "MultilineSetext4029",
+        lineup: [seat],
+        slate: [`${targetHeading}\n${"Detail. ".repeat(20)}`, ...sibs].join("\n\n") + proposals,
+        docs: fillerDocs,
+        rounds: fillerReplies,
+      });
+      assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+      const part = out.baselineParts.find(p => p.includes("Existing material target!!"));
+      assert.ok(part, `expected target baseline part for mark=${mark} cont=${cont}`);
+      const firstLine = part.split("\n")[0];
+      assert.ok(firstLine.includes(" …(cut)"), `expected clipped heading for mark=${mark} cont=${cont}, got ${JSON.stringify(part)}`);
+      sawClippedMultiline = true;
+      assert.equal(parseLevelViaModule(part), wantLevel, `mark=${mark} cont=${cont} lost heading level: ${JSON.stringify(part)}`);
+    }
+  }
+  assert.ok(sawClippedMultiline);
+
+  // (b) Backtick-prefixed Setext heading with a later inline backtick (valid CommonMark paragraph)
+  // loses its closing backtick under clipping; it must fall back to an ATX heading of the same level
+  // instead of emitting an unclosed code fence line.
+  for (const [mark, wantLevel, atxPrefix] of [["=", 1, "# "], ["-", 2, "## "]]) {
+    const title = "```Existing material padded heading long enough to clip before the `backtick` end " + "Z".repeat(40);
+    const fullHeading = `${title}\n${mark.repeat(3)}`;
+    assert.equal(parseLevelViaModule(fullHeading), wantLevel, `setup must be valid Setext L${wantLevel}`);
+    const out = buildChangesPacketWithBaseline({
+      title: "FencePrefixSetext4029",
+      lineup: [seat],
+      slate: [`${fullHeading}\n${"Detail. ".repeat(20)}`, ...sibs].join("\n\n") + proposals,
+      docs: fillerDocs,
+      rounds: fillerReplies,
+    });
+    assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+    const part = out.baselineParts.find(p => p.includes("Existing material padded"));
+    assert.ok(part, `expected fence-prefixed baseline part for mark=${mark}`);
+    assert.ok(part.split("\n")[0].startsWith(atxPrefix), `expected ATX L${wantLevel} fallback, got ${JSON.stringify(part)}`);
+    assert.ok(part.split("\n")[0].includes(" …(cut)"), `expected cut marker, got ${JSON.stringify(part)}`);
+    assert.equal(hasOpenFence(part), false, `clipped heading left an open fence: ${JSON.stringify(part)}`);
+    assert.equal(parseLevelViaModule(part), wantLevel, `fence-prefixed Setext lost L${wantLevel}: ${JSON.stringify(part)}`);
+  }
+
+  // (c) Short Setext headings that fit remain byte-identical.
+  const shortHeading = "Existing material short\n-QQQ\n---";
+  const shortOut = buildChangesPacketWithBaseline({
+    title: "ShortSetext4029",
+    lineup: [seat],
+    slate: `${shortHeading}\nUnchanged body.`,
+    docs: [],
+    rounds: [],
+  });
+  assert.equal(shortOut.baselineParts[0], `${shortHeading}\nUnchanged body.`);
+});
+
 test("Conf149 property: depth 2-5 with mixed fence lengths and Setext headings (levels 1 and 2 only)", () => {
   const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
   const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(400) }];
