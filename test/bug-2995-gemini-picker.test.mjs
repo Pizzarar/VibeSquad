@@ -252,7 +252,7 @@ test("6. useAgentConfig submits Gemini model suffixes and Codex effort selection
   const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
     .replace(/^import type .*$/gm, "")
     .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim2995;")
-    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995;")
     .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs2995.${mod};`);
   writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
 
@@ -279,6 +279,7 @@ test("6. useAgentConfig submits Gemini model suffixes and Codex effort selection
     ],
     buildProviderModelOptions,
     configNote: () => "",
+    mergeModelCatalogs: (l, o) => [...(o ?? []), ...(l ?? [])],
     effectiveStagedSwitch: (s) => s,
     showProviderSwitchBtn: () => false,
     modesFor: () => [{ id: "accept-edits", label: "Accept edits" }],
@@ -388,7 +389,7 @@ test("7. M2: live Think prefers session offered models over cached CLI list", as
   const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
     .replace(/^import type .*$/gm, "")
     .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim2995m2;")
-    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995m2;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995m2;")
     .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs2995m2.${mod};`);
   writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
 
@@ -409,6 +410,7 @@ test("7. M2: live Think prefers session offered models over cached CLI list", as
     providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
     buildProviderModelOptions,
     configNote: () => "",
+    mergeModelCatalogs: (l, o) => [...(o ?? []), ...(l ?? [])],
     effectiveStagedSwitch: (s) => s,
     showProviderSwitchBtn: () => false,
     modesFor: () => [{ id: "accept-edits", label: "Accept edits" }],
@@ -462,7 +464,7 @@ test("8. M3: cold catalog keeps base model and effort separate in staged switch 
   const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
     .replace(/^import type .*$/gm, "")
     .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim2995m3;")
-    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995m3;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995m3;")
     .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs2995m3.${mod};`);
   writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
 
@@ -483,6 +485,7 @@ test("8. M3: cold catalog keeps base model and effort separate in staged switch 
     providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
     buildProviderModelOptions,
     configNote: () => "",
+    mergeModelCatalogs: (l, o) => [...(o ?? []), ...(l ?? [])],
     effectiveStagedSwitch: (s) => s,
     showProviderSwitchBtn: () => false,
     modesFor: () => [{ id: "accept-edits", label: "Accept edits" }],
@@ -564,13 +567,13 @@ test("9. M4: Lead staged provider switch carries selected model and Think level 
 
 // Solid784: nothing may change a staged effort by itself; only an owner model pick clamps, from that model's own catalog options.
 async function stagedCodexHarness(t, liveCache) {
-  const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
+  const { buildProviderModelOptions, mergeModelCatalogs, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
   const dir = mkdtempSync(join(tmpdir(), "bug2995-solid784-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
     .replace(/^import type .*$/gm, "")
     .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim784;")
-    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh784;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh784;")
     .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs784.${mod};`);
   writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
   globalThis.__stubs784 = {
@@ -586,7 +589,7 @@ async function stagedCodexHarness(t, liveCache) {
   };
   globalThis.__dh784 = {
     providerSwitchOptions: () => [{ provider: "codex", label: "Codex", model: "gpt-6.3-astra", thinkingOptionId: "medium" }],
-    buildProviderModelOptions, configNote: () => "", effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
+    buildProviderModelOptions, configNote: () => "", mergeModelCatalogs: (l, o) => [...(o ?? []), ...(l ?? [])], effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
     modesFor: () => [{ id: "default", label: "Default" }], nextModeInCycle: () => "default", normalizeProviderId,
     nextProviderSwitchTarget: () => null, providerModelsCache: liveCache, providerUsesThinkingSuffixes,
     resolveProviderSwitchTarget: () => null, resolveSuffixedModelId, setModeHelper: async () => {}, setModelHelper: async () => {},
@@ -674,7 +677,7 @@ test("12. Solid792: custom model field blur/Enter with the staged model unchange
 });
 
 test("13. idea-4472: DrawerHeader and useAgentConfig pass catalog context to splitThinkingSuffix", async (t) => {
-  const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
+  const { buildProviderModelOptions, mergeModelCatalogs, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
   const catalog = [
     { id: "custom-model" },
     { id: "custom-model-low" },
@@ -717,7 +720,7 @@ test("13. idea-4472: DrawerHeader and useAgentConfig pass catalog context to spl
   const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
     .replace(/^import type .*$/gm, "")
     .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim4472;")
-    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh4472;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh4472;")
     .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs4472.${mod};`);
   writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
 
@@ -740,7 +743,7 @@ test("13. idea-4472: DrawerHeader and useAgentConfig pass catalog context to spl
   };
   globalThis.__dh4472 = {
     providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
-    buildProviderModelOptions, configNote: () => "", effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
+    buildProviderModelOptions, configNote: () => "", mergeModelCatalogs, effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
     modesFor: () => [{ id: "accept-edits", label: "Accept edits" }], nextModeInCycle: () => "accept-edits", normalizeProviderId,
     nextProviderSwitchTarget: () => null, providerModelsCache: liveCache, providerUsesThinkingSuffixes,
     resolveProviderSwitchTarget: () => null, resolveSuffixedModelId, setModeHelper: async () => {},
@@ -827,4 +830,126 @@ test("13. idea-4472: DrawerHeader and useAgentConfig pass catalog context to spl
   render(stagedArgs).modelControl.props.onChange({ target: { value: "__custom__" } });
   render(stagedArgs).modelControl.props.children[0].props.onKeyDown({ key: "Enter", target: { value: "custom-model-low" } });
   assert.deepEqual(stagedCalls.at(-1), { provider: "antigravity-cli", model: "custom-model-low", modeId: "accept-edits", thinkingOptionId: "medium", modelPicked: true });
+});
+
+test("14. idea-4511: offered catalog without effort metadata merges with live catalog for options and selection", async (t) => {
+  const { buildProviderModelOptions, mergeModelCatalogs, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
+  const liveCatalog = [
+    { id: "staged-model", thinkingOptions: [{ id: "low" }, { id: "high" }] },
+    { id: "staged-model-high" },
+  ];
+  const offeredOnlyBare = ["staged-model"];
+
+  const dir = mkdtempSync(join(tmpdir(), "bug4511-hook-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+    .replace(/^import type .*$/gm, "")
+    .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim4511;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh4511;")
+    .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs4511.${mod};`);
+  writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
+
+  const liveCache = new Map([["antigravity-cli", liveCatalog]]);
+  const stateValues = new Map();
+  let stateIdx = 0;
+  globalThis.__stubs4511 = {
+    paseo: { updateAgent() {}, upsertLocalAgent() {} },
+    demoFlag: { DEMO: false },
+    paseoProviders: { listProviderModels: () => Promise.resolve({ models: liveCatalog }) },
+    runnerBridge: { runnerSpawn() {} },
+    pixel: { providerSpec: () => ({ name: "Gemini", color: "#00f0ff", symbol: "◆" }) },
+    profiles: { useProfiles: () => ({}) },
+    teams: { kindOf: () => "worker" },
+    panes: { openAgentInTab() {} },
+    pinActions: { setLastBrainstormProfile() {} },
+  };
+  globalThis.__dh4511 = {
+    providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
+    buildProviderModelOptions, configNote: () => "", mergeModelCatalogs, effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
+    modesFor: () => [{ id: "accept-edits", label: "Accept edits" }], nextModeInCycle: () => "accept-edits", normalizeProviderId,
+    nextProviderSwitchTarget: () => null, providerModelsCache: liveCache, providerUsesThinkingSuffixes,
+    resolveProviderSwitchTarget: () => null, resolveSuffixedModelId, setModeHelper: async () => {},
+    setModelHelper: async () => {}, setThinkingHelper: async () => {}, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor,
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.__shim4511 = {
+    useState: (init) => {
+      const idx = stateIdx++;
+      if (!stateValues.has(idx)) stateValues.set(idx, typeof init === "function" ? init() : init);
+      return [stateValues.get(idx), (next) => stateValues.set(idx, typeof next === "function" ? next(stateValues.get(idx)) : next)];
+    },
+    useRef: (v) => ({ current: v }),
+    useEffect: () => {},
+  };
+
+  const { useAgentConfig } = await import(pathToFileURL(join(dir, "Hook.mjs")).href);
+  const cfg = useAgentConfig({
+    agent: {
+      id: "rn-4511",
+      provider: "antigravity-cli",
+      model: "staged-model-low",
+      currentModeId: "accept-edits",
+      labels: {},
+      offered: { models: offeredOnlyBare },
+    },
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+  });
+  const opts = cfg.modelControl.props.children.flat().filter(Boolean).map((o) => o.props.value);
+  assert.ok(opts.includes("staged-model"), "options include staged-model");
+  assert.ok(!opts.includes("staged-model-low"), "options collapse staged-model-low to staged-model");
+  assert.equal(cfg.modelControl.props.value, "staged-model", "select value matches merged option staged-model");
+  assert.equal(cfg.stagedThinking, "low", "effort low is extracted from live catalog metadata");
+
+  // Literal staged-model-high from live catalog stays literal even when offered only lists bare staged-model.
+  stateIdx = 0;
+  stateValues.clear();
+  const litCfg = useAgentConfig({
+    agent: {
+      id: "rn-4511-lit",
+      provider: "antigravity-cli",
+      model: "staged-model-high",
+      currentModeId: "accept-edits",
+      labels: {},
+      offered: { models: offeredOnlyBare },
+    },
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+  });
+  assert.equal(litCfg.modelControl.props.value, "staged-model-high");
+  assert.equal(litCfg.stagedThinking, "");
+  assert.deepEqual(
+    thinkingLevelsFor(
+      { offered: { models: offeredOnlyBare } },
+      false,
+      "antigravity-cli",
+      "staged-model-low",
+      liveCatalog,
+    ),
+    [],
+  );
+  // Reverse case: metadata only in offered catalog, bare entry in live catalog.
+  stateIdx = 0;
+  stateValues.clear();
+  liveCache.set("antigravity-cli", [{ id: "staged-model" }]);
+  const revCfg = useAgentConfig({
+    agent: {
+      id: "rn-4511-rev",
+      provider: "antigravity-cli",
+      model: "staged-model-low",
+      currentModeId: "accept-edits",
+      labels: {},
+      offered: { models: [{ id: "staged-model", thinkingOptions: [{ id: "low" }, { id: "high" }] }] },
+    },
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+  });
+  const revOpts = revCfg.modelControl.props.children.flat().filter(Boolean).map((o) => o.props.value);
+  assert.ok(revOpts.includes("staged-model"), "reverse: options include staged-model");
+  assert.ok(!revOpts.includes("staged-model-low"), "reverse: options collapse staged-model-low");
+  assert.equal(revCfg.modelControl.props.value, "staged-model", "reverse: select matches staged-model");
+  assert.equal(revCfg.stagedThinking, "low", "reverse: offered metadata wins over bare live entry");
 });
