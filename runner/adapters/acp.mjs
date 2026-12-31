@@ -715,6 +715,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const stopForCodexPolicy = (error) => {
         stopped = true;
         codexPolicyError = error;
+        lastError = error.message;
         endRequests(error);
         emit('error', { message: error.message });
         killTree(child);
@@ -1094,7 +1095,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const failureFlags = REGION_BLOCKED_RE.test(lastError ?? '')
           ? { regionBlocked: true, upstream: false }
           : modelUnavailable ? { modelUnavailable: true } : { upstream: UPSTREAM_FAILURE_RE.test(lastError) };
-        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, ...failureFlags } : {}), ...(codexPolicyError ? { error: codexPolicyError.message } : {}), ...(stderr ? { stderr } : {}) });
+        const failure = codexPolicyError?.message ?? (why ? `${name} exited (code ${code}) after: ${lastError}` : null);
+        onExit({ code, signal, ...(failure ? { error: failure, ...failureFlags } : {}), ...(stderr ? { stderr } : {}) });
       });
 
       const ready = (async () => {
@@ -1270,6 +1272,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               }
               current = id;
             } catch (e) {
+              if (codexMode) lifetime.signal.throwIfAborted();
               modelUnavailable = `set model ${id} failed: ${e.message}`;
               emit('stderr', { line: modelUnavailable });
               throw new Error(modelUnavailable, { cause: e });
