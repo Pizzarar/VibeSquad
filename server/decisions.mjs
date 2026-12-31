@@ -33,7 +33,7 @@ import { join } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { linesFromEnd } from "./log-tail.mjs";
 import { hubLeadSeat, isLiveAgent, isLiveOverlordWinner, isRetiredAgent, loadTeamsRegistry, normalizeRoleLabel, resolveAgentIdentity, whoCandidate } from "./identity.mjs";
-import { findLeanAltIndex, isNeedsYouType } from "./needs-you-fields.mjs";
+import { findLeanAltIndex, isNeedsYouType, normalizeNeedsYouGate } from "./needs-you-fields.mjs";
 import { validateOwnerAction } from "./owner-actions.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
 import { createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
@@ -317,6 +317,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         lean: structured && typeof e.do === "string" ? norm(e.do) : "",
         alts: structured && Array.isArray(e.alt) ? e.alt.map(norm).filter(Boolean) : [],
         kind: structured && typeof e.kind === "string" ? norm(e.kind) : "",
+        gate: normalizeNeedsYouGate(e.gate) || "none",
         ...(action ? { action } : {}),
         ...(buttonOnly ? { buttonOnly: true } : {}),
         ...(sensitiveRef ? { sensitiveRef: true } : {}),

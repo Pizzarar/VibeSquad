@@ -6,6 +6,10 @@ import { validateOwnerAction } from "./owner-actions.mjs";
 
 // These three kinds also serve the Assistant inference and MCP report schemas.
 export const NEEDS_YOU_KINDS = ["yesno", "answer", "offscreen"];
+// idea-4492: hard gates that warrant a needs-you card (warn-only friction, never a refusal).
+export const NEEDS_YOU_GATES = ["secrets", "master-push", "delete", "money", "tierA-security", "scope-change"];
+export const NEEDS_YOU_GATE_SET = new Set(NEEDS_YOU_GATES);
+const NEEDS_YOU_GATE_BY_LOWER = new Map(NEEDS_YOU_GATES.map((g) => [g.toLowerCase(), g]));
 const logKinds = [...NEEDS_YOU_KINDS, "action"];
 const logKindSet = new Set(logKinds);
 export const NEEDS_YOU_KIND_SET = new Set(NEEDS_YOU_KINDS);
@@ -32,10 +36,17 @@ export function validateNeedsYouSlot(raw) {
   return raw;
 }
 
+/** Normalize a `gate` value to one of NEEDS_YOU_GATES (canonical casing), or "" when missing/unknown. */
+export function normalizeNeedsYouGate(raw) {
+  if (typeof raw !== "string") return "";
+  return NEEDS_YOU_GATE_BY_LOWER.get(norm(raw).toLowerCase()) ?? "";
+}
+
 /**
  * Validate and normalize optional structured fields on a `needs-you` log entry.
  * Returns `null` when no structured fields were provided (free-text entries stay unchanged)
  * or when `type` is not `needs-you`. Rejects invalid `kind`, bad types, >6 alts, or fields >240 chars.
+ * `gate` alone never synthesizes `summary` (so unstructured entries keep `structured: false`) and unknown values become `"none"`.
  */
 export function validateNeedsYouFields(type, text, raw = {}) {
   if (raw.action !== undefined && !isNeedsYouType(type)) throw new Error("action applies to needs-you entries only");
@@ -46,7 +57,11 @@ export function validateNeedsYouFields(type, text, raw = {}) {
   const hasAlt = raw.alt !== undefined && !(Array.isArray(raw.alt) && raw.alt.length === 0);
   const hasKind = raw.kind !== undefined;
   const hasAction = raw.action !== undefined;
-  if (!hasSummary && !hasDecides && !hasDo && !hasAlt && !hasKind && !hasAction) return null;
+  const hasGate = raw.gate !== undefined;
+  const hasD1 = hasSummary || hasDecides || hasDo || hasAlt || hasKind || hasAction;
+  if (!hasD1 && !hasGate) return null;
+  const gate = hasGate ? normalizeNeedsYouGate(raw.gate) || "none" : "";
+  if (!hasD1) return { gate };
 
   const summary = hasSummary ? checkStringField("summary", raw.summary) : checkStringField("summary", String(text ?? ""));
   const decides = hasDecides ? checkStringField("decides", raw.decides) : "";
@@ -79,6 +94,7 @@ export function validateNeedsYouFields(type, text, raw = {}) {
     ...(doVal ? { do: doVal } : {}),
     ...(alts.length ? { alt: alts } : {}),
     ...(kind ? { kind } : {}),
+    ...(gate ? { gate } : {}),
     ...(hasAction ? { action: validateOwnerAction(raw.action) } : {}),
   };
 }
@@ -94,6 +110,7 @@ export function validateNeedsYouFields(type, text, raw = {}) {
  */
 export const NEEDS_YOU_LETTERED_WARNING = "this needs-you names lettered/numbered options but has no alt; pass one alt (CLI --alt) \"<option, defined in one line>\" per option so the owner sees each choice";
 export const NEEDS_YOU_BARE_LEAN_WARNING = "this needs-you lean is a bare letter that no alt defines; spell out the lean (\"B: <what it means>\") or pass a matching alt (CLI --alt) starting with that letter";
+export const NEEDS_YOU_GATE_WARNING = "needs-you is for hard gates only (secrets, master push, deletes, money, Tier A security, scope change). For reversible work, act on your lean and report after (R13).";
 
 export function namesLetteredOptions(text) {
   const t = String(text ?? "").replace(/\bA\s*\/\s*B[\s-]+test(?:ing|s)?\b/gi, " _ ");
@@ -133,6 +150,7 @@ export function needsYouWarnings(type, text, fields = null) {
   if (!isNeedsYouType(type)) return [];
   const alts = Array.isArray(fields?.alt) ? fields.alt : [];
   const warnings = [];
+  if (!normalizeNeedsYouGate(fields?.gate)) warnings.push(NEEDS_YOU_GATE_WARNING);
   if (namesLetteredOptions(text) && alts.length === 0) warnings.push(NEEDS_YOU_LETTERED_WARNING);
   if (isUnmatchedBareLean(fields?.do, alts)) warnings.push(NEEDS_YOU_BARE_LEAN_WARNING);
   return warnings;

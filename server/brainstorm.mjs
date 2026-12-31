@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import os from "node:os";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, formatDisplayTitle, isHiddenLane, isHubLane, isLiveAgent, isRetiredAgent, laneCodeFor, loadTeamsRegistry, resolveWorktreeRootPath, topicOf } from "./identity.mjs";
 import { PLAN_HANDOFF_DEDUPE_MS, planLogFields } from "./plan-log.mjs";
-import { validateNeedsYouFields, validateNeedsYouSlot } from "./needs-you-fields.mjs";
+import { isNeedsYouType, validateNeedsYouFields, validateNeedsYouSlot } from "./needs-you-fields.mjs";
 import { linesFromEnd, linesFromEndSync } from "./log-tail.mjs";
 import { assertBuddyRestartAllowed } from "./buddy-restart-auth.mjs";
 import { DEFAULT_PACK_PROFILES, findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
@@ -223,7 +223,7 @@ function recentPlanHandoff(laneLogPath, entry) {
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
 // G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
 // caller; only a `decision` entry keeps it.
-export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, action, slot, askNonce, closes, duplicateOf, supersededBy, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
+export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, gate, action, slot, askNonce, closes, duplicateOf, supersededBy, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
   const baseHome = homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const safeTeam = safeSegment(teamId || "vibesquad");
   const safeLane = safeSegment(laneId || safeTeam || "vibesquad");
@@ -233,7 +233,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
   const rawText = fittedAuth ?? fullText.slice(0, MAX_LOG_TEXT);
   if (!rawText) throw new Error("log text cannot be empty");
   const pf = planLogFields(logType, rawText, plan, pass === true);
-  const ny = validateNeedsYouFields(logType, rawText, { summary, decides, do: leanDo, alt, kind, action });
+  const ny = validateNeedsYouFields(logType, rawText, { summary, decides, do: leanDo, alt, kind, gate: isNeedsYouType(logType) && gate === undefined ? "none" : gate, action });
   const slotKey = logType === "needs-you" ? validateNeedsYouSlot(slot) : undefined;
 
   const entry = {

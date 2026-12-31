@@ -119,6 +119,7 @@ import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
 import { addSlotPredecessor, claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, LOG_CLOSE_NOT_OPEN, logItemId, recordDecisionSupersession, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
+import { needsYouWarnings } from "./needs-you-fields.mjs";
 import { handlePushAct, handlePushPending } from "./push-actions.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
@@ -1079,7 +1080,7 @@ async function handleLog(req, res, opts = {}) {
       return sendJson(res, 200, out);
     }
     if (req.method === "POST") {
-      const { team: bodyTeam, type = "you", text, refs, agent = loadUserSettings().userName, lane = "", plan, pass, summary, decides, do: leanDo, alt, kind } = await readCleanBody(req);
+      const { team: bodyTeam, type = "you", text, refs, agent = loadUserSettings().userName, lane = "", plan, pass, summary, decides, do: leanDo, alt, kind, gate } = await readCleanBody(req);
       // X1c: a verified agent is attributed by the server (never the body), with the worker/digest/lead rules.
       const caller = agentCaller(req);
       const team = bindAgentTeam(caller, bodyTeam, "log"); // idea-176
@@ -1107,9 +1108,11 @@ async function handleLog(req, res, opts = {}) {
         do: leanDo,
         alt,
         kind,
+        gate,
         reviewOverrideAuthority,
       });
-      return sendJson(res, 200, entry);
+      const warning = needsYouWarnings(entry.type, entry.text, entry).join("; ");
+      return sendJson(res, 200, { ...entry, ...(warning ? { warning } : {}) });
     }
     res.statusCode = 405;
     res.end();
@@ -2024,6 +2027,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
           do: body.do,
           alt: body.alt,
           kind: body.kind,
+          gate: body.gate,
           action: body.action,
           slot,
           // Two identical asks logged in the same millisecond still need different Desk IDs.
@@ -2040,7 +2044,8 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         ? await queueLogSupersession({ entry: resEntry.entry, decisionId, replaces, caller, owner: isVerifiedOwner, teamId, homeDir: opts.homeDir, backend: opts.backend ?? sharedRunnerBackend(), teams, appendLog })
         : {};
       const entry = slotUpdate ? { ...resEntry.entry, slotUpdate } : resEntry.entry;
-      return sendJson(res, 200, { ok: true, entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
+      const warning = needsYouWarnings(resEntry.entry?.type, resEntry.entry?.text, resEntry.entry).join("; ");
+      return sendJson(res, 200, { ok: true, entry, ...(decisionId ? { decisionId } : {}), ...(warning ? { warning } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
     }
     res.statusCode = 405;
     res.end();

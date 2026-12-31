@@ -410,6 +410,7 @@ export function parseArgs(argv) {
     "lean",
     "alt",
     "kind",
+    "gate",
     "verb",
     "args",
     "closes",
@@ -504,7 +505,7 @@ export function parseArgs(argv) {
     const proposal = flags._[0] === "proposal";
     const pref = flags._[0] === "pref";
     const review = ["evidence", "version", "judgment", "review-waiver"].includes(flags._[0]);
-    const needsYouReplacement = flags._[0] === "log" && (key === "slot" || key === "replaces");
+    const logFlagNeedsValue = flags._[0] === "log" && (key === "slot" || key === "replaces" || key === "gate");
     if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
     const commandValue = (proposal && (PROPOSAL_FIELDS.has(key) || key === "sha"))
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
@@ -532,7 +533,7 @@ export function parseArgs(argv) {
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || ((proposal || pref || review || needsYouReplacement || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment" || (flags._[0] === "task" && key === "reason")) && value.startsWith("--"))) {
+      if (value === undefined || ((proposal || pref || review || logFlagNeedsValue || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment" || (flags._[0] === "task" && key === "reason")) && value.startsWith("--"))) {
         throw new Error(flags._[0] === "task" && key === "reason" ? '--reason needs a value (use --reason "" to clear)' : `--${rawKey} needs a value`);
       }
     }
@@ -756,7 +757,7 @@ Usage:
   vs log <type> "<text>" [--ref <ref>...]
   vs log --since-me [--limit <N>] [--peek]
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
-  vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id)
+  vs log needs-you "<ask>" [--gate secrets|master-push|delete|money|tierA-security|scope-change] [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; missing/unknown --gate warns and records gate=none; free-text without flags still works; prints the Decision Desk id)
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
     [--slot <key>] [--replaces <id>]   supersede open asks in the same Squad by slot key (1–64 characters from a-z, 0-9, ".", "_" and "-") or Decision Desk id, subject to --closes authorization
   vs log decision ["<why>"] --closes <decision-id|last> [--dup-of <decision-id>]   withdraw/close a Decision Desk card that is duplicate or obsolete (never counts as an owner answer/approval; last = your own newest open needs-you); the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner
@@ -1037,8 +1038,8 @@ async function commandLog(flags) {
     throw new Error("Reviews never need the owner: --review-override-ask is removed. Fix and spawn the next Review.");
   }
   const hasActionFlags = flags.verb !== undefined || flags.args !== undefined;
-  const hasNeedsYouFlags = flags.decides !== undefined || flags.lean !== undefined || flags.alt.length > 0 || flags.kind !== undefined || hasActionFlags;
-  if (hasNeedsYouFlags && !isNeedsYouType(type)) throw new Error("--decides, --lean, --alt, --kind, --verb and --args apply to needs-you entries only");
+  const hasNeedsYouFlags = flags.decides !== undefined || flags.lean !== undefined || flags.alt.length > 0 || flags.kind !== undefined || hasActionFlags || flags.gate !== undefined;
+  if (hasNeedsYouFlags && !isNeedsYouType(type)) throw new Error("--gate, --decides, --lean, --alt, --kind, --verb and --args apply to needs-you entries only");
   let action;
   if (hasActionFlags) {
     if (typeof flags.verb !== "string") throw new Error("--verb requires an owner action verb");
@@ -1052,8 +1053,11 @@ async function commandLog(flags) {
     }
     action = { verb: flags.verb, args };
   }
-  const needsYou = hasNeedsYouFlags
-    ? validateNeedsYouFields(type, text, { decides: flags.decides, do: flags.lean, alt: flags.alt.length ? flags.alt : undefined, kind: flags.kind, action })
+  const needsYou = isNeedsYouType(type)
+    ? validateNeedsYouFields(type, text, {
+        ...(hasNeedsYouFlags ? { decides: flags.decides, do: flags.lean, alt: flags.alt.length ? flags.alt : undefined, kind: flags.kind, action } : {}),
+        gate: flags.gate === undefined ? "none" : String(flags.gate),
+      })
     : null;
   for (const w of needsYouWarnings(type, text, needsYou)) {
     process.stderr.write(`warning: ${w} (logged anyway)\n`);
