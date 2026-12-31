@@ -39,7 +39,7 @@ type CardContext = {
 export type FloorSupervisionCard = CardContext & CurrentState;
 export type FloorSupervisionLandedCard = CardContext & { endedAt: number | null };
 export type FloorSupervisionModel = Record<FloorSupervisionState, FloorSupervisionCard[]> & {
-  landed: { todayCount: number; items: FloorSupervisionLandedCard[] };
+  landed: { todayCount: number; todayItems: FloorSupervisionLandedCard[]; items: FloorSupervisionLandedCard[] };
   /** Activity cues show the last known state while disconnected. */
   cuesFrozen: boolean;
 };
@@ -213,7 +213,7 @@ export function buildFloorSupervision(model: FloorModel, options: Options): Floo
     moving: [],
     frozen: [],
     coming: [],
-    landed: { todayCount: 0, items: [] },
+    landed: { todayCount: 0, todayItems: [], items: [] },
     cuesFrozen: model.cuesFrozen,
   };
   const seen = new Set<string>();
@@ -272,8 +272,11 @@ export function buildFloorSupervision(model: FloorModel, options: Options): Floo
 
     if (landed) {
       const { endedAt } = landed;
-      columns.landed.items.push({ ...context, endedAt });
-      if (endedAt !== null && endedAt >= todayStart && endedAt <= options.now) columns.landed.todayCount++;
+      const card = { ...context, endedAt };
+      columns.landed.items.push(card);
+      if (endedAt !== null && endedAt >= todayStart && endedAt <= options.now) {
+        columns.landed.todayItems.push(card);
+      }
     } else if (state) {
       const card = { ...context, ...state };
       const isQuiet = entry.source === "unblock" ? entry.item.kind === "stalled"
@@ -283,5 +286,6 @@ export function buildFloorSupervision(model: FloorModel, options: Options): Floo
     }
   }
   columns.frozen.push(...quiet);
+  columns.landed.todayCount = columns.landed.todayItems.length;
   return columns;
 }

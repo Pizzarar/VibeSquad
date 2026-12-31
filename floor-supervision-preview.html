@@ -2,62 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <link rel="icon" href="data:," />
     <title>Floor supervision preview</title>
-    <style>
-      body {
-        margin: 0;
-        background: #140c26;
-      }
-      #root {
-        box-sizing: border-box;
-        block-size: 100dvh;
-        padding: env(safe-area-inset-top) env(safe-area-inset-right)
-          env(safe-area-inset-bottom) env(safe-area-inset-left);
-      }
-      #root > main { box-sizing: border-box; }
-      @media (min-width: 1000px) {
-        #root { inline-size: 78%; }
-      }
-    </style>
+    <script>
+      const preview = new URL("/", location.href);
+      preview.search = location.search;
+      preview.searchParams.set("agent", "station:timeline");
+      preview.searchParams.set("floor-supervision", "");
+      location.replace(preview);
+    </script>
   </head>
   <body>
-    <div id="root"></div>
-    <script type="module">
-      import { createElement as h } from "react";
-      import { createRoot } from "react-dom/client";
-      import { FloorSupervisionView } from "/src/FloorSupervisionView.tsx";
-      import "/src/floor.css";
-
-      const mixed = {
-        moving: [
-          { key: "layout", title: "Project overview", scope: "Feature", reason: "Reviewing the page at phone widths", outcome: "Project progress now fits on one screen" },
-          { key: "replay", title: "Session replay", scope: "Feature", reason: "Checking reconnect behavior", part: "Recover after disconnect" },
-          { key: "import", title: "Import checklist", scope: "Milestone", reason: "Validating sample imports" },
-          { key: "sync", title: "Notes sync", scope: "Feature", reason: "Checking simultaneous edits" },
-        ],
-        frozen: [
-          { key: "archive", title: "Archive handoff", scope: "Project", reason: "Waiting for retention approval" },
-        ],
-        coming: [
-          { key: "export", title: "Shareable exports", scope: "Feature", reason: "Starts after the import checklist" },
-          { key: "onboarding", title: "First-run rehearsal", scope: "Milestone", reason: "Waiting for a lead" },
-        ],
-        landed: [
-          { key: "search", title: "Project search", scope: "Feature", outcome: "Search now includes archived project names" },
-        ],
-      };
-      const empty = { moving: [], frozen: [], coming: [], landed: [] };
-      const data = new URLSearchParams(location.search).has("empty") ? empty : mixed;
-      createRoot(document.getElementById("root")).render(
-        h("main", { className: "floor-win" },
-          h("header", { className: "floor-head" },
-            h("h1", { className: "floor-title" }, "Floor supervision preview")
-          ),
-          h("div", { className: "floor-body" }, h(FloorSupervisionView, { data }))
-        )
-      );
-    </script>
+    <a href="/?agent=station%3Atimeline&amp;floor-supervision">Open Floor supervision</a>
   </body>
 </html>

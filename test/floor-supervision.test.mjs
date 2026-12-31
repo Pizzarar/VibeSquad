@@ -75,6 +75,7 @@ test("landed data folds once, counts ET today, and keeps restart waits Frozen", 
   }), { now });
   assert.deepEqual(preview.landed.items.map(card => card.key), [landed.rowKey, old.rowKey, unstamped.rowKey]);
   assert.equal(preview.landed.todayCount, 1);
+  assert.deepEqual(preview.landed.todayItems.map(card => card.key), [landed.rowKey]);
   assert.equal(preview.landed.items[0].outcome, "Added to the project");
   // Floor also marks shipped work Live when runtime verification is inapplicable.
   assert.equal(preview.landed.items[1].outcome, "Added to the project");

@@ -29,7 +29,7 @@ import {
 import type { ActionableItem } from "./featureTimelineLogic";
 import type { TimelineDecideTarget } from "./FeatureGantt";
 import type { FeatureGroupsExtra } from "./featureGroups";
-import { formatDurationShort, startOfTodayEtMs, type FeatureTimelineTiming } from "./featureTimelineTiming";
+import { formatDurationShort, type FeatureTimelineTiming } from "./featureTimelineTiming";
 import { homeLimitsRows } from "./homePortfolio";
 import type { SchedulerStatus } from "./shellV2Logic";
 import type { TeamView } from "./teams";
@@ -548,16 +548,7 @@ export function FloorView({
   const supervisionMinute = floorPage === "supervision" ? Math.floor(now / 60_000) : null;
   const supervision = useMemo(() => {
     if (supervisionMinute === null) return null;
-    const now = Date.now();
-    const preview = buildFloorSupervision(model, { now, projectId, status, views, promises });
-    const todayStart = startOfTodayEtMs(now);
-    return {
-      ...preview,
-      landed: {
-        ...preview.landed,
-        items: preview.landed.items.filter(({ endedAt }) => endedAt !== null && endedAt >= todayStart && endedAt <= now),
-      },
-    };
+    return buildFloorSupervision(model, { now: Date.now(), projectId, status, views, promises });
   }, [supervisionMinute, model, projectId, status, views, promises]);
 
   // Brief highlight on real state change ONLY — never on first load or project switch.

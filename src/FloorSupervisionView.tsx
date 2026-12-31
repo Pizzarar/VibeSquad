@@ -76,7 +76,7 @@ export function FloorSupervisionView({ data, onOpenInspector }: FloorSupervision
         <summary>{data.landed.todayCount} landed today</summary>
         {data.landed.todayCount === 0 ? <p className="floor-supervision-empty">Nothing landed today</p> : (
           <ul className="floor-supervision-cards">
-            {data.landed.items.map(card => <Card key={card.key} card={card} onOpenInspector={onOpenInspector} />)}
+            {data.landed.todayItems.map(card => <Card key={card.key} card={card} onOpenInspector={onOpenInspector} />)}
           </ul>
         )}
       </details>
