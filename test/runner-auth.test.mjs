@@ -19,6 +19,8 @@ import { RunnerClient, RunnerHttpError, agentCallerFromEnv, authHeadersFor } fro
 import * as runnerClientModule from "../server/backend/runner-client.mjs";
 import { RunnerBackend, VS_SERVER_SPAWN_TIMEOUT_MS, spawnViaVsServer, toTimeline } from "../server/backend/runner-backend.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
+import { renderSharedRulesForAgent } from "../server/hooks/agent-duties.ts";
+import { RULES_HASH_LABEL, hashRulesBlock } from "../server/rules-refresh.mjs";
 import { checkPoolBudget } from "../server/provider-budget.mjs";
 import http from "node:http";
 
@@ -1044,6 +1046,11 @@ test("clientMsgId dedupes concurrent composer POSTs through both servers", async
     const home = tmp();
     writeDiscovery(home, { port: s.port, token: ADMIN });
     const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }) });
+    // squad() creates workers directly via runner.create (bypassing agent.create); stamp current rules hash so raw log assertions test clientMsgId dedupe rather than one-time rules refresh.
+    for (const id of [s.ids.worker, s.ids.worker2]) {
+      const { agent } = await backend.fetchAgent(id);
+      await s.runner.updateMeta(id, { labels: { [RULES_HASH_LABEL]: hashRulesBlock(renderSharedRulesForAgent(agent)) } });
+    }
     vs = await miniVsServer(backend);
     const send = async (id, body) => {
       const res = await fetch(`http://127.0.0.1:${vs.port}/__vibesquad/runner/agents/${id}/input`, {

@@ -9,6 +9,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { poolIds } from "../server/headroom-spill.mjs";
+import { renderSharedRulesForAgent } from "../server/hooks/agent-duties.ts";
+import { RULES_HASH_LABEL, hashRulesBlock } from "../server/rules-refresh.mjs";
 import { budget } from "./helpers/load-budget.mjs";
 
 const tmpDirs = [];
@@ -360,8 +362,13 @@ test("old worker-context-guard.json rows, old resume labels, and CONTINUE: messa
   });
   try {
     const leadId = mkLead(h.runner, "★ HubLegacy");
+    const workerLabels = { role: "worker", team: "vibesquad", lane: "hub", profile: "Implement - Test", "vs.resume": "context", "vs.resume-depth": "1" };
     const wId = mkWorker(h.runner, leadId, "claude", "claude-sonnet-5-5", "W-legacy", "ready", {
-      labels: { "vs.resume": "context", "vs.resume-depth": "1" },
+      labels: {
+        "vs.resume": "context",
+        "vs.resume-depth": "1",
+        [RULES_HASH_LABEL]: hashRulesBlock(renderSharedRulesForAgent({ cwd: CWD, role: "worker", profile: "Implement - Test", labels: workerLabels })),
+      },
     });
     await until(() => h.runner.status(wId).status === "idle", 6000, "worker ready");
     await settle(100);

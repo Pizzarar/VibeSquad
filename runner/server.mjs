@@ -469,6 +469,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           return json(res, 400, { error: 'Invalid owner message reference' });
         }
         const send = pilotReceipt => runner.send(id, b.text, { images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
+          ...(!isAgent && typeof b.displayText === 'string' ? { displayText: b.displayText } : {}),
           ...(pilotReceipt ? { pilotReceipt } : {}), ...(b.steerOnly === true ? { steerOnly: true } : {}),
           ...(owner && b.steerOnly !== true ? {
             includeDeliveryMeta: true,

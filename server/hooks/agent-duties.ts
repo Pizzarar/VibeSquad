@@ -8,6 +8,7 @@ import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { LEAD_MODEL_PICK_LABEL, LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, currentShippedLeadModel, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 import { kTokens, leadContextNote } from "../lead-thresholds.mjs";
+import { RULES_HASH_LABEL, hashRulesBlock, shouldRefreshRulesForRole } from "../rules-refresh.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
 //   1. before("agent.create")  fixed-order, cache-stable prompt layering + A1 spawn guard
@@ -3458,6 +3459,107 @@ export function firstDispatchMetricText(
 
 const STORYBOOK_DUTIES = "Storybook duties: Put story content under `studio/narrative/`. Scaffold it with `vs story new`. Run `vs story lint` before reporting done. Keep the work open if it introduces new `error` findings. Use the CLI to query story data when needed.";
 
+/**
+ * idea-3938: deterministic shared-rules block (no remote git reads, no per-worktree skill listing),
+ * identical at create time and at refresh checks so long-lived agents see rule updates once per hash change.
+ */
+export function sharedRulesBlock(
+  role: string,
+  cwd: string,
+  vibeMode: boolean | "lane" = false,
+  isHub = false,
+  fromLane = false,
+  studioEnabled = false,
+  workerPrefixArm = "",
+  opts?: { teamId?: string; gameProject?: boolean; roleKey?: string },
+): string {
+  let teamId = opts?.teamId ?? "";
+  let gameProject = opts?.gameProject === true;
+  if ((!teamId || opts?.gameProject === undefined) && cwd) {
+    try {
+      const teams = loadTeams();
+      const hit = resolveByCwd(cwd, teams);
+      if (!teamId) teamId = hit?.team ?? "";
+      if ((opts?.gameProject === undefined || !opts?.teamId) && hit?.team) {
+        const want = hit.team.toLowerCase();
+        gameProject = teams.find((t) => String(t?.id ?? "").toLowerCase() === want)?.gameProject === true;
+      }
+    } catch {
+      if (!teamId) teamId = "";
+    }
+  }
+  const isVibeSquad = teamId.toLowerCase() === "vibesquad";
+  const roleKey = String(opts?.roleKey ?? "").toLowerCase();
+  const vsArt = isVibeSquad && (role === "lead" || role === "brainstorm" || roleKey === "art-director" || roleKey === "art-painter");
+  const vsUiPhase = isVibeSquad && role === "lead";
+  const vsUxReview = isVibeSquad && roleKey === "ux-review";
+  const crunch = vibeMode ? crunchModeRules(fromLane || vibeMode === "lane") : "";
+  const basePack = role === "lead"
+    ? [leadFallbackPack(leadThresholdsForCwd(cwd)), crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n")
+    : role === "brainstorm"
+      ? [BRAINSTORM_PACK, crunch, isHub && HUB_BUDDY_RULES].filter(Boolean).join("\n")
+      : role === "worker"
+        ? WORKER_PACK
+        : "";
+  return [
+    role === "worker" && workerPrefixArm === "core" ? CORE_WORKER_RULES : EVERYONE_LAYER,
+    basePack,
+    gameProject && GAME_BALANCE_RULE,
+    vsArt && VS_ART_STYLE_RULE,
+    vsUiPhase && VS_UI_UX_PHASE_RULE,
+    vsUxReview && VS_UX_REVIEW_RULES,
+    studioEnabled && STORYBOOK_DUTIES,
+  ].filter(Boolean).join("\n\n");
+}
+
+/**
+ * idea-3938: resolve a live/parked agent's effective context and render its deterministic
+ * shared-rules block (matches the hash stamped at create time as `vs.rules-hash`).
+ */
+export function renderSharedRulesForAgent(agent: {
+  cwd?: string;
+  role?: string;
+  profile?: string;
+  labels?: Record<string, any>;
+} | null | undefined): string {
+  if (!agent) return "";
+  const labels = agent.labels && typeof agent.labels === "object" ? agent.labels : {};
+  const cwd = String(agent.cwd ?? "");
+  const teams = loadTeams();
+  const resolved = resolveAgentIdentity(
+    {
+      ...agent,
+      cwd,
+      labels,
+    },
+    { teams, fallbackRole: labels.role || agent.role || "worker" },
+  );
+  const role = String(labels.role || agent.role || resolved.role || "worker").trim().toLowerCase();
+  const teamId = (!resolved.isOrphan && resolved.teamId) || String(labels.team ?? "").trim();
+  const laneId = String((!resolved.isOrphan && resolved.laneId) || labels.lane || "").trim();
+  const laneHit = laneId ? findLaneInRegistry(laneId, teams, teamId || undefined) : null;
+  const teamDef =
+    laneHit?.team ??
+    (teamId ? teams.find((t) => String(t?.id ?? "").toLowerCase() === teamId.toLowerCase()) : undefined);
+  const crunchLane = laneHit?.lane?.id ?? laneId;
+  const vibeMode = effectiveCrunch(teamDef, crunchLane);
+  const fromLaneCrunch = laneCrunchFlag(teamDef, crunchLane) === true;
+  const isHub =
+    (role === "brainstorm" && !topicOf(labels) && Boolean(crunchLane) && isHubCwd(teamDef, crunchLane)) ||
+    (role === "lead" && Boolean(crunchLane) && isHubCwd(teamDef, crunchLane));
+  const profileName = String(labels.profile ?? agent.profile ?? "").trim();
+  const roleKey = profileName ? lookupRole(profileName)?.key || "" : "";
+  const workerPrefixArm =
+    role === "worker" && (labels[WORKER_PREFIX_LABEL] === "core" || labels[WORKER_PREFIX_TRIAL_LABEL] === WORKER_PREFIX_TRIAL_VALUE)
+      ? "core"
+      : "";
+  return sharedRulesBlock(role, cwd, vibeMode, isHub, fromLaneCrunch, teamDef?.studioEnabled === true, workerPrefixArm, {
+    teamId,
+    ...(teamDef ? { gameProject: teamDef.gameProject === true } : {}),
+    roleKey,
+  });
+}
+
 export function injectedPrefix(
   role: string,
   cwd: string,
@@ -6861,6 +6963,43 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (config.labels && !(config.labels as Record<string, unknown>)["vs.spawn-key"]) {
           next.labels = { ...(next.labels ?? config.labels), "vs.spawn-key": spawnKey };
           changed = true;
+        }
+        // idea-3938: stamp the hash of the rendered shared-rules block so long-lived agents get a
+        // one-time refresh note when shared rules change across resumes, compactions, or server restarts.
+        if (shouldRefreshRulesForRole({
+          role,
+          profile: requestedProfileName || matchedProfile?.name,
+          roleKey: spawnRoleKey,
+          labels: nextReqLabels ?? reqLabels,
+        })) {
+          const stampedArm =
+            renderedArm === "full"
+              ? ""
+              : renderedArm === "core"
+                ? (workerPrefixArm || trialLabeled ? "core" : "")
+                : (workerPrefixArm || (trialUnit ? "core" : ""));
+          const rulesHash = hashRulesBlock(sharedRulesBlock(
+            role,
+            cwd,
+            vibeMode,
+            isHubBuddy || isHubLead,
+            fromLaneCrunch,
+            spawnTeam?.studioEnabled === true,
+            stampedArm,
+            {
+              teamId: spawnTeamId,
+              ...(spawnTeam ? { gameProject: spawnTeam.gameProject === true } : {}),
+              roleKey: spawnRoleKey,
+            },
+          ));
+          if ((nextReqLabels ?? reqLabels)[RULES_HASH_LABEL] !== rulesHash) {
+            nextReqLabels = { ...(nextReqLabels ?? reqLabels), [RULES_HASH_LABEL]: rulesHash };
+            changed = true;
+          }
+          if (config.labels && (next.labels ?? config.labels)[RULES_HASH_LABEL] !== rulesHash) {
+            next.labels = { ...(next.labels ?? config.labels), [RULES_HASH_LABEL]: rulesHash };
+            changed = true;
+          }
         }
         if (!bootLoggedByVs && (next.systemPrompt || rawSysPrompt)) {
           const where = teamOf(envOrReqLabels, cwd);
