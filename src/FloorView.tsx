@@ -29,7 +29,7 @@ import {
 import type { ActionableItem } from "./featureTimelineLogic";
 import type { TimelineDecideTarget } from "./FeatureGantt";
 import type { FeatureGroupsExtra } from "./featureGroups";
-import { formatDurationShort, type FeatureTimelineTiming } from "./featureTimelineTiming";
+import { formatDurationShort, startOfTodayEtMs, type FeatureTimelineTiming } from "./featureTimelineTiming";
 import { homeLimitsRows } from "./homePortfolio";
 import type { SchedulerStatus } from "./shellV2Logic";
 import type { TeamView } from "./teams";
@@ -37,7 +37,8 @@ import type { TimelinePromise } from "./timelinePromiseLogic";
 import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
 import { isTypingTarget } from "./squadFloorLogic";
 import { providerBoxes, USAGE_LIMITS_URL, type UsageLimits } from "./usageHelpers";
-import { adaptFloorSupervision, FloorSupervisionView } from "./FloorSupervisionView";
+import { FloorSupervisionView } from "./FloorSupervisionView";
+import { buildFloorSupervision } from "./floorSupervision";
 import "./floor.css";
 
 function hasOtherOpenOverlay(ownDrawer: HTMLElement | null): boolean {
@@ -543,6 +544,21 @@ export function FloorView({
       }),
     [timing, groupsExtra, status, projectId, views, promises, disconnected, lastSyncedMs, dismissTick],
   );
+
+  const supervisionMinute = floorPage === "supervision" ? Math.floor(now / 60_000) : null;
+  const supervision = useMemo(() => {
+    if (supervisionMinute === null) return null;
+    const now = Date.now();
+    const preview = buildFloorSupervision(model, { now, projectId, status, views, promises });
+    const todayStart = startOfTodayEtMs(now);
+    return {
+      ...preview,
+      landed: {
+        ...preview.landed,
+        items: preview.landed.items.filter(({ endedAt }) => endedAt !== null && endedAt >= todayStart && endedAt <= now),
+      },
+    };
+  }, [supervisionMinute, model, projectId, status, views, promises]);
 
   // Brief highlight on real state change ONLY — never on first load or project switch.
   // Compare by content and keep timer in a ref so unrelated re-renders never cancel the clear-timer.
@@ -1297,10 +1313,10 @@ export function FloorView({
 
       {/* Main body */}
       <div key={floorPage} className={`floor-body${showClassicFloor && model.isEmpty ? " is-empty" : ""}`}>
-        {floorPage === "supervision" && (
+        {supervision && (
           <FloorSupervisionView
             key={projectId}
-            data={adaptFloorSupervision(model, timing.todayStartEtMs, now)}
+            data={supervision}
             onOpenInspector={openInspector}
           />
         )}

@@ -64,12 +64,36 @@
   background: var(--fl-panel);
 }
 
+.floor-supervision-card-head,
+.floor-supervision-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.floor-supervision-card-head {
+  justify-content: space-between;
+}
+
+.floor-supervision-card-head .floor-btn,
+.floor-supervision-scope {
+  flex: none;
+}
+
 .floor-supervision-card p,
 .floor-supervision-title {
+  min-width: 0;
   margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.floor-supervision-title,
+.floor-supervision-outcome {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .floor-supervision-card p,
@@ -113,6 +137,17 @@
 }
 
 @container floor-win (max-width: 620px) {
+  .floor-win[data-supervision-preview="supervision"] .floor-body {
+    padding-inline-start: max(5px, env(safe-area-inset-left));
+    padding-inline-end: max(5px, env(safe-area-inset-right));
+    padding-block-end: max(5px, env(safe-area-inset-bottom));
+  }
+
+  .floor-win[data-supervision-preview] .floor-head {
+    padding-inline-start: max(8px, env(safe-area-inset-left));
+    padding-inline-end: max(8px, env(safe-area-inset-right));
+  }
+
   .floor-supervision-bands {
     grid-template-columns: minmax(0, 1fr);
   }

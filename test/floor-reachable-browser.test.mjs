@@ -67,8 +67,7 @@ const DEMO_TEAMS = [
   },
 ];
 
-function makeReachFixtures(movingCount, nextCount = 15, doneCount = 22) {
-  const now = Date.now();
+function makeReachFixtures(movingCount, nextCount = 15, doneCount = 22, now = Date.now()) {
   const min = (m) => new Date(now - m * 60_000).toISOString();
   const msAgo = (m) => now - m * 60_000;
 
@@ -1450,5 +1449,135 @@ test("Floor UX M1: short 1244x450/400 desktop scrolls only .floor-body (1 & 8 ca
     }));
     assert.deepEqual(phoneScroll, { winY: 0, docTop: 0, bodyTop: 0 }, `phone outer page must not scroll (${JSON.stringify(phoneScroll)})`);
     await context.close();
+  });
+});
+
+test("Floor supervision opt-in shows one state per card with One Chat and stacks on phone", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.parse("2026-12-31T17:00:00Z");
+    const fx = makeReachFixtures(6, 7, 21, now);
+    linkMovingSteps(fx, "solid-w42-restart-mutex");
+    fx.agents.find(agent => agent.id === "hw-m-1").labels.part = "prom-crane/p1";
+    const work = fx.status.work.find(work => work.workId === "d-item-2");
+    work.publish.sha = "abc0001";
+    const recorded = fx.status.laneNext[`${P}/dock`].find(unit => unit.id === work.workId);
+    fx.status.work.push({
+      workId: "confirm-dock-access", project: P, lane: "dock", state: "parked",
+      nextAction: "Confirm dock access",
+      retired: { outcome: "needs-owner", reason: "AUTHORITY_REQUIRED", ts: new Date(now - 90_000).toISOString() },
+    });
+    fx.status.laneFeatureUnits = {
+      [`${P}/dock`]: [{
+        ...recorded, status: " DONE ", commit: work.publish.sha,
+        completion: { scope: "milestone", outcomes: [{ title: "Walkthrough", detail: "Open the dock checklist from the berth menu." }] },
+      }],
+    };
+    const base = `${baseUrl}/?team=${P}&focus=1&agent=station%3Atimeline`;
+    const shots = process.env.FLOOR_SUPERVISION_SHOTS_DIR;
+    const previewTestId = "floor-supervision";
+    const mapTestId = "floor-map";
+    const variants = [
+      { width: 1440, height: 900 },
+      { width: 1920, height: 1080 },
+      { width: 412, height: 960 },
+      { width: 320, height: 720 },
+    ];
+
+    for (const { width, height } of variants) {
+      const phone = width <= 412;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width, height }, isMobile: phone, hasTouch: phone, colorScheme: "dark" },
+        initScript: makeInitScript(fx.agents),
+        routeHandlers: makeRoutes(fx),
+      });
+      await page.clock.setFixedTime(now);
+      if (phone) {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 20, right: 8, bottom: 16, left: 8 } });
+      }
+      if (width === 1440) {
+        await page.goto(base);
+        await page.getByTestId(mapTestId).waitFor();
+        assert.equal(await page.getByTestId(previewTestId).count(), 0);
+        assert.equal(await page.getByTestId("floor-supervision-toggle").count(), 0);
+      }
+      await page.goto(`${phone ? `${baseUrl}/?team=${P}` : base}&floor-supervision`);
+      if (phone) await page.getByRole("tab", { name: "Timeline" }).click();
+      const preview = page.getByTestId(previewTestId);
+      const bands = ["Moving", "Frozen", "Coming"].map(label => preview.getByRole("region", { name: label }));
+      for (const band of bands) {
+        await band.getByRole("button", { name: /^\d+ more/ }).waitFor();
+        assert.equal(await band.getByTestId("floor-supervision-card").count(), 3);
+      }
+      const boxes = await Promise.all(bands.map(band => band.boundingBox()));
+      const bounds = await preview.boundingBox();
+      assert.ok(boxes.every(box => box && box.x >= bounds.x && box.x + box.width <= bounds.x + bounds.width + 1));
+      if (phone) {
+        assert.ok(boxes.every(box => box.x >= 8 && box.x + box.width <= width - 8));
+        assert.ok(boxes[0].y + boxes[0].height <= boxes[1].y && boxes[1].y + boxes[1].height <= boxes[2].y);
+      } else {
+        const chat = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Overlord chat" });
+        await chat.waitFor();
+        const chatBox = await chat.boundingBox();
+        assert.ok(boxes.every(box => box.y === boxes[0].y && box.y + box.height <= height));
+        assert.ok(boxes[0].x < boxes[1].x && boxes[1].x < boxes[2].x && boxes[2].x + boxes[2].width <= chatBox.x);
+        assert.ok(await preview.evaluate(el => {
+          const body = el.closest(".floor-body");
+          return body.scrollTop === 0 && body.scrollHeight <= body.clientHeight;
+        }), "the closed preview fits without a scrollbar");
+      }
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      assert.equal(await page.getByTestId(mapTestId).count(), 0);
+
+      if (shots && (width === 1440 || width === 412)) {
+        await page.screenshot({ path: path.join(shots, `floor-supervision-${width}.png`) });
+      }
+
+      for (const band of bands) {
+        const more = band.getByRole("button", { name: /^\d+ more/ });
+        await more.click();
+        const fewer = band.getByRole("button", { name: /^Show fewer/ });
+        assert.equal(await fewer.getAttribute("aria-expanded"), "true");
+        assert.ok(await band.getByTestId("floor-supervision-card").count() > 3);
+        await fewer.click();
+        assert.equal(await band.getByTestId("floor-supervision-card").count(), 3);
+      }
+
+      const moving = bands[0].getByTestId("floor-supervision-card").filter({ hasText: "Tide Lock Controls" });
+      assert.match(await moving.innerText(), /Feature/);
+      assert.match(await moving.innerText(), /Part of Gate loop/);
+      assert.doesNotMatch(await moving.innerText(), /Reviewing tide lock scroll checks/);
+      await moving.getByRole("button", { name: "Inspect Tide Lock Controls" }).click();
+      const inspector = page.getByTestId("floor-inspector");
+      await inspector.waitFor();
+      assert.match(await inspector.innerText(), /Reviewing tide lock scroll checks from an earlier turn\./);
+      await page.getByTestId("floor-inspector-close").click();
+      assert.equal(await inspector.count(), 0);
+
+      const summary = preview.locator(".floor-supervision-landed summary");
+      const landed = preview.locator(".floor-supervision-landed").getByTestId("floor-supervision-card");
+      await summary.click();
+      const outcome = landed.filter({ hasText: "Open the dock checklist from the berth menu." });
+      assert.equal(await outcome.count(), 1, (await landed.allTextContents()).join("\n"));
+      assert.match(await outcome.innerText(), /Milestone/);
+      const count = await landed.count();
+      assert.ok(count > 0);
+      assert.equal(await summary.innerText(), `${count} landed today`);
+      await summary.click();
+
+      const map = page.getByTestId("floor-supervision-map");
+      await map.click();
+      await page.getByTestId(mapTestId).waitFor();
+      assert.equal(await preview.count(), 0);
+      await map.click();
+      await preview.waitFor();
+      const toggle = page.getByTestId("floor-supervision-toggle");
+      await toggle.click();
+      await page.getByTestId(mapTestId).waitFor();
+      assert.equal(await preview.count(), 0);
+      await toggle.click();
+      await preview.waitFor();
+      await context.close();
+    }
   });
 });

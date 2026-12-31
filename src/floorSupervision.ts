@@ -193,7 +193,7 @@ function completionLookup({ projectId, status }: Options) {
     const work = workId ? works.get(idKey(workId)) : null;
     const task = work ? tasks.get(`${project}/${idKey(work.lane)}/${idKey(work.workId)}`) : null;
     const publishedSha = work?.publish?.sha;
-    const completion = task?.status === "done" && (!task.commit || !publishedSha || shasMatch(task.commit, publishedSha))
+    const completion = task && idKey(task.status) === "done" && (!task.commit || !publishedSha || shasMatch(task.commit, publishedSha))
       ? task.completion : undefined;
     const attempts = work?.dispatch?.attempts;
     return {
@@ -260,14 +260,12 @@ export function buildFloorSupervision(model: FloorModel, options: Options): Floo
     const evidence = options.evidenceByRowKey?.get(key);
     const recorded = lookupCompletion(entry.source === "finished" ? entry.item.completionWorkId : undefined);
     const feature = textFeature(key) ?? textFeature(inspector?.featureKey);
-    const waitingRestart = (entry.source === "finished" && entry.item.subLabel === "Waiting for restart")
-      || (entry.source === "map" && entry.item.tileState === "waiting-restart");
     const context: CardContext = {
       key,
       title: item.title,
       inspectKey: inspector ? item.key : null,
       scope: evidence?.scope ?? recorded.scope ?? (textFeature(key) ? "Feature" : null),
-      outcome: clean(evidence?.outcome) ?? recorded.outcome ?? (landed || waitingRestart ? "Added to the project" : null),
+      outcome: clean(evidence?.outcome) ?? recorded.outcome ?? (landed ? "Added to the project" : null),
       part: lookupPart(evidence?.partRef,
         inspector?.agentId ? [inspector.agentId, ...recorded.agentIds] : recorded.agentIds, feature),
     };
