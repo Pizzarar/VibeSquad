@@ -260,10 +260,12 @@ test("duty hook: boot queues a Usage card, and an inbox failure still leaves a n
     assert.equal(entries.filter((entry) => entry.type === "needs-you").length, 0);
     const ask = entries.find((entry) => entry.type === "blocker" && entry.text.includes("zzz/other"));
     assert.ok(ask);
+    assert.equal(ask.lane, "vibesquad");
     // idea-3461: the stored card id is derived under the hook's Squad, not runDriftCheck's "vibesquad" default.
     const stMissing = JSON.parse(fs.readFileSync(path.join(dir, "missing.json"), "utf8"));
     assert.equal(stMissing.raised["zzz/other|new"].itemId, logItemId("no-usage", ask));
     assert.notEqual(stMissing.raised["zzz/other|new"].itemId, logItemId("vibesquad", ask));
+    assert.equal(stMissing.raised["zzz/other|new"].type, "blocker");
   } finally {
     prevHome === undefined ? delete process.env.VIBESQUAD_HOME : (process.env.VIBESQUAD_HOME = prevHome);
     prevTeams === undefined ? delete process.env.VIBESQUAD_TEAMS_FILE : (process.env.VIBESQUAD_TEAMS_FILE = prevTeams);
@@ -294,36 +296,58 @@ const cases = {
   retiring: { rows: [row({ id: "a/x", retireDate: "2026-12-15" })], on: lists(["a/x"]), off: lists(["a/x"]), clear: [row({ id: "a/x", retireDate: null })] },
 };
 for (const [kind, c] of Object.entries(cases)) {
-  test(`${kind}: the card closes (via log, type decision) when the condition clears; a failed probe does not close it`, async () => {
+  test(`${kind}: a raised blocker skips the closing decision log when cleared and re-arms; a failed probe does not clear it`, async () => {
     const file = tmp();
     const a = await runClose(c.rows, c.on, file);
     assert.equal(a.asks.length, 1);
+    assert.equal(a.asks[0].type, "blocker");
+    assert.equal(a.asks[0].lane, "vibesquad");
     assert.equal(a.closes.length, 0);
     const id = logItemId("vibesquad", a.asks[0]);
     assert.match(id, /^ny-[0-9a-f]{20}$/);
     const fail = await runClose(c.rows, { opencode: { loaded: false, ids: [] } }, file);
     assert.equal(fail.closes.length, 0, "a failed probe never closes");
+    assert.ok(Object.keys(readDriftState(file).raised).length > 0, "a failed probe keeps the raised key");
     const ok = await runClose(c.clear ?? c.rows, c.off, file);
-    assert.equal(ok.closes.length, 1);
-    assert.equal(ok.closes[0].type, "decision");
-    assert.deepEqual(ok.closes[0].closes, [id]);
-    assert.equal((await runClose(c.clear ?? c.rows, c.off, file)).closes.length, 0, "closes once");
+    assert.equal(ok.closes.length, 0, "idea-4630 L2: blocker has no Decide card, so clearing skips decision log");
+    assert.equal(readDriftState(file).pendingCloses, undefined);
+    assert.deepEqual(readDriftState(file).raised, {}, "clearing re-arms the condition");
+    const again = await runClose(c.rows, c.on, file);
+    assert.equal(again.asks.length, 1, "re-armed condition raises again when drift returns");
   });
 }
 
-test("idea-3461: a failed state write logs no close (no duplicate close on the retry); a good write closes once under the given team", async () => {
+test("idea-4630 L2: a legacy needs-you entry still emits a closing decision log when cleared", async () => {
+  const file = tmp();
+  const c = cases.new;
+  const legacy = logItemId("vibesquad", { ts: "2026-12-01T00:00:00.000Z", agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", text: "old card" });
+  fs.writeFileSync(file, JSON.stringify({ raised: { "a/fresh|new": { at: "2026-12-01T00:00:00Z", provider: "opencode", itemId: legacy, team: "vibesquad" } }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));
+  const fail = await runClose(c.rows, { opencode: { loaded: false, ids: [] } }, file);
+  assert.equal(fail.closes.length, 0, "a failed probe never closes");
+  const ok = await runClose(c.rows, c.off, file);
+  assert.equal(ok.closes.length, 1);
+  assert.equal(ok.closes[0].type, "decision");
+  assert.deepEqual(ok.closes[0].closes, [legacy]);
+  assert.equal((await runClose(c.rows, c.off, file)).closes.length, 0, "closes once");
+});
+
+test("idea-3461: a failed state write logs no close (no duplicate close on the retry); a good write closes a legacy card once under the given team", async () => {
   const file = tmp();
   const c = cases.new;
   const a = await runClose(c.rows, c.on, file, { team: "squad-z" });
   const id = logItemId("squad-z", a.asks[0]);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).raised["a/fresh|new"].itemId, id);
-  fs.mkdirSync(`${file}.${process.pid}.tmp`); // the temp-file write now fails
+  // Seed a legacy needs-you entry (no type: "blocker") to verify close ordering around state writes.
+  const legacyFile = tmp();
+  const legacyId = logItemId("squad-z", { ts: "2026-12-01T00:00:00.000Z", agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", text: "legacy card" });
+  fs.writeFileSync(legacyFile, JSON.stringify({ raised: { "a/fresh|new": { at: "2026-12-01T00:00:00Z", provider: "opencode", itemId: legacyId, team: "squad-z" } }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));
+  fs.mkdirSync(`${legacyFile}.${process.pid}.tmp`); // the temp-file write now fails
   const entries = [];
-  await assert.rejects(runDriftCheck({ rows: c.rows, probe: async () => c.off, log: (e) => entries.push(e), now: NOW, file, team: "squad-z" }));
+  await assert.rejects(runDriftCheck({ rows: c.rows, probe: async () => c.off, log: (e) => entries.push(e), now: NOW, file: legacyFile, team: "squad-z" }));
   assert.deepEqual(entries.filter((e) => e.type === "decision"), [], "no close before the state is saved");
-  fs.rmdirSync(`${file}.${process.pid}.tmp`);
-  const ok = await runClose(c.rows, c.off, file, { team: "squad-z" });
-  assert.deepEqual(ok.closes.map((e) => e.closes), [[id]]);
+  fs.rmdirSync(`${legacyFile}.${process.pid}.tmp`);
+  const ok = await runClose(c.rows, c.off, legacyFile, { team: "squad-z" });
+  assert.deepEqual(ok.closes.map((e) => e.closes), [[legacyId]]);
   // newText stays within the 240-char field, so the id derived from the logged entry matches the stored one.
   const many = Array.from({ length: 40 }, (_, i) => `vendor/model-${i}-with-a-long-name`);
   const big = await runClose([row({ id: "a/x" })], lists(["a/x", ...many]), tmp(), { team: "squad-z" });
@@ -382,8 +406,8 @@ test("idea-4053 L1: two same-timestamp drift cards: clearing one closes only tha
 test("idea-4053 L2: a close whose append throws is kept in the state and retried on the next run", async () => {
   const file = tmp();
   const c = cases.new;
-  const a = await runClose(c.rows, c.on, file, { team: "squad-z" });
-  const id = logItemId("squad-z", a.asks[0]);
+  const id = logItemId("squad-z", { ts: "2026-12-01T00:00:00.000Z", agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", text: "legacy card" });
+  fs.writeFileSync(file, JSON.stringify({ raised: { "a/fresh|new": { at: "2026-12-01T00:00:00Z", provider: "opencode", itemId: id, team: "squad-z" } }, off: {}, tick: 0, lastRunAt: 0, retryAfter: 0 }));
   const failing = await runDriftCheck({ rows: c.rows, probe: async () => c.off, log: () => { throw new Error("append failed"); }, now: NOW, file, team: "squad-z" });
   assert.equal(failing.failed, false);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).pendingCloses, [id]);

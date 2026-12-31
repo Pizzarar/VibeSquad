@@ -11406,7 +11406,7 @@ ${detail}` : text, refs: [d.setId] };
           file: driftCfg.file,
           weekly: !boot,
           probe: driftCfg.probe ?? (() => liveLists({ probeModelLists, codexListedModels })),
-          log: (entry: any) => appendLog(team, { agent: "model-drift", lane: "model-agnostic-ops", type: "blocker", ...entry }),
+          log: (entry: any) => appendLog(team, { agent: "model-drift", lane: "vibesquad", type: "blocker", ...entry }),
           queueResearch: async (ideas: string[]) => {
             try {
               const add = deps.queueInboxCard ?? ((body: any, scope: any) => addInboxCardsAsync(body, undefined, scope));

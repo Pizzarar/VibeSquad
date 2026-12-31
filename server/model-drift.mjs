@@ -241,7 +241,8 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
       // keep the legacy "vibesquad"-derived id and never re-derive under the current team. No id at all: nothing to close.
       const ent = entryOf(st.raised[k]);
       const itemId = ent.itemId;
-      if (typeof itemId === "string" && itemId) {
+      // idea-4630: blocker alerts have no Decide card to close; only legacy needs-you entries emit a closing decision log.
+      if (typeof itemId === "string" && itemId && ent.type !== "blocker") {
         cleared.add(itemId);
         // idea-4053 L1: a pre-team-scoping card in a non-default Squad was logged to THIS Squad's log but its saved id was derived
         // under "vibesquad", so closing the saved id never matches the open card. Also close the id the card really has here.
@@ -268,23 +269,23 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
     if (!still && (goneVisible(lists[row?.provider]) || row?.status !== "active")) delete st.off[k];
   }
   // the alert's id is derived (decisions.mjs logItemId) from the entry we stamp with our own ts; the duties hook keeps it.
-  // idea-4630: log as `blocker` to lane model-agnostic-ops (lead wake, never an owner needs-you card).
+  // idea-4630: log as `blocker` to the hub lane (`vibesquad`, the Overlord's lane) — lead wake, never an owner needs-you card.
   const logWithId = (entry) => {
-    const full = { ts: new Date(now).toISOString(), agent: "model-drift", lane: "model-agnostic-ops", type: "blocker", ...entry };
+    const full = { ts: new Date(now).toISOString(), agent: "model-drift", lane: "vibesquad", type: "blocker", ...entry };
     log(full);
-    return logItemId(team, full);
+    return { itemId: logItemId(team, full), type: full.type };
   };
   const raised = [];
   const research = [];
   const stamp = new Date(now).toISOString();
-  const mark = (c, itemId) => {
+  const mark = (c, itemId, type = "blocker") => {
     const key = changeKey(c);
     if (c.kind === "workaround-ttl") {
       const { since, for: task } = c.row.workaround;
       st.raised[key] = { at: stamp, provider: c.provider, since, for: task };
     } else {
       if (!st.raised[key]) research.push(`${c.kind}: ${c.id} (${stamp.slice(0, 10)})`);
-      st.raised[key] = { at: stamp, provider: c.provider, ...(typeof itemId === "string" && itemId ? { itemId, team } : {}) };
+      st.raised[key] = { at: stamp, provider: c.provider, ...(typeof itemId === "string" && itemId ? { itemId, team, type } : {}) };
     }
   };
   let replacements;
@@ -300,13 +301,14 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
       replacement = replacements.get(c.id.toLowerCase()) ?? replacements.get(c.row.workaround.for.toLowerCase());
     }
     const entry = needsYouFor({ ...c, replacement });
-    mark(c, logWithId(entry));
+    const logged = logWithId(entry);
+    mark(c, logged.itemId, logged.type);
     raised.push(entry);
   }
   for (const [provider, cs] of newBy) {
     const entry = needsYouFor({ kind: "new", provider, id: cs[0].id, ids: cs.map((x) => x.id) });
-    const itemId = logWithId(entry);
-    for (const c of cs) mark(c, itemId); // every id counts as sent (the card says "+N more" past the field limit)
+    const logged = logWithId(entry);
+    for (const c of cs) mark(c, logged.itemId, logged.type); // every id counts as sent (the card says "+N more" past the field limit)
     raised.push(entry);
   }
   // a run with a failed (or no) list does not count as done: retry in DRIFT_RETRY_MS, not next week
