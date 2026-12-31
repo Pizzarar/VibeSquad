@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { routesOfFamily } from "../server/provider-registry.mjs";
 import { quotaWindowCaps } from "../server/provider-failover.mjs";
-import { createIdleLaneKick, openPlanBlocks, runningLaneWorkers, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
+import { createIdleLaneKick, openPlanBlocks, openSpecBlocks, runningLaneWorkers, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
 import { readSchedulerState } from "../server/studio-scheduler.mjs";
 
 const TEAMS = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug" }, { id: "art" }] }];
@@ -762,4 +762,157 @@ test("runningLaneWorkers (idea-2871): a whitespace-only team or lane label count
   assert.equal(runningLaneWorkers([mk({ team: "   ", lane: "solid" })], target, blankTeam, "solid").length, 0);
   assert.equal(runningLaneWorkers([mk({ team: "t", lane: "   " })], target, "t", safeSegment("   ")).length, 0);
   assert.equal(runningLaneWorkers([mk({ team: "t", lane: "solid" })], target, "t", "solid").length, 1);
+});
+
+test("openSpecBlocks (idea-4525): ignores narrative rule bullets and accepts state fields and block headings", () => {
+  const s10Rule = "- S10 runs on the forge (Linux) ONLY via `tools/run_godot.sh s10 --seed N ...` (queues through the vs slot pool; ... never cancel/retry a queued run; ...)";
+  const r12Rule = "- R12: worker prompts open with `cd <abs worktree> || exit; pwd`; no reset/checkout/stash/clean in the shared main checkout.";
+  const md = [
+    "# Economy Balance",
+    "",
+    "## Rules",
+    s10Rule,
+    r12Rule,
+    "- S10: runs on the forge ONLY via `tools/run_godot.sh` (queues through pool; never retry a queued run)",
+    "- S11: todo calibrate",
+    "- **S12**: pending review",
+    "- **S13** open slice",
+    "- S14 — running",
+    "- S15 - in progress",
+    "- S16 | queued",
+    "- S17-RUNS: todo not a separator",
+    "- S18: open with `cd /tmp`",
+    "- S19: queued through the pool",
+    "- S20: long description here. Not started.",
+    "- S21: long description here. Status: todo.",
+    "- S22: long description **pending** notes",
+    "- S23: long description `queued` notes",
+    "- S24: done. Status: todo.",
+    "- S25: **DONE (merged 2956ae9f)** still going",
+    "- S26: long description (open)",
+    "- S27: **open with caution**",
+    "- S28: not yet done",
+    "",
+    "## In flight",
+    "- B1 running narrative description ok",
+    "- R12: worker prompts open with `cd <abs worktree> || exit; pwd`; no reset/checkout/stash/clean in the shared main checkout.",
+    "",
+    "## Units",
+    "- U1 (this): layout spec format + first spec. Plain JSON, one file per screen under `docs/lanes/drawing-board/specs/`, validated by `src/wireframeSpec.ts`.",
+    "- U2: canvas UI (reuse `Bbox`/`Point` from `src/darkroomAnnotate.ts`). Not started.",
+    "- U3: mockup-vs-built diff + @blueprint link (`src/BlueprintView.tsx`). Not started.",
+    "",
+    "## Blocks",
+    "- K4 notes before pending",
+    "",
+    "## Plan",
+    "- P2 some notes then pending",
+    "",
+    "## Accepted residuals",
+    "- R13 rule note saying queued later in the line",
+  ].join("\n");
+  assert.deepEqual(openSpecBlocks(md), [
+    "spec block S11",
+    "spec block S12",
+    "spec block S13",
+    "spec block S14",
+    "spec block S15",
+    "spec block S16",
+    "spec block S20",
+    "spec block S21",
+    "spec block S22",
+    "spec block S23",
+    "spec block S26",
+    "spec block B1",
+    "spec block U2",
+    "spec block U3",
+    "spec block K4",
+    "spec block P2",
+  ]);
+  // Brainstorm-brief openPlanBlocks behavior stays unchanged on the same rule line.
+  assert.deepEqual(openPlanBlocks(s10Rule), ["plan block S10"]);
+});
+
+test("openSpecBlocks (idea-4525): trailing status works even without a block heading", () => {
+  const md = [
+    "- U2: canvas UI (reuse `Bbox`/`Point` from `src/darkroomAnnotate.ts`). Not started.",
+    "- U3: mockup-vs-built diff + @blueprint link (`src/BlueprintView.tsx`). Not started.",
+    "- U4: already shipped. **Not started.**",
+    "- U5: already shipped. Status: todo.",
+    "- U6: already shipped. Status: done.",
+    "- U7: already shipped. Blocked.",
+  ].join("\n");
+  let held = 0;
+  assert.deepEqual(openSpecBlocks(md, () => { held++; }), [
+    "spec block U2",
+    "spec block U3",
+    "spec block U4",
+    "spec block U5",
+  ]);
+  assert.equal(held, 1);
+});
+
+test("openSpecBlocks (idea-4525): sweep every docs/lanes/*/SPEC.md without crashing", (t) => {
+  const lanesDir = path.join(process.cwd(), "docs", "lanes");
+  const hits = [];
+  for (const entry of fs.readdirSync(lanesDir).sort()) {
+    const specPath = path.join(lanesDir, entry, "SPEC.md");
+    if (!fs.existsSync(specPath)) continue;
+    const text = fs.readFileSync(specPath, "utf8");
+    const tasksPath = path.join(lanesDir, entry, "TASKS.json");
+    const units = fs.existsSync(tasksPath)
+      ? (JSON.parse(fs.readFileSync(tasksPath, "utf8")).units ?? [])
+      : [];
+    const found = openSpecBlocks(text, undefined, units);
+    hits.push(`${entry}: ${found.length ? found.join(", ") : "(none)"}`);
+  }
+  t.diagnostic(`SPEC sweep (${hits.length} files):\n  ${hits.join("\n  ")}`);
+  assert.ok(hits.length > 0);
+});
+
+test("openSpecBlocks (idea-4525): suppresses blocks matched by closed TASKS units when no open unit matches", () => {
+  const md = [
+    "- S10: todo spec",
+    "- S1: todo check whole token",
+    "- S11: todo done unit",
+    "- S12: todo superseded unit",
+    "- S13: todo dropped unit",
+    "- S14: todo mixed open and blocked",
+    "- S15: todo partial id only",
+  ].join("\n");
+  const units = [
+    { id: "ECO-T5-S10-SPEC", status: "blocked" },
+    { id: "ECO-T5-S10-RUNS", status: "blocked" },
+    { id: "eco_s11_impl", status: "done" },
+    { id: "ECO-S12", status: "superseded" },
+    { id: "ECO-S13-OLD", status: "dropped" },
+    { id: "ECO-S14-A", status: "blocked" },
+    { id: "ECO-S14-B", status: "todo" },
+    { id: "ECO-S150-SPEC", status: "blocked" },
+  ];
+  assert.deepEqual(openSpecBlocks(md, undefined, units), [
+    "spec block S1",
+    "spec block S14",
+    "spec block S15",
+  ]);
+});
+
+test("laneOpenWork (idea-4525): includeSpec drops S10 rule line and suppresses blocked TASKS matches", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-spec-"));
+  dirs.push(home);
+  fs.mkdirSync(path.join(home, "docs", "lanes", "eco"), { recursive: true });
+  fs.writeFileSync(path.join(home, "docs", "lanes", "eco", "SPEC.md"), [
+    "# ECO",
+    "- S10 runs on the forge (Linux) ONLY via `tools/run_godot.sh s10 --seed N ...` (queues through the vs slot pool; ... never cancel/retry a queued run; ...)",
+    "- S11: todo open block",
+    "- S12: todo closed by tasks",
+  ].join("\n"));
+  fs.writeFileSync(path.join(home, "docs", "lanes", "eco", "TASKS.json"), JSON.stringify({
+    units: [{ id: "ECO-T5-S12-SPEC", status: "blocked" }],
+  }));
+  const items = await laneOpenWork({
+    teamId: "vs", laneId: "eco", rootDir: home, baseHome: home,
+    includeSpec: true, inbox: async () => [],
+  });
+  assert.deepEqual(items, ["spec block S11"]);
 });
