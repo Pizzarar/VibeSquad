@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { routesOfFamily } from "../server/provider-registry.mjs";
 import { quotaWindowCaps } from "../server/provider-failover.mjs";
-import { createIdleLaneKick, openPlanBlocks, openSpecBlocks, runningLaneWorkers, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText, queuedTipsFromHubLogText, armedWatchItems } from "../server/idle-lane-kick.mjs";
+import { createIdleLaneKick, openPlanBlocks, openSpecBlocks, runningLaneWorkers, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, blockerHeldFromLogText, readCapFamilies, kickText, queuedTipsFromHubLogText, armedWatchItems, IDLE_KICK_QUEUED_TTL_MS } from "../server/idle-lane-kick.mjs";
 import { readSchedulerState } from "../server/studio-scheduler.mjs";
 
 const TEAMS = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug" }, { id: "art" }] }];
@@ -1337,7 +1337,7 @@ test("idea-4484: Hub log Queued entry skips accepted card even when card.updated
       text: "Queued (@bug): fix-branch-xyz @ deadbeef123 (lands next)",
     },
   ];
-  const parsed = queuedTipsFromHubLogText(hubLog.map((e) => JSON.stringify(e)).join("\n"));
+  const parsed = queuedTipsFromHubLogText(hubLog.map((e) => JSON.stringify(e)).join("\n"), nowMs);
   assert.equal(parsed.activeIdeas.has("idea-4469"), true);
   assert.equal(parsed.activeIdeas.has("idea-4471"), true);
   assert.equal(parsed.tokenActive("fix-branch-xyz"), true);
@@ -1564,4 +1564,216 @@ test("idea-4579: injected armedOwners stub stays lane-wide for backwards compati
   s.advance(20 * MIN);
   assert.deepEqual(await s.tick(), []);
   assert.deepEqual(s.sent, []);
+});
+
+// ---- Grok Bug1517 repair: H1 / M1 / M2 / M3 / L2 / L4 --------------------------------------------------------------
+
+test("idea-4484 (H1/M3): idea-id release clears tokens from that queued line so linked TASKS unit cards reopen", async () => {
+  const nowMs = Date.parse("2026-12-31T15:00:00Z");
+  const hubLog = [
+    { ts: "2026-12-31T14:00:00.000Z", type: "decision", text: "Queued (@bug): idea-4469 (desk-slot-branch @ 6aa36df19cdc)" },
+    { ts: "2026-12-31T14:30:00.000Z", type: "done", text: "idea-4469 landed" },
+  ];
+  const parsed = queuedTipsFromHubLogText(hubLog.map((e) => JSON.stringify(e)).join("\n"), nowMs);
+  assert.equal(parsed.activeIdeas.has("idea-4469"), false);
+  assert.equal(parsed.tokenActive("desk-slot-branch"), false);
+  assert.equal(parsed.tokenActive("6aa36df19cdc"), false);
+  assert.equal(parsed.tokenActive("6aa36df"), false);
+
+  for (const status of ["blocked", "done"]) {
+    const s = setupIdleKick({
+      startAt: nowMs,
+      hubLog,
+      tasks: [{ id: "u-4469", status, branch: "desk-slot-branch", commit: "6aa36df19cdc", goal: "Links idea-4469" }],
+      inbox: [
+        { id: "idea-4469", title: "Desk slot", teamId: "vs", laneId: "bug", status: "accepted" },
+        { id: "idea-4470", title: "Direct branch card", teamId: "vs", laneId: "bug", status: "accepted", branch: "desk-slot-branch", commit: "6aa36df" },
+      ],
+    });
+    const items = await laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: s.home, baseHome: s.home, hubLaneId: "vs", nowMs });
+    assert.deepEqual(items, ["idea-4469 Desk slot", "idea-4470 Direct branch card"], `expected open with ${status} unit`);
+  }
+
+  // Multi-idea queued line: releasing one idea id clears that queued line's tokens while leaving the other idea id active.
+  const multiLog = [
+    { ts: "2026-12-31T14:00:00.000Z", type: "decision", text: "Queued (@desk): idea-4469+4471 (desk-multi-branch @ 7bb47ae20ded)" },
+    { ts: "2026-12-31T14:30:00.000Z", type: "done", text: "idea-4469 landed" },
+  ];
+  const multi = queuedTipsFromHubLogText(multiLog.map((e) => JSON.stringify(e)).join("\n"), nowMs);
+  assert.equal(multi.activeIdeas.has("idea-4469"), false);
+  assert.equal(multi.activeIdeas.has("idea-4471"), true);
+  assert.equal(multi.tokenActive("desk-multi-branch"), false);
+  assert.equal(multi.tokenActive("7bb47ae20ded"), false);
+});
+
+test("idea-4484 (H1): done TASKS unit never counts as landing-pending even with unreleased Queued line", async () => {
+  const nowMs = Date.parse("2026-12-31T15:00:00Z");
+  const s = setupIdleKick({
+    startAt: nowMs,
+    hubLog: [
+      { ts: "2026-12-31T14:00:00.000Z", type: "decision", text: "Queued (@bug): idea-4469 (desk-done-branch @ 6aa36df19cdc, PASS)" },
+    ],
+    tasks: [
+      { id: "u-done", status: "done", branch: "desk-done-branch", commit: "6aa36df19cdc", goal: "idea-4469 Opus PASS 0/0/0" },
+    ],
+    inbox: [
+      { id: "idea-4469", title: "Already done", teamId: "vs", laneId: "bug", status: "accepted" },
+      { id: "idea-4470", title: "Same branch card", teamId: "vs", laneId: "bug", status: "accepted", branch: "desk-done-branch" },
+    ],
+  });
+  const items = await laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: s.home, baseHome: s.home, hubLaneId: "vs", nowMs });
+  assert.deepEqual(items, ["idea-4469 Already done", "idea-4470 Same branch card"]);
+});
+
+test("idea-4484 (M1/M3): tokenActive matches whole branch/SHA tokens and >=7 SHA prefixes without substring false matches", () => {
+  const nowMs = Date.parse("2026-12-31T15:00:00Z");
+  const hubLog = [
+    { ts: "2026-12-31T14:00:00.000Z", type: "decision", text: "Queued (@bug): fix-branch-xyz-2 origin/other-branch my-fix-branch-xyz bug-deadbeef12-foo deadbeef1234xyz" },
+    { ts: "2026-12-31T14:05:00.000Z", type: "decision", text: "Queued (@bug): (real-branch.) abc1234..def5678 6aa36df19cdc" },
+    { ts: "2026-12-31T14:10:00.000Z", type: "done", text: "real-branch-2 landed" },
+  ];
+  const parsed = queuedTipsFromHubLogText(hubLog.map((e) => JSON.stringify(e)).join("\n"), nowMs);
+
+  // Substring false matches must stay false.
+  assert.equal(parsed.tokenActive("fix-branch-xyz"), false);
+  assert.equal(parsed.tokenActive("other-branch"), false);
+  assert.equal(parsed.tokenActive("deadbeef12"), false);
+  assert.equal(parsed.tokenActive("deadbeef1234"), false);
+  assert.equal(parsed.tokenActive("006aa36df"), false);
+  assert.equal(parsed.tokenActive("6aa36de"), false);
+
+  // Exact tokens, punctuation boundaries, range delimiters, and >=7 SHA prefix matches must be true.
+  assert.equal(parsed.tokenActive("real-branch"), true, "release of real-branch-2 must not release real-branch");
+  assert.equal(parsed.tokenActive("abc1234"), true);
+  assert.equal(parsed.tokenActive("def5678"), true);
+  assert.equal(parsed.tokenActive("6aa36df"), true);
+  assert.equal(parsed.tokenActive("6aa36df19cdc"), true);
+  assert.equal(parsed.tokenActive("6aa36df19cdc0000"), true);
+});
+
+test("idea-4484 (M2/M3): unreleased Hub Queued entry expires after 72h TTL and stays active just inside it", async () => {
+  const queuedTs = Date.parse("2026-12-28T15:00:00Z");
+  const hubLog = [
+    { ts: new Date(queuedTs).toISOString(), type: "decision", text: "Queued (@bug): idea-4499 (stale-branch @ deadbeef9999)" },
+  ];
+
+  // Just inside 72h: still active.
+  const insideNow = queuedTs + IDLE_KICK_QUEUED_TTL_MS - MIN;
+  const sInside = setupIdleKick({
+    startAt: insideNow,
+    hubLog,
+    inbox: [{ id: "idea-4499", title: "Still inside TTL", teamId: "vs", laneId: "bug", status: "accepted" }],
+  });
+  assert.deepEqual(
+    await laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: sInside.home, baseHome: sInside.home, hubLaneId: "vs", nowMs: insideNow }),
+    [],
+  );
+
+  // Past 72h: expired and open again.
+  const expiredNow = queuedTs + IDLE_KICK_QUEUED_TTL_MS + 1;
+  const parsed = queuedTipsFromHubLogText(hubLog.map((e) => JSON.stringify(e)).join("\n"), expiredNow);
+  assert.equal(parsed.activeIdeas.has("idea-4499"), false);
+  assert.equal(parsed.tokenActive("stale-branch"), false);
+  assert.equal(parsed.tokenActive("deadbeef9999"), false);
+
+  const sExpired = setupIdleKick({
+    startAt: expiredNow,
+    hubLog,
+    inbox: [{ id: "idea-4499", title: "Expired TTL", teamId: "vs", laneId: "bug", status: "accepted" }],
+  });
+  assert.deepEqual(
+    await laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: sExpired.home, baseHome: sExpired.home, hubLaneId: "vs", nowMs: expiredNow }),
+    ["idea-4499 Expired TTL"],
+  );
+});
+
+test("idea-4579 (L2): directory-prefix file overlap blocks nested file without false sibling prefix match", async () => {
+  const sBlock = setupIdleKick({
+    agents: [
+      ag("L", "lead", "bug"),
+      ag("OV", "lead", "vs", { status: "running" }),
+      ag("W1", "worker", "bug", { status: "running" }),
+    ],
+    tasks: [
+      { id: "unit-a", status: "running", agentId: "W1", files: ["server/"] },
+      { id: "unit-b", status: "todo", files: ["server/foo.mjs"] },
+    ],
+    watches: { sets: [{ owner: "L", items: [{ kind: "agent", ref: "W1", state: "waiting" }] }] },
+  });
+  await sBlock.tick();
+  sBlock.advance(20 * MIN);
+  assert.deepEqual(await sBlock.tick(), []);
+
+  const sFree = setupIdleKick({
+    agents: [
+      ag("L", "lead", "bug"),
+      ag("OV", "lead", "vs", { status: "running" }),
+      ag("W1", "worker", "bug", { status: "running" }),
+    ],
+    tasks: [
+      { id: "unit-a", status: "running", agentId: "W1", files: ["server/foo"] },
+      { id: "unit-b", status: "todo", files: ["server/foobar.mjs"] },
+    ],
+    watches: { sets: [{ owner: "L", items: [{ kind: "agent", ref: "W1", state: "waiting" }] }] },
+  });
+  await sFree.tick();
+  sFree.advance(11 * MIN);
+  const res = await sFree.tick();
+  assert.equal(res.length, 1);
+  assert.equal(res[0].item, "unit-b");
+});
+
+test("idea-4579 (L4): capacity nudge reuses per-unit watch scope to suggest independent unit B", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-l4-"));
+  dirs.push(home);
+  const teams = [{ id: "vs", name: "VS", paths: [home], lanes: [
+    { id: "vs", hub: true },
+    { id: "bug", standing: true },
+    { id: "art", standing: true },
+  ] }];
+  const write = (rel, val) => {
+    const p = path.join(home, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, typeof val === "string" ? val : JSON.stringify(val));
+  };
+  write("teams.json", { teams });
+  write("docs/lanes/bug/TASKS.json", {
+    units: [
+      { id: "unit-a", status: "running", agentId: "W-ext", files: ["server/a.mjs"], goal: "Active A" },
+      { id: "unit-b", status: "todo", files: ["server/b.mjs"], goal: "Independent B" },
+    ],
+  });
+  write("docs/lanes/art/TASKS.json", {
+    units: [{ id: "art-1", status: "todo", goal: "Art slice" }],
+  });
+  write("watches.json", {
+    sets: [{ owner: "LB", items: [{ kind: "agent", ref: "W-ext", state: "waiting" }] }],
+  });
+  const agents = [
+    ag("OV", "lead", "vs"),
+    ag("LB", "lead", "bug"),
+    ag("LA", "lead", "art"),
+    ag("W-ext", "worker", "art", { status: "idle" }),
+  ];
+  let t = Date.parse("2026-12-31T15:00:00Z");
+  const sent = [];
+  const kick = createIdleLaneKick({
+    rootDir: home,
+    baseHome: home,
+    env: { VS_QUIET_HOURS: "off" },
+    teams: () => teams,
+    listAgents: async () => agents,
+    send: async (id, text) => { sent.push({ id, text }); },
+    log: () => {},
+    now: () => t,
+    openNeedsYou: () => false,
+    cappedFamilies: () => [],
+  });
+  await kick.tick();
+  t += 11 * MIN;
+  await kick.tick();
+  const cap = sent.find((m) => m.id === "OV" && /fan out/i.test(m.text));
+  assert.ok(cap, `expected capacity nudge to OV, got ${JSON.stringify(sent)}`);
+  assert.match(cap.text, /bug: unit-b: Independent B/);
+  assert.doesNotMatch(cap.text, /unit-a:/);
 });

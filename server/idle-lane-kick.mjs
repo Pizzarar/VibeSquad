@@ -69,6 +69,7 @@ const NEEDS_YOU_MAX_AGE_MS = 7 * 24 * 3_600_000;
 const OPEN_DRAIN_STATES = new Set(["requested", "draining", "ready", "firing"]);
 const DRAINED_TIP_RE = /^restart-feedback:\s*drained restart\b\s*([^\s,;'"]*)/i;
 export const IDLE_KICK_BLOCKER_TTL_MS = 6 * 3_600_000; // idea-3400: how long a `blocker` entry holds the cards it names from kicks
+export const IDLE_KICK_QUEUED_TTL_MS = 72 * 3_600_000; // idea-4484: how long an unreleased Hub `queued` entry holds cards/tokens
 export const BUSY = new Set(["running", "queued", "initializing", "starting", "working"]);
 
 export const kickText = (item) => `You are idle with open work: ${item}. Pick the next and go (R13); if blocked, log needs-you.`;
@@ -501,8 +502,7 @@ function filesOverlap(a, b) {
   const af = Array.isArray(a?.files) ? a.files.map(normPath).filter(Boolean) : [];
   const bf = Array.isArray(b?.files) ? b.files.map(normPath).filter(Boolean) : [];
   if (!af.length || !bf.length) return false;
-  const set = new Set(af);
-  return bf.some((f) => set.has(f));
+  return bf.some((f) => af.some((g) => f === g || f.startsWith(`${g}/`) || g.startsWith(`${f}/`)));
 }
 
 function resolveActiveUnitScope({ agents, busyWorkers, watchItems, taskUnits }) {
@@ -662,8 +662,38 @@ function isLandingPendingUnit(u) {
   return hasCommit && LANDING_UNIT_PASS_RE.test(goal);
 }
 
-/** Hub-logged queued tips: unreleased `queued` decision/done entries (not cancelled by a later release/defer/land entry). */
-export function queuedTipsFromHubLogText(text) {
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/;
+
+function extractTokens(text) {
+  const out = new Set();
+  for (const m of String(text ?? "").toLowerCase().matchAll(/[a-z0-9][a-z0-9._/-]*[a-z0-9]/g)) {
+    for (const part of m[0].split(/\.{2,}/)) {
+      if (part) out.add(part);
+    }
+  }
+  return out;
+}
+
+function tokensMatchToken(tokens, token, isHex) {
+  if (tokens.has(token)) return true;
+  if (!isHex) return false;
+  for (const tok of tokens) {
+    if (HEX_SHA_RE.test(tok) && (tok.startsWith(token) || token.startsWith(tok))) return true;
+  }
+  return false;
+}
+
+function commitSetMatches(set, commit) {
+  if (set.has(commit)) return true;
+  if (!HEX_SHA_RE.test(commit)) return false;
+  for (const s of set) {
+    if (HEX_SHA_RE.test(s) && (s.startsWith(commit) || commit.startsWith(s))) return true;
+  }
+  return false;
+}
+
+/** Hub-logged queued tips: unreleased `queued` decision/done entries within ttlMs (not cancelled by a later release/defer/land entry, including an idea-id release for the same queued line). */
+export function queuedTipsFromHubLogText(text, nowMs = Date.now(), ttlMs = IDLE_KICK_QUEUED_TTL_MS) {
   const queuedIdeas = new Map();
   const releasedIdeas = new Map();
   const queuedEntries = [];
@@ -680,10 +710,11 @@ export function queuedTipsFromHubLogText(text) {
     if (!isQueue && !isRelease) continue;
     const ids = extractIdeaIds(hay);
     if (isQueue) {
-      queuedEntries.push({ ts, text: hay.toLowerCase() });
+      if (nowMs - ts > ttlMs) continue;
+      queuedEntries.push({ ts, ids, tokens: extractTokens(hay) });
       for (const id of ids) queuedIdeas.set(id, Math.max(queuedIdeas.get(id) ?? -Infinity, ts));
     } else {
-      releasedEntries.push({ ts, text: hay.toLowerCase() });
+      releasedEntries.push({ ts, ids, tokens: extractTokens(hay) });
       for (const id of ids) releasedIdeas.set(id, Math.max(releasedIdeas.get(id) ?? -Infinity, ts));
     }
   }
@@ -691,36 +722,67 @@ export function queuedTipsFromHubLogText(text) {
   for (const [id, qTs] of queuedIdeas) {
     if ((releasedIdeas.get(id) ?? -Infinity) < qTs) activeIdeas.add(id);
   }
+  const activeQueued = queuedEntries.filter((q) => {
+    for (const id of q.ids) {
+      if ((releasedIdeas.get(id) ?? -Infinity) >= q.ts) return false;
+    }
+    return true;
+  });
   const tokenActive = (token) => {
     const t = String(token ?? "").trim().toLowerCase();
     if (!t) return false;
-    let qTs = -Infinity;
-    for (const q of queuedEntries) if (q.text.includes(t) && q.ts > qTs) qTs = q.ts;
-    if (qTs === -Infinity) return false;
-    let rTs = -Infinity;
-    for (const r of releasedEntries) if (r.text.includes(t) && r.ts > rTs) rTs = r.ts;
-    return rTs < qTs;
+    const isHex = HEX_SHA_RE.test(t);
+    for (const q of activeQueued) {
+      if (!tokensMatchToken(q.tokens, t, isHex)) continue;
+      const released = releasedEntries.some((r) => r.ts >= q.ts && tokensMatchToken(r.tokens, t, isHex));
+      if (!released) return true;
+    }
+    return false;
   };
-  return { activeIdeas, tokenActive };
+  return { activeIdeas, tokenActive, hasActiveEntries: activeQueued.length > 0 };
 }
 
-function landingPendingMatcher(taskUnits, hubLogText) {
+function landingPendingMatcher(taskUnits, hubLogText, nowMs = Date.now()) {
   const blockedIds = new Set();
   const blockedBranches = new Set();
   const blockedCommits = new Set();
-  const hub = queuedTipsFromHubLogText(hubLogText);
-  const ideaIds = new Set(hub.activeIdeas);
+  const linkedIdeas = new Set();
+  const nonDoneIdeas = new Set();
+  const linkedBranches = new Set();
+  const nonDoneBranches = new Set();
+  const linkedCommits = new Set();
+  const nonDoneCommits = new Set();
+  const hub = queuedTipsFromHubLogText(hubLogText, nowMs);
+  const ideaIds = new Set();
   for (const u of taskUnits ?? []) {
+    const isDone = String(u?.status ?? "").trim().toLowerCase() === "done";
     const uBranch = typeof u?.branch === "string" ? u.branch.trim().toLowerCase() : "";
     const uCommit = typeof u?.commit === "string" ? u.commit.trim().toLowerCase() : "";
+    const uIdeas = extractIdeaIds(unitHaystack(u));
+    for (const id of uIdeas) {
+      linkedIdeas.add(id);
+      if (!isDone) nonDoneIdeas.add(id);
+    }
+    if (uBranch) {
+      linkedBranches.add(uBranch);
+      if (!isDone) nonDoneBranches.add(uBranch);
+    }
+    if (uCommit) {
+      linkedCommits.add(uCommit);
+      if (!isDone) nonDoneCommits.add(uCommit);
+    }
+    if (isDone) continue;
     const unitQueuedAtHub = (uBranch.length >= 6 && hub.tokenActive(uBranch)) || (uCommit.length >= 7 && hub.tokenActive(uCommit));
     if (!isLandingPendingUnit(u) && !unitQueuedAtHub) continue;
     if (u?.id) blockedIds.add(String(u.id).trim().toLowerCase());
     if (uBranch) blockedBranches.add(uBranch);
     if (uCommit) blockedCommits.add(uCommit);
-    for (const id of extractIdeaIds(unitHaystack(u))) ideaIds.add(id);
+    for (const id of uIdeas) ideaIds.add(id);
   }
-  const hasAny = blockedIds.size > 0 || blockedBranches.size > 0 || blockedCommits.size > 0 || ideaIds.size > 0 || String(hubLogText ?? "").length > 0;
+  for (const id of hub.activeIdeas) {
+    if (!linkedIdeas.has(id) || nonDoneIdeas.has(id)) ideaIds.add(id);
+  }
+  const hasAny = blockedIds.size > 0 || blockedBranches.size > 0 || blockedCommits.size > 0 || ideaIds.size > 0 || hub.hasActiveEntries;
   return (card) => {
     if (!hasAny || !card) return false;
     const cid = String(card.id ?? "").trim().toLowerCase();
@@ -728,9 +790,9 @@ function landingPendingMatcher(taskUnits, hubLogText) {
     const cUnit = String(card.unitId ?? card.unit ?? "").trim().toLowerCase();
     if (cUnit && blockedIds.has(cUnit)) return true;
     const cBranch = String(card.branch ?? "").trim().toLowerCase();
-    if (cBranch && (blockedBranches.has(cBranch) || (cBranch.length >= 6 && hub.tokenActive(cBranch)))) return true;
+    if (cBranch && (blockedBranches.has(cBranch) || (cBranch.length >= 6 && (!linkedBranches.has(cBranch) || nonDoneBranches.has(cBranch)) && hub.tokenActive(cBranch)))) return true;
     const cCommit = String(card.commit ?? "").trim().toLowerCase();
-    if (cCommit && (blockedCommits.has(cCommit) || (cCommit.length >= 7 && hub.tokenActive(cCommit)))) return true;
+    if (cCommit && (commitSetMatches(blockedCommits, cCommit) || (cCommit.length >= 7 && (!commitSetMatches(linkedCommits, cCommit) || commitSetMatches(nonDoneCommits, cCommit)) && hub.tokenActive(cCommit)))) return true;
     return false;
   };
 }
@@ -814,7 +876,7 @@ async function laneOpenWorkItems({
   let hubLogP;
   const hubLogPath = cards.length ? await resolveHubLogPath(teamId, hubLaneId, baseHome, rootDir) : "";
   const isLandingPending = cards.length
-    ? landingPendingMatcher(taskUnits, hubLogPath ? await (hubLogP ??= hubLogPath === logPath ? logText() : tailText(hubLogPath)) : "")
+    ? landingPendingMatcher(taskUnits, hubLogPath ? await (hubLogP ??= hubLogPath === logPath ? logText() : tailText(hubLogPath)) : "", nowMs)
     : () => false;
   let held = null, blocked = null;
   let spotCheckCapped;
@@ -1335,7 +1397,7 @@ export function createIdleLaneKick({
     return ov && laneControllerOf(hubId.teamId, hubId.laneId, { teams: teams() }) === "one-chat" ? "one-chat" : ov;
   }
 
-  async function nudgeIdleCapacity({ reg, agents, byLane, asleep, owners, readTickState, restartDrain, t0, results }) {
+  async function nudgeIdleCapacity({ reg, agents, byLane, asleep, watchItemsByOwner, readTickState, restartDrain, t0, results }) {
     let caps, inboxRead;
     const inbox = () => (inboxRead ??= readLaneInbox(baseHome));
     const previousIdle = capacityIdleSince;
@@ -1362,9 +1424,10 @@ export function createIdleLaneKick({
         ...options, inbox, laneLogText, capacityCardHolds: cardHolds,
         onTaskUnits: (units) => { taskUnits = units; },
       });
-      const needsYou = questionScope(pending, taskUnits ?? items.filter((i) => i.unit).map((i) => i.unit));
+      const resolvedUnits = taskUnits ?? items.filter((i) => i.unit).map((i) => i.unit);
+      const needsYou = questionScope(pending, resolvedUnits);
       const extraHold = !needsYou && await openNeedsYou?.(teamId, laneId, mates);
-      return { items, needsYou: extraHold ? "lane" : needsYou };
+      return { items, needsYou: extraHold ? "lane" : needsYou, taskUnits: resolvedUnits };
     }
 
     for (const team of reg ?? []) {
@@ -1399,30 +1462,35 @@ export function createIdleLaneKick({
       if ((ov.provider && capped(ov.provider)) || !ROLE_PROVIDER_CHAINS.implement.some((provider) =>
         !capped(provider) && effectiveProviderMode(provider, baseHome ? { profilesPath: join(baseHome, "profiles.json") } : {}) === "active")) continue;
 
-      owners ??= (await loadWatches()).owners;
+      watchItemsByOwner ??= (await loadWatches()).watchItemsByOwner;
       const idle = [];
       for (const lane of settledLanes) {
         const { laneId } = lane;
         const scope = { project: team.id, lane: laneId, role: "kick" };
         if (laneControllerOf(team.id, laneId, { teams: reg }) === "one-chat" || isWorkWakeBlocked(scope, storage) ||
-            lane.agents.some(({ a, role }) => a.pendingPermissions?.length || a.requiresAttention === true || owners.has(a.id) || (role === "lead" && restartDrain?.isDrained(a.id, team.id)))) continue;
+            lane.agents.some(({ a, role }) => a.pendingPermissions?.length || a.requiresAttention === true || (role === "lead" && restartDrain?.isDrained(a.id, team.id)))) continue;
+        const watchItems = lane.agents.flatMap(({ a }) => watchItemsByOwner.get(a.id) ?? []);
         let hasHeldWork = false;
         const markHeld = () => { hasHeldWork = true; };
-        const { items, needsYou } = await capacityWork(team.id, laneId, lane.agents.map(({ a }) => a), {
-          includeSpec: true,
+        const { items, needsYou, taskUnits } = await capacityWork(team.id, laneId, lane.agents.map(({ a }) => a), {
+          includeSpec: true, hubLaneId: hub.id,
           onHeldCard: markHeld, onBlockedUnit: markHeld, onHeldBlock: markHeld,
         });
         if (needsYou === "lane") continue;
+        const activeScope = watchItems.length
+          ? resolveActiveUnitScope({ agents, busyWorkers: [], watchItems, taskUnits })
+          : null;
+        if (activeScope?.laneWide) continue;
         const units = items.filter((i) => i.unit);
-        const [unit] = units.length ? await freeUnits(lane, units, readTickState, needsYou === "work") : [];
-        const top = unit ?? await eligibleItem(team.id, laneId, items.filter((i) => !i.unit));
-        if (top || (!items.length && !needsYou && !hasHeldWork)) idle.push({ lane: laneId, top });
+        const [unit] = units.length ? await freeUnits(lane, units, readTickState, needsYou === "work", activeScope) : [];
+        const top = unit ?? (activeScope?.unitIds?.size ? undefined : await eligibleItem(team.id, laneId, items.filter((i) => !i.unit)));
+        if (top || (!activeScope?.unitIds?.size && !items.length && !needsYou && !hasHeldWork)) idle.push({ lane: laneId, top });
       }
       if (idle.length < 2) continue;
       let squadItem;
       if (idle.some(({ top }) => !top)) {
         const mates = byLane.get(keyOf(team.id, hub.id))?.agents.map(({ a }) => a) ?? [ov];
-        const { items, needsYou } = await capacityWork(team.id, hub.id, mates, { squadInboxOnly: true });
+        const { items, needsYou } = await capacityWork(team.id, hub.id, mates, { squadInboxOnly: true, hubLaneId: hub.id });
         if (needsYou !== "lane") squadItem = await eligibleItem(team.id, hub.id, items);
       }
       if (!squadItem && !idle.some(({ top }) => top)) continue;
@@ -1465,7 +1533,7 @@ export function createIdleLaneKick({
     const hub = team?.lanes.find((l) => isHubLane(team, l));
     // The Squad inbox uses the hub's card holds and direction. Only unassigned cards may be taken here.
     if (hub && !isWorkWakeBlocked({ project: teamId, lane: hub.id, role: "kick" }, storage)) {
-      const cards = await openWork(teamId, hub.id, { squadInboxOnly: true, unassignedOnly: true });
+      const cards = await openWork(teamId, hub.id, { squadInboxOnly: true, unassignedOnly: true, hubLaneId: hub.id });
       for (const card of cards) yield { ...card, sourceLane: hub.id };
     }
     // Leave another live lane's todo queue with its own agents.
@@ -1581,12 +1649,13 @@ export function createIdleLaneKick({
       const busyWorkersList = runningLaneWorkers(agents, target, lane.teamId, lane.laneId);
       const workers = new Set(busyWorkersList.map((a) => a.id));
       const busyWorkers = workers.size > 0;
+      const hubLaneId = team?.lanes?.find((l) => isHubLane(team, l))?.id;
       if (!hub) {
         const previous = laneWorkers.get(k);
         if (busyWorkers) laneWorkers.set(k, workers);
         else laneWorkers.delete(k);
         if (previous && [...previous].some((id) => !workers.has(id))) {
-          await refreshWork(k, lane.teamId, lane.laneId, t0, {}, true);
+          await refreshWork(k, lane.teamId, lane.laneId, t0, { hubLaneId }, true);
         }
       }
       // A lead or Buddy still turning means the lane is not idle: the episode is over.
@@ -1619,7 +1688,6 @@ export function createIdleLaneKick({
       }
       const watches = await loadWatches();
       const watchItems = lane.agents.flatMap(({ a }) => watches.watchItemsByOwner.get(a.id) ?? []);
-      const hubLaneId = team?.lanes?.find((l) => isHubLane(team, l))?.id;
       let wc;
       let activeScope = { laneWide: false, unitIds: new Set(), allUnits: [] };
       if (busyWorkers || watchItems.length > 0) {
@@ -1700,15 +1768,21 @@ export function createIdleLaneKick({
       // Skip work excluded by direction without starving a later allowed item.
       // Re-read the registry at dispatch, independently of the lane/work cache.
       let top, card, inbox;
-      let hubLogP, freshTaskUnitsP;
+      let landingPendingP;
       const isCardLandingPending = async (c) => {
         if (!c) return false;
-        const hubLog = await (hubLogP ??= resolveHubLogPath(lane.teamId, hubLaneId, baseHome, rootDir).then((p) => tailText(p)));
-        const units = await (freshTaskUnitsP ??= readJsonAsync(
-          join(briefRootFor(lane.teamId, lane.laneId, rootDir), "docs", "lanes", lane.laneId, "TASKS.json"),
-          { units: [] },
-        ).then((doc) => (Array.isArray(doc?.units) ? doc.units : wc.taskUnits)));
-        return landingPendingMatcher(units, hubLog)(c);
+        landingPendingP ??= (async () => {
+          const [hubLog, doc] = await Promise.all([
+            resolveHubLogPath(lane.teamId, hubLaneId, baseHome, rootDir).then((p) => tailText(p)),
+            readJsonAsync(
+              join(briefRootFor(lane.teamId, lane.laneId, rootDir), "docs", "lanes", lane.laneId, "TASKS.json"),
+              { units: [] },
+            ),
+          ]);
+          const units = Array.isArray(doc?.units) ? doc.units : wc.taskUnits;
+          return landingPendingMatcher(units, hubLog, t0);
+        })();
+        return (await landingPendingP)(c);
       };
       for await (const candidate of work) {
         card = candidate.inboxCardId
@@ -1773,7 +1847,7 @@ export function createIdleLaneKick({
       log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-kick lane=${lane.laneId} item=${item}` });
       results.push({ lane: lane.laneId, action: "kick", item });
     }
-    await nudgeIdleCapacity({ reg, agents, byLane, asleep, owners, readTickState, restartDrain, t0, results });
+    await nudgeIdleCapacity({ reg, agents, byLane, asleep, watchItemsByOwner, readTickState, restartDrain, t0, results });
     return results;
   }
   return { tick, restoreClassic };
