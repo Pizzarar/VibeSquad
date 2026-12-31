@@ -155,6 +155,44 @@ export function codexAcpLaunch({ resolveImpl = resolveExecutable } = {}) {
 // Leave 30k of headroom before VS starts automatic lead handoff (and 80k before the default hard cap).
 const ACP_AUTO_COMPACT_TOKENS = LEAD_AUTO_HANDOFF_DEFAULT - 30_000;
 const CODEX_COMPACT_KEY = 'model_auto_compact_token_limit';
+const CODEX_STARTUP_TIMEOUT_MS = 30_000;
+const CODEX_POLICY_CONFIG_KEYS = new Set([
+  'sandbox_mode', 'sandbox_workspace_write', 'approval_policy', 'approvals_reviewer',
+  'default_permissions', 'permissions', 'profile', 'profiles',
+]);
+
+function pinCodexSandboxEnv(env, mode) {
+  const base = env ?? process.env;
+  let config;
+  try { config = JSON.parse(base.CODEX_CONFIG || '{}'); } catch (cause) {
+    throw new Error('Invalid CODEX_CONFIG while pinning the Codex sandbox', { cause });
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('CODEX_CONFIG must be an object to pin the Codex sandbox');
+  }
+  for (const key of Object.keys(config)) {
+    const table = key.split('.')[0].trim().replace(/^["']|["']$/g, '');
+    if (CODEX_POLICY_CONFIG_KEYS.has(table)) delete config[key];
+  }
+  config.sandbox_mode = mode;
+  config.approval_policy = 'on-request';
+  config.approvals_reviewer = 'user';
+  // Supply values explicitly so lower-precedence config cannot fill in writable roots or network access.
+  config.sandbox_workspace_write = {
+    writable_roots: [], network_access: false, exclude_tmpdir_env_var: false, exclude_slash_tmp: false,
+  };
+  const pinned = { ...base };
+  for (const key of Object.keys(pinned)) {
+    if (['CODEX_ACP_EXTERNAL_SANDBOX', 'CODEX_CONFIG', 'INITIAL_AGENT_MODE'].includes(key.toUpperCase())) delete pinned[key];
+  }
+  return { ...pinned, INITIAL_AGENT_MODE: mode, CODEX_CONFIG: JSON.stringify(config) };
+}
+
+function codexModeOptions(configOptions) {
+  return Array.isArray(configOptions)
+    ? configOptions.filter(o => o?.id === 'mode' || o?.category === 'mode')
+    : [];
+}
 const AGY_COMPACT_ENV = 'AGY_CLI_AUTO_COMPACT_OVERRIDE';
 
 function codexConfigMaySetCompactLimit(file, readConfig) {
@@ -533,7 +571,7 @@ export function stripProviderEnv(provider, env) {
 // roleModes: a readOnlyWorker's per-role modes (default PROVIDERS[id].roleModes); tests pin a readOnlyModes role with it.
 // allowExplicitLead: test override for PROVIDERS[id].allowExplicitLead (default null -> read from registry).
 // platform: tests pin win32, where a readOnlyWorker always runs its strict readOnlyModes mode (no git shim there).
-export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform, readCodexConfig = readFileSync } = {}) {
+export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform, readCodexConfig = readFileSync, codexStartupTimeoutMs = CODEX_STARTUP_TIMEOUT_MS } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
   const providerReadOnly = Boolean(PROVIDERS[id]?.readOnlyWorker);
@@ -611,6 +649,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const role = meta.role ?? meta.labels?.role;
       if ((worker || sourceGuard) && !env?.VS_ROLE && role) env = { ...(env ?? process.env), VS_ROLE: role };
       const reviewPolicy = Boolean(readOnly) || isReviewWorkerEnv(env) || (worker && isReviewProfile(meta.profile ?? meta.labels?.profile));
+      const codexReview = reviewPolicy || isReviewProfile(meta.profile ?? meta.labels?.profile);
+      const codexMode = id === 'codex' && (worker || isWorkerAgent(meta, {}) || codexReview)
+        ? (codexReview || meta.acpMode === 'read-only' ? 'read-only' : 'workspace-write')
+        : null;
+      if (codexMode) env = pinCodexSandboxEnv(env, codexMode);
       const gate = commandHook !== 'permission' && Boolean(env) && (Boolean(drainFile) || worker || sourceGuard);
       if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
       if (env && editPermissionConfig && (sourceGuard || worker)) guardEditPermissions(env, editPermissionConfig, cwd, worker);
@@ -651,9 +694,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const id = nextId++;
         const timer = timeoutMs && setTimeout(() => {
           pending.delete(id);
-          reject(new Error(`${method} timed out`));
+          reject(Object.assign(new Error(`${method} timed out`), { code: 'ACP_RPC_TIMEOUT' }));
         }, timeoutMs);
         pending.set(id, {
+          method,
           resolve: (value) => { clearTimeout(timer); resolve(value); },
           reject: (error) => { clearTimeout(timer); reject(error); },
         });
@@ -662,6 +706,27 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const sessionMcpServers = mcp && !readOnly ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [];
       let sessionId = null;
       let sessionReady = false;
+      let codexPolicyError;
+      let codexModeReported = false;
+      let codexModePinned = false;
+      const earlyCodexViolations = codexMode ? new Map() : null;
+      const startupRequest = (method, params) => request(method, params, codexMode ? codexStartupTimeoutMs : undefined);
+      const codexModeError = (actual) => new Error(`${name} left required Codex sandbox mode "${codexMode}" (reported "${actual ?? 'none'}")`);
+      const stopForCodexPolicy = (error) => {
+        stopped = true;
+        codexPolicyError = error;
+        lastError = error.message;
+        endRequests(error);
+        emit('error', { message: error.message });
+        killTree(child);
+      };
+      const bindSession = (id) => {
+        if (codexMode && (typeof id !== 'string' || !id)) throw new Error(`${name} did not identify the Codex session`);
+        sessionId = id;
+        const violation = earlyCodexViolations?.get(id);
+        earlyCodexViolations?.clear();
+        if (violation) throw violation;
+      };
       const handshakeRulesPending = resume
         ? (typeof resendRules === 'boolean' ? resendRules : (typeof afterCompact === 'boolean' ? afterCompact : undefined))
         : undefined;
@@ -792,10 +857,39 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             // Match this response only. Stderr can still contain an error from an earlier attempt.
             error.activeWriter = m.error.data?.reason === 'thread_active_writer' || ACTIVE_WRITER_RE.test(rpcErrorText(m.error));
             p.reject(error);
-          } else if (p) p.resolve(m.result);
+          } else if (p) {
+            if (codexModePinned && !stopped && (p.method === 'session/set_config_option' || p.method === 'session/set_model')) {
+              const widened = codexModeOptions(m.result?.configOptions).find(o => o.currentValue !== codexMode);
+              if (widened) {
+                const error = codexModeError(widened.currentValue);
+                p.reject(error);
+                stopForCodexPolicy(error);
+                return;
+              }
+            }
+            p.resolve(m.result);
+          }
         } else if (m.method === 'session/update') {
-          if (replaying) return;
           const u = m.params?.update ?? {};
+          // Policy updates can arrive during load replay or in the same stdout batch as an RPC reply.
+          if (codexMode && !stopped) {
+            const updateSession = m.params?.sessionId;
+            const reported = u.sessionUpdate === 'current_mode_update' ? [u.currentModeId]
+              : u.sessionUpdate === 'config_option_update' ? codexModeOptions(u.configOptions).map(o => o.currentValue)
+              : [];
+            for (const actual of reported) {
+              if (!sessionId) {
+                if (actual !== codexMode) earlyCodexViolations.set(updateSession, codexModeError(actual));
+              } else if (updateSession === sessionId) {
+                if (actual !== codexMode) {
+                  stopForCodexPolicy(codexModeError(actual));
+                  return;
+                }
+                codexModeReported = true;
+              }
+            }
+          }
+          if (replaying) return;
           switch (u.sessionUpdate) {
             case 'current_mode_update':
               if (!strictMode || !sessionId || m.params.sessionId !== sessionId) break;
@@ -902,6 +996,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const rawTitle = m.params?.toolCall?.title;
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
+            if (codexMode) {
+              const denied = permissionOutcome(m.params, 'deny', { why: 'Codex sandbox policy denies ACP permission requests' });
+              write({ id: m.id, result: denied });
+              emit('permission', { phase: 'resolved', id: permId, outcome: denied.outcome.outcome === 'selected' ? 'rejected' : 'cancelled' });
+              return;
+            }
             // A strict read-only mode denies every request except a validated HTTP(S) GET/HEAD fetch for its own session.
             // Every ACP session under the Review policy, and every explicit Grok Lead session, answers only requests for
             // its own session and grants at most allow_once (never allow_always). Any call subject to a per-request
@@ -995,11 +1095,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const failureFlags = REGION_BLOCKED_RE.test(lastError ?? '')
           ? { regionBlocked: true, upstream: false }
           : modelUnavailable ? { modelUnavailable: true } : { upstream: UPSTREAM_FAILURE_RE.test(lastError) };
-        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, ...failureFlags } : {}), ...(stderr ? { stderr } : {}) });
+        const failure = codexPolicyError?.message ?? (why ? `${name} exited (code ${code}) after: ${lastError}` : null);
+        onExit({ code, signal, ...(failure ? { error: failure, ...failureFlags } : {}), ...(stderr ? { stderr } : {}) });
       });
 
       const ready = (async () => {
-        const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+        const init = await startupRequest('initialize', { protocolVersion: 1, clientCapabilities: {} });
         if (commandHook === 'config' && gate && process.platform !== 'win32' && env?.[CODEX_GATE_MARK_ENV]) {
           // The bridge queries its own app-server, using the same cwd and startup hook overrides. This RPC is read-only.
           let listing = await request('_codex/hooks/list', { cwd }, 5000).then((result) => result ?? {}).catch((error) => {
@@ -1034,11 +1135,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               const params = { sessionId: resume, ...sessionParams };
               for (let attempt = 0; ; attempt++) {
                 try {
-                  s = (await request(via, params)) ?? {};
-                  sessionId = resume;
+                  s = (await startupRequest(via, params)) ?? {};
                   break;
                 } catch (e) {
                   lifetime.signal.throwIfAborted();
+                  if (codexMode && e.code === 'ACP_RPC_TIMEOUT') throw e;
                   if (!e.activeWriter || attempt === RESUME_RETRY_DELAYS_MS.length) {
                     const attempts = attempt ? ` after ${attempt + 1} attempts` : '';
                     reason = `${via} failed${attempts}: ${e.message}`;
@@ -1051,6 +1152,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             } finally {
               replaying = false;
             }
+            if (s) bindSession(resume);
           }
           const keepRules = typeof resendRules === 'boolean' ? resendRules : Boolean(afterCompact);
           const wantPrimer = !s || resendPrimer === true;
@@ -1072,7 +1174,27 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
           rulesDecided = true;
         }
-        if (!s) { s = await request('session/new', sessionParams); sessionId = s.sessionId; }
+        if (!s) { s = await startupRequest('session/new', sessionParams); bindSession(s?.sessionId); }
+        if (codexMode) {
+          // Reapply even if the mode label already matches. On restore it can reflect the ACP client selection
+          // while the underlying thread still has saved settings.
+          const [option] = codexModeOptions(s.configOptions);
+          codexModeReported = false;
+          const state = option
+            ? await startupRequest('session/set_config_option', { sessionId, configId: option.id, value: codexMode })
+            : await startupRequest('session/set_mode', { sessionId, modeId: codexMode });
+          lifetime.signal.throwIfAborted();
+          const currentModes = codexModeOptions(state?.configOptions).map(o => o.currentValue);
+          const reply = replyMode(state);
+          if (reply !== undefined) currentModes.push(reply);
+          if ((!currentModes.length && (option || !codexModeReported))
+              || currentModes.some(mode => mode !== codexMode)
+              || (state?.sessionId != null && state.sessionId !== sessionId)) {
+            throw new Error(`${name} did not confirm required Codex sandbox mode "${codexMode}"`);
+          }
+          codexModePinned = true;
+          if (Array.isArray(state?.configOptions)) s = { ...s, configOptions: state.configOptions };
+        }
         // Model lists come either as `models` (opencode, agy: session/set_model) or as a `model` configOption
         // (codex-acp: session/set_config_option).
         const opt = (s.configOptions ?? []).find((o) => o.id === 'model' || o.category === 'model');
@@ -1138,18 +1260,19 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (id !== current) {
             try {
               if (viaConfig) {
-                const r = await request('session/set_config_option', { sessionId, configId: opt.id, value: id });
+                const r = await startupRequest('session/set_config_option', { sessionId, configId: opt.id, value: id });
                 if (Array.isArray(r?.configOptions)) {
                   configOptions = r.configOptions;
                   const reported = configOptions.find(o => o.id === opt.id)?.currentValue;
                   if (reported !== undefined && reported !== id) throw new Error(`agent reported model ${reported}`);
                 }
               } else {
-                const r = await request('session/set_model', { sessionId, modelId: id });
+                const r = await startupRequest('session/set_model', { sessionId, modelId: id });
                 if (Array.isArray(r?.configOptions)) configOptions = r.configOptions;
               }
               current = id;
             } catch (e) {
+              if (codexMode) lifetime.signal.throwIfAborted();
               modelUnavailable = `set model ${id} failed: ${e.message}`;
               emit('stderr', { line: modelUnavailable });
               throw new Error(modelUnavailable, { cause: e });
@@ -1184,7 +1307,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             emit('stderr', { line: msg });
           } else if (effort !== eopt.currentValue) {
             try {
-              const response = await request('session/set_config_option', { sessionId, configId: eopt.id, value: effort });
+              const response = await startupRequest('session/set_config_option', { sessionId, configId: eopt.id, value: effort });
               if (Array.isArray(response?.configOptions)) configOptions = response.configOptions;
               const effective = effortOption(configOptions)?.currentValue;
               if (strictEffort && effective !== effort) {
@@ -1192,7 +1315,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               }
               if (effective === effort) confirmedEffort = effective;
             } catch (e) {
-              if (strictEffort) throw e;
+              if (strictEffort || (codexMode && e.code === 'ACP_RPC_TIMEOUT')) throw e;
               emit('stderr', { line: `set reasoning effort ${effort} failed: ${e.message}` });
             }
           } else {
@@ -1204,8 +1327,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         let mode = reportedMode ?? s.modes?.currentModeId;
         // Never send a prompt in the default mode when a mandatory mode is absent or rejected.
         if (strictMode && !modes.includes(meta.acpMode)) throw new Error(`${name} does not offer required mode ${meta.acpMode}`);
-        if (meta.acpMode && s.modes && !modes.includes(meta.acpMode)) emit('stderr', { line: `mode "${meta.acpMode}" not offered by ${name}; using ${mode ?? 'its default'}` });
-        if (meta.acpMode && modes.includes(meta.acpMode) && meta.acpMode !== mode) {
+        if (!codexMode && meta.acpMode && s.modes && !modes.includes(meta.acpMode)) emit('stderr', { line: `mode "${meta.acpMode}" not offered by ${name}; using ${mode ?? 'its default'}` });
+        if (codexMode) mode = codexMode;
+        else if (meta.acpMode && modes.includes(meta.acpMode) && meta.acpMode !== mode) {
           try {
             reportedMode = undefined;
             const state = await request('session/set_mode', { sessionId, modeId: meta.acpMode });
@@ -1236,9 +1360,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (grok && isExplicitLead && registryRow(`${GROK_SUB_PREFIX}${grokBuildModelId(activeModel)}`)?.status !== 'active') {
           throw new Error('Grok Lead requires an active Grok subscription model');
         }
+        if (codexMode) lifetime.signal.throwIfAborted();
         sessionReady = true;
         lastOfferedEfforts = offeredEfforts();
-        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), ...(leadGuardModel ? { leadGuard: leadGuardModel } : {}), mode, modes: readOnly ? [mode] : modes, models: offeredIds, efforts: lastOfferedEfforts });
+        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), ...(leadGuardModel ? { leadGuard: leadGuardModel } : {}), mode, modes: readOnly || codexMode ? [mode] : modes, models: offeredIds, efforts: lastOfferedEfforts });
       })();
       let failed = null;
       ready.catch((e) => {
@@ -1246,6 +1371,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // A session that never came up is dead: surface it and end the process so the agent reads as exited, not "starting".
         failed = e;
         lastError = e.message;
+        if (codexMode) {
+          stopForCodexPolicy(e);
+          return;
+        }
         emit('error', { message: e.message });
         killTree(child);
       });
