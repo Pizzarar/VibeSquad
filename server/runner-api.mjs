@@ -2,7 +2,7 @@
 // Writes are gated by the caller (vibesquad-api.mjs: owner, or an allow-listed verified agent forwarded to the runner's scope rules).
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
-import { callerOf } from "./auth.mjs";
+import { CROSS_SITE_ERROR, callerOf, cookieReadOriginRefusal } from "./auth.mjs";
 import { assertTeamCanStart, resolveTeamsRegistry } from "./teams-file.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
@@ -483,6 +483,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
     if (rawPathname === SUITE_PROGRESS_PATH) {
       res.setHeader?.("Cache-Control", "no-store");
       if (caller?.kind !== "owner") return sendJson(res, 403, { error: "owner-only" });
+      if (cookieReadOriginRefusal(req)) return sendJson(res, 403, { error: CROSS_SITE_ERROR });
       if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
       let snapshot;
       try {
