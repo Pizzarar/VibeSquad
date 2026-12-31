@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -6,7 +7,29 @@ import os from "node:os";
 import path from "node:path";
 import { handleRunnerApi, projectSuiteProgressSnapshot } from "../server/runner-api.mjs";
 import { createSuiteProgressReader } from "../server/suite-progress.mjs";
+import { resolveTeamsRegistry } from "../server/teams-file.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+
+const TEAMS_ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_IGNORE_HOME_TEAMS"];
+
+// Isolate registry env per test without weakening the hermetic preload defaults.
+async function withIsolatedTeamsEnv({ homeDir, teamsFile, ignoreHome = false } = {}, fn) {
+  const prev = Object.fromEntries(TEAMS_ENV_KEYS.map((k) => [k, process.env[k]]));
+  const ownHome = homeDir ? null : makeTempDir("vs-suite-home-");
+  try {
+    for (const k of TEAMS_ENV_KEYS) delete process.env[k];
+    process.env.VIBESQUAD_HOME = homeDir ?? ownHome;
+    if (teamsFile !== undefined) process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+    if (ignoreHome) process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
+    return await fn({ homeDir: process.env.VIBESQUAD_HOME });
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    if (ownHome) fs.rmSync(ownHome, { recursive: true, force: true });
+  }
+}
 
 function makeTempDir(prefix = "vs-suite-progress-api-") {
   const base = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || os.tmpdir();
@@ -250,127 +273,129 @@ describe("GET /__vibesquad/runner/suite-progress (idea-4491 owner feed)", () => 
       // Hermetic teams registry with unique registered teams
       writeTeamsJson(dir, { teams: [{ id: "vibesquad" }, { id: "otherproj" }] });
 
-      // Exercise over real HTTP JSON wire to verify headers + wire serialization
-      const srv = http.createServer(async (req, res) => {
-        await handleRunnerApi(req, res, {
-          readBody: async () => ({}),
-          sendJson: (r, code, data) => {
-            r.writeHead(code, { "content-type": "application/json" });
-            r.end(JSON.stringify(data));
-          },
-          backend,
-          caller: { kind: "owner" },
-          rootDir: dir,
-          suiteProgressReader: reader,
+      await withIsolatedTeamsEnv({ ignoreHome: true }, async () => {
+        // Exercise over real HTTP JSON wire to verify headers + wire serialization
+        const srv = http.createServer(async (req, res) => {
+          await handleRunnerApi(req, res, {
+            readBody: async () => ({}),
+            sendJson: (r, code, data) => {
+              r.writeHead(code, { "content-type": "application/json" });
+              r.end(JSON.stringify(data));
+            },
+            backend,
+            caller: { kind: "owner" },
+            rootDir: dir,
+            suiteProgressReader: reader,
+          });
         });
-      });
-      await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
-      const { port } = srv.address();
+        await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+        const { port } = srv.address();
 
-      try {
-        const resAll = await fetch(`http://127.0.0.1:${port}/__vibesquad/runner/suite-progress`);
-        assert.equal(resAll.status, 200);
-        assert.equal(resAll.headers.get("cache-control"), "no-store");
-        const wireText = await resAll.text();
-        const body = JSON.parse(wireText);
+        try {
+          const resAll = await fetch(`http://127.0.0.1:${port}/__vibesquad/runner/suite-progress`);
+          assert.equal(resAll.status, 200);
+          assert.equal(resAll.headers.get("cache-control"), "no-store");
+          const wireText = await resAll.text();
+          const body = JSON.parse(wireText);
 
-        // Verify backend.listAgents used includeArchived precedent
-        assert.deepEqual(listCalls[0], { filter: { includeArchived: true } });
+          // Verify backend.listAgents used includeArchived precedent
+          assert.deepEqual(listCalls[0], { filter: { includeArchived: true } });
 
-        // Top-level exact shape
-        assert.deepEqual(Object.keys(body).sort(), ["available", "items", "observedAt", "queueTotal"]);
-        assert.equal(body.available, true);
-        assert.equal(body.observedAt, nowMs);
-        assert.equal(body.queueTotal, 4); // global FIFO count includes human + forged
-        assert.equal(body.items.length, 3); // only verified roster agents
+          // Top-level exact shape
+          assert.deepEqual(Object.keys(body).sort(), ["available", "items", "observedAt", "queueTotal"]);
+          assert.equal(body.available, true);
+          assert.equal(body.observedAt, nowMs);
+          assert.equal(body.queueTotal, 4); // global FIFO count includes human + forged
+          assert.equal(body.items.length, 3); // only verified roster agents
 
-        const running = body.items.find((it) => it.phase === "running");
-        assert.ok(running);
-        assert.match(running.key, /^r_[0-9a-f]{16}$/);
-        assert.deepEqual(Object.keys(running).sort(), [
-          "agentId",
-          "archived",
-          "filesSeen",
-          "filesSeenIncomplete",
-          "full",
-          "key",
-          "lane",
-          "lastEventAt",
-          "phase",
-          "startedAt",
-          "team",
-          "workId",
-        ]);
-        assert.equal(running.agentId, "rn-active-1");
-        assert.equal(running.team, "vibesquad");
-        assert.equal(running.lane, "desk");
-        assert.equal(running.workId, "wrk_desk_abc123");
-        assert.equal(running.archived, false);
-        assert.equal(running.full, true);
-        assert.equal(running.startedAt, t0 + 10_000);
-        assert.equal(running.lastEventAt, t0 + 35_000);
-        assert.equal(running.filesSeen, 2);
-        assert.equal(running.filesSeenIncomplete, false);
+          const running = body.items.find((it) => it.phase === "running");
+          assert.ok(running);
+          assert.match(running.key, /^r_[0-9a-f]{16}$/);
+          assert.deepEqual(Object.keys(running).sort(), [
+            "agentId",
+            "archived",
+            "filesSeen",
+            "filesSeenIncomplete",
+            "full",
+            "key",
+            "lane",
+            "lastEventAt",
+            "phase",
+            "startedAt",
+            "team",
+            "workId",
+          ]);
+          assert.equal(running.agentId, "rn-active-1");
+          assert.equal(running.team, "vibesquad");
+          assert.equal(running.lane, "desk");
+          assert.equal(running.workId, "wrk_desk_abc123");
+          assert.equal(running.archived, false);
+          assert.equal(running.full, true);
+          assert.equal(running.startedAt, t0 + 10_000);
+          assert.equal(running.lastEventAt, t0 + 35_000);
+          assert.equal(running.filesSeen, 2);
+          assert.equal(running.filesSeenIncomplete, false);
 
-        const waiter = body.items.find((it) => it.agentId === "rn-waiter-2");
-        assert.ok(waiter);
-        assert.match(waiter.key, /^w_[0-9a-f]{16}$/);
-        assert.deepEqual(Object.keys(waiter).sort(), [
-          "agentId",
-          "archived",
-          "beatAt",
-          "full",
-          "joinedAt",
-          "key",
-          "lane",
-          "phase",
-          "position",
-          "team",
-          "total",
-          "workId",
-        ]);
-        assert.equal(waiter.phase, "waiting");
-        assert.equal(waiter.position, 2); // #2 of 4 behind human waiter #1
-        assert.equal(waiter.total, 4);
-        assert.equal(waiter.joinedAt, t0 + 12_000);
-        assert.equal(waiter.beatAt, t0 + 40_000);
+          const waiter = body.items.find((it) => it.agentId === "rn-waiter-2");
+          assert.ok(waiter);
+          assert.match(waiter.key, /^w_[0-9a-f]{16}$/);
+          assert.deepEqual(Object.keys(waiter).sort(), [
+            "agentId",
+            "archived",
+            "beatAt",
+            "full",
+            "joinedAt",
+            "key",
+            "lane",
+            "phase",
+            "position",
+            "team",
+            "total",
+            "workId",
+          ]);
+          assert.equal(waiter.phase, "waiting");
+          assert.equal(waiter.position, 2); // #2 of 4 behind human waiter #1
+          assert.equal(waiter.total, 4);
+          assert.equal(waiter.joinedAt, t0 + 12_000);
+          assert.equal(waiter.beatAt, t0 + 40_000);
 
-        // Privacy assertions on raw JSON wire string
-        for (const forbidden of [
-          String(holderPid),
-          String(humanPid),
-          String(waiterPid),
-          String(otherProjPid),
-          String(forgedPid),
-          "q-human-secret-1",
-          "q-agent-secret-2",
-          "q-other-secret-3",
-          "q-forged-secret-4",
-          "rn-forged-999",
-          "alpha-secret",
-          "beta-secret",
-          "secret-user",
-          "secret-flag",
-          dir,
-          "vibesquad-npm-test",
-        ]) {
-          assert.equal(wireText.includes(forbidden), false, `wire leaked forbidden token: ${forbidden}`);
+          // Privacy assertions on raw JSON wire string
+          for (const forbidden of [
+            String(holderPid),
+            String(humanPid),
+            String(waiterPid),
+            String(otherProjPid),
+            String(forgedPid),
+            "q-human-secret-1",
+            "q-agent-secret-2",
+            "q-other-secret-3",
+            "q-forged-secret-4",
+            "rn-forged-999",
+            "alpha-secret",
+            "beta-secret",
+            "secret-user",
+            "secret-flag",
+            dir,
+            "vibesquad-npm-test",
+          ]) {
+            assert.equal(wireText.includes(forbidden), false, `wire leaked forbidden token: ${forbidden}`);
+          }
+
+          // Project-scoped query keeps global queueTotal and position/total intact
+          const resScoped = await fetch(`http://127.0.0.1:${port}/__vibesquad/runner/suite-progress?team=vibesquad`);
+          assert.equal(resScoped.status, 200);
+          const scoped = await resScoped.json();
+          assert.equal(scoped.queueTotal, 4);
+          assert.deepEqual(
+            scoped.items.map((it) => it.agentId),
+            ["rn-active-1", "rn-waiter-2"],
+          );
+          assert.equal(scoped.items[1].position, 2);
+          assert.equal(scoped.items[1].total, 4);
+        } finally {
+          await new Promise((resolve) => srv.close(resolve));
         }
-
-        // Project-scoped query keeps global queueTotal and position/total intact
-        const resScoped = await fetch(`http://127.0.0.1:${port}/__vibesquad/runner/suite-progress?team=vibesquad`);
-        assert.equal(resScoped.status, 200);
-        const scoped = await resScoped.json();
-        assert.equal(scoped.queueTotal, 4);
-        assert.deepEqual(
-          scoped.items.map((it) => it.agentId),
-          ["rn-active-1", "rn-waiter-2"],
-        );
-        assert.equal(scoped.items[1].position, 2);
-        assert.equal(scoped.items[1].total, 4);
-      } finally {
-        await new Promise((resolve) => srv.close(resolve));
-      }
+      });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -430,54 +455,56 @@ describe("GET /__vibesquad/runner/suite-progress (idea-4491 owner feed)", () => 
 
       writeTeamsJson(dir, { teams: [{ id: "vibesquad" }] });
 
-      const finRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: dir, suiteProgressReader: reader });
-      assert.equal(finRes.status, 200);
-      assert.equal(finRes.headers.get("cache-control"), "no-store");
-      assert.equal(finRes.body.items.length, 1);
-      const fin = finRes.body.items[0];
-      assert.equal(fin.phase, "finished");
-      assert.equal(fin.agentId, "rn-archived-fin");
-      assert.equal(fin.archived, true);
-      assert.equal(fin.workId, "wrk_arch_fin");
-      assert.deepEqual(fin.result, {
-        tests: 42,
-        pass: 40,
-        fail: 2,
-        failingFileCount: 1,
-        exitCode: 1,
-        signal: null,
-        incomplete: false,
-        orphaned: false,
-        died: false,
-      });
-      const finWire = JSON.stringify(finRes.body);
-      assert.equal(finWire.includes("private-failure"), false);
-      assert.equal(finWire.includes("failingFiles"), false);
-      assert.equal(finWire.includes("--secret"), false);
-      assert.equal(finWire.includes(String(pid)), false);
+      await withIsolatedTeamsEnv({ ignoreHome: true }, async () => {
+        const finRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: dir, suiteProgressReader: reader });
+        assert.equal(finRes.status, 200);
+        assert.equal(finRes.headers.get("cache-control"), "no-store");
+        assert.equal(finRes.body.items.length, 1);
+        const fin = finRes.body.items[0];
+        assert.equal(fin.phase, "finished");
+        assert.equal(fin.agentId, "rn-archived-fin");
+        assert.equal(fin.archived, true);
+        assert.equal(fin.workId, "wrk_arch_fin");
+        assert.deepEqual(fin.result, {
+          tests: 42,
+          pass: 40,
+          fail: 2,
+          failingFileCount: 1,
+          exitCode: 1,
+          signal: null,
+          incomplete: false,
+          orphaned: false,
+          died: false,
+        });
+        const finWire = JSON.stringify(finRes.body);
+        assert.equal(finWire.includes("private-failure"), false);
+        assert.equal(finWire.includes("failingFiles"), false);
+        assert.equal(finWire.includes("--secret"), false);
+        assert.equal(finWire.includes(String(pid)), false);
 
-      // Now overwrite last.json with a holder-died stale record for an archived agent
-      fs.writeFileSync(
-        path.join(dir, "vibesquad-npm-test-last.json"),
-        JSON.stringify({
-          pid: 52002,
-          startedAt: t0 + 100_000,
-          finishedAt: t0 + 115_000,
-          agentId: "rn-archived-died",
-          full: false,
-          died: true,
-          reason: "dead",
-        }),
-      );
-      const staleRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: dir, suiteProgressReader: reader });
-      assert.equal(staleRes.status, 200);
-      assert.equal(staleRes.body.items.length, 1);
-      const stale = staleRes.body.items[0];
-      assert.equal(stale.phase, "stale");
-      assert.equal(stale.reason, "holder-died");
-      assert.equal(stale.agentId, "rn-archived-died");
-      assert.equal(stale.archived, true);
-      assert.equal(stale.result.died, true);
+        // Now overwrite last.json with a holder-died stale record for an archived agent
+        fs.writeFileSync(
+          path.join(dir, "vibesquad-npm-test-last.json"),
+          JSON.stringify({
+            pid: 52002,
+            startedAt: t0 + 100_000,
+            finishedAt: t0 + 115_000,
+            agentId: "rn-archived-died",
+            full: false,
+            died: true,
+            reason: "dead",
+          }),
+        );
+        const staleRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: dir, suiteProgressReader: reader });
+        assert.equal(staleRes.status, 200);
+        assert.equal(staleRes.body.items.length, 1);
+        const stale = staleRes.body.items[0];
+        assert.equal(stale.phase, "stale");
+        assert.equal(stale.reason, "holder-died");
+        assert.equal(stale.agentId, "rn-archived-died");
+        assert.equal(stale.archived, true);
+        assert.equal(stale.result.died, true);
+      });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -915,34 +942,36 @@ describe("GET /__vibesquad/runner/suite-progress (idea-4491 owner feed)", () => 
         ],
       });
 
-      // Even WITHOUT ?team filter, only the uniquely registered team projects, and global queueTotal is preserved
-      const resNoFilter = await callRunnerApi({
-        url: "/__vibesquad/runner/suite-progress",
-        caller: { kind: "owner" },
-        backend,
-        rootDir: dir,
-        suiteProgressReader: reader,
-      });
-      assert.equal(resNoFilter.status, 200);
-      assert.equal(resNoFilter.headers.get("cache-control"), "no-store");
-      assert.equal(resNoFilter.body.available, true);
-      assert.equal(resNoFilter.body.queueTotal, 5);
-      assert.deepEqual(
-        resNoFilter.body.items.map((it) => `${it.agentId}:${it.team}`),
-        ["rn-unique:otherproj"],
-      );
+      await withIsolatedTeamsEnv({ ignoreHome: true }, async () => {
+        // Even WITHOUT ?team filter, only the uniquely registered team projects, and global queueTotal is preserved
+        const resNoFilter = await callRunnerApi({
+          url: "/__vibesquad/runner/suite-progress",
+          caller: { kind: "owner" },
+          backend,
+          rootDir: dir,
+          suiteProgressReader: reader,
+        });
+        assert.equal(resNoFilter.status, 200);
+        assert.equal(resNoFilter.headers.get("cache-control"), "no-store");
+        assert.equal(resNoFilter.body.available, true);
+        assert.equal(resNoFilter.body.queueTotal, 5);
+        assert.deepEqual(
+          resNoFilter.body.items.map((it) => `${it.agentId}:${it.team}`),
+          ["rn-unique:otherproj"],
+        );
 
-      // Querying a duplicate team with ?team=vibesquad still suppresses attribution and preserves global queueTotal
-      const resDupFilter = await callRunnerApi({
-        url: "/__vibesquad/runner/suite-progress?team=vibesquad",
-        caller: { kind: "owner" },
-        backend,
-        rootDir: dir,
-        suiteProgressReader: reader,
+        // Querying a duplicate team with ?team=vibesquad still suppresses attribution and preserves global queueTotal
+        const resDupFilter = await callRunnerApi({
+          url: "/__vibesquad/runner/suite-progress?team=vibesquad",
+          caller: { kind: "owner" },
+          backend,
+          rootDir: dir,
+          suiteProgressReader: reader,
+        });
+        assert.equal(resDupFilter.status, 200);
+        assert.equal(resDupFilter.body.queueTotal, 5);
+        assert.deepEqual(resDupFilter.body.items, []);
       });
-      assert.equal(resDupFilter.status, 200);
-      assert.equal(resDupFilter.body.queueTotal, 5);
-      assert.deepEqual(resDupFilter.body.items, []);
 
       // Direct projection with duplicate string IDs or lone padded ID also suppresses attribution
       const dupStrings = projectSuiteProgressSnapshot(snap, agents, {
@@ -984,102 +1013,124 @@ describe("GET /__vibesquad/runner/suite-progress (idea-4491 owner feed)", () => 
       const backend = { async listAgents() { return agents; } };
       const reader = { read: () => snap };
 
-      // 1. Missing rootDir (registry unavailable)
-      const noRoot = await callRunnerApi({ caller: { kind: "owner" }, backend, suiteProgressReader: reader });
-      assert.equal(noRoot.status, 200);
-      assert.equal(noRoot.body.available, true);
-      assert.equal(noRoot.body.queueTotal, 3);
-      assert.deepEqual(noRoot.body.items, []);
+      await withIsolatedTeamsEnv({ ignoreHome: true }, async () => {
+        // 1. Missing rootDir (registry unavailable)
+        const noRoot = await callRunnerApi({ caller: { kind: "owner" }, backend, suiteProgressReader: reader });
+        assert.equal(noRoot.status, 200);
+        assert.equal(noRoot.body.available, true);
+        assert.equal(noRoot.body.queueTotal, 3);
+        assert.deepEqual(noRoot.body.items, []);
 
-      // 2. Missing teams.json in rootDir
-      const missingDir = path.join(baseDir, "missing");
-      fs.mkdirSync(missingDir);
-      const missingRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: missingDir, suiteProgressReader: reader });
-      assert.equal(missingRes.status, 200);
-      assert.equal(missingRes.body.queueTotal, 3);
-      assert.deepEqual(missingRes.body.items, []);
-
-      // 3. Empty teams.json ({ teams: [] })
-      const emptyDir = path.join(baseDir, "empty");
-      fs.mkdirSync(emptyDir);
-      writeTeamsJson(emptyDir, { teams: [] });
-      const emptyRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: emptyDir, suiteProgressReader: reader });
-      assert.equal(emptyRes.status, 200);
-      assert.equal(emptyRes.body.queueTotal, 3);
-      assert.deepEqual(emptyRes.body.items, []);
-
-      // 4. Malformed JSON in teams.json
-      const malformedDir = path.join(baseDir, "malformed");
-      fs.mkdirSync(malformedDir);
-      writeTeamsJson(malformedDir, "{not valid json");
-      const malformedRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: malformedDir, suiteProgressReader: reader });
-      assert.equal(malformedRes.status, 200);
-      assert.equal(malformedRes.body.queueTotal, 3);
-      assert.deepEqual(malformedRes.body.items, []);
-      assert.equal(JSON.stringify(malformedRes.body).includes(malformedDir), false);
-
-      // 5. Malformed teams shape in teams.json ({ teams: "vibesquad" })
-      const badShapeDir = path.join(baseDir, "bad-shape");
-      fs.mkdirSync(badShapeDir);
-      writeTeamsJson(badShapeDir, { teams: "vibesquad" });
-      const badShapeRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: badShapeDir, suiteProgressReader: reader });
-      assert.equal(badShapeRes.status, 200);
-      assert.equal(badShapeRes.body.queueTotal, 3);
-      assert.deepEqual(badShapeRes.body.items, []);
-
-      // 6. Unsafe registry reader responses (throw with secret path, non-arrays, unsafe entries, throwing getter)
-      const hostileEntry = {};
-      Object.defineProperty(hostileEntry, "id", {
-        enumerable: true,
-        get() {
-          throw new Error("getter exploded at /home/secret/teams.json");
-        },
-      });
-      const unsafeReaders = [
-        () => {
-          throw new Error("EACCES: /home/secret/teams.json");
-        },
-        () => null,
-        () => undefined,
-        () => "vibesquad",
-        () => 42,
-        () => ({ teams: [{ id: "vibesquad" }] }),
-        () => [null, undefined, 123, [], { id: "../etc/passwd" }, { id: "__proto__" }, { id: "_unassigned" }, { id: " vibesquad " }],
-        () => [null, { id: "vibesquad" }],
-        () => [{ id: "vibesquad", aliases: "not-an-array" }],
-        () => [hostileEntry, { id: "vibesquad" }],
-      ];
-
-      for (const teamsRegistryReader of unsafeReaders) {
-        const r = await callRunnerApi({
-          caller: { kind: "owner" },
-          backend,
-          suiteProgressReader: reader,
-          teamsRegistryReader,
+        // 2. Missing teams.json in rootDir
+        const missingDir = path.join(baseDir, "missing");
+        fs.mkdirSync(missingDir);
+        assert.deepEqual(resolveTeamsRegistry(missingDir), {
+          file: path.join(missingDir, "teams.example.json"),
+          example: true,
         });
-        assert.equal(r.status, 200);
-        assert.equal(r.headers.get("cache-control"), "no-store");
-        assert.equal(r.body.available, true);
-        assert.equal(r.body.queueTotal, 3);
-        assert.deepEqual(r.body.items, []);
-        const wire = JSON.stringify(r.body);
-        assert.equal(wire.includes("secret"), false);
-        assert.equal(wire.includes("teams.json"), false);
-      }
+        const missingRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: missingDir, suiteProgressReader: reader });
+        assert.equal(missingRes.status, 200);
+        assert.equal(missingRes.body.queueTotal, 3);
+        assert.deepEqual(missingRes.body.items, []);
 
-      // 7. Sanity check: once a unique valid registry is supplied, both active waiting and archived finished project with global position/total intact
-      const okDir = path.join(baseDir, "ok");
-      fs.mkdirSync(okDir);
-      writeTeamsJson(okDir, { teams: [{ id: "vibesquad" }] });
-      const okRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: okDir, suiteProgressReader: reader });
-      assert.equal(okRes.status, 200);
-      assert.equal(okRes.body.queueTotal, 3);
-      assert.deepEqual(
-        okRes.body.items.map((it) => `${it.agentId}:${it.phase}:${it.archived}`),
-        ["rn-active:waiting:false", "rn-archived:finished:true"],
-      );
-      assert.equal(okRes.body.items[0].position, 2);
-      assert.equal(okRes.body.items[0].total, 3);
+        // 3. Empty teams.json ({ teams: [] })
+        const emptyDir = path.join(baseDir, "empty");
+        fs.mkdirSync(emptyDir);
+        writeTeamsJson(emptyDir, { teams: [] });
+        assert.deepEqual(resolveTeamsRegistry(emptyDir), {
+          file: path.join(emptyDir, "teams.json"),
+          example: false,
+        });
+        const emptyRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: emptyDir, suiteProgressReader: reader });
+        assert.equal(emptyRes.status, 200);
+        assert.equal(emptyRes.body.queueTotal, 3);
+        assert.deepEqual(emptyRes.body.items, []);
+
+        // 4. Malformed JSON in teams.json
+        const malformedDir = path.join(baseDir, "malformed");
+        fs.mkdirSync(malformedDir);
+        writeTeamsJson(malformedDir, "{not valid json");
+        assert.deepEqual(resolveTeamsRegistry(malformedDir), {
+          file: path.join(malformedDir, "teams.json"),
+          example: false,
+        });
+        const malformedRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: malformedDir, suiteProgressReader: reader });
+        assert.equal(malformedRes.status, 200);
+        assert.equal(malformedRes.body.queueTotal, 3);
+        assert.deepEqual(malformedRes.body.items, []);
+        assert.equal(JSON.stringify(malformedRes.body).includes(malformedDir), false);
+
+        // 5. Malformed teams shape in teams.json ({ teams: "vibesquad" })
+        const badShapeDir = path.join(baseDir, "bad-shape");
+        fs.mkdirSync(badShapeDir);
+        writeTeamsJson(badShapeDir, { teams: "vibesquad" });
+        assert.deepEqual(resolveTeamsRegistry(badShapeDir), {
+          file: path.join(badShapeDir, "teams.json"),
+          example: false,
+        });
+        const badShapeRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: badShapeDir, suiteProgressReader: reader });
+        assert.equal(badShapeRes.status, 200);
+        assert.equal(badShapeRes.body.queueTotal, 3);
+        assert.deepEqual(badShapeRes.body.items, []);
+
+        // 6. Unsafe registry reader responses (throw with secret path, non-arrays, unsafe entries, throwing getter)
+        const hostileEntry = {};
+        Object.defineProperty(hostileEntry, "id", {
+          enumerable: true,
+          get() {
+            throw new Error("getter exploded at /home/secret/teams.json");
+          },
+        });
+        const unsafeReaders = [
+          () => {
+            throw new Error("EACCES: /home/secret/teams.json");
+          },
+          () => null,
+          () => undefined,
+          () => "vibesquad",
+          () => 42,
+          () => ({ teams: [{ id: "vibesquad" }] }),
+          () => [null, undefined, 123, [], { id: "../etc/passwd" }, { id: "__proto__" }, { id: "_unassigned" }, { id: " vibesquad " }],
+          () => [null, { id: "vibesquad" }],
+          () => [{ id: "vibesquad", aliases: "not-an-array" }],
+          () => [hostileEntry, { id: "vibesquad" }],
+        ];
+
+        for (const teamsRegistryReader of unsafeReaders) {
+          const r = await callRunnerApi({
+            caller: { kind: "owner" },
+            backend,
+            suiteProgressReader: reader,
+            teamsRegistryReader,
+          });
+          assert.equal(r.status, 200);
+          assert.equal(r.headers.get("cache-control"), "no-store");
+          assert.equal(r.body.available, true);
+          assert.equal(r.body.queueTotal, 3);
+          assert.deepEqual(r.body.items, []);
+          const wire = JSON.stringify(r.body);
+          assert.equal(wire.includes("secret"), false);
+          assert.equal(wire.includes("teams.json"), false);
+        }
+
+        // 7. Sanity check: once a unique valid registry is supplied, both active waiting and archived finished project with global position/total intact
+        const okDir = path.join(baseDir, "ok");
+        fs.mkdirSync(okDir);
+        writeTeamsJson(okDir, { teams: [{ id: "vibesquad" }] });
+        assert.deepEqual(resolveTeamsRegistry(okDir), {
+          file: path.join(okDir, "teams.json"),
+          example: false,
+        });
+        const okRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir: okDir, suiteProgressReader: reader });
+        assert.equal(okRes.status, 200);
+        assert.equal(okRes.body.queueTotal, 3);
+        assert.deepEqual(
+          okRes.body.items.map((it) => `${it.agentId}:${it.phase}:${it.archived}`),
+          ["rn-active:waiting:false", "rn-archived:finished:true"],
+        );
+        assert.equal(okRes.body.items[0].position, 2);
+        assert.equal(okRes.body.items[0].total, 3);
+      });
     } finally {
       fs.rmSync(baseDir, { recursive: true, force: true });
     }
@@ -1088,131 +1139,229 @@ describe("GET /__vibesquad/runner/suite-progress (idea-4491 owner feed)", () => 
   it("M1 (rn-90ddb1f37d00): refuses teams.example.json fallback as registration while preserving global queueTotal, owner pre-read check, and configured-team positive", async () => {
     const rootDir = makeTempDir("vs-suite-example-root-");
     const lockDir = makeTempDir("vs-suite-example-lock-");
-    const prevTeamsFile = process.env.VIBESQUAD_TEAMS_FILE;
-    const prevIgnoreHome = process.env.VIBESQUAD_IGNORE_HOME_TEAMS;
     try {
-      delete process.env.VIBESQUAD_TEAMS_FILE;
-      process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
+      await withIsolatedTeamsEnv({ ignoreHome: true }, async () => {
+        // Only teams.example.json exists in rootDir (no configured teams.json).
+        fs.writeFileSync(
+          path.join(rootDir, "teams.example.json"),
+          JSON.stringify({ teams: [{ id: "vibesquad" }, { id: "otherproj" }] }),
+        );
 
-      // Only teams.example.json exists in rootDir (no configured teams.json).
-      fs.writeFileSync(
-        path.join(rootDir, "teams.example.json"),
-        JSON.stringify({ teams: [{ id: "vibesquad" }, { id: "otherproj" }] }),
-      );
+        const t0 = 1_767_400_000_000;
+        const nowMs = t0 + 30_000;
+        const holderPid = 54001;
+        const humanPid = 54002;
+        const waiterPid = 54003;
+        const otherPid = 54004;
 
-      const t0 = 1_767_400_000_000;
-      const nowMs = t0 + 30_000;
-      const holderPid = 54001;
-      const humanPid = 54002;
-      const waiterPid = 54003;
-      const otherPid = 54004;
+        fs.writeFileSync(
+          path.join(lockDir, "vibesquad-npm-test.lock"),
+          JSON.stringify({ pid: holderPid, startedAt: t0 + 5_000, agentId: "rn-ex-active", full: true }),
+        );
+        fs.writeFileSync(
+          path.join(lockDir, "vibesquad-npm-test.queue"),
+          [
+            JSON.stringify({ op: "join", id: "q-ex-human", pid: humanPid, at: t0 + 1_000 }),
+            JSON.stringify({ op: "beat", id: "q-ex-human", pid: humanPid, at: t0 + 25_000 }),
+            JSON.stringify({ op: "join", id: "q-ex-vs", pid: waiterPid, agentId: "rn-ex-waiter", at: t0 + 2_000 }),
+            JSON.stringify({ op: "beat", id: "q-ex-vs", pid: waiterPid, at: t0 + 26_000 }),
+            JSON.stringify({ op: "join", id: "q-ex-other", pid: otherPid, agentId: "rn-ex-other", at: t0 + 3_000 }),
+            JSON.stringify({ op: "beat", id: "q-ex-other", pid: otherPid, at: t0 + 27_000 }),
+          ].join("\n") + "\n",
+        );
 
-      fs.writeFileSync(
-        path.join(lockDir, "vibesquad-npm-test.lock"),
-        JSON.stringify({ pid: holderPid, startedAt: t0 + 5_000, agentId: "rn-ex-active", full: true }),
-      );
-      fs.writeFileSync(
-        path.join(lockDir, "vibesquad-npm-test.queue"),
-        [
-          JSON.stringify({ op: "join", id: "q-ex-human", pid: humanPid, at: t0 + 1_000 }),
-          JSON.stringify({ op: "beat", id: "q-ex-human", pid: humanPid, at: t0 + 25_000 }),
-          JSON.stringify({ op: "join", id: "q-ex-vs", pid: waiterPid, agentId: "rn-ex-waiter", at: t0 + 2_000 }),
-          JSON.stringify({ op: "beat", id: "q-ex-vs", pid: waiterPid, at: t0 + 26_000 }),
-          JSON.stringify({ op: "join", id: "q-ex-other", pid: otherPid, agentId: "rn-ex-other", at: t0 + 3_000 }),
-          JSON.stringify({ op: "beat", id: "q-ex-other", pid: otherPid, at: t0 + 27_000 }),
-        ].join("\n") + "\n",
-      );
+        const livePids = new Set([holderPid, humanPid, waiterPid, otherPid]);
+        const baseReader = createSuiteProgressReader({
+          dir: lockDir,
+          legacyDir: null,
+          now: () => nowMs,
+          alive: (p) => livePids.has(p),
+          inspect: () => null,
+        });
 
-      const livePids = new Set([holderPid, humanPid, waiterPid, otherPid]);
-      const baseReader = createSuiteProgressReader({
-        dir: lockDir,
-        legacyDir: null,
-        now: () => nowMs,
-        alive: (p) => livePids.has(p),
-        inspect: () => null,
+        let readerCalls = 0;
+        let rosterCalls = 0;
+        const countingReader = {
+          readAsync: async () => {
+            readerCalls++;
+            return baseReader.readAsync();
+          },
+        };
+        const backend = {
+          async listAgents() {
+            rosterCalls++;
+            return [
+              sampleAgent("rn-ex-active", { team: "vibesquad", lane: "desk", workId: "wrk_ex_1" }),
+              sampleAgent("rn-ex-waiter", { team: "vibesquad", lane: "desk", workId: "wrk_ex_2" }),
+              sampleAgent("rn-ex-other", { team: "otherproj", lane: "bugs", workId: "wrk_ex_3" }),
+            ];
+          },
+        };
+
+        // 1. Existing owner pre-read check still fails closed before any reader/roster/registry access.
+        const denied = await callRunnerApi({
+          caller: { kind: "agent", id: "rn-ex-active", token: "tok-1" },
+          backend,
+          rootDir,
+          suiteProgressReader: countingReader,
+        });
+        assert.equal(denied.status, 403);
+        assert.equal(denied.headers.get("cache-control"), "no-store");
+        assert.equal(readerCalls, 0);
+        assert.equal(rosterCalls, 0);
+
+        // 2. Real-path owner request with only teams.example.json present -> no attributed rows, authentic global queueTotal preserved.
+        const exOnly = await callRunnerApi({
+          caller: { kind: "owner" },
+          backend,
+          rootDir,
+          suiteProgressReader: countingReader,
+        });
+        assert.equal(exOnly.status, 200);
+        assert.equal(exOnly.headers.get("cache-control"), "no-store");
+        assert.equal(exOnly.body.available, true);
+        assert.equal(exOnly.body.queueTotal, 3);
+        assert.deepEqual(exOnly.body.items, []);
+
+        // Even with explicit ?team=vibesquad, example data is never treated as a registered team.
+        const exScoped = await callRunnerApi({
+          url: "/__vibesquad/runner/suite-progress?team=vibesquad",
+          caller: { kind: "owner" },
+          backend,
+          rootDir,
+          suiteProgressReader: countingReader,
+        });
+        assert.equal(exScoped.status, 200);
+        assert.equal(exScoped.body.queueTotal, 3);
+        assert.deepEqual(exScoped.body.items, []);
+
+        // 3. Configured-team positive: writing actual teams.json attributes only configured teams, not example-only teams.
+        writeTeamsJson(rootDir, { teams: [{ id: "vibesquad" }] });
+        const configured = await callRunnerApi({
+          caller: { kind: "owner" },
+          backend,
+          rootDir,
+          suiteProgressReader: countingReader,
+        });
+        assert.equal(configured.status, 200);
+        assert.equal(configured.headers.get("cache-control"), "no-store");
+        assert.equal(configured.body.available, true);
+        assert.equal(configured.body.queueTotal, 3);
+        assert.deepEqual(
+          configured.body.items.map((it) => `${it.agentId}:${it.team}:${it.phase}`),
+          ["rn-ex-active:vibesquad:acquired", "rn-ex-waiter:vibesquad:waiting"],
+        );
+        assert.equal(configured.body.items[1].position, 2);
+        assert.equal(configured.body.items[1].total, 3);
       });
-
-      let readerCalls = 0;
-      let rosterCalls = 0;
-      const countingReader = {
-        readAsync: async () => {
-          readerCalls++;
-          return baseReader.readAsync();
-        },
-      };
-      const backend = {
-        async listAgents() {
-          rosterCalls++;
-          return [
-            sampleAgent("rn-ex-active", { team: "vibesquad", lane: "desk", workId: "wrk_ex_1" }),
-            sampleAgent("rn-ex-waiter", { team: "vibesquad", lane: "desk", workId: "wrk_ex_2" }),
-            sampleAgent("rn-ex-other", { team: "otherproj", lane: "bugs", workId: "wrk_ex_3" }),
-          ];
-        },
-      };
-
-      // 1. Existing owner pre-read check still fails closed before any reader/roster/registry access.
-      const denied = await callRunnerApi({
-        caller: { kind: "agent", id: "rn-ex-active", token: "tok-1" },
-        backend,
-        rootDir,
-        suiteProgressReader: countingReader,
-      });
-      assert.equal(denied.status, 403);
-      assert.equal(denied.headers.get("cache-control"), "no-store");
-      assert.equal(readerCalls, 0);
-      assert.equal(rosterCalls, 0);
-
-      // 2. Real-path owner request with only teams.example.json present -> no attributed rows, authentic global queueTotal preserved.
-      const exOnly = await callRunnerApi({
-        caller: { kind: "owner" },
-        backend,
-        rootDir,
-        suiteProgressReader: countingReader,
-      });
-      assert.equal(exOnly.status, 200);
-      assert.equal(exOnly.headers.get("cache-control"), "no-store");
-      assert.equal(exOnly.body.available, true);
-      assert.equal(exOnly.body.queueTotal, 3);
-      assert.deepEqual(exOnly.body.items, []);
-
-      // Even with explicit ?team=vibesquad, example data is never treated as a registered team.
-      const exScoped = await callRunnerApi({
-        url: "/__vibesquad/runner/suite-progress?team=vibesquad",
-        caller: { kind: "owner" },
-        backend,
-        rootDir,
-        suiteProgressReader: countingReader,
-      });
-      assert.equal(exScoped.status, 200);
-      assert.equal(exScoped.body.queueTotal, 3);
-      assert.deepEqual(exScoped.body.items, []);
-
-      // 3. Configured-team positive: writing actual teams.json attributes only configured teams, not example-only teams.
-      writeTeamsJson(rootDir, { teams: [{ id: "vibesquad" }] });
-      const configured = await callRunnerApi({
-        caller: { kind: "owner" },
-        backend,
-        rootDir,
-        suiteProgressReader: countingReader,
-      });
-      assert.equal(configured.status, 200);
-      assert.equal(configured.headers.get("cache-control"), "no-store");
-      assert.equal(configured.body.available, true);
-      assert.equal(configured.body.queueTotal, 3);
-      assert.deepEqual(
-        configured.body.items.map((it) => `${it.agentId}:${it.team}:${it.phase}`),
-        ["rn-ex-active:vibesquad:acquired", "rn-ex-waiter:vibesquad:waiting"],
-      );
-      assert.equal(configured.body.items[1].position, 2);
-      assert.equal(configured.body.items[1].total, 3);
     } finally {
-      if (prevTeamsFile === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
-      else process.env.VIBESQUAD_TEAMS_FILE = prevTeamsFile;
-      if (prevIgnoreHome === undefined) delete process.env.VIBESQUAD_IGNORE_HOME_TEAMS;
-      else process.env.VIBESQUAD_IGNORE_HOME_TEAMS = prevIgnoreHome;
       fs.rmSync(rootDir, { recursive: true, force: true });
       fs.rmSync(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  it("idea-4531: exercises production teams registry precedence without weakening the hermetic default", async () => {
+    const baseDir = makeTempDir("vs-suite-reg-prec-");
+    const initialEnv = Object.fromEntries(TEAMS_ENV_KEYS.map((k) => [k, process.env[k]]));
+    try {
+      const rootDir = path.join(baseDir, "root");
+      const homeDir = path.join(baseDir, "home");
+      const explicitFile = path.join(baseDir, "explicit-teams.json");
+      const missingFile = path.join(baseDir, "missing-teams.json");
+      fs.mkdirSync(rootDir, { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+
+      writeTeamsJson(rootDir, { teams: [{ id: "rootteam" }] });
+      fs.writeFileSync(
+        path.join(rootDir, "teams.example.json"),
+        JSON.stringify({ teams: [{ id: "rootteam" }, { id: "hometeam" }, { id: "fileteam" }] }),
+      );
+      writeTeamsJson(homeDir, { teams: [{ id: "hometeam" }] });
+      fs.writeFileSync(explicitFile, JSON.stringify({ teams: [{ id: "fileteam" }] }));
+
+      const snap = {
+        observedAt: 50_000,
+        available: true,
+        unavailableReason: null,
+        queueTotal: 3,
+        source: "primary",
+        items: [
+          { key: "w_0000000000000031", phase: "waiting", agentId: "rn-file", full: true, joinedAt: 45_000, beatAt: 49_000, position: 1, total: 3 },
+          { key: "w_0000000000000032", phase: "waiting", agentId: "rn-home", full: true, joinedAt: 46_000, beatAt: 49_000, position: 2, total: 3 },
+          { key: "w_0000000000000033", phase: "waiting", agentId: "rn-root", full: true, joinedAt: 47_000, beatAt: 49_000, position: 3, total: 3 },
+        ],
+      };
+      const agents = [
+        sampleAgent("rn-file", { team: "fileteam", lane: "desk", workId: "wrk_file" }),
+        sampleAgent("rn-home", { team: "hometeam", lane: "desk", workId: "wrk_home" }),
+        sampleAgent("rn-root", { team: "rootteam", lane: "desk", workId: "wrk_root" }),
+      ];
+      const backend = { async listAgents() { return agents; } };
+      const reader = { read: () => snap };
+
+      // 0. Hermetic preload default stays intact: empty VIBESQUAD_HOME/teams.json shadows rootDir/teams.json.
+      assert.equal(process.env.VIBESQUAD_TEAMS_FILE, undefined);
+      assert.equal(process.env.VIBESQUAD_IGNORE_HOME_TEAMS, undefined);
+      assert.ok(process.env.VIBESQUAD_HOME);
+      const hermeticTeamsFile = path.join(process.env.VIBESQUAD_HOME, "teams.json");
+      assert.deepEqual(resolveTeamsRegistry(rootDir), { file: hermeticTeamsFile, example: false });
+      const defaultRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir, suiteProgressReader: reader });
+      assert.equal(defaultRes.status, 200);
+      assert.equal(defaultRes.body.queueTotal, 3);
+      assert.deepEqual(defaultRes.body.items, []);
+
+      // 1. VIBESQUAD_HOME/teams.json beats rootDir/teams.json.
+      await withIsolatedTeamsEnv({ homeDir }, async () => {
+        assert.deepEqual(resolveTeamsRegistry(rootDir), { file: path.join(homeDir, "teams.json"), example: false });
+        const r = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir, suiteProgressReader: reader });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.queueTotal, 3);
+        assert.deepEqual(r.body.items.map((it) => `${it.agentId}:${it.team}`), ["rn-home:hometeam"]);
+      });
+
+      // 2. VIBESQUAD_TEAMS_FILE beats both VIBESQUAD_HOME and rootDir.
+      await withIsolatedTeamsEnv({ homeDir, teamsFile: explicitFile }, async () => {
+        assert.deepEqual(resolveTeamsRegistry(rootDir), { file: explicitFile, example: false });
+        const r = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir, suiteProgressReader: reader });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.queueTotal, 3);
+        assert.deepEqual(r.body.items.map((it) => `${it.agentId}:${it.team}`), ["rn-file:fileteam"]);
+      });
+
+      // 3. Missing VIBESQUAD_TEAMS_FILE falls through to VIBESQUAD_HOME/teams.json.
+      await withIsolatedTeamsEnv({ homeDir, teamsFile: missingFile }, async () => {
+        assert.deepEqual(resolveTeamsRegistry(rootDir), { file: path.join(homeDir, "teams.json"), example: false });
+        const r = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir, suiteProgressReader: reader });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.queueTotal, 3);
+        assert.deepEqual(r.body.items.map((it) => `${it.agentId}:${it.team}`), ["rn-home:hometeam"]);
+      });
+
+      // 4. VIBESQUAD_IGNORE_HOME_TEAMS=1 skips VIBESQUAD_HOME so rootDir/teams.json wins.
+      await withIsolatedTeamsEnv({ homeDir, ignoreHome: true }, async () => {
+        assert.deepEqual(resolveTeamsRegistry(rootDir), { file: path.join(rootDir, "teams.json"), example: false });
+        const r = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir, suiteProgressReader: reader });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.queueTotal, 3);
+        assert.deepEqual(r.body.items.map((it) => `${it.agentId}:${it.team}`), ["rn-root:rootteam"]);
+
+        // 5. Removing rootDir/teams.json falls through to teams.example.json, which stays refused.
+        fs.rmSync(path.join(rootDir, "teams.json"));
+        assert.deepEqual(resolveTeamsRegistry(rootDir), { file: path.join(rootDir, "teams.example.json"), example: true });
+        const exRes = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir, suiteProgressReader: reader });
+        assert.equal(exRes.status, 200);
+        assert.equal(exRes.body.queueTotal, 3);
+        assert.deepEqual(exRes.body.items, []);
+      });
+
+      // 6. Hermetic default env is restored verbatim.
+      assert.deepEqual(
+        Object.fromEntries(TEAMS_ENV_KEYS.map((k) => [k, process.env[k]])),
+        initialEnv,
+      );
+      assert.deepEqual(resolveTeamsRegistry(rootDir), { file: hermeticTeamsFile, example: false });
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
     }
   });
 });
