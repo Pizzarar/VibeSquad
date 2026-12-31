@@ -397,7 +397,7 @@ test("dispatch prompts give a single repair pass and fan out separate branches",
   ]) {
     assert.match(prompt, /After a failed review, make one repair pass/);
     assert.match(prompt, /offer safe slices for the owner to try or stage the work under the existing gates, and card residual findings/);
-    assert.match(prompt, /Escalate any High on a protected boundary \(secrets, master push, deletes, money, Tier A security or invariants\) to the Overlord/);
+    assert.match(prompt, /Escalate any High on a protected boundary \(secrets, push-guard \/ public push, deletes, money, Tier A security or invariants\) to the Overlord/);
     assert.match(prompt, /Never ask the owner to start, repeat or approve a review/);
     assert.match(prompt, /at most one active worker or review per unit \(branch\)/);
     assert.match(prompt, /Fan out independent work into separate units in parallel/);
