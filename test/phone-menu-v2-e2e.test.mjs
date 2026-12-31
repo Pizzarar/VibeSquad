@@ -303,7 +303,7 @@ for (const cfg of [
   });
 }
 
-test("phone ⋯ menu closes on outside tap (without pressing underneath) and Escape with no leftover Back presses", { timeout: 120_000 }, async (t) => {
+test("phone ⋯ menu closes on outside tap (delivering one activation underneath) and Escape with no leftover Back presses", { timeout: 120_000 }, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const context = await browser.newContext({ viewport: { width: 360, height: 640 }, deviceScaleFactor: 2, colorScheme: "dark", hasTouch: true, isMobile: true });
   await context.addInitScript(`try{
@@ -318,16 +318,25 @@ test("phone ⋯ menu closes on outside tap (without pressing underneath) and Esc
   await page.route("**/api/teams*", (r) => r.fulfill({
     json: {
       revision: "phone-menu-v2",
-      teams: [{
-        id: "vibesquad",
-        name: "VibeSquad",
-        color: "#b07cf5",
-        lanes: [
-          { id: "riffbot", name: "RiffBot", hub: true, paths: ["VibeSquad"] },
-          { id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"] },
-        ],
-        paths: ["VibeSquad"],
-      }],
+      teams: [
+        {
+          id: "vibesquad",
+          name: "VibeSquad",
+          color: "#b07cf5",
+          lanes: [
+            { id: "riffbot", name: "RiffBot", hub: true, paths: ["VibeSquad"] },
+            { id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"] },
+          ],
+          paths: ["VibeSquad"],
+        },
+        {
+          id: "other",
+          name: "Other",
+          color: "#4ea1f3",
+          lanes: [{ id: "other", name: "Other", paths: ["Other"] }],
+          paths: ["Other"],
+        },
+      ],
     },
   }));
   await page.route("**/__vibesquad/providers/quota-alerts", (r) => r.fulfill({ json: activeQuotaPayload() }));
@@ -342,11 +351,18 @@ test("phone ⋯ menu closes on outside tap (without pressing underneath) and Esc
     await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
     await page.getByTestId("phone-cockpit").waitFor();
     await page.getByTestId("phone-quota-strip").waitFor();
+    await page.evaluate(() => {
+      window.__vsTapCounts = {};
+      for (const tid of ["phone-squad-pill", "phone-settings-btn", "phone-quota-trigger", "phone-quota-dismiss"]) {
+        const el = document.querySelector(`[data-testid="${tid}"]`);
+        if (el) el.addEventListener("click", () => { window.__vsTapCounts[tid] = (window.__vsTapCounts[tid] ?? 0) + 1; });
+      }
+    });
     const surfaceBefore = await page.getByTestId("phone-cockpit").getAttribute("data-surface");
     await page.getByTestId("phone-more").tap();
     await page.getByTestId("phone-drawer").waitFor();
 
-    // No blocking backdrop may sit over the bar/strip controls while the menu is open; capture-phase dismiss still prevents activation underneath.
+    // No blocking backdrop may sit over the bar/strip controls while the menu is open.
     const hitCheck = await page.evaluate(() => {
       const check = (tid) => {
         const el = document.querySelector(`[data-testid="${tid}"]`);
@@ -358,22 +374,41 @@ test("phone ⋯ menu closes on outside tap (without pressing underneath) and Esc
       return {
         backdrop: document.querySelectorAll(".phone-drawer-backdrop").length,
         pill: check("phone-squad-pill"),
+        settings: check("phone-settings-btn"),
         strip: check("phone-quota-trigger"),
+        dismiss: check("phone-quota-dismiss"),
       };
     });
     assert.equal(hitCheck.backdrop, 0, "no full-screen blocking backdrop while menu is open");
     assert.equal(hitCheck.pill.sameOrInside, true, `squad pill hit-test must reach itself, got ${hitCheck.pill.hit}`);
+    assert.equal(hitCheck.settings.sameOrInside, true, `settings button hit-test must reach itself, got ${hitCheck.settings.hit}`);
     assert.equal(hitCheck.strip.sameOrInside, true, `limits strip trigger hit-test must reach itself, got ${hitCheck.strip.hit}`);
+    assert.equal(hitCheck.dismiss.sameOrInside, true, `limits strip dismiss hit-test must reach itself, got ${hitCheck.dismiss.hit}`);
 
-    // Tap directly over the squad pill (outside the drawer); it must close the menu and NOT open the squad menu.
+    // 1. Tap directly over the squad pill (outside the drawer): closes drawer AND opens squad menu with exactly one activation.
     const pillBox = await page.getByTestId("phone-squad-pill").boundingBox();
     await page.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2);
     await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
-    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
-    assert.equal(await page.getByTestId("phone-squad-menu").count(), 0, "tap closing menu must not open squad menu underneath");
+    await page.getByTestId("phone-squad-menu").waitFor();
+    assert.equal(await page.evaluate(() => window.__vsTapCounts["phone-squad-pill"]), 1, "squad pill must activate exactly once");
     assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), surfaceBefore, "surface unchanged");
+    await page.goBack();
+    await page.getByTestId("phone-squad-menu").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
 
-    // Also verify tapping over the limits strip above the cockpit closes the menu without opening Usage.
+    // 2. Tap over Settings button: closes drawer AND opens Settings with exactly one activation.
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    const settingsBox = await page.getByTestId("phone-settings-btn").boundingBox();
+    await page.touchscreen.tap(settingsBox.x + settingsBox.width / 2, settingsBox.y + settingsBox.height / 2);
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.locator(".settings-home").waitFor();
+    assert.equal(await page.evaluate(() => window.__vsTapCounts["phone-settings-btn"]), 1, "settings button must activate exactly once");
+    await page.goBack();
+    await page.locator(".settings-home").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+
+    // 3. Tap over limits strip trigger: closes drawer AND opens Usage with exactly one activation.
     await page.getByTestId("phone-more").tap();
     await page.getByTestId("phone-drawer").waitFor();
     const stripBox = await page.getByTestId("phone-quota-trigger").boundingBox();
@@ -381,8 +416,21 @@ test("phone ⋯ menu closes on outside tap (without pressing underneath) and Esc
     assert.ok(stripBox.y + stripBox.height <= drawerBox.y, "limits strip tap point is outside the drawer");
     await page.touchscreen.tap(stripBox.x + stripBox.width / 2, stripBox.y + stripBox.height / 2);
     await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.locator(".phone-usage-view").waitFor();
+    assert.equal(await page.evaluate(() => window.__vsTapCounts["phone-quota-trigger"]), 1, "limits strip trigger must activate exactly once");
+    await page.goBack();
+    await page.locator(".phone-usage-view").waitFor({ state: "detached" });
     await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
-    assert.equal(await page.locator(".phone-usage-view").count(), 0, "tap closing menu must not open Usage underneath");
+
+    // 4. Tap over limits strip dismiss button: closes drawer AND dismisses the strip with exactly one activation.
+    await page.getByTestId("phone-more").tap();
+    await page.getByTestId("phone-drawer").waitFor();
+    const dismissBox = await page.getByTestId("phone-quota-dismiss").boundingBox();
+    await page.touchscreen.tap(dismissBox.x + dismissBox.width / 2, dismissBox.y + dismissBox.height / 2);
+    await page.getByTestId("phone-drawer").waitFor({ state: "detached" });
+    await page.getByTestId("phone-quota-strip").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !history.state?.__vsPhoneLayers);
+    assert.equal(await page.evaluate(() => window.__vsTapCounts["phone-quota-dismiss"]), 1, "limits strip dismiss must activate exactly once");
     assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-surface"), surfaceBefore, "surface unchanged");
 
     // Escape closes the menu, returns focus to ⋯, and leaves no leftover Back entry.

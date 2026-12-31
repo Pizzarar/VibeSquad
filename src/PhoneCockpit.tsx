@@ -462,8 +462,6 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const quotaWarningCount = usePhoneQuotaWarnings();
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
-  const outsideSwallowCleanupRef = useRef<(() => void) | null>(null);
-  useEffect(() => () => outsideSwallowCleanupRef.current?.(), []);
   usePhoneBackLayer(menu, () => {
     setMenu(false);
     moreBtnRef.current?.focus();
@@ -483,26 +481,6 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       moreBtnRef.current?.focus();
     };
     let down: { x: number; y: number; pointerId: number } | null = null;
-    const armClickSwallow = () => {
-      outsideSwallowCleanupRef.current?.();
-      const swallow = (ce: MouseEvent) => {
-        if (ce.target instanceof Node && moreBtnRef.current?.contains(ce.target)) return;
-        ce.preventDefault();
-        ce.stopPropagation();
-        clear();
-      };
-      const cancelOnNextDown = () => clear();
-      const timer = window.setTimeout(() => clear(), 400);
-      const clear = () => {
-        window.clearTimeout(timer);
-        window.removeEventListener("click", swallow, true);
-        window.removeEventListener("pointerdown", cancelOnNextDown, true);
-        if (outsideSwallowCleanupRef.current === clear) outsideSwallowCleanupRef.current = null;
-      };
-      window.addEventListener("click", swallow, true);
-      window.addEventListener("pointerdown", cancelOnNextDown, true);
-      outsideSwallowCleanupRef.current = clear;
-    };
     const onPointerDown = (e: PointerEvent) => {
       if (isInside(e.target)) { down = null; return; }
       down = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
@@ -514,14 +492,11 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       down = null;
       if (d && d.pointerId === e.pointerId && Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 12) return;
       // Close on pointerup so disabled outside controls (which emit no click) still dismiss the drawer,
-      // and swallow the trailing click of this same tap so enabled controls underneath are never pressed.
-      armClickSwallow();
+      // while letting the trailing click pass through once to any enabled control underneath.
       setMenu(false);
     };
     const onOutsideClick = (e: MouseEvent) => {
       if (isInside(e.target)) return;
-      e.preventDefault();
-      e.stopPropagation();
       setMenu(false);
     };
     window.addEventListener("keydown", onKey);

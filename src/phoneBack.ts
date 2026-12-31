@@ -23,7 +23,7 @@ let inFlightCount = 0;
 let queuedBacks = 0;
 let replaceUntil = 0;
 let backTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingNav: ((replace: boolean) => void) | null = null;
+let pendingNav: { fn: (replace: boolean) => void; replace: boolean } | null = null;
 const entries: LayerEntry[] = [];
 const pendingPushes: PendingPush[] = [];
 const handledPopEvents = new WeakSet<Event>();
@@ -77,7 +77,7 @@ function armBackInFlight(steps: number): void {
     queuedBacks = 0;
     const nav = pendingNav;
     pendingNav = null;
-    if (nav) { nav(true); return; }
+    if (nav) { nav.fn(nav.replace); return; }
     flushPendingPushes();
   }, 250);
 }
@@ -135,7 +135,7 @@ function onPopState(e: PopStateEvent): void {
     const nav = pendingNav;
     pendingNav = null;
     if (nav) {
-      nav(true);
+      nav.fn(nav.replace);
       return;
     }
     flushPendingPushes();
@@ -249,6 +249,10 @@ export function navigateFromPhoneLayers(fn: (replace: boolean) => void, opts?: {
     }
   }
   if (tail === 0) {
+    if (backInFlight) {
+      pendingNav = { fn, replace: false };
+      return;
+    }
     fn(false);
     return;
   }
@@ -256,7 +260,7 @@ export function navigateFromPhoneLayers(fn: (replace: boolean) => void, opts?: {
     fn(true);
     return;
   }
-  pendingNav = fn;
+  pendingNav = { fn, replace: true };
   armBackInFlight(tail - 1);
   history.go(-(tail - 1));
 }
