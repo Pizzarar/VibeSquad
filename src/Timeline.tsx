@@ -80,7 +80,7 @@ import { readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
 import { usePhoneBackLayer } from "./phoneBack";
 import { cleanTitle } from "./ui";
 import { SuiteProgressList } from "./SuiteProgress";
-import { selectProjectSuiteProgress, useSuiteProgress } from "./suiteProgress";
+import { selectProjectSuiteProgress, useSuiteProgress } from "./suiteProgressStore";
 import "./oneChat.css";
 
 const LiveCommitmentsContext = createContext<readonly OneChatCommitment[]>([]);

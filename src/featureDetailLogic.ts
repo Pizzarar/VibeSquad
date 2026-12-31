@@ -21,7 +21,7 @@ import {
   projectTimingForSuiteMatch,
   type MatchedSuiteProgress,
   type SuiteProgressItem,
-} from "./suiteProgress.ts";
+} from "./suiteProgressStore.ts";
 import type { Member, TeamView } from "./teams.ts";
 
 export const FEATURE_STAGES = [

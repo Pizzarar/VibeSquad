@@ -30,7 +30,7 @@ import {
 } from "./featureGanttOrder";
 import { noteOpenedFrom } from "./featurePageBack.ts";
 import { SuiteProgressRow } from "./SuiteProgress.tsx";
-import { matchSuiteProgressForSelection, projectRowsForSuiteProgress, useSuiteProgress, type SuiteProjectionPiece } from "./suiteProgress.ts";
+import { matchSuiteProgressForSelection, projectRowsForSuiteProgress, useSuiteProgress, type SuiteProjectionPiece } from "./suiteProgressStore.ts";
 import type { PaseoAgent } from "./agentTypes.ts";
 import "./featureGantt.css";
 

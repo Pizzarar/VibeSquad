@@ -20,7 +20,10 @@ import type { SchedulerLaneBlockedUnit, SchedulerWork } from "./shellV2Logic";
 import type { PaseoAgent } from "./agentTypes";
 import type { FeatureRowTiming } from "./featureTimelineTiming";
 import { SuiteProgressRow } from "./SuiteProgress";
-import { matchSuiteProgressForSelection, projectTimingForSuiteMatch, useSuiteProgress } from "./suiteProgress";
+import { matchSuiteProgressForSelection, projectTimingForSuiteMatch, useSuiteProgress } from "./suiteProgressStore";
+import type { SuiteProgressItem } from "./suiteProgressStore";
+
+const EMPTY_SUITE_ITEMS: readonly SuiteProgressItem[] = [];
 
 export type FeatureList = "now" | "needs" | "coming" | "done";
 export const DONE_NOT_TRACKED = "not tracked";
@@ -431,16 +434,18 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   const selected = selectedReal ?? (selectedKey ? (holdGroupByKey.get(selectedKey)?.row ?? null) : null);
   useEffect(() => { if (selectedKey && !selected) onSelect(null); }, [selectedKey, selected, onSelect]);
   const suiteFeed = useSuiteProgress({ enabled: suiteEnabled && !!projectId, projectId });
+  const suiteItems = suiteFeed?.items ?? EMPTY_SUITE_ITEMS;
+  const suiteLive = Boolean(suiteFeed?.live);
   const suiteAgentsById = useMemo(() => {
     const map = new Map<string, PaseoAgent>();
     for (const a of suiteAgents) if (a?.id) map.set(a.id, a);
     return map;
   }, [suiteAgents]);
   const selectedSuiteMatch = useMemo(() => {
-    if (!selectedReal || !projectId || suiteFeed.items.length === 0) return null;
+    if (!selectedReal || !projectId || suiteItems.length === 0) return null;
     const rowWorkIds = selectedReal.workIds ?? (selectedReal.key.startsWith("work:") ? [selectedReal.key.slice(5)] : []);
     return matchSuiteProgressForSelection({
-      items: suiteFeed.items,
+      items: suiteItems,
       projectId,
       rowKey: selectedReal.key,
       rowWorkIds,
@@ -448,7 +453,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
       work: suiteWork,
       agents: suiteAgents,
     });
-  }, [selectedReal, projectId, suiteFeed.items, suiteWork, suiteAgents]);
+  }, [selectedReal, projectId, suiteItems, suiteWork, suiteAgents]);
   const selectedSuiteProjection = useMemo(() => {
     if (!selectedReal || !selectedSuiteMatch) return { timing: undefined, clearedQuietBadge: false, clearedQuietFrozen: false };
     return projectTimingForSuiteMatch({
@@ -457,9 +462,9 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
       matched: selectedSuiteMatch,
       agentsById: suiteAgentsById,
       now: now ?? Date.now(),
-      feedLive: suiteFeed.live,
+      feedLive: suiteLive,
     });
-  }, [selectedReal, selectedSuiteMatch, timingRows, suiteAgentsById, now, suiteFeed.live]);
+  }, [selectedReal, selectedSuiteMatch, timingRows, suiteAgentsById, now, suiteLive]);
 
   // Errored rows on screen at this project's first live render in this page: the baseline a group with no stored one starts from, so an
   // error that arrives later while live (even the one that forms a group) reads as new and the ones already there do not (Desk196 M2).
@@ -663,7 +668,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
           {selectedSuiteMatch && (
             <SuiteProgressRow
               item={selectedSuiteMatch.item}
-              lastKnown={!suiteFeed.live}
+              lastKnown={!suiteLive}
               compact
             />
           )}

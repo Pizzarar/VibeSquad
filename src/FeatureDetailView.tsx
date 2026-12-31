@@ -16,7 +16,7 @@ import { resolveTimelineDecideTarget } from "./ShellV2Timeline.tsx";
 import { usePendingPromises } from "./ShellV2PromiseTrack.tsx";
 import { useDeviceRole } from "./userName.ts";
 import { SuiteProgressRow } from "./SuiteProgress.tsx";
-import { useSuiteProgress } from "./suiteProgress.ts";
+import { useSuiteProgress } from "./suiteProgressStore.ts";
 import { useRunnerLink } from "./WorkingSignal.tsx";
 import { liveness } from "./workingSignalLogic.ts";
 import { useStationProject } from "./stations/project.ts";

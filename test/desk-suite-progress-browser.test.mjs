@@ -18,7 +18,7 @@ import {
   selectProjectSuiteProgress,
   SUITE_EVENT_FRESH_MS,
   SUITE_QUEUE_FRESH_MS,
-} from "../src/suiteProgress.ts";
+} from "../src/suiteProgressStore.ts";
 import { buildFeatureDetailModel } from "../src/featureDetailLogic.ts";
 
 const pw = resolvePlaywright({ npx: false });

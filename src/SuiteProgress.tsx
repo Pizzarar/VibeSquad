@@ -2,7 +2,7 @@
 // Uses useSecondTick for ticking relative ages while keeping a stable polite live region limited to lifecycle headlines.
 
 import { useMemo } from "react";
-import { formatSuiteProgress, type SuiteProgressItem } from "./suiteProgress.ts";
+import { formatSuiteProgress, type SuiteProgressItem } from "./suiteProgressStore.ts";
 import { useSecondTick } from "./useSecondTick.ts";
 import "./suiteProgress.css";
 

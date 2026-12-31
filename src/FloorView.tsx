@@ -38,7 +38,7 @@ import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
 import { isTypingTarget } from "./squadFloorLogic";
 import { providerBoxes, USAGE_LIMITS_URL, type UsageLimits } from "./usageHelpers";
 import { SuiteProgressRow } from "./SuiteProgress.tsx";
-import { matchSuiteProgressForSelection, projectTimingForSuiteMatch, useSuiteProgress, type MatchedSuiteProgress } from "./suiteProgress.ts";
+import { matchSuiteProgressForSelection, projectTimingForSuiteMatch, useSuiteProgress, type MatchedSuiteProgress } from "./suiteProgressStore.ts";
 import type { PaseoAgent } from "./agentTypes.ts";
 import type { FeatureRow } from "./featureTimelineLogic.ts";
 import "./floor.css";
