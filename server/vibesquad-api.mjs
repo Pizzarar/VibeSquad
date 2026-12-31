@@ -85,6 +85,7 @@ import { buildReturnDigest } from "./return-digest.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { briefRootFor, primaryProjectsDir, projectWorkingDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
+import { createScratchDownloadRoute, SCRATCH_DOWNLOAD_PATH, SCRATCH_ROOT_PATH } from "./scratch-download.mjs";
 import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handleFsMutation, handleFsWatch, handleFsRead, handleFsResolve, handleSearch } from "./file-search.mjs";
 import { handleBlueprintApi } from "./blueprint/api.mjs";
 import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.mjs";
@@ -4927,6 +4928,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
   };
   const verifyAgent = opts.verifyAgent ?? ((c) => (opts.backend ?? sharedRunnerBackend()).verifyAgent(c));
   const tryFrame = opts.tryFrame ?? createTryFrameStore();
+  const scratchDownload = createScratchDownloadRoute({ secretsDir: opts.secretsDir });
   refreshRunnerRoster(); // background scan so the first file request already knows the runner worktrees
   // idea-2923 round 4 M1: start the guest CLI version probes now (async, bounded, never throws), so the first seat list
   // already has a verdict instead of `pending` seats.
@@ -4946,6 +4948,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (isApi && String(req.headers?.origin ?? "").trim().toLowerCase() === "null") {
       return sendCrossSiteRefused(req, res);
     }
+    if (req.url === SCRATCH_DOWNLOAD_PATH || req.url === SCRATCH_ROOT_PATH) return scratchDownload(req, res);
     if (path === "/__vibesquad/proposals/stages" && req.method === "GET") useReadOnlyAuth(req);
     if (path === "/__vibesquad/proposals/find") useReadOnlyAuth(req);
     if (path === "/api/health" || path === "/__vibesquad/health") return handleHealth(req, res, rootDir);
