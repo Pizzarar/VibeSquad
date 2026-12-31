@@ -38,6 +38,7 @@ import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline, seatLabelsKnown } from "../../runner/seat-transcript.mjs";
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 import { makeServerPortResolver, retryOnConnRefused } from "../local-token.mjs";
+import { RULES_HASH_LABEL, hashRulesBlock, prependRulesRefreshNote, shouldRefreshRules, shouldRefreshRulesForRole } from "../rules-refresh.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 // Log event types that change the roster row (everything else is timeline-only).
@@ -1798,8 +1799,11 @@ export class RunnerBackend {
    * watcher), unless the caller injected its own `buildPrefix` (tests) or passed `hooks: false`. startRunnerLifecycle() attaches
    * the server's watcher-enabled host with attachHooks().
    */
-  constructor({ client = new RunnerClient(), buildPrefix = injectedPrefix, whosHere = refreshWhosHere, rootDir = REPO_ROOT, hooks, spawnViaServer = spawnViaVsServer } = {}) {
+  constructor({ client = new RunnerClient(), buildPrefix = injectedPrefix, whosHere = refreshWhosHere, rootDir = REPO_ROOT, hooks, spawnViaServer = spawnViaVsServer, rulesRenderer } = {}) {
     Object.defineProperty(this, "spawnViaServer", { value: spawnViaServer });
+    Object.defineProperty(this, "rulesRenderer", { value: rulesRenderer });
+    Object.defineProperty(this, "_rulesRefreshLocks", { value: new Map() }); // id -> Promise chain
+    Object.defineProperty(this, "_rulesHashFallback", { value: new Map() }); // id -> { prevHash, sentHash } when label write failed
     const hooksOff = hooks === false || (hooks === undefined && buildPrefix !== injectedPrefix);
     Object.defineProperty(this, "hooksState", { value: { host: hooks && hooks !== true ? hooks : null, pending: null, off: hooksOff } });
     Object.defineProperty(this, "rc", { value: client });
@@ -2016,6 +2020,16 @@ export class RunnerBackend {
       let systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
       if (useDefaultBackup && config.cwd && typeof promptModule?.applyProjectRulesBlock === "function") {
         systemPrompt = promptModule.applyProjectRulesBlock(systemPrompt || "", config.cwd, config.provider || "", backupAgentsRule) || undefined;
+      }
+      if (!host && useDefaultBackup && typeof promptModule?.renderSharedRulesForAgent === "function" && shouldRefreshRulesForRole({
+        role: meta.role,
+        profile: meta.profile,
+        labels: meta.labels,
+      })) {
+        try {
+          const rulesHash = hashRulesBlock(promptModule.renderSharedRulesForAgent({ cwd: config.cwd, role: meta.role, profile: meta.profile, labels: meta.labels }) ?? prefix);
+          meta.labels = { ...(meta.labels ?? {}), [RULES_HASH_LABEL]: rulesHash };
+        } catch { /* best effort */ }
       }
       let id;
       let created;
@@ -2448,23 +2462,107 @@ export class RunnerBackend {
     };
     // The runner's answer ({ ok, queued, ahead? }) goes back: the compact step (K2a) must know whether its /compact is waiting in the queue.
     const REDIRECT_REVIVE_CODES = new Set(["LEAD_ALREADY_LIVE", "LEAD_REVIVE_LOSER", "BUDDY_ALREADY_LIVE", "BUDDY_REVIVE_LOSER"]);
-    try {
-      return await post();
-    } catch (err) {
-      if (opts.resendOwnerInput || !/not running/.test(String(err?.message ?? err))) throw err;
-      let revived;
+    const postOrRevive = async (postFn) => {
       try {
-        revived = await revive();
-      } catch (revErr) {
-        if (REDIRECT_REVIVE_CODES.has(revErr?.code) && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {
-          const delivered = await this.sendAgentPrompt(revErr.winnerId, text, { ...opts, skipRedirect: true });
-          return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo: revErr.winnerId };
+        return await postFn();
+      } catch (err) {
+        if (opts.resendOwnerInput || !/not running/.test(String(err?.message ?? err))) throw err;
+        let revived;
+        try {
+          revived = await revive();
+        } catch (revErr) {
+          if (REDIRECT_REVIVE_CODES.has(revErr?.code) && revErr.winnerId && !opts.senderId && !opts.caller && !opts.skipRedirect) {
+            const delivered = await this.sendAgentPrompt(revErr.winnerId, text, { ...opts, skipRedirect: true });
+            return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo: revErr.winnerId };
+          }
+          throw revErr;
         }
-        throw revErr;
+        if (!revived) throw err;
+        return await postFn();
       }
-      if (!revived) throw err;
-      return await post();
+    };
+    const sendWithRulesRefresh = async () => {
+      const refresh = await this._prepareRulesRefresh(id, text, opts);
+      const bodyToSend = refresh.inject
+        ? {
+            ...body,
+            text: refresh.text,
+            ...(opts.owner && typeof body.ownerText !== "string" ? { ownerText: text } : {}),
+          }
+        : body;
+      const result = await postOrRevive(() => retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, bodyToSend, as)));
+      if (refresh.inject && result?.delivered !== false) {
+        try {
+          await this.updateAgent(id, { labels: { [RULES_HASH_LABEL]: refresh.hash } }, { caller: null });
+          this._rulesHashFallback.delete(id);
+        } catch (err) {
+          this._rulesHashFallback.set(id, { prevHash: refresh.prevHash, sentHash: refresh.hash });
+          console.warn(`[vibesquad] rules-hash update failed for ${id}: ${err?.message ?? err}`);
+        }
+      }
+      return result;
+    };
+    const lockKey = id;
+    if (opts.steerOnly || opts.resendOwnerInput || !shouldRefreshRules({ labels: { role: "lead" } }, text, opts)) {
+      return await postOrRevive(post);
     }
+    const prevLock = this._rulesRefreshLocks.get(lockKey) ?? Promise.resolve();
+    let releaseLock;
+    const gate = new Promise((r) => { releaseLock = r; });
+    const chain = prevLock.then(() => gate);
+    this._rulesRefreshLocks.set(lockKey, chain);
+    await prevLock;
+    try {
+      return await sendWithRulesRefresh();
+    } finally {
+      releaseLock();
+      if (this._rulesRefreshLocks.get(lockKey) === chain) this._rulesRefreshLocks.delete(lockKey);
+    }
+  }
+
+  /**
+   * idea-3938: check whether `id`'s stamped `vs.rules-hash` differs from the current rendered shared-rules block.
+   * Fail open if the agent or renderer is unavailable; never injects into Review/Pre-check/slash/steer-only sends.
+   */
+  async _prepareRulesRefresh(id, text, opts = {}) {
+    if (opts.steerOnly || opts.resendOwnerInput) return { inject: false, text };
+    if (typeof this.rulesRenderer !== "function" && this.hooksState.off) return { inject: false, text };
+    let agent;
+    try {
+      agent = (await this.fetchAgent(id))?.agent;
+    } catch {
+      return { inject: false, text };
+    }
+    if (!shouldRefreshRules(agent, text, opts)) return { inject: false, text };
+    let currentBlock = "";
+    try {
+      if (typeof this.rulesRenderer === "function") {
+        currentBlock = String(await this.rulesRenderer(agent) ?? "");
+      } else {
+        promptModule ??= await import("../hooks/agent-duties.ts");
+        if (typeof promptModule?.renderSharedRulesForAgent !== "function") return { inject: false, text };
+        currentBlock = String(promptModule.renderSharedRulesForAgent(agent) ?? "");
+      }
+    } catch {
+      return { inject: false, text };
+    }
+    if (!currentBlock.trim()) return { inject: false, text };
+    const currentHash = hashRulesBlock(currentBlock);
+    const stampedHash = String(agent.labels?.[RULES_HASH_LABEL] ?? "").trim();
+    if (stampedHash === currentHash) {
+      this._rulesHashFallback.delete(id);
+      return { inject: false, text };
+    }
+    const fb = this._rulesHashFallback.get(id);
+    if (fb && fb.prevHash === stampedHash && fb.sentHash === currentHash) {
+      return { inject: false, text };
+    }
+    return {
+      inject: true,
+      hash: currentHash,
+      prevHash: stampedHash,
+      text: prependRulesRefreshNote(text, currentBlock),
+    };
   }
 
   /**
