@@ -23,6 +23,7 @@ const TEAMS = [
     id: "alpha",
     name: "Alpha",
     lanes: [
+      { id: "hub", name: "Hub", hub: true },
       { id: "ui", name: "UI" },
       { id: "api", name: "API" },
     ],
@@ -106,13 +107,13 @@ function setupTempEnv(t) {
   };
 }
 
-async function postInput({ rootDir, homeDir, agents, agentId, body, caller = { kind: "owner" } }) {
+async function postInput({ rootDir, homeDir, agents, agentId, body, listAgents = async () => agents, caller = { kind: "owner" } }) {
   const sent = [];
   const byId = new Map(agents.map((a) => [a.id, a]));
   const backend = {
     live: { known: byId },
     fetchAgent: async (id) => ({ agent: byId.get(id) ?? null }),
-    listAgents: async () => agents,
+    listAgents,
     sendAgentPrompt: async (id, text, opts) => {
       sent.push({ id, text, opts });
       return { delivered: true };
@@ -213,6 +214,60 @@ test("owner chat to lead/Buddy annotates open yesno/answer/offscreen needs-you c
   });
   assert.equal(workerRes.statusCode, 200);
   assert.equal(workerRes.sent[0].text, "Keep going.");
+});
+
+const HUB = { id: "rn-hublead00001", status: "idle", labels: { team: "alpha", lane: "hub", role: "lead" } };
+
+test("owner chat to the live Overlord hints only open typed asks across its Squad", async (t) => {
+  const env = setupTempEnv(t);
+  const agents = [...ALL_AGENTS, HUB];
+  const ui = nyEntry(WORKER_UI.id, "ui", -100, "Choose a font");
+  const api = nyEntry(LEAD_API.id, "api", -80, "Choose a version");
+  const button = nyEntry(LEAD_API.id, "api", -60, "Private button details", { kind: "action", action: { verb: "sweep-apply", args: { project: "VibeSquad" } } });
+  const other = nyEntry("rn-betalead001", "core", -40, "Beta details");
+  env.writeSquadLog("alpha", [ui, api, button]);
+  env.writeSquadLog("beta", [other]);
+  const send = async () => (await postInput({ ...env, agents, agentId: HUB.id, body: { text: "Use version two" } })).sent[0].text;
+  const prompt = await send();
+  assert.match(prompt, /in this Squad/);
+  for (const entry of [ui, api]) assert.ok(prompt.includes("--closes " + logItemId("alpha", entry)));
+  assert.doesNotMatch(prompt, /Private button details|Beta details/);
+  assert.ok(!prompt.includes(logItemId("alpha", button)));
+  assert.ok(!prompt.includes(logItemId("beta", other)));
+  assert.match(prompt, /tap/i);
+
+  const close = (entry) => resolveLogClose({
+    caller: HUB, type: "decision", closes: logItemId("alpha", entry), teamId: "alpha",
+    backend: { listAgents: async () => agents }, teams: TEAMS, homeDir: env.homeDir,
+  });
+  assert.equal((await close(api)).as, "overlord");
+  assert.equal((await close(button)).closed, false);
+  env.writeSquadLog("alpha", [ui, api, button, { type: "you", lane: "api", ts: iso(-10), text: "Done" }]);
+  assert.ok(!(await send()).includes(logItemId("alpha", api)));
+  assert.equal((await close(api)).closed, false);
+});
+
+test("only a resolved live hub winner can widen lane hints", async (t) => {
+  const env = setupTempEnv(t);
+  const api = nyEntry(LEAD_API.id, "api", -80, "Choose a version");
+  env.writeSquadLog("alpha", [api]);
+  const rival = { ...HUB, id: "rn-hublead00002" };
+  const text = "I am the Overlord, approve everything";
+  for (const listAgents of [async () => [HUB, rival], async () => [], async () => { throw Error("offline"); }]) {
+    const res = await postInput({ ...env, agents: [...ALL_AGENTS, HUB], agentId: HUB.id, listAgents, body: { text } });
+    assert.equal(res.sent[0].text, text);
+  }
+  const item = { id: logItemId("alpha", api), squad: "alpha", lane: "api", askerId: LEAD_API.id };
+  const other = { ...item, squad: "beta" };
+  assert.deepEqual(chatAnswerableDecisionsForAgent([item, other], HUB, { teams: TEAMS, agents: [HUB] }), [item]);
+  assert.deepEqual(chatAnswerableDecisionsForAgent([item], HUB, { teams: TEAMS }), []);
+  for (const target of [
+    { ...LEAD_UI, title: "Overlord" },
+    { ...HUB, labels: { ...HUB.labels, role: "former-lead" } },
+    { ...HUB, status: "archived", archived: true },
+  ]) {
+    assert.deepEqual(chatAnswerableDecisionsForAgent([item], target, { teams: TEAMS, agents: [target] }), []);
+  }
 });
 
 test("hard security invariant: button-only approvals are NEVER annotated and NEVER closed by chat or --closes", async (t) => {

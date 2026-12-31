@@ -691,6 +691,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
                     text: inputText,
                     target,
                     agents: roster,
+                    listAgents: () => backend.listAgents(),
                     teams,
                     ...(homeDir ? { homeDir } : {}),
                   });
