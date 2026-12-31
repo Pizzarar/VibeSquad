@@ -989,6 +989,204 @@ test("backstage keeps an unowned assistant reply visible directly after non-owne
   assert.equal(runs.has(entries[1]), false, "unowned assistant reply must stay visible");
 });
 
+test("backstage folds direct unowned one-line acks and system pings with clean turnEnd while keeping owner turns visible", () => {
+  const opts = {
+    hasVsFence: (text) => /```[ \t]*vs:/i.test(text),
+    isFailedTool: (item) => item?.type === "tool_call" && item?.status === "error",
+  };
+  const entries = [
+    { seqStart: 0, turnOwner: "owner", item: { type: "user_message", owner: true, text: "Before" } },
+    { seqStart: 1, turnOwner: "owner", turnEnd: true, item: { type: "assistant_message", text: "Before reply" } },
+    // Direct unowned ack after agent message (no tool/reasoning step)
+    { seqStart: 2, turnOwner: "rn-lane-1", item: { type: "user_message", senderId: "rn-lane-1", text: "Lane 1 ping" } },
+    { seqStart: 3, turnEnd: true, item: { type: "assistant_message", text: "Noted." } },
+    // Direct unowned ack after system ping (legacy owner:true + serverPing:true without turnOwner)
+    { seqStart: 4, item: { type: "user_message", owner: true, serverPing: true, text: "Watch ping" } },
+    { seqStart: 5, turnEnd: true, item: { type: "assistant_message", text: "Checked." } },
+    // Direct unowned ack after bare owner:false message without turnOwner
+    { seqStart: 6, item: { type: "user_message", owner: false, text: "External ping" } },
+    { seqStart: 7, turnEnd: true, item: { type: "assistant_message", text: "Ok." } },
+    // Multi-row unowned stream replies in one closed non-owner turn
+    { seqStart: 8, turnOwner: "rn-lane-2", item: { type: "user_message", senderId: "rn-lane-2", text: "Lane 2 ping" } },
+    { seqStart: 9, item: { type: "assistant_message", text: "Checking..." } },
+    { seqStart: 10, turnEnd: true, item: { type: "assistant_message", text: "All green." } },
+    // Trailing owner turn
+    { seqStart: 11, turnOwner: "owner", item: { type: "user_message", owner: true, text: "After" } },
+    { seqStart: 12, turnOwner: "owner", turnEnd: true, item: { type: "assistant_message", text: "After reply" } },
+  ];
+
+  for (const compactOverlordChat of [true, false]) {
+    const runs = computeBackstageRuns(entries, compactOverlordChat, opts);
+    for (const idx of [0, 1, 11, 12]) {
+      assert.equal(runs.has(entries[idx]), false, `owner entry ${idx} must stay visible (compact=${compactOverlordChat})`);
+    }
+    const run = runs.get(entries[2]);
+    assert.ok(run, `direct agent ack must fold (compact=${compactOverlordChat})`);
+    assert.equal(run.count, 4);
+    assert.equal(formatBackstageSummary(run, false), "4 agent updates · Show");
+    assert.equal(formatBackstageSummary(run, true), "4 agent updates · Hide");
+    for (let idx = 2; idx <= 10; idx++) {
+      assert.equal(runs.get(entries[idx]), run, `entry ${idx} must share one backstage run (compact=${compactOverlordChat})`);
+    }
+    // Expanding the run preserves exact chronology with surrounding owner entries.
+    const expandedOrder = entries.filter((e) => !runs.has(e) || runs.get(e) === run).map((e) => e.seqStart);
+    assert.deepEqual(expandedOrder, entries.map((e) => e.seqStart));
+    const collapsedOrder = entries.filter((e) => !runs.has(e)).map((e) => e.seqStart);
+    assert.deepEqual(collapsedOrder, [0, 1, 11, 12]);
+  }
+});
+
+test("backstage keeps owner reply visible when non-owner input is queued or interleaved without closing the owner turn", () => {
+  const opts = {
+    hasVsFence: (text) => /```[ \t]*vs:/i.test(text),
+    isFailedTool: (item) => item?.type === "tool_call" && item?.status === "error",
+  };
+  // 1. Unowned agent ping arriving while an owner turn is still open (no turnEnd/ownerBoundary before it).
+  const unownedMidOwner = [
+    { seqStart: 0, turnOwner: "owner", item: { type: "user_message", owner: true, text: "Owner question" } },
+    { seqStart: 1, item: { type: "user_message", senderId: "rn-lane-1", text: "Unowned mid-turn ping" } },
+    { seqStart: 2, turnEnd: true, item: { type: "assistant_message", text: "Owner answer" } },
+  ];
+  const r1 = computeBackstageRuns(unownedMidOwner, true, opts);
+  assert.equal(r1.has(unownedMidOwner[2]), false, "unowned reply after unowned ping inside open owner turn must stay visible");
+
+  // 2. Queued non-owner input with turnOwnerQueued while owner turn is active.
+  const queuedMidOwner = [
+    { seqStart: 0, turnOwner: "owner", item: { type: "user_message", owner: true, text: "Owner question" } },
+    { seqStart: 1, turnOwner: "rn-lane-1", turnOwnerQueued: true, item: { type: "user_message", senderId: "rn-lane-1", text: "Queued agent ping" } },
+    { seqStart: 2, turnEnd: true, item: { type: "assistant_message", text: "Owner answer" } },
+  ];
+  const r2 = computeBackstageRuns(queuedMidOwner, true, opts);
+  assert.ok(r2.has(queuedMidOwner[1]), "queued agent input folds");
+  assert.equal(r2.has(queuedMidOwner[2]), false, "unowned reply after queued agent input must stay visible");
+
+  // 3. Agent steer stamped turnOwner: "owner" must not fold subsequent unowned reasoning or reply.
+  const ownerSteer = [
+    { seqStart: 0, turnOwner: "owner", item: { type: "user_message", owner: true, text: "Owner question" } },
+    { seqStart: 1, turnOwner: "owner", item: { type: "user_message", senderId: "rn-lane-1", text: "Steered ping" } },
+    { seqStart: 2, item: { type: "reasoning", text: "Owner-turn reasoning" } },
+    { seqStart: 3, turnEnd: true, item: { type: "assistant_message", text: "Owner answer" } },
+  ];
+  const r3 = computeBackstageRuns(ownerSteer, true, opts);
+  assert.equal(r3.has(ownerSteer[2]), false, "owner-turn reasoning after steered ping must stay visible");
+  assert.equal(r3.has(ownerSteer[3]), false, "owner-turn reply after steered ping must stay visible");
+
+  // 4. Real toTimeline interleaved queued ping followed by owner reply keeps owner reply visible.
+  const interleaved = toTimeline([
+    backstageTimelineEvent(0, "input", { text: "Owner ask", owner: true }),
+    backstageTimelineEvent(1, "input", { text: "Queued ping", senderId: "rn-lane-1", ownTurn: true }),
+    backstageTimelineEvent(2, "output", { text: "Reply to owner ask" }),
+    backstageTimelineEvent(3, "turn_done"),
+    backstageTimelineEvent(4, "inputs-consumed", { upTo: 1 }),
+    backstageTimelineEvent(5, "output", { text: "Direct ack to queued ping" }),
+    backstageTimelineEvent(6, "turn_done"),
+    backstageTimelineEvent(7, "input", { text: "Next owner ask", owner: true }),
+    backstageTimelineEvent(8, "output", { text: "Next owner reply" }),
+    backstageTimelineEvent(9, "turn_done"),
+  ]);
+  const r4 = computeBackstageRuns(interleaved, true, opts);
+  const byText = (text) => interleaved.find((e) => e.item?.text === text);
+  assert.equal(r4.has(byText("Owner ask")), false);
+  assert.equal(r4.has(byText("Reply to owner ask")), false);
+  assert.ok(r4.has(byText("Queued ping")), "queued ping folds");
+  assert.ok(r4.has(byText("Direct ack to queued ping")), "direct ack to queued ping folds once delivered and superseded");
+  assert.equal(r4.has(byText("Next owner ask")), false);
+  assert.equal(r4.has(byText("Next owner reply")), false);
+});
+
+test("backstage keeps owner-facing Try previews, decisions, needs-you, blockers, outcomes, and ambiguous/clipped direct replies visible", () => {
+  const opts = {
+    hasVsFence: (text) => /```[ \t]*vs:/i.test(text),
+    isFailedTool: (item) => item?.type === "tool_call" && item?.status === "error",
+  };
+  const ownerFacingCases = [
+    {
+      label: "Try preview (oneChatAck ready_to_try)",
+      entry: {
+        seqStart: 2,
+        turnEnd: true,
+        oneChatAck: { commitments: [{ id: "c-try", kind: "work", title: "Try build", state: "ready_to_try", buildRevision: "rev-2" }] },
+        item: { type: "assistant_message", text: "Preview is ready to try." },
+      },
+    },
+    {
+      label: "vs:decision with agent provenance",
+      entry: {
+        seqStart: 2,
+        turnOwner: "rn-lane-1",
+        turnEnd: true,
+        item: { type: "assistant_message", text: "Approve?\n```vs:decision\nsummary: Ship it?\n```" },
+      },
+    },
+    {
+      label: "needs-you with agent provenance",
+      entry: {
+        seqStart: 2,
+        turnOwner: "rn-lane-1",
+        turnEnd: true,
+        item: { type: "needs-you", text: "Owner action needed" },
+      },
+    },
+    {
+      label: "materialBlocker direct unowned reply",
+      entry: {
+        seqStart: 2,
+        turnEnd: true,
+        item: { type: "assistant_message", text: "Blocked on secret", materialBlocker: true },
+      },
+    },
+    {
+      label: "outcomeChanged direct unowned reply",
+      entry: {
+        seqStart: 2,
+        turnEnd: true,
+        item: { type: "assistant_message", text: "Plan changed", outcomeChanged: true },
+      },
+    },
+  ];
+  for (const tc of ownerFacingCases) {
+    const entries = [
+      { seqStart: 0, turnOwner: "rn-lane-1", item: { type: "user_message", senderId: "rn-lane-1", text: "Agent msg" } },
+      { seqStart: 1, item: { type: "assistant_message", text: "Checking..." } },
+      tc.entry,
+      { seqStart: 3, turnOwner: "owner", item: { type: "user_message", owner: true, text: "Later" } },
+      { seqStart: 4, turnOwner: "owner", turnEnd: true, item: { type: "assistant_message", text: "Later reply" } },
+    ];
+    const runs = computeBackstageRuns(entries, true, opts);
+    assert.equal(runs.has(tc.entry), false, `${tc.label} must stay visible`);
+    assert.equal(runs.has(entries[1]), false, `preceding unowned chunk before ${tc.label} fails open`);
+  }
+
+  // Clipped history starting at turnOwner-only assistant_message (no user_message) fails open.
+  const clipped = [
+    { seqStart: 0, turnOwner: "rn-lane-1", item: { type: "assistant_message", text: "Clipped row" } },
+    { seqStart: 1, turnEnd: true, item: { type: "assistant_message", text: "Unowned reply after clipped row" } },
+    { seqStart: 2, turnOwner: "owner", item: { type: "user_message", owner: true, text: "Owner" } },
+    { seqStart: 3, turnOwner: "owner", turnEnd: true, item: { type: "assistant_message", text: "Owner reply" } },
+  ];
+  assert.equal(computeBackstageRuns(clipped, true, opts).has(clipped[1]), false, "clipped history without user_message stays visible");
+
+  // Direct unowned reply interrupted by ownerBoundary or provider_switch fails open.
+  const interrupted = [
+    { seqStart: 0, turnOwner: "rn-lane-1", item: { type: "user_message", senderId: "rn-lane-1", text: "Ping" } },
+    { seqStart: 1, ownerBoundary: true, item: { type: "assistant_message", text: "Interrupted reply" } },
+    { seqStart: 2, turnOwner: "owner", item: { type: "user_message", owner: true, text: "Owner" } },
+    { seqStart: 3, turnOwner: "owner", turnEnd: true, item: { type: "assistant_message", text: "Owner reply" } },
+  ];
+  assert.equal(computeBackstageRuns(interrupted, true, opts).has(interrupted[1]), false, "ownerBoundary-terminated direct unowned reply stays visible");
+
+  const splitByBoundary = [
+    { seqStart: 0, turnOwner: "rn-lane-1", item: { type: "user_message", senderId: "rn-lane-1", text: "Pre-handoff ping" } },
+    { seqStart: 1, item: { type: "assistant_message", text: "Pre-handoff chunk" } },
+    { seqStart: -1, item: { type: "handoff_pickup", label: "Picked up" } },
+    { seqStart: 2, turnEnd: true, item: { type: "assistant_message", text: "Post-handoff unowned reply" } },
+  ];
+  const rBoundary = computeBackstageRuns(splitByBoundary, true, opts);
+  assert.equal(rBoundary.has(splitByBoundary[1]), false, "chunk cut by handoff_pickup fails open");
+  assert.equal(rBoundary.has(splitByBoundary[2]), false, "handoff_pickup stays visible");
+  assert.equal(rBoundary.has(splitByBoundary[3]), false, "post-handoff unowned reply stays visible");
+});
+
 test("backstage folds unowned assistant replies to agent work into the same check-in run", () => {
   const entries = [
     { seqStart: 0, turnOwner: "owner", item: { type: "user_message", text: "Owner prompt" } },
