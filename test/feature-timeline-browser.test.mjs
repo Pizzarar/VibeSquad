@@ -29,7 +29,8 @@ const PROPOSALS = [{ id: "prop-1", teamId: "vibesquad", title: "Lane-free detail
 async function visit(t, { link = "connected", sched = "up", width = 1440, height = 900, theme = "light", init = "", seedFeatures = true, shot = "", coming = true, promises = [], work = [], find = [], agents = [], extraTeams = [] }, body) {
   const events = link === "none" ? [] : [{ kind: link }];
   const status = { projects: { vibesquad: { waveNumber: 1 }, ...Object.fromEntries(extraTeams.map(x => [x.id, { waveNumber: 1 }])) }, work: [...WORK, ...work], laneNext: coming ? LANE_NEXT : {}, promises };
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  // withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522).
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width, height }, colorScheme: theme },
       initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");${seedFeatures ? 'localStorage.setItem("vs.timeline.promiseView.v2","features");' : ""}${init}
@@ -60,7 +61,7 @@ async function visit(t, { link = "connected", sched = "up", width = 1440, height
   });
 }
 
-test("Floor is the default view over an old saved v1 'board'; Features/Board/Waves stay reachable via Other views and a pick is remembered", { skip, timeout: 90_000 }, async t => {
+test("Floor is the default view over an old saved v1 'board'; Features/Board/Waves stay reachable via Other views and a pick is remembered", { skip }, async t => {
   await visit(t, { seedFeatures: false, init: 'localStorage.setItem("vs.timeline.view.v1","board");' }, async page => {
     await page.getByTestId("floor-view").waitFor();
     assert.equal(await page.getByTestId("timeline-board").count(), 0, "lane board is not the default");
@@ -79,7 +80,7 @@ test("Floor is the default view over an old saved v1 'board'; Features/Board/Wav
   });
 });
 
-test("rows, tiles, Coming list (count = rows), Quiet expand, keyboard, Ideas footer, no lane names outside the detail pane", { skip, timeout: 90_000 }, async t => {
+test("rows, tiles, Coming list (count = rows), Quiet expand, keyboard, Ideas footer, no lane names outside the detail pane", { skip }, async t => {
   await visit(t, { shot: SHOTS && `${SHOTS}/test-1440-light.png` }, async page => {
     const fx = page.getByTestId("feature-timeline");
     const text = await fx.innerText();
@@ -121,7 +122,7 @@ test("rows, tiles, Coming list (count = rows), Quiet expand, keyboard, Ideas foo
   });
 });
 
-test("errored row: Dismiss hides it, no Retry button", { skip, timeout: 90_000 }, async t => {
+test("errored row: Dismiss hides it, no Retry button", { skip }, async t => {
   await visit(t, {}, async page => {
     const fx = page.getByTestId("feature-timeline");
     const err = fx.locator('.fx-row[data-st="err"]');
@@ -134,7 +135,7 @@ test("errored row: Dismiss hides it, no Retry button", { skip, timeout: 90_000 }
   });
 });
 
-test("needs-you row: the jump button shows only with a copy on the page, and focuses it", { skip, timeout: 90_000 }, async t => {
+test("needs-you row: the jump button shows only with a copy on the page, and focuses it", { skip }, async t => {
   await visit(t, {}, async page => {
     const fx = page.getByTestId("feature-timeline");
     const ask = fx.getByTestId("fx-ask").first();
@@ -153,7 +154,7 @@ test("needs-you row: the jump button shows only with a copy on the page, and foc
   });
 });
 
-test("unknown status: dashes, 'Status unknown', never 0 or an all-clear (guards the landed unknown copy)", { skip, timeout: 90_000 }, async t => {
+test("unknown status: dashes, 'Status unknown', never 0 or an all-clear (guards the landed unknown copy)", { skip }, async t => {
   for (const cond of [{ link: "none" }, { link: "connected", sched: "down" }]) {
     await visit(t, { ...cond, shot: SHOTS && cond.link === "none" ? `${SHOTS}/test-1440-light-unknown.png` : "" }, async page => {
       const fx = page.getByTestId("feature-timeline");
@@ -168,7 +169,7 @@ test("unknown status: dashes, 'Status unknown', never 0 or an all-clear (guards 
   }
 });
 
-test("Coming known and empty: says nothing is recorded as next, tile 0", { skip, timeout: 90_000 }, async t => {
+test("Coming known and empty: says nothing is recorded as next, tile 0", { skip }, async t => {
   await visit(t, { coming: false }, async page => {
     const fx = page.getByTestId("feature-timeline");
     await fx.getByTestId("fx-tile-coming").click();
@@ -190,7 +191,7 @@ const PROMISES = [
   { project: "vibesquad", lane: "desk", proposalId: "pa-3", title: "Already landed", state: "landed" },
 ];
 
-test("Coming: a proposal waits for your OK; approved promises sit below, unnumbered and not counted; an in-progress one with no row stays visible", { skip, timeout: 90_000 }, async t => {
+test("Coming: a proposal waits for your OK; approved promises sit below, unnumbered and not counted; an in-progress one with no row stays visible", { skip }, async t => {
   await visit(t, { find: FIND, promises: PROMISES, shot: SHOTS && `${SHOTS}/test-1440-light-coming-approved.png` }, async page => {
     const fx = page.getByTestId("feature-timeline");
     await fx.getByTestId("fx-tile-coming").click();
@@ -211,7 +212,7 @@ test("Coming: a proposal waits for your OK; approved promises sit below, unnumbe
   });
 });
 
-test("Coming empty but approved not: says nothing is recorded as next and still shows the approved group", { skip, timeout: 90_000 }, async t => {
+test("Coming empty but approved not: says nothing is recorded as next and still shows the approved group", { skip }, async t => {
   await visit(t, { coming: false, promises: PROMISES.slice(0, 1) }, async page => {
     const fx = page.getByTestId("feature-timeline");
     await fx.getByTestId("fx-tile-coming").click();
@@ -222,7 +223,7 @@ test("Coming empty but approved not: says nothing is recorded as next and still 
   });
 });
 
-test("stopped unit: in Quiet with a Stopped pill, reason code and explanation, no button; Quiet's closed line names it", { skip, timeout: 90_000 }, async t => {
+test("stopped unit: in Quiet with a Stopped pill, reason code and explanation, no button; Quiet's closed line names it", { skip }, async t => {
   // Shape of the live record (12-22): a parked wave unit whose checkpoint says needs-owner PROMISE_UNAUTHORIZED, no held ask behind it.
   const stoppedWork = { workId: "w-stop", project: "vibesquad", lane: "art", state: "parked", parkedAt: new Date(NOW).toISOString(), nextAction: "Sprite sheet export",
     retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED" },
@@ -245,7 +246,7 @@ test("stopped unit: in Quiet with a Stopped pill, reason code and explanation, n
   });
 });
 
-test("keyboard and focus: tiles by arrows/Home/End, Quiet by Space, detail opens and closes on Enter, × returns focus to the row, Dismiss keeps focus in the list", { skip, timeout: 90_000 }, async t => {
+test("keyboard and focus: tiles by arrows/Home/End, Quiet by Space, detail opens and closes on Enter, × returns focus to the row, Dismiss keeps focus in the list", { skip }, async t => {
   const quietStop = { workId: "w-stop-kbd", project: "vibesquad", lane: "art", state: "parked", parkedAt: new Date(NOW).toISOString(), nextAction: "Sprite sheet export",
     retired: { outcome: "needs-owner", reason: "PROMISE_UNAUTHORIZED" } };
   await visit(t, { work: [quietStop] }, async page => {
@@ -300,7 +301,7 @@ const MIXED = [
   { ...base, id: "rn-twin-2", title: "Bug5 · twin two", status: "error", lastError: "Twin two failed", labels: lab("bug", "worker", { feature: "Twin errors" }) },
 ];
 
-test("M1/M2: a running row shows its errored agent with its own Dismiss; two errors in one row go one at a time", { skip, timeout: 90_000 }, async t => {
+test("M1/M2: a running row shows its errored agent with its own Dismiss; two errors in one row go one at a time", { skip }, async t => {
   await visit(t, { agents: MIXED }, async page => {
     const fx = page.getByTestId("feature-timeline");
     const mixed = fx.locator(".fx-row", { has: page.locator(".fx-name", { hasText: /^Shared feature$/ }) });
@@ -326,7 +327,7 @@ test("M1/M2: a running row shows its errored agent with its own Dismiss; two err
   });
 });
 
-test("Major 1: Esc with a row detail open closes the detail and refocuses its row; the next Esc closes the station as before", { skip, timeout: 90_000 }, async t => {
+test("Major 1: Esc with a row detail open closes the detail and refocuses its row; the next Esc closes the station as before", { skip }, async t => {
   await visit(t, {}, async page => {
     const fx = page.getByTestId("feature-timeline");
     const name = fx.locator(".fx-row .fx-name").first();
@@ -353,7 +354,7 @@ test("Major 1: Esc with a row detail open closes the detail and refocuses its ro
   });
 });
 
-test("minors: Needs-you caption visible, Done reads 'not tracked' (not a dash), no 'Next up' on Coming rows, Quiet header only", { skip, timeout: 90_000 }, async t => {
+test("minors: Needs-you caption visible, Done reads 'not tracked' (not a dash), no 'Next up' on Coming rows, Quiet header only", { skip }, async t => {
   await visit(t, {}, async page => {
     const fx = page.getByTestId("feature-timeline");
     assert.match(await fx.getByTestId("fx-needs-caption").innerText(), /^Features only\. No other ask is open\.$/);
@@ -371,7 +372,7 @@ test("minors: Needs-you caption visible, Done reads 'not tracked' (not a dash), 
 const silentErr = (id, feature) => ({ ...base, id, title: `Bug9 · ${feature}`, status: "error", labels: lab("bug", "worker", { feature }) });
 const SILENT = [silentErr("rn-s1", "Silent one"), silentErr("rn-s2", "Silent two"), silentErr("rn-s3", "Silent three")];
 
-test("Major 2: errored rows with the same reason fold into one row with a count; it expands with Open and Dismiss; a new one is flagged", { skip, timeout: 90_000 }, async t => {
+test("Major 2: errored rows with the same reason fold into one row with a count; it expands with Open and Dismiss; a new one is flagged", { skip }, async t => {
   await visit(t, { agents: [...SILENT, ...MIXED.slice(0, 2)], shot: SHOTS && `${SHOTS}/test-1440-light-errgroup.png` }, async page => {
     const fx = page.getByTestId("feature-timeline");
     const group = fx.getByTestId("fx-error-group");
@@ -416,7 +417,7 @@ test("Major 2: errored rows with the same reason fold into one row with a count;
   });
 });
 
-test("Desk189 minor 3: with no stored baseline the first render seeds it, so a later arrival reads as new and the first ones do not", { skip, timeout: 90_000 }, async t => {
+test("Desk189 minor 3: with no stored baseline the first render seeds it, so a later arrival reads as new and the first ones do not", { skip }, async t => {
   await visit(t, { agents: SILENT }, async page => {
     const group = page.getByTestId("fx-error-group");
     assert.equal(await group.count(), 1);
@@ -427,7 +428,7 @@ test("Desk189 minor 3: with no stored baseline the first render seeds it, so a l
   });
 });
 
-test("Desk189 major: the Now view names what is coming above the fold and opens the Coming list", { skip, timeout: 90_000 }, async t => {
+test("Desk189 major: the Now view names what is coming above the fold and opens the Coming list", { skip }, async t => {
   await visit(t, { agents: SILENT }, async page => {
     const fx = page.getByTestId("feature-timeline");
     const line = fx.getByTestId("fx-coming-line");
@@ -447,7 +448,7 @@ const otherErr = (id, feature) => ({ ...base, id, title: `Fix · ${feature}`, st
 const newBadge = async page => { const g = page.getByTestId("fx-error-group"); return await g.count() ? (await g.getByTestId("fx-error-group-new").count() ? (await g.getByTestId("fx-error-group-new").innerText()).trim() : "none") : "no group"; };
 const pushRoster = (page, agents) => page.evaluate(agents => { sessionStorage.setItem("__fxRoster", JSON.stringify(agents)); window.__fxEs.onmessage({ data: JSON.stringify({ kind: "roster", agents }) }); }, agents);
 
-test("Desk196 M2: a second same-reason error arriving live forms the group as '1 new'; a reload keeps it new until opened", { skip, timeout: 90_000 }, async t => {
+test("Desk196 M2: a second same-reason error arriving live forms the group as '1 new'; a reload keeps it new until opened", { skip }, async t => {
   await visit(t, { agents: [SILENT[0]] }, async page => {
     assert.equal(await newBadge(page), "no group", "one errored row is a plain row");
     await pushRoster(page, [...AGENTS, SILENT[0], SILENT[1]]);
@@ -463,7 +464,7 @@ test("Desk196 M2: a second same-reason error arriving live forms the group as '1
   });
 });
 
-test("Desk196 M2: another project's group with the same reason never reads as new from this one's baseline, and leaves it alone", { skip, timeout: 90_000 }, async t => {
+test("Desk196 M2: another project's group with the same reason never reads as new from this one's baseline, and leaves it alone", { skip }, async t => {
   const roster = [...AGENTS, ...SILENT, otherErr("rn-o1", "Other one"), otherErr("rn-o2", "Other two")];
   await visit(t, { agents: SILENT, extraTeams: OTHER }, async page => {
     assert.equal(await newBadge(page), "none", "project A: the errors already there are not new");
@@ -486,12 +487,15 @@ test("Desk196 M2: another project's group with the same reason never reads as ne
   });
 });
 
-test("Desk197 major 2: Enter on the Coming line opens the Coming list and moves focus to it, never <body>", { skip, timeout: 90_000 }, async t => {
+test("Desk197 major 2: Enter on the Coming line opens the Coming list and moves focus to it, never <body>", { skip }, async t => {
   await visit(t, { agents: SILENT }, async page => {
     const fx = page.getByTestId("feature-timeline");
     await fx.getByTestId("fx-coming-line").focus();
     await page.keyboard.press("Enter");
-    await page.waitForTimeout(200);
+    await page.waitForFunction(() => (
+      document.querySelector('[data-testid="fx-tile-coming"]')?.getAttribute("aria-pressed") === "true"
+      && document.activeElement?.id === "fx-list"
+    ));
     assert.equal(await fx.getByTestId("fx-tile-coming").getAttribute("aria-pressed"), "true");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "fx-list", "focus is on the opened list");
     await page.keyboard.press("Tab");
@@ -507,7 +511,7 @@ const clippedTiles = page => page.locator(".fx-tile").evaluateAll(tiles => tiles
     return r.top < t.top - 0.5 || r.bottom > t.bottom + 0.5 || r.left < t.left - 0.5 || r.right > t.right + 0.5 || el.scrollWidth > el.clientWidth + 1;
   }).map(el => `${tile.dataset.list}: ${el.textContent}`);
 }));
-test("Desk197 minor 1: tile labels fit their tiles at 390 and 320 px panels and at 1440 with status unknown", { skip, timeout: 120_000 }, async t => {
+test("Desk197 minor 1: tile labels fit their tiles at 390 and 320 px panels and at 1440 with status unknown", { skip }, async t => {
   for (const width of [390, 320]) {
     await visit(t, { width: 800, height: 844, agents: SILENT }, async page => {
       await page.addStyleTag({ content: `.shell-v2-station-panel { width: ${width}px !important; max-width: ${width}px !important; min-width: ${width}px !important; }` });
@@ -522,7 +526,7 @@ test("Desk197 minor 1: tile labels fit their tiles at 390 and 320 px panels and 
   });
 });
 
-test("idea-3563 & idea-3657: open Features detail pane at 1440x900 clears the view switch, and Board renders Part landed", { skip, timeout: 90_000 }, async t => {
+test("idea-3563 & idea-3657: open Features detail pane at 1440x900 clears the view switch, and Board renders Part landed", { skip }, async t => {
   const promises = [{ project: "vibesquad", lane: "desk", proposalId: "half", title: "Half-landed promise", revision: 1, kind: "deliver", state: "part-landed", landing: "part-landed", landedSha: "a".repeat(40), landedAt: "2026-12-20T12:00:00Z", workIds: [] }];
   await visit(t, { width: 1440, height: 900, theme: "dark", promises }, async page => {
     const fx = page.getByTestId("feature-timeline");

@@ -43,8 +43,9 @@ const routeHandlers = [
   [/\/__vibesquad\/timeline-promises(?:\?|$)/, (route) => route.fulfill({ json: { promises } })],
 ];
 
-test("Floor quiet day: Approved content fits and stays reachable in short windows", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor quiet day: Approved content fits and stays reachable in short windows", { skip }, async (t) => {
+  // withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522).
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     for (const viewport of [{ width: 390, height: 450 }, { width: 844, height: 390 }, { width: 320, height: 450 }]) {
       await t.test(`${viewport.width}x${viewport.height}`, async (t) => {
         const phone = viewport.width < 600;
