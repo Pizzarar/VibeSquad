@@ -1,17 +1,24 @@
 // K2c (docs/PLAN_PER_K2_1124.md): compaction once per threshold CROSSING for leads and Buddies, before each soft handoff
 // stage, with a life cap; the hard cap never waits on it.
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { PROVIDERS } from "../server/provider-registry.mjs";
 import { startTokenWatcher } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
-import { createCompactor, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
+import { canCompact, createCompactor, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
 import {
   COMPACT_COUNT_LABEL,
   COMPACT_LIFE_CAP,
   COMPACT_STAGE_LABEL,
+  COMPACT_OUTCOME_LABEL,
+  COMPACT_ATTEMPT_AT_LABEL,
   COMPACTED_AT,
   compactPending,
   createCrossingTracker,
@@ -32,6 +39,7 @@ import {
   LEAD_HARD_CAP_DEFAULT,
   POST_COMPACT_NOTE_MAX_CHARS,
   resetLeadHandoffState,
+  selfHandoffVerdict,
   SOFT_FLAG_REASON,
   WRITE_HANDOFF_PROMPT,
 } from "../server/lead-handoff.mjs";
@@ -140,7 +148,7 @@ function setup(mode = "ok", { compactor, timeoutMs = budget(2000), oneChat = fal
   // idea-2880: no injected lead tracker. The lead coordinator's own default (LEAD_COMPACT_LIFE_CAP) is what these tests run.
   const w = startTokenWatcher({ runner: r, rootDir: dir, baseHome: join(dir, "home"), compactor: c, restartBuddy: async (b) => { restarts.push(b); } });
   const laneLog = () => { const p = join(dir, "home", "logs", "t--l.jsonl"); return existsSync(p) ? readFileSync(p, "utf8") : ""; };
-  return { r, w, restarts, laneLog, compactLogs: () => compactLogCount };
+  return { r, w, compactor: c, restarts, laneLog, compactLogs: () => compactLogCount };
 }
 
 const buddy = (id, extra = {}) => ({ id, provider: "claude", title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", ...extra } });
@@ -299,11 +307,14 @@ test("lead: a compaction attempt comes before the 250k packet stage (no 150k nud
   assert.deepEqual(texts(r), ["/compact"]);
   await step(r, "rn-l", FLAG + 9); // same crossing, same stage: no second attempt (loop guard)
   assert.deepEqual(texts(r), ["/compact"]);
+  await step(r, "rn-l", AUTO + 5, () => compactLogs() >= 2 && !compactPending.has("rn-l"));
+  assert.deepEqual(texts(r), ["/compact", "/compact"]);
+  expireCooldown(r.agents.get("rn-l"));
   await step(r, "rn-l", AUTO + 5, () => texts(r).includes("packet") && !compactPending.has("rn-l"));
-  assert.deepEqual(texts(r), ["/compact", "/compact", "packet"]);
+  assert.deepEqual(texts(r), ["/compact", "/compact", "/compact", "packet"]);
   assert.equal(r.agents.get("rn-l").labels[COMPACT_STAGE_LABEL], String(AUTO));
   await step(r, "rn-l", AUTO + 9);
-  assert.equal(compacts(r).length, 2);
+  assert.equal(compacts(r).length, 3);
   w.stop();
 });
 
@@ -632,6 +643,238 @@ function setupOneChat(mode = "ok", extra = {}) {
   return setup(mode, { ...extra, oneChat: true });
 }
 
+// Independent of the unsupported-provider policy. A repeated pre-compact
+// reading at idle must never rotate an otherwise healthy lead.
+for (const [status, scenario] of [["idle", "ordinary no-rotation"], ["running", "busy then cooling"]]) {
+  test(`N1 amendment: 260k ${scenario}`, async (t) => {
+    const { r, w } = setupOneChat();
+    t.after(() => w.stop());
+    const a = { ...lead(`rn-healthy-${status}`), status };
+    r.agents.set(a.id, a);
+    const evaluate = () => {
+      a.lastUsage = { contextWindowUsedTokens: 260_000 };
+      return w.evaluate({ ...a });
+    };
+    if (status === "running") {
+      assert.equal((await evaluate()).result.stage, "compact-deferred");
+      assert.equal(compacts(r).length, 0);
+      assert.equal(r.created.length, 0);
+      a.status = "idle";
+    }
+    assert.equal((await evaluate()).result.stage, "compact");
+    assert.equal(a.labels[COMPACT_OUTCOME_LABEL], "ok");
+    assert.equal((await evaluate()).result.stage, "compact-pending");
+    assert.deepEqual(compacts(r).map(prompt => prompt.id), [a.id]);
+    assert.equal(r.created.length, 0);
+    assert.equal(texts(r).includes("packet"), false);
+  });
+}
+
+const noCompactProvider = Object.keys(PROVIDERS).find(id => !canCompact({ provider: id }));
+
+function writeCurrentPacket() {
+  const dir = join(process.env.VIBESQUAD_HOME, "teams", "t");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "packet-l.md"), "# packet\n");
+}
+
+test("N1 amendment: unsupported at 260k hands off Classic only", async (t) => {
+  assert.ok(noCompactProvider);
+  for (const oneChat of [false, true]) {
+    const { r, w, compactor } = setup("ok", { oneChat });
+    const run = t.mock.method(compactor, "run");
+    t.after(() => w.stop());
+    writeCurrentPacket();
+    const a = { ...lead("rn-unsupported-" + oneChat), provider: noCompactProvider, lastUsage: { contextWindowUsedTokens: 260_000 } };
+    r.agents.set(a.id, a);
+    const { result } = await w.evaluate({ ...a });
+    assert.equal(run.mock.callCount(), 0, "unsupported capability must skip dispatch");
+    assert.equal(compacts(r).length, 0);
+    if (!oneChat) {
+      assert.equal(result.stage, "auto-250");
+      assert.equal(r.created.length, 1);
+      assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
+      continue;
+    }
+    assert.equal(result.stage, "compact-unsupported");
+    assert.equal(result.triggered, false);
+    assert.equal(a.labels["vs.compact-status"], result.stage);
+    const writes = r.labelIfWrites.length;
+    assert.equal((await w.evaluate({ ...a })).result.stage, result.stage);
+    assert.equal(r.labelIfWrites.length, writes);
+    assert.equal(r.created.length, 0);
+    assert.equal(r.agents.get(a.id), a);
+    a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "hard-300");
+    assert.equal(r.created.length, 1);
+  }
+});
+
+test("N1 amendment: same 260k One Chat lead tracks unavailable and restored capability", async (t) => {
+  const { r, w } = setupOneChat();
+  t.after(() => w.stop());
+  const a = lead("rn-capability");
+  r.agents.set(a.id, a);
+  const evaluate = () => {
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    return w.evaluate({ ...a });
+  };
+  assert.equal(canCompact(a), true);
+  assert.equal((await evaluate()).result.stage, "compact");
+  assert.equal((await evaluate()).result.stage, "compact-pending");
+  assert.equal(compacts(r).length, 1);
+  assert.equal(r.created.length, 0);
+  const supported = a.provider;
+  a.provider = noCompactProvider;
+  assert.equal((await evaluate()).result.stage, "compact-unsupported");
+  a.provider = supported;
+  assert.equal((await evaluate()).result.stage, "compact-pending");
+  assert.equal(a.labels["vs.compact-status"], "");
+  assert.equal(compacts(r).length, 1);
+  assert.equal(r.created.length, 0);
+});
+
+test("N1 amendment: idle jump to 260k during a running evaluation compacts the same lead", async (t) => {
+  const { r, w } = setupOneChat();
+  t.after(() => w.stop());
+  const a = lead("rn-jump");
+  r.agents.set(a.id, a);
+  a.status = "running";
+  r.usage(a.id, 120_000);
+  a.status = "idle";
+  await step(r, a.id, 260_000, () => a.labels[COMPACT_OUTCOME_LABEL] === "ok");
+  assert.equal(compacts(r).length, 1);
+  assert.equal(r.created.length, 0);
+});
+
+function expireCooldown(a, cap = AUTO) {
+  const old = new Date(Date.now() - 11 * 60_000).toISOString();
+  if (a.labels[COMPACTED_AT]) a.labels[COMPACTED_AT] = old;
+  a.labels[COMPACT_ATTEMPT_AT_LABEL] = old + "|" + cap;
+}
+
+for (const oneChat of [false, true]) {
+  for (const [mode, outcome] of [["fail", "failed"], ["timeout", "timeout"], ["over", "still-over"]]) {
+    test(`N1 retry: ${oneChat ? "One Chat" : "Classic"} 260k ${outcome}`, async (t) => {
+      const { r, w } = setup(mode, { oneChat, timeoutMs: budget(150) });
+      t.after(() => w.stop());
+      writeCurrentPacket();
+      const a = { ...lead("rn-retry"), lastUsage: { contextWindowUsedTokens: 260_000 } };
+      r.agents.set(a.id, a);
+      assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
+      assert.equal(a.labels[COMPACT_OUTCOME_LABEL], outcome);
+      assert.equal(selfHandoffVerdict(a).refuse, true);
+      assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
+      assert.equal(compacts(r).length, 1);
+      assert.equal(r.created.length, 0);
+      expireCooldown(a);
+      const retry = await w.evaluate({ ...a });
+      assert.equal(compacts(r).length, 2);
+      assert.equal(a.labels[COMPACT_OUTCOME_LABEL], outcome);
+      if (oneChat) {
+        assert.equal(retry.result.stage, "compact-exhausted");
+        assert.equal(a.labels["vs.compact-status"], "compact-exhausted");
+        assert.equal(selfHandoffVerdict(a).refuse, true);
+        expireCooldown(a);
+        w.stop();
+        const restarted = startTokenWatcher({ runner: r, rootDir: process.env.VIBESQUAD_ROOT, baseHome: process.env.VIBESQUAD_HOME });
+        t.after(() => restarted.stop());
+        assert.equal((await restarted.evaluate({ ...a })).result.stage, "compact-exhausted");
+        assert.equal(compacts(r).length, 2);
+        assert.equal(r.created.length, 0);
+        assert.equal(r.agents.get(a.id), a);
+        a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT };
+        assert.equal((await restarted.evaluate({ ...a })).result.stage, "hard-300");
+      } else {
+        assert.equal(retry.result.stage, "auto-250");
+      }
+      assert.equal(r.created.length, 1);
+      assert.equal(r.created[0].labels["vs.handoff-trigger"], oneChat ? "hard-300" : "auto-250");
+    });
+  }
+}
+
+test("N1 retry: native failures inside cooldown cannot spend the Classic retry", async (t) => {
+  const { r, w } = setup("fail");
+  t.after(() => w.stop());
+  writeCurrentPacket();
+  const a = { ...lead("rn-native"), lastUsage: { contextWindowUsedTokens: 260_000 } };
+  r.agents.set(a.id, a);
+  for (const seq of [1, 2]) {
+    await w.coordinator.recordAutoCompact({ ...a }, { before: 260_000, failed: true, seq });
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
+    assert.equal(r.created.length, 0);
+  }
+  expireCooldown(a);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "auto-250");
+  assert.equal(compacts(r).length, 1);
+  assert.equal(r.created.length, 1);
+});
+
+test("N1 retry: One Chat shows exhaustion at 150k and gives 250k a fresh budget", async (t) => {
+  const { r, w } = setupOneChat("fail");
+  t.after(() => w.stop());
+  const a = { ...lead("rn-threshold"), lastUsage: { contextWindowUsedTokens: FLAG + 100 } };
+  r.agents.set(a.id, a);
+  await w.evaluate({ ...a });
+  expireCooldown(a, FLAG);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "compact-exhausted");
+  assert.equal(a.labels["vs.compact-status"], "compact-exhausted");
+  expireCooldown(a, FLAG);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "compact-exhausted");
+  assert.equal(compacts(r).length, 2);
+  a.lastUsage = { contextWindowUsedTokens: 260_000 };
+  assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
+  assert.equal(a.labels["vs.compact-status"], "");
+  assert.equal(compacts(r).length, 3);
+  assert.equal(r.created.length, 0);
+});
+
+test("N1 retry: success and re-arm reset the failure budget", async (t) => {
+  const { r, w } = setupOneChat("fail");
+  t.after(() => w.stop());
+  const a = lead("rn-rearm");
+  r.agents.set(a.id, a);
+  const evaluate = async (tokens = 260_000) => {
+    a.lastUsage = { contextWindowUsedTokens: tokens };
+    return (await w.evaluate({ ...a })).result.stage;
+  };
+  assert.equal(await evaluate(), "compact-cooling");
+  expireCooldown(a);
+  r.mode = "ok";
+  assert.equal(await evaluate(), "compact");
+  assert.equal(await evaluate(), "compact-pending");
+  expireCooldown(a);
+  r.mode = "fail";
+  assert.equal(await evaluate(), "compact-cooling");
+  expireCooldown(a);
+  assert.equal(await evaluate(), "compact-exhausted");
+  await evaluate(40_000);
+  assert.equal(a.labels["vs.compact-status"], "");
+  assert.equal(await evaluate(), "compact-cooling");
+  assert.equal(compacts(r).length, 5);
+  assert.equal(r.created.length, 0);
+});
+
+for (const status of ["idle", "errored", "queued"]) {
+  test(`N1 amendment: pending compact yields to ${status === "idle" ? "300k" : status} lead recovery`, async (t) => {
+    const { r, w } = setupOneChat();
+    t.after(() => w.stop());
+    const a = lead("rn-recover");
+    r.agents.set(a.id, a);
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact");
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact-pending");
+    a.status = status;
+    if (status === "idle") a.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT };
+    if (status === "queued") a.lastPromptAt = new Date(0).toISOString();
+    await w.evaluate({ ...a });
+    assert.equal(r.created.length, 1);
+    assert.equal(r.created[0].labels["vs.handoff-trigger"], status === "idle" ? "hard-300" : "auto-250");
+  });
+}
+
 test("N1: one-chat lead goes past 5 compactions (150k and 250k) with the same agent and no life-cap handoff", async () => {
   const { r, w, laneLog, compactLogs } = setupOneChat("ok");
   r.agents.set("rn-oc", lead("rn-oc"));
@@ -664,14 +907,13 @@ test("N1: one-chat lead keeps crossing loop guard when compaction barely shrinks
   w.stop();
 });
 
-test("N1: one-chat lead still hands off when compaction fails or does not shrink at 250k", async () => {
+test("N1: a high lifetime count does not bypass One Chat retry cooldown at 250k", async () => {
   for (const mode of ["over", "fail"]) {
     const { r, w } = setupOneChat(mode);
     r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP + 1) }));
-    await step(r, "rn-oc", AUTO + 100, () => r.created.length === 1);
+    await step(r, "rn-oc", AUTO + 100, () => r.agents.get("rn-oc").labels["vs.compact-failures"] === "1");
     assert.equal(compacts(r).length, 1, mode);
-    assert.equal(r.created.length, 1, mode);
-    assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250", mode);
+    assert.equal(r.created.length, 0, mode);
     w.stop();
   }
 });
@@ -727,24 +969,21 @@ test("N1: one-chat lead still hands off on 300k hard cap, dead lead, and capped 
     assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
     w.stop();
   }
-  // Capped provider
+  // A new provider cap takes precedence even while a successful compact is cooling down.
   {
     resetLeadHandoffState();
-    const { r, w } = setupOneChat("ok");
-    r.agents.set("rn-oc", lead("rn-oc", { [COMPACT_COUNT_LABEL]: "7" }));
-    const coord = createLeadHandoffCoordinator({
-      rootDir: process.env.VIBESQUAD_ROOT, baseHome: process.env.VIBESQUAD_HOME,
-      leadCapped: () => ({ capped: true, reason: "quota" }),
-      usageProviders: () => [],
-      setLabels: (id, labels) => r.updateAgent(id, { labels }),
-      sendMessage: (id, text) => r.sendAgentPrompt(id, text),
-      createAgent: (p) => r.createAgent(p),
-      listAgents: async () => [...r.agents.values()],
-      getAgent: async (id) => r.agents.get(id) ?? null,
-      deleteHeartbeat: async () => {},
-      compactStep: async () => { throw new Error("should not compact when capped"); },
-    });
-    const res = await coord.evaluateLead({ ...r.agents.get("rn-oc"), lastUsage: { contextWindowUsedTokens: FLAG + 10 } });
+    const { r, w } = setupOneChat();
+    const a = lead("rn-capped");
+    r.agents.set(a.id, a);
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact");
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    assert.equal((await w.evaluate({ ...a })).result.stage, "compact-pending");
+    writeFileSync(join(process.env.VIBESQUAD_HOME, "capped-providers.json"), JSON.stringify({
+      capped: { claude: { reason: "quota", updatedAt: new Date().toISOString() } },
+    }));
+    const { result: res } = await w.evaluate({ ...a });
+    assert.equal(compacts(r).length, 1);
     assert.equal(res.stage, "capped");
     assert.equal(res.triggered, true);
     assert.equal(r.created.length, 1);
@@ -2370,8 +2609,11 @@ test("idea-3849: non-pilot lead compacts past 5 (no life cap), no reason=life-ca
   for (const mode of ["fail", "over"]) {
     const s = setup(mode);
     s.r.agents.set("rn-l2", lead("rn-l2", { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP + 1) }));
+    await step(s.r, "rn-l2", AUTO + 100, () => s.r.agents.get("rn-l2").labels["vs.compact-failures"] === "1");
+    assert.equal(texts(s.r).includes("packet"), false);
+    expireCooldown(s.r.agents.get("rn-l2"));
     await step(s.r, "rn-l2", AUTO + 100, () => texts(s.r).includes("packet") && !compactPending.has("rn-l2"));
-    assert.equal(compacts(s.r).length, 1, mode);
+    assert.equal(compacts(s.r).length, 2, mode);
     assert.equal(texts(s.r).includes("packet"), true, mode);
     // Once the handoff packet exists, the next evaluation spawns the auto-250 successor.
     const packetPath = join(process.env.VIBESQUAD_HOME, "teams", "t", "packet-l.md");
@@ -2384,7 +2626,7 @@ test("idea-3849: non-pilot lead compacts past 5 (no life cap), no reason=life-ca
   }
 });
 
-test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE; real still-over still reaches nudge, 250k auto-handoff, and 300k hard cap", async () => {
+test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE; idle stale usage stays in place until the hard cap", async () => {
   // 1) Reproduces rn-1b1b8b8a5d67 / rn-0a7e4ff998b1: ACP /compact succeeds (estimated 6517 -> crossing still armed at 150k),
   //    then next turn starts (status=running) and emits stale pre-compact usage 208193 (without estimated:true), then 51494.
   {
@@ -2439,7 +2681,7 @@ test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE;
     w.stop();
   }
 
-  // 3) Real still-over after ok compaction at 250k: when idle, 250k auto-handoff fires.
+  // 3) A stale reading after ok compaction at 250k must not start a handoff, even at idle.
   {
     const compactor = { tried: new Set(), run: async () => ({ outcome: "ok", after: 6_517 }) };
     const { r, w } = setup("ok", { compactor });
@@ -2453,12 +2695,12 @@ test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE;
     assert.equal((await w.evaluate({ ...a })).result.stage, "compact-deferred");
     assert.equal(texts(r).includes("packet"), false);
 
-    // Turn ends (idle) still over 250k -> packet prompt & auto-250 handoff fire
+    // Turn ends with the same stale reading
     a.status = "idle";
     const idleEval = await w.evaluate({ ...a });
-    assert.equal(idleEval.result.stage, "prompt-250");
-    assert.equal(idleEval.result.triggered, true);
-    assert.equal(texts(r).includes("packet"), true);
+    assert.equal(idleEval.result.stage, "compact-pending");
+    assert.equal(idleEval.result.triggered, false);
+    assert.equal(texts(r).includes("packet"), false);
     w.stop();
   }
 
@@ -2480,4 +2722,247 @@ test("idea-3850: stale pre-compact usage mid-turn does not send SOFT_FLAG_NUDGE;
     assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
     w.stop();
   }
+});
+
+function nativeCompactWatcher(t) {
+  const { r, w } = setup();
+  t.after(() => w.stop());
+  writeCurrentPacket();
+  const a = { ...lead("rn-native-trigger"), lastUsage: { contextWindowUsedTokens: 260_000 } };
+  r.agents.set(a.id, a);
+  let seq = 0;
+  async function finish(trigger, failed) {
+    const emit = fields => r.emit({ kind: "timeline", agentId: a.id, seq: ++seq, ...fields });
+    emit({ type: "compacting", active: true });
+    emit({ type: "compacting", active: false, result: failed ? "failed" : "success", trigger });
+    if (!failed) emit({ type: "compacted", before: 260_000, after: 40_000, trigger });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  return { r, a, finish, recorded: () => w.coordinator.state.recordedAutoCompactSeq.get(a.id),
+    stage: async () => (await w.evaluate({ ...a })).result.stage };
+}
+
+for (const [trigger, failed] of [["manual", false], ["manual", true], [undefined, true], ["unknown", true]]) {
+  test(`N1 watcher: ${trigger ?? "untagged"} ${failed ? "failure" : "success"} leaves Classic retry available`, async t => {
+    const { r, a, finish, recorded, stage } = nativeCompactWatcher(t);
+    await finish(trigger, failed);
+    assert.equal(recorded(), undefined);
+    assert.equal(a.labels["vs.compact-failures"], undefined);
+    assert.equal(a.labels[COMPACT_ATTEMPT_AT_LABEL], undefined);
+    assert.equal(await stage(), "compact");
+    assert.equal(compacts(r).length, 1);
+    assert.equal(r.created.length, 0);
+  });
+}
+
+test("N1 watcher: auto failure cools then retries in place", async t => {
+  const { r, a, finish, recorded, stage } = nativeCompactWatcher(t);
+  await finish("auto", true);
+  assert.equal(recorded(), 2);
+  assert.equal(a.labels["vs.compact-failures"], "1");
+  assert.equal(await stage(), "compact-cooling");
+  assert.equal(compacts(r).length, 0);
+  expireCooldown(a);
+  assert.equal(await stage(), "compact");
+  assert.equal(compacts(r).length, 1);
+  assert.equal(r.created.length, 0);
+});
+
+test("N1 watcher: only auto success resets an existing failure", async t => {
+  const { a, finish, recorded } = nativeCompactWatcher(t);
+  await finish("auto", true);
+  await finish("manual", false);
+  assert.equal(recorded(), 2);
+  assert.equal(a.labels["vs.compact-failures"], "1");
+  await finish("auto", false);
+  assert.equal(recorded(), 8);
+  assert.equal(a.labels["vs.compact-failures"], "");
+  assert.equal(a.labels[COMPACT_OUTCOME_LABEL], "ok");
+});
+
+async function emitNativeOutcome(r, a, seq, outcome) {
+  const event = { kind: "timeline", agentId: a.id, seq, trigger: "auto", before: 260_000 };
+  r.emit(outcome === "failed"
+    ? { ...event, type: "compacting", active: false, result: "failed" }
+    : { ...event, type: "compacted", after: 255_000 });
+  await new Promise(resolve => setImmediate(resolve));
+}
+
+for (const oneChat of [false, true]) {
+  for (const outcome of ["failed", "still-over"]) {
+    test(`N1 H1: ${oneChat ? "One Chat" : "Classic"} repeated native ${outcome} preserves retry deadline`, async t => {
+      const { r, w } = setup("fail", { oneChat });
+      t.after(() => w.stop());
+      writeCurrentPacket();
+      const a = { ...lead(`rn-anchor-${oneChat}-${outcome}`), lastUsage: { contextWindowUsedTokens: 260_000 } };
+      r.agents.set(a.id, a);
+      const start = Date.now();
+      let now = start;
+      t.mock.method(Date, "now", () => now);
+      for (const minute of [0, 4, 9]) {
+        now = start + minute * 60_000;
+        await emitNativeOutcome(r, a, minute + 1, outcome);
+        assert.equal(a.labels["vs.compact-failures"], "1");
+        assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
+        assert.equal(compacts(r).length, 0);
+      }
+      assert.equal(a.labels[COMPACT_ATTEMPT_AT_LABEL], new Date(start).toISOString() + "|" + AUTO);
+      if (outcome === "still-over") assert.equal(a.labels[COMPACTED_AT], new Date(now).toISOString());
+      now = start + 10 * 60_000;
+      assert.equal((await w.evaluate({ ...a })).result.stage, oneChat ? "compact-exhausted" : "auto-250");
+      assert.equal(compacts(r).length, 1);
+      assert.equal(r.created.length, oneChat ? 0 : 1);
+      if (oneChat) assert.equal(a.labels["vs.compact-status"], "compact-exhausted");
+      else assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
+    });
+  }
+}
+
+test("N1 M1: native 250k failure cools despite an earlier 150k stage", async t => {
+  const { r, w } = setup();
+  t.after(() => w.stop());
+  const a = { ...lead("rn-earlier-stage"), lastUsage: { contextWindowUsedTokens: 260_000 } };
+  r.agents.set(a.id, a);
+  r.emit({ kind: "timeline", agentId: a.id, seq: 1, type: "compacted", trigger: "auto", before: 155_000, after: 140_000 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(a.labels[COMPACT_STAGE_LABEL], String(FLAG));
+  await emitNativeOutcome(r, a, 2, "failed");
+  assert.equal(compacts(r).length, 0);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "compact-cooling");
+  assert.equal(r.created.length, 0);
+});
+
+for (const [status, tokens] of [["running", 260_000], ["idle", 120_000]]) {
+  test(`N1 L1: busy roster replay catches ${status === "running" ? "idle edge" : "token jump"}`, async t => {
+    const { r, w } = setupOneChat();
+    t.after(() => w.stop());
+    const a = { ...lead("rn-roster-" + status), status };
+    r.agents.set(a.id, a);
+    r.usage(a.id, tokens);
+    a.status = "idle";
+    a.lastUsage = { contextWindowUsedTokens: 260_000 };
+    r.emit({ kind: "roster", agents: [{ ...a }] });
+    assert.ok(await until(() => a.labels[COMPACT_OUTCOME_LABEL] === "ok", 1500));
+    assert.equal(compacts(r).length, 1);
+    assert.equal(r.created.length, 0);
+  });
+}
+
+for (const [failures, expected] of [["1", "compact-cooling"], ["2", "compact-exhausted"]]) {
+  test(`N1 L2: One Chat flushes a deferred note once during ${expected}`, async t => {
+    const { r, w } = setupOneChat();
+    t.after(() => w.stop());
+    const a = { ...lead("rn-held-note-" + failures, {
+      [COMPACT_COUNT_LABEL]: "1",
+      [COMPACT_STAGE_LABEL]: String(FLAG),
+      [COMPACT_OUTCOME_LABEL]: "failed",
+      [COMPACT_ATTEMPT_AT_LABEL]: new Date(Date.now() - (failures === "2" ? 660_000 : 0)).toISOString() + "|" + AUTO,
+      "vs.compact-failures": failures,
+    }), lastUsage: { contextWindowUsedTokens: 260_000 } };
+    r.agents.set(a.id, a);
+    assert.equal((await w.evaluate({ ...a })).result.stage, expected);
+    assert.equal(recallNotes(r).length, 1);
+    assert.equal(a.labels[COMPACT_NOTE_COUNT_LABEL], "1");
+    assert.equal((await w.evaluate({ ...a })).result.stage, expected);
+    assert.equal(recallNotes(r).length, 1);
+    assert.equal(compacts(r).length, 0);
+    assert.equal(r.created.length, 0);
+  });
+}
+
+for (const [trigger, tokens] of [["auto", 260_000], ["manual", 260_000], ["manual", 305_000]]) {
+  test(`N1 stream-json: Claude ${trigger} failure at ${tokens} reaches watcher`, async t => {
+    const { r, w, laneLog } = setup();
+    t.after(() => w.stop());
+    const a = { ...lead("rn-stream-" + trigger), status: "running" };
+    r.agents.set(a.id, a);
+    const root = process.env.VIBESQUAD_ROOT;
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() {},
+    });
+    const adapter = createClaudeAdapter({ spawnImpl: () => child, command: process.execPath, mcp: false, promptsDir: join(root, "prompts") });
+    const backend = Object.create(RunnerBackend.prototype);
+    backend.live = { emitted: new WeakSet() };
+    const events = [];
+    backend.listeners = new Set([ev => { events.push(ev); r.emit(ev); }]);
+    let seq = 0;
+    const handle = adapter.start({
+      id: a.id, cwd: root, meta: a, env: {}, onExit() {},
+      emit: (type, data) => backend.emitTimeline({ id: a.id, event: { seq: ++seq, type, ...data } }),
+    });
+    t.after(() => handle.kill());
+    handle.send(trigger === "manual" ? "/compact keep decisions" : "continue");
+    const status = fields => child.stdout.write(JSON.stringify({ type: "system", subtype: "status", ...fields }) + "\n");
+    status({ status: "compacting" });
+    r.usage(a.id, tokens);
+    await tick();
+    assert.equal(r.created.length, 0);
+    status({ status: null, compact_result: "failed", compact_error: "too_few_groups" });
+    await tick();
+    assert.equal(a.labels["vs.compact-failures"], trigger === "auto" ? "1" : undefined);
+    if (tokens >= 300_000) {
+      await until(() => r.created.length === 1);
+      assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
+      assert.match(laneLog(), /before=305000.*reason=manual-too_few_groups/);
+    }
+    if (trigger === "auto" || tokens >= 300_000) assert.equal(a.labels[COMPACT_OUTCOME_LABEL], "failed");
+    assert.equal(events.find(e => e.result === "failed")?.trigger, trigger);
+    assert.equal(w.coordinator.state.recordedAutoCompactSeq.has(a.id), trigger === "auto");
+  });
+}
+
+for (const oneChat of [false, true]) {
+  for (const outcome of ["still-over", "failed"]) {
+    test(`N1 busy retry: ${oneChat ? "One Chat" : "Classic"} native ${outcome} after cooldown leaves one explicit retry`, async t => {
+      const { r, w } = setup("fail", { oneChat });
+      t.after(() => w.stop());
+      writeCurrentPacket();
+      const a = { ...lead("rn-busy-retry"), status: "running", lastUsage: { contextWindowUsedTokens: 260_000 } };
+      r.agents.set(a.id, a);
+      const start = Date.now();
+      let now = start;
+      t.mock.method(Date, "now", () => now);
+      for (const minute of [0, 11]) {
+        now = start + minute * 60_000;
+        await emitNativeOutcome(r, a, minute + 1, outcome);
+        assert.equal(a.labels["vs.compact-failures"], "1");
+        assert.equal(a.labels[COMPACT_ATTEMPT_AT_LABEL], new Date(start).toISOString() + "|" + AUTO);
+        assert.equal(compacts(r).length, 0);
+        assert.equal(r.created.length, 0);
+        assert.notEqual(a.labels["vs.compact-status"], "compact-exhausted");
+      }
+      a.status = "idle";
+      r.usage(a.id, 255_000);
+      await until(() => oneChat ? a.labels["vs.compact-status"] === "compact-exhausted" : r.created.length === 1);
+      assert.equal(compacts(r).length, 1);
+      assert.equal(a.labels["vs.compact-failures"], "2");
+      assert.equal(r.created.length, oneChat ? 0 : 1);
+    });
+  }
+}
+
+test("N1 controller: corrupt teams.json falls back to Classic", async t => {
+  const { r, w } = setup("ok", { oneChat: true });
+  t.after(() => w.stop());
+  writeCurrentPacket();
+  writeFileSync(join(process.env.VIBESQUAD_ROOT, "teams.json"), "{");
+  const a = { ...lead("rn-corrupt"), provider: noCompactProvider, lastUsage: { contextWindowUsedTokens: 260_000 } };
+  r.agents.set(a.id, a);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "auto-250");
+  assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");
+});
+
+test("N1 controller: 150k exhaustion does not stamp a One Chat lead during self-handoff", async t => {
+  const { r, w } = setupOneChat("fail");
+  t.after(() => w.stop());
+  const a = { ...lead("rn-self-handoff", {
+    [COMPACT_OUTCOME_LABEL]: "failed", [COMPACT_ATTEMPT_AT_LABEL]: new Date().toISOString() + "|" + FLAG,
+    "vs.compact-failures": "2",
+  }), lastUsage: { contextWindowUsedTokens: FLAG + 100 } };
+  r.agents.set(a.id, a);
+  w.coordinator.state.selfHandedOff.add(a.id);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "none");
+  assert.equal(a.labels["vs.compact-status"], undefined);
+  w.coordinator.state.selfHandedOff.delete(a.id);
+  assert.equal((await w.evaluate({ ...a })).result.stage, "compact-exhausted");
 });

@@ -1,5 +1,6 @@
 // idea-2821: the lead token flag is a nudge to the lead only, never an owner needs-you / Decision Desk card.
 // Covers the clear-patch matcher, the retired/archived sweep, the archive-path clear and the live lead's nudge.
+import { failedCompactRetry } from "./helpers/compact-retry.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -570,7 +571,7 @@ test("rn-cdfd29d5ddee M2: a snapshot label write never regresses an owner snooze
   assert.ok(NEEDS_YOU_LABEL_KEYS.includes("needs-you-until") && NEEDS_YOU_LABEL_KEYS.includes(LEGACY_NEEDS_UNTIL));
   assert.deepEqual(withoutNeedsYouLabels({ role: "lead", "needs-you-until": "x", [LEGACY_NEEDS_UNTIL]: "y" }), { role: "lead" });
   // A lead with an owner card (not a token flag), unsnoozed when the evaluation reads its labels ...
-  const card = { ...LEAD_LABELS, ...OWNER_ASK, "needs-you-until": "", [LEGACY_NEEDS_LABEL]: "pick a schema", [LEGACY_NEEDS_UNTIL]: "" };
+  const card = { ...LEAD_LABELS, ...failedCompactRetry, ...OWNER_ASK, "needs-you-until": "", [LEGACY_NEEDS_LABEL]: "pick a schema", [LEGACY_NEEDS_UNTIL]: "" };
   const { runner, labelsOf } = realRunner(t, { "rn-lead": card });
   const { coord, sent } = raceCoordinator(t, runner);
   const snap = leadSnapshot(labelsOf);
@@ -863,7 +864,7 @@ test("rn-1a3f39c65dcf M: a lead retired during the leftover clear is never resur
 
 test("rn-1a3f39c65dcf M: every lead-evaluation stage write sends only its own keys, pinned on role + archived + stamp", async (t) => {
   for (const [used, stamp] of [[260_000, "handoff-write-prompted"], [310_000, "handoff-hard-300"]]) {
-    const { runner } = realRunner(t, { "rn-lead": { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
+    const { runner } = realRunner(t, { "rn-lead": { ...failedCompactRetry, team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
     const ops = [];
     const setCalls = [];
     const { coord } = raceCoordinator(t, runner, {
@@ -871,7 +872,7 @@ test("rn-1a3f39c65dcf M: every lead-evaluation stage write sends only its own ke
       clearLabelsIf: async (id, op) => { ops.push(op); return runner.updateLabelsIf(id, op); },
       createAgent: async () => ({ id: "rn-succ", labels: {} }),
     });
-    const lead = { id: "rn-lead", status: "running", provider: "claude", model: "m", labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } };
+    const lead = { id: "rn-lead", status: "running", provider: "claude", model: "m", labels: { ...failedCompactRetry, team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } };
     await coord.evaluateLead(lead, { usedTokens: used, thresholds: THRESHOLDS }).catch(() => {}); // a successor spawn may fail in this stub dir
     const op = ops.find((o) => stamp in o.labels);
     assert.ok(op, `${stamp} went through labels-if`);
@@ -885,10 +886,10 @@ test("rn-1a3f39c65dcf M: every lead-evaluation stage write sends only its own ke
 });
 
 test("rn-1a3f39c65dcf M: 250k prompt stamps once; second stale-snapshot evaluation refuses via CAS", async (t) => {
-  const { runner, labelsOf } = realRunner(t, { "rn-lead": { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": { ...failedCompactRetry, team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
   const a = raceCoordinator(t, runner);
   const b = raceCoordinator(t, runner);
-  const lead = () => ({ id: "rn-lead", status: "running", provider: "claude", model: "m", labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
+  const lead = () => ({ id: "rn-lead", status: "running", provider: "claude", model: "m", labels: { ...failedCompactRetry, team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3" } });
   const s1 = lead();
   const s2 = lead(); // stale snapshot read before `a` writes
   await a.coord.evaluateLead(s1, { usedTokens: 260_000, thresholds: THRESHOLDS });

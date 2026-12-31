@@ -11,7 +11,7 @@ import { getProfilesPath, loadProfiles, profileMcpExtras } from "../profiles.mjs
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { lookupRole } from "../role-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
-import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
+import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn, validateCompactGuard } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { inputSender } from "../input-provenance.mjs";
@@ -283,6 +283,8 @@ export function toAgent(rec) {
     thinkingOptions: (providerConfig?.nativePermissionConfig ? CLAUDE_EFFORTS : (rec.offered?.efforts ?? []))
       .filter((id) => typeof id === "string" && id.trim())
       .map((id) => ({ id, label: id })),
+    ...(typeof rec.sessionId === "string" && rec.sessionId ? { sessionId: rec.sessionId } : {}),
+    ...(typeof rec.compactSupported === "boolean" ? { compactSupported: rec.compactSupported } : {}),
     ...(meta.featureValues ? { featureValues: meta.featureValues } : {}),
     ...(rec.queued ? { queued: { ahead: rec.queued.ahead } } : {}),
     requiresAttention: (rec.pendingPermissions ?? []).length > 0,
@@ -313,7 +315,7 @@ function recCacheKey(r) {
   if (p?.length) {
     for (let i = 0; i < p.length; i++) perms += `${i ? "," : ""}${p[i].id}:${p[i].toolName ?? ""}`;
   }
-  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.model ?? ""}:${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted === true ? 1 : 0}` : ""}`;
+  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.sessionId ?? ""}|${typeof r.compactSupported === "boolean" ? (r.compactSupported ? 1 : 0) : ""}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.model ?? ""}:${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted === true ? 1 : 0}` : ""}`;
 }
 
 /**
@@ -403,6 +405,7 @@ export function newFoldState() {
     perms: new Map(),
     meta: {},
     offered: null,
+    compactSupported: undefined,
     sessionId: null,
     tools: new Map(), // R4-1: open tool calls, same reducer as the runner's own fold
     turns: 0,
@@ -432,7 +435,13 @@ export function feedFoldLine(st, line) {
     Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
   }
   else if (e.type === "session") {
-    if (e.sessionId) st.sessionId = e.sessionId;
+    if (e.sessionId) {
+      st.sessionId = e.sessionId;
+      // Replacement/new session resets session-scoped compactSupported unless explicitly set on this event.
+      st.compactSupported = typeof e.compactSupported === "boolean" ? e.compactSupported : undefined;
+    } else if (typeof e.compactSupported === "boolean") {
+      if (!e.compactSessionId || e.compactSessionId === st.sessionId) st.compactSupported = e.compactSupported;
+    }
     if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: Array.isArray(e.models) ? e.models : [] };
     if (Array.isArray(e.efforts)) st.offered = { ...(st.offered ?? { modes: [], models: [] }), efforts: e.efforts };
   }
@@ -471,7 +480,7 @@ export function finishFold(id, st, home, env, liveness) {
     !st.sessionId.startsWith("-");
   const { created, meta } = st;
   return toAgent({
-    id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}),
+    id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === "string" && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === "boolean" ? { compactSupported: st.compactSupported } : {}),
     status: st.exited ? "exited" : status, createdAt: created.ts, updatedAt: st.hasLast ? st.lastTs : undefined, archivedAt: st.archivedAt,
     lastSeq: st.lastSeq,
     lastPromptAt: st.lastPromptTs ?? null, lastProgressAt: st.lastProgressTs ?? null,
@@ -2292,6 +2301,14 @@ export class RunnerBackend {
    * { ok, queued, ahead? } (queued: the turn waits for a family slot), or { redirectedTo } for a retired-lead redirect.
    */
   async sendAgentPrompt(id, text, opts = {}) {
+    // M1: validate explicitly supplied compactGuard BEFORE redirect hook, steerOnly, or send.
+    let validatedGuard = null;
+    if (Object.hasOwn(opts, "compactGuard") && opts.compactGuard !== undefined) {
+      if (opts.steerOnly === true) throw Object.assign(new Error("compactGuard cannot be combined with steerOnly"), { status: 400 });
+      const checked = validateCompactGuard(opts.compactGuard);
+      if (!checked.ok) throw Object.assign(new Error(checked.error), { status: 400 });
+      validatedGuard = checked.guard;
+    }
     const as = "caller" in opts ? { caller: opts.caller } : {};
     // An agent (opts.senderId) writing to a retired Lead/Buddy is redirected to the live one (plugin handleSendAgentPrompt).
     if (opts.senderId && !opts.skipRedirect) {
@@ -2357,6 +2374,7 @@ export class RunnerBackend {
     if (opts.senderId) body.senderId = opts.senderId;
     if (opts.redirectGuard) body.redirectGuard = opts.redirectGuard;
     if (opts.serverPing === true) body.serverPing = true;
+    if (validatedGuard) body.compactGuard = validatedGuard;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
       body.steerOnly = true;
@@ -2976,11 +2994,18 @@ export class RunnerBackend {
             ...(Number.isFinite(e.after) ? { after: e.after } : {}),
             ...(typeof e.trigger === "string" && e.trigger ? { trigger: e.trigger } : {}),
             ...(Number.isFinite(e.durationMs) ? { durationMs: e.durationMs } : {}),
+            ...(typeof e.sessionId === "string" && e.sessionId ? { sessionId: e.sessionId } : {}),
+            ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
           }
         : e.type === "compacting"
           ? {
               active: Boolean(e.active),
               ...(typeof e.result === "string" && e.result ? { result: e.result } : {}),
+              ...(typeof e.trigger === "string" && e.trigger ? { trigger: e.trigger } : {}),
+              ...(e.preDelivery === true ? { preDelivery: true } : {}),
+              ...(typeof e.reason === "string" && e.reason ? { reason: e.reason } : {}),
+              ...(typeof e.sessionId === "string" && e.sessionId ? { sessionId: e.sessionId } : {}),
+              ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
               ...(typeof e.error === "string" && e.error ? { error: e.error } : {}),
             }
           : {};
@@ -3450,7 +3475,15 @@ export class RunnerBackend {
       if (quotaExhausted) Object.assign(failedError, { quota: true, quotaExhausted });
       else if (rateLimited) Object.assign(failedError, { kind: "transient-rate-limit", at: e.ts });
     }
-    if (lifecycle) this.emitEvent({ ...lifecycle, agentId: id, agent: shown });
+    if (lifecycle) {
+      this.emitEvent({
+        ...lifecycle,
+        agentId: id,
+        agent: shown,
+        ...(Number.isSafeInteger(e.seq) ? { seq: e.seq } : {}),
+        ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
+      });
+    }
     // Retain the diagnostic event for subscribers. The lifecycle bridge only
     // forwards non-quota exits to the automatic respawn hook.
     if (failedError?.quotaExhausted) {
@@ -3461,6 +3494,10 @@ export class RunnerBackend {
     if (from !== undefined && from !== to) this.emitEvent({ kind: "status", agentId: id, from, to, agent: shown });
     if (e.type === "permission" && e.phase === "request") this.emitEvent({ kind: "permission", agentId: id, agent: shown, request: { id: e.id, toolName: e.toolName } }); // snapshot lets watch-sets see an already auto-resolved request (ACP) is not pending
     if (e.type === "exit") {
+      if (Number.isSafeInteger(e.compactInputSeq)) {
+        // H3: emit exact tagged process exit on the timeline stream so managed compaction settles without borrowing another turn.
+        this.emitEvent({ kind: "timeline", agentId: id, seq: e.seq, type: "exit", compactInputSeq: e.compactInputSeq, ...(Number.isFinite(e.ts) ? { ts: e.ts } : {}) });
+      }
       const fam = pool;
       if (fam === OPENCODE_GO_POOL) noteGoRunEnded();
       if (fam === GROK_SUB_POOL) void noteGrokRunEnded();

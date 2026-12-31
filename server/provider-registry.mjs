@@ -595,6 +595,7 @@ const providerEntries = {
     legacyTurnCap: "other",
     cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
     adapter: "acp",
+    compact: { focus: false, runtime: true },
     acpThinkingConfig: true,
     process: {
       wrapped: /@(?:zed-industries|agentclientprotocol)[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i,

@@ -64,6 +64,85 @@ export function isClientMsgId(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 64 && !/[^\w-]/.test(value);
 }
 
+const COMPACT_GUARD_KEYS = new Set([
+  'requireIdle',
+  'requireCompactSupported',
+  'expectedSessionId',
+  'expectedRole',
+  'expectedTeam',
+  'expectedLane',
+  'expectedArchived',
+]);
+const COMPACT_OWNED_LABEL_KEYS = new Set([
+  'vs.compacted-at',
+  'vs.compact-attempt-id',
+  'vs.compact-attempt-at',
+  'vs.compact-count',
+  'vs.compact-stage',
+  'vs.compact-outcome',
+]);
+
+/**
+ * M2: strictly validate an explicitly supplied compactGuard before dispatch.
+ * Accepts string | null for expectedRole/expectedTeam/expectedLane (null or "" explicitly means expected absence).
+ * When requireCompactSupported === true, requires non-empty expectedSessionId and explicit expectedRole/expectedTeam/expectedLane/expectedArchived.
+ */
+export function validateCompactGuard(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'compactGuard must be a plain object' };
+  }
+  const keys = Object.keys(raw);
+  if (!keys.length) return { ok: false, error: 'compactGuard must not be empty' };
+  for (const k of keys) {
+    if (!COMPACT_GUARD_KEYS.has(k)) return { ok: false, error: `compactGuard has unknown field: ${k}` };
+  }
+  if (raw.requireIdle !== undefined && typeof raw.requireIdle !== 'boolean') {
+    return { ok: false, error: 'compactGuard.requireIdle must be a boolean' };
+  }
+  if (raw.requireCompactSupported !== undefined && typeof raw.requireCompactSupported !== 'boolean') {
+    return { ok: false, error: 'compactGuard.requireCompactSupported must be a boolean' };
+  }
+  if (raw.expectedSessionId !== undefined && (typeof raw.expectedSessionId !== 'string' || !raw.expectedSessionId.trim())) {
+    return { ok: false, error: 'compactGuard.expectedSessionId must be a non-empty string' };
+  }
+  for (const k of ['expectedRole', 'expectedTeam', 'expectedLane']) {
+    if (raw[k] !== undefined && raw[k] !== null && typeof raw[k] !== 'string') {
+      return { ok: false, error: `compactGuard.${k} must be a string or null` };
+    }
+  }
+  if (raw.expectedArchived !== undefined && typeof raw.expectedArchived !== 'boolean') {
+    return { ok: false, error: 'compactGuard.expectedArchived must be a boolean' };
+  }
+  const managed = raw.requireCompactSupported === true;
+  if (managed) {
+    if (typeof raw.expectedSessionId !== 'string' || !raw.expectedSessionId.trim()) {
+      return { ok: false, error: 'compactGuard requires non-empty expectedSessionId' };
+    }
+    if (!Object.hasOwn(raw, 'expectedRole') || raw.expectedRole === undefined) {
+      return { ok: false, error: 'compactGuard requires explicit expectedRole (string or null)' };
+    }
+    if (!Object.hasOwn(raw, 'expectedTeam') || raw.expectedTeam === undefined) {
+      return { ok: false, error: 'compactGuard requires explicit expectedTeam (string or null)' };
+    }
+    if (!Object.hasOwn(raw, 'expectedLane') || raw.expectedLane === undefined) {
+      return { ok: false, error: 'compactGuard requires explicit expectedLane (string or null)' };
+    }
+    if (typeof raw.expectedArchived !== 'boolean') {
+      return { ok: false, error: 'compactGuard requires boolean expectedArchived' };
+    }
+  }
+  const guard = {
+    ...(typeof raw.requireIdle === 'boolean' ? { requireIdle: raw.requireIdle } : {}),
+    ...(typeof raw.requireCompactSupported === 'boolean' ? { requireCompactSupported: raw.requireCompactSupported } : {}),
+    ...(typeof raw.expectedSessionId === 'string' && raw.expectedSessionId.trim() ? { expectedSessionId: raw.expectedSessionId.trim() } : {}),
+    ...(Object.hasOwn(raw, 'expectedRole') && raw.expectedRole !== undefined ? { expectedRole: raw.expectedRole === null ? null : raw.expectedRole } : {}),
+    ...(Object.hasOwn(raw, 'expectedTeam') && raw.expectedTeam !== undefined ? { expectedTeam: raw.expectedTeam === null ? null : raw.expectedTeam } : {}),
+    ...(Object.hasOwn(raw, 'expectedLane') && raw.expectedLane !== undefined ? { expectedLane: raw.expectedLane === null ? null : raw.expectedLane } : {}),
+    ...(typeof raw.expectedArchived === 'boolean' ? { expectedArchived: raw.expectedArchived } : {}),
+  };
+  return { ok: true, guard };
+}
+
 // Child/provider noise that is not turn progress: it must not refresh `lastEvent` or clear `quiet` (only assistant
 // output, tool activity, status and the like count as a turn still making progress).
 const NON_PROGRESS_EVENTS = new Set(['stderr', 'raw', 'limit', 'steer_dropped']);
@@ -822,7 +901,7 @@ function projectUsage(u) {
 
 // The status record of a fold state (no liveness: status() adds that).
 function foldRecord(id, st) {
-  return { id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
+  return { id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === 'string' && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
 }
 
 // idea-1144: watch-open errors that are transient (inotify instance/watch budget exhausted): retried with a capped backoff.
@@ -1750,6 +1829,7 @@ export class Runner {
       }
       let turnEnded = false;
       let permResolved = false;
+      const activeCompactSeq = Number.isSafeInteger(entry.activeCompactInputSeq) ? entry.activeCompactInputSeq : null;
       if (type === 'status') {
         entry.status = data.status;
         if (data.status === 'idle' || data.status === 'running') entry.lastActive = Date.now();
@@ -1765,6 +1845,7 @@ export class Runner {
         if (data.status === 'idle') {
           entry.inflight = 0;
           entry.slashTurn = false; // idea-869: the slash-command turn (if it was one) is over
+          entry.activeCompactInputSeq = null;
           entry.turns++;
           entry.idleProgress = entry.progress;
           // A completed turn ends a plain cancel interrupt; keep review-timeout until a fresh turn starts, and keep process-killing stops.
@@ -1830,7 +1911,10 @@ export class Runner {
         if (canonical === CODEX_LIMITS_PROVIDER) this._pollCodex?.onTurnEnd();
       }
       if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
-      this.store.append(id, type === 'status' ? 'status' : type, data);
+      const stamped = activeCompactSeq !== null && (type === 'status' || type === 'compacting' || type === 'compacted' || type === 'usage' || type === 'turn_done' || type === 'error' || type === 'output')
+        ? { ...data, compactInputSeq: activeCompactSeq }
+        : data;
+      this.store.append(id, type === 'status' ? 'status' : type, stamped);
       // idea-230: _armPark's timer skips an agent with a pending permission and never re-arms; a permission that resolves while
       // the agent is idle (no turn left to end and re-arm) would leave it unparked forever, so re-arm when the last one clears.
       if (permResolved && !turnEnded && entry.inflight === 0 && entry.turns >= 1 && this._parkable(entry)) this._scheduleParkAfterTurn(id, entry);
@@ -1879,6 +1963,21 @@ export class Runner {
           const rateLimitParked = limit === 'transient-rate-limit' && !entry.cancelled && !archiving && !info?.regionBlocked && !info?.modelUnavailable &&
               this.adapters[provider].canPark && (entry.sessionId || entry.setupText);
           if (rateLimitParked) {
+            // H3: if a managed compaction turn was actively running when the child exited on rate limit,
+            // emit a tagged terminal failure for that active attempt even though the session parks.
+            // Queued managed jobs are NOT in entry.activeCompactInputSeq and are never conflated here.
+            if (Number.isSafeInteger(entry.activeCompactInputSeq)) {
+              const failedSeq = entry.activeCompactInputSeq;
+              entry.activeCompactInputSeq = null;
+              this.store.append(id, 'compacting', {
+                active: false,
+                result: 'failed',
+                trigger: 'manual',
+                reason: 'rate-limit-exit',
+                compactInputSeq: failedSeq,
+                ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+              });
+            }
             if (!entry.limit) this.store.append(id, 'error', { message: info.error });
             this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: systemPrompt ?? null,
               ...parkedRulesField(entry.handle),
@@ -1890,7 +1989,9 @@ export class Runner {
               ...info,
               ...(entry.stopCause ? { stoppedBy: entry.stopCause } : {}),
               ...(isNotableExit && entry.profile ? { profile: entry.profile } : {}),
+              ...(Number.isSafeInteger(entry.activeCompactInputSeq) ? { compactInputSeq: entry.activeCompactInputSeq } : {}),
             };
+            entry.activeCompactInputSeq = null;
             this.store.append(id, 'exit', exitEvent);
           }
           if (this.live.get(id) === entry) this.live.delete(id);
@@ -1920,6 +2021,14 @@ export class Runner {
     const events = await this.store.readAsync(id);
     const dropped = droppedSteerSeqs(events);
     const deliveredOwnerInputs = new Set(events.filter((e) => e.type === 'owner-input-delivery' && e.outcome === 'delivered').map((e) => e.input));
+    // M3: exclude dropped managed compaction input sequences from fresh session primers while preserving ordinary history.
+    for (const e of events) {
+      if (e?.type === 'compacting' && e.preDelivery === true && Number.isSafeInteger(e.compactInputSeq)) {
+        dropped.add(e.compactInputSeq);
+      } else if (e?.type === 'inputs-consumed' && Array.isArray(e.seqs) && (e.how === 'dropped' || e.how === 'dropped-recovery')) {
+        for (const s of e.seqs) if (Number.isSafeInteger(s)) dropped.add(s);
+      }
+    }
     const turns = [];
     for (const e of events) {
       if (e.type === 'input' && typeof e.text === 'string') { if (!dropped.has(e.seq) && (!e.ownerInput || deliveredOwnerInputs.has(e.seq))) turns.push({ who: 'User', text: e.text }); }
@@ -2679,11 +2788,40 @@ export class Runner {
     return { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: this._createdPrompt(id) ?? undefined, resume: sessionId };
   }
 
+  // H2: single atomic durable event that both consumes the exact managed input seq in foldEvent and settles pre-delivery cancellation.
+  _dropManagedCompactPreDelivery(id, { seq, sessionId = null, reason = 'pre-delivery-drop' }) {
+    if (!Number.isSafeInteger(seq)) return false;
+    this.store.append(id, 'compacting', {
+      active: false,
+      result: 'cancelled',
+      trigger: 'manual',
+      preDelivery: true,
+      reason,
+      compactInputSeq: seq,
+      ...(sessionId ? { sessionId } : {}),
+    });
+    return true;
+  }
+
+  // H1 (idea-4285): transient server-managed /compact inputs never replay unguarded across a runner restart.
+  // Drop only `compactManaged: true` pending entries with a single atomic durable event while leaving ordinary queued work untouched.
+  _cancelManagedCompactsOnRecovery(id) {
+    if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return 0;
+    const f = this._fold(id);
+    const managed = (f?.pending ?? []).filter((p) => p.compactManaged === true && Number.isSafeInteger(p.seq));
+    if (!managed.length) return 0;
+    for (const p of managed) {
+      this._dropManagedCompactPreDelivery(id, { seq: p.seq, sessionId: p.compactSessionId, reason: 'runner-recovery' });
+    }
+    return managed.length;
+  }
+
   // An agent whose log ends in a `queued` status never got its turn: nothing was delivered after the queued events. The runner's
   // queue is in memory, so a runner restart drops the job while the log still says queued. Returns the spec to start it (fresh
   // or, when a session was recorded, resumed) and the inputs logged since the last real status, or null if it is not that case.
   _unstartedPlan(id) {
     if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return null; // a queued job already owns these inputs
+    this._cancelManagedCompactsOnRecovery(id);
     // From the fold (idea-307): lastState = the last status, or 'exited' after an exit; pending = the text inputs (not steer-only:
     // those never start a turn) after the last non-queued status (inputs before it were delivered).
     const f = this._fold(id);
@@ -2748,6 +2886,7 @@ export class Runner {
   // pending, where a later queued restart would replay it. Null: nothing owed, or a live process / queued job has them.
   _owedOwn(id) {
     if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return null;
+    this._cancelManagedCompactsOnRecovery(id);
     const f = this._fold(id);
     const own = (f?.pending ?? []).filter((p) => p.own === true && Number.isSafeInteger(p.seq));
     if (!own.length) return null;
@@ -2835,6 +2974,7 @@ export class Runner {
         // Before the generic age cutoff or a fresh slot can hide an expired wait.
         if (seats.has(id)) continue;
         if (this.folds.get(id)?.ownerInputs.size) this._failOwnerInputs(id);
+        this._cancelManagedCompactsOnRecovery(id);
         if (this.folds.get(id)?.lastState === 'queued' && this._timeoutReview(id, Date.now())) continue;
         plan = this._unstartedPlan(id);
       } catch (err) { console.error('queue recovery failed', id, err); }
@@ -3286,6 +3426,13 @@ export class Runner {
     if (source && (opts.owner !== true || opts.senderId || opts.serverPing || opts.steerOnly || opts.origin === 'bg-wake')) {
       throw resendConflict();
     }
+    // M1: validate explicitly supplied compactGuard BEFORE redirect or clientMsgId receipt reuse.
+    if (Object.hasOwn(opts, 'compactGuard') && opts.compactGuard !== undefined) {
+      if (opts.steerOnly === true) throw new Error('compactGuard cannot be combined with steerOnly');
+      const checked = validateCompactGuard(opts.compactGuard);
+      if (!checked.ok) throw new Error(checked.error);
+      opts = { ...opts, compactGuard: checked.guard };
+    }
     let targetId = id;
     let redirectedTo = null;
     if (opts.origin === 'bg-wake') {
@@ -3355,6 +3502,15 @@ export class Runner {
     if (opts.serverPing === true) provenance.serverPing = true;
     // Persist the validated retry key so clients reconcile by exact identity even across restarts/chip rewrites.
     if (isClientMsgId(opts.clientMsgId)) provenance.clientMsgId = opts.clientMsgId;
+    // M2: validate explicitly supplied compactGuard BEFORE steerOnly or admission; no silent drop.
+    if (Object.hasOwn(opts, 'compactGuard') && opts.compactGuard !== undefined) {
+      if (opts.steerOnly === true) throw new Error('compactGuard cannot be combined with steerOnly');
+      const checked = validateCompactGuard(opts.compactGuard);
+      if (!checked.ok) throw new Error(checked.error);
+      opts = { ...opts, compactGuard: checked.guard };
+      const deny = this._checkCompactGuard(id, checked.guard);
+      if (deny) return { queued: false, rejected: true, reason: deny.reason };
+    }
     if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, provenance);
     // Persist the receipt in the very same event as the accepted input.
     if (opts.pilotReceipt) provenance.pilotReceipt = opts.pilotReceipt;
@@ -3423,9 +3579,12 @@ export class Runner {
       restartGate: Boolean(this._restartGate && Date.now() < this._restartGate.until),
       interrupted: canInterrupt,
     } : null;
-    const finish = () => {
+    const finish = (inputSeq) => {
       const pos = this.queuePosition(id);
-      return preDelivery ? { ...pos, ...this._deliveryMeta(preDelivery, pos) } : pos;
+      // M3: omit inputSeq on ordinary receipts to preserve the exact legacy response contract;
+      // attach it only for guarded server-managed compaction invocations.
+      const withSeq = opts.compactGuard && Number.isSafeInteger(inputSeq) ? { ...pos, inputSeq } : pos;
+      return preDelivery ? { ...withSeq, ...this._deliveryMeta(preDelivery, pos) } : withSeq;
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
     if (canInterrupt) this.cancel(id);
@@ -3447,7 +3606,7 @@ export class Runner {
         this._reinsertOwner(queued); // move it ahead of non-owner jobs of its family
         this._pump(); // as an owner job it may now start over the cap
       }
-      return finish();
+      return finish(seq);
     }
 
     if (spec?.drainNotice) this.store.append(id, 'drain-notice', { text: spec.drainNotice });
@@ -3462,8 +3621,12 @@ export class Runner {
     const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash || opts.queueAfterTurn === true));
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
-    const own = behind || mineAt > 0;
-    const seq = this._appendInput(id, text, images, opts, provenance, own ? { ownTurn: true } : {}).seq;
+    // H2: managed compaction inputs always own their turn so status transitions never silently consume them.
+    const own = behind || mineAt > 0 || Boolean(opts.compactGuard);
+    const compactInputExtra = opts.compactGuard
+      ? { compactManaged: true, ...(opts.compactGuard.expectedSessionId ? { compactSessionId: opts.compactGuard.expectedSessionId } : {}) }
+      : {};
+    const seq = this._appendInput(id, text, images, opts, provenance, { ...(own ? { ownTurn: true } : {}), ...compactInputExtra }).seq;
     if (!provenance.ownerInput && Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
@@ -3476,6 +3639,7 @@ export class Runner {
         ...this._turnJob(id, g, ownTurn),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only
+        ...(opts.compactGuard && i === mineAt ? { compactGuard: opts.compactGuard, ...(Number.isSafeInteger(seq) ? { compactInputSeq: seq } : {}) } : {}), // H1/H2: re-verified on dequeue and stamps durable turn identity
       };
       return job;
     });
@@ -3489,7 +3653,49 @@ export class Runner {
     } // steering a running turn: it already holds its slot
     else this._admit(first);
     for (const job of rest) this._admit(job); // queued behind `first` (same agent): each waits for the turn before it to end
-    return finish();
+    return finish(seq);
+  }
+
+  _compactGuardAuthorityOk(fold, guard) {
+    if (!fold) return false;
+    if (guard.expectedArchived !== undefined && Boolean(fold.archivedAt) !== Boolean(guard.expectedArchived)) return false;
+    const ident = identityOf(fold.meta);
+    const curLabels = projectedLabels(fold.meta);
+    const canonRole = (v) => {
+      const r = String(v ?? '').trim().toLowerCase();
+      return r === 'buddy' ? 'brainstorm' : r;
+    };
+    const curRole = canonRole(ident.role || curLabels.role);
+    const curTeam = String(ident.team || curLabels.team || curLabels.squad || '').trim();
+    const curLane = String(ident.lane || curLabels.lane || '').trim();
+    if (guard.expectedRole !== undefined) {
+      const expRole = canonRole(guard.expectedRole ?? '');
+      if (curRole !== expRole) return false;
+      if (expRole && isRetiredMeta(fold.meta)) return false;
+    }
+    if (guard.expectedTeam !== undefined && curTeam !== String(guard.expectedTeam ?? '').trim()) return false;
+    if (guard.expectedLane !== undefined && curLane !== String(guard.expectedLane ?? '').trim()) return false;
+    return true;
+  }
+
+  _checkCompactGuard(id, guard) {
+    if (!guard || typeof guard !== 'object') return null;
+    const live = this.live.get(id);
+    const fold = this._fold(id);
+    if (!this._compactGuardAuthorityOk(fold, guard)) return { reason: 'role-changed' };
+    const queued = this.queue.some((j) => j.id === id);
+    if (guard.requireIdle === true) {
+      const idle = Boolean(live?.handle) && live.inflight === 0 && !live.configStale && !queued && (live.status === 'idle' || live.status === 'ready');
+      if (!idle) return { reason: 'busy' };
+    }
+    const currentSid = live?.sessionId ?? fold?.sessionId ?? null;
+    if (typeof guard.expectedSessionId === 'string' && guard.expectedSessionId) {
+      if (!currentSid || currentSid !== guard.expectedSessionId) return { reason: 'session-changed' };
+    }
+    if (guard.requireCompactSupported === true) {
+      if (fold?.compactSupported !== true) return { reason: 'no-compact' };
+    }
+    return null;
   }
 
   // A steer-only send (idea-169: guard/nudge inputs): it joins the agent's OPEN turn or is dropped. It never starts, resumes,
@@ -3552,10 +3758,54 @@ export class Runner {
         return;
       }
     }
+    if (job.compactGuard) {
+      // H1 + H2: stale queued /compact must never cross a session replacement, dead process, withdrawn capability,
+      // or retired/reassigned role authority (even with an unchanged session).
+      const live = this.live.get(job.id);
+      const fold = this._fold(job.id);
+      const sidOk = !job.compactGuard.expectedSessionId || (live?.sessionId && live.sessionId === job.compactGuard.expectedSessionId);
+      const capOk = job.compactGuard.requireCompactSupported !== true || fold?.compactSupported === true;
+      const authOk = this._compactGuardAuthorityOk(fold, job.compactGuard);
+      if (!live?.handle || live.configStale || !sidOk || !capOk || !authOk) {
+        const dropReason = !authOk ? 'role-changed' : !sidOk ? 'session-changed' : !capOk ? 'no-compact' : 'pre-delivery-drop';
+        if (Number.isSafeInteger(job.compactInputSeq)) {
+          try {
+            this._dropManagedCompactPreDelivery(job.id, { seq: job.compactInputSeq, sessionId: job.compactGuard.expectedSessionId, reason: dropReason });
+          } catch { /* log gone */ }
+        } else {
+          this._consumed(job, 'dropped');
+          this.store.append(job.id, 'compacting', {
+            active: false,
+            result: 'cancelled',
+            trigger: 'manual',
+            preDelivery: true,
+            reason: dropReason,
+            ...(job.compactGuard.expectedSessionId ? { sessionId: job.compactGuard.expectedSessionId } : {}),
+          });
+        }
+        // Restore visible status when no queued job remains for this agent (ordinary queued jobs are pumped next untouched).
+        if (!this.queue.some((j) => j.id === job.id) && this._fold(job.id)?.lastStatus?.status === 'queued') {
+          if (live?.handle && !live.parked && live.status !== 'exited') {
+            this.store.append(job.id, 'status', { status: live.status === 'running' ? 'running' : 'idle' });
+          } else if (fold?.park) {
+            this.store.append(job.id, 'status', { status: 'parked' });
+          }
+        }
+        return;
+      }
+    }
     const entry = this.live.get(job.id) ?? this._resume(job.id, job.spec, { yieldHolds: job.yieldHolds !== false, owner: job.owner === true });
     this._noteOverCap(job, entry);
     this._consumed(job); // idea-869: before the hand-off (a send that throws goes to _failJob, which drops them all the same)
-    this._deliver(entry, job.text, job.images ?? [], ownerReceipt);
+    if (entry && Number.isSafeInteger(job.compactInputSeq)) entry.activeCompactInputSeq = job.compactInputSeq;
+    try {
+      this._deliver(entry, job.text, job.images ?? [], ownerReceipt);
+    } catch (err) {
+      if (entry && Number.isSafeInteger(job.compactInputSeq) && entry.activeCompactInputSeq === job.compactInputSeq) {
+        entry.activeCompactInputSeq = null;
+      }
+      throw err;
+    }
   }
 
   _settleOwnerInput(id, input, delivered) {
@@ -3745,7 +3995,23 @@ export class Runner {
     for (const [k, allowed] of Object.entries(ifLabels)) {
       if (!allowed.map(String).includes(String(cur[k] ?? '').trim())) return { applied: false };
     }
-    this.store.append(id, 'meta', { patch: { labels: Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, String(v)])) } });
+    // H1: for managed compaction attempt stamps (non-empty vs.compact-attempt-id), atomically persist exact raw prior values
+    // ONLY for compact-owned keys on the durable meta event itself; preserve exact legacy CAS return shape { applied: true }.
+    const prevLabels = fold?.meta?.labels && typeof fold.meta.labels === 'object' ? fold.meta.labels : {};
+    const stampAttemptId = typeof labels['vs.compact-attempt-id'] === 'string' && labels['vs.compact-attempt-id'].trim()
+      ? labels['vs.compact-attempt-id'].trim()
+      : null;
+    const compactReplaced = stampAttemptId
+      ? Object.fromEntries(
+          Object.keys(labels)
+            .filter((k) => COMPACT_OWNED_LABEL_KEYS.has(k))
+            .map((k) => [k, prevLabels[k] === undefined || prevLabels[k] === null ? '' : String(prevLabels[k])])
+        )
+      : null;
+    this.store.append(id, 'meta', {
+      patch: { labels: Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, String(v)])) },
+      ...(compactReplaced ? { compactReplaced } : {}),
+    });
     return { applied: true };
   }
 
@@ -3867,13 +4133,30 @@ export class Runner {
         return { applied: false };
       }
     }
-    for (const j of this.queue) if (j.id === id) this._consumed(j, 'dropped'); // idea-869: never replayed after an unarchive + restart
+    const droppedManagedSeqs = new Set();
+    for (const j of this.queue) {
+      if (j.id !== id) continue;
+      if (j.compactGuard && Number.isSafeInteger(j.compactInputSeq)) {
+        // H2: single atomic durable event consumes the managed input and settles pre-delivery cancellation on archive.
+        try { this._dropManagedCompactPreDelivery(id, { seq: j.compactInputSeq, sessionId: j.compactGuard.expectedSessionId, reason: 'archived' }); } catch { /* log gone */ }
+        droppedManagedSeqs.add(j.compactInputSeq);
+      } else {
+        this._consumed(j, 'dropped'); // idea-869: never replayed after an unarchive + restart
+      }
+    }
     this.queue = this.queue.filter((j) => j.id !== id); // an archived agent's waiting prompts are dropped
     // idea-869: so are the inputs no job of this runner carries (owed `own` inputs a restart left behind a cut turn, a queued
-    // log's unstarted ones): one marker with no upTo empties the fold's pending, so an unarchive + send/resume never replays them.
+    // log's unstarted ones): drop any remaining managed compact entries via single durable event first, then clear ordinary pending.
     let left = [];
     try { left = this._fold(id)?.pending ?? []; } catch { /* unreadable log */ }
-    if (left.length) { try { this.store.append(id, 'inputs-consumed', { how: 'dropped' }); } catch { /* log gone */ } }
+    for (const p of left) {
+      if (p.compactManaged === true && Number.isSafeInteger(p.seq) && !droppedManagedSeqs.has(p.seq)) {
+        try { this._dropManagedCompactPreDelivery(id, { seq: p.seq, sessionId: p.compactSessionId, reason: 'archived' }); } catch { /* log gone */ }
+        droppedManagedSeqs.add(p.seq);
+      }
+    }
+    const leftOrdinary = left.filter((p) => !droppedManagedSeqs.has(p.seq));
+    if (leftOrdinary.length) { try { this.store.append(id, 'inputs-consumed', { how: 'dropped' }); } catch { /* log gone */ } }
     this._announceQueue();
     const e = this.live.get(id);
     if (e?.handle) {
