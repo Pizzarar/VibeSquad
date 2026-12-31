@@ -3,6 +3,11 @@
   flex-wrap: wrap;
 }
 
+.floor-win[data-supervision-preview="map"] .floor-map {
+  flex: 1 1 auto;
+  max-height: none;
+}
+
 .floor-supervision {
   display: grid;
   gap: 10px;

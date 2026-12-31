@@ -1581,3 +1581,64 @@ test("Floor supervision opt-in shows one state per card with One Chat and stacks
     }
   });
 });
+
+test("Supervision Project Map uses the Floor body height and scrolls to the last phone tile", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const fx = makeReachFixtures(6, 44, 0);
+    for (const { width, height, theme } of [
+      { width: 1440, height: 900, theme: "dark" },
+      { width: 1440, height: 900, theme: "light" },
+      { width: 412, height: 915, theme: "dark" },
+    ]) {
+      const phone = width === 412;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width, height }, isMobile: phone, hasTouch: phone, colorScheme: theme },
+        initScript: makeInitScript(fx.agents, theme),
+        routeHandlers: makeRoutes(fx),
+      });
+      if (phone) {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 20, right: 8, bottom: 16, left: 8 } });
+      }
+      const station = phone ? "" : "&focus=1&agent=station%3Atimeline";
+      await page.goto(`${baseUrl}/?team=${P}${station}&floor-supervision`);
+      if (phone) await page.getByRole("tab", { name: "Timeline" }).click();
+      await page.getByTestId("floor-supervision").getByRole("region", { name: "Coming" })
+        .getByRole("button", { name: /^\d+ more/ }).waitFor();
+
+      const map = page.getByTestId("floor-map");
+      const mapButton = page.getByTestId("floor-supervision-map");
+      await mapButton.click();
+      const geometry = await map.evaluate(el => {
+        const body = el.closest(".floor-body");
+        const scroll = el.querySelector(".floor-map-scroll");
+        const tiles = el.querySelectorAll(".is-active-grid .floor-tile");
+        const bottom = scroll.getBoundingClientRect().bottom;
+        const rows = new Set([...tiles].map(tile => tile.getBoundingClientRect()).filter(rect => rect.bottom <= bottom).map(rect => rect.top));
+        return { mapHeight: el.clientHeight, bodyHeight: body.clientHeight, fullRows: rows.size };
+      });
+      const label = `${width}x${height} ${theme} ${JSON.stringify(geometry)}`;
+      assert.ok(geometry.mapHeight > geometry.bodyHeight * 0.9, label);
+      assert.ok(geometry.fullRows >= 3, label);
+      await maybeShot(page, `supervision-map-${width}-${theme}.png`);
+
+      if (phone) {
+        const scroller = map.locator(".floor-map-scroll");
+        const lastTile = map.getByTestId("floor-active-map-grid").getByRole("button").last();
+        const start = await scroller.boundingBox();
+        assert.ok((await lastTile.boundingBox()).y >= start.y + start.height, "last tile starts below the phone scrollport");
+        await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
+        assert.ok(await scroller.evaluate(el => el.scrollTop > 0 && el.closest(".floor-body").scrollTop === 0));
+        const last = await lastTile.boundingBox();
+        assert.ok(last.y >= start.y && last.y + last.height <= start.y + start.height + 1);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      } else {
+        await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Overlord chat" }).waitFor();
+        await mapButton.click();
+        await page.getByTestId("floor-supervision-toggle").click();
+        assert.equal(Math.round((await map.boundingBox()).height), 216, "Classic Floor retains its 24vh cap");
+      }
+      await context.close();
+    }
+  });
+});
