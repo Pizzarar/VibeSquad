@@ -854,6 +854,11 @@ test("coordinators act on reversible work discussed in live chat and reserve car
     assert.match(prompt, /Define each option in one `--alt` line/);
     assert.doesNotMatch(prompt, /Once the owner has picked an option or approved the direction/);
   }
+  const hubPrompt = rolePack("lead", "", false, true);
+  assert.match(hubPrompt, /Private-repo master pushes \(idea-4599 D3 \/ idea-4603\): after independent review \+ passing full suite, proceed without an owner Decide card\. The push post carries tip \+ reviewer ids \+ suite result \+ a one-line revert command\. Public pushes\/releases, money, secrets, irreversible deletes, and Tier A independence stay hard gates\./);
+  assert.doesNotMatch(rolePack("lead", ""), /Private-repo master pushes \(idea-4599 D3 \/ idea-4603\)/);
+  const wf = readFileSync(join(resolve(import.meta.dirname, ".."), "docs", "WORKFLOWS.md"), "utf8");
+  assert.match(wf, /\| Private-repo master push \| .*After independent review \+ passing full suite.*tip \+ reviewer ids \+ suite result \+ a one-line revert command.*Public pushes\/releases, money, secrets, irreversible deletes, and Tier A independence stay hard gates/);
 });
 
 test("B1 bug-routing rule (R11, <=240 chars): same text in the shared prefix of all three sources, so every role gets it", () => {
