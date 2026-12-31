@@ -3,6 +3,9 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 
 export const testTempRoot = home => resolve(home, ".cache", "vs-test-tmp");
+// Runner-owned 0700 parent for Codex Implement/Planner writer temp grants (idea-4120b).
+// Intentionally outside ~/.cache and ~/.vibesquad so it is not a worker-writable managed root.
+export const codexWriterTempRoot = home => resolve(home, ".vs-codex-tmp");
 
 /**
  * The root folder that holds all managed git worktrees, kept out of the user's `projects` folder.

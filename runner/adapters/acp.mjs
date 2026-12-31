@@ -28,7 +28,7 @@ import { isRetiredRole } from '../../server/identity.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
-import { testTempRoot } from '../../server/scratch-paths.mjs';
+import { codexWriterTempRoot, resolveManagedScratchRoot, resolveManagedWorktreeRoot, testTempRoot } from '../../server/scratch-paths.mjs';
 
 const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : undefined);
 
@@ -231,97 +231,240 @@ function isSameOrWithin(candidate, dir) {
   return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
 }
 
-function ensureDirChainNoLink(targetAbs, expectedReal) {
-  const info = canonicalPathNoFollowTail(targetAbs);
-  if (!info || info.real !== expectedReal) return null;
-  let cur = info.existingAncestor;
-  const rel = path.relative(cur, expectedReal);
-  if (rel.startsWith(`..${path.sep}`) || rel === '..' || path.isAbsolute(rel)) return null;
-  if (rel && rel !== '.') {
-    for (const seg of rel.split(path.sep)) {
-      cur = path.join(cur, seg);
-      let st;
-      try {
-        st = lstatSync(cur);
-      } catch (e) {
-        if (e?.code !== 'ENOENT') return null;
-        try { mkdirSync(cur); } catch (e2) { if (e2?.code !== 'EEXIST') return null; }
-        try { st = lstatSync(cur); } catch { return null; }
+const CODEX_WRITER_DIR_MODE = 0o700;
+
+function statStrictRunnerDir(dirPath, expectedReal, expectedUid, { requireStrictMode = true, expectedDev = null, expectedIno = null } = {}) {
+  let st;
+  try {
+    st = lstatSync(dirPath);
+  } catch (e) {
+    return { ok: false, reason: `could not lstat ${dirPath}: ${e?.code ?? e?.message ?? 'error'}` };
+  }
+  if (st.isSymbolicLink()) return { ok: false, reason: `symlink detected at ${dirPath}` };
+  if (!st.isDirectory()) return { ok: false, reason: `non-directory detected at ${dirPath}` };
+  if (expectedUid !== null && st.uid !== expectedUid) {
+    return { ok: false, reason: `owner mismatch at ${dirPath} (expected uid ${expectedUid}, got ${st.uid})` };
+  }
+  if (requireStrictMode && (st.mode & 0o777) !== CODEX_WRITER_DIR_MODE) {
+    return { ok: false, reason: `unsafe mode ${(st.mode & 0o777).toString(8).padStart(4, '0')} at ${dirPath} (expected 0700)` };
+  }
+  if (expectedDev !== null && st.dev !== expectedDev) {
+    return { ok: false, reason: `device changed at ${dirPath}` };
+  }
+  if (expectedIno !== null && st.ino !== expectedIno) {
+    return { ok: false, reason: `inode changed at ${dirPath}` };
+  }
+  let actualReal;
+  try {
+    actualReal = realpathSync.native(dirPath);
+  } catch (e) {
+    return { ok: false, reason: `could not resolve realpath of ${dirPath}: ${e?.code ?? e?.message ?? 'error'}` };
+  }
+  if (actualReal !== expectedReal) {
+    return { ok: false, reason: `canonical path mismatch at ${dirPath} (expected ${expectedReal}, got ${actualReal})` };
+  }
+  return { ok: true, stat: st, real: actualReal };
+}
+
+function ensureStrictRunnerDir(dirPath, expectedReal, expectedUid) {
+  let st;
+  try {
+    st = lstatSync(dirPath);
+  } catch (e) {
+    if (e?.code !== 'ENOENT') {
+      return { ok: false, reason: `could not lstat ${dirPath}: ${e?.code ?? e?.message ?? 'error'}` };
+    }
+    try {
+      mkdirSync(dirPath, { mode: CODEX_WRITER_DIR_MODE });
+    } catch (e2) {
+      if (e2?.code !== 'EEXIST') {
+        return { ok: false, reason: `could not create ${dirPath}: ${e2?.code ?? e2?.message ?? 'error'}` };
       }
-      if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    }
+    st = null;
+  }
+  if (st && (st.isSymbolicLink() || !st.isDirectory())) {
+    return { ok: false, reason: `symlink or non-directory at ${dirPath}` };
+  }
+  return statStrictRunnerDir(dirPath, expectedReal, expectedUid, { requireStrictMode: true });
+}
+
+/**
+ * Re-verify every component (home, runner-owned 0700 parent, 0700 agent leaf) of a provisioned Codex writer
+ * temp grant via lstat + realpath + owner/mode/dev/ino and protected-root overlap checks.
+ */
+export function verifyCodexWriterTempGrant(grant) {
+  if (!grant || typeof grant !== 'object') {
+    return { ok: false, reason: 'missing Codex writer test-temp grant metadata' };
+  }
+  const {
+    root, homeAbs, homeReal, homeDev, homeIno,
+    parentDir, expectedParentReal, parentDev, parentIno,
+    unitDir, expectedReal, unitDev, unitIno,
+    expectedUid, overlapRoots = [],
+  } = grant;
+  if (!root || !homeAbs || !homeReal || !parentDir || !expectedParentReal || !unitDir || !expectedReal) {
+    return { ok: false, reason: 'incomplete Codex writer test-temp grant metadata' };
+  }
+  const homeCheck = statStrictRunnerDir(homeAbs, homeReal, expectedUid, {
+    requireStrictMode: false, expectedDev: homeDev, expectedIno: homeIno,
+  });
+  if (!homeCheck.ok) return homeCheck;
+  const parentCheck = statStrictRunnerDir(parentDir, expectedParentReal, expectedUid, {
+    requireStrictMode: true, expectedDev: parentDev, expectedIno: parentIno,
+  });
+  if (!parentCheck.ok) return parentCheck;
+  const unitCheck = statStrictRunnerDir(unitDir, expectedReal, expectedUid, {
+    requireStrictMode: true, expectedDev: unitDev, expectedIno: unitIno,
+  });
+  if (!unitCheck.ok) return unitCheck;
+  let rootReal;
+  try {
+    rootReal = realpathSync.native(root);
+  } catch (e) {
+    return { ok: false, reason: `could not resolve granted root ${root}: ${e?.code ?? e?.message ?? 'error'}` };
+  }
+  if (rootReal !== expectedReal) {
+    return { ok: false, reason: `granted root realpath mismatch (expected ${expectedReal}, got ${rootReal})` };
+  }
+  for (const p of new Set([parentDir, expectedParentReal, unitDir, expectedReal])) {
+    if (overlapRoots.some((r) => isSameOrWithin(p, r) || isSameOrWithin(r, p))) {
+      return { ok: false, reason: `granted path ${p} overlaps protected root` };
     }
   }
-  try {
-    const finalReal = realpathSync.native(targetAbs);
-    return finalReal === expectedReal ? finalReal : null;
-  } catch {
-    return null;
-  }
+  return { ok: true, reason: null };
 }
 
 /**
  * idea-4120b: Resolve and safely provision the single extra writable root for a Codex Implement/Planner writer:
- * `$HOME/.cache/vs-test-tmp/<agentId>`, derived strictly from runner-owned homeDir + agentId (never caller env/cwd/labels).
- * Fails closed on Windows or any unverified/symlinked/overlapping path (returns { root: null, reason }).
+ * `$HOME/.vs-codex-tmp/<agentId>`, under a runner-owned 0700 parent that is NOT a worker-writable managed root,
+ * derived strictly from runner-owned homeDir + agentId (never caller env/cwd/labels).
+ * Fails closed on Windows or any unverified/symlinked/wrong-mode/wrong-owner/overlapping path (returns { root: null, reason, grant: null }).
  */
-export function resolveCodexWriterTempGrant({ agentId, platform = process.platform, homeDir = os.homedir(), vsHomes = [], provision = true } = {}) {
+export function resolveCodexWriterTempGrant({
+  agentId,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  vsHomes = [],
+  protectedRoots = [],
+  env = null,
+  expectedUid = typeof process.getuid === 'function' ? process.getuid() : null,
+  provision = true,
+} = {}) {
   if (platform === 'win32') {
-    return { root: null, reason: 'Codex writer test-temp grant disabled on Windows (fail closed)' };
+    return { root: null, reason: 'Codex writer test-temp grant disabled on Windows (fail closed)', grant: null };
+  }
+  if (expectedUid === null || !Number.isInteger(expectedUid)) {
+    return { root: null, reason: 'Codex writer test-temp grant refused: runner uid unavailable', grant: null };
   }
   const unit = typeof agentId === 'string' ? agentId.trim() : '';
   if (!unit || !SAFE_TEMP_UNIT_RE.test(unit) || unit.includes('..')) {
-    return { root: null, reason: 'Codex writer test-temp grant skipped: missing or invalid runner agent id' };
+    return { root: null, reason: 'Codex writer test-temp grant skipped: missing or invalid runner agent id', grant: null };
   }
   const rawHome = typeof homeDir === 'string' && homeDir.trim() ? homeDir.trim() : '';
   if (!rawHome || !path.isAbsolute(rawHome)) {
-    return { root: null, reason: 'Codex writer test-temp grant skipped: runner home directory is not absolute' };
+    return { root: null, reason: 'Codex writer test-temp grant skipped: runner home directory is not absolute', grant: null };
   }
   const homeAbs = path.resolve(rawHome);
   const homeInfo = canonicalPathNoFollowTail(homeAbs);
   if (!homeInfo || !homeInfo.exists || homeInfo.isSymlink || !homeInfo.isDirectory) {
-    return { root: null, reason: 'Codex writer test-temp grant skipped: runner home directory could not be verified' };
+    return { root: null, reason: 'Codex writer test-temp grant skipped: runner home directory could not be verified', grant: null };
   }
-  const vsRoots = [];
-  const rawVsRoots = [
+  const homeCheck = statStrictRunnerDir(homeAbs, homeInfo.real, expectedUid, { requireStrictMode: false });
+  if (!homeCheck.ok) {
+    return { root: null, reason: `Codex writer test-temp grant refused: runner home directory failed verification (${homeCheck.reason})`, grant: null };
+  }
+  const envSources = [process.env, env].filter((e) => e && typeof e === 'object');
+  const rawOverlapRoots = new Set([
     path.join(homeAbs, '.vibesquad'),
     path.join(homeInfo.real, '.vibesquad'),
+    testTempRoot(homeAbs),
+    testTempRoot(homeInfo.real),
     ...(Array.isArray(vsHomes) ? vsHomes : []).filter((v) => typeof v === 'string' && v.trim()),
-  ];
-  for (const r of rawVsRoots) {
+    ...(Array.isArray(protectedRoots) ? protectedRoots : []).filter((v) => typeof v === 'string' && v.trim()),
+  ]);
+  for (const e of envSources) {
+    rawOverlapRoots.add(resolveManagedWorktreeRoot(e, homeAbs));
+    rawOverlapRoots.add(resolveManagedScratchRoot(e, homeAbs));
+    if (typeof e.VIBESQUAD_WORKTREES_DIR === 'string' && e.VIBESQUAD_WORKTREES_DIR.trim()) {
+      rawOverlapRoots.add(e.VIBESQUAD_WORKTREES_DIR.trim());
+    }
+    if (typeof e.VIBESQUAD_SCRATCH_DIR === 'string' && e.VIBESQUAD_SCRATCH_DIR.trim()) {
+      rawOverlapRoots.add(e.VIBESQUAD_SCRATCH_DIR.trim());
+    }
+  }
+  const overlapRoots = [];
+  for (const r of rawOverlapRoots) {
     const abs = path.resolve(r);
     const info = canonicalPathNoFollowTail(abs);
     if (!info) {
-      return { root: null, reason: 'Codex writer test-temp grant refused: VibeSquad state root could not be verified' };
+      return { root: null, reason: 'Codex writer test-temp grant refused: protected state/worktree/scratch root could not be verified', grant: null };
     }
-    vsRoots.push(abs, info.real);
+    overlapRoots.push(abs, info.real);
   }
-  const tmpBase = path.resolve(testTempRoot(homeAbs));
-  const unitDir = path.join(tmpBase, unit);
+  const parentDir = path.resolve(codexWriterTempRoot(homeAbs));
+  const expectedParentReal = path.join(homeInfo.real, '.vs-codex-tmp');
+  const unitDir = path.join(parentDir, unit);
+  const expectedReal = path.join(expectedParentReal, unit);
   if (hasSymlinkSegment(homeAbs, unitDir)) {
-    return { root: null, reason: 'Codex writer test-temp grant refused: symlink or non-directory in test-temp path' };
+    return { root: null, reason: 'Codex writer test-temp grant refused: symlink or non-directory in test-temp path', grant: null };
   }
   const unitInfo = canonicalPathNoFollowTail(unitDir);
-  const expectedReal = path.join(homeInfo.real, '.cache', 'vs-test-tmp', unit);
   if (!unitInfo || unitInfo.real !== expectedReal || (unitInfo.exists && (unitInfo.isSymlink || !unitInfo.isDirectory))) {
-    return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path failed canonical verification' };
+    return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path failed canonical verification', grant: null };
   }
-  for (const p of new Set([unitDir, expectedReal])) {
+  for (const p of new Set([parentDir, expectedParentReal, unitDir, expectedReal])) {
     if (path.dirname(p) === p) {
-      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path resolves to filesystem root' };
+      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path resolves to filesystem root', grant: null };
     }
     if (isSameOrWithin(homeAbs, p) || isSameOrWithin(homeInfo.real, p)) {
-      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path encloses home directory' };
+      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path encloses home directory', grant: null };
     }
-    if (vsRoots.some((vs) => isSameOrWithin(p, vs) || isSameOrWithin(vs, p))) {
-      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path overlaps protected VibeSquad state' };
+    if (overlapRoots.some((vs) => isSameOrWithin(p, vs) || isSameOrWithin(vs, p))) {
+      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path overlaps protected VibeSquad state/worktree/scratch root', grant: null };
     }
   }
-  if (!provision) return { root: expectedReal, reason: null };
-  const provisioned = ensureDirChainNoLink(unitDir, expectedReal);
-  if (!provisioned) {
-    return { root: null, reason: 'Codex writer test-temp grant refused: could not safely provision test-temp directory' };
+  if (!provision) {
+    for (const [dir, expReal] of [[parentDir, expectedParentReal], [unitDir, expectedReal]]) {
+      try {
+        lstatSync(dir);
+      } catch (e) {
+        if (e?.code === 'ENOENT') continue;
+        return { root: null, reason: `Codex writer test-temp grant refused: could not inspect ${dir}`, grant: null };
+      }
+      const check = statStrictRunnerDir(dir, expReal, expectedUid, { requireStrictMode: true });
+      if (!check.ok) {
+        return { root: null, reason: `Codex writer test-temp grant refused: ${check.reason}`, grant: null };
+      }
+    }
+    return { root: expectedReal, reason: null, grant: null };
   }
-  return { root: provisioned, reason: null };
+  const parentCheck = ensureStrictRunnerDir(parentDir, expectedParentReal, expectedUid);
+  if (!parentCheck.ok) {
+    return { root: null, reason: `Codex writer test-temp grant refused: ${parentCheck.reason}`, grant: null };
+  }
+  const unitCheck = ensureStrictRunnerDir(unitDir, expectedReal, expectedUid);
+  if (!unitCheck.ok) {
+    return { root: null, reason: `Codex writer test-temp grant refused: ${unitCheck.reason}`, grant: null };
+  }
+  const grant = {
+    root: unitCheck.real,
+    homeAbs,
+    homeReal: homeInfo.real,
+    homeDev: homeCheck.stat.dev,
+    homeIno: homeCheck.stat.ino,
+    parentDir,
+    expectedParentReal,
+    parentDev: parentCheck.stat.dev,
+    parentIno: parentCheck.stat.ino,
+    unitDir,
+    expectedReal,
+    unitDev: unitCheck.stat.dev,
+    unitIno: unitCheck.stat.ino,
+    expectedUid,
+    overlapRoots,
+  };
+  return { root: unitCheck.real, reason: null, grant };
 }
 
 function pinCodexSandboxEnv(env, mode, { writableRoots = [] } = {}) {
@@ -349,7 +492,7 @@ function pinCodexSandboxEnv(env, mode, { writableRoots = [] } = {}) {
   };
   const pinned = { ...base };
   for (const key of Object.keys(pinned)) {
-    if (['CODEX_ACP_EXTERNAL_SANDBOX', 'CODEX_CONFIG', 'INITIAL_AGENT_MODE'].includes(key.toUpperCase())) delete pinned[key];
+    if (['CODEX_ACP_EXTERNAL_SANDBOX', 'CODEX_CONFIG', 'INITIAL_AGENT_MODE', 'VS_TEST_TMPDIR'].includes(key.toUpperCase())) delete pinned[key];
   }
   if (mode === 'workspace-write' && roots.length === 1) pinned.VS_TEST_TMPDIR = roots[0];
   return { ...pinned, INITIAL_AGENT_MODE: mode, CODEX_CONFIG: JSON.stringify(config) };
@@ -820,19 +963,23 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const codexMode = id === 'codex' && (worker || isWorkerAgent(meta, {}) || codexReview)
         ? (codexReview || meta.acpMode === 'read-only' ? 'read-only' : 'workspace-write')
         : null;
+      let codexTempGrant = null;
       if (codexMode) {
         let writableRoots = [];
         if (codexMode === 'workspace-write') {
           const profile = meta.profile ?? meta.labels?.profile;
           if (isCodexWriterProfile(profile)) {
-            const grant = resolveCodexWriterTempGrant({
+            const grantResult = resolveCodexWriterTempGrant({
               agentId,
               platform,
               homeDir: homeDir ?? os.homedir(),
               vsHomes: [process.env.VIBESQUAD_HOME, env?.VIBESQUAD_HOME].filter(Boolean),
+              env,
             });
-            if (grant.root) writableRoots = [grant.root];
-            else if (grant.reason) emit?.('warning', { message: grant.reason });
+            if (grantResult.root && grantResult.grant) {
+              writableRoots = [grantResult.root];
+              codexTempGrant = grantResult.grant;
+            } else if (grantResult.reason) emit?.('warning', { message: grantResult.reason });
           }
         }
         env = pinCodexSandboxEnv(env, codexMode, { writableRoots });
@@ -864,6 +1011,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       // acp-shell-gate-agy-verify: agy types run_command into a PTY terminal, never `$SHELL -c`, so the same checks reach it through
       // its native PreToolUse hook instead: `--add-dir runner/agy-gate` loads that dir's .agents/hooks.json (runner/agy-hook.mjs).
       const spawnArgs = commandHook === 'add-dir' ? agyGateArgs(args, { gate }) : args;
+      if (codexTempGrant) {
+        const preSpawnCheck = verifyCodexWriterTempGrant(codexTempGrant);
+        if (!preSpawnCheck.ok) {
+          throw new Error(`Codex writer test-temp grant failed pre-spawn verification: ${preSpawnCheck.reason}`);
+        }
+      }
       const child = spawnNoShell(command, spawnArgs, { cwd, ...(resolved ? { resolved } : {}), ...(env ? { env } : {}) }, spawnImpl);
       let nextId = 1;
       const pending = new Map();
@@ -1376,6 +1529,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             throw new Error(`${name} did not confirm required Codex sandbox mode "${codexMode}"`);
           }
           codexModePinned = true;
+          if (codexTempGrant) {
+            const postPinCheck = verifyCodexWriterTempGrant(codexTempGrant);
+            if (!postPinCheck.ok) {
+              throw new Error(`Codex writer test-temp grant failed post-handshake verification: ${postPinCheck.reason}`);
+            }
+          }
           if (Array.isArray(state?.configOptions)) s = { ...s, configOptions: state.configOptions };
         }
         // Model lists come either as `models` (opencode, agy: session/set_model) or as a `model` configOption
@@ -1544,6 +1703,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           throw new Error('Grok Lead requires an active Grok subscription model');
         }
         if (codexMode) lifetime.signal.throwIfAborted();
+        if (codexTempGrant) {
+          const postHandshakeCheck = verifyCodexWriterTempGrant(codexTempGrant);
+          if (!postHandshakeCheck.ok) {
+            throw new Error(`Codex writer test-temp grant failed post-handshake verification: ${postHandshakeCheck.reason}`);
+          }
+        }
         sessionReady = true;
         lastOfferedEfforts = offeredEfforts();
         emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), ...(leadGuardModel ? { leadGuard: leadGuardModel } : {}), mode, modes: readOnly || codexMode ? [mode] : modes, models: offeredIds, efforts: lastOfferedEfforts });
