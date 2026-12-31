@@ -1,21 +1,23 @@
+import "./setup/hermetic.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AGY_CLAUDE_FAMILY, ROUTE_POOLS } from "../server/provider-registry.mjs";
-import { checkQuotaAlerts, activeQuotaAlerts, readQuotaState, windowWatched } from "../server/quota-alert.mjs";
+import { checkQuotaAlerts, activeQuotaAlerts, isPaidQuotaAlert, readQuotaState, windowWatched } from "../server/quota-alert.mjs";
+import { createPlugin } from "../server/hooks/agent-duties.ts";
 
 const T = Date.parse("2026-11-24T00:00:00Z");
 const R1 = "2026-11-26T07:00:00.000Z", R2 = "2026-12-03T07:00:00.000Z";
 
 function rig({ pushEnabled = true } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "vs-quota-"));
-  const r = { home, pushes: [], logs: [], sample: null };
+  const r = { home, pushes: [], logs: [], pushKinds: [], sample: null };
   r.limits = () => [r.sample];
-  r.set = (usedPct, resetsAt = R1, provider = "claude") => { r.sample = { provider, window: "weekly", usedPct, resetsAt }; };
+  r.set = (usedPct, resetsAt = R1, provider = "claude", extra = {}) => { r.sample = { provider, window: "weekly", usedPct, resetsAt, ...extra }; };
   r.check = (extra = {}) => checkQuotaAlerts({
-    home, readLimits: r.limits, now: () => T, pushEnabled: () => pushEnabled,
+    home, readLimits: r.limits, now: () => T, pushEnabled: (k) => { r.pushKinds.push(k); return pushEnabled; },
     push: async (p) => { r.pushes.push(p); }, runVs: async (a) => { r.logs.push(a); return { ok: true }; }, ...extra,
   });
   return r;
@@ -35,10 +37,139 @@ test("97 -> 98 -> 99 -> 98.5 same resetsAt fires exactly once", async () => {
   assert.equal(r.pushes.length, 1);
   assert.equal(r.logs.length, 1);
   assert.equal(r.pushes[0].title, "Claude weekly: 2% left");
-  assert.equal(r.pushes[0].body, "resets in 2d; spend a reset now?");
+  assert.equal(r.pushes[0].body, "resets in 2d");
   assert.equal(r.pushes[0].url, "/?focus=usage");
+  assert.equal(r.pushes[0].kind, "usage-alert");
+  assert.deepEqual(r.pushKinds, ["usage-alert"]);
+  assert.deepEqual(r.logs[0], ["log", "blocker", `Claude weekly 2% left, resets ${R1}`, "--team", "vibesquad", "--lane", "vibesquad"]);
+});
+
+test("paid overage or credit-spend quota alert keeps needs-you with gate money and dedupes", async () => {
+  assert.equal(isPaidQuotaAlert({ window: "weekly" }), false);
+  assert.equal(isPaidQuotaAlert({ window: "5h" }), false);
+  assert.equal(isPaidQuotaAlert({ window: "overage" }), true);
+  assert.equal(isPaidQuotaAlert({ window: "extra-usage" }), true);
+  assert.equal(isPaidQuotaAlert({ window: "weekly", paid: true }), true);
+  assert.equal(isPaidQuotaAlert({ window: "weekly", overage: true }), true);
+  const r = rig();
+  r.set(98, R1, "claude", { window: "overage" });
+  await r.check();
+  await r.check();
+  assert.equal(r.pushes.length, 1);
+  assert.equal(r.logs.length, 1);
   assert.equal(r.pushes[0].kind, "needs-you");
-  assert.deepEqual(r.logs[0], ["log", "needs-you", `Claude weekly 2% left, resets ${R1}`, "--team", "vibesquad", "--lane", "usage"]);
+  assert.equal(r.pushes[0].body, "resets in 2d; paid overage or credit spend?");
+  assert.deepEqual(r.pushKinds, ["needs-you"]);
+  assert.deepEqual(r.logs[0], ["log", "needs-you", `Claude overage 2% left, resets ${R1}`, "--team", "vibesquad", "--lane", "usage", "--gate", "money"]);
+});
+
+test("quota blocker routed to hub lane vibesquad wakes the live Overlord via agent-duties", async () => {
+  const wait = (ms) => new Promise((res) => setTimeout(res, ms));
+  const until = async (fn, timeoutMs = 4000, label = "condition") => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const val = await fn();
+      if (val) return val;
+      await wait(20);
+    }
+    assert.fail(`timed out waiting for ${label}`);
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-quota-wake-"));
+  const home = path.join(dir, "home");
+  const repo = path.join(dir, "VibeSquad");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  const teamsFile = path.join(home, "teams.json");
+  const teams = [{
+    id: "vibesquad",
+    name: "VibeSquad",
+    hub: "vibesquad",
+    paths: [repo],
+    lanes: [
+      { id: "vibesquad", name: "Hub", paths: [repo] },
+      { id: "usage", code: "usa", name: "Usage", paths: [repo] },
+    ],
+  }];
+  fs.writeFileSync(teamsFile, JSON.stringify({ teams }), "utf8");
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ runner: { quietHours: { enabled: false } } }), "utf8");
+  const prev = { VIBESQUAD_HOME: process.env.VIBESQUAD_HOME, VIBESQUAD_TEAMS_FILE: process.env.VIBESQUAD_TEAMS_FILE };
+  process.env.VIBESQUAD_HOME = home;
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  const ove = {
+    id: "rn-ove",
+    title: "Overlord",
+    cwd: repo,
+    status: "idle",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1" },
+  };
+  const agents = new Map([[ove.id, ove]]);
+  const sent = [];
+  const server = { before: () => () => {}, on: () => () => {} };
+  const stop = createPlugin({
+    startWatcher: false,
+    briefRoot: repo,
+    debounceMs: 10,
+    retryBaseMs: 10,
+    leadWakeCooldownMs: 0,
+    leadWakeRetryBaseMs: 20,
+    leadWakeMaxRetries: 2,
+    firstPromptRedeliverMs: 60_000,
+    setLabels: async () => {},
+    archiveAgent: async () => {},
+    isWorktreeDirty: async () => false,
+    watchSets: false,
+  })(server);
+  stop.setPaseo({
+    agents: {
+      ref: (id) => ({
+        refresh: async () => (agents.has(id) ? { agent: agents.get(id) } : null),
+        send: async (text, opts) => { sent.push({ to: id, text, opts }); },
+        archive: async () => {},
+        detach: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+      list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })) }),
+    },
+  });
+  try {
+    stop.scanLogs(true);
+    const logged = [];
+    await checkQuotaAlerts({
+      home,
+      readLimits: () => [{ provider: "claude", window: "weekly", usedPct: 98, resetsAt: R1 }],
+      now: () => T,
+      pushEnabled: () => false,
+      push: async () => {},
+      runVs: async (args) => {
+        logged.push(args);
+        if (args[0] === "log") {
+          const teamIdx = args.indexOf("--team");
+          const laneIdx = args.indexOf("--lane");
+          const gateIdx = args.indexOf("--gate");
+          const team = teamIdx >= 0 ? args[teamIdx + 1] : "vibesquad";
+          const lane = laneIdx >= 0 ? args[laneIdx + 1] : "vibesquad";
+          const gate = gateIdx >= 0 ? args[gateIdx + 1] : undefined;
+          const logDir = path.join(home, "teams", team);
+          fs.mkdirSync(logDir, { recursive: true });
+          const row = { ts: new Date(T).toISOString(), agent: "vibesquad-server", lane, type: args[1], text: args[2], ...(gate ? { gate } : {}) };
+          fs.appendFileSync(path.join(logDir, "log.jsonl"), JSON.stringify(row) + "\n");
+        }
+        return { ok: true };
+      },
+    });
+    assert.deepEqual(logged, [["log", "blocker", `Claude weekly 2% left, resets ${R1}`, "--team", "vibesquad", "--lane", "vibesquad"]]);
+    stop.scanLogs(false);
+    const wake = await until(() => sent.find((s) => s.to === ove.id), 4000, "quota blocker Overlord wake");
+    assert.match(wake.text, /lane vibesquad: \[blocker\] Claude weekly 2% left, resets /);
+    assert.equal(wake.opts?.serverPing, true);
+  } finally {
+    stop();
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a new resetsAt at 98 fires again", async () => {
