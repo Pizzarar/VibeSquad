@@ -4,6 +4,7 @@ import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
 import { CROSS_SITE_ERROR, callerOf, cookieReadOriginRefusal } from "./auth.mjs";
 import { assertTeamCanStart, resolveTeamsRegistry } from "./teams-file.mjs";
+import { loadRegistry, resolveTeam } from "./registry-resolve.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
 import { appendTesterThreadLine, onTesterThreadLine, testerThreadLines } from "./tester-thread.mjs";
@@ -111,29 +112,21 @@ function indexRegisteredTeams(validTeams) {
   try {
     for (let i = 0; i < validTeams.length; i++) {
       const entry = validTeams[i];
-      let rawId = null;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return new Set();
+      if (typeof entry.id !== "string") return new Set();
+      const rawId = entry.id;
       let aliases = null;
-      if (typeof entry === "string") {
-        rawId = entry;
-      } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-        if (typeof entry.id !== "string") return new Set();
-        rawId = entry.id;
-        if (entry.aliases !== undefined) {
-          if (!Array.isArray(entry.aliases)) return new Set();
-          aliases = entry.aliases;
-        }
-      } else {
-        return new Set();
+      if (entry.aliases !== undefined) {
+        if (!Array.isArray(entry.aliases)) return new Set();
+        aliases = entry.aliases;
       }
-      if (typeof rawId === "string") {
-        const trimmed = rawId.trim();
-        if (trimmed) {
-          const norm = trimmed.toLowerCase();
-          if (rawId !== trimmed || norm === "_unassigned" || !SUITE_PROGRESS_TEAM_RE.test(norm)) {
-            poisonedNorms.add(norm);
-          } else {
-            recordOwner(idOwners, norm, i);
-          }
+      const trimmed = rawId.trim();
+      if (trimmed) {
+        const norm = trimmed.toLowerCase();
+        if (rawId !== trimmed || norm === "_unassigned" || !SUITE_PROGRESS_TEAM_RE.test(norm)) {
+          poisonedNorms.add(norm);
+        } else {
+          recordOwner(idOwners, norm, i);
         }
       }
       if (aliases) {
@@ -151,18 +144,22 @@ function indexRegisteredTeams(validTeams) {
         }
       }
     }
+
+    const reg = loadRegistry(validTeams);
+    for (const [norm, owners] of idOwners.entries()) {
+      if (poisonedNorms.has(norm)) continue;
+      if (owners.size !== 1) continue;
+      const [soleOwner] = owners;
+      const resolved = resolveTeam(reg, norm);
+      if (resolved.kind !== "found" || resolved.team !== validTeams[soleOwner]) continue;
+      const aOwners = aliasOwners.get(norm);
+      if (aOwners && (aOwners.size > 1 || (aOwners.size === 1 && !aOwners.has(soleOwner)))) continue;
+      uniqueTeams.add(norm);
+    }
   } catch {
     return new Set();
   }
 
-  for (const [norm, owners] of idOwners.entries()) {
-    if (poisonedNorms.has(norm)) continue;
-    if (owners.size !== 1) continue;
-    const [soleOwner] = owners;
-    const aOwners = aliasOwners.get(norm);
-    if (aOwners && (aOwners.size > 1 || (aOwners.size === 1 && !aOwners.has(soleOwner)))) continue;
-    uniqueTeams.add(norm);
-  }
   return uniqueTeams;
 }
 

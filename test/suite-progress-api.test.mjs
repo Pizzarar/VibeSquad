@@ -8,6 +8,7 @@ import path from "node:path";
 import { handleRunnerApi, projectSuiteProgressSnapshot } from "../server/runner-api.mjs";
 import { createSuiteProgressReader } from "../server/suite-progress.mjs";
 import { resolveTeamsRegistry } from "../server/teams-file.mjs";
+import { resolveTeam } from "../server/registry-resolve.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
 const TEAMS_ENV_KEYS = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_IGNORE_HOME_TEAMS"];
@@ -1355,6 +1356,133 @@ describe("GET /__vibesquad/runner/suite-progress (idea-4491 owner feed)", () => 
       });
 
       // 6. Hermetic default env is restored verbatim.
+      assert.deepEqual(
+        Object.fromEntries(TEAMS_ENV_KEYS.map((k) => [k, process.env[k]])),
+        initialEnv,
+      );
+      assert.deepEqual(resolveTeamsRegistry(rootDir), { file: hermeticTeamsFile, example: false });
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("M1 (rn-b8babd58154d): requires canonical team record objects matching registry-resolve.mjs, treating string-only and mixed shapes as unregistered", async () => {
+    const baseDir = makeTempDir("vs-suite-canonical-teams-");
+    const initialEnv = Object.fromEntries(TEAMS_ENV_KEYS.map((k) => [k, process.env[k]]));
+    try {
+      const rootDir = path.join(baseDir, "root");
+      const homeDir = path.join(baseDir, "home");
+      fs.mkdirSync(rootDir, { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+
+      const snap = {
+        observedAt: 60_000,
+        available: true,
+        unavailableReason: null,
+        queueTotal: 4,
+        source: "primary",
+        items: [
+          { key: "r_0000000000000041", phase: "running", agentId: "rn-vs", full: true, startedAt: 55_000, lastEventAt: 59_000, filesSeen: 2, filesSeenIncomplete: false },
+          { key: "w_0000000000000042", phase: "waiting", agentId: "rn-other", full: true, joinedAt: 56_000, beatAt: 59_500, position: 3, total: 4 },
+        ],
+      };
+      const agents = [
+        sampleAgent("rn-vs", { team: "vibesquad", lane: "desk", workId: "wrk_vs" }),
+        sampleAgent("rn-other", { team: "otherproj", lane: "bugs", workId: "wrk_other" }),
+      ];
+      const backend = { async listAgents() { return agents; } };
+      const reader = { read: () => snap };
+
+      // 0. Default hermetic preload remains intact and suppresses attribution when teams.json is empty.
+      assert.ok(process.env.VIBESQUAD_HOME);
+      const hermeticTeamsFile = path.join(process.env.VIBESQUAD_HOME, "teams.json");
+      assert.deepEqual(resolveTeamsRegistry(rootDir), { file: hermeticTeamsFile, example: false });
+      const hermeticDefault = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir, suiteProgressReader: reader });
+      assert.equal(hermeticDefault.status, 200);
+      assert.equal(hermeticDefault.headers.get("cache-control"), "no-store");
+      assert.equal(hermeticDefault.body.queueTotal, 4);
+      assert.deepEqual(hermeticDefault.body.items, []);
+
+      // 1. String-only `teams` entry in real teams.json is missing in registry-resolve.mjs and must not register in suite-progress.
+      const stringOnlyCfg = { teams: ["vibesquad"] };
+      assert.deepEqual(resolveTeam(stringOnlyCfg, "vibesquad"), { kind: "missing" });
+      writeTeamsJson(homeDir, stringOnlyCfg);
+
+      await withIsolatedTeamsEnv({ homeDir }, async () => {
+        assert.deepEqual(resolveTeamsRegistry(rootDir), { file: path.join(homeDir, "teams.json"), example: false });
+        const resAll = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir, suiteProgressReader: reader });
+        assert.equal(resAll.status, 200);
+        assert.equal(resAll.headers.get("cache-control"), "no-store");
+        assert.equal(resAll.body.available, true);
+        assert.equal(resAll.body.queueTotal, 4);
+        assert.deepEqual(resAll.body.items, []);
+
+        const resScoped = await callRunnerApi({
+          url: "/__vibesquad/runner/suite-progress?team=vibesquad",
+          caller: { kind: "owner" },
+          backend,
+          rootDir,
+          suiteProgressReader: reader,
+        });
+        assert.equal(resScoped.status, 200);
+        assert.equal(resScoped.body.queueTotal, 4);
+        assert.deepEqual(resScoped.body.items, []);
+      });
+
+      // 2. Direct projection with string-only validTeams also treats the team as missing.
+      const directStringOnly = projectSuiteProgressSnapshot(snap, agents, { validTeams: ["vibesquad"] });
+      assert.equal(directStringOnly.available, true);
+      assert.equal(directStringOnly.queueTotal, 4);
+      assert.deepEqual(directStringOnly.items, []);
+
+      // 3. Duplicate and mixed string + canonical object shapes fail closed (matching prior malformed handling).
+      const mixedShapes = [
+        ["vibesquad", { id: "vibesquad" }],
+        [{ id: "vibesquad" }, "vibesquad"],
+        ["otherproj", { id: "vibesquad" }],
+        [{ id: "vibesquad" }, "otherproj"],
+      ];
+      for (const teams of mixedShapes) {
+        writeTeamsJson(homeDir, { teams });
+        await withIsolatedTeamsEnv({ homeDir }, async () => {
+          const r = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir, suiteProgressReader: reader });
+          assert.equal(r.status, 200);
+          assert.equal(r.headers.get("cache-control"), "no-store");
+          assert.equal(r.body.available, true);
+          assert.equal(r.body.queueTotal, 4);
+          assert.deepEqual(r.body.items, []);
+        });
+        const direct = projectSuiteProgressSnapshot(snap, agents, { validTeams: teams });
+        assert.equal(direct.queueTotal, 4);
+        assert.deepEqual(direct.items, []);
+      }
+
+      // 4. Valid canonical team record objects (minimal and full shapes) resolve and project normally.
+      const canonicalCfg = {
+        teams: [
+          { id: "vibesquad" },
+          { id: "OtherProj", name: "Other Project", lanes: [{ id: "bugs" }], aliases: ["op"] },
+        ],
+      };
+      assert.equal(resolveTeam(canonicalCfg, "vibesquad").kind, "found");
+      assert.equal(resolveTeam(canonicalCfg, "otherproj").kind, "found");
+      writeTeamsJson(homeDir, canonicalCfg);
+
+      await withIsolatedTeamsEnv({ homeDir }, async () => {
+        const ok = await callRunnerApi({ caller: { kind: "owner" }, backend, rootDir, suiteProgressReader: reader });
+        assert.equal(ok.status, 200);
+        assert.equal(ok.headers.get("cache-control"), "no-store");
+        assert.equal(ok.body.available, true);
+        assert.equal(ok.body.queueTotal, 4);
+        assert.deepEqual(
+          ok.body.items.map((it) => `${it.agentId}:${it.team}:${it.phase}`),
+          ["rn-vs:vibesquad:running", "rn-other:otherproj:waiting"],
+        );
+        assert.equal(ok.body.items[1].position, 3);
+        assert.equal(ok.body.items[1].total, 4);
+      });
+
+      // 5. Hermetic default env is restored verbatim.
       assert.deepEqual(
         Object.fromEntries(TEAMS_ENV_KEYS.map((k) => [k, process.env[k]])),
         initialEnv,
