@@ -264,6 +264,11 @@ export async function refreshSuiteProgress(): Promise<void> {
   const token = scopeToken;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   activeController = controller;
+  const isCurrent = () =>
+    seq === requestSeq &&
+    seq >= lastAcceptedSeq &&
+    token === scopeToken &&
+    !controller?.signal.aborted;
   try {
     const res = await fetch(SUITE_PROGRESS_PATH, {
       method: "GET",
@@ -272,15 +277,19 @@ export async function refreshSuiteProgress(): Promise<void> {
       headers: { Accept: "application/json" },
       ...(controller ? { signal: controller.signal } : {}),
     });
-    if (seq < lastAcceptedSeq || token !== scopeToken || controller?.signal.aborted) return;
+    if (!isCurrent()) return;
     if (!res.ok) {
       let reason: string | null = res.status === 403 ? "owner-only" : "source-unavailable";
       try {
         const body = (await res.json()) as { unavailableReason?: unknown };
+        if (!isCurrent()) return;
         if (typeof body?.unavailableReason === "string" && body.unavailableReason.trim()) {
           reason = body.unavailableReason.trim();
         }
-      } catch {}
+      } catch {
+        // Ignore malformed or aborted error bodies; ownership is re-checked below before publishing.
+      }
+      if (!isCurrent()) return;
       lastAcceptedSeq = seq;
       setState({
         ...storeState,
@@ -292,7 +301,7 @@ export async function refreshSuiteProgress(): Promise<void> {
       return;
     }
     const parsed = parseSuiteProgressSnapshot(await res.json());
-    if (seq < lastAcceptedSeq || token !== scopeToken || controller?.signal.aborted) return;
+    if (!isCurrent()) return;
     if (!parsed) {
       lastAcceptedSeq = seq;
       setState({
@@ -330,8 +339,7 @@ export async function refreshSuiteProgress(): Promise<void> {
       items: parsed.items,
     });
   } catch (err) {
-    if (controller?.signal.aborted || (err instanceof Error && err.name === "AbortError")) return;
-    if (seq < lastAcceptedSeq || token !== scopeToken) return;
+    if (!isCurrent() || (err instanceof Error && err.name === "AbortError")) return;
     lastAcceptedSeq = seq;
     setState({
       ...storeState,
@@ -341,7 +349,7 @@ export async function refreshSuiteProgress(): Promise<void> {
       unavailableReason: "network-error",
     });
   } finally {
-    if (activeController === controller) activeController = null;
+    if (controller && activeController === controller) activeController = null;
   }
 }
 
@@ -362,6 +370,7 @@ function startPolling() {
 }
 
 function stopPolling() {
+  scopeToken += 1;
   abortInFlight();
   if (pollTimer !== null && typeof window !== "undefined") {
     window.clearInterval(pollTimer);
@@ -414,6 +423,11 @@ export function useSuiteProgress(options: { enabled?: boolean; projectId?: strin
 }
 
 const noopSubscribe = () => () => {};
+
+/** Read helper for unit tests only. */
+export function __getSuiteProgressStateForTest(): SuiteProgressState {
+  return storeState;
+}
 
 /** Reset helper for unit tests only. */
 export function __resetSuiteProgressStoreForTest() {
