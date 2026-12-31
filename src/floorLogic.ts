@@ -220,6 +220,7 @@ export type FloorFinishedItem = {
   providerText: string | null;
   partCount: number;
   rowKey: string | null;
+  completionWorkId?: string;
 };
 
 export type FloorStripChip = {
@@ -3591,6 +3592,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       providerText,
       partCount: f.parts?.length ?? 0,
       rowKey: f.key,
+      ...(f.completionWorkId ? { completionWorkId: f.completionWorkId } : {}),
     };
   });
 

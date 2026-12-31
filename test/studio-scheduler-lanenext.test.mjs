@@ -86,6 +86,48 @@ test("the page reads feature, branch and laneFeatureUnits, dropping wrong types"
   assert.deepEqual(read.laneFeatureUnits, { "site/web": [{ id: "c", goal: "g", status: "done", feature: "New look" }] });
 });
 
+test("recorded completion context survives scheduler status and client parsing on done rows only", () => {
+  const completion = {
+    scope: " Milestone ",
+    outcomes: [{ title: "Import retry", detail: "Retry resumes from the saved cursor" }, { title: "Incomplete" }],
+  };
+  const commit = "abcdef1234567890";
+  const opts = setup({ art: { units: [
+    { ...u("finished", "done"), feature: "Import", commit, completion },
+    { ...u("still-open", "todo"), feature: "Import", commit, completion },
+    { ...u("legacy", "done"), feature: "Import", commit: "not-a-commit", completion: { scope: "phase", outcomes: [null] } },
+  ] } });
+  const wire = scheduler.schedulerStatus({ ...opts, project: "site" });
+  const expected = { scope: "milestone", outcomes: [completion.outcomes[0]] };
+  const check = status => {
+    const [finished, legacy] = status.laneFeatureUnits["site/art"];
+    assert.deepEqual(finished.completion, expected);
+    assert.equal(finished.commit, commit);
+    assert.equal(legacy.completion, undefined);
+    assert.equal(legacy.commit, undefined);
+    assert.equal(status.laneNext["site/art"][0].completion, undefined);
+  };
+  check(wire);
+  check(parseSchedulerStatus(JSON.parse(JSON.stringify(wire))));
+});
+
+test("completion outcome text is bounded and redacted before it leaves the scheduler", () => {
+  const syntheticToken = "fixture-token-not-a-real-secret-0123456789";
+  const outcomes = Array.from({ length: 14 }, () => ({
+    title: "Import retry ".repeat(20), detail: `Authorization: Bearer ${syntheticToken} ` + "Saved cursor. ".repeat(50),
+  }));
+  const opts = setup({ art: { units: [
+    { ...u("finished", "done"), feature: "Import", completion: { outcomes } },
+  ] } });
+  const wire = scheduler.schedulerStatus({ ...opts, project: "site" });
+  const checked = wire.laneFeatureUnits["site/art"][0].completion.outcomes;
+  assert.equal(checked.length, 12);
+  assert.ok(checked.every(result => result.title.length <= 120 && result.detail.length <= 400));
+  assert.ok(checked.every(result => result.detail.includes("Saved cursor.")));
+  assert.ok(!JSON.stringify(wire).includes(syntheticToken));
+  assert.deepEqual(parseSchedulerStatus(wire).laneFeatureUnits["site/art"][0].completion.outcomes, checked);
+});
+
 test("missing, malformed or all-closed TASKS.json: no throw, lane omitted", () => {
   const opts = setup({ art: "{not json", web: { units: [u("x", "done")] } });
   assert.deepEqual(scheduler.schedulerStatus({ ...opts, project: "site" }).laneNext, {});

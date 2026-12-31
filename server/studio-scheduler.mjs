@@ -14,6 +14,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
 import { readOpenUnitsSync, timelineUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
+import { parseTaskCompletion, taskCommit } from "./task-completion.mjs";
 import { getTimelineHistory } from "./timeline-history.mjs";
 import { gitCommonDirOf } from "./stale-runtime.mjs";
 import { applyCodeTruthToHistory, codeTruthUnitKey, getTimelineCodeTruth, resolveRunningScope } from "./timeline-code-truth.mjs";
@@ -754,9 +755,13 @@ function clipGoalAtWord(raw, max = BLOCKED_GOAL_MAX) {
 function laneUnitRow(u, withDeps) {
   const dependsOn = withDeps && Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
   const feature = linkText(u.feature), branch = linkText(u.branch);
+  const done = String(u.status ?? "").trim().toLowerCase() === "done";
+  const completion = done ? parseTaskCompletion(u.completion) : undefined;
+  const commit = completion ? taskCommit(u.commit) : undefined;
   return {
     id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo"),
     ...(dependsOn.length ? { dependsOn } : {}), ...(feature ? { feature } : {}), ...(branch ? { branch } : {}),
+    ...(commit ? { commit } : {}), ...(completion ? { completion } : {}),
   };
 }
 function blockedUnitReason(u) {

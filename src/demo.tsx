@@ -7,6 +7,8 @@ import { ANTIGRAVITY_PROVIDER_ID, CODEX_LISTED_FALLBACK, MODEL_FAMILIES, modelId
 import type { PaseoAgent } from "./agentTypes";
 import { AGENT_TYPE_NAME, type AgentType } from "./teams";
 import { Avatar, providerSpec } from "./pixel";
+import { isDemoFloorSupervision } from "./demoFlag";
+import { demoFloorSupervisionAgents } from "./floorSupervisionDemo";
 
 const VS = "/path/to/vibesquad";
 const WT = "/path/to/.paseo/worktrees/2eokl1my/";
@@ -205,7 +207,9 @@ export function demoAgents(): Map<string, PaseoAgent> {
   // (data-squad-state="idle", Working-now card shows the open agent's idle state). Closed/error stay.
   const idleCast = typeof location !== "undefined" && new URLSearchParams(location.search).has("idle");
   const calm = typeof location !== "undefined" && new URLSearchParams(location.search).has("calm");
-  return new Map(CAST.filter((s) => !calm || !CALM_DROP.has(s.id)).map((s) => [s.id, agent(idleCast && s.status === "running" ? { ...s, status: "idle" } : s)]));
+  const list = CAST.filter((s) => !calm || !CALM_DROP.has(s.id)).map((s) => agent(idleCast && s.status === "running" ? { ...s, status: "idle" } : s));
+  if (isDemoFloorSupervision()) list.push(...demoFloorSupervisionAgents());
+  return new Map(list.map((a) => [a.id, a]));
 }
 
 const minsAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
