@@ -495,12 +495,37 @@ export function failureVerdictLine(text) {
 export const UNTYPED_FAIL_TAG = "untyped FAIL (no PASS|FAIL H/M/L <target> line):";
 /** idea-3556: the marker a NO-VERDICT digest carries before a PASS that reports critical/high findings or names two commits. */
 export const CONTRADICTORY_PASS_TAG = "contradictory PASS (reports critical/high findings or two commits):";
+/** idea-3958: the marker a NO-VERDICT digest carries when a reviewer stopped at STEP 0 for an offline/network/env reason. */
+export const BLOCKED_ENV_TAG = "blocked (offline/STEP 0):";
 const UNTYPED_FAIL_DIGEST_RE = /^NO-VERDICT: untyped FAIL \(no PASS\|FAIL H\/M\/L <target> line\): (.+?)(?: — |$)/;
+const BLOCKED_ENV_DIGEST_RE = /^NO-VERDICT: blocked \(offline\/STEP 0\):\s*(.+?)(?: — |$)/;
+const NONZERO_FAIL_COUNTS_RE = /^[ \t]*(?:[-*+#\d.)]+[ \t]+)?(?:[*_`]{1,3})?(?:VERDICT(?:[ \t]*:[ \t]*|[ \t]+))?(?:[*_`]{1,3})?FAIL\b[^\n]{0,200}\b(?:[1-9]\d*\/\d+\/\d+|\d+\/[1-9]\d*\/\d+|(?:crit|major)=[1-9]\d*)/i;
+const REVIEW_FINDING_LINE_RE = /^[ \t]*(?:[-*+][ \t]+)?(?:[*_`]{1,3})?(?:C|H|M)\d+(?:[*_`]{1,3})?(?:[ \t]+\[[a-z-]+\]|[ \t]*[:.)])/;
+const OFFLINE_ENV_HINT_RE = /step[ \t]*0|resolve host|name resolution|github\.com|unreachable|no network|network (?:is )?(?:disabled|blocked|off)|ls-remote|fetch|pull|\bgh\b/i;
+const STEP_0_STOP_RE = /\bSTEP[ \t]*0\b[^\n]{0,120}\b(?:stop(?:ped)?|block(?:ed)?|fail(?:ed)?|abort(?:ed)?|halt(?:ed)?|cannot|can't|unable|could not|couldn't|unreachable|offline|sandbox|no network|missing)\b|\b(?:stop(?:ped)?|block(?:ed)?|abort(?:ed)?|halt(?:ed)?)\b[^\n]{0,60}\bSTEP[ \t]*0\b/i;
+const OFFLINE_NET_CMD_RE = /(?:could not resolve host|temporary failure in name resolution|could not reach (?:api\.)?github\.com|error connecting to (?:api\.)?github\.com|unable to access ['"]?https?:\/\/[^\s'"]{1,200}['"]?:[^\n]{0,160}(?:resolve host|connect|network|unreachable|refused|timed out)|network is unreachable|no network access|network (?:is )?(?:disabled|blocked|off)(?: in (?:the )?sandbox)?|git[ \t]+(?:ls-remote|fetch|pull)[^\n]{0,160}(?:resolve host|network|unreachable|could not reach|unable to access|failed to connect)|\bgh\b[^\n]{0,160}(?:api\.github\.com|could not reach|error connecting|resolve host|network))/i;
+
+/** idea-3958: when a reviewer stopped at STEP 0 for an offline/network/env reason without a real verdict line or findings,
+ * return the one-line stop reason (capped at 160 chars); null for real typed verdicts, findings, or ordinary untyped FAILs. */
+export function reviewEnvStopReason(text) {
+  const s = stripUnverifiedPrefix(String(text ?? ""));
+  if (!s.trim()) return null;
+  const fromDigest = BLOCKED_ENV_DIGEST_RE.exec(s.trim())?.[1]?.trim();
+  if (fromDigest) return fromDigest.slice(0, 160);
+  if (!OFFLINE_ENV_HINT_RE.test(s)) return null;
+  if (extractVerdictLine(s)) return null;
+  const lines = s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.some((l) => NONZERO_FAIL_COUNTS_RE.test(l) || REVIEW_FINDING_LINE_RE.test(l) || contradictoryPass(l))) return null;
+  const hit = lines.find((l) => OFFLINE_NET_CMD_RE.test(l)) ?? lines.find((l) => STEP_0_STOP_RE.test(l));
+  if (!hit) return null;
+  return hit.replace(/^[*_`\s]+|[*_`\s]+$/g, "").slice(0, 160) || null;
+}
 
 /** idea-3381: the FAIL a reviewer wrote that the gate cannot type (no target, garbled, or a malformed FAIL beside a PASS), read
  * from its final or from a NO-VERDICT digest that carries it; null when there is none. Display/watch only: never a gate input. */
 export function untypedFailLine(text) {
   const s = stripUnverifiedPrefix(String(text ?? ""));
+  if (reviewEnvStopReason(s)) return null;
   return failureVerdictLine(s) ?? UNTYPED_FAIL_DIGEST_RE.exec(s.trim())?.[1] ?? null;
 }
 
@@ -705,6 +730,12 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
     return { text: rest ? `${stamped} — ${rest}` : stamped, verdictLine: line, mismatch, noVerdict: false };
   }
   if (reviewer) {
+    // idea-3958: a reviewer that stopped at STEP 0 for an offline/network/env reason (no typed verdict line, no findings)
+    // is recorded as NO-VERDICT: blocked (offline/STEP 0), never as an untyped FAIL.
+    const envStop = reviewEnvStopReason(workerText);
+    if (envStop) {
+      return { text: `NO-VERDICT: ${BLOCKED_ENV_TAG} ${envStop}${summary && !envStop.includes(summary) ? ` — ${summary}` : ""}`, verdictLine: null, mismatch: false, noVerdict: true, blocked: true };
+    }
     // idea-3381: a reviewer FAIL the gate cannot type (rn-b7f53029fa4f: `VERDICT: FAIL 4/3/0`, no target) stays a NO-VERDICT
     // format failure, but its FAIL line rides along so neither the watch nor a reader sees it as a missing review.
     const failLine = failureVerdictLine(workerText);
@@ -749,6 +780,11 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
   }
   const review = reviewVerdict(lastMessage);
   if (!review) {
+    // idea-3958: a reviewer that stopped at STEP 0 for an offline/network/env reason gets a blocked/no-verdict result, never FAIL.
+    const envStop = reviewEnvStopReason(lastMessage);
+    if (envStop) {
+      return out(GATE_EXIT.noVerdict, `blocked (offline/STEP 0): ${envStop} (no verdict line; review did not run)`);
+    }
     // idea-2827: name the commonest cheap-tier miss (counts but no target) instead of implying there was no line at all.
     const lines = String(lastMessage ?? "").split(/\r?\n/);
     const tipless = lines.some((l) => KV_TIPLESS_RE.test(l) || NUMERIC_TIPLESS_RE.test(l));

@@ -22,6 +22,9 @@ export function reportsFailure(text: unknown): boolean;
 export function failureVerdictLine(text: unknown): string | null;
 export const UNTYPED_FAIL_TAG: string;
 export const CONTRADICTORY_PASS_TAG: string;
+export const BLOCKED_ENV_TAG: string;
+export function reviewEnvStopReason(text: unknown): string | null;
+export function untypedFailLine(text: unknown): string | null;
 export function contradictoryPass(line: unknown): boolean;
 export function stripUnverifiedPrefix(text: unknown): string;
 export function failureDigestLabel(line: unknown): string;
@@ -44,6 +47,7 @@ export function digestVerdictText(args: { workerText: unknown; digestText: unkno
   verdictLine: string | null;
   mismatch: boolean;
   noVerdict: boolean;
+  blocked?: boolean;
 };
 export type AttestedVerdict = {
   reviewer: string;
