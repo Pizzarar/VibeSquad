@@ -10,6 +10,8 @@ import { TimelineBoardView, type BoardSelection } from "./TimelineBoardView";
 import { FeatureTimelineView } from "./FeatureTimelineView";
 import { FeatureGantt, type PickedPart, type TimelineDecideTarget } from "./FeatureGantt";
 import { FloorView } from "./FloorView";
+import { isDemoFloorSupervision } from "./demoFlag";
+import { DEMO_FLOOR_SUPERVISION_PROJECT, demoFloorSupervisionData } from "./floorSupervisionDemo";
 import { PromiseViewSwitch, TimelinePromisePlaceholder, TimelinePromiseView } from "./TimelinePromiseViews";
 import {
   parseTimelinePromisesResponse,
@@ -366,13 +368,26 @@ export function timelineLensMatch(lens: TimelineLens, card: TimelineCard): boole
 }
 
 function useTimelineScheduler(projectId: string, includeProjectParam: boolean, includeVerdicts = false) {
-  const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean }>({ status: null, error: false, loadedAt: null, loading: true });
+  const demoFloor = isDemoFloorSupervision() && same(projectId, DEMO_FLOOR_SUPERVISION_PROJECT);
+  const [state, setState] = useState<{ status: SchedulerStatus | null; error: boolean; loadedAt: number | null; loading: boolean }>(() => {
+    if (demoFloor) {
+      const now = Date.now();
+      return { status: demoFloorSupervisionData(projectId, now).status, error: false, loadedAt: now, loading: false };
+    }
+    return { status: null, error: false, loadedAt: null, loading: true };
+  });
   const [attempt, setAttempt] = useState(0);
   // Per-project verdict map cached by content hash via ?verdictsRev=<hash> (Floor only).
   const verdictsRef = useRef<ReviewVerdictCache>(emptyReviewVerdictCache());
   // When this load cycle began: a first load that never answers is judged from this age, so it reaches Retry instead of loading forever.
   const [startedAt, setStartedAt] = useState(() => Date.now());
   useEffect(() => {
+    if (demoFloor) {
+      const now = Date.now();
+      setStartedAt(now);
+      setState({ status: demoFloorSupervisionData(projectId, now).status, error: false, loadedAt: now, loading: false });
+      return;
+    }
     setStartedAt(Date.now());
     if (verdictsRef.current.projectId !== projectId) {
       verdictsRef.current = emptyReviewVerdictCache(projectId);
@@ -423,11 +438,12 @@ function useTimelineScheduler(projectId: string, includeProjectParam: boolean, i
     const onChanged = () => void load();
     window.addEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     return () => { current = false; window.clearInterval(timer); stopListening(); window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged); };
-  }, [projectId, includeProjectParam, includeVerdicts, attempt]);
+  }, [demoFloor, projectId, includeProjectParam, includeVerdicts, attempt]);
   return { ...state, startedAt, refresh: () => setAttempt(value => value + 1) };
 }
 
 export function useTimelinePromises(projectId: string) {
+  const demoFloor = isDemoFloorSupervision() && same(projectId, DEMO_FLOOR_SUPERVISION_PROJECT);
   type State =
     | { kind: "loading"; slow: boolean }
     | { kind: "absent" }
@@ -440,13 +456,48 @@ export function useTimelinePromises(projectId: string) {
         refreshError: string | null;
       }
     | { kind: "error"; message: string };
-  const [entry, setEntry] = useState<{ projectId: string; state: State }>({
-    projectId,
-    state: projectId ? { kind: "loading", slow: false } : { kind: "absent" },
+  const [entry, setEntry] = useState<{ projectId: string; state: State }>(() => {
+    if (demoFloor) {
+      const now = Date.now();
+      return {
+        projectId,
+        state: {
+          kind: "ok",
+          promises: demoFloorSupervisionData(projectId, now).promises,
+          workingUnavailable: false,
+          gitStatus: null,
+          lastUpdatedAt: now,
+          refreshError: null,
+        },
+      };
+    }
+    return {
+      projectId,
+      state: projectId ? { kind: "loading", slow: false } : { kind: "absent" },
+    };
   });
   const refreshRef = useRef<() => void>(() => {});
 
   useEffect(() => {
+    if (demoFloor) {
+      const apply = () => {
+        const now = Date.now();
+        setEntry({
+          projectId,
+          state: {
+            kind: "ok",
+            promises: demoFloorSupervisionData(projectId, now).promises,
+            workingUnavailable: false,
+            gitStatus: null,
+            lastUpdatedAt: now,
+            refreshError: null,
+          },
+        });
+      };
+      refreshRef.current = apply;
+      apply();
+      return () => { refreshRef.current = () => {}; };
+    }
     if (!projectId) {
       refreshRef.current = () => {};
       setEntry({ projectId, state: { kind: "absent" } });
@@ -598,7 +649,7 @@ export function useTimelinePromises(projectId: string) {
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener(SCHEDULER_CHANGED_EVENT, onChanged);
     };
-  }, [projectId]);
+  }, [demoFloor, projectId]);
 
   // Never leak a previous project's promises during the render frame of a project switch.
   const state: State = entry.projectId === projectId

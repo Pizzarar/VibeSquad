@@ -4,6 +4,7 @@ import { buildFloorModel } from "../src/floorLogic.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
 import { buildFloorSupervision, floorSupervisionState, fitMeasuredSupervisionRows, fitSupervisionRows, groupSupervisionRows } from "../src/floorSupervision.ts";
+import { DEMO_FLOOR_SUPERVISION_PROJECT, demoFloorSupervisionData } from "../src/floorSupervisionDemo.ts";
 
 const now = Date.parse("2026-12-31T16:00:00Z");
 const item = (band, rowKey, fields = {}) => ({
@@ -346,4 +347,48 @@ test("does not merge gaps in ranges, distinct states, unknown part ids, or cross
     ["next:dock:dup", null, null, false],
     ["next:dock:unlinked", null, null, false],
   ]);
+});
+
+test("isolated Floor supervision demo fixture feeds dense bands, verified groups, map tiles, inspectors, and landed items", () => {
+  const fx = demoFloorSupervisionData(DEMO_FLOOR_SUPERVISION_PROJECT, now);
+  const status = parseSchedulerStatus(fx.status);
+  assert.ok(status, "demo scheduler status parses cleanly");
+  assert.deepEqual(demoFloorSupervisionData("efi", now).promises, []);
+  const views = [{
+    team: { id: DEMO_FLOOR_SUPERVISION_PROJECT, name: "VibeSquad", lanes: [{ id: "ui-bois", name: "UI Bois" }] },
+    lanes: [{ lane: { id: "ui-bois", name: "UI Bois" }, members: fx.agents.map(agent => ({ kind: "worker", agent })) }],
+  }];
+  const timing = buildFeatureTimelineTiming({
+    status, projectId: DEMO_FLOOR_SUPERVISION_PROJECT, pending: [], views, now, history: status.history ?? null,
+  });
+  const floor = buildFloorModel({
+    timing, status, projectId: DEMO_FLOOR_SUPERVISION_PROJECT, views, now, disconnected: false, lastSyncedMs: now,
+  });
+  const supervision = buildFloorSupervision(floor, {
+    now, projectId: DEMO_FLOOR_SUPERVISION_PROJECT, status, views, promises: fx.promises,
+  });
+  assert.ok(supervision.moving.length >= 7, `expected dense moving band, got ${supervision.moving.length}`);
+  assert.ok(supervision.frozen.length >= 8, `expected dense frozen band, got ${supervision.frozen.length}`);
+  assert.ok(supervision.coming.length >= 12, `expected dense coming band, got ${supervision.coming.length}`);
+  assert.ok(supervision.landed.todayCount >= 3, `expected landed-today items, got ${supervision.landed.todayCount}`);
+  assert.ok(floor.mapTiles.length >= 3, `expected Project Map tiles, got ${floor.mapTiles.length}`);
+  assert.ok(supervision.frozen.some(card => card.fullReason), "frozen band includes a truncated expandable reason");
+  assert.ok(supervision.frozen.some(card => card.scope === "Milestone"), "frozen band retains Milestone scope");
+  const movingRows = groupSupervisionRows(supervision.moving, fx.promises);
+  const movingGroup = movingRows.find(row => "cards" in row && row.title === "Floor Supervision Pack");
+  assert.ok(movingGroup && "cards" in movingGroup);
+  assert.equal(movingGroup.summary, "Parts 1–2 moving");
+  assert.equal(movingGroup.cards.length, 2);
+  const comingRows = groupSupervisionRows(supervision.coming, fx.promises);
+  const comingGroup = comingRows.find(row => "cards" in row && row.title === "Work through the saved ideas");
+  assert.ok(comingGroup && "cards" in comingGroup);
+  assert.equal(comingGroup.summary, "Parts 3–9 waiting");
+  assert.equal(comingGroup.cards.length, 7);
+  assert.ok(comingRows.some(row => "card" in row && row.card.title.includes("Saved Ideas Archive")),
+    "unlinked title-similar card stays standalone");
+  for (const card of [...supervision.moving, ...supervision.frozen, ...supervision.coming, ...supervision.landed.todayItems]) {
+    if (card.inspectKey) assert.ok(Object.hasOwn(floor.inspectors, card.inspectKey), `missing inspector for ${card.key}`);
+  }
+  assert.ok(supervision.moving.every(c => c.inspectKey), "every moving card is inspectable");
+  assert.ok(comingGroup.cards.every(c => c.inspectKey), "every grouped coming part is individually inspectable");
 });
