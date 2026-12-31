@@ -2,7 +2,7 @@ import './helpers/clean-env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -14,11 +14,15 @@ const modeOption = currentValue => ({ id: 'mode', category: 'mode', currentValue
 const config = current => ({ configOptions: [modeOption(current)] });
 
 function start(t, {
-  profile = 'Implement', via = 'session/new', expectedMode = 'workspace-write',
+  id = 'rn-contain01', profile = 'Implement', via = 'session/new', expectedMode = 'workspace-write',
   env = {}, opened = config(expectedMode), onOpen, onPin, onPrompt, timeoutMs = 1500,
 } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'codex-containment-'));
-  t.after(() => rmSync(cwd, { force: true, recursive: true }));
+  const homeDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'codex-containment-home-')));
+  t.after(() => {
+    rmSync(cwd, { force: true, recursive: true });
+    rmSync(homeDir, { force: true, recursive: true });
+  });
   const calls = [];
   const events = [];
   const child = new EventEmitter();
@@ -58,16 +62,16 @@ function start(t, {
     }
   });
   const adapter = createAcpAdapter({
-    provider: 'codex', resolved: { file: '/bin/fake', args: [] }, mcp: false, codexStartupTimeoutMs: timeoutMs,
+    provider: 'codex', resolved: { file: '/bin/fake', args: [] }, mcp: false, homeDir, codexStartupTimeoutMs: timeoutMs,
     spawnImpl: (_file, _args, opts) => { launchEnv = opts.env; return child; },
   });
   const handle = adapter.start({
-    cwd, env: { ...process.env, ...env }, meta: { role: 'worker', profile, permissionMode: 'allow' },
+    id, cwd, env: { ...process.env, ...env }, meta: { role: 'worker', profile, permissionMode: 'allow' },
     resume: via === 'session/new' ? undefined : sessionId, onExit, emit: (event, data) => events.push([event, data]),
   });
   t.after(() => child.stdin.destroy());
   handle.send('Work on the task');
-  return { calls, events, handle, exited, prompted, update, cwd, launchEnv };
+  return { calls, events, handle, exited, prompted, update, cwd, homeDir, id, launchEnv };
 }
 
 for (const via of ['session/new', 'session/resume', 'session/load']) {
@@ -107,7 +111,11 @@ for (const via of ['session/new', 'session/resume', 'session/load']) {
       assert.equal(cfg.sandbox_mode, expectedMode);
       assert.equal(cfg.approval_policy, 'on-request');
       assert.equal(cfg.approvals_reviewer, 'user');
-      assert.deepEqual(cfg.sandbox_workspace_write.writable_roots, []);
+      const expectedWritableRoots = profile === 'Implement' && process.platform !== 'win32'
+        ? [join(run.homeDir, '.vs-codex-tmp', run.id)]
+        : [];
+      assert.deepEqual(cfg.sandbox_workspace_write.writable_roots, expectedWritableRoots);
+      assert.equal(run.launchEnv.VS_TEST_TMPDIR, expectedWritableRoots[0]);
       assert.equal(cfg.sandbox_workspace_write.network_access, false);
       for (const key of ['permissions', 'default_permissions', 'profile', 'profiles', 'profiles.custom.sandbox_mode', 'sandbox_workspace_write.writable_roots']) {
         assert.equal(Object.hasOwn(cfg, key), false, key);

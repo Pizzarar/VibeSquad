@@ -2311,3 +2311,30 @@ test("Solid673 M1: shifted timeout fallback treats invalid timeout options as un
   }
   assert.equal(checkMktemp('timeout --verb "$DURATION" git -C "$REPO" clone https://example.com/r dest'), checkMktemp('git -C "$REPO" clone https://example.com/r dest'));
 });
+
+test("idea-4120b H1: ~/.vs-codex-tmp is not a worker-writable managed root; only strict subdirs inside a provisioned 0700 VS_TEST_TMPDIR leaf are allowed", () => {
+  if (process.platform === "win32") return;
+  const parent = join(home, ".vs-codex-tmp");
+  const leafA = join(parent, "rn-codex-a");
+  const leafB = join(parent, "rn-codex-b");
+  mkdirSync(parent, { mode: 0o700 });
+  mkdirSync(leafA, { mode: 0o700 });
+  mkdirSync(leafB, { mode: 0o700 });
+
+  // Without matching VS_TEST_TMPDIR, neither parent nor leaves nor subdirs are allowed.
+  assert.equal(isManagedDir(parent, { env }), false, "runner-owned parent must not be a managed root");
+  assert.equal(isManagedDir(leafA, { env }), false, "writer leaf must not be a managed root");
+  assert.equal(isManagedDir(join(leafA, "sub"), { env }), false, "subdir without matching VS_TEST_TMPDIR must be refused");
+
+  // With VS_TEST_TMPDIR pointing at leafA, only strict subdirs under leafA are allowed.
+  const writerEnv = { ...env, VS_TEST_TMPDIR: leafA };
+  assert.equal(isManagedDir(parent, { env: writerEnv }), false, "parent remains refused even with VS_TEST_TMPDIR");
+  assert.equal(isManagedDir(leafA, { env: writerEnv }), false, "leaf itself cannot be created/replaced");
+  assert.equal(isManagedDir(join(leafA, "sub"), { env: writerEnv }), true, "strict subdir inside own 0700 leaf is allowed");
+  assert.equal(isManagedDir(join(leafB, "sub"), { env: writerEnv }), false, "sibling writer leaf remains refused");
+
+  // Symlinked leaf is refused.
+  const symLeaf = join(parent, "rn-codex-sym");
+  symlinkSync(join(home, ".vibesquad"), symLeaf);
+  assert.equal(isManagedDir(join(symLeaf, "sub"), { env: { ...env, VS_TEST_TMPDIR: symLeaf } }), false, "symlinked leaf must be refused");
+});

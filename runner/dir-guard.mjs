@@ -14,7 +14,7 @@ import path from 'node:path';
 import { msysToWin, scratchRootsOf, sharedTempRootsOf, tokenize } from './git-guard.mjs';
 import { MOVE_DEST_FIELDS, MOVE_SOURCE_FIELDS, isWriteToolName, toolPaths } from './source-guard.mjs';
 import { resolveManagedCacheRoot } from '../server/build-caches.mjs';
-import { resolveManagedScratchRoot, resolveManagedWorktreeRoot, testTempRoot } from '../server/scratch-paths.mjs';
+import { codexWriterTempRoot, resolveManagedScratchRoot, resolveManagedWorktreeRoot, testTempRoot } from '../server/scratch-paths.mjs';
 
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash']);
 const WRAPPER_SPECS = {
@@ -1962,6 +1962,36 @@ export function dirGuardSharedTempRootsOf({ platform = process.platform, home } 
   return roots;
 }
 
+const SAFE_CODEX_WRITER_LEAF_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+
+/**
+ * True only for strict subdirectories inside a Codex writer's own already-provisioned runner-owned temp leaf
+ * (`$HOME/.vs-codex-tmp/<agentId>/...`). The parent (`$HOME/.vs-codex-tmp`) and leaf itself are NOT worker-writable
+ * managed roots (idea-4120b H1).
+ */
+function isOwnCodexWriterTempSubdir(at, home, env) {
+  const granted = typeof env?.VS_TEST_TMPDIR === 'string' ? env.VS_TEST_TMPDIR.trim() : '';
+  if (!granted || !path.isAbsolute(granted)) return false;
+  const parent = path.resolve(codexWriterTempRoot(home));
+  const grantedAbs = path.resolve(granted);
+  if (path.dirname(grantedAbs) !== parent) return false;
+  const leaf = path.basename(grantedAbs);
+  if (!SAFE_CODEX_WRITER_LEAF_RE.test(leaf) || leaf.includes('..')) return false;
+  try {
+    const parentSt = lstatSync(parent);
+    const leafSt = lstatSync(grantedAbs);
+    if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) return false;
+    if (leafSt.isSymbolicLink() || !leafSt.isDirectory()) return false;
+    if (process.platform !== 'win32' && ((parentSt.mode & 0o777) !== 0o700 || (leafSt.mode & 0o777) !== 0o700)) return false;
+  } catch {
+    return false;
+  }
+  const realParent = real(parent);
+  const realLeaf = real(grantedAbs);
+  if (path.dirname(realLeaf) !== realParent) return false;
+  return at !== realLeaf && within(at, realLeaf);
+}
+
 /** True when a new dir at `target` is in a place scratch or project work belongs. Every comparison is on resolved paths. */
 export function isManagedDir(target, { env = process.env, sharedTempRoots } = {}) {
   const at = real(target);
@@ -1969,6 +1999,7 @@ export function isManagedDir(target, { env = process.env, sharedTempRoots } = {}
   // R19 test temp: this also covers a $TMPDIR that resolves under it.
   const roots = [resolveManagedWorktreeRoot(env), resolveManagedScratchRoot(env), resolveManagedCacheRoot(env), testTempRoot(home)];
   if (roots.some((r) => within(at, real(r)))) return true;
+  if (isOwnCodexWriterTempSubdir(at, home, env)) return true;
   if (scratchRootsOf(env).map((r) => real(r)).filter((r) => path.dirname(r) !== r).some((r) => within(at, r) && (path.basename(r).startsWith('vs-') || path.relative(r, at).split(path.sep)[0].startsWith('vs-')))) return true;
   // Shared system temp roots (e.g. /tmp, /var/tmp, /dev/shm) must never grant a checkout exemption,
   // even when TMPDIR is overridden or a stray/real .git exists at or inside one.
