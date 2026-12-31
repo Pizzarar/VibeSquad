@@ -13,6 +13,7 @@ import {
   parseMergeSubjectUnit,
   parseWorktreeFromCwd,
   resetTimelineHistoryCache,
+  resolveLandingRefs,
   scanTimelineHistory,
 } from "../server/timeline-history.mjs";
 import { schedulerStatus } from "../server/studio-scheduler.mjs";
@@ -699,4 +700,183 @@ test("missing origin/master and master refs still load history and refresh until
   const after = getTimelineHistory(opts);
   assert.equal(after.generatedAt, landed.generatedAt, "missing-ref error after good merge scan keeps previous snapshot");
   assert.equal(after.units.find(u => u.unit === "unit-one").landedSha, sha);
+});
+
+function initGitEnv() {
+  return {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+}
+
+function makeCommitWithMerge(repoDir, { baseBranch = "main", unit = "feat-main", joinBranch = null, offsetBaseSec = 180, offsetFeatSec = 120, offsetMergeSec = 30 } = {}) {
+  const env = initGitEnv();
+  const git = (args, dateIso) => execFileSync("git", args, {
+    cwd: repoDir,
+    env: dateIso ? { ...env, GIT_AUTHOR_DATE: dateIso, GIT_COMMITTER_DATE: dateIso } : env,
+    encoding: "utf8",
+    stdio: "pipe",
+  }).trim();
+  const now = Date.now();
+  const isoAt = sec => new Date(now - sec * 1000).toISOString();
+  git(["init", "-b", baseBranch]);
+  writeFileSync(join(repoDir, "a.txt"), "base\n");
+  git(["add", "a.txt"]);
+  git(["commit", "-m", "base"], isoAt(offsetBaseSec));
+  if (joinBranch) {
+    git(["branch", joinBranch]);
+    git(["checkout", "-b", unit]);
+    writeFileSync(join(repoDir, "a.txt"), `${unit}\n`);
+    git(["add", "a.txt"]);
+    git(["commit", "-m", unit], isoAt(offsetFeatSec));
+    git(["checkout", joinBranch]);
+    git(["merge", "--no-ff", unit, "-m", "merge: join slice"], isoAt(offsetFeatSec - 20));
+    git(["checkout", baseBranch]);
+    const mergeDate = isoAt(offsetMergeSec);
+    git(["merge", "--no-ff", joinBranch, "-m", `Merge ${joinBranch}: landed join (@efi)`], mergeDate);
+    return { now, mergeSha: git(["rev-parse", "HEAD"]), mergeTs: Math.floor(Date.parse(mergeDate) / 1000) * 1000 };
+  }
+  git(["checkout", "-b", unit]);
+  writeFileSync(join(repoDir, "a.txt"), `${unit}\n`);
+  git(["add", "a.txt"]);
+  git(["commit", "-m", unit], isoAt(offsetFeatSec));
+  git(["checkout", baseBranch]);
+  const mergeDate = isoAt(offsetMergeSec);
+  git(["merge", "--no-ff", unit, "-m", `Merge ${unit}: landed (@efi)`], mergeDate);
+  return { now, mergeSha: git(["rev-parse", "HEAD"]), mergeTs: Math.floor(Date.parse(mergeDate) / 1000) * 1000 };
+}
+
+test("idea-4585: local main-only repo finds merge and join-branch landings via refs/heads/main", async t => {
+  const { root, agentsDir, repoDir, teamsConfig } = mkSandbox(t);
+  const { now, mergeTs } = makeCommitWithMerge(repoDir, { baseBranch: "main", unit: "efi-slice", joinBranch: "efi-join" });
+  const env = initGitEnv();
+  const git = args => execFileSync("git", args, { cwd: repoDir, env, encoding: "utf8", stdio: "pipe" }).trim();
+  const mainSha = git(["rev-parse", "main"]);
+  assert.deepEqual(
+    resolveLandingRefs(repoDir),
+    [{ ref: "main", fullRef: "refs/heads/main", branch: "main", sha: mainSha.toLowerCase() }],
+  );
+
+  // Also include a unit literally named "main" to confirm loadBranchStates skips the resolved landing branch.
+  writeAgent(agentsDir, "rn-efi", [
+    createdLine({ ts: now - 160_000, cwd: "/home/u/.vibesquad/worktrees/VibeSquad/efi-slice", profile: "Implement" }),
+  ], now - 5_000);
+  writeAgent(agentsDir, "rn-main-branch", [
+    createdLine({ ts: now - 160_000, cwd: "/home/u/.vibesquad/worktrees/VibeSquad/main", profile: "Implement" }),
+  ], now - 5_000);
+
+  const snap = await scanTimelineHistory({ homeDir: root, rootDir: root, teamsConfig, project: "vibesquad", nowFn: () => now });
+  const efi = snap.units.find(u => u.unit === "efi-slice");
+  assert.equal(efi.landedAt, mergeTs, "join-branch unit on main must resolve landing timestamp");
+  assert.equal(efi.landedSha, null, "join-branch arrival without own merge uses null sha");
+  const mainUnit = snap.units.find(u => u.unit === "main");
+  assert.equal(mainUnit.landedAt, null);
+});
+
+test("idea-4585: origin/HEAD takes precedence over fallback order, dangling origin/HEAD falls through, and origin/main beats origin/master when unset", async t => {
+  const { root, agentsDir, repoDir, teamsConfig } = mkSandbox(t);
+  const { now, mergeSha, mergeTs } = makeCommitWithMerge(repoDir, { baseBranch: "main", unit: "efi-origin" });
+  const env = initGitEnv();
+  const git = args => execFileSync("git", args, { cwd: repoDir, env, encoding: "utf8", stdio: "pipe" }).trim();
+  const mainSha = git(["rev-parse", "main"]).toLowerCase();
+  const baseSha = git(["rev-parse", "main^1"]).toLowerCase();
+
+  // Create origin/main at mergeSha, origin/master at baseSha (lacks merge).
+  git(["update-ref", "refs/remotes/origin/main", mergeSha]);
+  git(["update-ref", "refs/remotes/origin/master", baseSha]);
+  // Without origin/HEAD: origin/main precedes origin/master.
+  assert.deepEqual(resolveLandingRefs(repoDir).map(r => r.ref), ["origin/main", "origin/master", "main"]);
+
+  // Dangling origin/HEAD falls through to origin/main.
+  git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/gone"]);
+  assert.deepEqual(resolveLandingRefs(repoDir).map(r => r.ref), ["origin/main", "origin/master", "main"]);
+
+  // Explicit origin/HEAD -> origin/master puts origin/master first (VibeSquad unchanged).
+  git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"]);
+  assert.deepEqual(resolveLandingRefs(repoDir).map(r => r.ref), ["origin/master", "origin/main", "main"]);
+
+  // Explicit origin/HEAD -> origin/trunk (custom branch) puts origin/trunk first.
+  git(["update-ref", "refs/remotes/origin/trunk", mainSha]);
+  git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+  assert.deepEqual(resolveLandingRefs(repoDir).map(r => r.ref), ["origin/trunk", "origin/main", "origin/master", "main"]);
+
+  // Point origin/HEAD -> origin/main and move local main back to baseSha to prove scan reads origin/main, not local main.
+  git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+  git(["update-ref", "refs/heads/main", baseSha]);
+  writeAgent(agentsDir, "rn-efi-o", [
+    createdLine({ ts: now - 160_000, cwd: "/home/u/.vibesquad/worktrees/VibeSquad/efi-origin", profile: "Implement" }),
+  ], now - 5_000);
+  const snap = await scanTimelineHistory({ homeDir: root, rootDir: root, teamsConfig, project: "vibesquad", nowFn: () => now });
+  assert.equal(snap.units.find(u => u.unit === "efi-origin").landedSha, mergeSha);
+  assert.equal(snap.units.find(u => u.unit === "efi-origin").landedAt, mergeTs);
+});
+
+test("idea-4585: repo with neither main nor master nor origin/HEAD returns no crash and no landed cards", async t => {
+  const { root, agentsDir, repoDir, teamsConfig } = mkSandbox(t);
+  const { now } = makeCommitWithMerge(repoDir, { baseBranch: "dev", unit: "dev-unit" });
+  assert.deepEqual(resolveLandingRefs(repoDir), []);
+
+  writeAgent(agentsDir, "rn-dev", [
+    createdLine({ ts: now - 160_000, cwd: "/home/u/.vibesquad/worktrees/VibeSquad/dev-unit", profile: "Implement" }),
+  ], now - 5_000);
+
+  // Direct scan returns null (same missing-ref contract).
+  assert.equal(
+    await scanTimelineHistory({ homeDir: root, rootDir: root, teamsConfig, project: "vibesquad", nowFn: () => now }),
+    null,
+  );
+  // Cached status path returns snapshot with no landed cards and does not crash.
+  const opts = { homeDir: root, rootDir: root, teamsConfig, project: "vibesquad", nowFn: () => now };
+  assert.equal(getTimelineHistory(opts), null);
+  const snap = await waitFor(() => getTimelineHistory(opts));
+  assert.ok(snap);
+  assert.equal(snap.units.length, 1);
+  assert.equal(snap.units[0].landedAt, null);
+  assert.equal(snap.units[0].landedSha, null);
+});
+
+test("idea-4585: landing cache invalidates when resolved default ref changes from local main to origin/main", async t => {
+  const { root, agentsDir, repoDir, teamsConfig } = mkSandbox(t);
+  const { now } = makeCommitWithMerge(repoDir, { baseBranch: "main", unit: "first-unit" });
+  const env = initGitEnv();
+  const git = (args, dateIso) => execFileSync("git", args, {
+    cwd: repoDir,
+    env: dateIso ? { ...env, GIT_AUTHOR_DATE: dateIso, GIT_COMMITTER_DATE: dateIso } : env,
+    encoding: "utf8",
+    stdio: "pipe",
+  }).trim();
+  const cache = { filesByDir: new Map(), dirs: new Map(), projects: new Map(), landings: new Map() };
+
+  writeAgent(agentsDir, "rn-1", [
+    createdLine({ ts: now - 160_000, cwd: "/home/u/.vibesquad/worktrees/VibeSquad/first-unit", profile: "Implement" }),
+  ], now - 5_000);
+  await scanTimelineHistory({ homeDir: root, rootDir: root, teamsConfig, project: "vibesquad", cache, nowFn: () => now });
+  const key = `vibesquad\0${repoDir}`;
+  assert.equal(cache.landings.get(key)?.masterRef, "refs/heads/main");
+
+  // Add origin/main with a second commit merged via join branch; local main stays behind.
+  const oldMain = git(["rev-parse", "main"]);
+  git(["branch", "j2"]);
+  git(["checkout", "-b", "second-unit"]);
+  writeFileSync(join(repoDir, "b.txt"), "second\n");
+  git(["add", "b.txt"]);
+  git(["commit", "-m", "second"], new Date(now - 20_000).toISOString());
+  git(["checkout", "j2"]);
+  git(["merge", "--no-ff", "second-unit", "-m", "merge: join 2"], new Date(now - 15_000).toISOString());
+  const joinMergeDate = new Date(now - 10_000).toISOString();
+  git(["checkout", "--detach", oldMain]);
+  git(["merge", "--no-ff", "j2", "-m", "Merge j2: landed (@efi)"], joinMergeDate);
+  const newOriginSha = git(["rev-parse", "HEAD"]);
+  git(["checkout", "main"]);
+  git(["update-ref", "refs/remotes/origin/main", newOriginSha]);
+
+  writeAgent(agentsDir, "rn-2", [
+    createdLine({ ts: now - 50_000, cwd: "/home/u/.vibesquad/worktrees/VibeSquad/second-unit", profile: "Implement" }),
+  ], now - 1_000);
+  const snap2 = await scanTimelineHistory({ homeDir: root, rootDir: root, teamsConfig, project: "vibesquad", cache, nowFn: () => now });
+  assert.equal(cache.landings.get(key)?.masterRef, "refs/remotes/origin/main");
+  assert.equal(snap2.units.find(u => u.unit === "second-unit").landedAt, Math.floor(Date.parse(joinMergeDate) / 1000) * 1000);
 });
