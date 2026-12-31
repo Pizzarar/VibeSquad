@@ -1900,3 +1900,224 @@ test("M2 (rn-90ddb1f37d00): concurrent reads isolate identity-only replacements 
   assert.equal(s1b.items[0].phase, "running");
   assert.equal(maxObservedActive, 2);
 });
+
+test("M2 (rn-38ea618a29eb): simulated Windows nonzero ino retains birthtime on reused inode for cached probe and preserves missing-field fallbacks", async () => {
+  const dir = "C:\\Users\\owner\\.cache\\vibesquad-test-lock-m2-ino-birth-cache";
+  const lockPath = `${dir}\\vibesquad-npm-test.lock`;
+  const pid = 68001;
+  const progPath = `${dir}\\vibesquad-npm-test-progress-${pid}.jsonl`;
+  const { fakeFs, setFile } = createSimulatedWin32Fs(dir);
+
+  const tA = 1_767_600_000_000;
+  let clock = tA + 2_000;
+  const lockBody = JSON.stringify({ pid, startedAt: tA, agentId: "agent-ntfs", full: true }) + "\n";
+
+  setFile(
+    progPath,
+    JSON.stringify({ t: tA + 500, file: "C:\\repo\\test\\ntfs-cache.test.mjs" }) + "\n",
+    { dev: 42, ino: 987654322, birthtimeMs: tA, mtimeMs: tA + 500 },
+  );
+
+  // 1. Cached outcome: nonzero ino reused with identical PID, startedAt, effective metadata, size, dev, ino, mtimeMs,
+  //    but changed birthtimeMs -> MUST NOT reuse cached probe from pre-replacement lock.
+  let probeCalls = 0;
+  const reader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      probeCalls++;
+      if (probeCalls === 1) {
+        return { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 };
+      }
+      return { name: "node.exe", createdMs: tA - 500 };
+    },
+  });
+
+  setFile(lockPath, lockBody, { dev: 42, ino: 987654321, birthtimeMs: tA, mtimeMs: tA });
+  const first = await reader.readAsync();
+  assert.equal(probeCalls, 1);
+  assert.equal(first.available, true);
+  assert.equal(first.items[0].phase, "stale");
+  assert.equal(first.items[0].reason, "pid-reused");
+
+  // Equivalent lock (exact same dev, ino, birthtimeMs) hits cache without re-probing.
+  clock += 500;
+  const cachedSame = await reader.readAsync();
+  assert.equal(probeCalls, 1, "identical (dev, ino, birthtimeMs) must hit cached probe");
+  assert.equal(cachedSame.items[0].phase, "stale");
+  assert.equal(cachedSame.items[0].reason, "pid-reused");
+
+  // Reused inode (same dev=42, ino=987654321, same PID/startedAt/metadata/size/mtimeMs) with changed creation time.
+  setFile(lockPath, lockBody, { dev: 42, ino: 987654321, birthtimeMs: tA + 250, mtimeMs: tA });
+  const afterInodeReuse = await reader.readAsync();
+  assert.equal(probeCalls, 2, "reused nonzero inode with changed birthtimeMs must not reuse cached probe");
+  assert.equal(afterInodeReuse.available, true);
+  assert.equal(afterInodeReuse.items[0].agentId, "agent-ntfs");
+  assert.equal(afterInodeReuse.items[0].phase, "running");
+  assert.equal(afterInodeReuse.items[0].filesSeen, 1);
+
+  // 2. Fallback when birthtimeMs is missing (0) with valid nonzero ino -> uses (dev, ino) without collapsing distinct inodes.
+  let noBirthProbes = 0;
+  const noBirthReader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      noBirthProbes++;
+      return noBirthProbes === 1
+        ? { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 }
+        : { name: "node.exe", createdMs: tA - 500 };
+    },
+  });
+  setFile(lockPath, lockBody, { dev: 42, ino: 1001, birthtimeMs: 0, mtimeMs: tA });
+  const nb1 = await noBirthReader.readAsync();
+  assert.equal(noBirthProbes, 1);
+  assert.equal(nb1.items[0].phase, "stale");
+  const nb1Cached = await noBirthReader.readAsync();
+  assert.equal(noBirthProbes, 1, "missing birthtimeMs still caches identical (dev, ino)");
+  assert.equal(nb1Cached.items[0].phase, "stale");
+
+  setFile(lockPath, lockBody, { dev: 42, ino: 1002, birthtimeMs: 0, mtimeMs: tA });
+  const nb2 = await noBirthReader.readAsync();
+  assert.equal(noBirthProbes, 2, "missing birthtimeMs still isolates distinct ino");
+  assert.equal(nb2.items[0].phase, "running");
+
+  // 3. Fallback when both ino (0) and birthtimeMs (0) are missing -> falls back to mtimeMs.
+  let mtimeOnlyProbes = 0;
+  const mtimeOnlyReader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    inspectAsync: async () => {
+      mtimeOnlyProbes++;
+      return mtimeOnlyProbes === 1
+        ? { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 }
+        : { name: "node.exe", createdMs: tA - 500 };
+    },
+  });
+  setFile(lockPath, lockBody, { dev: 0, ino: 0, birthtimeMs: 0, mtimeMs: tA });
+  const mt1 = await mtimeOnlyReader.readAsync();
+  assert.equal(mtimeOnlyProbes, 1);
+  assert.equal(mt1.items[0].phase, "stale");
+  const mt1Cached = await mtimeOnlyReader.readAsync();
+  assert.equal(mtimeOnlyProbes, 1, "missing ino and birthtimeMs caches identical mtimeMs");
+  assert.equal(mt1Cached.items[0].phase, "stale");
+
+  setFile(lockPath, lockBody, { dev: 0, ino: 0, birthtimeMs: 0, mtimeMs: tA + 300 });
+  const mt2 = await mtimeOnlyReader.readAsync();
+  assert.equal(mtimeOnlyProbes, 2, "missing ino and birthtimeMs isolates changed mtimeMs");
+  assert.equal(mt2.items[0].phase, "running");
+});
+
+test("M2 (rn-38ea618a29eb): simulated Windows nonzero ino reused with changed creation time isolates awaiting in-flight probes while keeping dedupe and cap intact", async () => {
+  const dir = "C:\\Users\\owner\\.cache\\vibesquad-test-lock-m2-ino-birth-inflight";
+  const lockPath = `${dir}\\vibesquad-npm-test.lock`;
+  const pid = 68002;
+  const progPath = `${dir}\\vibesquad-npm-test-progress-${pid}.jsonl`;
+  const { fakeFs, setFile } = createSimulatedWin32Fs(dir);
+
+  const tA = 1_767_700_000_000;
+  const clock = tA + 2_000;
+  const lockBody = JSON.stringify({ pid, startedAt: tA, agentId: "agent-ntfs-conc", full: true }) + "\n";
+
+  const statBirth1 = { dev: 77, ino: 555666777, birthtimeMs: tA, mtimeMs: tA };
+  const statBirth2 = { dev: 77, ino: 555666777, birthtimeMs: tA + 250, mtimeMs: tA };
+  const statBirth3 = { dev: 77, ino: 555666777, birthtimeMs: tA + 500, mtimeMs: tA };
+
+  setFile(
+    progPath,
+    JSON.stringify({ t: tA + 500, file: "C:\\repo\\test\\ntfs-inflight.test.mjs" }) + "\n",
+    { dev: 77, ino: 555666778, birthtimeMs: tA, mtimeMs: tA + 500 },
+  );
+
+  const gates = [];
+  let probeCalls = 0;
+  let active = 0;
+  let maxObservedActive = 0;
+
+  const reader = createSuiteProgressReader({
+    dir,
+    platform: "win32",
+    legacyDir: null,
+    now: () => clock,
+    alive: (p) => p === pid,
+    fs: fakeFs,
+    maxInFlightProbes: 2,
+    inspectAsync: async () => {
+      const idx = ++probeCalls;
+      active++;
+      maxObservedActive = Math.max(maxObservedActive, active);
+      try {
+        let release;
+        const gate = new Promise((resolve) => {
+          release = resolve;
+        });
+        gates[idx] = { release };
+        await gate;
+        // Probe 1 (birthtime tA) returns pid-reused (stale); Probe 2 (reused ino, birthtime tA+250) returns live.
+        if (idx === 1) {
+          return { name: "node.exe", createdMs: tA + PROGRESS_START_SKEW_MS + 10_000 };
+        }
+        return { name: "node.exe", createdMs: tA - 500 };
+      } finally {
+        active--;
+      }
+    },
+  });
+
+  // Two concurrent reads for identical nonzero-ino lock deduplicate onto 1 awaiting in-flight probe.
+  setFile(lockPath, lockBody, statBirth1);
+  const r1a = reader.readAsync();
+  const r1b = reader.readAsync();
+  assert.equal(probeCalls, 1, "equivalent concurrent reads must deduplicate onto 1 in-flight probe");
+
+  // Reused nonzero inode with ONLY birthtimeMs changed while Probe 1 is still awaiting:
+  // two concurrent reads must NOT join Probe 1, must start Probe 2, and must deduplicate onto Probe 2.
+  setFile(lockPath, lockBody, statBirth2);
+  const r2a = reader.readAsync();
+  const r2b = reader.readAsync();
+  assert.equal(probeCalls, 2, "reused nonzero inode with changed creation time must not join awaiting in-flight probe");
+  assert.equal(maxObservedActive, 2);
+
+  // Third reused-inode creation time while both probe slots (maxInFlightProbes = 2) are occupied:
+  // cap holds and degrades safely to acquired without spawning a 3rd probe.
+  setFile(lockPath, lockBody, statBirth3);
+  const r3Cap = await reader.readAsync();
+  assert.equal(probeCalls, 2, "maxInFlightProbes cap must remain enforced across reused-inode replacements");
+  assert.equal(r3Cap.available, true);
+  assert.equal(r3Cap.items[0].agentId, "agent-ntfs-conc");
+  assert.equal(r3Cap.items[0].phase, "acquired");
+  assert.equal(r3Cap.items[0].lastEventAt, null);
+  assert.equal(r3Cap.items[0].filesSeen, null);
+
+  // Restore statBirth2 on disk and release Probe 2 (live).
+  setFile(lockPath, lockBody, statBirth2);
+  gates[2].release();
+  const [s2a, s2b] = await Promise.all([r2a, r2b]);
+  assert.equal(s2a.items[0].agentId, "agent-ntfs-conc");
+  assert.equal(s2a.items[0].phase, "running");
+  assert.equal(s2a.items[0].filesSeen, 1);
+  assert.equal(s2b.items[0].phase, "running");
+  assert.equal(s2b.items[0].filesSeen, 1);
+
+  // Release Probe 1 (stale): r1a and r1b detect via sameLockIdentity that birthtimeMs changed on the reused inode,
+  // retry, hit statBirth2's cached live probe (no 3rd probe!), and never bind Probe 1's stale outcome to statBirth2.
+  gates[1].release();
+  const [s1a, s1b] = await Promise.all([r1a, r1b]);
+  assert.equal(probeCalls, 2, "retried reads must reuse statBirth2 cached probe without spawning a 3rd probe");
+  assert.equal(s1a.items[0].phase, "running");
+  assert.equal(s1a.items[0].filesSeen, 1);
+  assert.equal(s1b.items[0].phase, "running");
+  assert.equal(s1b.items[0].filesSeen, 1);
+  assert.equal(maxObservedActive, 2);
+});
