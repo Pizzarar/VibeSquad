@@ -2,7 +2,7 @@
 // from agent JSONL logs, the merges of the last 14 days and the branches master already contains. Never writes, never blocks status polls,
 // and never exposes prompts, message text, paths, or unrelated labels.
 import { execFile } from "node:child_process";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, existsSync, readFileSync } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -10,6 +10,7 @@ import { resolveProjectPath } from "./brief-path.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { resolveTeam } from "./registry-resolve.mjs";
 import { isWriterRole } from "./role-route.mjs";
+import { gitCommonDirOf, readRefSha } from "./stale-runtime.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -279,27 +280,83 @@ function isMissingRefError(err) {
   return /(?:unknown revision|ambiguous argument|bad revision)/i.test(msg);
 }
 
+const DEFAULT_FALLBACK_CANDIDATES = [
+  { ref: "origin/master", fullRef: "refs/remotes/origin/master", branch: "master" },
+  { ref: "master", fullRef: "refs/heads/master", branch: "master" },
+];
+
+function parseOriginHeadSymref(raw) {
+  if (typeof raw !== "string") return null;
+  const m = /^ref:\s*refs\/remotes\/origin\/([A-Za-z0-9._/-]+)$/.exec(raw.trim());
+  if (!m) return null;
+  const branch = m[1];
+  if (branch.startsWith("-") || branch.endsWith("/") || branch.endsWith(".") || branch.endsWith(".lock") || branch.includes("..")) return null;
+  if (branch.split("/").some(p => p === "" || p === "." || p === "..")) return null;
+  return branch;
+}
+
+function readOriginHeadBranch(repoDir) {
+  const commonDir = gitCommonDirOf(repoDir);
+  if (!commonDir) return null;
+  try {
+    return parseOriginHeadSymref(readFileSync(join(commonDir, "refs/remotes/origin/HEAD"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve a repo's candidate landing refs spawn-free from .git:
+ * 1. origin/HEAD symbolic ref target (remote tracking ref)
+ * 2. origin/main, origin/master
+ * 3. local origin/HEAD target (if remote tracking ref is absent), main, master
+ * Returns `{ ref, fullRef, branch, sha }[]` for refs that exist locally.
+ */
+export function resolveLandingRefs(repoDir) {
+  if (typeof repoDir !== "string" || !repoDir) return [];
+  const originHead = readOriginHeadBranch(repoDir);
+  const candidates = [];
+  const seen = new Set();
+  const push = (ref, fullRef, branch) => {
+    if (seen.has(fullRef)) return;
+    seen.add(fullRef);
+    const sha = readRefSha(repoDir, fullRef);
+    if (sha) candidates.push({ ref, fullRef, branch, sha });
+  };
+  if (originHead) push(`origin/${originHead}`, `refs/remotes/origin/${originHead}`, originHead);
+  push("origin/main", "refs/remotes/origin/main", "main");
+  push("origin/master", "refs/remotes/origin/master", "master");
+  if (originHead) push(originHead, `refs/heads/${originHead}`, originHead);
+  push("main", "refs/heads/main", "main");
+  push("master", "refs/heads/master", "master");
+  return candidates;
+}
+
 async function loadMergesByUnit(repoDir, gitLogFn, sinceMs, allowEmptyOnMissingRefs = false) {
   const run = gitLogFn ?? defaultGitLogMerges;
+  const resolved = resolveLandingRefs(repoDir);
+  const candidates = resolved.length
+    ? resolved
+    : (!existsSync(join(repoDir, ".git")) && gitLogFn ? DEFAULT_FALLBACK_CANDIDATES : []);
   let stdout = "";
-  let loadedRef = null;
+  let loaded = null;
   let allMissingRef = true;
-  for (const ref of ["origin/master", "master"]) {
+  for (const candidate of candidates) {
     try {
-      stdout = await run(repoDir, ref, sinceMs);
-      loadedRef = ref;
+      stdout = await run(repoDir, candidate.ref, sinceMs);
+      loaded = candidate;
       break;
     } catch (err) {
       if (!isMissingRefError(err)) allMissingRef = false;
       // Try fallback ref.
     }
   }
-  if (!loadedRef) {
-    if (allowEmptyOnMissingRefs && allMissingRef) return { byUnit: new Map(), mergesLoaded: false, ref: null };
+  if (!loaded) {
+    if (allowEmptyOnMissingRefs && allMissingRef) return { byUnit: new Map(), mergesLoaded: false, ref: null, fullRef: null, branch: null };
     return null;
   }
   const byUnit = new Map();
-  if (typeof stdout !== "string" || !stdout) return { byUnit, mergesLoaded: true, ref: loadedRef };
+  if (typeof stdout !== "string" || !stdout) return { byUnit, mergesLoaded: true, ref: loaded.ref, fullRef: loaded.fullRef, branch: loaded.branch };
   for (const rawLine of stdout.split("\n")) {
     if (!rawLine) continue;
     const parts = rawLine.split("\0");
@@ -315,7 +372,7 @@ async function loadMergesByUnit(repoDir, gitLogFn, sinceMs, allowEmptyOnMissingR
     if (!list) { list = []; byUnit.set(unit, list); }
     list.push({ sha, ts });
   }
-  return { byUnit, mergesLoaded: true, ref: loadedRef };
+  return { byUnit, mergesLoaded: true, ref: loaded.ref, fullRef: loaded.fullRef, branch: loaded.branch };
 }
 
 async function defaultGit(repoDir, args) {
@@ -375,16 +432,22 @@ async function readOwnCommits(git, repoDir, units) {
  * empty: units with no branch, or no commits on it but merges, so they have nothing to land.
  * Quiet scans cost one ref listing: the walk of master reruns when master moves, a reflog read when a branch moves.
  */
-async function loadBranchStates({ repoDir, projectKey }, ref, units, sinceMs, windowMs, cache, git = defaultGit) {
+async function loadBranchStates({ repoDir, projectKey }, target, units, sinceMs, windowMs, cache, git = defaultGit) {
   cache.landings ??= new Map();
   const key = `${projectKey}\0${repoDir}`;
+  const masterRef = target.fullRef;
+  const masterBranch = target.branch;
   let entry = cache.landings.get(key);
   if (!entry) {
-    entry = { masterSha: null, arrivals: new Map(), own: new Map(), read: { landed: new Map(), built: new Map(), empty: new Set() } };
+    entry = { masterRef, masterSha: null, arrivals: new Map(), own: new Map(), read: { landed: new Map(), built: new Map(), empty: new Set() } };
     cache.landings.set(key, entry);
+  } else if (entry.masterRef !== masterRef) {
+    entry.masterRef = masterRef;
+    entry.masterSha = null;
+    entry.arrivals = new Map();
+    entry.read = { landed: new Map(), built: new Map(), empty: new Set() };
   }
   try {
-    const masterRef = ref === "master" ? "refs/heads/master" : `refs/remotes/${ref}`;
     const refs = new Map((await git(repoDir, ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads", masterRef]))
       .split("\n").filter(Boolean).map(l => l.split("\0")));
     const masterSha = refs.get(masterRef);
@@ -395,7 +458,7 @@ async function loadBranchStates({ repoDir, projectKey }, ref, units, sinceMs, wi
       entry.masterSha = masterSha;
     }
     const tipOf = u => refs.get(`refs/heads/${u}`);
-    const branches = units.filter(u => u !== "master" && tipOf(u));
+    const branches = units.filter(u => u !== masterBranch && tipOf(u));
     const unread = branches.filter(u => entry.own.get(u)?.tip !== tipOf(u));
     if (unread.length) {
       for (const [u, commits] of await readOwnCommits(git, repoDir, unread)) entry.own.set(u, { tip: tipOf(u), commits });
@@ -850,7 +913,7 @@ async function scanTimelineHistoryInternal(opts = {}) {
   let branches = null;
   if (mergesResult.ref) {
     const wanted = [...new Set(records.filter(r => inScope(r, scope)).map(r => r.unit))];
-    branches = await loadBranchStates(scope, mergesResult.ref, wanted, now - maxAgeMs, maxAgeMs, cache, opts.gitFn);
+    branches = await loadBranchStates(scope, mergesResult, wanted, now - maxAgeMs, maxAgeMs, cache, opts.gitFn);
     addBranchLandings(mergesResult.byUnit, branches.landed, now - maxAgeMs);
   }
   const units = aggregateUnits(records, scope, mergesResult.byUnit, branches);

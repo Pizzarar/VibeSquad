@@ -650,3 +650,68 @@ test("L2: when no main checkout resolves, schedulerStatus does not pick a sweepa
     f.cleanup();
   }
 });
+
+test("idea-4585: scanTimelineCodeTruth resolves origin/main and invalidates caches when origin/main moves", async () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-code-truth-main-"));
+  const repo = join(root, "EFI");
+  try {
+    mkdirSync(repo, { recursive: true });
+    gitSync(repo, "init", "-b", "main");
+    writeFileSync(join(repo, "a.txt"), "base\n");
+    gitSync(repo, "add", ".");
+    gitSync(repo, "commit", "-m", "base");
+    const baseSha = gitSync(repo, "rev-parse", "HEAD");
+
+    gitSync(repo, "checkout", "-b", "br-efi-1");
+    writeFileSync(join(repo, "f1.txt"), "f1\n");
+    gitSync(repo, "add", ".");
+    gitSync(repo, "commit", "-m", "f1");
+    gitSync(repo, "checkout", "main");
+    gitSync(repo, "merge", "--no-ff", "br-efi-1", "-m", "Merge br-efi-1: first EFI feature");
+    const f1Merge = gitSync(repo, "rev-parse", "HEAD");
+    gitSync(repo, "branch", "-D", "br-efi-1");
+
+    // Put origin/main at f1Merge and rewind local main to baseSha so only origin/main has the merge.
+    gitSync(repo, "update-ref", "refs/remotes/origin/main", f1Merge);
+    gitSync(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    gitSync(repo, "update-ref", "refs/heads/main", baseSha);
+
+    const cache = createCodeTruthCache();
+    const s1 = await scanTimelineCodeTruth({
+      repoDir: repo,
+      projectKey: "efi",
+      runningStamp: null,
+      cache,
+      units: [{ id: "u1", lane: "core", status: "done", branch: "br-efi-1" }],
+    });
+    assert.equal(s1.runningVersionState, "not-applicable");
+    assert.equal(s1.units[codeTruthUnitKey("core", "u1")].codeState, "found");
+    assert.equal(cache.merges.get(resolve(repo)).masterSha, f1Merge.toLowerCase());
+    assert.equal(cache.merges.get(resolve(repo)).byUnit.has("br-efi-1"), true);
+
+    // Advance origin/main with a second merge; cache must invalidate via landingRefSha.
+    gitSync(repo, "checkout", "-b", "br-efi-2", f1Merge);
+    writeFileSync(join(repo, "f2.txt"), "f2\n");
+    gitSync(repo, "add", ".");
+    gitSync(repo, "commit", "-m", "f2");
+    gitSync(repo, "checkout", "--detach", f1Merge);
+    gitSync(repo, "merge", "--no-ff", "br-efi-2", "-m", "Merge br-efi-2: second EFI feature");
+    const f2Merge = gitSync(repo, "rev-parse", "HEAD");
+    gitSync(repo, "branch", "-D", "br-efi-2");
+    gitSync(repo, "update-ref", "refs/remotes/origin/main", f2Merge);
+
+    const s2 = await scanTimelineCodeTruth({
+      repoDir: repo,
+      projectKey: "efi",
+      runningStamp: null,
+      cache,
+      units: [{ id: "u2", lane: "core", status: "done", branch: "br-efi-2" }],
+    });
+    assert.equal(s2.runningVersionState, "not-applicable");
+    assert.equal(s2.units[codeTruthUnitKey("core", "u2")].codeState, "found");
+    assert.equal(cache.merges.get(resolve(repo)).masterSha, f2Merge.toLowerCase());
+    assert.equal(cache.merges.get(resolve(repo)).byUnit.has("br-efi-2"), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
