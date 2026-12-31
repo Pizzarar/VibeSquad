@@ -1026,6 +1026,7 @@ export function PhoneTimeline({
           onOpenAgent={onOpenAgent}
           onOpenDecide={openDecide}
           onAskOverlord={onAskOverlord ? () => onAskOverlord() : undefined}
+          suiteEnabled={role === "owner"}
         />
       </section>
     );
@@ -1443,6 +1444,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         onOpenAgent={id => openAgent(id)}
         onOpenDecide={openDecide}
         onAskOverlord={overlord ? askOverlordDirect : undefined}
+        suiteEnabled={role === "owner"}
       />
       {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
     </section>;

@@ -965,6 +965,16 @@ html[data-skin="final-mock"][data-plain="1"] .fd-plan-node {
 }
 
 @media (max-width: 480px) {
+  html[data-skin="final-mock"] .fd-win {
+    overflow-x: hidden;
+    min-width: 0;
+  }
+
+  html[data-skin="final-mock"] .fd-body {
+    padding: 14px 12px 24px;
+    overflow-x: hidden;
+  }
+
   html[data-skin="final-mock"] .fd-title {
     font-size: 24px;
   }

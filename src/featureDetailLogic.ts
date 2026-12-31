@@ -1026,12 +1026,15 @@ export function buildFeatureDetailModel(input: {
   const proposalId = proposalIds.length === 1 ? proposalIds[0] : null;
   const proposalPromises = (status?.promises ?? []).filter(p => same(p.project, projectId) && proposalIdOf(p.proposalId) === proposalId);
 
+  const effectiveTimingData = projected.clearedQuietFrozen && effectiveTiming
+    ? { ...timingData, rows: { ...timingData.rows, [resolvedKey]: effectiveTiming } }
+    : timingData;
   const planPicture = buildPlanPicture({
     resolvedKey,
     proposalId,
     projectId,
     status,
-    timingData,
+    timingData: effectiveTimingData,
     view,
   });
 

@@ -522,6 +522,58 @@ test("quiet-only projection clears only matched agent's quiet stall while keepin
   });
   assert.equal(feedDown.stageTone, "bad");
   assert.equal(feedDown.holdUp?.kind, "stopped");
+
+  // M2: planPicture diagram/list/count updates the affected exact work item while preserving genuine sibling error/held state.
+  const planErrAgent = makeAgent({
+    id: "rn-err",
+    status: "error",
+    lastError: "Assertion failed on build",
+    attention: { tone: "error", reason: "Assertion failed on build" },
+    updatedAt: new Date(NOW - 12 * 60_000).toISOString(),
+    labels: { team: "vibesquad", lane: "desk", role: "worker", job: "suite-error", feature: "Suite progress", unit: "unit-err", "vs.work-id": "work-err" },
+  });
+  const planView = {
+    team: { id: "vibesquad", name: "VibeSquad", lanes: [{ id: "desk", name: "Desk Redesign" }] },
+    members: [
+      { kind: "worker", laneId: "desk", agent: { ...quietAgent, labels: { ...quietAgent.labels, unit: "unit-suite" } } },
+      { kind: "worker", laneId: "desk", agent: planErrAgent },
+    ],
+    lanes: [{
+      lane: { id: "desk", name: "Desk Redesign" },
+      members: [
+        { kind: "worker", laneId: "desk", agent: { ...quietAgent, labels: { ...quietAgent.labels, unit: "unit-suite" } } },
+        { kind: "worker", laneId: "desk", agent: planErrAgent },
+      ],
+    }],
+  };
+  const planStatus = {
+    projects: { vibesquad: { waveNumber: 1 } },
+    work: [
+      makeWork({ workId: "work-suite", nextAction: "Verify suite queue recovery" }),
+      makeWork({ workId: "work-err", state: "blocked", reason: "Assertion failed on build", nextAction: "Hard error sibling", dispatch: { attempts: [{ agentId: "rn-err", ts: new Date(NOW - 1_800_000).toISOString() }] } }),
+      makeWork({ workId: "work-held", state: "held", nextAction: "Held sibling", heldAt: new Date(NOW - 600_000).toISOString() }),
+    ],
+    laneNext: {},
+    promises: [],
+  };
+  const planWithSuite = buildFeatureDetailModel({
+    featureKey: "work:work-suite",
+    projectId: "vibesquad",
+    status: planStatus,
+    pending: [],
+    view: planView,
+    now: NOW,
+    live: true,
+    suiteProgressItems: [freshRunning],
+    suiteProgressLive: true,
+  });
+  const affectedPiece = planWithSuite.planPicture.pieces.find(p => p.title.includes("Verify suite queue recovery"));
+  const errPiece = planWithSuite.planPicture.pieces.find(p => p.title.includes("Hard error sibling"));
+  assert.equal(affectedPiece?.state, "building", "affected exact-work piece should project to building in planPicture");
+  assert.equal(affectedPiece?.stateLabel, "Building");
+  assert.equal(errPiece?.state, "stuck", "genuine errored sibling must remain stuck in planPicture");
+  assert.equal(planWithSuite.planPicture.legend.find(l => l.state === "building")?.count, 1);
+  assert.equal(planWithSuite.planPicture.legend.find(l => l.state === "stuck")?.count, 1);
 });
 
 test("refreshSuiteProgress rejects out-of-order snapshots and preserves error state", async () => {
@@ -771,15 +823,38 @@ for (const width of [1440, 390, 320]) {
       assert.equal(await cardSuite.locator(".sp-headline").innerText(), trafficHeadline);
       assert.doesNotMatch(await page.getByTestId("fg-selected").innerText(), /Stopped\. No reason recorded|Ask what happened/i);
 
+      // M1: pressed piece button AND bar segment must also project to Building (never Frozen).
+      assert.equal(await pieceA.getAttribute("data-state"), "building", "pressed piece A button must reflect building");
+      assert.equal(await pieceA.locator(".fg-piece-state").innerText(), "Building", "pressed piece A state label must read Building");
+      const segA = featureRow.locator('.fg-bar .fg-seg[title^="Suite progress piece A:"]');
+      assert.equal(await segA.getAttribute("data-state"), "building", "bar segment for piece A must reflect building");
+      assert.equal(await segA.getAttribute("title"), "Suite progress piece A: Building", "bar segment tooltip for piece A must read Building");
+      assert.equal(await featureRow.locator(".fg-frozen-badge").count(), 0, "no false frozen badge on row for quiet-only piece A");
+
+      // L1: when both suite readout and last-agent activity age show in Gantt footer, clarify the agent source.
+      const dlText = await page.locator('[data-testid="fg-selected"] .fg-dl').innerText().catch(() => "");
+      if (/Last .*activity/i.test(dlText)) {
+        assert.match(dlText, /Last agent activity/i, "agent activity age must say 'Last agent activity' alongside suite readout");
+      }
+
+      // Negative case: unrelated real hard error row stays frozen/error.
+      const errRow = page.locator(".fg-row").filter({ hasText: "Hard error" }).first();
+      if (await errRow.isVisible()) {
+        assert.equal(await errRow.getAttribute("data-cat"), "frozen", "real hard error row must stay frozen");
+      }
+
       // Switch to sister Piece B -> readout clears.
       const pieceB = page.locator(".fg-piece").filter({ hasText: "Suite progress piece B" }).first();
       await pieceB.click();
       await page.waitForTimeout(200);
       assert.equal(await cardSuite.count(), 0, "sister piece B must suppress Piece A's suite readout");
+      // Without Piece A selected, the unprojected quiet-only state returns on Piece A's button & segment.
+      assert.equal(await pieceA.getAttribute("data-state"), "frozen", "unselected piece A reverts to unprojected state when not selected");
 
       // Re-pick Piece A for screenshot and verify pane scroll width.
       await pieceA.click();
       await cardSuite.waitFor({ timeout: 5_000 });
+      assert.equal(await pieceA.getAttribute("data-state"), "building");
       if (narrowPane) {
         const paneOverflow = await page.locator(".fg-win").evaluate(el => el.scrollWidth - el.clientWidth);
         assert.ok(paneOverflow <= 1, `gantt pane overflow ${paneOverflow}px at ${width}px`);
@@ -910,5 +985,301 @@ test("browser (1440px, 320px): FeatureDetailView opened from Gantt + feed loss m
     if (SHOTS) {
       await page.screenshot({ path: path.join(SHOTS, "feature-detail-320.png") });
     }
+  });
+});
+
+// ─── M2: Browser Feature Plan diagram/list/count ──────────────────────────────
+
+test("browser (1440px): FeatureDetailView plan diagram/list/count updates exact piece and preserves sibling error", { skip, timeout: 90_000 }, async t => {
+  const runningItem = {
+    key: KEY_R1,
+    phase: "running",
+    agentId: "rn-w1",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-a",
+    archived: false,
+    full: true,
+    startedAt: NOW - 1_320_000,
+    lastEventAt: NOW - 4_000,
+    filesSeen: 127,
+    filesSeenIncomplete: false,
+  };
+  const errSibling = {
+    provider: "claude",
+    cwd: "/workspace/project",
+    id: "rn-err-sib",
+    title: "Desk4 · Hard error sibling",
+    status: "error",
+    lastError: "Assertion failed on sibling build",
+    createdAt: new Date(NOW - 3_600_000).toISOString(),
+    updatedAt: new Date(NOW - 12 * 60_000).toISOString(),
+    labels: { team: "vibesquad", lane: "desk", role: "worker", job: "suite-err-sib", feature: "Suite progress", unit: "unit-err-sib", "vs.work-id": "work-err-sib" },
+  };
+  const errSiblingWork = {
+    workId: "work-err-sib",
+    project: "vibesquad",
+    lane: "desk",
+    state: "active",
+    nextAction: "Hard error sibling",
+    dispatch: { attempts: [{ agentId: "rn-err-sib", ts: new Date(NOW - 1_800_000).toISOString() }] },
+  };
+  const fixture = makeBrowserFixture({
+    suiteItems: [runningItem],
+    skin: "final-mock",
+    extraAgents: [errSibling],
+    extraWork: [errSiblingWork],
+  });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: fixture.initScript,
+      routeHandlers: fixture.routeHandlers,
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=feature%3Awork%3Awork-a",
+    });
+    const detail = page.getByTestId("feature-detail");
+    await detail.waitFor({ timeout: 15_000 });
+    await detail.locator('[data-testid="suite-progress-row"]').first().waitFor({ timeout: 10_000 });
+
+    const planPicture = detail.getByTestId("fd-plan-picture");
+    await planPicture.waitFor({ timeout: 10_000 });
+    const legendText = await planPicture.locator(".fd-plan-legend").innerText();
+    // Piece A (projected quiet-only -> Building) + Piece B (running sibling -> Building) + Hard error sibling (genuine error -> Stuck).
+    assert.match(legendText, /2\s+Building/i, `expected 2 Building in legend, got: ${legendText}`);
+    assert.match(legendText, /1\s+Stuck/i, `expected 1 Stuck (genuine sibling error) in legend, got: ${legendText}`);
+
+    const linesText = await detail.getByTestId("fd-plan-lines").innerText();
+    assert.match(linesText, /Suite progress piece A[\s\S]*Building/i);
+    assert.match(linesText, /Suite progress piece B[\s\S]*Building/i);
+    assert.match(linesText, /Hard error sibling[\s\S]*Stuck/i);
+    if (SHOTS) {
+      fs.mkdirSync(SHOTS, { recursive: true });
+      await page.screenshot({ path: path.join(SHOTS, "feature-plan-1440.png") });
+    }
+  });
+});
+
+// ─── M3: Native PhoneCockpit Timeline/Floor (390px, 320px) + Feature Route ───
+
+for (const width of [390, 320]) {
+  test(`browser phone (${width}px): native PhoneCockpit Floor inspector shows suite readout, clears false Stalled, routes Open feature, and handles negatives`, { skip, timeout: 90_000 }, async t => {
+    const height = width === 390 ? 844 : 700;
+    const runningItem = {
+      key: KEY_R1,
+      phase: "running",
+      agentId: "rn-w1",
+      team: "vibesquad",
+      lane: "desk",
+      workId: "work-a",
+      archived: false,
+      full: true,
+      startedAt: NOW - 1_320_000,
+      lastEventAt: NOW - 4_000,
+      filesSeen: 127,
+      filesSeenIncomplete: false,
+    };
+    const fixture = makeBrowserFixture({ suiteItems: [runningItem], skin: "final-mock" });
+    const phoneInit = fixture.initScript.replace(
+      'localStorage.setItem("vs.timeline.promiseView.v2", "timeline");',
+      'localStorage.setItem("vs.timeline.promiseView.v2", "floor");\n    sessionStorage.setItem("vs.phone.shellTab", "Timeline");',
+    );
+    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+      const { page } = await openPage({
+        contextOptions: { viewport: { width, height }, colorScheme: "dark" },
+        initScript: phoneInit,
+        routeHandlers: fixture.routeHandlers,
+        url: baseUrl + "/?team=vibesquad",
+      });
+      await page.getByTestId("phone-cockpit").waitFor({ timeout: 15_000 });
+      await page.getByTestId("phone-floor-shell").waitFor({ timeout: 15_000 });
+      await page.waitForTimeout(1000);
+
+      // Zero overflow on Floor shell.
+      const floorOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(floorOverflow <= 1, `phone floor overflow ${floorOverflow}px at ${width}px`);
+
+      // Piece A moving card must show BUILDING (never STALLED) while fresh suite progress is live.
+      const cardA = page.getByTestId("floor-station-work:work-a");
+      if (!(await cardA.isVisible())) {
+        const moreMoving = page.getByTestId("floor-moving-more");
+        if (await moreMoving.isVisible()) await moreMoving.click();
+      }
+      await cardA.waitFor({ timeout: 10_000 });
+      const cardAText = await cardA.innerText();
+      assert.doesNotMatch(cardAText, /\bSTALLED\b/i, `phone Floor moving card A must not read STALLED: ${cardAText}`);
+      assert.match(cardAText, /\bBUILDING\b/i, `phone Floor moving card A should read BUILDING: ${cardAText}`);
+
+      // Open inspector for Piece A.
+      await cardA.click();
+      const insp = page.getByTestId("floor-inspector");
+      await insp.waitFor({ timeout: 5_000 });
+      const inspSuite = insp.locator('[data-testid="suite-progress-row"]');
+      await inspSuite.waitFor({ timeout: 5_000 });
+      assert.equal(await inspSuite.locator(".sp-headline").innerText(), "Running suite · 127 files seen");
+      const inspText = await insp.innerText();
+      assert.doesNotMatch(inspText, /\bStalled\b|\bFrozen\b|Ask what happened/i, `phone Floor inspector A must not show false Stalled/Frozen/Ask: ${inspText}`);
+      // L1: when both agent age and suite readout are shown, label must say Last agent activity.
+      if (/Last .*activ/i.test(inspText)) {
+        assert.match(inspText, /Last agent activity:/i, `phone Floor inspector must clarify Last agent activity: ${inspText}`);
+      }
+
+      const inspOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(inspOverflow <= 1, `phone floor inspector overflow ${inspOverflow}px at ${width}px`);
+
+      if (SHOTS) {
+        fs.mkdirSync(SHOTS, { recursive: true });
+        await page.screenshot({ path: path.join(SHOTS, `phone-floor-inspector-${width}.png`) });
+      }
+
+      // M3 Part B: Tap "Open feature" -> routes to native FeatureDetailView, NOT finished worker Overlord.
+      const openFeatBtn = insp.getByTestId("floor-insp-feature");
+      await openFeatBtn.waitFor({ timeout: 5_000 });
+      await openFeatBtn.click();
+      const detail = page.getByTestId("feature-detail");
+      await detail.waitFor({ timeout: 10_000 });
+      assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0, "must never fall through to finished worker Overlord");
+      assert.match(new URL(page.url()).searchParams.get("agent") ?? "", /^feature:/);
+      const fdSuite = detail.locator('[data-testid="suite-progress-row"]').first();
+      await fdSuite.waitFor({ timeout: 10_000 });
+      assert.equal(await fdSuite.locator(".sp-headline").innerText(), "Running suite · 127 files seen");
+      const fdOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(fdOverflow <= 1, `phone feature-detail overflow ${fdOverflow}px at ${width}px`);
+
+      if (SHOTS) {
+        await page.screenshot({ path: path.join(SHOTS, `phone-feature-detail-${width}.png`) });
+      }
+
+      // Back returns cleanly to Phone Timeline/Floor.
+      await detail.getByTestId("fd-back").click();
+      await page.getByTestId("phone-floor-shell").waitFor({ timeout: 10_000 });
+
+      // Negative cases on phone Floor: real hard error stays Failed/Ask what happened, stale/feed loss restores STALLED.
+      const errCard = page.locator(".floor-unblock-row").filter({ hasText: "Hard error task" }).first();
+      await errCard.waitFor({ timeout: 5_000 });
+      await errCard.click();
+      await insp.waitFor({ timeout: 5_000 });
+      const errInspText = await insp.innerText();
+      assert.match(errInspText, /Failed|Ask what happened/i, `real hard error must keep Failed/Ask what happened: ${errInspText}`);
+      await insp.getByTestId("floor-inspector-close").click();
+
+      // Simulate stale holder -> quiet override drops and STALLED returns on Piece A.
+      fixture.setSuite({
+        status: 200,
+        body: {
+          available: true,
+          observedAt: NOW + 10_000,
+          queueTotal: 0,
+          items: [{ key: KEY_R1, phase: "stale", agentId: "rn-w1", team: "vibesquad", lane: "desk", workId: "work-a", archived: false, full: true, reason: "holder-died", lastEventAt: NOW - 180_000 }],
+        },
+      });
+      await page.waitForTimeout(5_600);
+      const staleCardA = page.getByTestId("floor-station-work:work-a");
+      if (!(await staleCardA.isVisible())) {
+        const moreMoving = page.getByTestId("floor-moving-more");
+        if (await moreMoving.isVisible()) await moreMoving.click();
+      }
+      await staleCardA.waitFor({ timeout: 5_000 });
+      assert.match(await staleCardA.innerText(), /\bSTALLED\b/i, "stale suite holder must restore STALLED on phone Floor");
+      await staleCardA.click();
+      await insp.waitFor({ timeout: 5_000 });
+      assert.equal(await insp.locator('[data-testid="suite-progress-row"] .sp-headline').innerText(), "Suite holder exited before recording a result");
+    });
+  });
+}
+
+// ─── L2: Stable polite announcer node across waiting -> running ───────────────
+
+test("browser (1440px): stable polite live announcer persists across waiting -> running and elapsed stays silent", { skip, timeout: 90_000 }, async t => {
+  const waitingItem = {
+    key: KEY_W1,
+    phase: "waiting",
+    agentId: "rn-w1",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-a",
+    archived: false,
+    full: true,
+    joinedAt: NOW - 60_000,
+    beatAt: NOW - 4_000,
+    position: 1,
+    total: 2,
+  };
+  const runningItem = {
+    key: KEY_R1,
+    phase: "running",
+    agentId: "rn-w1",
+    team: "vibesquad",
+    lane: "desk",
+    workId: "work-a",
+    archived: false,
+    full: true,
+    startedAt: NOW - 10_000,
+    lastEventAt: NOW - 2_000,
+    filesSeen: 42,
+    filesSeenIncomplete: false,
+  };
+  const fixture = makeBrowserFixture({ suiteItems: [waitingItem], skin: "final-mock" });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: fixture.initScript,
+      routeHandlers: fixture.routeHandlers,
+      url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Atimeline",
+    });
+    await page.locator('[data-skin-view="final-mock"]').waitFor({ timeout: 15_000 });
+    const trafficBtn = page.getByRole("button", { name: /^Agent traffic 0$/ });
+    await trafficBtn.waitFor({ timeout: 10_000 });
+    await trafficBtn.click();
+
+    const listAnnouncer = page.getByTestId("suite-progress-live");
+    await listAnnouncer.waitFor({ timeout: 10_000 });
+    assert.equal(await listAnnouncer.getAttribute("role"), "status");
+    assert.equal(await listAnnouncer.getAttribute("aria-live"), "polite");
+    const initialText = await listAnnouncer.innerText();
+    assert.equal(initialText, "Waiting for suite slot · #1 of 2");
+    assert.doesNotMatch(initialText, /elapsed|heartbeat/i, "announcer must not include elapsed or heartbeat");
+
+    // Capture exact DOM node identity before waiting -> running key swap.
+    await page.evaluate(() => {
+      window.__spListLiveNode = document.querySelector('[data-testid="suite-progress-live"]');
+    });
+
+    // Wait >1.5s to verify ticking elapsed seconds do not alter announcer text.
+    await page.waitForTimeout(1_600);
+    assert.equal(await listAnnouncer.innerText(), initialText, "elapsed ticks must stay silent in live announcer");
+
+    // Transition waiting (w_...) -> running (r_...).
+    fixture.setSuite({
+      status: 200,
+      body: { available: true, observedAt: NOW + 10_000, queueTotal: 0, items: [runningItem] },
+    });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="suite-progress-live"]')?.textContent === "Running suite · 42 files seen",
+      null,
+      { timeout: 10_000 },
+    );
+    const sameListNode = await page.evaluate(() => window.__spListLiveNode === document.querySelector('[data-testid="suite-progress-live"]'));
+    assert.equal(sameListNode, true, "SuiteProgressList polite announcer DOM node must stay identical across waiting -> running");
+    await page.waitForTimeout(1_600);
+    assert.equal(await listAnnouncer.innerText(), "Running suite · 42 files seen", "running elapsed ticks must stay silent");
+  });
+});
+
+// ─── M3 Part B cold deep link check ───────────────────────────────────────────
+
+test("browser phone (390px): cold ?agent=feature:... link opens FeatureDetailView instead of Overlord finished note", { skip, timeout: 60_000 }, async t => {
+  const fixture = makeBrowserFixture({ suiteItems: [], skin: "final-mock" });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: "dark" },
+      initScript: fixture.initScript,
+      routeHandlers: fixture.routeHandlers,
+      url: baseUrl + "/?team=vibesquad&agent=feature%3Awork%3Awork-a",
+    });
+    const detail = page.getByTestId("feature-detail");
+    await detail.waitFor({ timeout: 15_000 });
+    assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0);
+    assert.equal(await page.getByTestId("phone-worker-head").count(), 0);
+    assert.match(await detail.getByTestId("fd-title").innerText(), /Suite progress piece A/i);
   });
 });
