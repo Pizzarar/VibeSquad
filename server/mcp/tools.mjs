@@ -517,19 +517,19 @@ async function spawnWorker(ctx, args = {}) {
 
 // idea-820 (dups 660/825): a lane whose last FAIL_STREAK_MAX worker spawns failed at start is held (server/spawn-streak.mjs,
 // recorded by runner-backend handleLogEvent). A worker spawn into a held lane is refused; the first refused caller of each hold
-// writes the one needs-you line (claimHoldNotice), later ones only get the error. Lead/Buddy spawns never reach this (exempt).
+// writes one non-owner blocker line to wake the lane's lead (claimHoldNotice), later ones only get the error. Lead/Buddy spawns never reach this (exempt).
 async function refuseOnLaneHold(ctx, { team, lane }) {
   const file = spawnStreakPath(ctx.env ?? process.env);
   const hold = laneSpawnHold({ team, lane }, { file });
   if (!hold) return;
   const text = holdText(lane, hold);
-  // Only a caller the vs-log route lets write needs-you (lead, Buddy, owner shell; agentLogFields) may claim the one notice:
-  // a worker's 403 would spend the claim and leave the hold silent.
+  // Only a caller that may write lane-level hold notices (lead, Buddy, owner shell) may claim the one notice:
+  // workers must not spend the claim before a lead/Buddy/owner refusal records it. (idea-4630: blocker, never owner needs-you.)
   const callerRole = clean(ctx.identity.role).toLowerCase();
   const canNotify = !callerAgentId(ctx) || callerRole === LEAD_ROLE || callerRole === "brainstorm";
   if (canNotify && (await claimHoldNotice({ team, lane }, { file }))) {
     // The owner's shell has no lane of its own: log against the held lane. (An agent's entry is attributed by the server.)
-    try { await ctx.writeLog({ type: "needs-you", text, ...(callerAgentId(ctx) ? {} : { team, lane }) }); }
+    try { await ctx.writeLog({ type: "blocker", text, ...(callerAgentId(ctx) ? {} : { team, lane }) }); }
     catch { await releaseHoldNotice({ team, lane }, { file }); } // L1: an unsent notice must not burn the hold's one claim; the refusal below still carries the reason
   }
   throw new Error(text);

@@ -267,9 +267,10 @@ export async function runDriftCheck({ probe, log, team = "vibesquad", queueResea
     const row = allRows.find((r) => r.id.toLowerCase() === k);
     if (!still && (goneVisible(lists[row?.provider]) || row?.status !== "active")) delete st.off[k];
   }
-  // the card's id is derived (decisions.mjs logItemId) from the entry we stamp with our own ts; the duties hook keeps it
+  // the alert's id is derived (decisions.mjs logItemId) from the entry we stamp with our own ts; the duties hook keeps it.
+  // idea-4630: log as `blocker` to lane model-agnostic-ops (lead wake, never an owner needs-you card).
   const logWithId = (entry) => {
-    const full = { ts: new Date(now).toISOString(), agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", ...entry };
+    const full = { ts: new Date(now).toISOString(), agent: "model-drift", lane: "model-agnostic-ops", type: "blocker", ...entry };
     log(full);
     return logItemId(team, full);
   };

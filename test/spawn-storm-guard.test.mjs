@@ -331,7 +331,7 @@ async function holdLane(home, lane = "feat") {
   assert.ok(laneSpawnHold({ team: "mx", lane }, { file }));
 }
 
-test("spawn_worker into a held lane is refused, and only the first refusal logs a needs-you", async () => {
+test("spawn_worker into a held lane is refused, and only the first refusal logs a blocker (never owner needs-you)", async () => {
   const home = spawnHome();
   await holdLane(home);
   const { ctx, creates, logs } = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
@@ -340,9 +340,10 @@ test("spawn_worker into a held lane is refused, and only the first refusal logs 
   assert.match(e1 ?? "", /SPAWN HOLD lane feat: last 3 worker spawns failed at start \(rn-dead1, rn-dead2, rn-dead3; last: Internal error: Insufficient Balance\)/);
   assert.match(e2 ?? "", /SPAWN HOLD lane feat/);
   assert.equal(creates.length, 0);
-  const needs = logs.filter((l) => l.type === "needs-you");
-  assert.equal(needs.length, 1);
-  assert.match(needs[0].text, /^SPAWN HOLD lane feat: .* spawn_worker refused until \d{1,2}:\d{2} [AP]M E[SD]T/);
+  assert.equal(logs.filter((l) => l.type === "needs-you").length, 0);
+  const blockers = logs.filter((l) => l.type === "blocker");
+  assert.equal(blockers.length, 1);
+  assert.match(blockers[0].text, /^SPAWN HOLD lane feat: .* spawn_worker refused until \d{1,2}:\d{2} [AP]M E[SD]T/);
 });
 
 test("a held lane does not block other lanes, lead spawns, or spawns after a success clears it", async () => {
@@ -356,13 +357,14 @@ test("a held lane does not block other lanes, lead spawns, or spawns after a suc
   assert.equal(await callError(spawn(bud.ctx, { profile: "lead", labels: { role: "lead" } })), null);
   assert.equal(bud.creates[0]?.labels.role, "lead");
   assert.equal(bud.logs.filter((l) => l.type === "needs-you").length, 0);
+  assert.equal(bud.logs.filter((l) => l.type === "blocker").length, 0);
   await noteLaneSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-fine", outcome: "completed" }, { file: spawnStreakPath({ VIBESQUAD_HOME: home }) });
   const lead = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
   assert.equal(await callError(spawn(lead.ctx)), null);
   assert.equal(lead.creates.length, 1);
 });
 
-test("a worker caller refused by a hold does not spend the one needs-you (it may not log needs-you); the lead's refusal logs it", async () => {
+test("a worker caller refused by a hold does not spend the one blocker; the lead's refusal logs it", async () => {
   const home = spawnHome();
   await holdLane(home);
   const w = spawnCtx(home, { agentId: "rn-wk1", team: "mx", lane: "feat", role: "worker" });
@@ -370,7 +372,8 @@ test("a worker caller refused by a hold does not spend the one needs-you (it may
   assert.equal(w.logs.length, 0);
   const lead = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
   assert.match((await callError(spawn(lead.ctx))) ?? "", /SPAWN HOLD/);
-  assert.equal(lead.logs.filter((l) => l.type === "needs-you").length, 1);
+  assert.equal(lead.logs.filter((l) => l.type === "needs-you").length, 0);
+  assert.equal(lead.logs.filter((l) => l.type === "blocker").length, 1);
 });
 
 // ---- the cwd-gone diagnosis ----
@@ -398,7 +401,8 @@ test("review L1: a needs-you write that fails gives the claim back, so the next 
   assert.equal(laneSpawnHold({ team: "mx", lane: "feat" }, { file }).notified, false);
   const b = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
   assert.match((await callError(spawn(b.ctx))) ?? "", /SPAWN HOLD/);
-  assert.equal(b.logs.filter((l) => l.type === "needs-you").length, 1);
+  assert.equal(b.logs.filter((l) => l.type === "needs-you").length, 0);
+  assert.equal(b.logs.filter((l) => l.type === "blocker").length, 1);
   assert.equal(laneSpawnHold({ team: "mx", lane: "feat" }, { file }).notified, true);
   assert.equal(await releaseHoldNotice({ team: "mx", lane: "other" }, { file }), false); // no hold there: no-op
 });

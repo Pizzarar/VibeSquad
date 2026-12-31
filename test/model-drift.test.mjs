@@ -23,6 +23,7 @@ test("a removed live id raises exactly one needs-you; the second run none", asyn
   const rows = [row({ id: "a/x" }), row({ id: "a/y" })];
   const a = await run(rows, lists(["a/x"]), file);
   assert.equal(a.logged.length, 1);
+  assert.equal(a.logged[0].type, "blocker");
   assert.match(a.logged[0].text, /a\/y/);
   assert.equal(a.logged[0].do, "mark off");
   assert.ok(a.logged[0].alt.every((x) => x.length <= 240));
@@ -256,7 +257,8 @@ test("duty hook: boot queues a Usage card, and an inbox failure still leaves a n
       { teamId: "vibesquad", laneId: "usage", text: `new: zzz/never-heard (${st.raised["zzz/never-heard|new"].at.slice(0, 10)})`, source: "model-drift" },
     ]);
     const entries = fs.readFileSync(path.join(dir, "teams", "no-usage", "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    const ask = entries.find((entry) => entry.type === "needs-you" && entry.text.includes("zzz/other"));
+    assert.equal(entries.filter((entry) => entry.type === "needs-you").length, 0);
+    const ask = entries.find((entry) => entry.type === "blocker" && entry.text.includes("zzz/other"));
     assert.ok(ask);
     // idea-3461: the stored card id is derived under the hook's Squad, not runDriftCheck's "vibesquad" default.
     const stMissing = JSON.parse(fs.readFileSync(path.join(dir, "missing.json"), "utf8"));
