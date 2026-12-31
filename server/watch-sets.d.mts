@@ -90,6 +90,7 @@ export const DEFAULT_ESCALATE_MIN: number;
 export const IDLE_NUDGE_TEXT: string;
 export const SUITE_RESULT_FILE: string;
 export const SUITE_LOCK_FILE: string;
+export const SUITE_QUEUE_FILE: string;
 export const PRUNE_AFTER_MS: number;
 export const DIGEST_MERGE_MAX: number;
 export function watchesPath(opts?: { home?: string }): string;

@@ -5637,3 +5637,299 @@ test("idea-4519: pre-upgrade stalled/died saved on disk settles to done PASS aft
     sb.cleanup();
   }
 });
+
+test("idea-4325: live FIFO ticket behind an active suite reports queued (position N), keeps FIFO order, and completes on PASS", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const writeQ = (recs) => writeFileSync(paths.queue, recs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const alive = new Set([100, 200, 300]);
+    const clock = { t: NOW };
+    const arm = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-e7b52158a004" }, { kind: "agent", ref: "w-1" }], stallMin: 15 }, { home: sb.home, now: clock.t });
+    const { engine, delivered } = engineFor(sb, { clock, alive: (pid) => alive.has(pid) });
+    const item = () => engine.get(arm.id).items[0];
+
+    // Active full suite held by another agent; dead waiter ahead of live waiter (pid 200), our ticket (pid 300) at live position 2.
+    writeFileSync(paths.lock, JSON.stringify({ pid: 100, agentId: "rn-holder", startedAt: clock.t - MIN, full: true, files: [] }));
+    writeQ([
+      { op: "join", id: "dead-1", pid: 999, agentId: "rn-dead", at: clock.t - 5000 },
+      { op: "join", id: "live-1", pid: 200, agentId: "rn-ahead", full: false, at: clock.t - 4000 },
+      { op: "join", id: "mine", pid: 300, agentId: "rn-e7b52158a004", full: true, at: clock.t - 3000 },
+    ]);
+    clock.t += MIN;
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 2)");
+    assert.equal(item().state, "waiting");
+    assert.equal(delivered.length, 0);
+
+    // Waiter ahead leaves -> our ticket advances to position 1; still waiting within the bounded queue deadline.
+    writeQ([
+      { op: "join", id: "dead-1", pid: 999, agentId: "rn-dead", at: clock.t - 5000 },
+      { op: "join", id: "live-1", pid: 200, agentId: "rn-ahead", full: false, at: clock.t - 4000 },
+      { op: "done", id: "live-1" },
+      { op: "join", id: "mine", pid: 300, agentId: "rn-e7b52158a004", full: true, at: clock.t - 3000 },
+      { op: "beat", id: "mine", at: clock.t + 20 * MIN },
+    ]);
+    clock.t += 20 * MIN;
+    engine.onRunnerEvent(agentEv("w-1", "running"));
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 1)");
+    assert.equal(item().state, "waiting");
+    assert.equal(delivered.length, 0, "live queued ticket advancing within queue deadline must not stall");
+
+    // Sibling stalls while our suite is queued -> stall ping prints "queued (position 1)".
+    engine.onRunnerEvent(agentEv("w-1", "closed"));
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /suite \(rn-e7b52158a004\): queued \(position 1\)/);
+
+    // Active holder finishes and our queued ticket takes the lock -> running -> PASS completion ping.
+    const myRun = { pid: 300, agentId: "rn-e7b52158a004", startedAt: clock.t + 1000, full: true, files: [] };
+    writeFileSync(paths.lock, JSON.stringify(myRun));
+    rmSync(paths.queue);
+    clock.t += 2000;
+    await engine.tick();
+    assert.equal(item().phase, "running");
+    assert.equal(item().state, "waiting");
+
+    finishSlot(paths, myRun, { tests: 10, pass: 10, fail: 0, failingFiles: [] });
+    clock.t += 5000;
+    await engine.tick();
+    assert.equal(item().phase, "finished");
+    assert.equal(item().state, "done");
+    assert.equal(delivered.length, 2);
+    assert.match(delivered[1].text, /suite \(rn-e7b52158a004, pid 300\): done — PASS 10\/10/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-4325: wait time behind an active suite does not eat the stall budget; dead, stale, or missing ticket still stalls", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const writeQ = (recs) => writeFileSync(paths.queue, recs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const alive = new Set([100, 300]);
+    const clock = { t: NOW };
+    const arm = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-e7b52158a004" }], stallMin: 15 }, { home: sb.home, now: clock.t });
+    const { engine, delivered } = engineFor(sb, { clock, alive: (pid) => alive.has(pid) });
+    const item = () => engine.get(arm.id).items[0];
+
+    writeFileSync(paths.lock, JSON.stringify({ pid: 100, agentId: "rn-holder", startedAt: clock.t - MIN, full: true, files: [] }));
+    writeQ([{ op: "join", id: "mine", pid: 300, agentId: "rn-e7b52158a004", full: true, at: clock.t }]);
+    clock.t += 20 * MIN;
+    writeQ([{ op: "join", id: "mine", pid: 300, agentId: "rn-e7b52158a004", full: true, at: NOW }, { op: "beat", id: "mine", at: clock.t }]);
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 1)");
+    assert.equal(item().state, "waiting");
+
+    // Stale beat with live pid is skipped by readQueue -> leaves queued (position 1), fresh stall budget starts now.
+    clock.t += 3 * MIN; // past QUEUE_BEAT_STALE_MS (120s) without a new beat
+    await engine.tick();
+    assert.equal(item().phase, "queued");
+    assert.equal(item().state, "waiting", "stale beat leaves the queued phase and starts a fresh stall clock");
+    assert.equal(delivered.length, 0);
+
+    // Fresh beat restores the live position; then the ticket dies while active suite is still running -> fresh stall budget.
+    writeQ([{ op: "join", id: "mine", pid: 300, agentId: "rn-e7b52158a004", full: true, at: NOW }, { op: "beat", id: "mine", at: clock.t }]);
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 1)");
+    assert.equal(item().state, "waiting");
+
+    alive.delete(300);
+    clock.t += MIN;
+    await engine.tick();
+    assert.equal(item().phase, "queued");
+    assert.equal(item().state, "waiting", "dead ticket starts a fresh stall clock after leaving queue");
+    assert.equal(delivered.length, 0);
+
+    clock.t += 16 * MIN;
+    await engine.tick();
+    assert.equal(item().state, "stalled");
+    assert.equal(item().reason, "not-started");
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /stalled \(not-started\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-4325: missing ticket, non-full ticket (full:false), legacy ticket omitting full, or no active holder still stalls with not-started", () => {
+  const created = NOW;
+  const item = { kind: "suite", ref: "rn-e7b52158a004", phase: "queued", phaseSince: iso(created), state: "waiting" };
+  const set = { id: "w", createdAt: iso(created), stallMin: 15, items: [item] };
+  const base = { now: created + 16 * MIN, startedAt: created, agents: new Map(), reports: new Map(), restarts: [], alive: (pid) => pid === 100 || pid === 300 };
+  const holder = { pid: 100, agentId: "rn-other", startedAt: created, full: true, files: [] };
+
+  // Missing ticket behind active holder -> stalled.
+  const rMissing = classifyItem(item, set, { ...base, suite: { result: null, lock: holder, queue: [] } });
+  assert.deepEqual(rMissing, { phase: "queued", state: "stalled", reason: "not-started" });
+
+  // Dead ticket pid behind active holder -> stalled.
+  const rDead = classifyItem(item, set, { ...base, suite: { result: null, lock: holder, queue: [{ id: "q", pid: 999, agentId: "rn-e7b52158a004", full: true, at: created }] } });
+  assert.deepEqual(rDead, { phase: "queued", state: "stalled", reason: "not-started" });
+
+  // Explicit non-full ticket behind active holder -> stalled.
+  const rPartial = classifyItem(item, set, { ...base, suite: { result: null, lock: holder, queue: [{ id: "q", pid: 300, agentId: "rn-e7b52158a004", full: false, at: created }] } });
+  assert.deepEqual(rPartial, { phase: "queued", state: "stalled", reason: "not-started" });
+
+  // Legacy ticket omitting `full` behind active holder -> stalled (may be a targeted run from an older worktree).
+  const rLegacy = classifyItem(item, set, { ...base, suite: { result: null, lock: holder, queue: [{ id: "q", pid: 300, agentId: "rn-e7b52158a004", at: created }] } });
+  assert.deepEqual(rLegacy, { phase: "queued", state: "stalled", reason: "not-started" });
+
+  // Live ticket with no active holder -> stalled.
+  const rNoHolder = classifyItem(item, set, { ...base, suite: { result: null, lock: null, queue: [{ id: "q", pid: 300, agentId: "rn-e7b52158a004", full: true, at: created }] } });
+  assert.deepEqual(rNoHolder, { phase: "queued", state: "stalled", reason: "not-started" });
+
+  // Live ticket behind active non-full large-run holder -> queued (position 1).
+  const rBehindPartial = classifyItem(item, set, {
+    ...base,
+    suite: { result: null, lock: { ...holder, full: false }, queue: [{ id: "q", pid: 300, agentId: "rn-e7b52158a004", full: true, at: created }] },
+  });
+  assert.deepEqual(rBehindPartial, { phase: "queued (position 1)", phaseSince: iso(base.now), state: "waiting" });
+});
+
+test("idea-4325 H1: live ticket stuck at position 1 with rotating non-queue holders stalls with queue-stalled and still completes on PASS", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const writeQ = (recs) => writeFileSync(paths.queue, recs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const alive = new Set([300]);
+    const clock = { t: NOW };
+    const arm = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-starved" }], stallMin: 15 }, { home: sb.home, now: clock.t });
+    const { engine, delivered } = engineFor(sb, { clock, alive: (pid) => alive.has(pid) });
+    const item = () => engine.get(arm.id).items[0];
+
+    let holderPid = 100;
+    const setRotatingHolder = () => {
+      holderPid += 1;
+      alive.add(holderPid);
+      writeFileSync(paths.lock, JSON.stringify({ pid: holderPid, agentId: `rn-barge-${holderPid}`, startedAt: clock.t, full: true, files: [] }));
+      writeQ([
+        { op: "join", id: "mine", pid: 300, agentId: "rn-starved", full: true, at: NOW },
+        { op: "beat", id: "mine", at: clock.t },
+      ]);
+    };
+
+    // Simulate a 2-hour run where every tick sees a different holder and the head's heartbeat stays fresh.
+    setRotatingHolder();
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 1)");
+    assert.equal(item().state, "waiting");
+
+    for (let elapsed = 5; elapsed <= 120; elapsed += 5) {
+      clock.t = NOW + elapsed * MIN;
+      setRotatingHolder();
+      await engine.tick();
+      if (elapsed <= 15) {
+        assert.equal(item().state, "waiting", `at +${elapsed}m still inside stallMin`);
+        assert.equal(delivered.length, 0);
+      } else {
+        assert.equal(item().phase, "queued (position 1)");
+        assert.equal(item().state, "stalled", `at +${elapsed}m must stall`);
+        assert.equal(item().reason, "queue-stalled");
+        assert.equal(delivered.length, 1, "exactly one stall ping over the 2h run");
+      }
+    }
+    assert.match(delivered[0].text, /stalled \(queue-stalled\)/);
+    assert.match(delivered[0].text, /STALLED \(queue-stalled\)/);
+
+    // Watch stays armed: if the ticket eventually runs and passes, completion still fires.
+    const myRun = { pid: 300, agentId: "rn-starved", startedAt: clock.t + 1000, full: true, files: [] };
+    writeFileSync(paths.lock, JSON.stringify(myRun));
+    rmSync(paths.queue);
+    clock.t += 2000;
+    await engine.tick();
+    assert.equal(item().phase, "running");
+    assert.equal(item().state, "waiting");
+
+    finishSlot(paths, myRun, { tests: 4, pass: 4, fail: 0, failingFiles: [] });
+    clock.t += 5000;
+    await engine.tick();
+    assert.equal(item().state, "done");
+    assert.equal(delivered.length, 2);
+    assert.match(delivered[1].text, /PASS 4\/4/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-4325 H1: live ticket oscillating between queue positions stalls once enqueue age exceeds 2 * stallMin", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const writeQ = (recs) => writeFileSync(paths.queue, recs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const alive = new Set([100, 200, 300]);
+    const clock = { t: NOW };
+    const arm = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-osc" }], stallMin: 15 }, { home: sb.home, now: clock.t });
+    const { engine, delivered } = engineFor(sb, { clock, alive: (pid) => alive.has(pid) });
+    const item = () => engine.get(arm.id).items[0];
+
+    writeFileSync(paths.lock, JSON.stringify({ pid: 100, agentId: "rn-holder", startedAt: NOW, full: true, files: [] }));
+    const writePos = (pos2) => {
+      const ahead = pos2 ? [{ op: "join", id: "ahead", pid: 200, agentId: "rn-ahead", full: true, at: NOW - 1000 }, { op: "beat", id: "ahead", at: clock.t }] : [];
+      writeQ([
+        ...ahead,
+        { op: "join", id: "mine", pid: 300, agentId: "rn-osc", full: true, at: NOW },
+        { op: "beat", id: "mine", at: clock.t },
+      ]);
+    };
+
+    writePos(true);
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 2)");
+    assert.equal(item().state, "waiting");
+
+    for (const [elapsed, pos2] of [[10, false], [20, true], [30, false]]) {
+      clock.t = NOW + elapsed * MIN;
+      writePos(pos2);
+      await engine.tick();
+      assert.equal(item().phase, pos2 ? "queued (position 2)" : "queued (position 1)");
+      assert.equal(item().state, "waiting", `at +${elapsed}m within 2 * stallMin`);
+      assert.equal(delivered.length, 0);
+    }
+
+    clock.t = NOW + 31 * MIN;
+    writePos(true);
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 2)");
+    assert.equal(item().state, "stalled");
+    assert.equal(item().reason, "queue-stalled");
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /stalled \(queue-stalled\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-4325 M1: pre-change ticket omitting full does not suppress not-started behind an active holder", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const alive = new Set([100, 300]);
+    const clock = { t: NOW };
+    const arm = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-legacy" }], stallMin: 15 }, { home: sb.home, now: clock.t });
+    const { engine, delivered } = engineFor(sb, { clock, alive: (pid) => alive.has(pid) });
+    const item = () => engine.get(arm.id).items[0];
+
+    writeFileSync(paths.lock, JSON.stringify({ pid: 100, agentId: "rn-holder", startedAt: NOW, full: true, files: [] }));
+    writeFileSync(paths.queue, JSON.stringify({ op: "join", id: "legacy", pid: 300, agentId: "rn-legacy", at: NOW }) + "\n");
+    await engine.tick();
+    assert.equal(item().phase, "queued");
+    assert.equal(item().state, "waiting");
+
+    clock.t = NOW + 16 * MIN;
+    writeFileSync(paths.queue, [
+      { op: "join", id: "legacy", pid: 300, agentId: "rn-legacy", at: NOW },
+      { op: "beat", id: "legacy", at: clock.t },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    await engine.tick();
+    assert.equal(item().phase, "queued");
+    assert.equal(item().state, "stalled");
+    assert.equal(item().reason, "not-started");
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /stalled \(not-started\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
