@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { existsSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync, realpathSync } from 'node:fs';
 import { killTree, spawnNoShell, spawnErrorMessage, resolveExecutable } from '../spawn.mjs';
 import { REGION_BLOCKED_RE, redactStderr, formatStderrTail } from '../provider-errors.mjs';
 export { redactStderr };
@@ -15,6 +15,7 @@ import { MCP_SERVER_NAME, mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { leadLaunchGuard } from "../../server/lead-model-guard.mjs";
+import { LEAD_AUTO_HANDOFF_DEFAULT } from '../../server/lead-thresholds.mjs';
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
@@ -149,6 +150,57 @@ export function codexAcpLaunch({ resolveImpl = resolveExecutable } = {}) {
   let resolved = resolveNpx();
   if (!resolved) { try { resolved = resolveImpl('npx'); } catch { /* none */ } }
   return { via: 'npx', command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolved };
+}
+
+// Leave 30k of headroom before VS starts automatic lead handoff (and 80k before the default hard cap).
+const ACP_AUTO_COMPACT_TOKENS = LEAD_AUTO_HANDOFF_DEFAULT - 30_000;
+const CODEX_COMPACT_KEY = 'model_auto_compact_token_limit';
+const AGY_COMPACT_ENV = 'AGY_CLI_AUTO_COMPACT_OVERRIDE';
+
+function codexConfigMaySetCompactLimit(file, readConfig) {
+  try {
+    const text = readConfig(file, 'utf8');
+    // A conservative check across TOML tables, including profiles. Match quoted and escaped keys too.
+    const uncommented = text.replace(/^\s*#.*$/gm, '').replace(/\\(?:u00|U000000)([0-7][\da-f])/gi,
+      (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    return uncommented.includes(CODEX_COMPACT_KEY);
+  } catch (error) {
+    // Preserve config precedence when we cannot inspect a config that may exist.
+    return error.code !== 'ENOENT' && error.code !== 'ENOTDIR';
+  }
+}
+
+function nativeAutoCompactEnv(provider, cwd, env, readCodexConfig) {
+  const base = env ?? process.env;
+  if (provider === 'antigravity-cli') {
+    if (base[AGY_COMPACT_ENV] !== undefined) return env;
+    return { ...base, [AGY_COMPACT_ENV]: String(ACP_AUTO_COMPACT_TOKENS) };
+  }
+  if (provider !== 'codex') return env;
+
+  // Normal ACP launch reads CODEX_CONFIG and forwards it to Codex as thread config; it does not forward CLI -c flags.
+  let config;
+  try { config = JSON.parse(base.CODEX_CONFIG || '{}'); } catch { return env; }
+  if (!config || typeof config !== 'object' || Array.isArray(config) || Object.hasOwn(config, CODEX_COMPACT_KEY)) return env;
+
+  const launchDir = path.resolve(cwd || process.cwd());
+  const home = base.HOME || base.USERPROFILE || os.homedir();
+  const codexHome = path.resolve(launchDir, base.CODEX_HOME || path.join(home, '.codex'));
+  if (codexConfigMaySetCompactLimit(path.join(codexHome, 'config.toml'), readCodexConfig)) return env;
+  if (process.platform !== 'win32' && codexConfigMaySetCompactLimit('/etc/codex/config.toml', readCodexConfig)) return env;
+
+  // A trusted ancestor can provide project config. Also inspect the physical path for symlinked workspaces.
+  let physicalDir = launchDir;
+  try { physicalDir = realpathSync(launchDir); } catch { /* use the launch path */ }
+  for (let dir of new Set([launchDir, physicalDir])) {
+    for (;;) {
+      if (codexConfigMaySetCompactLimit(path.join(dir, '.codex', 'config.toml'), readCodexConfig)) return env;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return { ...base, CODEX_CONFIG: JSON.stringify({ ...config, [CODEX_COMPACT_KEY]: ACP_AUTO_COMPACT_TOKENS }) };
 }
 // An ACP error response as text: message plus its data (string or {message|details|error}) and, when that adds nothing, the stderr tail.
 export function rpcErrorText(err, stderrTail = []) {
@@ -481,7 +533,7 @@ export function stripProviderEnv(provider, env) {
 // roleModes: a readOnlyWorker's per-role modes (default PROVIDERS[id].roleModes); tests pin a readOnlyModes role with it.
 // allowExplicitLead: test override for PROVIDERS[id].allowExplicitLead (default null -> read from registry).
 // platform: tests pin win32, where a readOnlyWorker always runs its strict readOnlyModes mode (no git shim there).
-export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform } = {}) {
+export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform, readCodexConfig = readFileSync } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
   const providerReadOnly = Boolean(PROVIDERS[id]?.readOnlyWorker);
@@ -582,6 +634,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (effort) config.model_reasoning_effort = effort;
         env = { ...baseEnv, [acpResumeConfigEnv]: JSON.stringify(config) };
       }
+      env = nativeAutoCompactEnv(id, cwd, env, readCodexConfig);
       // acp-shell-gate-agy-verify: agy types run_command into a PTY terminal, never `$SHELL -c`, so the same checks reach it through
       // its native PreToolUse hook instead: `--add-dir runner/agy-gate` loads that dir's .agents/hooks.json (runner/agy-hook.mjs).
       const spawnArgs = commandHook === 'add-dir' ? agyGateArgs(args, { gate }) : args;

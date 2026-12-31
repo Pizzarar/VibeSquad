@@ -115,7 +115,7 @@ export const CLAUDE_READY_SETTLE_MS = 1000;
 // Bounds how long a /compact turn stays open waiting for compact_boundary after a leftover result or silent swallow.
 export const CLAUDE_COMPACT_TIMEOUT_MS = 240_000;
 // bug-3849b / bug-3849f: Claude CLI auto-compaction window for coordinators (leads & Buddies).
-// Only Claude has mid-turn auto-compaction via --autocompact; other providers are tracked in idea-3865.
+// ACP providers configure their own native thresholds at launch (idea-3865).
 // Setting `--autocompact 250000` for both leads and Buddies keeps the CLI window clearly above VS's between-turn
 // thresholds (lead flag 150k, Buddy restart cap 150k) and below the 300k lead hard cap, so normal turns still get
 // VS's focused between-turn /compact first while long turns compact mid-turn as a backstop and carry on. On models
