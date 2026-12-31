@@ -793,7 +793,8 @@ export function FloorView({
     setDismissTick(t => t + 1);
   };
 
-  const titleText = projectName ? `${projectName} · Floor` : "Floor";
+  const pageTitle = floorPage === "map" ? "Project Map" : "Floor";
+  const titleText = projectName ? `${projectName} · ${pageTitle}` : pageTitle;
   const tilePriority = (tone: FloorTileTone): number => {
     switch (tone) {
       case "blocked": return 0;
@@ -1225,7 +1226,9 @@ export function FloorView({
       {/* Slim header with account-wide fuel and existing view switch */}
       <header className="floor-head">
         <div className="floor-head-left">
-          <span className="floor-title" data-testid="floor-title">{titleText}</span>
+          <span className="floor-title" data-testid="floor-title" title={floorPage === "map" ? titleText : undefined}>
+            {floorPage === "map" ? pageTitle : titleText}
+          </span>
         </div>
         <div className="floor-head-right">
           {showClassicFloor && fuel && (
@@ -1252,7 +1255,7 @@ export function FloorView({
           {!showClassicFloor && (
             <button type="button" className="floor-btn" data-testid="floor-supervision-map"
               onClick={() => changeFloorPage(floorPage === "map" ? "supervision" : "map")}>
-              {floorPage === "map" ? "Back to Floor" : "Project Map"}
+              {floorPage === "map" ? <><span aria-hidden="true">←&nbsp;</span>Back to Floor</> : "Project Map"}
             </button>
           )}
           {promiseSwitch}
@@ -1308,6 +1311,7 @@ export function FloorView({
           <FloorSupervisionView
             key={projectId}
             data={supervision}
+            promises={promises}
             onOpenInspector={openInspector}
           />
         )}

@@ -3,7 +3,7 @@ import test from "node:test";
 import { buildFloorModel } from "../src/floorLogic.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
-import { buildFloorSupervision, floorSupervisionState } from "../src/floorSupervision.ts";
+import { buildFloorSupervision, floorSupervisionState, fitSupervisionRows, groupSupervisionRows } from "../src/floorSupervision.ts";
 
 const now = Date.parse("2026-12-31T16:00:00Z");
 const item = (band, rowKey, fields = {}) => ({
@@ -228,4 +228,48 @@ test("finished cards reuse exact completion context and promise assignments", ()
   assert.equal(combined.length, 1);
   assert.equal(combined[0].outcome, "Added to the project");
   assert.equal(combined[0].part, null);
+});
+
+test("desktop cap fits complete rows and reserves the more control only when needed", () => {
+  assert.equal(fitSupervisionRows(8, 300, 60, 6, 32), 4);
+  assert.equal(fitSupervisionRows(5, 324, 60, 6, 32), 5);
+  assert.equal(fitSupervisionRows(5, 323, 60, 6, 32), 4);
+  assert.equal(fitSupervisionRows(5, 10, 60, 6, 32), 0);
+});
+
+test("groups canonical promise parts within a state and preserves their reasons and inspection", () => {
+  const parts = Array.from({ length: 5 }, (_, i) => ({
+    id: `part-${i + 1}`, title: `Section ${i + 1}`, features: [`Section ${i + 1}`], working: [],
+  }));
+  const promise = { id: "promise", title: "Release readiness", parts };
+  const rows = ["a", "b", "c", "d", "e", "f"].map(id => item("nx", `work:${id}`, { waitsOnText: `Waiting for ${id}` }));
+  const [a, b, c, d, e, f] = rows;
+  const preview = buildFloorSupervision(model({
+    nextUp: [a, b, c, d, f], unblock: [{ ...e, kind: "paused" }],
+    inspectors: Object.fromEntries(rows.map(row => [row.key, { featureKey: "feature:section 2" }])),
+  }), {
+    now, promises: [promise],
+    evidenceByRowKey: new Map([[a.rowKey, 3], [b.rowKey, 4], [c.rowKey, 5], [d.rowKey, 5], [e.rowKey, 4]]
+      .map(([key, n]) => [key, { partRef: `promise/part-${n}` }])),
+  });
+  const [group, standalone] = groupSupervisionRows(preview.coming, [promise]);
+  assert.equal(group.title, "Release readiness");
+  assert.equal(group.summary, "Parts 3–5 waiting · 4 items");
+  assert.deepEqual(group.cards.map(card => [card.reason, card.inspectKey]), [a, b, c, d].map(row => [row.waitsOnText, row.key]));
+  assert.equal(standalone.card.key, f.rowKey);
+  assert.equal(groupSupervisionRows(preview.frozen, [promise])[0].card.key, e.rowKey);
+});
+
+test("uses exact work scope, leaving title-only and mixed work unclassified", () => {
+  const ids = ["milestone", "feature", "project"];
+  const rows = ids.map(id => item("mv", `work:${id}`, { state: "building", workIds: [id] }));
+  const mixed = item("mv", "work:mixed", { state: "building", workIds: ids, title: "Project milestone" });
+  const long = "Wait for the deployment window and confirmation from the staging operator before starting";
+  const blocked = item("ub", "work:blocked", { kind: "waiting", reason: long });
+  const preview = buildFloorSupervision(model({ moving: [...rows, mixed], unblock: [blocked] }), {
+    now, projectId: "sample", status: { work: ids.map(kind => ({ workId: kind, project: "sample", lane: "desk", kind })) },
+  });
+  assert.deepEqual(preview.moving.map(card => card.scope), ["Milestone", "Feature", "Project", null]);
+  assert.equal(preview.frozen[0].fullReason, long);
+  assert.ok(long.startsWith(preview.frozen[0].reason.replace(/…$/, "") + " "));
 });

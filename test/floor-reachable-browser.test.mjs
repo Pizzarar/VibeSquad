@@ -1455,17 +1455,63 @@ test("Floor UX M1: short 1244x450/400 desktop scrolls only .floor-body (1 & 8 ca
 test("Floor supervision opt-in shows one state per card with One Chat and stacks on phone", { skip, timeout: 60_000 }, async (t) => {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const now = Date.parse("2026-12-31T17:00:00Z");
-    const fx = makeReachFixtures(6, 7, 21, now);
+    const fx = makeReachFixtures(8, 12, 21, now);
     linkMovingSteps(fx, "solid-w42-restart-mutex");
     fx.agents.find(agent => agent.id === "hw-m-1").labels.part = "prom-crane/p1";
+    fx.promisesPayload.promises.push({
+      id: "prom-harbor",
+      title: "Harbor Safety Pack",
+      detail: "Grouped canonical promise parts for supervision testing.",
+      order: 2,
+      updatedAt: new Date(now - 10 * 60_000).toISOString(),
+      groups: [{ id: "g1", title: "Safety" }],
+      parts: [
+        { id: "p1", title: "Alarm loop", groupId: "g1", image: null, pieces: [{ id: "pc1", text: "Alarm", done: false }], ready: false, working: [] },
+        { id: "p2", title: "Latch check", groupId: "g1", image: null, pieces: [{ id: "pc2", text: "Latch", done: false }], ready: false, working: [] },
+      ],
+    });
+    const extraMoving = [
+      { id: "mv-extra-1", unit: "beacon-relay-1", feat: "Beacon Relay 1", part: "prom-harbor/p1" },
+      { id: "mv-extra-2", unit: "beacon-relay-2", feat: "Beacon Relay 2", part: "prom-harbor/p2" },
+      { id: "mv-extra-3", unit: "winch-brake-1", feat: "Winch Brake 1" },
+      { id: "mv-extra-4", unit: "winch-brake-2", feat: "Winch Brake 2" },
+      { id: "mv-extra-5", unit: "winch-brake-3", feat: "Winch Brake 3" },
+    ];
+    for (const [idx, spec] of extraMoving.entries()) {
+      const at = new Date(now - (12 + idx) * 60_000).toISOString();
+      const agentId = `hw-mx-${idx + 1}`;
+      fx.agents.push({
+        id: agentId, provider: "gemini", model: "gemini-pro", title: "Builder", status: "running",
+        cwd: `/home/u/.vibesquad/worktrees/${P}/${spec.unit}`,
+        activeTurn: { turnId: `tx-${idx}`, startedAt: at }, lastActivityAt: at, updatedAt: at,
+        openToolName: "Edit module", openToolSince: now - 60_000,
+        lastMessage: `Working on ${spec.feat}.`,
+        labels: {
+          team: P, lane: "dock", role: "worker", profile: "implement",
+          unit: spec.unit, feature: spec.feat, ...(spec.part ? { part: spec.part } : {}),
+        },
+      });
+      fx.status.work.push({
+        workId: spec.unit, project: P, lane: "dock", state: "active", nextAction: spec.feat,
+        dispatch: { attempts: [{ ts: at, agentId }] },
+      });
+    }
     const work = fx.status.work.find(work => work.workId === "d-item-2");
     work.publish.sha = "abc0001";
     const recorded = fx.status.laneNext[`${P}/dock`].find(unit => unit.id === work.workId);
+    const longReason = "Wait for the deployment window and confirmation from the staging operator before starting";
     fx.status.work.push({
       workId: "confirm-dock-access", project: P, lane: "dock", state: "parked",
       nextAction: "Confirm dock access",
       retired: { outcome: "needs-owner", reason: "AUTHORITY_REQUIRED", ts: new Date(now - 90_000).toISOString() },
     });
+    for (let i = 1; i <= 8; i++) {
+      fx.status.work.push({
+        workId: `frozen-hold-${i}`, project: P, lane: "dock", state: "blocked",
+        nextAction: `Hold berth gate ${i}`,
+        blockReason: i === 1 ? longReason : `Waiting for berth clearance ${i}`,
+      });
+    }
     fx.status.laneFeatureUnits = {
       [`${P}/dock`]: [{
         ...recorded, status: " DONE ", commit: work.publish.sha,
@@ -1505,9 +1551,19 @@ test("Floor supervision opt-in shows one state per card with One Chat and stacks
       if (phone) await page.getByRole("tab", { name: "Timeline" }).click();
       const preview = page.getByTestId(previewTestId);
       const bands = ["Moving", "Frozen", "Coming"].map(label => preview.getByRole("region", { name: label }));
+      const initialRowCounts = [];
       for (const band of bands) {
-        await band.getByRole("button", { name: /^\d+ more/ }).waitFor();
-        assert.equal(await band.getByTestId("floor-supervision-card").count(), 3);
+        const directRows = band.locator(":scope > ul.floor-supervision-cards > li");
+        await directRows.first().waitFor();
+        const count = await directRows.count();
+        initialRowCounts.push(count);
+        if (phone) {
+          await band.getByRole("button", { name: /^\d+ more/ }).waitFor();
+          assert.equal(count, 3);
+        } else {
+          assert.ok(count >= 3, `expected at least 3 desktop rows, got ${count}`);
+          if (width === 1440) await band.getByRole("button", { name: /^\d+ more/ }).waitFor();
+        }
       }
       const boxes = await Promise.all(bands.map(band => band.boundingBox()));
       const bounds = await preview.boundingBox();
@@ -1533,26 +1589,55 @@ test("Floor supervision opt-in shows one state per card with One Chat and stacks
         await page.screenshot({ path: path.join(shots, `floor-supervision-${width}.png`) });
       }
 
-      for (const band of bands) {
+      for (const [index, band] of bands.entries()) {
         const more = band.getByRole("button", { name: /^\d+ more/ });
+        if (await more.count() === 0) continue;
+        const directRows = band.locator(":scope > ul.floor-supervision-cards > li");
         await more.click();
         const fewer = band.getByRole("button", { name: /^Show fewer/ });
         assert.equal(await fewer.getAttribute("aria-expanded"), "true");
-        assert.ok(await band.getByTestId("floor-supervision-card").count() > 3);
+        assert.ok(await directRows.count() > initialRowCounts[index]);
         await fewer.click();
-        assert.equal(await band.getByTestId("floor-supervision-card").count(), 3);
+        assert.equal(await directRows.count(), initialRowCounts[index]);
       }
 
       const moving = bands[0].getByTestId("floor-supervision-card").filter({ hasText: "Tide Lock Controls" });
       assert.match(await moving.innerText(), /Feature/);
       assert.match(await moving.innerText(), /Part of Gate loop/);
       assert.doesNotMatch(await moving.innerText(), /Reviewing tide lock scroll checks/);
+      assert.equal(await moving.locator("details.floor-supervision-reason").count(), 0, "short reason stays plain text");
       await moving.getByRole("button", { name: "Inspect Tide Lock Controls" }).click();
       const inspector = page.getByTestId("floor-inspector");
       await inspector.waitFor();
       assert.match(await inspector.innerText(), /Reviewing tide lock scroll checks from an earlier turn\./);
       await page.getByTestId("floor-inspector-close").click();
       assert.equal(await inspector.count(), 0);
+
+      const frozenMore = bands[1].getByRole("button", { name: /^\d+ more/ });
+      if (await frozenMore.count() > 0) await frozenMore.click();
+      const longCard = bands[1].getByTestId("floor-supervision-card").filter({ hasText: "Hold berth gate 1" });
+      const reasonDetails = longCard.locator("details.floor-supervision-reason");
+      const reasonBox = await reasonDetails.locator("summary").boundingBox();
+      const cardBox = await longCard.boundingBox();
+      assert.ok(reasonBox && cardBox && reasonBox.x + reasonBox.width <= cardBox.x + cardBox.width - 7,
+        `truncated reason summary overflows card (${JSON.stringify({ reasonBox, cardBox })})`);
+      await reasonDetails.locator("summary").click();
+      assert.match(await reasonDetails.locator("p").innerText(), /staging operator before starting/);
+      if (await bands[1].getByRole("button", { name: /^Show fewer/ }).count() > 0) {
+        await bands[1].getByRole("button", { name: /^Show fewer/ }).click();
+      }
+
+      const movingMore = bands[0].getByRole("button", { name: /^\d+ more/ });
+      if (await movingMore.count() > 0) await movingMore.click();
+      const group = bands[0].locator("details.floor-supervision-group").filter({ hasText: "Harbor Safety Pack" });
+      assert.equal(await group.count(), 1);
+      assert.match(await group.locator("summary").innerText(), /Parts 1–2 moving/);
+      await group.locator("summary").click();
+      assert.equal(await group.getByTestId("floor-supervision-card").count(), 2);
+      await group.locator("summary").click();
+      if (await bands[0].getByRole("button", { name: /^Show fewer/ }).count() > 0) {
+        await bands[0].getByRole("button", { name: /^Show fewer/ }).click();
+      }
 
       const summary = preview.locator(".floor-supervision-landed summary");
       const landed = preview.locator(".floor-supervision-landed").getByTestId("floor-supervision-card");
@@ -1568,6 +1653,7 @@ test("Floor supervision opt-in shows one state per card with One Chat and stacks
       const map = page.getByTestId("floor-supervision-map");
       await map.click();
       await page.getByTestId(mapTestId).waitFor();
+      assert.match(await map.innerText(), /Back to Floor/);
       assert.equal(await preview.count(), 0);
       await map.click();
       await preview.waitFor();

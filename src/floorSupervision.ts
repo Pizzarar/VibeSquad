@@ -26,7 +26,7 @@ type FloorSupervisionItem =
   | { source: "finished"; item: FloorModel["finished"][number] }
   | { source: "map"; item: FloorModel["mapTiles"][number] };
 
-type CurrentState = { state: FloorSupervisionState; reason: string };
+type CurrentState = { state: FloorSupervisionState; reason: string; fullReason?: string };
 type CardContext = {
   /** Stable timeline row key (or source key when there is no row). */
   key: string;
@@ -35,6 +35,7 @@ type CardContext = {
   scope: FloorSupervisionScope | null;
   outcome: string | null;
   part: FloorSupervisionPart | null;
+  canonicalPart?: boolean;
 };
 export type FloorSupervisionCard = CardContext & CurrentState;
 export type FloorSupervisionLandedCard = CardContext & { endedAt: number | null };
@@ -68,7 +69,10 @@ function current(state: FloorSupervisionState, reason: string): CurrentState {
   // Leave room for the ellipsis and keep a surrogate pair intact.
   const next = reason.charCodeAt(end);
   if (next >= 0xdc00 && next <= 0xdfff) end--;
-  return { state, reason: `${reason.slice(0, end).trimEnd()}…` };
+  const prefix = reason.slice(0, end);
+  const boundary = prefix.lastIndexOf(" ");
+  const summary = reason[end] !== " " && boundary >= 30 ? prefix.slice(0, boundary) : prefix;
+  return { state, reason: `${summary.trimEnd()}…`, fullReason: reason };
 }
 
 /** Classify first-screen work. Landed rows and Map-only context return null. */
@@ -154,7 +158,7 @@ function partLookup(options: Options) {
       }
     }
   }
-  return (ref: string | undefined, agents: readonly string[], feature: string | undefined) => {
+  const exact = (ref: string | undefined, agents: readonly string[]) => {
     if (ref) return byRef.get(ref) ?? null;
     const refs = new Set(agents.flatMap(agent => {
       const exact = agentRefs.get(agent);
@@ -163,12 +167,17 @@ function partLookup(options: Options) {
     if (refs.size) return refs.size === 1 ? byRef.get([...refs][0]) ?? null : null;
     const mapped = new Set(agents.filter(agent => byAgent.has(agent)).map(agent => byAgent.get(agent)));
     if (mapped.size) return mapped.size === 1 ? [...mapped][0] ?? null : null;
-    return byFeature.get(featureKey(feature)) ?? null;
+    return undefined;
   };
+  return { exact, byFeature: (feature: string | undefined) => byFeature.get(featureKey(feature)) ?? null };
 }
 
 const recordedScopes = { milestone: "Milestone", feature: "Feature", project: "Project" } as const;
 const idKey = (id: string) => id.trim().toLowerCase();
+function recordedScope(kind: string | undefined): FloorSupervisionScope | null {
+  const key = idKey(kind ?? "");
+  return Object.hasOwn(recordedScopes, key) ? recordedScopes[key as keyof typeof recordedScopes] : null;
+}
 
 function completionLookup({ projectId, status }: Options) {
   const works = new Map<string, SchedulerWork | null>();
@@ -197,7 +206,7 @@ function completionLookup({ projectId, status }: Options) {
       ? task.completion : undefined;
     const attempts = work?.dispatch?.attempts;
     return {
-      scope: completion?.scope ? recordedScopes[completion.scope] : null,
+      scope: recordedScope(completion?.scope) ?? recordedScope(work?.kind),
       outcome: completion?.outcomes[0]?.detail ?? null,
       agentIds: (Array.isArray(attempts) ? attempts : []).flatMap(attempt =>
         typeof attempt?.agentId === "string" && attempt.agentId
@@ -258,16 +267,22 @@ export function buildFloorSupervision(model: FloorModel, options: Options): Floo
     seen.add(key);
 
     const evidence = options.evidenceByRowKey?.get(key);
-    const recorded = lookupCompletion(entry.source === "finished" ? entry.item.completionWorkId : undefined);
+    const workId = entry.source === "finished" ? entry.item.completionWorkId
+      : entry.source === "moving" ? (entry.item.workIds?.length === 1 ? entry.item.workIds[0] : undefined)
+        : entry.source === "unblock" ? entry.item.workId ?? undefined
+          : entry.source !== "map" && key.startsWith("work:") ? key.slice(5) : undefined;
+    const recorded = lookupCompletion(workId);
     const feature = textFeature(key) ?? textFeature(inspector?.featureKey);
+    const agentId = entry.source === "moving" || entry.source === "unblock" ? entry.item.agentId : inspector?.agentId;
+    const exactPart = lookupPart.exact(evidence?.partRef, agentId ? [agentId, ...recorded.agentIds] : recorded.agentIds);
     const context: CardContext = {
       key,
       title: item.title,
       inspectKey: inspector ? item.key : null,
-      scope: evidence?.scope ?? recorded.scope ?? (textFeature(key) ? "Feature" : null),
-      outcome: clean(evidence?.outcome) ?? recorded.outcome ?? (landed ? "Added to the project" : null),
-      part: lookupPart(evidence?.partRef,
-        inspector?.agentId ? [inspector.agentId, ...recorded.agentIds] : recorded.agentIds, feature),
+      scope: evidence?.scope ?? recorded.scope ?? (textFeature(key) || (entry.source === "map" && textFeature(item.key)) ? "Feature" : null),
+      outcome: clean(evidence?.outcome) ?? (entry.source === "finished" ? recorded.outcome : null) ?? (landed ? "Added to the project" : null),
+      part: exactPart === undefined ? lookupPart.byFeature(feature) : exactPart,
+      canonicalPart: Boolean(exactPart),
     };
 
     if (landed) {
@@ -288,4 +303,46 @@ export function buildFloorSupervision(model: FloorModel, options: Options): Floo
   columns.frozen.push(...quiet);
   columns.landed.todayCount = columns.landed.todayItems.length;
   return columns;
+}
+
+export type FloorSupervisionRow =
+  | { key: string; card: FloorSupervisionCard }
+  | { key: string; title: string; summary: string; cards: FloorSupervisionCard[] };
+
+/** Keep the first appearance of each promise in this band's ordering. */
+export function groupSupervisionRows(cards: readonly FloorSupervisionCard[], promises: readonly TimelinePromise[]): FloorSupervisionRow[] {
+  const byId = new Map(promises.map(promise => [promise.id, promise]));
+  const grouped = new Map<string, FloorSupervisionCard[]>();
+  for (const card of cards) {
+    if (!card.canonicalPart || !card.part) continue;
+    const id = card.part.promiseId;
+    const siblings = grouped.get(id) ?? [];
+    siblings.push(card);
+    grouped.set(id, siblings);
+  }
+  const emitted = new Set<string>();
+  return cards.flatMap<FloorSupervisionRow>(card => {
+    const id = card.canonicalPart && card.part?.promiseId;
+    const promise = id ? byId.get(id) : undefined;
+    const siblings = promise ? grouped.get(promise.id) : undefined;
+    if (!promise || !siblings || siblings.length < 2 || !clean(promise.title)) return [{ key: card.key, card }];
+    if (emitted.has(promise.id)) return [];
+    emitted.add(promise.id);
+    const parts = new Set(siblings.map(sibling => sibling.part?.partId));
+    const numbers = promise.parts.flatMap((part, index) => parts.has(part.id) ? [index + 1] : []);
+    const first = numbers[0];
+    const last = numbers[numbers.length - 1];
+    const partLabel = numbers.length === 1 ? `Part ${first}`
+      : numbers.length === parts.size && last - first + 1 === numbers.length ? `Parts ${first}–${last}`
+        : `${parts.size} parts`;
+    const status = { moving: "moving", frozen: "frozen", coming: "waiting" }[card.state];
+    const count = parts.size < siblings.length ? ` · ${siblings.length} items` : "";
+    return [{ key: `promise-group:${promise.id}`, title: promise.title, summary: `${partLabel} ${status}${count}`, cards: siblings }];
+  });
+}
+
+export function fitSupervisionRows(total: number, height: number, rowHeight: number, gap: number, moreHeight: number): number {
+  if (!total || rowHeight <= 0) return 0;
+  if (total * (rowHeight + gap) - gap <= height) return total;
+  return Math.max(0, Math.floor((height - moreHeight + gap) / (rowHeight + gap)));
 }

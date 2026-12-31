@@ -8,8 +8,16 @@
   max-height: none;
 }
 
+.floor-win[data-supervision-preview="supervision"] .floor-body {
+  scrollbar-gutter: stable;
+}
+
 .floor-supervision {
+  --supervision-card-gap: 6px;
+  --supervision-more-height: 24px;
+  --supervision-row-height: 82px;
   display: grid;
+  flex: none;
   gap: 10px;
   min-width: 0;
   font-family: var(--fl-font-ui);
@@ -54,7 +62,7 @@
 
 .floor-supervision-cards {
   display: grid;
-  gap: 6px;
+  gap: var(--supervision-card-gap);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -67,6 +75,119 @@
   padding: 7px 8px;
   border: 1px solid var(--fl-line);
   background: var(--fl-panel);
+}
+
+.floor-supervision-count,
+.floor-supervision-missing,
+.floor-supervision-group-summary,
+.floor-supervision-reason {
+  color: var(--fl-muted);
+}
+
+.floor-supervision-count,
+.floor-supervision-missing {
+  font-size: var(--fl-fs-xs);
+}
+
+.floor-supervision-missing {
+  flex: none;
+  padding-block: 2px;
+  line-height: 1.2;
+}
+
+.floor-supervision-group > summary {
+  position: relative;
+  align-content: center;
+  cursor: pointer;
+  list-style: none;
+  padding-inline-end: 24px;
+}
+
+.floor-supervision-group > summary::-webkit-details-marker {
+  display: none;
+}
+
+.floor-supervision-group > summary::after {
+  content: "▸";
+  position: absolute;
+  inset-inline-end: 8px;
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+  color: var(--fl-muted);
+}
+
+.floor-supervision-group[open] > summary::after {
+  content: "▾";
+}
+
+.floor-supervision-group > ul {
+  border-inline-start: 1px solid var(--fl-line);
+  margin: 6px 0 0 8px;
+  padding-inline-start: 6px;
+}
+
+.floor-supervision-reason {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.floor-supervision-reason > summary {
+  display: block;
+  min-width: 0;
+  cursor: pointer;
+  list-style: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.floor-supervision-reason > summary::-webkit-details-marker {
+  display: none;
+}
+
+.floor-supervision-reason > summary::before {
+  content: "▸ ";
+  color: var(--fl-muted);
+}
+
+.floor-supervision-reason[open] > summary::before {
+  content: "▾ ";
+}
+
+p.floor-supervision-reason {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.floor-supervision-reason[open] > p {
+  padding-block: 4px;
+  color: var(--fl-text);
+}
+
+.floor-supervision .floor-supervision-more {
+  height: var(--supervision-more-height);
+}
+
+@container floor-win (width > 620px) {
+  .floor-supervision-card[data-compact],
+  .floor-supervision-group > summary {
+    align-content: start;
+    min-height: var(--supervision-row-height);
+  }
+
+  .floor-supervision-group > summary {
+    align-content: center;
+  }
+
+  .floor-supervision-card[data-compact] .floor-supervision-title,
+  .floor-supervision-card[data-compact] .floor-supervision-meta p {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 
 .floor-supervision-card-head,
@@ -116,6 +237,7 @@
   border: 1px solid var(--fl-line);
   color: var(--fl-text);
   font-size: var(--fl-fs-xs);
+  line-height: 1.2;
 }
 
 .floor-supervision-empty {
@@ -136,12 +258,20 @@
   margin-bottom: 8px;
 }
 
-.floor-supervision-landed summary:focus-visible {
+.floor-supervision summary:focus-visible {
   outline: 2px solid var(--fl-focus);
   outline-offset: 2px;
 }
 
 @container floor-win (max-width: 620px) {
+  .floor-supervision {
+    --supervision-row-height: 0px;
+  }
+
+  .floor-win[data-supervision-preview="map"] .floor-head-left {
+    flex: 1 0 100%;
+  }
+
   .floor-win[data-supervision-preview="supervision"] .floor-body {
     padding-inline-start: max(5px, env(safe-area-inset-left));
     padding-inline-end: max(5px, env(safe-area-inset-right));
@@ -155,6 +285,12 @@
 
   .floor-supervision-bands {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .floor-supervision-reason > summary {
+    min-height: 44px;
+    align-content: center;
+    white-space: normal;
   }
 
   .floor-supervision-landed summary {

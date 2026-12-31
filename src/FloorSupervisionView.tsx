@@ -1,5 +1,7 @@
-import { useState } from "react";
-import type { FloorSupervisionCard, FloorSupervisionLandedCard, FloorSupervisionModel, FloorSupervisionState } from "./floorSupervision";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { fitSupervisionRows, groupSupervisionRows } from "./floorSupervision";
+import type { FloorSupervisionCard, FloorSupervisionLandedCard, FloorSupervisionModel } from "./floorSupervision";
+import type { TimelinePromise } from "./timelinePromiseLogic";
 import "./floorSupervision.css";
 
 const bands = [
@@ -7,20 +9,23 @@ const bands = [
   { state: "frozen", label: "Frozen", empty: "Nothing frozen" },
   { state: "coming", label: "Coming", empty: "Nothing queued" },
 ] as const;
+
 type FloorSupervisionViewProps = {
   data: FloorSupervisionModel;
+  promises?: readonly TimelinePromise[];
   onOpenInspector: (key: string) => void;
 };
 
-const CARD_CAP = 3;
+const PHONE_CAP = 3;
 
-function Card({ card, onOpenInspector }: {
+function Card({ card, onOpenInspector, compact = false }: {
   card: FloorSupervisionCard | FloorSupervisionLandedCard;
   onOpenInspector: FloorSupervisionViewProps["onOpenInspector"];
+  compact?: boolean;
 }) {
   const inspectKey = card.inspectKey;
   return (
-    <li className="floor-supervision-card" data-testid="floor-supervision-card">
+    <li className="floor-supervision-card" data-compact={compact || undefined} data-testid="floor-supervision-card">
       <div className="floor-supervision-card-head">
         <strong className="floor-supervision-title" title={card.title}>{card.title}</strong>
         {inspectKey && (
@@ -29,48 +34,120 @@ function Card({ card, onOpenInspector }: {
           </button>
         )}
       </div>
-      {(card.scope || card.part) && (
-        <div className="floor-supervision-meta">
-          {card.scope && <span className="floor-supervision-scope">{card.scope}</span>}
-          {card.part && <p title={`Part of ${card.part.title}`}>Part of {card.part.title}</p>}
-        </div>
-      )}
-      {"reason" in card && <p className="floor-supervision-reason" title={card.reason}>{card.reason}</p>}
+      <div className="floor-supervision-meta">
+        {card.scope
+          ? <span className="floor-supervision-scope">{card.scope}</span>
+          : <span className="floor-supervision-missing" title="Scope metadata is missing">Scope unrecorded</span>}
+        {card.part && <p title={`Part of ${card.part.title}`}>Part of {card.part.title}</p>}
+      </div>
+      {"reason" in card && (card.fullReason ? (
+        <details className="floor-supervision-reason">
+          <summary aria-label={`Reason for ${card.title}: ${card.fullReason}`}>{card.reason}</summary>
+          <p>{card.fullReason}</p>
+        </details>
+      ) : (
+        <p className="floor-supervision-reason" title={card.reason}>{card.reason}</p>
+      ))}
       {card.outcome && <p className="floor-supervision-outcome" title={card.outcome}>{card.outcome}</p>}
     </li>
   );
 }
 
-export function FloorSupervisionView({ data, onOpenInspector }: FloorSupervisionViewProps) {
-  const [expanded, setExpanded] = useState<Partial<Record<FloorSupervisionState, boolean>>>({});
+function Band({ band, rows, count, onOpenInspector }: {
+  band: typeof bands[number];
+  rows: ReturnType<typeof groupSupervisionRows>;
+  count: number;
+  onOpenInspector: FloorSupervisionViewProps["onOpenInspector"];
+}) {
+  const section = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [cap, setCap] = useState(PHONE_CAP);
+  const { state, label, empty } = band;
+  const total = rows.length;
+  const hidden = Math.max(0, total - cap);
 
+  useLayoutEffect(() => {
+    const bandEl = section.current!;
+    const headingEl = heading.current!;
+    const floor = bandEl.closest<HTMLElement>(".floor-supervision")!;
+    const body = floor.parentElement!;
+    const landed = floor.querySelector<HTMLElement>(".floor-supervision-landed")!;
+    const summary = landed.querySelector("summary")!;
+    const pixels = (value: string) => Number.parseFloat(value) || 0;
+
+    const measure = () => {
+      const floorStyle = getComputedStyle(floor);
+      const rowHeight = pixels(floorStyle.getPropertyValue("--supervision-row-height"));
+      if (!rowHeight) {
+        setCap(PHONE_CAP);
+        return;
+      }
+      const bodyStyle = getComputedStyle(body);
+      const landedStyle = getComputedStyle(landed);
+      const bandStyle = getComputedStyle(bandEl);
+      const cardGap = pixels(floorStyle.getPropertyValue("--supervision-card-gap"));
+      const bandGap = pixels(bandStyle.rowGap);
+      // These inputs exclude the rendered row count and open disclosures.
+      const height = body.clientHeight - pixels(bodyStyle.paddingTop) - pixels(bodyStyle.paddingBottom)
+        - pixels(floorStyle.rowGap) - summary.offsetHeight - pixels(landedStyle.paddingTop)
+        - pixels(landedStyle.paddingBottom) - pixels(landedStyle.borderTopWidth) - pixels(landedStyle.borderBottomWidth)
+        - (headingEl.getBoundingClientRect().bottom - bandEl.getBoundingClientRect().top) - bandGap
+        - pixels(bandStyle.paddingBottom) - pixels(bandStyle.borderBottomWidth);
+      const moreHeight = pixels(floorStyle.getPropertyValue("--supervision-more-height"));
+      // With zero rows only the button remains, with no second band gap.
+      setCap(fitSupervisionRows(total, height, rowHeight, cardGap, moreHeight + bandGap));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    for (const element of [body, headingEl, summary]) observer.observe(element);
+    return () => observer.disconnect();
+  }, [total]);
+
+  const open = expanded && hidden > 0;
+  const visibleRows = rows.slice(0, open ? total : cap);
+  return (
+    <section ref={section} className="floor-supervision-band" data-state={state} aria-label={label}>
+      <h2 ref={heading}>{label} <span className="floor-supervision-count">{count}</span></h2>
+      {total === 0 && <p className="floor-supervision-empty">{empty}</p>}
+      {visibleRows.length > 0 && (
+        <ul className="floor-supervision-cards">
+          {visibleRows.map(row => "card" in row
+            ? <Card key={`card:${row.key}`} card={row.card} compact onOpenInspector={onOpenInspector} />
+            : (
+              <li key={row.key}>
+                <details className="floor-supervision-group">
+                  <summary className="floor-supervision-card">
+                    <strong className="floor-supervision-title" title={row.title}>{row.title}</strong>
+                    <span className="floor-supervision-group-summary">{row.summary}</span>
+                  </summary>
+                  <ul className="floor-supervision-cards">
+                    {row.cards.map(card => <Card key={card.key} card={card} onOpenInspector={onOpenInspector} />)}
+                  </ul>
+                </details>
+              </li>
+            ))}
+        </ul>
+      )}
+      {hidden > 0 && (
+        <button type="button" className="floor-btn floor-supervision-more" aria-expanded={open}
+          aria-label={open ? `Show fewer ${label.toLowerCase()} rows` : `${hidden} more ${label.toLowerCase()} rows`}
+          onClick={() => setExpanded(!open)}>
+          {open ? "Show fewer" : `${hidden} more`}
+        </button>
+      )}
+    </section>
+  );
+}
+
+export function FloorSupervisionView({ data, promises, onOpenInspector }: FloorSupervisionViewProps) {
+  const columns = useMemo(() => bands.map(({ state }) => groupSupervisionRows(data[state], promises ?? [])), [data, promises]);
   return (
     <div className="floor-supervision" data-testid="floor-supervision">
       <div className="floor-supervision-bands">
-        {bands.map(({ state, label, empty }) => {
-          const cards = data[state];
-          const open = expanded[state] === true;
-          const hidden = Math.max(0, cards.length - CARD_CAP);
-          return (
-            <section className="floor-supervision-band" key={state} data-state={state} aria-label={label}>
-              <h2>{label}</h2>
-              {cards.length === 0 ? <p className="floor-supervision-empty">{empty}</p> : (
-                <ul className="floor-supervision-cards">
-                  {cards.slice(0, open ? cards.length : CARD_CAP).map(card =>
-                    <Card key={card.key} card={card} onOpenInspector={onOpenInspector} />
-                  )}
-                </ul>
-              )}
-              {hidden > 0 && (
-                <button type="button" className="floor-btn" aria-expanded={open}
-                  aria-label={open ? `Show fewer ${label.toLowerCase()} items` : `${hidden} more ${label.toLowerCase()} items`}
-                  onClick={() => setExpanded(previous => ({ ...previous, [state]: !open }))}>
-                  {open ? "Show fewer" : `${hidden} more`}
-                </button>
-              )}
-            </section>
-          );
-        })}
+        {bands.map((band, index) => (
+          <Band key={band.state} band={band} rows={columns[index]} count={data[band.state].length} onOpenInspector={onOpenInspector} />
+        ))}
       </div>
       <details className="floor-supervision-landed">
         <summary>{data.landed.todayCount} landed today</summary>
