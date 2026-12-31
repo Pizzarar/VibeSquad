@@ -1715,7 +1715,6 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             }
           } else {
             const turnCancelled = cancelling || stopped || r?.stopReason === 'cancelled';
-            const heldPostCompact = postCompactHeld;
             postCompactHeld = null;
             if (compactPrompt) compactStarted = false;
             else if (!compactSeen && !compactStarted) compactReArmed = false;
@@ -1725,12 +1724,6 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               compactHeld = null;
             } else {
               if (compactHeld) { ctxNow = compactHeld.used; emit('usage', { contextTokens: compactHeld.used, contextMax: compactHeld.size }); } // an ordinary turn after all
-              else if (heldPostCompact && !turnCancelled && r?.stopReason === 'end_turn' && !tok) {
-                // Completed turn with a single usage_update and no PromptResponse.usage (e.g. a real reading without streaming chunks).
-                postCompact = false;
-                ctxNow = heldPostCompact.used;
-                emit('usage', { contextTokens: heldPostCompact.used, contextMax: heldPostCompact.size });
-              }
               let estimated = false;
               if (!tok && ctxNow > 0 && ctxStart !== null) {
                 const promptTokens = Math.ceil(text.length / 4);
@@ -1749,9 +1742,6 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               if (ctxAgy !== undefined || (turnTokens !== undefined && (!postCompact || (!turnCancelled && turnTokens > 0)))) {
                 if (postCompact && !turnCancelled) postCompact = false;
                 usage = { contextTokens: ctxNow > 0 ? ctxNow : (ctxAgy ?? turnTokens), ...(estimated ? { estimated: true } : {}) };
-              } else if (postCompact && !turnCancelled && turnHasModelOutput) {
-                // A completed turn that produced model output clears postCompact so later turns are never stuck.
-                postCompact = false;
               }
             }
           }
