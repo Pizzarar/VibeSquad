@@ -78,6 +78,8 @@ function makeLead(id, repo, lane, extra = {}) {
     title: `Lead ${lane}`,
     cwd: repo,
     status: "idle",
+    wakeVersion: 1,
+    wakeOrigins: [],
     labels: { team: "vibesquad", lane, role: "lead", ord: "1", ...(extra.labels ?? {}) },
   };
 }
@@ -125,7 +127,17 @@ function makeHarness(sb, agents, pluginOverrides = {}) {
 
 test("L3: spawn hold blocker from Buddy caller wakes the live lane lead", withSandbox(async (sb) => {
   const lead = makeLead("rn-bug-lead", sb.repo, "bug-chaser");
-  const h = makeHarness(sb, new Map([[lead.id, lead]]));
+  const buddy = {
+    id: "rn-bug-buddy",
+    title: "Buddy bug-chaser",
+    cwd: sb.repo,
+    status: "idle",
+    role: "brainstorm",
+    wakeVersion: 1,
+    wakeOrigins: [],
+    labels: { team: "vibesquad", lane: "bug-chaser", role: "brainstorm" },
+  };
+  const h = makeHarness(sb, new Map([[lead.id, lead], [buddy.id, buddy]]));
   try {
     h.scanLogs(true);
     const file = spawnStreakPath({ VIBESQUAD_HOME: sb.home });
