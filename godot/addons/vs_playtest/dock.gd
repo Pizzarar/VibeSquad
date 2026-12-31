@@ -74,6 +74,7 @@ func _init() -> void:
 	_title = Label.new()
 	_title.text = "VibeSquad Playtest"
 	_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_title.add_theme_color_override("font_color", Color.WHITE)
 	hrow.add_child(_title)
 	_bug = Button.new()
@@ -255,7 +256,7 @@ func apply_scale(s: float) -> void:
 	for c in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
 		_bug.add_theme_color_override(c, Color("1a1020"))
 	_title.add_theme_font_size_override("font_size", int(round(fs * 1.15)))
-	custom_minimum_size = Vector2(BASE_WIDTH * ui_scale, 0)
+	custom_minimum_size = Vector2.ZERO
 
 
 func _box(bg: Color, border: Color, bw: int) -> StyleBoxFlat:
@@ -270,7 +271,8 @@ func _box(bg: Color, border: Color, bw: int) -> StyleBoxFlat:
 
 ## Places the dock flush right, full height, inside a viewport of `vp` pixels.
 func layout(vp: Vector2) -> void:
-	var w := BASE_WIDTH * ui_scale
+	var w := minf(BASE_WIDTH * ui_scale, maxf(vp.x, 0.0))
+	custom_minimum_size = Vector2(w, 0)
 	size = Vector2(w, vp.y)
 	position = Vector2(vp.x - w, 0)
 

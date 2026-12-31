@@ -2039,6 +2039,19 @@ func _test_review() -> void:
 	on._input(_key_event(KEY_TAB))
 	check(dock.tabs.current_tab == 1 and review._list.item_count == 3 and review._index == 1, "review: Tab opens saved encounter")
 	check(dock._intent_toggle.is_visible_in_tree() and dock._bucket_toggle.is_visible_in_tree(), "review: report settings are available beside the Flag action")
+	var saved_vp: Vector2 = root.get_visible_rect().size
+	dock.layout(Vector2(320, 720))
+	await process_frame
+	dock.layout(Vector2(320, 720))
+	await process_frame
+	var narrow_vp := Rect2(Vector2.ZERO, Vector2(320, 720))
+	check(narrow_vp.encloses(dock.get_global_rect()) and narrow_vp.encloses(dock._intent_toggle.note.get_global_rect()) and narrow_vp.encloses(dock._intent_toggle.apply.get_global_rect()), "review: dock and Note/Apply fit inside 320px viewport")
+	dock.set_intent("note")
+	await process_frame
+	check(narrow_vp.encloses(dock._intent_toggle.note.get_global_rect()) and narrow_vp.encloses(dock._bucket_toggle.buttons["change"].get_global_rect()), "review: active Note and bucket fit inside 320px viewport")
+	dock.set_intent("apply")
+	dock.layout(saved_vp)
+	await process_frame
 	check(review._links.get_child_count() == 1 and review._links.get_child(0).text == "dial-room:coin-reward-step", "review: only library text shown")
 	on._input(_key_event(KEY_UP))
 	check(review._index == 0, "review: Up")
