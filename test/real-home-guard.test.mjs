@@ -1,7 +1,9 @@
+import "./setup/hermetic.mjs";
 // Under a test runner nothing reads the developer's real ~/.vibesquad teams.json or talks to the real runner,
 // even when a test forgot to set VIBESQUAD_HOME / VIBESQUAD_IGNORE_HOME_TEAMS.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +13,7 @@ import { RunnerClient, readDiscovery, runnerHome } from "../server/backend/runne
 import { appendLog as appendHookLog } from "../server/hooks/agent-duties.ts";
 import { logDriftMetric } from "../server/bug-lane-backfill.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
+import { teamLogWriter } from "../runner/server.mjs";
 
 const real = path.join(os.homedir(), ".vibesquad");
 
@@ -117,7 +120,97 @@ test("runner client on the real home: no discovery, no request, no start", async
   }
 });
 
-test("shared log writers never write into the real home under the test runner unless VS_ALLOW_REAL_HOME=1", () => {
+test("CLI pin changes skip both logs in the real home unless explicitly allowed", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-cli-log-guard-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, "home");
+  const teamsFile = path.join(dir, "teams.json");
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, "local-token"), "a".repeat(64));
+  fs.writeFileSync(teamsFile, JSON.stringify({ teams: [{
+    id: "vibesquad", name: "VibeSquad", paths: [], lanes: [
+      { id: "vibesquad", name: "VibeSquad", hub: true, state: "pinned" },
+      { id: "art", name: "Art", state: "pinned" },
+    ],
+  }] }));
+  const run = (verb, allow) => {
+    const result = spawnSync(process.execPath, ["cli/vs.mjs", "pin", verb, "art", "--team", "vibesquad"], {
+      cwd: path.join(import.meta.dirname, ".."),
+      env: { PATH: process.env.PATH, NODE_ENV: "test", VIBESQUAD_HOME: home, VIBESQUAD_ROOT: dir,
+        VIBESQUAD_TEAMS_FILE: teamsFile, VS_TEST_REAL_HOME: home, VS_ALLOW_REAL_HOME: allow },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  run("hide", "0");
+  for (const subdir of ["teams", "logs"]) assert.equal(fs.existsSync(path.join(home, subdir)), false, subdir);
+  run("unhide", "1");
+  for (const file of ["teams/vibesquad/log.jsonl", "logs/vibesquad--art.jsonl"]) {
+    const entry = JSON.parse(fs.readFileSync(path.join(home, file), "utf8"));
+    assert.match(entry.text, /^vs pin unhide Art/);
+  }
+});
+
+test("runner teamLogWriter skips both logs in the real home", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-runner-log-guard-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const realHome = path.join(dir, "real");
+  const prevReal = process.env.VS_TEST_REAL_HOME;
+  const prevAllow = process.env.VS_ALLOW_REAL_HOME;
+  t.after(() => {
+    if (prevReal === undefined) delete process.env.VS_TEST_REAL_HOME; else process.env.VS_TEST_REAL_HOME = prevReal;
+    if (prevAllow === undefined) delete process.env.VS_ALLOW_REAL_HOME; else process.env.VS_ALLOW_REAL_HOME = prevAllow;
+  });
+  process.env.VS_TEST_REAL_HOME = realHome;
+  delete process.env.VS_ALLOW_REAL_HOME;
+  const write = teamLogWriter(realHome);
+  const entry = { team: "t", lane: "l", text: "runner metric" };
+  write(entry);
+  assert.equal(fs.existsSync(realHome), false);
+  process.env.VS_ALLOW_REAL_HOME = "1";
+  write(entry);
+  for (const file of ["teams/t/log.jsonl", "logs/t--l.jsonl"]) {
+    assert.equal(JSON.parse(fs.readFileSync(path.join(realHome, file), "utf8")).text, entry.text);
+  }
+});
+
+test("runner teamLogWriter skips both logs when a destination path under a temp home symlinks into the real home", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vs-runner-log-symlink-guard-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const realHome = path.join(dir, "real");
+  const testHome = path.join(dir, "test-home");
+  fs.mkdirSync(realHome);
+  fs.mkdirSync(testHome);
+  const prevReal = process.env.VS_TEST_REAL_HOME;
+  const prevAllow = process.env.VS_ALLOW_REAL_HOME;
+  t.after(() => {
+    if (prevReal === undefined) delete process.env.VS_TEST_REAL_HOME; else process.env.VS_TEST_REAL_HOME = prevReal;
+    if (prevAllow === undefined) delete process.env.VS_ALLOW_REAL_HOME; else process.env.VS_ALLOW_REAL_HOME = prevAllow;
+  });
+  process.env.VS_TEST_REAL_HOME = realHome;
+  delete process.env.VS_ALLOW_REAL_HOME;
+  const write = teamLogWriter(testHome);
+  const entry = { team: "t", lane: "l", text: "symlinked runner metric" };
+
+  const logsTarget = path.join(realHome, "logs");
+  const logsLink = path.join(testHome, "logs");
+  fs.mkdirSync(logsTarget);
+  fs.symlinkSync(logsTarget, logsLink, "junction");
+  write(entry);
+  assert.equal(fs.existsSync(path.join(logsTarget, "t--l.jsonl")), false);
+  assert.equal(fs.existsSync(path.join(testHome, "teams", "t", "log.jsonl")), false);
+  fs.unlinkSync(logsLink);
+
+  const teamsTarget = path.join(realHome, "teams");
+  const teamsLink = path.join(testHome, "teams");
+  fs.mkdirSync(teamsTarget);
+  fs.symlinkSync(teamsTarget, teamsLink, "junction");
+  write(entry);
+  assert.equal(fs.existsSync(path.join(testHome, "logs", "t--l.jsonl")), false);
+  assert.equal(fs.existsSync(path.join(teamsTarget, "t", "log.jsonl")), false);
+});
+
+test("shared log writers never write into the real home under the test runner unless VS_ALLOW_REAL_HOME=1", (t) => {
   const fakeRealHome = fs.mkdtempSync(path.join(os.tmpdir(), "vs-log-guard-"));
   const prevReal = process.env.VS_TEST_REAL_HOME;
   const prevHome = process.env.VIBESQUAD_HOME;
@@ -126,8 +219,13 @@ test("shared log writers never write into the real home under the test runner un
   process.env.VIBESQUAD_HOME = fakeRealHome;
   delete process.env.VS_ALLOW_REAL_HOME;
   try {
+    const warn = t.mock.method(console, "warn", () => {});
     appendHookLog("t", { agent: "plugin", lane: "l", type: "metric", text: "blocked hook log" });
+    appendHookLog("other", { agent: "plugin", lane: "l", type: "metric", text: "another blocked hook log" });
     assert.equal(fs.existsSync(path.join(fakeRealHome, "teams", "t", "log.jsonl")), false);
+    assert.equal(fs.existsSync(path.join(fakeRealHome, "teams", "other", "log.jsonl")), false);
+    assert.equal(warn.mock.callCount(), 1);
+    assert.match(warn.mock.calls[0].arguments[0], /skipped.*HOME.*VIBESQUAD_HOME/i);
 
     logDriftMetric({ id: "t", lanes: [{ id: "l", hub: true }] }, "blocked drift log", fakeRealHome);
     assert.equal(fs.existsSync(path.join(fakeRealHome, "teams", "t", "log.jsonl")), false);
@@ -145,6 +243,7 @@ test("shared log writers never write into the real home under the test runner un
     assert.equal(fs.existsSync(path.join(fakeRealHome, "logs", "t--l.jsonl")), true);
     const lines = fs.readFileSync(path.join(fakeRealHome, "teams", "t", "log.jsonl"), "utf8").trim().split("\n");
     assert.equal(lines.length, 2);
+    assert.equal(warn.mock.callCount(), 1);
   } finally {
     if (prevReal === undefined) delete process.env.VS_TEST_REAL_HOME; else process.env.VS_TEST_REAL_HOME = prevReal;
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;

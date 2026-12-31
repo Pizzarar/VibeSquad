@@ -2204,13 +2204,21 @@ async function countBranchReviewFails(
   return failed.size;
 }
 
+let warnedAboutTestLogSkip = false;
+
 export function appendLog(
   team: string,
   entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] },
   opts?: { maxText?: number },
 ): void {
   const file = logPath(team);
-  if (isForbiddenRealHome(file)) return;
+  if (isForbiddenRealHome(file)) {
+    if (!warnedAboutTestLogSkip) {
+      warnedAboutTestLogSkip = true;
+      console.warn("[vibesquad] Skipped a team log write to the real VibeSquad home under a test runner. Check HOME and set VIBESQUAD_HOME to a temporary directory.");
+    }
+    return;
+  }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const maxText = opts?.maxText ?? MAX_TEXT;
   const full: LogEntry = {

@@ -48,6 +48,7 @@ import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTur
 import { reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
+import { isForbiddenRealHome } from "../server/test-guard.mjs";
 import { resolveTeam as resolveRegistryTeam } from "../server/registry-resolve.mjs";
 import {
   addTimelinePromisePiece,
@@ -682,11 +683,13 @@ function readLog(identity) {
 }
 
 function appendLog(identity, entry) {
+  const teamFile = logFile(identity);
+  const laneFile = laneLogFile(identity);
+  if (isForbiddenRealHome(teamFile) || isForbiddenRealHome(laneFile)) return;
   fs.mkdirSync(identity.teamDir, { recursive: true });
   const line = JSON.stringify(entry) + "\n";
-  fs.appendFileSync(logFile(identity), line, "utf8");
+  fs.appendFileSync(teamFile, line, "utf8");
   try {
-    const laneFile = laneLogFile(identity);
     fs.mkdirSync(path.dirname(laneFile), { recursive: true });
     fs.appendFileSync(laneFile, line, "utf8");
   } catch {
