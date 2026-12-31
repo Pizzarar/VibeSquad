@@ -161,6 +161,8 @@ export type FeatureFinishedRow = {
   /** The row's finished work items, each with whether that item itself is live. Set when one promise has several, or when `liveWord` is not
    *  true of them all: the row reads "Live since" as soon as one part shipped. */
   parts?: { workId: string; live: boolean }[];
+  /** One exact scheduler work record covers this entire finished row. */
+  completionWorkId?: string;
 };
 
 export type FeatureRowTiming = {
@@ -1360,6 +1362,14 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const parts = works.map(w => ({ workId: w.workId, live: landedUnits.includes(low(w.workId)) || isLiveWork(w) }));
     return (promised && parts.length > 1) || parts.some(p => p.live !== (liveWord === "Live since")) ? { parts } : {};
   };
+  const completionWorkOf = (works: readonly SchedulerWork[], unitIds: Iterable<string>): Pick<FeatureFinishedRow, "completionWorkId"> => {
+    if (works.length !== 1 || !works[0].workId) return {};
+    const workId = low(works[0].workId);
+    for (const id of unitIds) {
+      if (low(id) !== workId) return {};
+    }
+    return { completionWorkId: works[0].workId };
+  };
 
   const finishedRows: FeatureFinishedRow[] = [];
   // One landing is one finished row. Rows are matched by landing SHA, or by unit when either side has no SHA; the row that covers more stays.
@@ -1386,7 +1396,11 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     const { row, landedAt, shas } = l;
     const own = absorbedBy.get(l) ?? [];
     const works = [...new Set([...(row.workIds ?? []).map(id => workById.get(id)).filter((x): x is SchedulerWork => !!x), ...own.flatMap(c => c.works)])];
-    finishedRows.push({ key: row.key, name: row.name, endedAt: landedAt, liveWord: "Live since", ...partsOf(works, own.some(c => c.promises.length > 0), "Live since", l.units) });
+    finishedRows.push({
+      key: row.key, name: row.name, endedAt: landedAt, liveWord: "Live since",
+      ...partsOf(works, own.some(c => c.promises.length > 0), "Live since", l.units),
+      ...completionWorkOf(works, [...l.units, ...own.flatMap(c => [...c.workIds, ...c.rawUnitIds])]),
+    });
     rawRows.push({
       key: row.key, name: row.name, state: "done", stopped: false,
       kind: works.map(workKind).find((k): k is string => k !== null) ?? null,
@@ -1406,7 +1420,12 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
       ...c.promises.flatMap(promiseDeps),
     ])];
     if (name) {
-      finishedRows.push({ key: c.key, name, endedAt: c.endedAt, liveWord: c.liveWord, ...partsOf(c.works, c.promises.length > 0, c.liveWord, joined.flatMap(l => l.units)) });
+      const units = joined.flatMap(l => l.units);
+      finishedRows.push({
+        key: c.key, name, endedAt: c.endedAt, liveWord: c.liveWord,
+        ...partsOf(c.works, c.promises.length > 0, c.liveWord, units),
+        ...completionWorkOf(c.works, [...units, ...c.workIds, ...c.rawUnitIds]),
+      });
     }
     rawRows.push({
       key: c.key,

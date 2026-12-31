@@ -1,6 +1,8 @@
 import { normalizeFeatureText, resolveCanonicalFeature } from "../server/feature-aliases.mjs";
 import type { FloorModel } from "./floorLogic.ts";
+import { shasMatch } from "./featureTimelineLogic.ts";
 import { startOfTodayEtMs } from "./featureTimelineTiming.ts";
+import type { SchedulerLaneNextUnit, SchedulerStatus, SchedulerWork } from "./shellV2Logic.ts";
 import type { TeamView } from "./teams.ts";
 import type { TimelinePromise } from "./timelinePromiseLogic.ts";
 
@@ -46,6 +48,7 @@ type Options = {
   projectId?: string;
   promises?: readonly TimelinePromise[];
   views?: readonly TeamView[];
+  status?: Pick<SchedulerStatus, "work" | "laneFeatureUnits"> | null;
   evidenceByRowKey?: ReadonlyMap<string, FloorSupervisionEvidence>;
 };
 
@@ -151,11 +154,56 @@ function partLookup(options: Options) {
       }
     }
   }
-  return (ref: string | undefined, agent: string | null | undefined, feature: string | undefined) => {
-    const exact = ref || (agent && agentRefs.get(agent));
-    if (exact) return byRef.get(exact) ?? null;
-    if (agent && byAgent.has(agent)) return byAgent.get(agent) ?? null;
+  return (ref: string | undefined, agents: readonly string[], feature: string | undefined) => {
+    if (ref) return byRef.get(ref) ?? null;
+    const refs = new Set(agents.flatMap(agent => {
+      const exact = agentRefs.get(agent);
+      return exact ? [exact] : [];
+    }));
+    if (refs.size) return refs.size === 1 ? byRef.get([...refs][0]) ?? null : null;
+    const mapped = new Set(agents.filter(agent => byAgent.has(agent)).map(agent => byAgent.get(agent)));
+    if (mapped.size) return mapped.size === 1 ? [...mapped][0] ?? null : null;
     return byFeature.get(featureKey(feature)) ?? null;
+  };
+}
+
+const recordedScopes = { milestone: "Milestone", feature: "Feature", project: "Project" } as const;
+const idKey = (id: string) => id.trim().toLowerCase();
+
+function completionLookup({ projectId, status }: Options) {
+  const works = new Map<string, SchedulerWork | null>();
+  const tasks = new Map<string, SchedulerLaneNextUnit | null>();
+  const project = idKey(projectId ?? "");
+  if (project && status) {
+    for (const work of status.work) {
+      if (idKey(work.project) !== project) continue;
+      const key = idKey(work.workId);
+      works.set(key, works.has(key) ? null : work);
+    }
+    for (const [lane, units] of Object.entries(status.laneFeatureUnits ?? {})) {
+      const key = idKey(lane);
+      if (!key.startsWith(`${project}/`)) continue;
+      for (const unit of units) {
+        const unitKey = `${key}/${idKey(unit.id)}`;
+        tasks.set(unitKey, tasks.has(unitKey) ? null : unit);
+      }
+    }
+  }
+  return (workId: string | undefined) => {
+    const work = workId ? works.get(idKey(workId)) : null;
+    const task = work ? tasks.get(`${project}/${idKey(work.lane)}/${idKey(work.workId)}`) : null;
+    const publishedSha = work?.publish?.sha;
+    const completion = task?.status === "done" && (!task.commit || !publishedSha || shasMatch(task.commit, publishedSha))
+      ? task.completion : undefined;
+    const attempts = work?.dispatch?.attempts;
+    return {
+      scope: completion?.scope ? recordedScopes[completion.scope] : null,
+      outcome: completion?.outcomes[0]?.detail ?? null,
+      agentIds: (Array.isArray(attempts) ? attempts : []).flatMap(attempt =>
+        typeof attempt?.agentId === "string" && attempt.agentId
+          && (typeof attempt.profile !== "string" || idKey(attempt.profile) !== "review") ? [attempt.agentId] : [],
+      ),
+    };
   };
 }
 
@@ -171,6 +219,7 @@ export function buildFloorSupervision(model: FloorModel, options: Options): Floo
   const seen = new Set<string>();
   const quiet: FloorSupervisionCard[] = [];
   const lookupPart = partLookup(options);
+  const lookupCompletion = completionLookup(options);
   const todayStart = startOfTodayEtMs(options.now);
   const entries: FloorSupervisionItem[] = [
     ...model.unblock.map(item => ({ source: "unblock" as const, item })),
@@ -209,6 +258,7 @@ export function buildFloorSupervision(model: FloorModel, options: Options): Floo
     seen.add(key);
 
     const evidence = options.evidenceByRowKey?.get(key);
+    const recorded = lookupCompletion(entry.source === "finished" ? entry.item.completionWorkId : undefined);
     const feature = textFeature(key) ?? textFeature(inspector?.featureKey);
     const waitingRestart = (entry.source === "finished" && entry.item.subLabel === "Waiting for restart")
       || (entry.source === "map" && entry.item.tileState === "waiting-restart");
@@ -216,9 +266,10 @@ export function buildFloorSupervision(model: FloorModel, options: Options): Floo
       key,
       title: item.title,
       inspectKey: inspector ? item.key : null,
-      scope: evidence?.scope ?? (textFeature(key) ? "Feature" : null),
-      outcome: clean(evidence?.outcome) ?? (landed || waitingRestart ? "Added to the project" : null),
-      part: lookupPart(evidence?.partRef, inspector?.agentId, feature),
+      scope: evidence?.scope ?? recorded.scope ?? (textFeature(key) ? "Feature" : null),
+      outcome: clean(evidence?.outcome) ?? recorded.outcome ?? (landed || waitingRestart ? "Added to the project" : null),
+      part: lookupPart(evidence?.partRef,
+        inspector?.agentId ? [inspector.agentId, ...recorded.agentIds] : recorded.agentIds, feature),
     };
 
     if (landed) {

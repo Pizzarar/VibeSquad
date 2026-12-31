@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildFloorModel } from "../src/floorLogic.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
+import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
 import { buildFloorSupervision, floorSupervisionState } from "../src/floorSupervision.ts";
 
 const now = Date.parse("2026-12-31T16:00:00Z");
@@ -160,4 +161,63 @@ test("works with the existing Floor model on a mixed scheduler snapshot", () => 
   for (const card of [...preview.moving, ...preview.frozen, ...preview.coming]) {
     assert.ok(base.inspectors[card.inspectKey]);
   }
+});
+
+test("finished cards reuse exact completion context and promise assignments", () => {
+  const projectId = "sample";
+  const lane = { id: "desk", name: "Desk" };
+  const sha = "abcdef1234567890";
+  const finishedAt = new Date(now - 60_000).toISOString();
+  const completion = (scope, detail) => ({ scope, outcomes: [{ title: "Result", detail }] });
+  const work = (id, fields = {}) => ({
+    workId: id, project: projectId, lane: lane.id, state: "done", nextAction: `Finished ${id}`,
+    publish: { state: "published", sha, finishedAt }, ...fields,
+  });
+  const task = (id, scope, detail, commit = sha.slice(0, 8)) => ({
+    id, goal: "Intended acceptance", status: "done", feature: "Import", commit, completion: completion(scope, detail),
+  });
+  const views = [{
+    team: { id: projectId, name: "Sample", lanes: [lane] },
+    lanes: [{ lane, members: [{ agent: { id: "worker", labels: { part: "p/retry" } } }] }],
+  }];
+  const promises = [{ id: "p", parts: [{ id: "retry", title: "Retry", working: [] }] }];
+  const status = parseSchedulerStatus({
+    work: [work("exact", { dispatch: { attempts: [{ agentId: "worker", profile: "Implement" }] } })],
+    laneFeatureUnits: {
+      "sample/desk": [task("EXACT", "milestone", "Retry resumes from the saved cursor")],
+      "sample/other": [task("exact", "project", "Wrong lane")],
+      "other/desk": [task("exact", "project", "Wrong project")],
+    },
+  });
+  const timing = buildFeatureTimelineTiming({ status, projectId, pending: [], views: [], now });
+  const base = buildFloorModel({ timing, status, projectId, views: [], now, disconnected: false, lastSyncedMs: now });
+  const options = { now, projectId, status, promises, views };
+  const { items } = buildFloorSupervision(base, options).landed;
+  assert.equal(items.length, 1);
+  assert.equal(items[0].scope, "Milestone");
+  assert.equal(items[0].outcome, "Retry resumes from the saved cursor");
+  assert.deepEqual(items[0].part, { promiseId: "p", partId: "retry", title: "Retry" });
+
+  const stale = task("exact", "milestone", "Outcome for an earlier landing", "1234567");
+  const duplicate = [...status.laneFeatureUnits["sample/desk"], ...status.laneFeatureUnits["sample/desk"]];
+  for (const units of [[stale], duplicate, []]) {
+    const changed = { ...status, laneFeatureUnits: { ...status.laneFeatureUnits, "sample/desk": units } };
+    const [card] = buildFloorSupervision(base, { ...options, status: changed }).landed.items;
+    assert.equal(card.scope, null);
+    assert.equal(card.outcome, "Added to the project");
+  }
+
+  const second = task("second", "feature", "Another completed unit");
+  const aggregateStatus = {
+    ...status, work: [...status.work, work("second")],
+    laneFeatureUnits: { "sample/desk": [...status.laneFeatureUnits["sample/desk"], second] },
+  };
+  const aggregateTiming = buildFeatureTimelineTiming({ status: aggregateStatus, projectId, pending: [], views: [], now });
+  const aggregate = buildFloorModel({
+    timing: aggregateTiming, status: aggregateStatus, projectId, views: [], now, disconnected: false, lastSyncedMs: now,
+  });
+  const combined = buildFloorSupervision(aggregate, { ...options, status: aggregateStatus }).landed.items;
+  assert.equal(combined.length, 1);
+  assert.equal(combined[0].outcome, "Added to the project");
+  assert.equal(combined[0].part, null);
 });
