@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { NEEDS_YOU_GATE_WARNING } from "../server/needs-you-fields.mjs";
 
 const cli = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
 const exec = promisify(execFile);
@@ -61,6 +62,7 @@ test("needs-you posts the slot and replacement as fields in one append and print
       refs: [],
       summary: "Ship this version?",
       do: "Ship",
+      gate: "none",
       slot: "push.v2_beta",
       replaces: prior,
     },
@@ -68,19 +70,23 @@ test("needs-you posts the slot and replacement as fields in one append and print
   assert.equal(JSON.parse(stdout).decisionId, decisionId);
   assert.match(stderr, new RegExp(`decision id: ${decisionId}`));
   assert.deepEqual(stderr.split("\n").filter((line) => line.startsWith("warning: ")), [
+    `warning: ${NEEDS_YOU_GATE_WARNING} (logged anyway)`,
     `warning: ${prior} stayed open: close denied`,
     `warning: ${older} stayed open: answer in flight`,
   ]);
 });
 
 test("needs-you accepts either option independently and help describes both", async () => {
-  const slot = await run("log", "needs-you", "Same slot?", "--slot", "push-ask");
+  const slot = await run("log", "needs-you", "Same slot?", "--gate", "master-push", "--slot", "push-ask");
   const replacement = await run("log", "needs-you", "Replace this?", "--replaces", older);
-  assert.doesNotMatch(slot.stderr, /warning:/);
-  assert.equal(JSON.parse(replacement.stdout).decisionId, decisionId);
   const [slotted, replaced] = requests.splice(0);
+  assert.doesNotMatch(slot.stderr, /warning:/);
+  assert.match(replacement.stderr, /warning:.*hard gates only/);
+  assert.equal(JSON.parse(replacement.stdout).decisionId, decisionId);
+  assert.equal(slotted.entry.gate, "master-push");
   assert.equal(slotted.entry.slot, "push-ask");
   assert.equal("replaces" in slotted.entry, false);
+  assert.equal(replaced.entry.gate, "none");
   assert.equal(replaced.entry.replaces, older);
   assert.equal("slot" in replaced.entry, false);
   const help = (await run("--help")).stdout;

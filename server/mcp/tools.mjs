@@ -286,7 +286,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
     // Direct disk append only for the owner's shell (local token in hand) when the server is down. Returns the entry.
     // G2: `closes` (decision id or "last") goes to the server, which checks it against the verified caller; the returned entry
     // carries the answer's `decisionId` (needs-you) and `close` result next to the stored fields.
-    async writeLog({ type, text, refs, agent, plan, pass, team, lane, summary, decides, do: leanDo, alt, kind, action, closes, duplicateOf, slot, replaces }) {
+    async writeLog({ type, text, refs, agent, plan, pass, team, lane, summary, decides, do: leanDo, alt, kind, gate, action, closes, duplicateOf, slot, replaces }) {
       // `agent` names the owner's entry only (the CLI passes the configured user name); the server ignores it for an agent.
       const name = ctx.identity.agentId || clean(agent);
       // `team`/`lane` override the target only for the owner's shell (no lane identity); an agent always logs to its own.
@@ -297,6 +297,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         ...(leanDo !== undefined ? { do: leanDo } : {}),
         ...(alt !== undefined ? { alt } : {}),
         ...(kind !== undefined ? { kind } : {}),
+        ...(gate !== undefined ? { gate } : {}),
         ...(action !== undefined ? { action } : {}),
       };
       const body = { teamId: (owner && clean(team)) || ctx.identity.team, laneId: (owner && clean(lane)) || ctx.identity.lane, type, text, refs, ...(plan ? { plan } : {}), ...(pass ? { pass: true } : {}), ...structured, ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}), ...(name ? { agent: name } : {}), ...(slot !== undefined ? { slot } : {}), replaces };
@@ -1187,11 +1188,11 @@ async function reportTool(ctx, args = {}) {
   if (args.reviewOverrideAsk === true) {
     throw new Error("Reviews never need the owner; fix and spawn the next Review instead of setting reviewOverrideAsk.");
   }
-  // @desk D1: optional structured needs-you fields (decides / do = lean / alt / kind), same validation as `vs log needs-you`.
-  const structured = { decides: args.decides, do: args.do, alt: args.alt, kind: args.kind };
+  // @desk D1: optional structured needs-you fields (decides / do = lean / alt / kind / gate), same validation as `vs log needs-you`.
+  const structured = { decides: args.decides, do: args.do, alt: args.alt, kind: args.kind, gate: args.gate };
   const given = Object.entries(structured).filter(([, v]) => v !== undefined);
   if (given.length && type !== "needs-you") throw new Error(`${given.map(([k]) => k).join(", ")} only apply to type needs-you`);
-  const fields = validateNeedsYouFields(type, text, structured);
+  const fields = validateNeedsYouFields(type, text, { ...structured, ...(type === "needs-you" && args.gate === undefined ? { gate: "none" } : {}) });
   if ((args.slot !== undefined || args.replaces !== undefined) && type !== "needs-you") throw new Error("slot and replaces only apply to type needs-you");
   const slot = validateNeedsYouSlot(args.slot);
   const replaces = clean(args.replaces);
@@ -1812,10 +1813,10 @@ export const VS_TOOLS = {
   },
   status: { description: "Agent status, title and its last assistant message (compact ~600 chars by default; full:true up to 64KB). To wait on many agents use watch, not repeated status.", inputSchema: obj({ id: S, full: { type: "boolean" } }, ["id"]), run: statusTool },
   report: {
-    description: "Write a done/decision/blocker/needs-you entry to your team log as yourself. needs-you (lead/Buddy only) takes optional structured fields: decides (what the answer changes), do (your lean), alt (other options, array), kind (yesno|answer|offscreen). Reviews never need the owner; do not log needs-you to repeat or approve a review. The VS server attributes it from your verified token (X1): a worker may only log done/blocker (refs forced to itself), a digest worker done (refs forced to the worker it digests), a lead/Buddy any type; decision from a worker is a 403. closes (type decision only): a Decision Desk id (ny-…/nl-…) or \"last\" (your own newest open needs-you) to withdraw/close that card because it is duplicate or obsolete (never counts as an owner answer/approval); optional duplicateOf names the card it duplicates; the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner, else logs the decision and returns close.closed=false. Returns {logged, type, agent, refs} as recorded, plus decisionId on a needs-you and close on a close.",
+    description: "Write a done/decision/blocker/needs-you entry to your team log as yourself. needs-you (lead/Buddy only) takes optional structured fields: gate (secrets|master-push|delete|money|tierA-security|scope-change; missing/unknown warns and records gate=none), decides (what the answer changes), do (your lean), alt (other options, array), kind (yesno|answer|offscreen). Reviews never need the owner; do not log needs-you to repeat or approve a review. The VS server attributes it from your verified token (X1): a worker may only log done/blocker (refs forced to itself), a digest worker done (refs forced to the worker it digests), a lead/Buddy any type; decision from a worker is a 403. closes (type decision only): a Decision Desk id (ny-…/nl-…) or \"last\" (your own newest open needs-you) to withdraw/close that card because it is duplicate or obsolete (never counts as an owner answer/approval); optional duplicateOf names the card it duplicates; the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner, else logs the decision and returns close.closed=false. Returns {logged, type, agent, refs} as recorded, plus decisionId on a needs-you and close on a close.",
     inputSchema: obj({
       type: { type: "string", enum: REPORT_TYPES }, text: S, decides: S, do: S,
-      alt: { type: "array", items: S }, kind: { type: "string", enum: NEEDS_YOU_KINDS },
+      alt: { type: "array", items: S }, kind: { type: "string", enum: NEEDS_YOU_KINDS }, gate: S,
       closes: S, duplicateOf: S,
       slot: { ...S, description: "For needs-you, supersede open cards with this slot in the Squad when authorized." },
       replaces: { ...S, description: "For needs-you, supersede this open Decision Desk card when authorized." },
