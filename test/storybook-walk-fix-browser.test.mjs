@@ -440,7 +440,7 @@ async function shot(page, name) {
   await page.screenshot({ path: path.join(SHOTS, name), fullPage: false });
 }
 
-test("sb-walk-and-fix desktop 1280: all breaks visible, fix inline, switch preserves pick, undo, badges", { skip: unavailable || false, ...T }, async () => {
+test("sb-walk-and-fix desktop 1280: all breaks available, fix inline, switch preserves pick, undo, badges", { skip: unavailable || false, ...T }, async () => {
   const { getLocalToken } = await fromRepo("server/auth.mjs");
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, extraHTTPHeaders: { "x-vibesquad-token": getLocalToken() } });
   const page = await ctx.newPage();
@@ -450,7 +450,7 @@ test("sb-walk-and-fix desktop 1280: all breaks visible, fix inline, switch prese
     await withStepTimeout("open desktop dark", (async () => {
       await openStorybook(page, { theme: "dark" });
 
-      // All 6 breaks visible (4 fixable + 1 code #5 info + 1 other #3) — none silently sliced!
+      // All six breaks render, with the fixable group open by default.
       const rows = page.getByTestId("sb-mock-break-row");
       assert.equal(await rows.count(), 6, "all breaks must render in the Story Map rail");
       assert.equal(await page.getByTestId("sb-break-group-fixable").locator('[data-testid="sb-mock-break-row"]').count(), 4);
@@ -544,7 +544,9 @@ test("sb-walk-and-fix desktop 1280: all breaks visible, fix inline, switch prese
       assert.equal(await page.getByTestId("sb-mock-break-row").count(), 5);
 
       // Code break shows plain reason + Send to lane (no edit form)
-      const codeRow = page.getByTestId("sb-break-group-code").getByTestId("sb-mock-break-row").first();
+      const codeGroup = page.getByTestId("sb-break-group-code");
+      await codeGroup.locator("summary").click();
+      const codeRow = codeGroup.getByTestId("sb-mock-break-row").first();
       await codeRow.getByTestId("sb-mock-fix-btn").click();
       await page.getByTestId("sb-break-code-panel").waitFor();
       assert.ok((await page.getByTestId("sb-break-code-reason").textContent() || "").length > 10);

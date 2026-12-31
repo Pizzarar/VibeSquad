@@ -10,7 +10,8 @@ import { AGENT_ID_HEADER, AGENT_TOKEN_HEADER, getLocalToken } from "../server/au
 import { isRegistryOrder } from "../server/headroom-spill.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { loadRoles } from "../server/profiles-v2.mjs";
-import { saveRoles } from "../server/roles-api.mjs";
+import { resolveRoute, ROLE_TABLE } from "../server/role-route.mjs";
+import { getRolesState, saveRoles } from "../server/roles-api.mjs";
 import { liveRoles, roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { STAKES_VALUES } from "../server/stakes-ladder.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
@@ -66,7 +67,7 @@ test("CLI migrates v1 once, saves both roles as Overlord and previews custom cha
   assert.equal(doc.schemaVersion, 2);
   assert.deepEqual(doc.profiles, profiles);
   assert.equal(doc.extra, 42);
-  assert.deepEqual(loadRoles(profilesPath).roles["pre-check"], pre);
+  assert.deepEqual(loadRoles(profilesPath).roles["pre-check"], { ...pre, providersExplicit: false });
   const preview = JSON.parse((await cli("--roles", "--json")).stdout);
   for (const key of both.roles) {
     const role = preview.roles.find(r => r.key === key);
@@ -128,6 +129,68 @@ test("restoring registry order clears the explicit flag and resumes capability r
   assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "claude");
   const preview = JSON.parse((await cli("--roles", "--json")).stdout);
   assert.equal(preview.roles.find(r => r.key === "lead").capabilities["claude"].rank, 1);
+});
+
+test("idea-4129: only a marked stored chain suppresses automatic ranking across spawn, Settings and CLI", async () => {
+  const gemini = "antigravity-cli";
+  const providers = ["codex", gemini, "claude"];
+  const spawn = opts => roleSpawnConfig("Implement", { profilesPath, ...opts }).spawnCfg.provider;
+  seed({ profiles: [] });
+  assert.equal(spawn(), gemini, "v1 uses automatic ranking");
+
+  seed({ schemaVersion: 2, profiles: [], roles: { implement: { providers } } });
+  assert.equal(spawn(), gemini, "an unmarked stored order still uses automatic ranking");
+  const { roles } = loadRoles(profilesPath);
+  assert.deepEqual(roles.implement.providers, providers);
+  const cliRole = async () => JSON.parse((await cli("--roles", "--json")).stdout).roles.find(r => r.key === "implement");
+  assert.equal((await cliRole()).capabilities[gemini].rank, 1);
+  assert.equal(getRolesState({ profilesPath, usage: [] }).roles.implement.providersExplicit, false);
+  assert.equal(resolveRoute({ role: "implement" }, { roles }).provider, gemini);
+
+  seed({ schemaVersion: 2, profiles: [], roles: { implement: { providers, providersExplicit: true } } });
+  assert.equal(spawn(), "codex");
+  assert.equal(getRolesState({ profilesPath, usage: [] }).roles.implement.providersExplicit, true);
+  assert.equal((await cliRole()).capabilities[gemini].rank, null);
+  assert.equal(spawn({ usageList: [{ id: "codex", status: "exhausted", usedPct: 100 }] }), gemini);
+});
+
+test("idea-4129: Settings derives the chain marker from the saved order and provider edits", () => {
+  const defaults = ROLE_TABLE.implement.providers;
+  seed({ schemaVersion: 2, profiles: [], roles: { implement: { providers: defaults } } });
+  const savedMarker = () => JSON.parse(read()).roles.implement.providersExplicit;
+  saveRoles({ implement: { providers: defaults, providersExplicit: true } }, profilesPath);
+  assert.equal(savedMarker(), undefined, "registry order clears the marker regardless of PUT input");
+  saveRoles({ implement: { prompt: "Automatic", providersExplicit: true } }, profilesPath);
+  assert.equal(savedMarker(), undefined);
+
+  const providers = ["codex", "antigravity-cli", "claude"];
+  seed({ schemaVersion: 2, profiles: [], roles: { implement: { providers } } });
+  saveRoles({ implement: { prompt: "Still automatic", providersExplicit: true } }, profilesPath);
+  assert.equal(savedMarker(), undefined, "a partial update cannot set the marker");
+  saveRoles({ implement: { providers } }, profilesPath);
+  assert.equal(savedMarker(), true, "resubmitting providers explicitly chooses their order");
+  saveRoles({ implement: { prompt: "Keep my chain", providersExplicit: false } }, profilesPath);
+  assert.equal(savedMarker(), true, "a partial update cannot clear the marker");
+});
+
+test("idea-4129: Settings records an intentional chain through a forced tier and clears it on reset", () => {
+  seed({ profiles: [] });
+  const defaults = loadRoles(profilesPath).roles.implement.providers;
+  const providers = ["claude", "antigravity-cli", "opencode-go", "codex"];
+  saveRoles({ implement: { providers } }, profilesPath);
+  const spawn = opts => roleSpawnConfig("Implement", { profilesPath, stakes: "mechanical", ...opts }).spawnCfg.provider;
+  assert.equal(JSON.parse(read()).roles.implement.providersExplicit, true);
+  assert.equal(spawn(), "claude");
+  assert.equal(spawn({
+    override: { provider: "codex" },
+    usageList: [{ id: "codex", status: "exhausted", usedPct: 100 }],
+  }), "claude");
+
+  saveRoles({ implement: { prompt: "Keep my chain" } }, profilesPath);
+  assert.equal(JSON.parse(read()).roles.implement.providersExplicit, true);
+  saveRoles({ implement: { providers: defaults } }, profilesPath);
+  assert.equal(JSON.parse(read()).roles.implement.providersExplicit, undefined);
+  assert.equal(spawn(), "antigravity-cli");
 });
 
 test("Claude-only Review warns about missing independent reviewers at all four stakes", async () => {

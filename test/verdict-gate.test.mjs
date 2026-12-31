@@ -36,7 +36,7 @@ const { createVibesquadMiddleware, digestLogRecord, verbatimDigestText } = await
 const { STANDING_RULES, renderLessonsDigest } = await import("../server/lessons.mjs");
 const { classifyItem, itemVerdict, verdictBlock } = await import("../server/watch-sets.mjs");
 const { resolveInRepo } = await import("../server/push-guard.mjs");
-const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS, VERDICT_LINE_RE, EMPHASIS_CHARS, reportsFailure } = await import("../server/verdict.mjs");
+const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, classifyVerdict, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS, VERDICT_LINE_RE, EMPHASIS_CHARS, reportsFailure } = await import("../server/verdict.mjs");
 const { LEGACY_PROFILE_ALIASES } = await import("../server/profile-aliases.mjs");
 const { LEGACY_PROFILE_ROLES } = await import("../server/legacy-profile-roles.mjs");
 const { commandVerdict } = await import("../cli/vs.mjs");
@@ -1144,6 +1144,34 @@ test("vs verdict --plan binds even an untracked plan to its exact bytes and neve
   assert.equal((await jsonVerdict(id, cwd, { plan })).code, GATE_EXIT.staleHash);
 });
 
+test("classifyVerdict resolves single-tip commits with an undefined base", () => {
+  const cwd = tmp("vs-verdict-single-tip-");
+  const git = (...args) => {
+    const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git("init", "-q");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "tip");
+  const commit = git("rev-parse", "HEAD");
+  const tip = commit.slice(0, 12);
+  const binding = { commit, artifactHash: "a".repeat(64) };
+  const resolveCommit = resolveInRepo({ cwd });
+  const calls = [];
+  const resolve = (sha, base) => {
+    calls.push([sha, base]);
+    return resolveCommit(sha, base);
+  };
+  const args = { reviewed: binding, current: binding, resolve };
+  const result = classifyVerdict({ ...args, text: `PASS 0/0/0 ${tip}` });
+  assert.equal(result.status, "pass", result.reason);
+  assert.equal(result.commit, commit);
+  assert.deepEqual(calls, [[commit, undefined], [tip, undefined], [commit, undefined]]);
+
+  const invalidRange = classifyVerdict({ ...args, text: `PASS 0/0/0 ${tip}..${tip}` });
+  assert.equal(invalidRange.status, "unchecked");
+});
+
 test("vs verdict --branch --json validates the reviewed range and rejects a moved tip", async () => {
   const cwd = tmp("vs-verdict-range-");
   const git = (...args) => {
@@ -1891,4 +1919,56 @@ test("idea-2719 / idea-3175: vs.review-evidence=non-code refuses code PASS (dige
   const planPass = `PASS 0/0/0 plan:${planSha}`;
   assert.equal(evaluateVerdictGate({ agent: nonCode, lastMessage: planPass, planSha }).code, GATE_EXIT.pass);
   assert.ok(attestedVerdict({ worker: nonCode, workerText: planPass }));
+});
+
+test("idea-3834: matchesStamp accepts SHA prefixes in both directions for vs.review-base and vs.review-tip, and fails closed on mismatch or malformed/short stamps", () => {
+  const fullBase = "b6dd1a2be0123456789abcdef0123456789abcde";
+  const shortBase = fullBase.slice(0, 9);
+  const fullTip = "ecba3231f00dfeedbeefcafe0123456789abcdef";
+  const shortTip = fullTip.slice(0, 9);
+  const mkAgent = (extra) => ({ id: "rn-rev-3834", labels: { role: "worker", profile: "Review", ...extra } });
+
+  // Short vs.review-base (9 chars) + full 40-char review.base -> PASS
+  const shortStamp = mkAgent({ "vs.review-base": shortBase, "vs.review-tip": shortTip });
+  const fullRangeMsg = `PASS 0/0/0 ${fullBase}..${fullTip}`;
+  assert.equal(evaluateVerdictGate({ agent: shortStamp, lastMessage: fullRangeMsg, tip: fullTip }).code, GATE_EXIT.pass);
+  assert.ok(attestedVerdict({ worker: shortStamp, workerText: fullRangeMsg }));
+  assert.equal(runnerRecordVerdict({ agent: shortStamp, lastMessage: fullRangeMsg, tip: fullTip })?.verdict, "PASS");
+
+  // Full 40-char vs.review-base + short 9-char review.base -> PASS
+  const fullStamp = mkAgent({ "vs.review-base": fullBase, "vs.review-tip": fullTip });
+  const shortRangeMsg = `PASS 0/0/0 ${shortBase}..${shortTip}`;
+  assert.equal(evaluateVerdictGate({ agent: fullStamp, lastMessage: shortRangeMsg, tip: fullTip }).code, GATE_EXIT.pass);
+  assert.ok(attestedVerdict({ worker: fullStamp, workerText: shortRangeMsg }));
+
+  // Uppercase / whitespace-padded valid hex stamp normalizes cleanly -> PASS
+  const upperStamp = mkAgent({ "vs.review-base": ` ${shortBase.toUpperCase()} `, "vs.review-tip": ` ${shortTip.toUpperCase()} ` });
+  assert.equal(evaluateVerdictGate({ agent: upperStamp, lastMessage: fullRangeMsg, tip: fullTip }).code, GATE_EXIT.pass);
+
+  // Mismatched base -> still fails closed
+  const wrongBaseStamp = mkAgent({ "vs.review-base": "deadbeef0", "vs.review-tip": fullTip });
+  const mismatch = evaluateVerdictGate({ agent: wrongBaseStamp, lastMessage: fullRangeMsg, tip: fullTip });
+  assert.equal(mismatch.code, GATE_EXIT.staleHash);
+  assert.match(mismatch.reason, /assigned review range/);
+  assert.equal(attestedVerdict({ worker: wrongBaseStamp, workerText: fullRangeMsg }), null);
+
+  // Mismatched tip -> fails closed
+  const wrongTipStamp = mkAgent({ "vs.review-base": shortBase, "vs.review-tip": "123456789" });
+  assert.equal(evaluateVerdictGate({ agent: wrongTipStamp, lastMessage: fullRangeMsg, tip: fullTip }).code, GATE_EXIT.staleHash);
+  assert.equal(attestedVerdict({ worker: wrongTipStamp, workerText: fullRangeMsg }), null);
+
+  // Too-short (<7 hex chars), whitespace-only, or non-hex vs.review-base -> fails closed (both ranged and bare-tip verdicts)
+  for (const badBase of ["b", "b6dd1a", "not-a-sha", "zzzzzzzzz", "   "]) {
+    const badAgent = mkAgent({ "vs.review-base": badBase, "vs.review-tip": fullTip });
+    assert.equal(evaluateVerdictGate({ agent: badAgent, lastMessage: fullRangeMsg, tip: fullTip }).code, GATE_EXIT.staleHash, `ranged badBase=${JSON.stringify(badBase)}`);
+    assert.equal(evaluateVerdictGate({ agent: badAgent, lastMessage: `PASS 0/0/0 ${shortTip}`, tip: fullTip }).code, GATE_EXIT.staleHash, `bare badBase=${JSON.stringify(badBase)}`);
+    assert.equal(attestedVerdict({ worker: badAgent, workerText: fullRangeMsg }), null, `attested badBase=${JSON.stringify(badBase)}`);
+  }
+
+  // Too-short or non-hex vs.review-tip -> fails closed
+  for (const badTip of ["e", "ecba32", "not-a-sha", "   "]) {
+    const badAgent = mkAgent({ "vs.review-base": shortBase, "vs.review-tip": badTip });
+    assert.equal(evaluateVerdictGate({ agent: badAgent, lastMessage: fullRangeMsg, tip: fullTip }).code, GATE_EXIT.staleHash, `badTip=${JSON.stringify(badTip)}`);
+    assert.equal(attestedVerdict({ worker: badAgent, workerText: fullRangeMsg }), null, `attested badTip=${JSON.stringify(badTip)}`);
+  }
 });

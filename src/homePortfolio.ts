@@ -121,7 +121,9 @@ export type HomeTryRow = {
   projectName: string;
   label: string;
   href: string;
+  /** NaN when the inbox could not supply a count. */
   noteCount: number;
+  noteCountUnavailable?: true;
 };
 
 export function buildHomePortfolio(
@@ -156,7 +158,12 @@ export function buildHomePortfolio(
       if (Number.isFinite(visit?.openedAt)) continue;
       const createdAt = item.kind === "version" ? Date.parse(item.createdAt) : NaN;
       const since = [visit?.restoredAt, createdAt, visit?.firstSeenAt].find(Number.isFinite) ?? nowMs;
-      const row = { id, projectId, projectName: name, label, href: item.href, noteCount: item.noteCount ?? 0 };
+      const noteCountUnavailable = item.noteCountUnavailable === true || item.noteCount === null;
+      const row: HomeTryRow = {
+        id, projectId, projectName: name, label, href: item.href,
+        noteCount: noteCountUnavailable ? NaN : (item.noteCount ?? 0),
+        ...(noteCountUnavailable && { noteCountUnavailable: true }),
+      };
       (nowMs - since > DISCOVERY_AGE_MS ? discovery : active).push(row);
     }
   }

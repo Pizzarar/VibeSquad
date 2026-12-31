@@ -7,8 +7,7 @@ import { buildWeeklyDigest, findOverdueDrift, runUsageWeekly, startUsageWeeklyWa
 import { nextCronRun } from "../server/schedules.mjs";
 import { synthesizeHandoffPacket } from "../server/lead-handoff.mjs";
 
-const TMP = path.join(os.homedir(), ".cache", "vs-test-tmp", "usa-100");
-const tmp = (n) => { fs.mkdirSync(TMP, { recursive: true }); return fs.mkdtempSync(path.join(TMP, `${n}-`)); };
+const tmp = (n) => fs.mkdtempSync(path.join(os.tmpdir(), `${n}-`));
 // now = Mon 2026-12-14 13:00Z (ISO 2026-W51). Complete weeks: W47 (11-16..22), W48, W49, W50 (12-07..13).
 const NOW = Date.parse("2026-12-14T13:00:00Z");
 const WEEK_DAY = { "2026-W47": "2026-11-18", "2026-W48": "2026-11-25", "2026-W49": "2026-12-02", "2026-W50": "2026-12-09" };
@@ -236,28 +235,57 @@ test("r1 M4: VS_USAGE_WEEKLY=0 opts out (no timer, no run, no state)", async () 
   assert.ok(!fs.existsSync(stateOf(home)));
 });
 
-test("damaged inbox.json does not break usage-weekly watcher or report 0 overdue drift", async () => {
+test("usage-weekly reports a damaged inbox and refreshes drift after repair in the same week", async (t) => {
   const home = tmp("damaged-inbox");
-  fs.writeFileSync(path.join(home, "inbox.json"), "{damaged", "utf8");
+  const inbox = path.join(home, "inbox.json");
+  fs.writeFileSync(inbox, "{damaged", "utf8");
   const clock = { t: NOW };
-  const runs = [];
-  const w = startUsageWeeklyWatcher({
-    home,
-    now: () => clock.t,
-    setIntervalFn: () => ({ unref() {} }),
-    clearIntervalFn() {},
-    readLedger: () => ledger(),
-    readLimits: () => [],
-    researchDir: tmp("wr-dmg"),
-    runVs: async (a) => { runs.push(a); },
-  });
-  await new Promise((r) => setTimeout(r, 100));
+  const { w, runs } = watcher(home, clock, { cards: null });
+  t.after(() => w.stop());
+  await new Promise(setImmediate);
+  clock.t += 600_000;
   await w.tick();
-  assert.equal(runs.length, 1, "damaged inbox must not cause watcher retry loop");
+  assert.equal(runs.length, 1, "a still-damaged inbox must not republish the digest");
   assert.match(runs[0].join(" "), /inbox unreadable/);
   assert.equal(JSON.parse(fs.readFileSync(stateOf(home), "utf8")).lastRunAt, NOW);
   const md = fs.readFileSync(path.join(home, "runner", "usage-weekly", "latest.md"), "utf8");
   assert.match(md, /## Drift research: unavailable \(inbox\.json could not be read/);
   assert.doesNotMatch(md, /0 overdue/);
-  w.stop();
+
+  fs.writeFileSync(inbox, JSON.stringify({ cards: [drift({ id: "idea-test", text: "new: gemini-4-carbon (2026-12-10)" })] }));
+  clock.t += 600_000;
+  await w.tick();
+  assert.equal(runs.length, 2, "the next tick after repair must refresh the digest");
+  assert.match(runs[1].join(" "), /1 overdue drift/);
+  const repaired = fs.readFileSync(latestPath(home), "utf8");
+  assert.match(repaired, /## Drift research: 1 overdue/);
+  assert.match(repaired, /gemini-4-carbon \(card idea-test/);
+  assert.equal(fs.readFileSync(path.join(home, "runner", "usage-weekly", "2026-W51.md"), "utf8"), repaired);
+  await w.tick();
+  assert.equal(runs.length, 2, "the repair clears the pending refresh");
+});
+
+test("a pending drift refresh survives a watcher restart just before the next weekly run", async (t) => {
+  const home = tmp("pending-drift");
+  const inbox = path.join(home, "inbox.json");
+  fs.writeFileSync(inbox, "{damaged");
+  const clock = { t: NOW };
+  const initial = watcher(home, clock, { cards: null });
+  await new Promise(setImmediate);
+  initial.w.stop();
+
+  fs.writeFileSync(inbox, "[]");
+  clock.t = Date.parse("2026-12-21T12:59:00Z");
+  const restarted = watcher(home, clock, { cards: null });
+  t.after(() => restarted.w.stop());
+  await new Promise(setImmediate);
+  assert.equal(restarted.runs.length, 1);
+  assert.match(fs.readFileSync(latestPath(home), "utf8"), /## Drift research: 0 overdue/);
+  assert.equal(JSON.parse(fs.readFileSync(stateOf(home), "utf8")).lastRunAt, NOW);
+  assert.ok(!fs.existsSync(path.join(home, "runner", "usage-weekly", "2026-W52.md")));
+
+  clock.t = Date.parse("2026-12-21T13:00:00Z");
+  await restarted.w.tick();
+  assert.equal(restarted.runs.length, 2);
+  assert.ok(fs.existsSync(path.join(home, "runner", "usage-weekly", "2026-W52.md")));
 });

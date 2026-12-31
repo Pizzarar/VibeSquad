@@ -20,7 +20,7 @@ export interface WatchItem {
   nudgeDueAt?: string;
   nudgeSentAt?: string;
   /** suite: the full run whose record set the verdict */
-  run?: { pid: number | null; startedAt: number | string };
+  run?: { agentId?: string | null; pid: number | null; startedAt: number | string; source?: "legacy" | "primary" };
   /** idea-1101: earlier agent refs before respawn/mid-run quota resume retargeted this item. */
   retargeted?: Array<{ from: string; to: string; at: string; reason?: string }>;
   /** idea-1126: resolved verdict expectation for an agent item ("review" | "impl"); absent when role is unknown (fail safe). */
@@ -90,6 +90,7 @@ export const DEFAULT_ESCALATE_MIN: number;
 export const IDLE_NUDGE_TEXT: string;
 export const SUITE_RESULT_FILE: string;
 export const SUITE_LOCK_FILE: string;
+export const SUITE_QUEUE_FILE: string;
 export const PRUNE_AFTER_MS: number;
 export const DIGEST_MERGE_MAX: number;
 export function watchesPath(opts?: { home?: string }): string;

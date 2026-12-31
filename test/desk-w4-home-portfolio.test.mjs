@@ -4,7 +4,7 @@ import {
   buildHomePortfolio, DISCOVERY_AGE_MS, homeTryId, isHomeLandingEnabled, readTryHistory,
   recordTryVisit, saveTryHistory, setHomeLandingEnabled,
 } from "../src/homePortfolio.ts";
-import { writeInboxCards } from "../server/inbox.mjs";
+import { getInboxPath, writeInboxCards } from "../server/inbox.mjs";
 import { storePath } from "../server/playable-store.mjs";
 import { registerVersion } from "../server/playable-versions.mjs";
 import { createWork } from "../server/studio-scheduler.mjs";
@@ -67,6 +67,24 @@ test("opening Home on launch is an opt-in preference", t => {
   assert.equal(isHomeLandingEnabled(), false);
 });
 
+test("Home distinguishes unavailable note counts from zero and omitted counts", () => {
+  const data = digest(
+    version("No notes", 0),
+    { kind: "storybook", label: "Storybook", href: "/?sb=studio" },
+    version("Unavailable", 0, null),
+    { ...version("Flagged", DISCOVERY_AGE_MS + 1, 3), noteCountUnavailable: true },
+  );
+  const { active, discovery } = buildHomePortfolio(data, [], {}, now);
+  assert.deepEqual(active.map(row => [row.label, row.noteCount, row.noteCountUnavailable]), [
+    ["No notes", 0, undefined],
+    ["Storybook", 0, undefined],
+    ["Unavailable", NaN, true],
+  ]);
+  assert.deepEqual(discovery.map(row => [row.label, row.noteCount, row.noteCountUnavailable]), [
+    ["Flagged", NaN, true],
+  ]);
+});
+
 test("portfolio digest counts only playtest notes for the matching build and Decide uses open owner decisions", async t => {
   const { base, home } = await directionServer(t);
   const project = team.id;
@@ -110,4 +128,17 @@ test("portfolio digest counts only playtest notes for the matching build and Dec
   const result = buildHomePortfolio(json, [ownerDecision], {}, now - 2000);
   assert.deepEqual(result.decide, [ownerDecision]);
   assert.deepEqual(result.active.map(item => [item.label, item.noteCount]), [["Build", 2]]);
+
+  const inboxPath = getInboxPath(home);
+  const savedInbox = readFileSync(inboxPath);
+  writeFileSync(inboxPath, "{damaged");
+  const damaged = buildHomePortfolio(await get("portfolio=1"), [ownerDecision], {}, now - 2000);
+  assert.deepEqual(damaged.active.map(item => [item.label, item.noteCount, item.noteCountUnavailable]), [
+    ["Build", NaN, true],
+  ]);
+  writeFileSync(inboxPath, savedInbox);
+  const repaired = buildHomePortfolio(await get("portfolio=1"), [ownerDecision], {}, now - 2000);
+  assert.deepEqual(repaired.active.map(item => [item.label, item.noteCount, item.noteCountUnavailable]), [
+    ["Build", 2, undefined],
+  ]);
 });

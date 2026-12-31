@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import os from "node:os";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, formatDisplayTitle, isHiddenLane, isHubLane, isLiveAgent, isRetiredAgent, laneCodeFor, loadTeamsRegistry, resolveWorktreeRootPath, topicOf } from "./identity.mjs";
 import { PLAN_HANDOFF_DEDUPE_MS, planLogFields } from "./plan-log.mjs";
-import { validateNeedsYouFields } from "./needs-you-fields.mjs";
+import { isNeedsYouType, validateNeedsYouFields, validateNeedsYouSlot } from "./needs-you-fields.mjs";
 import { linesFromEnd, linesFromEndSync } from "./log-tail.mjs";
 import { assertBuddyRestartAllowed } from "./buddy-restart-auth.mjs";
 import { DEFAULT_PACK_PROFILES, findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
@@ -31,18 +31,12 @@ import { fitReviewOverrideAuthText, parseReviewOverrideAuth } from "./route-over
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { checkBuddyRestartSpike } from "./usage-lifecycle.mjs";
 import { isOwnerInputRow } from "./input-provenance.mjs";
+import { safeSegment } from "./brainstorm-paths.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 const MAX_SUMMARY_CHARS = 20_000;
 const MAX_LOG_TEXT = 240;
-
-function safeSegment(value) {
-  return String(value ?? "")
-    .trim()
-    .replace(/[^A-Za-z0-9_-]+/g, "-")
-    .replace(/^-|-$/g, "") || "vibesquad";
-}
 
 /**
  * Archive a retired Buddy without taking its lead and workers along (Paseo cascades archives to
@@ -238,7 +232,7 @@ function recentPlanHandoff(laneLogPath, entry) {
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
 // G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
 // caller; only a `decision` entry keeps it.
-export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, action, closes, duplicateOf, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
+export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, gate, action, slot, askNonce, closes, duplicateOf, supersededBy, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
   const baseHome = homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const safeTeam = safeSegment(teamId || "vibesquad");
   const safeLane = safeSegment(laneId || safeTeam || "vibesquad");
@@ -248,7 +242,8 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
   const rawText = fittedAuth ?? fullText.slice(0, MAX_LOG_TEXT);
   if (!rawText) throw new Error("log text cannot be empty");
   const pf = planLogFields(logType, rawText, plan, pass === true);
-  const ny = validateNeedsYouFields(logType, rawText, { summary, decides, do: leanDo, alt, kind, action });
+  const ny = validateNeedsYouFields(logType, rawText, { summary, decides, do: leanDo, alt, kind, gate: isNeedsYouType(logType) && gate === undefined ? "none" : gate, action });
+  const slotKey = logType === "needs-you" ? validateNeedsYouSlot(slot) : undefined;
 
   const entry = {
     ts: new Date().toISOString(),
@@ -262,6 +257,8 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
     ...(pf.plan ? { plan: pf.plan } : {}),
     ...(pf.plan && pf.pass ? { pass: true } : {}),
     ...(ny ?? {}),
+    ...(slotKey ? { slot: slotKey } : {}),
+    ...(logType === "needs-you" && askNonce ? { askNonce } : {}),
     ...(actionAudit ? { actionAudit } : {}), // Internal owner-action runner only.
     ...(actionRefusal ? { actionRefusal } : {}),
     ...(logType === "done" && verdict?.reviewer && verdict?.line
@@ -279,6 +276,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
           closes: closes.map(String),
           withdrawn: true,
           ...(typeof duplicateOf === "string" && /^n[yl]-[0-9a-f]{20}$/.test(duplicateOf) ? { duplicateOf } : {}),
+          ...(typeof supersededBy === "string" && /^ny-[0-9a-f]{20}$/.test(supersededBy) ? { supersededBy } : {}),
         }
       : {}),
     // M1 (idea-2992): server-verified issuer authority at write time ("owner" | "overlord"), stamped only on auth grant rows.
@@ -296,7 +294,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
   if (isForbiddenRealHome(baseHome)) {
     return { entry, path: laneLogPath, teamLogPath, skipped: true };
   }
-  if (actionAudit) {
+  if (actionAudit || entry.supersededBy) {
     // The team log controls replay. Persist it before attempting the lane copy.
     mkdirSync(tDir, { recursive: true });
     appendFileSync(teamLogPath, line, { encoding: "utf8", flush: true });
@@ -304,7 +302,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
       mkdirSync(logsDir, { recursive: true });
       appendFileSync(laneLogPath, line, "utf8");
     } catch (error) {
-      console.warn("[vibesquad] owner action audit lane copy failed:", error);
+      console.warn("[vibesquad] decision audit lane copy failed:", error);
     }
     return { entry, path: laneLogPath, teamLogPath };
   }

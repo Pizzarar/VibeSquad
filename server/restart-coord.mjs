@@ -476,14 +476,16 @@ export function drainSkippedNote(skipped) {
   return `skipped (no live lead in the lane any more): ${skipped.map((l) => `${l.team}/${l.lane} (named lead ${l.leadId}, held ${l.heldAgents.join(", ")})`).join("; ")}.`;
 }
 
-export function drainGuardMessage({ pending, skipped = [], deferral }, now = Date.now()) {
+export function drainGuardMessage({ pending, skipped = [], deferral }, now = Date.now(), { runnerAbsent = false } = {}) {
   const ago = Math.max(0, Math.round((now - (Date.parse(deferral?.finishedAt ?? deferral?.startedAt ?? "") || now)) / 60000));
   const plain = pending.filter((l) => !l.stillHeld);
   const held = pending.filter((l) => l.stillHeld);
-  const who = plain.map((l) => `${l.lane} lead ${l.leadId}${l.leadTitle ? ` (${l.leadTitle})` : ""}${l.currentLeadIds?.length ? ` (now ${l.currentLeadIds.join(", ")})` : ""} [holds ${l.heldAgents.join(", ")}]`).join("; ");
+  const heldLabel = runnerAbsent ? "held at deferral:" : "holds";
+  const who = plain.map((l) => `${l.lane} lead ${l.leadId}${l.leadTitle ? ` (${l.leadTitle})` : ""}${l.currentLeadIds?.length ? ` (now ${l.currentLeadIds.join(", ")})` : ""} [${heldLabel} ${l.heldAgents.join(", ")}]`).join("; ");
   const skip = drainSkippedNote(skipped);
   return `vs restart: refused: the last restart deferred ${ago} min ago on background work` +
     (plain.length ? `, and these leads have not logged vs log restart-feedback '${DRAINED_TEXT}' yet: ${who}. ` +
+      (runnerAbsent ? "The runner is absent, so current background work could not be verified. " : "") +
       `Ask each to drain and hold background suites (ready-to-send asks: ${deferral?.file ?? "the restart-<ts>.json"} deferred.leads[].ask), wait for every 'drained', then rerun vs restart. ` : ". ") +
     (held.length ? `The runner still holds background work for: ${held.map(stillHeldLine).join("; ")}. ` +
       `A 'drained' log is not enough while the runner holds it: wait for the work to finish, or have it stopped (runner POST /agents/<id>/stop-background kills each shell's whole tree), then rerun vs restart. ` : "") +
@@ -696,6 +698,7 @@ export const CONFERENCE_ROOMS_FILE = "conference-rooms.json";
 export const CONFERENCE_SEAT_TIMEOUT_MS = 10 * 60_000;
 export const CONFERENCE_FINALIZER_TIMEOUT_MS = 20 * 60_000;
 export const CONFERENCE_SEAT_GRACE_MS = 2 * 60_000;
+const IN_FLIGHT_FINALIZER_NOTICE_RE = /(?:Asking .+ to finalize(?: again)?|Started one retry of this seat|Retrying the finalizer once)\.$/i;
 
 /**
  * idea-3830: active running conference rounds from `<vsHome>/conference-rooms.json`.
@@ -732,7 +735,13 @@ export function liveConferenceRounds(vsHome, { now = Date.now(), alive = pidAliv
       ? (Number.isInteger(room.finalizer) && room.finalizer >= 0 && room.finalizer < lineup.length ? room.finalizer : lineup.length - 1)
       : -1;
     const hasFinalizerReply = finIdx >= 0 && replies.some((r) => r && r.seatIndex === finIdx);
-    const isFinalizer = lineup.length === 0 || (!hasFinalizerReply && (replies.length >= finIdx || replies.length >= lineup.length - 1));
+    // Active finalizer recovery or manual retry keeps the 20m budget even when a contributing reply is preserved.
+    const inFlightFinalizationNotice = typeof round.finalizationNotice === "string"
+      && IN_FLIGHT_FINALIZER_NOTICE_RE.test(round.finalizationNotice.trim());
+    const recovering = round.finalizerRetry === true
+      || inFlightFinalizationNotice
+      || (lineup.length > 0 && replies.length >= lineup.length);
+    const isFinalizer = recovering || lineup.length === 0 || (!hasFinalizerReply && (replies.length >= finIdx || replies.length >= lineup.length - 1));
     const seatLimitMs = isFinalizer ? CONFERENCE_FINALIZER_TIMEOUT_MS : CONFERENCE_SEAT_TIMEOUT_MS;
     const startedIso = typeof round.seatStartedAt === "string" && round.seatStartedAt
       ? round.seatStartedAt
@@ -752,7 +761,7 @@ export function liveConferenceRounds(vsHome, { now = Date.now(), alive = pidAliv
       squad: String(room.squad ?? ""),
       roundId: String(round.roundId ?? ""),
       seatStartedAt: startedIso,
-      seatIndex: lineup.length ? Math.min(replies.length, lineup.length - 1) : 0,
+      seatIndex: recovering && finIdx >= 0 ? finIdx : Math.max(0, Math.min(replies.length, lineup.length - 1)),
       seatCount: lineup.length,
       isFinalizer,
       seatLimitMs,

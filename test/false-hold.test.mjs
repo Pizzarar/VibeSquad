@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { parseSync } from "vite";
 import * as leadHandoff from "../server/lead-handoff.mjs";
 import {
   LEAD_AUTO_HANDOFF_DEFAULT,
@@ -104,7 +105,7 @@ test("Hub80: no 150k nudge on any provider; failed compaction retries on a later
 
     // Same idle does not spin
     await coord.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 200 });
-    assert.equal(attempts, provider === "codex" || provider === "grok" ? 2 : 1, `${provider}: no same-idle spin`);
+    assert.equal(attempts, provider === "codex" || provider === "grok" ? 0 : 1, `${provider}: no same-idle spin`);
 
     if (provider === "claude" || provider === "antigravity-cli") {
       // After 10 minutes have passed -> later idle retries compaction and succeeds
@@ -117,8 +118,14 @@ test("Hub80: no 150k nudge on any provider; failed compaction retries on a later
       assert.deepEqual(sent, [], provider);
     }
 
-    // 250k prompt goes out at most once (idle with no packet after compaction fails/skips)
+    // 250k prompt goes out at most once (idle with no packet after compaction fails or is unavailable)
     lead.status = "idle";
+    if (provider === "claude" || provider === "antigravity-cli") {
+      const cooling = await coord.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 100 });
+      assert.equal(cooling.stage, "compact-cooling");
+      assert.equal(sent.length, 0);
+      fakeNow += 11 * 60_000;
+    }
     const p1 = await coord.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 100 });
     const p2 = await coord.evaluateLead(lead, { usedTokens: LEAD_AUTO_HANDOFF_DEFAULT + 200 });
     assert.equal(p1.stage, "prompt-250", provider);
@@ -410,9 +417,9 @@ test("H2 + H1: legacy rows with both owner:true and serverPing:true are treated 
   }
 });
 
-test("part 4: Lead and Buddy packs include concise owner-hold, reversible review, and lean rules", () => {
+test("part 4: Lead and Buddy packs include concise owner-hold, bounded review, and lean rules", () => {
   const rule =
-    "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Failed review on reversible work: start the next fix round, report after. Lean on something free and reversible: do it, don't ask.";
+    "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Lean on something free and reversible: do it, don't ask.";
   assert.ok(LEAD_FALLBACK_PACK.includes(rule));
   assert.ok(BRAINSTORM_PACK.includes(rule));
   assert.ok(rolePack("lead", "", false, false).includes(rule));
@@ -832,26 +839,86 @@ test("r4 H6: retired Claude context-guard hook and guide page are removed with n
   }
 });
 
+function assertSingleSenderMark(src, file, callee, messages, forwardedOptions) {
+  const { program, errors } = parseSync(file, src);
+  assert.deepEqual(errors, [], file);
+  const matched = new Set();
+
+  function senderMarks(options, label, forwarded) {
+    if (options?.type === "ParenthesizedExpression") return senderMarks(options.expression, label, forwarded);
+    if (options?.type === "ConditionalExpression") {
+      return [...senderMarks(options.consequent, label, forwarded), ...senderMarks(options.alternate, label, forwarded)];
+    }
+    assert.equal(options?.type, "ObjectExpression", `${label} must pass an options object`);
+    return options.properties.flatMap((prop, index) => {
+      if (prop.type === "SpreadElement") {
+        // These wrappers forward caller options before applying their own explicit mark.
+        if (index === 0 && prop.argument.type === "Identifier" && prop.argument.name === forwarded) return [];
+        return senderMarks(prop.argument, label);
+      }
+      const key = prop.computed || prop.key.type === "Literal" ? prop.key.value : prop.key.name;
+      assert.ok(key !== undefined, `${label} must use statically named options`);
+      return key === "serverPing" || key === "senderId" ? [{ key, value: prop.value }] : [];
+    });
+  }
+
+  function visit(node) {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "CallExpression" && (node.callee.property?.name ?? node.callee.name) === callee) {
+      const message = node.arguments[1];
+      const expected = message && messages.find((re) => re.test(src.slice(message.start, message.end)));
+      if (expected) {
+        const label = `${file} ${expected} at offset ${node.start}`;
+        assert.equal(node.arguments.length, 3, `${label} must pass exactly one options argument`);
+        const marks = senderMarks(node.arguments[2], label, forwardedOptions);
+        assert.equal(marks.length, 1, `${label} must pass exactly one sender mark`);
+        if (marks[0].key === "serverPing") assert.equal(marks[0].value.value, true, label);
+        matched.add(expected);
+      }
+    }
+    for (const child of Object.values(node)) visit(child);
+  }
+
+  visit(program);
+  for (const expected of messages) assert.ok(matched.has(expected), `${file} must send ${expected}`);
+}
+
+test("r4 sender-mark check rejects duplicate marks", () => {
+  const check = (options) => assertSingleSenderMark(`
+    send(id, noLeadText(lane, units), ${options});
+    send(id, otherText(), { serverPing: true });
+  `, "fixture.mjs", "send", [/^noLeadText\(/], "opts");
+
+  check('{ senderId: "worker" }');
+  check("{ ...opts, serverPing: true }");
+  for (const options of [
+    "{}",
+    "{ serverPing: true, serverPing: true }",
+    '{ serverPing: true, senderId: "worker" }',
+    '{ ...opts, ...{ ["senderId"]: "worker" }, serverPing: true }',
+  ]) {
+    assert.throws(() => check(options), /must pass exactly one sender mark/, options);
+  }
+  assert.throws(() => check('{ serverPing: true }, { senderId: "worker" }'), /must pass exactly one options argument/);
+});
+
 test("r4 automatic senders all pass a sender mark (serverPing or senderId)", () => {
   const repoRoot = join(import.meta.dirname, "..");
   const checked = [
-    ["server/token-watch.mjs", /sendAgentPrompt\(id, text, \{ \.\.\.opts, serverPing: true \}\)/],
-    ["server/compact-step.mjs", /sendAgentPrompt\(id, compactCommand\(agent, focus\), \{ serverPing: true \}\)/],
-    ["server/lead-handoff.mjs", /sendAgentPrompt\(agentId, text, \{ \.\.\.opts, serverPing: true \}\)/],
-    ["server/idle-lane-kick.mjs", /noLeadText\([\s\S]*?\), \{ serverPing: true \}/],
-    ["server/idle-lane-kick.mjs", /unitEscalateText\([\s\S]*?\), \{ serverPing: true \}/],
-    ["server/idle-lane-kick.mjs", /unitNudgeText\([\s\S]*?\), \{ serverPing: true \}/],
-    ["server/idle-lane-kick.mjs", /escalateText\([\s\S]*?\), \{ serverPing: true \}/],
-    ["server/idle-lane-kick.mjs", /kickText\(item\) \+ holdHint, \{ serverPing: true \}/],
-    ["server/inbox.mjs", /buildDeliveryText\(card, \{ toOverlord \}\), \{ serverPing: true \}/],
-    ["server/schedules.mjs", /sendAgentPrompt\(tg\.agentId, s\.prompt, \{ serverPing: true \}\)/],
-    ["server/conference-room.mjs", /sendAgentPrompt\(id, text, \{ serverPing: true \}\)/],
-    ["server/council-ask.mjs", /sendAgentPrompt\(id, text, \{ serverPing: true \}\)/],
-    ["server/vibesquad-api.mjs", /sendAgentPrompt\(id, text, \{ \.\.\.o, serverPing: true \}\)/],
+    ["server/token-watch.mjs", [/^text$/], "opts"],
+    ["server/compact-step.mjs", [/^compactCommand\(/]],
+    ["server/lead-handoff.mjs", [/^text$/], "opts"],
+    ["server/idle-lane-kick.mjs", [/^noLeadText\(/, /^unitEscalateText\(/, /^unitNudgeText\(/, /^escalateText\(/, /^kickText\(/]],
+    ["server/inbox.mjs", [/^buildDeliveryText\(/]],
+    ["server/schedules.mjs", [/^s\.prompt$/]],
+    ["server/conference-room.mjs", [/^text$/]],
+    ["server/council-ask.mjs", [/^text$/]],
+    ["server/vibesquad-api.mjs", [/^text$/], "o"],
   ];
-  for (const [rel, re] of checked) {
+  for (const [rel, messages, forwardedOptions] of checked) {
     const src = readFileSync(join(repoRoot, rel), "utf8");
-    assert.match(src, re, `${rel} must pass serverPing: true`);
+    const callee = rel === "server/idle-lane-kick.mjs" ? "send" : "sendAgentPrompt";
+    assertSingleSenderMark(src, rel, callee, messages, forwardedOptions);
   }
 });
 
@@ -926,12 +993,12 @@ test("r12 M3: 10-minute compaction cooldown belongs to its own threshold across 
     assert.equal(out.res.stage, "compact", `restart=${restartBetween}: upper stage compacts`);
   }
 
-  // Lead fails at 255k, 1 min later 256k -> no second attempt, normal prompt-250 handoff (both same watcher and restarted).
+  // Lead fails at 255k, 1 min later 256k -> no second attempt or handoff (both same watcher and restarted).
   for (const restartBetween of [false, true]) {
     const out = await runLeadScenario({ restartBetween, firstUsed: 255_000, secondUsed: 256_000 });
     assert.deepEqual(out.attempts, [250_000], `restart=${restartBetween}: 250k timeout cools down for 10 min`);
-    assert.equal(out.sent.length, 1, `restart=${restartBetween}: normal handoff prompt sent`);
-    assert.equal(out.res.stage, "prompt-250");
+    assert.equal(out.sent.length, 0, `restart=${restartBetween}: no prompt during cooldown`);
+    assert.equal(out.res.stage, "compact-cooling");
   }
 
   // Legacy plain ISO label defaults to lowest threshold (blocks 155k retry, allows first 250k attempt).
@@ -1017,7 +1084,7 @@ test("r13 M1: latestCompactAttempt picks the newer timestamp (tie goes to attemp
   const nowIso = new Date(baseMs).toISOString();
   const newerIso = new Date(baseMs + 60_000).toISOString();
 
-  // Lead: 15-min-old failed 150k attempt, then native 260k -> 255k (still-over) -> goes straight to prompt-250, no second /compact.
+  // Lead: 15-min-old failed 150k attempt, then native 260k -> 255k (still-over) -> cools down without a prompt or second /compact.
   {
     const rootDir = mkTmp("r13-m1-lead-root-");
     const homeDir = mkTmp("r13-m1-lead-home-");
@@ -1060,8 +1127,8 @@ test("r13 M1: latestCompactAttempt picks the newer timestamp (tie goes to attemp
       await coord.recordAutoCompact({ ...lead, labels: { ...lead.labels } }, { before: 260_000, after: 255_000, trigger: "auto", seq: 1 });
       const res = await coord.evaluateLead({ ...lead, labels: { ...lead.labels } }, { usedTokens: 255_000 });
       assert.deepEqual(compacts, [], "stale 15m-old 150k attempt must not shadow fresh native 250k boundary");
-      assert.equal(res.stage, "prompt-250");
-      assert.equal(sent.length, 1);
+      assert.equal(res.stage, "compact-cooling");
+      assert.equal(sent.length, 0);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
       rmSync(homeDir, { recursive: true, force: true });
@@ -1110,8 +1177,8 @@ test("r13 M1: latestCompactAttempt picks the newer timestamp (tie goes to attemp
       });
       const res = await coord.evaluateLead({ ...lead, labels: { ...lead.labels } }, { usedTokens: 255_000 });
       assert.deepEqual(compacts, [], "newer manual 250k attempt after older native compaction must cool down");
-      assert.equal(res.stage, "prompt-250");
-      assert.equal(sent.length, 1);
+      assert.equal(res.stage, "compact-cooling");
+      assert.equal(sent.length, 0);
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
       rmSync(homeDir, { recursive: true, force: true });

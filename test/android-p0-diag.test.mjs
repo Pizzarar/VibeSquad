@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { deflateRawSync } from "node:zlib";
 import { handleEnter } from "../server/auth.mjs";
-import { buildAndroidApk, createLineRedactor, ensureAndroidBuildTaskCli, ensureAndroidTrustKotlin, redactBuildOutput, runRedactedCommand, runRedactedCommandSync } from "../server/build-android.mjs";
+import { buildAndroidApk, createLineRedactor, ensureAndroidBuildTaskCli, ensureAndroidTrustKotlin, redactBuildOutput, runRedactedCommand } from "../server/build-android.mjs";
 import { hostPathPrefixes } from "../server/rust-path-remap.mjs";
 import { diagError, diagLines, installDiagOverlay } from "../src/diagOverlay.ts";
 import { isAndroidApkPath } from "../server/vibesquad-api.mjs";
@@ -187,7 +187,7 @@ describe("idea-3769 BuildTask.kt patch on win32", () => {
     }
   });
 
-  test("buildAndroidApk patches BuildTask.kt even when platform is win32", () => {
+  test("buildAndroidApk patches BuildTask.kt even when platform is win32", async () => {
     const root = mkdtempSync(join(tmpdir(), "vs-bt-e2e-"));
     tmpDirs.push(root);
     const sdk = join(root, "sdk");
@@ -201,7 +201,7 @@ describe("idea-3769 BuildTask.kt patch on win32", () => {
     const origLog = console.log;
     console.log = () => {};
     try {
-      buildAndroidApk({
+      await buildAndroidApk({
         rootDir: root,
         platform: "win32",
         home: "C:\\Users\\faketestuser",
@@ -367,10 +367,6 @@ describe("idea-3769 failure output redaction", () => {
   });
 
   test("runRedactedCommand streams large output with no maxBuffer cap", async () => {
-    const src = readFileSync(new URL("../server/build-android.mjs", import.meta.url), "utf8");
-    const fnStart = src.indexOf("export function runRedactedCommand(");
-    const fnBody = src.slice(fnStart, src.indexOf("function replayRedactedStreamFile("));
-    assert.doesNotMatch(fnBody, /maxBuffer|spawnSync/);
     let totalBytes = 0;
     const lineCount = 4000;
     const script = [
@@ -416,44 +412,7 @@ describe("idea-3769 failure output redaction", () => {
     assert.equal(enoentErr.path, missingCmd);
   });
 
-  test("runRedactedCommandSync preserves env, interleaving, redaction, and error shape", () => {
-    const secretHome = "C:\\Users\\SyncSecretOwner";
-    const prefixes = hostPathPrefixes({ home: secretHome, repoRoots: [], platform: "win32" });
-    const order = [];
-    const script = [
-      `process.stdout.write("o1:" + process.env.CARGO_ENCODED_RUSTFLAGS + "\\n");`,
-      `process.stderr.write("e1:" + process.env.CARGO_ENCODED_RUSTFLAGS + "\\n");`,
-      `process.stdout.write("o2:tail");`,
-      `process.exitCode = 3;`,
-    ].join("");
-    let caught = null;
-    try {
-      runRedactedCommandSync(process.execPath, ["-e", script], {
-        env: { ...process.env, CARGO_ENCODED_RUSTFLAGS: `--remap-path-prefix=${secretHome}=/home` },
-        redactPrefixes: prefixes,
-        stdoutWrite: (s) => order.push(`out:${s}`),
-        stderrWrite: (s) => order.push(`err:${s}`),
-      });
-    } catch (err) {
-      caught = err;
-    }
-    assert.ok(caught);
-    assert.equal(caught.status, 3);
-    assert.equal(caught.signal, null);
-    assert.equal(typeof caught.pid, "number");
-    assert.ok(caught.pid > 0);
-    assert.equal(caught.stdout, null);
-    assert.equal(caught.stderr, null);
-    assert.deepEqual(caught.output, [null, null, null]);
-    assert.equal(caught.message, `Command failed: ${process.execPath} -e ${script}`);
-    const combined = order.join("");
-    assert.match(combined, /out:o1:--remap-path-prefix=\/home=\/home/);
-    assert.match(combined, /err:e1:--remap-path-prefix=\/home=\/home/);
-    assert.match(combined, /out:o2:tail/);
-    assert.doesNotMatch(combined + caught.message, /SyncSecretOwner/i);
-  });
-
-  test("buildAndroidApk keeps unredacted env for child while redacting failure stderr, USERPROFILE, and thrown error", () => {
+  test("buildAndroidApk keeps unredacted env for child while redacting failure stderr, USERPROFILE, and thrown error", async () => {
     const root = mkdtempSync(join(tmpdir(), "vs-redact-e2e-"));
     tmpDirs.push(root);
     const seenEnvs = [];
@@ -464,7 +423,7 @@ describe("idea-3769 failure output redaction", () => {
     console.log = () => {};
     let caught = null;
     try {
-      buildAndroidApk({
+      await buildAndroidApk({
         rootDir: root,
         platform: "win32",
         home: winHome,

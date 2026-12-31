@@ -603,7 +603,7 @@ test('usage v2: idea-300 M2 — reviewer row reviewRounds/fixAfterMergeCount sta
   assert.equal(rev.fixAfterMergeRate, 0.5);
 });
 
-test('usa-12: lead and Buddy report null / no-signal; reviewer uses PASS lines; implementer with no merged unit is no-signal', () => {
+test('usa-12: lead, Buddy and reviewer without adjudicated FAILs report no signal', () => {
   const home = tmp();
   clearUsageCache();
   const T0 = Date.UTC(2026, 10, 3, 12);
@@ -624,8 +624,546 @@ test('usa-12: lead and Buddy report null / no-signal; reviewer uses PASS lines; 
     assert.equal(p.successBasis, 'no-signal', profile);
   }
   assert.deepEqual([byProfileOf(u, 'Implement - Sonnet').successRate, byProfileOf(u, 'Implement - Sonnet').successBasis], [null, 'no-signal']);
-  assert.equal(byProfileOf(u, 'Review - Gemini').successBasis, 'reviewer-pass-lines');
+  const reviewer = byProfileOf(u, 'Review - Gemini');
+  assert.deepEqual([reviewer.successRate, reviewer.successBasis, reviewer.passShare], [null, 'no-signal', 1]);
   assert.equal(u.byRole.find((r) => r.role === 'lead').successBasis, 'no-signal');
+});
+
+test('idea-4306/4328: reviewer FAIL precision uses the first changed tip and an independent exact-tip PASS', async () => {
+  const home = tmp();
+  const T0 = Date.UTC(2026, 11, 20, 12);
+  const sha = (n) => (256 + n).toString(16).padEnd(40, '0');
+  const results = new Map([
+    [sha(20), [sha(10), 'server/cited.mjs']],
+    [sha(21), [sha(11), 'server/other.mjs']],
+    [sha(22), [sha(11), 'server/cited.mjs']],
+    [sha(23), [sha(13), 'server/cited.mjs']],
+    [sha(24), [sha(24), 'server/cited.mjs']],
+    [sha(25), [sha(17), 'server/other.mjs']],
+    [sha(26), [sha(18), null]],
+  ]);
+  const git = (args) => {
+    if (args[0] === 'merge-base') return results.get(args[2])?.[0] ?? '';
+    if (args[0] === 'diff') {
+      const file = results.get(args.at(-2))?.[1];
+      return file == null ? null : file + '\0';
+    }
+    if (args[0] === 'rev-parse' && args[1] === '--verify') {
+      const prefix = args[2].split('^')[0];
+      return Array.from({ length: 30 }, (_, n) => sha(n)).find((h) => h.startsWith(prefix)) ?? '';
+    }
+    return '';
+  };
+  const record = (branch, tip, verdict, order, { provider = 'codex', cite = true, reviewedTip = sha(tip), id = branch + order, boundaries = false } = {}) => {
+    const ts = T0 + order * 1000;
+    const verdictLine = `${verdict} ${verdict === 'PASS' ? '0/0/0' : '1/0/0'} ${reviewedTip}`;
+    const finding = 'H1 [finding](server/cited.mjs:10)';
+    writeAgent(home, id, [
+      { ts, type: 'created', provider, model: provider === 'codex' ? 'gpt-6.2-sol' : 'claude-opus-5-5', meta: {
+        lane: 'usage', role: 'worker', profile: 'Review', stakes: 'tierA-security', labels: { 'vs.review-branch': branch },
+      } },
+      ...(boundaries ? [
+        { ts: ts + 30, type: 'output', text: 'I’ll check the diff.' },
+        { ts: ts + 40, type: 'tool', phase: 'call' },
+        { ts: ts + 50, type: 'tool', phase: 'update' },
+        // Adjacent output deltas still form one line.
+        { ts: ts + 90, type: 'output', text: verdictLine.slice(0, -4) },
+        { ts: ts + 100, type: 'output', text: verdictLine.slice(-4) },
+        { ts: ts + 120, type: 'thought' },
+      ] : [{ ts: ts + 100, type: 'output', text: verdictLine + '\n' }]),
+      ...(verdict === 'FAIL' && cite ? [
+        { ts: ts + 150, type: 'output', text: finding + (boundaries ? '' : '\n') },
+        ...(boundaries ? [
+          { ts: ts + 160, type: 'tool', phase: 'call' },
+          { ts: ts + 170, type: 'output', text: 'The following line is separate.' },
+        ] : []),
+      ] : []),
+      { ts: ts + 200, type: 'turn_done' },
+    ]);
+  };
+  record('confirmed', 10, 'FAIL', 1, { boundaries: true });
+  record('confirmed', 20, 'PASS', 3, { provider: 'claude' });
+  record('confirmed', 10, 'PASS', 4, { provider: 'claude' });
+  record('uncited-change', 11, 'FAIL', 1);
+  record('uncited-change', 21, 'PASS', 2, { provider: 'claude' });
+  record('uncited-change', 22, 'PASS', 3, { provider: 'claude' });
+  record('uncited-change', 11, 'PASS', 4, { provider: 'claude' });
+  record('false', 12, 'FAIL', 1);
+  record('false', 12, 'PASS', 2, { provider: 'claude', reviewedTip: sha(12).slice(0, 9), boundaries: true });
+  record('false', 22, 'PASS', 3, { provider: 'claude' });
+  record('no-citation', 13, 'FAIL', 1, { cite: false });
+  record('no-citation', 23, 'PASS', 3, { provider: 'claude' });
+  record('rewrite', 14, 'FAIL', 1);
+  record('rewrite', 24, 'PASS', 3, { provider: 'claude' });
+  record('no-independent-pass', 15, 'FAIL', 1);
+  record('no-independent-pass', 15, 'PASS', 2);
+  record('other-branch', 15, 'PASS', 3, { provider: 'claude' });
+  record('early-or-tied-pass', 16, 'PASS', 1, { provider: 'claude' });
+  record('early-or-tied-pass', 16, 'PASS', 2, { provider: 'claude', id: 'tie' });
+  record('early-or-tied-pass', 16, 'FAIL', 2);
+  record('no-immediate-pass', 17, 'FAIL', 1);
+  record('no-immediate-pass', 25, 'FAIL', 2, { provider: 'claude' });
+  record('no-immediate-pass', 25, 'PASS', 3, { provider: 'claude' });
+  record('missing-diff', 18, 'FAIL', 1);
+  record('missing-diff', 26, 'PASS', 2, { provider: 'claude' });
+  const prompts = [];
+  const run = async ({ prompt }) => { prompts.push(prompt); return { ok: true, text: 'review', ms: 1 }; };
+  const day = '2026-12-20';
+  const u = getUsage({ home, git, since: day, until: day, usageReview: { runOpus: run, runGemini: run, now: () => T0 + 60_000 } });
+  const p = u.byProfile.find((row) => row.model === 'gpt-6.2-sol');
+  assert.deepEqual([p.failsConfirmed, p.failsFalse, p.failsUnknown], [1, 2, 6]);
+  assert.deepEqual([p.successRate, p.successBasis, p.passShare], [0.333, 'reviewer-fail-precision', 0.1]);
+  assert.equal(u.byRole.find((r) => r.role === 'worker').successRate, 0.333);
+  const prompt = buildUsageReviewPrompt(u, { home });
+  const precisionLine = /FAIL precision 0\.333 \(n = 3, 1 confirmed, 2 false\)\. Unknown FAILs = 6/;
+  assert.match(prompt, precisionLine);
+  assert.match(prompt, /Never rank reviewers on FAIL precision alone/);
+  assert.match(prompt, /Writers may edit cited files even when a finding was unwarranted/);
+  assert.match(usageToMarkdown(u), precisionLine);
+  await new Promise((resolve) => setImmediate(resolve));
+  const [saved] = readUsageReviews(home);
+  assert.equal(saved.trigger, 'scheduled');
+  assert.deepEqual(saved.reviewerInputs.scope, { squad: null, since: day, until: day });
+  const row = saved.reviewerInputs.rows.find((r) => r.model === p.model);
+  assert.deepEqual([row.confirmed, row.false, row.unknown, row.n, row.precision], [1, 2, 6, 3, 0.333]);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0], prompts[1]);
+  assert.match(prompts[0], precisionLine);
+});
+
+test('idea-4337: exact Review stamps recover missing ancestry only with independent path evidence', () => {
+  const before = 'a'.repeat(40);
+  const after = 'b'.repeat(40);
+  const other = 'c'.repeat(40);
+  const repo = tmp();
+  const foreignRepo = tmp();
+  for (const dir of [repo, foreignRepo]) execFileSync('git', ['init', '-q', dir]);
+  const baseTime = Date.UTC(2026, 11, 20);
+  const stamp = (base, tip) => ({
+    'vs.review-base': base, 'vs.review-tip': tip, 'vs.review-branch': 'unit-usage', 'vs.review-writers': 'claude',
+  });
+  const cases = [
+    { name: 'confirmed', paths: 'cited.js\0', expected: [1, 0, 0] },
+    { name: 'protected stamp with request stripped at dispatch', labels: { reviewRange: undefined }, attestedBase: before, expected: [1, 0, 0] },
+    { name: 'false with full disjoint diff', paths: 'other.js\0', expected: [0, 1, 0] },
+    { name: 'risk matches alone', paths: null, expected: [0, 0, 1] },
+    { name: 'positive literal path probe', paths: null, partial: 'cited.js\0', expected: [1, 0, 0] },
+    { name: 'partial disjoint path probe', paths: null, partial: 'another.js\0', expected: [0, 0, 1] },
+    { name: 'unterminated path data', paths: 'cited.js', expected: [0, 0, 1] },
+    { name: 'wrong resolved base', labels: stamp(other, after), expected: [0, 0, 1] },
+    { name: 'wrong requested tip', labels: { reviewRange: `${before}..${other}` }, expected: [0, 0, 1] },
+    { name: 'unresolved short requested tip', labels: { reviewRange: `${before}..${after.slice(0, 9)}` }, expected: [0, 0, 1] },
+    { name: 'conflicting range aliases', labels: { reviewBase: other }, expected: [0, 0, 1] },
+    { name: 'range without a resolved stamp', labels: { 'vs.review-base': undefined }, expected: [0, 0, 1] },
+    { name: 'conflicting attestation', attestedBase: other, expected: [0, 0, 1] },
+    { name: 'conflicting attested branch', attestedBase: before, attestedBranch: 'another-branch', expected: [0, 0, 1] },
+    { name: 'range changed after dispatch', patch: { reviewRange: `${other}..${after}` }, expected: [0, 0, 1] },
+    { name: 'conflicting branch', labels: { branch: 'another-branch' }, expected: [0, 0, 1] },
+    { name: 'different repo', cwd: foreignRepo, expected: [0, 0, 1] },
+    { name: 'unverified repo', cwd: tmp(), expected: [0, 0, 1] },
+    { name: 'observed nonancestor', ancestor: other, expected: [0, 0, 1] },
+    { name: 'Git found no common ancestor', ancestor: false, expected: [0, 0, 1] },
+    { name: 'no later-tip substitution', intermediate: true, expected: [0, 0, 1] },
+  ];
+  for (const scenario of cases) {
+    const { name, paths = 'cited.js\0', partial = null, labels, cwd = repo, ancestor = null, patch,
+      attestedBase, attestedBranch = 'unit-usage', intermediate, expected } = scenario;
+    const home = tmp();
+    const record = (id, ts, workingDir, reviewLabels, text, patchLabels) => writeAgent(home, id, [
+      { type: 'created', ts, provider: 'codex', model: 'gpt-6.2-sol', cwd: workingDir, meta: {
+        team: 'vibesquad', role: 'worker', profile: 'Review', stakes: 'tierA-security', labels: reviewLabels,
+      } },
+      ...(patchLabels ? [{ type: 'meta', ts: ts + 1, patch: { labels: patchLabels } }] : []),
+      { type: 'output', ts: ts + 5, text },
+      { type: 'turn_done', ts: ts + 10 },
+    ]);
+    record('rn-first', baseTime, repo, stamp(other, before), `FAIL 1/0/0 ${before.slice(0, 9)}\nH1 [finding](cited.js:1)\n`);
+    if (intermediate) record('rn-intermediate', baseTime + 50, repo, stamp(before, other), `PASS 0/0/0 ${other}\n`);
+    record('rn-next', baseTime + 100, cwd, {
+      ...stamp(before, after), reviewRange: `${before}..${after}`, 'vs.risk': '[{"path":"cited.js","capability":"security"}]', ...labels,
+    }, `PASS 0/0/0 ${after}\n`, patch);
+    if (attestedBase) {
+      const dir = path.join(home, 'teams', 'vibesquad');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'log.jsonl'), JSON.stringify({
+        type: 'done', ts: new Date(baseTime + 200).toISOString(),
+        verdict: { reviewer: 'rn-next', line: `PASS 0/0/0 ${after}`, branch: attestedBranch, assigned_tip: after, review_base: attestedBase },
+      }) + '\n');
+    }
+    const git = (args) => {
+      if (args[0] === 'merge-base' && ancestor === false) throw Object.assign(new Error('no common ancestor'), { status: 1 });
+      if (args[0] === 'merge-base') return ancestor;
+      if (args[0] === 'diff' && args[5] === before && args[6] === after) {
+        return args.at(-1) === '--' ? paths : partial;
+      }
+      if (args[0] === 'diff') return null;
+      return '';
+    };
+    const row = getUsage({ home, git }).byProfile[0];
+    assert.deepEqual([row.failsConfirmed, row.failsFalse, row.failsUnknown], expected, name);
+  }
+});
+
+test('idea-4328: async export verifies uncited changes on a real Git descendant and deduplicates attested FAILs', async () => {
+  const { gitSpawnStats } = await import('../server/git-spawn.mjs');
+  const home = tmp();
+  const repo = tmp();
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'cited.js'), 'before\n');
+  git('add', 'cited.js');
+  git('commit', '-qm', 'before');
+  const before = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'other.js'), 'after\n');
+  git('add', 'other.js');
+  const after = git('commit-tree', git('write-tree'), '-p', before, '-m', 'after');
+  const nextObject = path.join(repo, '.git', 'objects', after.slice(0, 2), after.slice(2));
+  const record = (id, ts, tip, line) => writeAgent(home, id, [
+    { ts, type: 'created', provider: 'codex', model: 'gpt-6.2-sol', cwd: repo, meta: {
+      team: 'vibesquad', role: 'worker', profile: 'Review', stakes: 'tierA-security', labels: { 'vs.review-branch': 'unit-usage', 'vs.review-tip': tip },
+    } },
+    { ts: ts + 5, type: 'output', text: line },
+    { ts: ts + 10, type: 'turn_done' },
+  ]);
+  const first = Date.UTC(2026, 11, 20);
+  const second = Date.UTC(2026, 11, 21);
+  record('rn-first', first, before, `FAIL 1/0/0 ${before.slice(0, 9)}\nH1 [finding](${repo}/cited.js:1)`);
+  record('rn-second', second, after, `PASS 0/0/0 ${after}`);
+  const team = path.join(home, 'teams', 'vibesquad');
+  fs.mkdirSync(team, { recursive: true });
+  fs.writeFileSync(path.join(team, 'log.jsonl'), JSON.stringify({
+    ts: new Date(second + 100).toISOString(), type: 'done',
+    verdict: { line: `FAIL 1/0/0 ${before}`, reviewer: 'rn-first', branch: 'unit-usage', assigned_tip: before },
+  }) + '\n');
+  const old = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_ROOT = repo;
+  try {
+    const read = async (until) => (await getUsageAsync({ home, since: '2026-12-20', until, forExport: true, cacheMs: 0 })).byProfile[0];
+    const terminal = await read('2026-12-20');
+    assert.deepEqual([terminal.successRate, terminal.failsConfirmed, terminal.failsFalse, terminal.failsUnknown], [null, 0, 0, 1]);
+    assert.match(buildUsageReviewPrompt({ byProfile: [terminal] }, { home }),
+      /FAIL precision no signal \(n = 0, 0 confirmed, 0 false\)\. Unknown FAILs = 1/);
+    // A reviewed commit may arrive in the repository after its runner record.
+    fs.renameSync(nextObject, nextObject + '.pending');
+    try {
+      const unavailable = await read('2026-12-21');
+      assert.deepEqual([unavailable.failsConfirmed, unavailable.failsFalse, unavailable.failsUnknown], [0, 0, 1]);
+    } finally {
+      fs.renameSync(nextObject + '.pending', nextObject);
+    }
+    const resolved = await read('2026-12-21');
+    assert.deepEqual([resolved.successRate, resolved.failsConfirmed, resolved.failsFalse, resolved.failsUnknown], [0, 0, 1, 0]);
+    const dispatches = gitSpawnStats.dispatches;
+    const warm = await read('2026-12-21');
+    assert.deepEqual(warm, resolved);
+    assert.equal(gitSpawnStats.dispatches - dispatches, 0, 'warm rollup reuses exact-tip Git evidence');
+  } finally {
+    if (old === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = old;
+  }
+});
+
+test('E2a: Usage JSON exports attested verdicts and only unambiguous inferred links', async () => {
+  const repo = tmp();
+  const foreign = tmp();
+  const mirror = tmp();
+  const day = '2026-12-20';
+  const clock = Date.parse(day);
+  const iso = (seconds) => new Date(clock + seconds * 1000).toISOString();
+  const git = (...args) => execFileSync('git', args, {
+    cwd: repo, encoding: 'utf8', env: {
+      ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.com',
+      GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.com',
+      GIT_AUTHOR_DATE: iso(60), GIT_COMMITTER_DATE: iso(60),
+    },
+  }).trim();
+  git('init', '-qb', 'main');
+  execFileSync('git', ['init', '-q', foreign]);
+  const tree = git('write-tree');
+  const base = git('commit-tree', tree, '-m', 'base');
+  const tip = git('commit-tree', tree, '-p', base, '-m', 'failed tip');
+  const next = git('commit-tree', tree, '-p', tip, '-m', 'next tip');
+  const landing = git('commit-tree', tree, '-p', base, '-p', tip, '-m', "Merge branch 'unit-land' (@usa)");
+  git('update-ref', 'refs/heads/main', landing);
+  git('clone', '--quiet', repo, mirror);
+  const oldRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_ROOT = repo;
+  const run = async ({ extra, decisions, squad, duplicateLanding, usageLogDir = 'usage', beforeNext, nextHash = next, nextAt = 30, until = day, since = day } = {}) => {
+    const home = tmp();
+    fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [
+      { id: 'usage', paths: duplicateLanding ? [repo, mirror] : [repo], lanes: [{ id: 'usage-lane', code: 'usa' }] },
+      { id: 'foreign', paths: [foreign], lanes: [] },
+    ] }));
+    const logs = new Map();
+    function add(team, row) {
+      if (!logs.has(team)) logs.set(team, []);
+      logs.get(team).push(row);
+    }
+    const record = (id, seconds, branch, hash, options = {}) => {
+      const { cwd = repo, team = 'usage', kind = 'PASS', assigned = hash, reviewedBase, missingRun = false } = options;
+      if (!missingRun) writeAgent(home, id, [
+        { type: 'created', ts: clock, provider: 'codex', model: 'gpt-6.2-sol', cwd, meta: {
+          team, lane: 'usage-lane', role: 'worker', profile: 'Review',
+        } },
+      ]);
+      const row = { type: 'done', ts: iso(seconds), text: 'private finding fixture', verdict: {
+        reviewer: id, branch, assigned_tip: assigned, review_base: reviewedBase,
+        line: `${kind} ${kind === 'FAIL' ? '1/0/0' : '0/0/0'} ${hash}`, findings: ['private finding fixture'],
+      } };
+      add(team, row);
+      return row;
+    };
+    const decision = (refs = [tip, landing], seconds = 70, team = 'usage') => add(team, {
+      type: 'decision', ts: iso(seconds), refs,
+      text: `verdict override (push) by fixture: tip ${refs[0].slice(0, 8)} merge ${refs[1].slice(0, 8)} private decision fixture [idea-883 vs.verdictOverride]`,
+    });
+    record('fail', 10, 'unit-chain', tip, { kind: 'FAIL' });
+    beforeNext?.(record);
+    const pass = record('next', nextAt, 'unit-chain', nextHash, { assigned: next, reviewedBase: tip });
+    add('usage', { ...pass, ts: iso(nextAt + 1) });
+    record('land-fail', 10, 'unit-land', tip, { kind: 'FAIL' });
+    record('short', 10, 'unit-short', tip.slice(0, 8), { kind: 'FAIL' });
+    record('foreign', 20, 'unit-chain', next, { cwd: foreign, team: 'foreign', reviewedBase: tip });
+    record('other-branch', 20, 'unit-other', next, { reviewedBase: tip });
+    extra?.(record);
+    if (decisions) decisions(decision, add);
+    else { decision(); decision(undefined, 71); }
+    for (const [team, rows] of logs) {
+      const dir = path.join(home, 'teams', team === 'usage' ? usageLogDir : team);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'log.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+    }
+    const opts = { home, now: () => clock + 86400_000 * 3, since, until, squad };
+    const report = await getUsageExport(opts);
+    if (squad === 'usage') assert.ok(report.merged.units.some((unit) => unit.sha === landing), JSON.stringify(report.gitSource));
+    assert.equal('reviewVerdictEvidence' in await getUsageExport({ ...opts, markdown: true }), false);
+    return report.reviewVerdictEvidence.rows;
+  };
+  const byReviewer = (rows, id) => rows.find((row) => row.reviewer === id);
+  try {
+    const rows = await run({ squad: 'usage' });
+    assert.equal(rows.length, 5);
+    assert.equal(rows.filter((row) => row.reviewer === 'next').length, 1);
+    assert.deepEqual(byReviewer(rows, 'fail').successor, { provenance: 'inferred', reviewer: 'next', tip: next, at: iso(30) });
+    assert.deepEqual(byReviewer(rows, 'land-fail').override, { provenance: 'logged-override-link-inferred', landing, refs: [tip, landing] });
+    assert.equal(byReviewer(rows, 'fail').override, null);
+    assert.equal(byReviewer(rows, 'short').tip, null);
+    assert.equal(byReviewer(rows, 'short').successor, null);
+    assert.doesNotMatch(JSON.stringify(rows), /private (finding|decision) fixture/);
+    const aliased = await run({ squad: 'usage', usageLogDir: 'USAGE' });
+    assert.deepEqual(byReviewer(aliased, 'land-fail').override, byReviewer(rows, 'land-fail').override);
+    const shortNext = next.slice(0, 8);
+    const partialNext = (record) => record('next', 29, 'unit-chain', shortNext, { reviewedBase: tip });
+    for (const encounter of [{ beforeNext: partialNext }, { extra: partialNext }]) {
+      const duplicates = await run({ ...encounter, nextHash: shortNext });
+      assert.equal(duplicates.filter((row) => row.reviewer === 'next').length, 1);
+      assert.equal(byReviewer(duplicates, 'next').tip, next);
+      assert.deepEqual(byReviewer(duplicates, 'fail').successor, {
+        provenance: 'inferred', reviewer: 'next', tip: next, at: iso(29),
+      });
+    }
+    const otherExactTip = shortNext + (next[8] === 'a' ? 'b' : 'a').repeat(32);
+    const ambiguous = await run({
+      beforeNext: partialNext, nextHash: shortNext,
+      extra: (record) => record('next', 32, 'unit-chain', shortNext, { assigned: otherExactTip, reviewedBase: tip }),
+    });
+    assert.equal(byReviewer(ambiguous, 'fail').successor, null);
+    assert.deepEqual(ambiguous.filter((row) => row.reviewer === 'next').map((row) => row.tip), [otherExactTip, next, null]);
+    assert.deepEqual(await run({ since: '2026-12-21', until: '2026-12-21' }), []);
+    const clipped = await run({ nextAt: 86430 });
+    assert.equal(byReviewer(clipped, 'next'), undefined);
+    assert.equal(byReviewer(clipped, 'fail').successor, null);
+    assert.equal(byReviewer(await run({ duplicateLanding: true }), 'land-fail').override, null);
+    for (const extra of [
+      (record) => record('tie', 30, 'unit-chain', next, { reviewedBase: tip }),
+      (record) => record('incomplete', 20, 'unit-chain', next.slice(0, 8), { reviewedBase: tip }),
+      (record) => record('unknown-repo', 20, 'unit-chain', next, { reviewedBase: tip, missingRun: true }),
+      (record) => record('other-squad', 20, 'unit-chain', next, { reviewedBase: tip, team: 'foreign' }),
+      (record) => record('next', 31, 'unit-chain', next, { kind: 'FAIL', reviewedBase: tip }),
+    ]) assert.equal(byReviewer(await run({ extra }), 'fail').successor, null);
+    for (const decisions of [
+      () => {},
+      (decision) => decision([tip.slice(0, 8), landing]),
+      (decision) => decision([tip, next]),
+      (decision) => { decision(); decision([tip, next]); },
+      (decision) => decision(undefined, 70, 'foreign'),
+      (_decision, add) => add('usage', { type: 'decision', ts: iso(70), refs: [tip, landing], text: 'unrelated decision' }),
+    ]) assert.equal(byReviewer(await run({ decisions }), 'land-fail').override, null);
+  } finally {
+    if (oldRoot === undefined) delete process.env.VIBESQUAD_ROOT;
+    else process.env.VIBESQUAD_ROOT = oldRoot;
+  }
+});
+
+test('E2b: Usage JSON joins completed Review finding evidence within the direct edge and export scope', async (t) => {
+  const repo = fs.realpathSync(tmp());
+  const foreign = fs.realpathSync(tmp());
+  const sameLabel = path.join(tmp(), path.basename(repo));
+  fs.mkdirSync(sameLabel);
+  for (const cwd of [repo, foreign, sameLabel]) execFileSync('git', ['init', '-qb', 'main'], { cwd });
+  const day = '2026-12-20';
+  const clock = Date.parse(day);
+  const iso = (seconds) => new Date(clock + seconds * 1000).toISOString();
+  const branch = 'unit-finding-evidence';
+  const tip = 'a'.repeat(40);
+  const next = 'b'.repeat(40);
+  const reviewer = 'rn-prior';
+  const successor = 'rn-next';
+  const lane = 'usage-lane';
+  const oldRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_ROOT = repo;
+  t.after(() => { if (oldRoot === undefined) delete process.env.VIBESQUAD_ROOT; else process.env.VIBESQUAD_ROOT = oldRoot; });
+
+  const done = (id, hash, turnId, at, fields = {}) => ({
+    type: 'done', ts: iso(at), agent: id, lane, text: 'private review text', reviewCompletionTurnId: turnId,
+    verdict: { reviewer: id, branch, assigned_tip: hash, ...(id === successor && { review_base: tip }),
+      line: `${id === reviewer ? 'FAIL 2/0/0' : 'PASS 0/0/0'} ${hash}`, findings: ['private verdict finding'] },
+    ...fields,
+  });
+  const metric = (id, hash, turnId, fields = {}) => ({
+    type: 'metric', ts: iso(id === reviewer ? 9 : 29), text: 'review-finding-evidence:v1', agent: id, lane,
+    findingEvidence: { v: 1, reviewer: id, turnId, repoId: process.platform === 'win32' ? repo.toLowerCase() : repo,
+      branch, tip: hash, findings: [], dispositions: [], ...fields },
+  });
+  const resolveFinding = (findingId, state, line) => ({
+    prior: { reviewer, turnId: '7', findingId }, state, evidence: { kind: 'reviewed-tip-file-line', path: 'server/catalog.mjs', line },
+  });
+  const resolutions = [resolveFinding('F1', 'fixed', 1), resolveFinding('F2', 'false', 1_000_000)];
+  const priorDone = done(reviewer, tip, '7', 10);
+  const nextDone = done(successor, next, '8', 30);
+  const priorMetric = metric(reviewer, tip, '7', { findings: ['F1', 'F2'] });
+  const nextMetric = metric(successor, next, '8', { dispositions: resolutions });
+  const fixture = async ({ prior = [priorMetric, priorDone], later = [nextMetric, nextDone], intervening = [], since = day, until = day,
+    priorTeam = 'usage', priorRepo = repo, priorLog = priorTeam, usageLog = 'usage', extraRepo = false, squad = 'usage',
+  } = {}) => {
+    const home = tmp();
+    fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [
+      { id: 'usage', paths: extraRepo ? [repo, sameLabel] : [repo], lanes: [{ id: lane, code: 'usa' }] },
+      { id: 'foreign', paths: [foreign], lanes: [] },
+    ] }));
+    const agent = (id, team, cwd) => writeAgent(home, id, [
+      { type: 'created', ts: clock, provider: 'codex', model: 'gpt-6.2-sol', cwd, meta: { team, lane, role: 'worker', profile: 'Review' } },
+    ]);
+    agent(reviewer, priorTeam, priorRepo);
+    agent(successor, 'usage', repo);
+    for (const entry of intervening) if (entry.agent !== 'rn-unmapped') agent(entry.agent, 'usage', repo);
+    const logs = new Map([[priorLog, prior]]);
+    logs.set(usageLog, [...(logs.get(usageLog) ?? []), ...intervening, ...later]);
+    for (const [team, entries] of logs) {
+      const dir = path.join(home, 'teams', team);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'log.jsonl'), entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+    }
+    const report = await getUsageExport({ home, since, until, squad, now: () => clock + 3 * 86400_000 });
+    const rows = report.reviewVerdictEvidence.rows;
+    return { rows, limit: report.reviewVerdictEvidence.limit,
+      first: rows.find((row) => row.reviewer === reviewer), last: rows.find((row) => row.reviewer === successor) };
+  };
+
+  await t.test('exact stamped association, unchanged legacy rows, and duplicate replay in both encounter orders', async () => {
+    const unstamped = { ...priorDone, reviewCompletionTurnId: undefined, verdict: {
+      ...priorDone.verdict, assigned_tip: undefined, line: `FAIL 2/0/0 ${tip.slice(0, 8)}`,
+    } };
+    for (const pair of [[unstamped, priorDone], [priorDone, unstamped]]) {
+      const { first, last, rows } = await fixture({ usageLog: 'USAGE', priorLog: 'USAGE', prior: [priorMetric, ...pair],
+        later: [nextMetric, nextDone, metric(successor, next, '8', { dispositions: [...resolutions].reverse() })] });
+      assert.equal(rows.length, 2);
+      assert.deepEqual(first.findingEvidence, { v: 1, reviewer, turnId: '7', repo: path.basename(repo), branch, tip, findings: ['F1', 'F2'], dispositions: [] });
+      assert.deepEqual(last.findingEvidence, { v: 1, reviewer: successor, turnId: '8', repo: path.basename(repo), branch, tip: next, findings: [], dispositions: resolutions });
+      assert.equal(first.successor.reviewer, successor);
+      assert.doesNotMatch(JSON.stringify(rows), /repoId|private review text|private verdict finding/);
+    }
+    const legacy = await fixture({ prior: [unstamped], later: [{ ...nextDone, reviewCompletionTurnId: undefined }] });
+    assert.equal(legacy.rows.length, 2);
+    assert.ok(legacy.rows.every((row) => !Object.hasOwn(row, 'findingEvidence')));
+    const full = 'e'.repeat(64);
+    const sha256 = await fixture({ prior: [done(reviewer, full, '7', 10), metric(reviewer, full, '7', { findings: ['F1'] })] });
+    assert.equal(sha256.first.findingEvidence.tip, full);
+  });
+
+  await t.test('idea-4400: a verdict-only base preserves exact-tip evidence but supplies no changed-tip link', async () => {
+    const { review_base: _stampedBase, ...verdict } = nextDone.verdict;
+    const rangedDone = (reviewedTip) => ({ ...nextDone, verdict: {
+      ...verdict, line: `VERDICT: PASS 0/0/0 ${tip}..${reviewedTip}`,
+    } });
+
+    const matching = await fixture({ later: [nextMetric, rangedDone(next)] });
+    assert.equal(matching.last.tip, next);
+    assert.equal(matching.last.findingEvidence.tip, next);
+    assert.equal(matching.first.successor, null);
+    assert.deepEqual(matching.last.findingEvidence.dispositions, []);
+
+    const mismatched = await fixture({ later: [nextMetric, rangedDone('c'.repeat(40))] });
+    assert.equal(mismatched.last.tip, null);
+    assert.equal(mismatched.last.findingEvidence, undefined);
+    assert.equal(mismatched.first.successor, null);
+  });
+
+  await t.test('missing, competing, spoofed, and invalid records preserve verdicts without attaching evidence', async () => {
+    for (const prior of [
+      [priorDone],
+      [priorMetric],
+      [priorMetric, { ...priorDone, reviewCompletionTurnId: undefined }],
+      [priorMetric, { ...priorDone, reviewCompletionTurnId: '07' }],
+      [priorMetric, { ...priorDone, agent: 'rn-other' }],
+      [priorMetric, { ...priorDone, verdict: undefined, text: priorDone.verdict.line }],
+      [priorDone, { ...priorMetric, type: 'done' }],
+      [priorDone, { ...priorMetric, text: JSON.stringify(priorMetric.findingEvidence), findingEvidence: undefined }],
+      [priorDone, { ...priorMetric, agent: 'rn-other' }],
+      [priorDone, { ...priorMetric, team: 'foreign' }],
+      [priorDone, metric(reviewer, tip, '7', { branch: 'another-branch' })],
+      [priorDone, metric(reviewer, next, '7')],
+      [priorDone, metric(reviewer, tip, '7', { repoId: foreign })],
+      [priorDone, metric(reviewer, tip, '7', { findings: ['F1', 'F1'] })],
+      [priorDone, metric(reviewer, tip, '7', { findings: Array.from({ length: 33 }, (_, i) => `F${i}`) })],
+      [priorDone, metric(reviewer, tip, '7', { repoId: 'x'.repeat(16 * 1024) })],
+      [priorDone, metric(reviewer, tip, '7', { extra: true })],
+      [priorDone, priorMetric, metric(reviewer, tip, '7', { findings: ['F3'] })],
+      [priorDone, priorMetric, { ...priorDone, ts: iso(11), reviewCompletionTurnId: '9' }, metric(reviewer, tip, '9')],
+    ]) {
+      const { first, last } = await fixture({ prior });
+      assert.equal(first?.findingEvidence, undefined);
+      assert.deepEqual(last.findingEvidence.dispositions, []);
+    }
+    const separateTurn = await fixture({ prior: [priorDone, priorMetric, metric(reviewer, tip, '9', { findings: ['F3'] })] });
+    assert.deepEqual(separateTurn.first.findingEvidence.findings, ['F1', 'F2']);
+    assert.equal((await fixture({ extraRepo: true })).first.findingEvidence, undefined);
+  });
+
+  await t.test('only a visible, direct, unambiguous predecessor can supply the referenced finding', async () => {
+    const earlierDone = { ...priorDone, ts: iso(-10) };
+    for (const options of [
+      { prior: [earlierDone, priorMetric] },
+      { priorTeam: 'foreign', squad: '' },
+      { priorRepo: foreign, prior: [priorDone, metric(reviewer, tip, '7', { repoId: foreign, findings: ['F1', 'F2'] })] },
+      { priorLog: 'foreign' },
+      { intervening: [done('rn-tie', next, '1', 30)] },
+      { intervening: [done('rn-between', 'c'.repeat(40), '1', 20)] },
+      { intervening: [done('rn-unmapped', 'c'.repeat(40), '1', 20)] },
+      { intervening: [done('rn-partial', 'ccccccc', '1', 20)] },
+      { prior: [priorDone, priorMetric, done(reviewer, 'c'.repeat(40), '9', 11)] },
+    ]) assert.deepEqual((await fixture(options)).last.findingEvidence.dispositions, []);
+    const disagreeing = metric(successor, next, '8', { dispositions: [
+      ...resolutions, resolveFinding('F1', 'false', 1), resolutions[1], resolveFinding('unknown', 'fixed', 20),
+      { ...resolutions[0], prior: { ...resolutions[0].prior, turnId: '9' } },
+    ] });
+    assert.deepEqual((await fixture({ later: [nextDone, disagreeing] })).last.findingEvidence.dispositions, [resolutions[1]]);
+    const { limit } = await fixture();
+    const unrelated = Array.from({ length: limit - 1 }, (_, i) => done(`rn-other-${i}`, tip, undefined, 20, {
+      verdict: { reviewer: `rn-other-${i}`, branch: 'unit-unrelated', line: `PASS 0/0/0 ${tip}` },
+    }));
+    const capped = await fixture({ later: [nextMetric, nextDone, ...unrelated] });
+    assert.equal(capped.rows.length, limit);
+    assert.equal(capped.first, undefined);
+    assert.deepEqual(capped.last.findingEvidence.dispositions, []);
+    for (const invalid of [
+      { ...resolutions[0], state: 'waived' },
+      ...['../outside', '/absolute', 'a//b', 'a/./b', 'a\\b', 'a:b', 'a\u0085b'].map((file) => ({
+        ...resolutions[0], evidence: { ...resolutions[0].evidence, path: file },
+      })),
+      { ...resolutions[0], evidence: { ...resolutions[0].evidence, line: 0 } },
+    ]) assert.equal((await fixture({ later: [nextDone, metric(successor, next, '8', { dispositions: [invalid] })] })).last.findingEvidence, undefined);
+  });
 });
 
 test('usage v2: byProfile falls back to the single worker in the lane when cwd does not match', () => {
@@ -907,6 +1445,50 @@ test('usage review: runUsageReview runs both providers in parallel, survives one
   const lines = fs.readFileSync(path.join(home, 'runner', 'usage-reviews.jsonl'), 'utf8').trim().split('\n');
   assert.equal(lines.length, 1);
   assert.deepEqual(JSON.parse(lines[0]), rec);
+});
+
+test('idea-4392: manual Usage Review saves only the reviewer scores shown to both models', async () => {
+  const home = tmp();
+  const legacyRecord = { at: '2026-12-19T12:00:00.000Z', trigger: 'manual' };
+  const dir = path.join(home, 'runner');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'usage-reviews.jsonl'), JSON.stringify(legacyRecord) + '\n');
+  const reviewer = { provider: 'codex', model: 'gpt-6.2-sol', role: 'worker', jobKind: 'reviewer', costUsd: 1, secret: 'fixture-secret' };
+  const scored = { ...reviewer, profile: 'Sol normal', stakes: 'normal', successBasis: 'reviewer-fail-precision', successRate: 0, failsConfirmed: 0, failsFalse: 2, failsUnknown: 1 };
+  const zero = { ...reviewer, profile: 'Sol invariant', stakes: 'tierA-invariant', successBasis: 'no-signal', successRate: null, failsConfirmed: 0, failsFalse: 0, failsUnknown: 0 };
+  const legacy = { provider: 'claude', profile: 'Legacy review', role: 'worker', costUsd: 1, successBasis: 'reviewer-pass-lines', successRate: 0.9 };
+  const other = { ...reviewer, jobKind: 'implementer', profile: 'Implement', successBasis: 'no-signal' };
+  const omitted = { ...scored, profile: 'Omitted review' };
+  const byProfile = [scored, zero, legacy, ...Array(27).fill(other), omitted];
+  const prompts = [];
+  const runOpus = async ({ prompt }) => {
+    prompts.push(prompt);
+    // The caller's rollup can change after dispatch. The persisted audit must still match this prompt.
+    scored.failsFalse = 20;
+    byProfile.reverse();
+    return { ok: true, text: 'review', ms: 1 };
+  };
+  const runGemini = async ({ prompt }) => { prompts.push(prompt); return { ok: true, text: 'review', ms: 1 }; };
+  await runUsageReview({ home, usage: { squad: 'example', byProfile }, runOpus, runGemini });
+  const [old, saved] = readUsageReviews(home);
+  assert.deepEqual(old, legacyRecord);
+  assert.equal(saved.trigger, 'manual');
+  assert.deepEqual(saved.reviewerInputs, {
+    scoringVersion: 'reviewer-fail-precision-v1',
+    scope: { squad: 'example', since: null, until: null },
+    rows: [
+      { provider: 'codex', model: 'gpt-6.2-sol', profile: 'Sol normal', stakes: 'normal', role: 'worker', basis: 'reviewer-fail-precision', precision: 0, confirmed: 0, false: 2, unknown: 1, n: 2 },
+      { provider: 'codex', model: 'gpt-6.2-sol', profile: 'Sol invariant', stakes: 'tierA-invariant', role: 'worker', basis: 'no-signal', precision: null, confirmed: 0, false: 0, unknown: 0, n: 0 },
+      { provider: 'claude', model: null, profile: 'Legacy review', stakes: null, role: 'worker', basis: 'reviewer-pass-lines', precision: null, confirmed: null, false: null, unknown: null, n: null },
+    ],
+  });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0], prompts[1]);
+  assert.match(prompts[0], /Sol normal .*FAIL precision 0 \(n = 2, 0 confirmed, 2 false\)\. Unknown FAILs = 1/);
+  assert.match(prompts[0], /Sol invariant .*FAIL precision no signal \(n = 0, 0 confirmed, 0 false\)\. Unknown FAILs = 0/);
+  assert.match(prompts[0], /Legacy review .*FAIL precision no signal \(counts unavailable\)/);
+  assert.doesNotMatch(prompts[0], /Omitted review/);
+  assert.doesNotMatch(JSON.stringify(saved), /fixture-secret|Never rank reviewers/);
 });
 
 test('usage review: a second call while one runs returns the in-flight promise (no second spawn)', async () => {
@@ -3973,7 +4555,7 @@ test('usa-29: jobKind + stakes fold onto agents; byProfile collapses legacy prof
   assert.equal(row('claude-sonnet-5-5', 'normal', 'lead').runs, 1);
   assert.equal(row('claude-sonnet-5-5', 'normal', 'brainstorm').runs, 1, 'former-brainstorm keeps its kind');
   assert.equal(u.byProfile.length, 8);
-  assert.equal(row('claude-sonnet-5-5', 'normal', 'reviewer').successBasis, 'reviewer-pass-lines');
+  assert.equal(row('claude-sonnet-5-5', 'normal', 'reviewer').successBasis, 'no-signal');
   assert.equal(row('claude-sonnet-5-5', 'normal', 'lead').successBasis, 'no-signal');
   assert.equal(row('claude-sonnet-5-5', 'normal', 'digest').successBasis, 'no-signal');
 });
@@ -4402,10 +4984,11 @@ test('idea-655: environment stops (missing lupa, GPU golden mismatch) are BLOCKE
   assert.equal(p.runs, 5);
   assert.equal(p.passCount, 1);
   assert.equal(p.blockedCount, 2, 'only the two environment stops are BLOCKED');
-  assert.equal(p.successRate, 0.333, '1 pass / (5 runs - 2 blocked); the real FAILs still count');
+  assert.equal(p.passShare, 0.333, '1 pass / (5 runs - 2 blocked)');
+  assert.equal(p.successRate, null, 'no tip evidence for the real FAILs');
 });
 
-test('idea-655 review: all-blocked is no-signal; byRole excludes blocked; narrow lupa; BLOCKED latches across verdict-less follow-ups', () => {
+test('idea-655 review: all-blocked is no-signal; narrow lupa; BLOCKED latches across verdict-less follow-ups', () => {
   const home = tmp();
   clearUsageCache();
   const T0 = Date.UTC(2026, 10, 8, 12);
@@ -4423,8 +5006,8 @@ test('idea-655 review: all-blocked is no-signal; byRole excludes blocked; narrow
   let p = byProfileOf(u, 'Review - Gemini');
   assert.equal(p.runs, 4);
   assert.equal(p.blockedCount, 3, 'b1, b2, and b3 (latched across the verdict-less follow-up); the lupa/missing review FAIL f1 stays FAIL');
-  assert.equal(p.successRate, 0, '0 pass / (4 - 3 blocked)');
-  assert.equal(u.byRole.find((r) => r.role === 'worker').successRate, 0, 'byRole denominator excludes blocked');
+  assert.equal(p.passShare, 0, '0 pass / (4 - 3 blocked)');
+  assert.equal(u.byRole.find((r) => r.role === 'worker').successRate, null, 'no adjudicated FAILs');
   // all-blocked: no signal
   const home2 = tmp();
   clearUsageCache();
@@ -4432,6 +5015,7 @@ test('idea-655 review: all-blocked is no-signal; byRole excludes blocked; narrow
   u = getUsage({ home: home2, git: noGit });
   p = byProfileOf(u, 'Review - Gemini');
   assert.deepEqual([p.successRate, p.successBasis], [null, 'no-signal']);
+  assert.equal(p.passShare, null);
 });
 
 // ---------------------------------------------------------------- usa-74: routeChangedAt in usage payload + review prompt
@@ -5048,6 +5632,32 @@ test('idea-1884: a handed-off card blocks a refile for 14 days only', async () =
   triageInboxCards({ action: 'update', cardId: id, patch: { status: 'handed-off' }, baseHome: home }, root1884);
   assert.deepEqual((await run1884(home, { opus: [HAIKU_1844], day: 13 })).sentCardIds, []);
   assert.equal((await run1884(home, { opus: [HAIKU_1844], day: 15 })).sentCardIds.length, 1, 'the day-13 repeat did not restart the window');
+});
+
+test('Codex runtime failures show as errors without scoring partial review verdicts', () => {
+  const home = tmp();
+  const ts = Date.parse('2026-12-20T12:00:00Z');
+  const verdict = 'VERDICT: FAIL 1/0/0 abcdef0123456789abcdef0123456789abcdef01';
+  for (const [id, terminal] of [
+    ['rn-rpc', { type: 'error', message: 'Internal error: Codex turn failed.' }],
+    ['rn-exit', { type: 'exit', code: 1 }],
+    ['rn-review', { type: 'turn_done', stopReason: 'end_turn' }],
+  ]) {
+    writeAgent(home, id, [
+      { ts, type: 'created', provider: 'codex', model: 'gpt-6.2-sol', meta: { role: 'worker', profile: 'Review' } },
+      { ts: ts + 1, type: 'input', text: 'Review the diff' },
+      { ts: ts + 2, type: 'status', status: 'running' },
+      { ts: ts + 3, type: 'output', text: verdict + '\n' },
+      { ts: ts + 4, ...terminal },
+    ]);
+  }
+  const usage = getUsage({ home, since: '2026-12-20', until: '2026-12-20' });
+  const row = usage.byProfile.find(p => p.model === 'gpt-6.2-sol');
+  assert.deepEqual([row.failsConfirmed, row.failsFalse, row.failsUnknown], [0, 0, 1]);
+  assert.deepEqual(Object.fromEntries(usage.recentErrors.map(e => [e.agentId, e.message])), {
+    'rn-rpc': 'Internal error: Codex turn failed.',
+    'rn-exit': 'exit code 1',
+  });
 });
 
 // B5 7a: codex is "installed" when the codex-acp command resolves, never because a bare `codex` exists.

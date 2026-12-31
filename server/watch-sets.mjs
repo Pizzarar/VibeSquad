@@ -21,14 +21,14 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { pidAlive } from "../runner/lock.mjs";
-import { checkTestLockDir, legacyTestLockDir, testLockDir } from "../cli/fifo-queue.mjs";
+import { checkTestLockDir, legacyTestLockDir, readQueue, testLockDir } from "../cli/fifo-queue.mjs";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { isDigestAgent, isRetiredRole } from "./identity.mjs";
 import { legacyProfileRole } from "./legacy-profile-roles.mjs";
 // rn-f1a71bf4c7cd L1: reportsFailure is the shared failure rule (with agent-duties' archive sweep): a FAIL / NO-VERDICT report,
 // including a lowercase compact `verdict fail crit=1 ...`, is never a covered PASS.
-import { VERDICT_PREFIX_SRC, entryVerdict, isReviewerAgent, reportsFailure, reviewVerdict, stripUnverifiedPrefix, untypedFailLine } from "./verdict.mjs";
+import { VERDICT_PREFIX_SRC, entryVerdict, isReviewerAgent, reportsFailure, reviewEnvStopReason, reviewVerdict, stripUnverifiedPrefix, untypedFailLine } from "./verdict.mjs";
 // idea-3893: from the leaf restart-records.mjs, like lead-handoff.mjs, so a broken restart-coord.mjs cannot crash `vs` at startup.
 import { listRestartRecords } from "./restart-records.mjs";
 
@@ -40,6 +40,7 @@ export const DEFAULT_ESCALATE_MIN = 25;
 export const IDLE_NUDGE_TEXT = "You went idle without a report. WIP-commit your work on your task branch (never push: leads push), run your tests in the FOREGROUND, then report.";
 export const SUITE_RESULT_FILE = "vibesquad-npm-test-last.json";
 export const SUITE_LOCK_FILE = "vibesquad-npm-test.lock";
+export const SUITE_QUEUE_FILE = "vibesquad-npm-test.queue";
 /**
  * Fired / cancelled sets whose pings are all attempted are dropped from the file after this long (idea-575: was 24h, which kept
  * ~400 sets / 3MB that every locked mutation re-parsed). Readers of closed sets: onLogEntry's late-digest coverage reads firedAt
@@ -183,7 +184,11 @@ export function newerSuite(primary, legacy) {
     const tb = timeOf(b.startedAt);
     return Number.isFinite(tb) && !(ta >= tb) ? b : a;
   };
-  return { result: pick(primary.result, legacy.result), lock: pick(primary.lock, legacy.lock) };
+  return {
+    result: pick(primary.result, legacy.result),
+    lock: pick(primary.lock, legacy.lock),
+    ...(primary.queue !== undefined ? { queue: primary.queue } : {}),
+  };
 }
 const oneLine = (s, cap = REPORT_CAP) => {
   const t = String(s ?? "").replace(/\s+/g, " ").trim();
@@ -537,9 +542,12 @@ export function classifyItem(item, set, ctx) {
     // before `vs watch add`) means its cached final message and any digest of it belong to the turn BEFORE that prompt. Only a
     // turn that ended after the last prompt (and after registration, as before) completes the item. No known prompt: as before.
     const promptAt = Number.isFinite(o?.promptAtMs) ? o.promptAtMs : -Infinity;
-    const pendingInput = promptAt > Math.max(o?.activeAt ?? -Infinity, o?.progressAtMs ?? -Infinity);
-    const floor = Math.max(created, o?.turnStartedAt ?? 0, promptAt);
-    const reps = (ctx.reports.get(item.ref) ?? []).filter((r) => timeOf(r.ts) >= floor);
+    const progressAt = Math.max(o?.activeAt ?? -Infinity, o?.progressAtMs ?? -Infinity);
+    const pendingInput = promptAt > progressAt;
+    const turnFloor = Math.max(o?.turnStartedAt ?? -Infinity, promptAt);
+    const floor = Math.max(created, turnFloor);
+    const reports = ctx.reports.get(item.ref) ?? [];
+    const reps = reports.filter((r) => timeOf(r.ts) >= floor);
     const done = reps.filter((r) => r.type === "done").at(-1);
     const doneAt = done ? timeOf(done.ts) : -Infinity;
     const blocker = reps.filter((r) => r.type === "blocker" && timeOf(r.ts) > doneAt).at(-1);
@@ -554,12 +562,31 @@ export function classifyItem(item, set, ctx) {
     // idea-352: the worker's final message is forwarded with the completion ping unless the worker filed its own report (no double delivery).
     const selfReported = reps.some((r) => r.type === "done" && r.agent === item.ref);
     const fin = !selfReported && o.finalText ? { final: String(o.finalText) } : {};
+    // idea-4252: a fast plan review can finish before the lead arms the watch. Only relax the registration
+    // floor when runner evidence identifies the latest turn. Its prompt/start still bounds the report.
+    if (o.status === "idle" && !o.archived && !o.bgHeld && !pendingInput && !o.endedEarly) {
+      const planFloor = Number.isFinite(turnFloor) && progressAt >= turnFloor ? turnFloor : floor;
+      const logged = reports.filter((r) => timeOf(r.ts) >= planFloor)
+        .map((r) => ({ report: r, verdict: logPlanVerdict(r, item.ref) }))
+        .filter((r) => r.verdict);
+      const loggedFail = logged.findLast((r) => r.verdict.verdict === "FAIL");
+      const latestPlan = loggedFail ?? logged.at(-1);
+      const finalPlan = progressAt >= planFloor ? watchReviewVerdict(o.finalText) : null;
+      if (finalPlan?.kind === "plan" && (finalPlan.verdict === "FAIL" || !loggedFail)) {
+        return { phase: "idle", state: "done", report: latestPlan?.report.text ?? o.finalText,
+          ...(selfReported || latestPlan?.report.agent === item.ref ? { verdictLine: finalPlan.line } : { final: o.finalText }) };
+      }
+      if (latestPlan && (!finalPlan || finalPlan.kind === "plan") &&
+          (latestPlan.verdict.verdict === "FAIL" || !untypedFailLine(o.finalText))) {
+        return { phase: "idle", state: "done", report: latestPlan.report.text, verdictLine: latestPlan.verdict.line };
+      }
+    }
     if (done && !busy && !pendingInput) {
       const attested = done.verdict?.reviewer === item.ref ? done.verdict.line : undefined;
       // A self-report suppresses duplicate delivery, not the final's verdict.
-      // Empty means a final was available but did not contain a typed verdict.
+      // Empty means a final was available but had no verdict or FAIL line to display.
       // idea-3381: an untyped FAIL line stays so itemVerdict still reads FAIL.
-      const verdictLine = selfReported && o.finalText ? (reviewVerdict(o.finalText)?.line ?? untypedFailLine(o.finalText) ?? "") : attested;
+      const verdictLine = selfReported && o.finalText ? (watchReviewVerdict(o.finalText)?.line ?? untypedFailLine(o.finalText) ?? "") : attested;
       return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: done.text, ...fin,
         ...(verdictLine !== undefined && { verdictLine }) };
     }
@@ -614,15 +641,31 @@ export function classifyItem(item, set, ctx) {
     // The run this item tracks (item.tracked, stored when a live full lock of ours was seen; survives a queued phase and a restart).
     const isTracked = (x) => Boolean(item.tracked) && sameRun(item.tracked, x);
     const counts = cand && (cand.died === true ? timeOf(cand.startedAt) >= created || isTracked(cand) : timeOf(cand.finishedAt) >= created);
-    // A saved verdict is replaced only by a run that started strictly later (never by a record of the same or an older run).
-    const replaces = !item.run || timeOf(cand?.startedAt) > timeOf(item.run.startedAt);
+    // A saved verdict is replaced only by a run that started strictly later, except a legacy-sourced died verdict (or a
+    // pre-upgrade died verdict missing run.source) may be superseded by a finished primary record of the same run
+    // (idea-4055 / idea-4519: mixed primary/legacy snapshot during mirror reap; pre-upgrade items lack run.source).
+    const isPass = cand?.died !== true && cand?.fail === 0;
+    const supersedesLegacyDied =
+      Boolean(item.run) &&
+      item.state === "stalled" &&
+      item.reason === "died" &&
+      Boolean(cand) &&
+      cand.died !== true &&
+      sameRun(item.run, cand) &&
+      (item.run.source === "legacy"
+        ? ctx.suite?.resultSource !== "legacy"
+        : item.run.source === undefined && ctx.suite?.resultSource === "primary" && isPass);
+    const replaces = !item.run || timeOf(cand?.startedAt) > timeOf(item.run.startedAt) || supersedesLegacyDied;
     const rec = counts && replaces ? cand : null;
     // A live lock of ours counts if it started after registration or its holder is still alive (armed mid-run), unless that run
     // already published its record.
     const lock = ctx.suite?.lock;
     const liveLock = mine(lock) && !(cand && sameRun(cand, lock)) && (timeOf(lock.startedAt) >= created || isTracked(lock) || ctx.alive(Number(lock.pid))) ? lock : null;
     if (rec) {
-      const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt };
+      const source = rec.died && (ctx.suite?.resultSource === "legacy" || ctx.suite?.resultSource === "primary")
+        ? ctx.suite.resultSource
+        : undefined;
+      const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt, ...(source ? { source } : {}) };
       if (rec.died) return { phase: "died", state: "stalled", reason: "died", run, report: `suite holder pid ${rec.pid ?? "?"} died with no result` };
       const fail = Number(rec.fail) || 0;
       const files = Array.isArray(rec.failingFiles) && rec.failingFiles.length ? `; failing: ${rec.failingFiles.join(", ")}` : "";
@@ -637,6 +680,25 @@ export function classifyItem(item, set, ctx) {
       if (!ctx.alive(Number(lock.pid))) return { phase: "running", tracked, state: "stalled", reason: "holder-dead", report: `suite holder pid ${lock.pid} is gone and wrote no result` };
       const lockAt = timeOf(lock.startedAt);
       return { phase: "running", phaseSince: Number.isFinite(lockAt) ? iso(lockAt) : undefined, tracked, state: "waiting" };
+    }
+    // idea-4325: a live FIFO ticket waiting behind an active suite holder is distinct from a missing dispatch,
+    // bounded by stallMs at the current position and 2 * stallMs from enqueue time so a live-but-stuck queue still pings.
+    // Only explicit `full: true` tickets count (pre-change tickets omit `full` for both full and targeted runs).
+    const activeHolder = Boolean(lock && Number.isInteger(Number(lock.pid)) && Number(lock.pid) > 0 && ctx.alive(Number(lock.pid)));
+    if (activeHolder) {
+      const liveQueue = (Array.isArray(ctx.suite?.queue) ? ctx.suite.queue : []).filter(
+        (e) => e && Number.isInteger(Number(e.pid)) && Number(e.pid) > 0 && ctx.alive(Number(e.pid)),
+      );
+      const qIdx = liveQueue.findIndex((e) => (anyRun || String(e.agentId ?? "") === item.ref) && e.full === true);
+      if (qIdx >= 0) {
+        const phase = `queued (position ${qIdx + 1})`;
+        const ps = since(phase);
+        const enqAt = timeOf(liveQueue[qIdx].at);
+        const enq = Number.isFinite(enqAt) && enqAt <= t ? enqAt : ps;
+        return t - ps > stallMs || t - enq > 2 * stallMs
+          ? { phase, phaseSince: iso(ps), state: "stalled", reason: "queue-stalled" }
+          : { phase, phaseSince: iso(ps), state: "waiting" };
+      }
     }
     const ps = since("queued");
     return t - ps > stallMs ? { phase: "queued", state: "stalled", reason: "not-started" } : { phase: "queued", state: "waiting" };
@@ -840,6 +902,31 @@ function stripDigestStamp(report) {
     .join("\n");
 }
 
+function watchReviewVerdict(text) {
+  const verdict = reviewVerdict(text);
+  if (verdict) return verdict;
+
+  // idea-3853: with a typed PASS at the top or bottom, skip plain FAIL prose in the body for the watch display.
+  // The shared parser still checks verdict-shaped FAIL lines, conflicting verdicts, and unfinished turns.
+  const lines = String(text ?? "").trim().split(/\r?\n/);
+  const last = lines.length - 1;
+  if (last < 2 || ![lines[0], lines[last]].some((line) => reviewVerdict(line)?.verdict === "PASS")) return null;
+  const verdictLines = lines.filter((line, index) => {
+    if (index === 0 || index === last || !/^[ \t]*FAIL[ \t]+[A-Za-z]/i.test(line)) return true;
+    // With a colonless VERDICT prefix, the parser recognizes only verdict-shaped FAIL tails.
+    return untypedFailLine(`VERDICT ${line.trimStart()}`) !== null;
+  });
+  return reviewVerdict(verdictLines.join("\n"));
+}
+
+function logPlanVerdict(entry, ref) {
+  if (entry.type !== "done") return null;
+  const attested = entryVerdict(entry);
+  const source = attested ? (attested.reviewer === ref ? attested.line : "") : stripDigestStamp(entry.text);
+  const verdict = watchReviewVerdict(source);
+  return verdict?.kind === "plan" ? verdict : null;
+}
+
 /**
  * The agent's own final is authoritative, even when unparseable. An attested
  * verdict takes priority over the digest's summary if the timeline is missing.
@@ -848,7 +935,7 @@ export function itemVerdict(item) {
   if (item?.kind !== "agent") return null;
   // An orphan-sweep report ("UNVERIFIED (digest failed): FAIL 1/0/3 <sha>") still carries the final's verdict line.
   const source = item.final ?? item.verdictLine ?? stripDigestStamp(item.report);
-  const v = reviewVerdict(source);
+  const v = watchReviewVerdict(source);
   if (!v) {
     // idea-3381: a FAIL the gate cannot type (rn-b7f53029fa4f `VERDICT: FAIL 4/3/0`, no target) is still a FAIL, never NO VERDICT
     // and never a PASS. It shows the reviewer's own line; the merge gate (vs verdict) still refuses it as untyped.
@@ -863,8 +950,9 @@ export function itemVerdict(item) {
   return `${v.verdict} ${v.high}/${v.medium}/${v.low} ${prefix}${v.sha}`;
 }
 
-/** The verdict tag a finished agent item shows: its verdict line, `done (impl)` for known non-reviewers, or NO VERDICT (fail safe). */
+/** The verdict tag a finished agent item shows: its verdict line, `done (impl)` for known non-reviewers, BLOCKED (NO VERDICT) for offline/STEP-0 stops, or NO VERDICT (fail safe). */
 const NO_VERDICT = "NO VERDICT";
+const BLOCKED_NO_VERDICT = "BLOCKED (NO VERDICT)";
 const IMPL_DONE = "done (impl)";
 const REVIEW_ROLE_KEYS = new Set(["review", "reviewer", "ux-review", "pre-check", "precheck", "digest"]);
 const IMPL_ROLE_KEYS = new Set(["implement", "implementer", "planner", "work-order", "art-director", "art-painter", "lead", "brainstorm", "buddy", "overlord"]);
@@ -901,17 +989,22 @@ export function agentVerdictRole(agent) {
 }
 
 const isImplItem = (item) => item?.kind === "agent" && (item.agentRole ? item.agentRole === "impl" : agentVerdictRole(item) === "impl");
-const verdictTag = (item) => itemVerdict(item) ?? (isImplItem(item) ? IMPL_DONE : NO_VERDICT);
+const isBlockedEnvItem = (item) => {
+  if (item?.kind !== "agent" || isImplItem(item)) return false;
+  const source = item.final ?? item.verdictLine ?? stripDigestStamp(item.report);
+  return Boolean(reviewEnvStopReason(source) ?? (item.final == null && item.verdictLine == null ? reviewEnvStopReason(item.report) : null));
+};
+const verdictTag = (item) => itemVerdict(item) ?? (isImplItem(item) ? IMPL_DONE : isBlockedEnvItem(item) ? BLOCKED_NO_VERDICT : NO_VERDICT);
 const finishedAgent = (i) => i.kind === "agent" && (i.state === "done" || i.state === "fail");
 
 /** idea-883 / idea-1126: "2 FAIL, 1 PASS, 3 NO VERDICT" over finished verdict-bearing agent items (FAIL first), "" when none. */
 function verdictTally(set) {
-  const n = { FAIL: 0, PASS: 0, [NO_VERDICT]: 0 };
+  const n = { FAIL: 0, PASS: 0, BLOCKED: 0, [NO_VERDICT]: 0 };
   for (const i of set.items) {
     if (!finishedAgent(i)) continue;
     const v = itemVerdict(i);
     if (v) n[v.split(" ")[0]]++;
-    else if (!isImplItem(i)) n[NO_VERDICT]++;
+    else if (!isImplItem(i)) n[isBlockedEnvItem(i) ? "BLOCKED" : NO_VERDICT]++;
   }
   return Object.entries(n).filter(([, c]) => c).map(([k, c]) => `${c} ${k}`).join(", ");
 }
@@ -949,12 +1042,13 @@ function itemLine(item) {
   // idea-3585: when the watch falls back to a raw multi-message review turn (before a digest entry lands), start the snippet
   // at the verdict line instead of quoting mid-turn narration before it.
   if (v && item.final && item.report === item.final) {
-    const line = reviewVerdict(item.final)?.line;
+    const line = watchReviewVerdict(item.final)?.line;
     const at = line ? item.report.indexOf(line) : -1;
     if (at > 0) body = oneLine(item.report.slice(at));
   }
   const impl = finishedAgent(item) && !v && isImplItem(item);
-  const tag = finishedAgent(item) ? (v ?? (impl ? "" : NO_VERDICT)) : "";
+  const blockedEnv = finishedAgent(item) && !v && !impl && isBlockedEnvItem(item);
+  const tag = finishedAgent(item) ? (v ?? (impl ? "" : blockedEnv ? BLOCKED_NO_VERDICT : NO_VERDICT)) : "";
   const lead = tag && !body.startsWith(tag) ? `${tag}${body ? " — " : ""}` : "";
   const rep = lead || body ? ` — ${lead}${body}` : "";
   if (item.state === "done") return `- ${itemLabel(item)}: ${impl ? IMPL_DONE : "done"}${rep}`;
@@ -1225,6 +1319,7 @@ export function createWatchEngine({
   }
   const restartCache = new Map(); // file name -> { mtimeMs, rec }
   let ticking = false;
+  let lastIdleLogScan = -Infinity;
 
   function reload() {
     let stamp = "";
@@ -1353,6 +1448,7 @@ export function createWatchEngine({
         o.activeAt = t;
         o.attention = false;
         o.finalText = "";
+        o.finalChecked = 0;
         delete o.endedEarly;
       }
       if (ev.kind === "turn_ended" && ev.agentId) {
@@ -1401,6 +1497,13 @@ export function createWatchEngine({
     return age <= COVER_UNKNOWN_TURN_MS;
   }
 
+  function coveredPlanFailure(entry, set, item) {
+    if (agents.get(item.ref)?.promptAtMs > timeOf(set.firedAt)) return false;
+    const verdict = logPlanVerdict(entry, item.ref);
+    return verdict?.verdict === "FAIL" &&
+      itemVerdict(item) === `FAIL ${verdict.high}/${verdict.medium}/${verdict.low} plan:${verdict.sha}`;
+  }
+
   /**
    * A team-log entry (scanLogs). Records `done` / `blocker` entries that name a watched agent and returns the ids of the open
    * sets that take it over: the plugin holds it back from the normal per-event wake to the set's owner (one ping, not N).
@@ -1415,9 +1518,10 @@ export function createWatchEngine({
       const nowMs = now();
       const recentlyFired = (set) => set.firedAt && !set.cancelledAt && nowMs - timeOf(set.firedAt) <= COVER_AFTER_FIRE_MS;
       // A fired set only takes an entry that fireCovers() says is the already-delivered report of a done item.
-      const hitsOf = (set) => set.items.filter((i) => i.kind === "agent" && ids.includes(i.ref) && (!set.firedAt || fireCovers(set, i)));
       const coverable = entry.type === "done" && (entryVerdict(entry)?.verdict === "PASS" || !reportsFailure(entry.text));
-      for (const set of reload().sets.filter((x) => isOpen(x) || (coverable && recentlyFired(x)))) {
+      const hitsOf = (set) => set.items.filter((i) => i.kind === "agent" && ids.includes(i.ref) &&
+        (!set.firedAt || (fireCovers(set, i) && (coverable || coveredPlanFailure(entry, set, i)))));
+      for (const set of reload().sets.filter((x) => isOpen(x) || (entry.type === "done" && recentlyFired(x)))) {
         if (Number.isFinite(ts) && ts < timeOf(set.createdAt)) continue;
         if (entry.agent === set.owner) continue; // the owner's own entries never wake it anyway
         const hit = hitsOf(set);
@@ -1461,7 +1565,7 @@ export function createWatchEngine({
         const kind = await authorKind(String(entry.agent ?? ""));
         if (kind === "digest") return true;
         if (kind === "manager") return false;
-        return VERDICT_RE.test(String(entry.text ?? ""));
+        return VERDICT_RE.test(String(entry.text ?? "")) || logPlanVerdict(entry, ref) !== null;
       })().catch(() => false);
       byRef.set(ref, p);
     }
@@ -1499,12 +1603,30 @@ export function createWatchEngine({
     }
   }
 
-  /** The suite result + lock in `dir`; an unsafe dir (checkTestLockDir) reads as neither. */
-  function readSuite(dir) {
+  /** The suite result + lock (+ primary FIFO queue) in `dir`; an unsafe dir (checkTestLockDir) reads as none. */
+  function readSuite(dir, includeQueue = true) {
     if (checkTestLockDir(dir)) return {};
     // Lock first, then the record: a finish or a death writes the record before it removes the lock, so a lock seen gone comes with its record.
+    // The FIFO queue is read between them so a live waiter behind an active holder reports its position without breaking lock-before-result.
     const lock = readJson(path.join(dir, SUITE_LOCK_FILE));
-    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock };
+    const queue = includeQueue ? readQueue({ queue: path.join(dir, SUITE_QUEUE_FILE) }, { alive, now: now() }).live : undefined;
+    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock, ...(queue !== undefined ? { queue } : {}) };
+  }
+
+  /**
+   * Read legacy before primary (idea-4055 / idea-4519): a runner publishes primary/last before releasing primary/lock,
+   * and a successor takes primary/lock before reaping a leftover legacy mirror (writing legacy/last died).
+   * Reading primary after legacy pairs a reaped-mirror died record with the already-published primary result.
+   * Marks `resultSource: "legacy" | "primary"` (keeping newerSuite's return shape unchanged) when a result is present.
+   */
+  function readSuitePair(primaryDir, legacyDir) {
+    const legacy = legacyDir ? readSuite(legacyDir, false) : {};
+    const primary = readSuite(primaryDir);
+    const suite = newerSuite(primary, legacy);
+    if (!suite.result) return suite;
+    return suite.result === legacy.result && suite.result !== primary.result
+      ? { ...suite, resultSource: "legacy" }
+      : { ...suite, resultSource: "primary" };
   }
 
   function readRestarts() {
@@ -1577,7 +1699,11 @@ export function createWatchEngine({
         try {
           const opts = o.archived ? { completedOnly: true } : {};
           if (isReviewerAgent(o)) opts.reviewer = true;
-          o.finalText = String((await lastMessage(ref, opts)) ?? "").trim();
+          const final = await lastMessage(ref, opts);
+          // A prompt or turn can arrive while the timeline read is in flight.
+          if (o.finalChecked === t && (o.status === "idle" || (o.archived && o.status !== "error"))) {
+            o.finalText = String(final ?? "").trim();
+          }
         } catch {
           /* no timeline: stays not-done */
         }
@@ -1595,6 +1721,14 @@ export function createWatchEngine({
         rescanned = true;
         scanLogTails(0);
       }
+    }
+    // A live log event can also be missed. Check the bounded tails before declaring an idle review stalled.
+    if (t - lastIdleLogScan >= SNAP_REFRESH_MS && sets.some((set) => set.items.some((item) =>
+      item.kind === "agent" && item.state !== "done" && item.phase === "idle" &&
+      t - timeOf(item.phaseSince) > set.stallMin * 60_000 && isReviewerAgent(agents.get(item.ref)),
+    ))) {
+      lastIdleLogScan = t;
+      if (!rescanned) scanLogTails(0, true);
     }
     const valid = new Map();
     for (const ref of refs) {
@@ -1617,7 +1751,7 @@ export function createWatchEngine({
       alive,
       // An unsafe lock dir (symlink, another user's, group/other-writable: checkTestLockDir) reads as no result and no lock,
       // so a forged last-run record never satisfies a suite item. Each dir (new, idea-1644 legacy) is checked on its own.
-      suite: kinds.has("suite") ? newerSuite(readSuite(td), legacyTmpdir ? readSuite(legacyTmpdir) : {}) : {},
+      suite: kinds.has("suite") ? readSuitePair(td, legacyTmpdir) : {},
       restarts: kinds.has("restart") ? readRestarts() : [],
       restartRequests: kinds.has("restart") ? readRestartRequests() : [],
     };
@@ -1912,8 +2046,9 @@ export function createWatchEngine({
   }
 
   /** Record the done/blocker entries (ts >= since) in every team log's tail that name a watched agent. */
-  function scanLogTails(since) {
+  function scanLogTails(since, plansOnly = false) {
     const root = path.join(vsHome(home), "teams");
+    const watched = plansOnly ? agentRefsOf(openSets()) : null;
     let dirs = [];
     try {
       dirs = fs.readdirSync(root);
@@ -1941,7 +2076,8 @@ export function createWatchEngine({
         if (!line.includes('"done"') && !line.includes('"blocker"')) continue;
         try {
           const e = JSON.parse(line);
-          if ((e.type === "done" || e.type === "blocker") && timeOf(e.ts) >= since) recordReport(e);
+          if ((e.type === "done" || e.type === "blocker") && timeOf(e.ts) >= since &&
+            (!watched || refsOf(e).some((ref) => watched.has(ref) && logPlanVerdict(e, ref)))) recordReport(e);
         } catch {
           /* partial first line of the tail, or malformed */
         }

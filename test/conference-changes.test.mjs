@@ -31,6 +31,7 @@ import {
   latestCompletedRound,
   makeCardId,
   MAX_EXTRACTOR_PACKET_CHARS,
+  MAX_FIELD_LEN,
   mergeChangeMarks,
   pickExtractorSeat,
   replaceModelIds,
@@ -1340,6 +1341,33 @@ test("Conf37 M2: disabling a doc mid-extraction changes roomSourceRevision and d
   assert.equal(afterGet.needsGenerate, true);
   assert.doesNotMatch(JSON.stringify(afterGet.changes), /DISABLED_DOC_TEXT/);
   assert.equal(stored()[0].changes, undefined);
+});
+
+test("idea-4014: Today rejects cut markers copied from the packet or written with three dots", () => {
+  const verbatim = "Camp fires burn for six hours.";
+  const asciiCutQuote = "The storehouse is open ...(cut)";
+  const longQuote = "The camp log lists ".padEnd(MAX_FIELD_LEN - 1, "x") + ".";
+  const room = {
+    docs: [
+      { name: "camp-rules.md", text: `${verbatim}\n\n${"- The camp has an unfinished watchtower.\n".repeat(500)}` },
+      { name: "storehouse.md", text: `${asciiCutQuote}\n\n${longQuote}` },
+    ],
+  };
+  const packet = buildChangesPacketWithBaseline(room);
+  const markedLine = packet.baselineCorpus.match(/^[-*] (.+ …\(cut\))$/m);
+  assert.ok(markedLine, "the clipped document must contribute a marked statement to the baseline");
+
+  const rawCards = [verbatim, "…(cut)", markedLine[1], asciiCutQuote, `${longQuote} …(cut)`]
+    .map((todayQuote, index) => ({ title: `Rule ${index}`, today: todayQuote, todayQuote }));
+  const { cards } = validateChangesPayload(JSON.stringify({ cards: rawCards }), room, packet);
+
+  assert.deepEqual(cards.map(({ today, todayQuote }) => [today, todayQuote]), [
+    [verbatim, verbatim],
+    ["Not stated", undefined],
+    ["Not stated", undefined],
+    ["Not stated", undefined],
+    ["Not stated", undefined],
+  ]);
 });
 
 test("Conf41 M1: todayQuote must match on complete statement boundaries (no mid-sentence slicing)", () => {
@@ -3491,7 +3519,7 @@ test("Conf96 M2: running rounds with ok replies do not change sourceRevision or 
   // Give the detached fire-and-forget generateChanges promise a moment to settle.
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(extractCalls, 1, "automatic extraction must run exactly once after the round finishes");
-  assert.deepEqual(extractSnapshots, ["done"]);
+  assert.deepEqual(extractSnapshots, ["error"]);
   const liveDone = liveService.getChanges(liveRoom.id);
   assert.equal(liveDone.changes.final, true);
   assert.equal(liveDone.changes.sourceRoundId, liveService.get(liveRoom.id).rounds[0].roundId);
@@ -3945,10 +3973,10 @@ test("Conf108 M1: round with 0 ok non-empty replies does not advance sourceRevis
   assert.equal(savedMarksBefore.cards[r1Card.id].note, "Preserve this card note");
   assert.equal(savedMarksBefore.roomNote, "Preserve this room note");
 
-  // Round 2 finishes (status: "done") with every seat failing (0 "ok" replies, Slate unchanged).
+  // Round 2 finishes (status: "error") with every seat failing (0 "ok" replies, Slate unchanged).
   roundMode = "fail";
   const r2Result = await m1Service.round(room.id, { message: "Round 2 all seats fail" });
-  assert.equal(r2Result.round.status, "done");
+  assert.equal(r2Result.round.status, "error");
   assert.equal(r2Result.round.replies.filter(isContributingReply).length, 0);
   await new Promise(resolve => setTimeout(resolve, 100));
 
@@ -3973,12 +4001,12 @@ test("Conf108 M1: round with 0 ok non-empty replies does not advance sourceRevis
   assert.deepEqual(afterFallbackStored.changes.marks, savedMarksBefore);
   assert.equal(afterFallbackStored.changesHistory ?? undefined, undefined);
 
-  // Round 3 finishes (status: "done") with only whitespace-only "ok" replies -> still no revision shift or extraction.
+  // Round 3 finishes (status: "error") with only whitespace-only "ok" replies -> still no revision shift or extraction.
   roundMode = "blank";
   extractorMode = "ok";
   const callsBeforeR3 = extractCalls;
   const r3Result = await m1Service.round(room.id, { message: "Round 3 blank ok replies" });
-  assert.equal(r3Result.round.status, "done");
+  assert.equal(r3Result.round.status, "error");
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(extractCalls, callsBeforeR3, "blank-ok round 3 must NOT auto-trigger extraction");
   const afterR3 = m1Service.getChanges(room.id);
@@ -4050,7 +4078,7 @@ test("Conf110 M1: explicit sourceRoundId null from saved Slate after all-failed 
   try {
     const room = await m1Service.create({ title: "Conf110 M1", squad: "efi", lineup });
     const r1 = await m1Service.round(room.id, { message: "All seats fail" });
-    assert.equal(r1.round.status, "done");
+    assert.equal(r1.round.status, "error");
     assert.equal(r1.round.replies.filter(isContributingReply).length, 0);
     assert.equal(extractCalls, 0);
 
@@ -7459,6 +7487,37 @@ function hasOpenFence(text) {
   return Boolean(fence);
 }
 
+for (const { name, body, closing } of [
+  { name: "unclosed backtick fence", body: "```js\nconst x = 1;", closing: "\n```" },
+  { name: "unclosed tilde fence", body: "   ~~~text\nexample text\n```", closing: "\n~~~" },
+  { name: "unclosed longer backtick fence", body: "````js\nconst x = 1;\n```", closing: "\n````" },
+  { name: "balanced fence", body: "```js\nconst x = 1;\n  ````\t\nDone.", closing: "" },
+  { name: "invalid backtick opener", body: "```js`\nconst x = 1;", closing: "" },
+]) {
+  test(`idea-4026: uncut attachment with ${name} keeps the next heading outside code`, () => {
+    const first = `## Existing material\n${body}`;
+    const second = "## Current state\nThe control panel is active.";
+    const { packetText, baselineParts } = buildChangesPacketWithBaseline({
+      title: "Attachment fences",
+      docs: [{ name: "first.md", text: first }, { name: "second.md", text: second }],
+    });
+
+    const [firstPart, secondPart] = baselineParts;
+    // With room for both attachments, the allocator caps each share at its raw length.
+    assert.ok(firstPart.length <= first.length, "first attachment must fit its allocated share");
+    assert.equal(secondPart, second);
+    if (closing) {
+      assert.ok(firstPart.startsWith(`## Existing material\n${body.split("\n")[0]}\n`));
+      assert.ok(firstPart.endsWith(` …(cut)${closing}`));
+    } else {
+      assert.equal(firstPart, first);
+    }
+    const nextHeading = "\n\n[Doc baseline: second.md]\n" + second;
+    assert.ok(packetText.includes(firstPart + nextHeading));
+    assert.equal(hasOpenFence(packetText.slice(0, packetText.indexOf(nextHeading))), false);
+  });
+}
+
 test("Conf144 M1: cut parent body never leaves an open fence that swallows a kept child heading", () => {
   const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
   const rootHeading = "## Existing material";
@@ -7992,6 +8051,109 @@ test("Conf149 M2: shortened Setext (=== and ---) headings still parse as heading
       assert.equal(gotLevel, wantLevel, `count=${count}: got=${gotLevel} want=${wantLevel} part=${JSON.stringify(part)}`);
     }
   }
+});
+
+test("idea-4030: clipping multiline Setext titles keeps dash continuations on the title line", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  // Saturated excerpts leave 2,400 chars for the baseline. After the Slate label,
+  // the heading gets 953 chars, with 941 available before the cut marker and underline.
+  const headingLimit = 953;
+  for (const { mark, leadLength, continuation } of [
+    { mark: "=", leadLength: 939, continuation: "-continuation " },
+    { mark: "-", leadLength: 900, continuation: "    - continuation " },
+  ]) {
+    const lead = "Baseline ".padEnd(leadLength, "T");
+    const title = `${lead}\n${continuation}${"C".repeat(200)}`;
+    const out = buildChangesPacketWithBaseline({
+      title: "Multiline Setext",
+      lineup: [seat],
+      slate: `${title}\n${mark.repeat(3)}\n${"Detail. ".repeat(350)}\n\n## Proposals\n${"Plan. ".repeat(900)}`,
+      docs: [{ name: "notes.md", text: "Notes. ".repeat(600) }],
+      rounds: [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }],
+    });
+    const [titleLine, underline] = out.baselineParts[0].split("\n");
+    const joinedTitle = `${lead} ${continuation.trimStart()}${"C".repeat(200)}`;
+    assert.equal(titleLine, `${joinedTitle.slice(0, headingLimit - 12)} …(cut)`);
+    assert.equal(underline, mark.repeat(3));
+    assert.ok(titleLine.length + 1 + underline.length <= headingLimit);
+    assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+  }
+});
+
+test("idea-4029: clipped multiline and fence-prefixed Setext headings preserve heading level under budget pressure", () => {
+  const seat = { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" };
+  const fillerDocs = [{ name: "notes.md", text: "Notes. ".repeat(600) }];
+  const fillerReplies = [{ roundId: "r1", status: "done", replies: [{ seatIndex: 0, seat, status: "ok", text: "Reply. ".repeat(600) }] }];
+  const proposals = "\n\n## Proposals\n" + "Plan. ".repeat(900);
+
+  const parseLevelViaModule = (part) => {
+    const underL1 = buildChangesPacketWithBaseline({ title: "P1", lineup: [seat], slate: `# Proposals\n\n${part}`, docs: [], rounds: [] });
+    const underL2 = buildChangesPacketWithBaseline({ title: "P2", lineup: [seat], slate: `## Proposals\n\n${part}`, docs: [], rounds: [] });
+    const firstLine = part.split("\n")[0];
+    if (underL1.baselineCorpus.includes(firstLine)) return 1;
+    if (underL2.baselineCorpus.includes(firstLine)) return 2;
+    return 0;
+  };
+
+  // (a) Multiline Setext title "Existing material target!!\n-QQQ…" above "---" (and similar
+  // block-marker continuations) must never split into a separate list/rule line when shortened.
+  const sibs = Array.from({ length: 28 }, (_, i) => `Existing material sib ${i} ${"x".repeat(40)}\n===\n${"Body. ".repeat(20)}`);
+  let sawClippedMultiline = false;
+  for (const [mark, wantLevel] of [["-", 2], ["=", 1]]) {
+    for (const cont of ["-QQQ", "+QQQ", "*QQQ", "#QQQ", "1.QQQ", "1)QQQ", "    -QQQ", "    +QQQ", "    *QQQ", "    >QQQ", "    #QQQ", "    1.QQQ"]) {
+      const targetHeading = `Existing material target!!\n${cont}${"Q".repeat(200)}\n${mark.repeat(3)}`;
+      assert.equal(parseLevelViaModule(targetHeading), wantLevel, `setup must be valid Setext L${wantLevel} for ${JSON.stringify(cont)}`);
+      const out = buildChangesPacketWithBaseline({
+        title: "MultilineSetext4029",
+        lineup: [seat],
+        slate: [`${targetHeading}\n${"Detail. ".repeat(20)}`, ...sibs].join("\n\n") + proposals,
+        docs: fillerDocs,
+        rounds: fillerReplies,
+      });
+      assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+      const part = out.baselineParts.find(p => p.includes("Existing material target!!"));
+      assert.ok(part, `expected target baseline part for mark=${mark} cont=${cont}`);
+      const firstLine = part.split("\n")[0];
+      assert.ok(firstLine.includes(" …(cut)"), `expected clipped heading for mark=${mark} cont=${cont}, got ${JSON.stringify(part)}`);
+      sawClippedMultiline = true;
+      assert.equal(parseLevelViaModule(part), wantLevel, `mark=${mark} cont=${cont} lost heading level: ${JSON.stringify(part)}`);
+    }
+  }
+  assert.ok(sawClippedMultiline);
+
+  // (b) Backtick-prefixed Setext heading with a later inline backtick (valid CommonMark paragraph)
+  // loses its closing backtick under clipping; it must fall back to an ATX heading of the same level
+  // instead of emitting an unclosed code fence line.
+  for (const [mark, wantLevel, atxPrefix] of [["=", 1, "# "], ["-", 2, "## "]]) {
+    const title = "```Existing material padded heading long enough to clip before the `backtick` end " + "Z".repeat(40);
+    const fullHeading = `${title}\n${mark.repeat(3)}`;
+    assert.equal(parseLevelViaModule(fullHeading), wantLevel, `setup must be valid Setext L${wantLevel}`);
+    const out = buildChangesPacketWithBaseline({
+      title: "FencePrefixSetext4029",
+      lineup: [seat],
+      slate: [`${fullHeading}\n${"Detail. ".repeat(20)}`, ...sibs].join("\n\n") + proposals,
+      docs: fillerDocs,
+      rounds: fillerReplies,
+    });
+    assert.ok(out.packetText.length <= MAX_EXTRACTOR_PACKET_CHARS);
+    const part = out.baselineParts.find(p => p.includes("Existing material padded"));
+    assert.ok(part, `expected fence-prefixed baseline part for mark=${mark}`);
+    assert.ok(part.split("\n")[0].startsWith(atxPrefix), `expected ATX L${wantLevel} fallback, got ${JSON.stringify(part)}`);
+    assert.ok(part.split("\n")[0].includes(" …(cut)"), `expected cut marker, got ${JSON.stringify(part)}`);
+    assert.equal(hasOpenFence(part), false, `clipped heading left an open fence: ${JSON.stringify(part)}`);
+    assert.equal(parseLevelViaModule(part), wantLevel, `fence-prefixed Setext lost L${wantLevel}: ${JSON.stringify(part)}`);
+  }
+
+  // (c) Short Setext headings that fit remain byte-identical.
+  const shortHeading = "Existing material short\n-QQQ\n---";
+  const shortOut = buildChangesPacketWithBaseline({
+    title: "ShortSetext4029",
+    lineup: [seat],
+    slate: `${shortHeading}\nUnchanged body.`,
+    docs: [],
+    rounds: [],
+  });
+  assert.equal(shortOut.baselineParts[0], `${shortHeading}\nUnchanged body.`);
 });
 
 test("Conf149 property: depth 2-5 with mixed fence lengths and Setext headings (levels 1 and 2 only)", () => {

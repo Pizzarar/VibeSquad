@@ -1,7 +1,11 @@
+import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { rolldown } from "rolldown";
 
-// G: pure logic mirrors of src/CommandPalette.tsx (Node-only, no DOM).
+// G1–G6 mirror pure CommandPalette logic. G7 loads the real search export.
 
 function dateBucket(iso, now) {
   const t = iso ? Date.parse(iso) : NaN;
@@ -94,16 +98,70 @@ test("G6: context menu items for cards and messages", () => {
   assert.deepEqual(msg(false), ["Copy Agent ID"]);
 });
 
-test("G7: transcript search timeout race resolves empty array on slow agent without hanging", async () => {
-  const fetchWithTimeout = async (promise, ms = 50) => {
-    const t = await Promise.race([
-      promise,
-      new Promise((r) => setTimeout(() => r({ entries: [] }), ms)),
-    ]);
-    return t.entries ?? [];
-  };
-  const neverResolves = new Promise(() => {});
-  const entries = await fetchWithTimeout(neverResolves, 20);
-  assert.deepEqual(entries, []);
+async function loadSearchTranscripts() {
+  const palette = fileURLToPath(new URL("../src/CommandPalette.tsx", import.meta.url));
+  const entry = "\0transcript-search-test";
+  const stubs = new Map([
+    ["\0./demoFlag", "export const DEMO = false;"],
+    ["\0./ui", "export const cleanTitle = (title) => title, Ago = () => null;"],
+  ]);
+  const bundle = await rolldown({
+    input: entry,
+    platform: "node",
+    plugins: [{
+      name: "isolate-transcript-search",
+      resolveId(source, importer) {
+        if (source === entry) return entry;
+        if (importer !== palette || source === "./runnerBridge") return;
+        if (stubs.has(`\0${source}`)) return `\0${source}`;
+        // Let the bundler discard imports used only by the palette UI.
+        return { id: source, external: true, moduleSideEffects: false };
+      },
+      load(id) {
+        if (id === entry) return `export { searchTranscripts } from ${JSON.stringify(palette)};`;
+        return stubs.get(id);
+      },
+    }],
+  });
+  try {
+    const { output: [{ code }] } = await bundle.generate({ format: "esm" });
+    return (await import(`data:text/javascript,${encodeURIComponent(code)}`)).searchTranscripts;
+  } finally {
+    await bundle.close();
+  }
+}
+
+test("G7: transcript search preserves fast hits and marks a stalled chat unread at 600ms", async (t) => {
+  const searchTranscripts = await loadSearchTranscripts();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fetch = t.mock.method(globalThis, "fetch", async (url) => {
+    if (url === "/__vibesquad/runner/agents/rn-fast/timeline?limit=60") {
+      return { ok: true, json: async () => ({ entries: [{ item: { type: "user_message", text: "Deploy the patch" } }] }) };
+    }
+    if (url === "/__vibesquad/runner/agents/rn-slow/timeline?limit=60") return new Promise(() => {});
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+  const members = [
+    { agent: { id: "rn-fast", title: "Fast chat" }, team: { name: "Squad" } },
+    { agent: { id: "rn-slow", title: "Slow chat" }, team: { name: "Squad" } },
+  ];
+  let result;
+  const search = searchTranscripts(members, "deploy").then((batch) => { result = batch; });
+  assert.equal(fetch.mock.callCount(), 2);
+
+  t.mock.timers.tick(599);
+  await setImmediate();
+  assert.equal(result, undefined, "the stalled chat must still be pending at 599ms");
+
+  // Both timers are due on this tick. The fast fetch already won its Promise.race,
+  // so its timeout callback can fire without changing the fast chat's result.
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.deepEqual(result, {
+    hits: [{ agentId: "rn-fast", title: "Fast chat", team: "Squad", snippet: "Deploy the patch" }],
+    read: ["rn-fast"],
+    unread: ["rn-slow"],
+  }, "the stalled chat must be unread at 600ms");
+  await search;
 });
 

@@ -1,12 +1,13 @@
 // Claude NATIVE adapter: one `claude` CLI child per agent in stream-json mode, stdin kept open
 // for multi-turn. Chosen over @anthropic-ai/claude-agent-sdk because the SDK is not a
 // dependency here and the CLI already gives exactly one child per agent.
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findBrowser, snapSafeTmpdir } from '../browser-env.mjs';
-import { killTree, spawnNoShell, spawnErrorMessage } from '../spawn.mjs';
+import { killTree, spawnNoShell, spawnErrorMessage, validateClaudeSpawnModel } from '../spawn.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { parseClaudeRateLimit } from '../limits.mjs';
@@ -15,6 +16,10 @@ import { DEFAULT_REDACT_MAX_CHARS, formatStderrTail, redactStderr } from '../pro
 import { readFileSync, readdirSync } from 'node:fs';
 
 const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell', 'run_command', 'execute']);
+const executionLabel = (value) => typeof value === 'string' && value.trim()
+  ? redactStderr(value.trim(), { maxChars: 64 })
+  : undefined;
+
 function maskToolInput(name, input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
   if (!SHELL_TOOLS.has(String(name ?? '').toLowerCase())) return input;
@@ -110,7 +115,7 @@ export const CLAUDE_READY_SETTLE_MS = 1000;
 // Bounds how long a /compact turn stays open waiting for compact_boundary after a leftover result or silent swallow.
 export const CLAUDE_COMPACT_TIMEOUT_MS = 240_000;
 // bug-3849b / bug-3849f: Claude CLI auto-compaction window for coordinators (leads & Buddies).
-// Only Claude has mid-turn auto-compaction via --autocompact; other providers are tracked in idea-3865.
+// ACP providers configure their own native thresholds at launch (idea-3865).
 // Setting `--autocompact 250000` for both leads and Buddies keeps the CLI window clearly above VS's between-turn
 // thresholds (lead flag 150k, Buddy restart cap 150k) and below the 300k lead hard cap, so normal turns still get
 // VS's focused between-turn /compact first while long turns compact mid-turn as a backstop and carry on. On models
@@ -227,8 +232,9 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
     lazyResume: true,
     cleanup(id) { for (const f of [promptFile(id), mcpFile(id)]) { try { rmSync(f, { force: true }); } catch { /* best effort */ } } }, // on archive; start rewrites them
     start({ id, model, cwd, meta = {}, systemPrompt, env, emit, onExit, resume }) {
+      validateClaudeSpawnModel(model, env);
       const spawnWarnings = [];
-      const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
+      const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages', '--include-partial-messages'];
       if (resume) args.push('--resume', String(resume));
       if (model) args.push('--model', model);
       args.push('--permission-mode', effectivePermissionMode(meta));
@@ -276,6 +282,31 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       let child;
       try { child = spawnNoShell(command, args, { cwd, ...(spawnImpl ? { resolved: { file: command, args: [] } } : {}), ...(env ? { env } : {}) }, spawnImpl); } catch (err) { this.cleanup(id); throw err; } // don't leak the files written above
       for (const line of spawnWarnings) emit('stderr', { line: `warning: ${line}` });
+      const ownerReceipts = new Map(); // input UUID -> receipt and its place relative to the observed turn
+      let ownerTurnStarted = false;
+      let ownerFollowupExplicit = false;
+      const settleOwnerReceipt = (uuid, receipt, accepted) => {
+        ownerReceipts.delete(uuid);
+        receipt.settle(accepted);
+      };
+      const startOwnerTurn = () => {
+        for (const [uuid, entry] of ownerReceipts) {
+          // After a turn starts, only an attributed replay can associate a late steer with another model request in that turn.
+          if (!entry.followup || (entry.replayed && !entry.explicit)) settleOwnerReceipt(uuid, entry.receipt, true);
+        }
+        ownerTurnStarted = true;
+      };
+      const finishOwnerTurn = success => {
+        for (const [uuid, entry] of ownerReceipts) {
+          if (entry.followup && (success || entry.explicit)) entry.followup = false;
+          else settleOwnerReceipt(uuid, entry.receipt, success && entry.replayed);
+        }
+        ownerTurnStarted = false;
+        ownerFollowupExplicit = false;
+      };
+      const failOwnerReceipts = () => {
+        for (const [uuid, entry] of ownerReceipts) settleOwnerReceipt(uuid, entry.receipt, false);
+      };
       let pending = 0; // open turns written to stdin whose `result` has not arrived yet
       let interrupted = false; // an interrupt was issued: the next send opens its own turn (it does not merge)
       let stopped = false; // set by kill(): a result that lands after we were stopped must not log a follow-up turn
@@ -338,6 +369,8 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         return { model: resolvedModel, ...(canonical ? { canonicalModel: canonical } : {}), max: cw };
       };
       const stderrTail = []; // last stderr lines for error_during_execution and unexpected exit diagnostics (redacted + bounded)
+      let executionContext = {};
+      let failedExecution;
       const clearCompact = () => {
         if (!compact) return;
         clearTimeout(compact.timer);
@@ -349,6 +382,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         state.timer = setTimeout(() => {
           if (compact !== state || stopped) return;
           compact = null;
+          finishOwnerTurn(false);
           pending = Math.max(0, pending - 1);
           interrupted = false;
           emit('turn_done', { stopReason: 'compact_timeout' });
@@ -363,6 +397,24 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       lineReader(child.stdout, (line) => {
         let m;
         try { m = JSON.parse(line); } catch { emit('raw', { line }); return; }
+        if (m.type === 'stream_event') {
+          if (!stopped && m.event?.type === 'message_start' && m.parent_tool_use_id == null && m.event.message?.model !== '<synthetic>') {
+            startOwnerTurn();
+          }
+          return; // the complete assistant message remains the output and usage event
+        }
+        const echoed = m.type === 'user' ? ownerReceipts.get(m.uuid) : undefined;
+        if (echoed) {
+          // A replay can precede execution (including a cap before the first model request).
+          if (m.isReplay === true) echoed.replayed = true;
+          else settleOwnerReceipt(m.uuid, echoed.receipt, true);
+          return;
+        }
+        // Echoes are acknowledgements, not autonomous background turns.
+        if (m.type === 'user' && m.isReplay === true) return;
+        if (m.type === 'control_request' && m.request?.subtype === 'can_use_tool') {
+          executionContext.lastEvent = 'permission_request';
+        }
         // idea-112: a turn the CLI opens on its own (a run_in_background task finished while idle: the CLI feeds its
         // completion notice back as a new turn) has no send() behind it. Without a 'running' the runner keeps it idle (a
         // park could cut it) and the server sees idle -> idle, so the turn's final reaches nobody. Any turn message while no
@@ -396,6 +448,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             const error = rawError ?? (result === 'failed' && rawResult !== 'failed' ? rawResult : undefined);
             emit('compacting', {
               active: false,
+              trigger: compact ? "manual" : "auto",
               ...(result ? { result } : {}),
               ...(error ? { error } : {}),
             });
@@ -421,6 +474,11 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         else if (m.type === 'rate_limit_event') {
           for (const w of parseClaudeRateLimit(m)) emit('limit', { provider: 'claude', ...w, source: 'provider' });
         } else if (m.type === 'assistant') {
+          executionContext.lastMessage = 'assistant';
+          const stopReason = executionLabel(m.message?.stop_reason);
+          if (stopReason) executionContext.stopReason = stopReason;
+          if (!stopped && !ownerTurnStarted && !m.error && !m.is_error && !m.isSynthetic &&
+            m.parent_tool_use_id == null && m.message?.model !== '<synthetic>') startOwnerTurn();
           const u = m.message?.usage;
           if (u) {
             // Context size = everything the last call read (fresh + cached input); outputs add on top for the next call.
@@ -437,18 +495,38 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           }
           for (const b of m.message?.content ?? []) {
             if (b.type === 'text' && typeof b.text === 'string') emit('output', { text: b.text, ...(typeof m.message?.id === 'string' && m.message.id ? { messageId: m.message.id } : {}) });
-            else if (b.type === 'tool_use') emit('tool', { phase: 'call', id: b.id, name: b.name, input: maskToolInput(b.name, b.input) });
+            else if (b.type === 'tool_use') {
+              executionContext.lastEvent = 'tool_use';
+              emit('tool', { phase: 'call', id: b.id, name: b.name, input: maskToolInput(b.name, b.input) });
+            }
           }
         } else if (m.type === 'user') {
+          executionContext.lastMessage = 'user';
           if (Array.isArray(m.message?.content)) {
             for (const b of m.message.content) {
-              if (b?.type === 'tool_result') emit('tool', { phase: 'result', id: b.tool_use_id, isError: !!b.is_error });
+              if (b?.type === 'tool_result') {
+                executionContext.lastMessage = 'user/tool_result';
+                executionContext.lastEvent = b.is_error ? 'tool_result_error' : 'tool_result';
+                emit('tool', { phase: 'result', id: b.tool_use_id, isError: !!b.is_error });
+              }
             }
           }
           const wake = parseClaudeTaskNotification(m);
           if (wake) emit('wake', wake);
         } else if (m.type === 'result') {
           const isError = m.is_error || String(m.subtype ?? '').startsWith('error');
+          failedExecution = undefined;
+          if (m.subtype === 'error_during_execution') {
+            const stopReason = executionLabel(m.stop_reason);
+            const resultType = executionLabel(m.result_type);
+            if (stopReason) executionContext.stopReason = stopReason;
+            if (resultType) executionContext.resultType = resultType;
+            if (Array.isArray(m.permission_denials) && m.permission_denials.length) {
+              executionContext.lastEvent = 'permission_denied';
+            }
+            failedExecution = executionContext;
+          }
+          executionContext = {};
           const resultCtxMax = extractModelContextWindow(m.modelUsage, lastTokens?.model ?? servingModel());
           if (resultCtxMax) {
             if (!ctxMax || ctxMax.max !== resultCtxMax.max || ctxKeyNorm(ctxMax) !== ctxKeyNorm(resultCtxMax) || normModel(ctxMax.model) !== normModel(resultCtxMax.model)) {
@@ -484,6 +562,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             emit('compacting', { active: false });
           }
           pending = Math.max(0, pending - 1);
+          finishOwnerTurn(!isError && m.stop_reason !== 'cancelled' && !interrupted);
           interrupted = false; // an interrupt flag lasts only until the turn it interrupts produces its result
           // A failed turn must read as an error (push "Agent Error", UI status), not a normal completion.
           if (isError) {
@@ -520,7 +599,8 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
               message,
               ...(subtype ? { subtype } : {}),
               ...(!isTaskSubtype && !resultText && extraDetail ? { detail: extraDetail } : {}),
-              ...(!detail && stderr ? { stderr } : {}),
+              ...((failedExecution || !detail) && stderr ? { stderr } : {}),
+              ...(failedExecution ? { claudeExecution: failedExecution } : {}),
             }); // subtype: server providerFaultOf tells a task failure from a provider one
           }
           emit('turn_done', { stopReason: m.stop_reason ?? m.subtype, costUsd: m.total_cost_usd });
@@ -533,15 +613,19 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         if (stderrTail.length > 5) stderrTail.shift();
         emit('stderr', { line });
       });
-      child.on('error', (err) => { autoCompacting = false; clearCompact(); onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }); });
+      child.on('error', (err) => { autoCompacting = false; clearCompact(); failOwnerReceipts(); onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }); });
       child.on('exit', (code, signal) => {
         autoCompacting = false;
         clearCompact();
+        failOwnerReceipts();
         // Keep `error` unset so stderr text can never alter providerFaultOf / providerLimitKind classification.
-        const stderr = !stopped && stderrTail.length && ((code !== 0 && code !== null) || Boolean(signal))
-          ? formatStderrTail(stderrTail)
-          : '';
-        onExit({ code, signal, ...(stderr ? { stderr } : {}) });
+        const abnormalExit = signal || (code !== 0 && code !== null);
+        const stderr = failedExecution || (!stopped && abnormalExit) ? formatStderrTail(stderrTail) : '';
+        // The CLI can emit a user/tool_result frame after the failed result, even before a clean exit.
+        onExit({
+          code, signal, ...(stderr ? { stderr } : {}),
+          ...(failedExecution ? { claudeExecution: { ...failedExecution, ...executionContext } } : {}),
+        });
       });
       let settled = false;
       const ready = new Promise((resolve, reject) => {
@@ -558,10 +642,17 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         // True while a send would merge into an open turn (none after an interrupt: that turn is ending).
         steerable() { return pending > 0 && !interrupted && !stopped; },
         // opts.steerOnly (idea-169): merge into the open turn or do nothing (returns false); never opens a turn of its own.
-        send(text, { images = [], steerOnly = false } = {}) {
+        send(text, { images = [], steerOnly = false, ownerReceipt } = {}) {
+          if (ownerReceipt && !ownerReceipt.pending()) return false;
           if (steerOnly && !(pending > 0 && !interrupted && !stopped)) return false;
+          if (failedExecution) {
+            failedExecution = undefined;
+            executionContext = {};
+          }
           // A send into an open, non-interrupted turn merges into it (the CLI emits ONE result for the merged turn), so
           // it must not open another slot. Only a fresh turn (none open) or one after an interrupt/cancel opens its own.
+          if (interrupted) ownerFollowupExplicit = true;
+          const followup = ownerTurnStarted || ownerFollowupExplicit;
           if (interrupted || pending === 0) {
             pending++;
             interrupted = false;
@@ -573,17 +664,20 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           const content = images.length
             ? [...images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mimeType, data: i.data } })), { type: 'text', text }]
             : text;
-          stdin({ type: 'user', message: { role: 'user', content } });
+          const uuid = ownerReceipt ? randomUUID() : undefined;
+          if (uuid) ownerReceipts.set(uuid, { receipt: ownerReceipt, followup, explicit: ownerFollowupExplicit, replayed: false });
+          stdin({ type: 'user', uuid, message: { role: 'user', content } });
           return true;
         },
         // Interrupts the current turn only; prompts already written to stdin still run (the ACP adapter drops its queue).
         cancel() {
           if (pending > 0) {
             interrupted = true;
+            executionContext.lastEvent = 'interrupt_requested';
             stdin({ type: 'control_request', request_id: `int-${Date.now()}`, request: { subtype: 'interrupt' } });
           }
         },
-        kill() { stopped = true; autoCompacting = false; clearCompact(); killTree(child); },
+        kill() { stopped = true; autoCompacting = false; clearCompact(); failOwnerReceipts(); killTree(child); },
       };
     },
   };

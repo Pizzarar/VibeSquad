@@ -2,7 +2,7 @@
 import { MODEL_FAMILIES } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { cleanSlateItemText, clipAtWord, formatSlateCardTitle, parseSlateItems } from "../server/conference-slate-items.mjs";
-import type { Room, Seat, TraySeat } from "./conferenceRoomClient.ts";
+import { ROUND_STATUS_LABELS, type Room, type Round, type Seat, type TraySeat } from "./conferenceRoomClient.ts";
 
 /** A seat's unavailable reason in the owner's words. The server's own text stays available as a tooltip. */
 export function plainSeatReason(reason?: string): string {
@@ -21,7 +21,13 @@ export function plainSeatReason(reason?: string): string {
 /** Plain-language explanation for a timed-out seat (new replies include timeoutMs/error; older rooms fall back). */
 export function plainTimeoutText(reply: { error?: string; timeoutMs?: number }): string {
   const err = reply.error?.trim() ?? "";
-  if (/^Ran out of time\b/i.test(err)) return err;
+  if (/^Ran out of time\b/i.test(err)) {
+    return err
+      .replace(/\.\s+(?:The finalizer|Finalizer)\b[\s\S]*$/i, "")
+      .replace(/,\s*so no(?: new)? outcome was written\.?$/i, "")
+      .replace(/[.!?]+$/, "")
+      .trim();
+  }
   const ms = reply.timeoutMs;
   if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
     if (ms >= 60_000) {
@@ -40,11 +46,32 @@ export function plainTimeoutText(reply: { error?: string; timeoutMs?: number }):
 export function plainReplyError(error?: string, quotaExhausted?: boolean): string {
   if (quotaExhausted === true) return "usage limit reached";
   const text = error?.trim() ?? "";
-  if (quotaExhausted !== false && /quota|usage limit|\bcapped\b/i.test(text)) return "usage limit reached";
-  if (/rate[ _-]?limit|\b429\b|too many requests/i.test(text)) return "busy, try again";
-  if (/\b401\b|unauthori[sz]ed|not (?:logged|signed) in|sign-?in|authenticat/i.test(text)) return "it needs to be signed in again";
-  if (/guest runner unavailable|ENOENT|spawn /i.test(text)) return "it could not be started";
-  return text.split(/\r?\n/)[0].replace(/^(?:error:\s*)+/i, "").trim();
+  // Strip appended recovery/fallback notices so a fallback seat's quota hit never collapses the original error.
+  const withoutFallback = text
+    .replace(/(?:\.\s+|\r?\n\s*)(?:The finalizer|Finalizer)(?:\s*\([^)]*\))?\s+(?:timed out|failed|hit its usage limit|answered without a Slate)\b[\s\S]*$/i, "")
+    .replace(/(?:\.\s+|\r?\n\s*)Asking\s+.+?\s+to\s+finalize(?:\s+again)?\b[\s\S]*$/i, "")
+    .replace(/(?:\.\s+|\r?\n\s*)(?:The\s+)?(?:retry|fallback|backup)(?:\s+seat|\s*\([^)]*\)|\s+\S+)?\s+(?:hit|reached|exceeded)\b[\s\S]*?(?:usage limit|quota|\bcapped\b)[\s\S]*$/i, "")
+    .trim();
+  const primary = withoutFallback || text;
+  if (quotaExhausted !== false && /quota|usage limit|\bcapped\b/i.test(primary)) return "usage limit reached";
+  if (/rate[ _-]?limit|\b429\b|too many requests/i.test(primary)) return "busy, try again";
+  if (/\b401\b|unauthori[sz]ed|not (?:logged|signed) in|sign-?in|authenticat/i.test(primary)) return "it needs to be signed in again";
+  if (/guest runner unavailable|ENOENT|spawn /i.test(primary)) return "it could not be started";
+  return primary.split(/\r?\n/)[0].replace(/^(?:error:\s*)+/i, "").trim();
+}
+
+/** Finalizer recovery notice safe to display for a round (hides stale in-flight text on orphaned or finished rounds). */
+export function roundFinalizerNotice(
+  round: Pick<Round, "status" | "finalizerNotice" | "finalizationNotice">,
+  orphaned = false,
+): string | undefined {
+  if (orphaned) return undefined;
+  const notice = round.finalizerNotice || round.finalizationNotice;
+  if (!notice) return undefined;
+  if (round.status !== "running" && /(?:Asking .+ to finalize(?: again)?|Started one retry of this seat|Retrying the finalizer once)\.$/i.test(notice)) {
+    return undefined;
+  }
+  return notice;
 }
 
 /** Server refusals the owner can meet, in plain words. Anything else passes through unchanged. */
@@ -230,7 +257,9 @@ export function roomTranscript(room: Room): string {
       out.push(`### ${modelName(reply.seat)}`, reply.status === "ok" ? reply.text
         : `_No answer: ${reply.status === "timeout" ? plainTimeoutText(reply) : (reply.error || "failed")}_`);
     }
-    if (round.status !== "done") out.push(`_Round ${round.status === "running" ? "still running" : round.status}._`);
+    if (round.status !== "done") out.push(`_${ROUND_STATUS_LABELS[round.status]}._`);
+    const notice = roundFinalizerNotice(round);
+    if (notice) out.push(notice);
   });
   if (room.slate.trim()) out.push("## Outcome", room.slate);
   return out.join("\n\n") + "\n";

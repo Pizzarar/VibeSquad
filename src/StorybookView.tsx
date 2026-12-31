@@ -19,6 +19,7 @@ import { closeBlueprint, getBlueprintTarget, takeBlueprintReplace } from "./blue
 import { closeDarkroom, getDarkroomTarget, takeDarkroomReplace } from "./darkroomNavigation";
 import { ProjectTabs } from "./ProjectTabs";
 import { StorybookHome } from "./StorybookHome";
+import { StorybookReadBackoff } from "./storybookReadBackoff";
 import { createDefaultVaultUiState, StorybookVault, type VaultStatus, type VaultUiState } from "./StorybookVault";
 import type { TextChanges, TextPreset } from "./StorybookText";
 import { StorybookText, type TextFocus } from "./StorybookText";
@@ -35,7 +36,7 @@ import { entityTarget, hasSessionError } from "./storybookMarksLogic";
 import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
 import { noStorybookReason, plainBreak, taskWords } from "./storybookPlain";
 import { BreakFixPanel, BreakFixResultBanner, type ResolvedFixState } from "./StorybookBreakFix";
-import { breakMatchKey, classifyBreakFix, codeBreakReason, groupStoryBreaks, type BreakFixPlan, type BreakLike } from "./storybookBreakFixLogic";
+import { breakMatchKey, classifyBreakFix, codeBreakReason, groupStoryBreaks, type BreakFixPlan, type BreakGroup, type BreakLike } from "./storybookBreakFixLogic";
 import { vsListProjectMedia } from "./vsFiles";
 import { TEAMS, getTeams, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
@@ -142,9 +143,7 @@ const studioEnabledFor = (projectId: string | null) =>
 /** One shared probe status per project behind the ⋯ menu, the topbar tabs and the phone drawer:
  *  unknown = not fetched yet; present = HEAD 2xx; missing = HEAD 404. Non-2xx / network errors clear the entry so the next read retries. */
 const probe = new Map<string, "unknown" | "present" | "missing">();
-const probeFailed = new Set<string>();
-const probeReprobeAt = new Map<string, number>();
-const PROBE_REPROBE_MS = 5000;
+const probeBackoffs = new Map<string, StorybookReadBackoff>();
 // A probe can resolve after the ⋯ menu / phone drawer first reads it (slow host): notify subscribers so consumers re-render
 // (same subscribe/notify shape as the `target` store above).
 const probeSubs = new Set<() => void>();
@@ -170,15 +169,23 @@ function deferProbe(projectId: string): void {
 export function probeStorybook(projectId: string): boolean {
   if (!teamsSettledNow()) { deferProbe(projectId); return false; }
   if (studioEnabledFor(projectId)) return false;
-  if (!probe.has(projectId)) {
+  const backoff = probeBackoffs.get(projectId);
+  if (!probe.has(projectId) && (!backoff || backoff.retryDue())) {
     probe.set(projectId, "unknown");
-    // An empty probe (204) or a legacy 404 means missing; transient errors let the next read retry.
+    const failed = () => {
+      const retry = probeBackoffs.get(projectId) ?? new StorybookReadBackoff();
+      retry.failed();
+      probeBackoffs.set(projectId, retry);
+      probe.delete(projectId);
+      probeEmit();
+    };
+    // An empty probe (204) or a legacy 404 is a definite answer.
     void fetch(`${api(projectId)}?probe=1`, { method: "HEAD" }).then((r) => {
-      if (r.status === 204 || r.status === 404) { probe.set(projectId, "missing"); probeEmit(); }
-      else if (r.ok) { probe.set(projectId, "present"); probeEmit(); }
-      else { probeFailed.add(projectId); probeReprobeAt.set(projectId, Date.now()); probe.delete(projectId); probeEmit(); }
-      if (probe.has(projectId)) { probeFailed.delete(projectId); probeReprobeAt.delete(projectId); }
-    }).catch(() => { probeFailed.add(projectId); probeReprobeAt.set(projectId, Date.now()); probe.delete(projectId); probeEmit(); });
+      if (!r.ok && r.status !== 204 && r.status !== 404) { failed(); return; }
+      probeBackoffs.delete(projectId);
+      probe.set(projectId, r.status === 204 || r.status === 404 ? "missing" : "present");
+      probeEmit();
+    }, failed);
   }
   return probe.get(projectId) === "missing";
 }
@@ -188,19 +195,9 @@ export function isStorybookMissing(projectId: string): boolean {
   return !studioEnabledFor(projectId) && probe.get(projectId) === "missing";
 }
 
-function reprobeStorybook(projectId: string): void {
-  if (probe.has(projectId) || !probeFailed.has(projectId)) return;
-  const now = Date.now();
-  if (now - (probeReprobeAt.get(projectId) ?? -Infinity) < PROBE_REPROBE_MS) return;
-  probeReprobeAt.set(projectId, now);
-  probeStorybook(projectId);
-}
-
-/** Probe a project if never probed, or re-probe through the 5s throttle if a prior probe failed. Call from effects only. */
+/** Probe a project when its retry window allows. Call from effects only. */
 export function ensureStorybookProbe(projectId: string): void {
-  if (probe.has(projectId)) return;
-  if (probeFailed.has(projectId)) reprobeStorybook(projectId);
-  else probeStorybook(projectId);
+  if (!probe.has(projectId)) probeStorybook(projectId);
 }
 
 /** Subscribe to probe store updates and trigger throttled probes for a list of projects in an effect. */
@@ -218,9 +215,9 @@ export function useStorybookProbes(projectIds: readonly string[], active = true)
 function useStorybookProbe(projectId: string | null): void {
   useEffect(() => {
     if (!projectId) return;
-    probeStorybook(projectId);
-    const onFocus = () => reprobeStorybook(projectId);
-    const onVis = () => { if (document.visibilityState === "visible") reprobeStorybook(projectId); };
+    ensureStorybookProbe(projectId);
+    const onFocus = () => ensureStorybookProbe(projectId);
+    const onVis = () => { if (document.visibilityState === "visible") ensureStorybookProbe(projectId); };
     if (typeof window !== "undefined") window.addEventListener("focus", onFocus);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
     return () => {
@@ -1755,6 +1752,7 @@ function FinalMockStorybookMap({
   const portrait = (key: string) => `/ui/shell-v2/mascot-${portraits.get(key) ?? CAST_MASCOT_ROLES[0]}-${lightTheme ? "light" : "dark"}.png`;
   const nodeById = useMemo(() => new Map(map.nodes.map(n => [n.id, n])), [map.nodes]);
   const [openBreakKey, setOpenBreakKey] = useState<string | null>(null);
+  const [breakGroupOpen, setBreakGroupOpen] = useState<Partial<Record<BreakGroup["key"], boolean>>>({});
   const [pendingFix, setPendingFix] = useState<{ projectId: string; questId: string; savedOnQuestId: string; fixKey: string; title: string; committed: string; branch: string; matchKey: string; preSha: string } | null>(null);
   const [resolvedFix, setResolvedFix] = useState<ResolvedFixState | null>(null);
   const [recheckingUndo, setRecheckingUndo] = useState<{ projectId: string; preSha: string } | null>(null);
@@ -1771,6 +1769,7 @@ function FinalMockStorybookMap({
     setPendingFix((cur) => (cur && cur.projectId === projectId ? cur : null));
     setResolvedFix((cur) => (cur && cur.projectId === projectId ? cur : null));
     setRecheckingUndo((cur) => (cur && cur.projectId === projectId ? cur : null));
+    setBreakGroupOpen({});
   }, [projectId]);
   useEffect(() => {
     if (!recheckingUndo) return;
@@ -2241,19 +2240,28 @@ function FinalMockStorybookMap({
               <p className="sb-mock-quiet">No breaks found.</p>
             ) : (
               <div className="sb-mock-breaks" data-testid="sb-mock-breaks">
-                {breakGroups.length === 1 && map.breaks.length <= 5 ? (
+                {breakGroups[0]?.presentation === "inline" && !Object.hasOwn(breakGroupOpen, breakGroups[0].key) ? (
                   breakGroups[0].items.map(renderBreakRow)
                 ) : (
-                  breakGroups.map((g) => (
-                    <details key={g.key} open className="sb-break-group" data-testid={`sb-break-group-${g.key}`}>
-                      <summary className="sb-break-group-summary">
-                        {g.label} <span className="sb-count">{g.items.length}</span>
-                      </summary>
-                      <div className="sb-break-group-list">
-                        {g.items.map(renderBreakRow)}
-                      </div>
-                    </details>
-                  ))
+                  breakGroups.map((g) => {
+                    const isOpen = breakGroupOpen[g.key] ?? (g.presentation === "open");
+                    return (
+                      <details key={g.key} open={isOpen} className="sb-break-group" data-testid={`sb-break-group-${g.key}`}>
+                        <summary
+                          className="sb-break-group-summary"
+                          onClick={(ev) => {
+                            ev.preventDefault();
+                            setBreakGroupOpen((cur) => ({ ...cur, [g.key]: !(cur[g.key] ?? (g.presentation === "open")) }));
+                          }}
+                        >
+                          {g.label} <span className="sb-count">{g.items.length}</span>
+                        </summary>
+                        <div className="sb-break-group-list">
+                          {g.items.map(renderBreakRow)}
+                        </div>
+                      </details>
+                    );
+                  })
                 )}
               </div>
             )}
@@ -2383,10 +2391,12 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
   // Vault landing state: when a project has an Obsidian vault configured, land on StorybookVault first
   // and keep the existing views one click behind "Checks & browse".
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const [vaultCheckedFor, setVaultCheckedFor] = useState<string | null>(null);
   const [showBrowse, setShowBrowse] = useState(false);
   const [vaultUi, setVaultUi] = useState<VaultUiState>(() => createDefaultVaultUiState());
   useEffect(() => {
     setVaultStatus(null);
+    setVaultCheckedFor(null);
     setShowBrowse(false);
     setVaultUi(createDefaultVaultUiState());
     if (initial) return;
@@ -2402,7 +2412,10 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
         }
       })
       .catch(() => { /* ignore network errors or timeout; vault check is non-blocking */ })
-      .finally(() => { window.clearTimeout(timer); });
+      .finally(() => {
+        window.clearTimeout(timer);
+        if (!cancelled) setVaultCheckedFor(projectId);
+      });
     return () => { cancelled = true; window.clearTimeout(timer); ctrl.abort(); };
   }, [projectId, initial]);
   const vaultConfigured = Boolean(vaultStatus?.configured);
@@ -2946,6 +2959,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     const my = ++seq.current;
     const myRefresh = ++refreshSeq.current;
     const myProject = curProjectRef.current;
+    probeBackoffs.delete(myProject);
     const targetRef = selectedRef ?? (marks.authorStale && marks.lastAuthor?.branch ? marks.lastAuthor.branch : null);
     setBusy(true);
     setNotice(null);
@@ -3033,10 +3047,10 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     if (vaultConfigured) setGuideOpen(false);
   }, [vaultConfigured]);
   useEffect(() => {
-    if (!snap || guideCheckedFor.current === projectId) return;
+    if (!snap || (!initial && vaultCheckedFor !== projectId) || guideCheckedFor.current === projectId) return;
     guideCheckedFor.current = projectId;
     if (!finalMock && !vaultConfigured && shouldAutoOpenGuide(projectId)) setGuideOpen(true);
-  }, [snap, vaultConfigured, projectId, finalMock]);
+  }, [snap, initial, vaultCheckedFor, vaultConfigured, projectId, finalMock]);
   const closeGuide = useCallback(() => {
     setGuideOpen(false);
     setGuideDismissed(projectId);
@@ -3395,6 +3409,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
             </header>
           )}
           <StorybookVault
+            key={projectId}
             projectId={projectId}
             name={name || projectId}
             initialStatus={vaultStatus}
@@ -3493,6 +3508,7 @@ function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onN
     return (
       <div ref={rootRef} className="sb-root" data-testid="storybook-view">
         <StorybookVault
+          key={projectId}
           projectId={projectId}
           name={name || projectId}
           initialStatus={vaultStatus}

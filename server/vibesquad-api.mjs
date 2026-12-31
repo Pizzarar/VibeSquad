@@ -33,7 +33,8 @@ import { handleProvidersApi, reconcilePoolSpend } from "./providers-catalog.mjs"
 import { assertLegacyProfilesWritable, handleRolesApi, saveProviderBudget, saveProviderChain } from "./roles-api.mjs";
 import { peekStale, readBuildStamp, refreshStale } from "./stale-runtime.mjs";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { validateNeedsYouSlot } from "./needs-you-fields.mjs";
 import { findBuiltApk } from "./android-apk-paths.mjs";
 import { fetchGithubAndroidRelease } from "./android-release.mjs";
 import { realpathSync } from "node:fs";
@@ -86,6 +87,7 @@ import { buildReturnDigest } from "./return-digest.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { briefRootFor, primaryProjectsDir, projectWorkingDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
+import { createScratchDownloadRoute, SCRATCH_DOWNLOAD_PATH, SCRATCH_ROOT_PATH } from "./scratch-download.mjs";
 import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handleFsMutation, handleFsWatch, handleFsRead, handleFsResolve, handleSearch } from "./file-search.mjs";
 import { handleBlueprintApi } from "./blueprint/api.mjs";
 import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.mjs";
@@ -119,11 +121,13 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
+import { addSlotPredecessor, claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, LOG_CLOSE_NOT_OPEN, logItemId, recordDecisionSupersession, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
+import { needsYouWarnings } from "./needs-you-fields.mjs";
 import { handlePushAct, handlePushPending } from "./push-actions.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
 import { handleConference } from "./conference-room.mjs";
+import { collectSupersededDecisions, resolveSupersededTarget } from "./decisions.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
 import { readRawBody, refuseBody } from "./request-body.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
@@ -755,6 +759,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
     typeof urlOrPath === "string" && urlOrPath.startsWith("/") && !String(pathOrMethod ?? "").startsWith("/")
       ? urlOrPath
       : urlOrPath;
+  if (path === "/__vibesquad/runner/undelivered-owner-inputs") return true;
   if (STUDIO_ROUTE.test(path)) return true; // Studio working-tree content, including paired owner devices
   if (path === RETURN_PATH || path === "/__vibesquad/leave" || isSchedulerPath(path)) return true;
   if (path === TIMELINE_PROMISES_PATH) return true; // timeline promises: same owner-only access rule as existing Timeline read routes
@@ -1095,7 +1100,7 @@ async function handleLog(req, res, opts = {}) {
       return sendJson(res, 200, out);
     }
     if (req.method === "POST") {
-      const { team: bodyTeam, type = "you", text, refs, agent = loadUserSettings().userName, lane = "", plan, pass, summary, decides, do: leanDo, alt, kind } = await readCleanBody(req);
+      const { team: bodyTeam, type = "you", text, refs, agent = loadUserSettings().userName, lane = "", plan, pass, summary, decides, do: leanDo, alt, kind, gate } = await readCleanBody(req);
       // X1c: a verified agent is attributed by the server (never the body), with the worker/digest/lead rules.
       const caller = agentCaller(req);
       const team = bindAgentTeam(caller, bodyTeam, "log"); // idea-176
@@ -1123,9 +1128,11 @@ async function handleLog(req, res, opts = {}) {
         do: leanDo,
         alt,
         kind,
+        gate,
         reviewOverrideAuthority,
       });
-      return sendJson(res, 200, entry);
+      const warning = needsYouWarnings(entry.type, entry.text, entry).join("; ");
+      return sendJson(res, 200, { ...entry, ...(warning ? { warning } : {}) });
     }
     res.statusCode = 405;
     res.end();
@@ -1880,6 +1887,80 @@ async function handleBrainstormSummary(req, res, rootDir) {
   }
 }
 
+function logCloseFields(close, dupOf) {
+  return close?.closed ? { closes: [close.id], ...(dupOf ? { duplicateOf: dupOf } : {}) } : {};
+}
+
+const supersessionQueues = new Map();
+
+async function queueLogSupersession(input) {
+  const key = `${input.homeDir ?? ""}\0${String(input.teamId).toLowerCase()}`;
+  // Appends enter this queue in log order, so overlapping asks cannot compete to withdraw the same priors.
+  const prev = supersessionQueues.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(() => supersedeLogAsks(input));
+  supersessionQueues.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (supersessionQueues.get(key) === next) supersessionQueues.delete(key);
+  }
+}
+
+async function supersedeLogAsks({ entry, decisionId, replaces, caller, owner, teamId, homeDir, backend, teams, appendLog = appendVsLogEntry }) {
+  const slotPriors = new Map();
+  const warnings = [];
+  let slotUpdate;
+  if (entry.slot) {
+    try {
+      const selectedTeams = teams.filter((team) => sameId(team.id, teamId));
+      const items = await collectOpenDecisions({ teams, selectedTeams, agents: await backend.listAgents(), homeDir, maxItems: Infinity });
+      const current = items.findIndex((item) => item.id === decisionId);
+      if (current < 0) throw new Error("new ask is no longer open");
+      // Open items follow log order for equal timestamps. Stop at the new ask so a concurrent ask is never a prior.
+      for (const item of items.slice(0, current)) {
+        if (item.slot === entry.slot) slotPriors.set(item.id, item);
+      }
+    } catch {
+      warnings.push(`slot "${entry.slot}": could not find prior open asks`);
+    }
+  }
+  const priorIds = new Set(slotPriors.keys());
+  if (replaces) priorIds.add(replaces);
+  for (const id of priorIds) {
+    const release = claimDecision(id);
+    if (!release) {
+      warnings.push(`${id} stayed open: the card is being handled on the Decision Desk`);
+      continue;
+    }
+    try {
+      const close = await resolveLogClose({ caller, owner, type: "decision", closes: id, dupOf: decisionId, teamId, homeDir, backend, teams });
+      if (close.closed) {
+        await recordDecisionSupersession({
+          teamId,
+          homeDir,
+          closedId: close.id,
+          supersededBy: decisionId,
+          agent: entry.agent,
+          as: close.as,
+        });
+        appendLog({
+          teamId, laneId: entry.lane, agent: entry.agent, type: "decision", text: `duplicate of ${decisionId}`,
+          supersededBy: decisionId,
+          ...logCloseFields(close, decisionId),
+        }, { homeDir });
+        if (slotPriors.has(id)) slotUpdate = addSlotPredecessor(slotUpdate, slotPriors.get(id));
+      } else if (close.reason !== LOG_CLOSE_NOT_OPEN) {
+        warnings.push(`${id} stayed open: ${close.reason}`);
+      }
+    } catch {
+      warnings.push(`${id} stayed open: the server could not complete the duplicate withdrawal`);
+    } finally {
+      release();
+    }
+  }
+  return { warnings, slotUpdate };
+}
+
 async function handleVsLog(req, res, opts = {}, rootDir) {
   try {
     if (req.method === "GET") {
@@ -1905,13 +1986,20 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       const body = await readCleanBody(req);
       // X1c: a verified agent is attributed by the server (never the body), with the worker/digest/lead rules.
       const caller = agentCaller(req);
-      const teamId = (caller ? bindAgentTeam(caller, body.teamId || body.team, "vs-log") : body.teamId || body.team) || "vibesquad"; // idea-176
-      const laneId = logLane(caller, body.laneId || body.lane || teamId, body.type || "metric");
+      const requestedTeam = (caller ? bindAgentTeam(caller, body.teamId || body.team, "vs-log") : body.teamId || body.team) || "vibesquad"; // idea-176
+      const laneId = logLane(caller, body.laneId || body.lane || requestedTeam, body.type || "metric");
       if (body.reviewOverrideAsk === true) {
         return sendJson(res, 400, { ok: false, error: "Reviews never need the owner; fix and spawn the next Review instead of setting reviewOverrideAsk." });
       }
-      if (!TEAM_ID.test(String(teamId)) || !TEAM_ID.test(String(laneId))) return sendJson(res, 400, { ok: false, error: "bad team/lane" });
+      if (!TEAM_ID.test(String(requestedTeam)) || !TEAM_ID.test(String(laneId))) return sendJson(res, 400, { ok: false, error: "bad team/lane" });
       const type = body.type || "metric";
+      const slot = validateNeedsYouSlot(body.slot);
+      const replaces = typeof body.replaces === "string" ? body.replaces.trim() : "";
+      if (body.replaces !== undefined && !DECISION_ID_RE.test(replaces)) throw new Error("replaces must be a Decision Desk id");
+      const supersedes = Boolean(slot || replaces);
+      if (supersedes && type !== "needs-you") throw new Error("slot and replaces apply to needs-you entries only");
+      const teams = supersedes ? loadTeamsRegistry(rootDir) : undefined;
+      const teamId = teams?.find((team) => sameId(team.id, requestedTeam))?.id ?? requestedTeam;
       const hasCloses = body.closes != null && body.closes !== "";
       const rawDupOf = body.duplicateOf ?? body.dupOf;
       const dupOf = rawDupOf != null && rawDupOf !== "" ? validateDuplicateOf(rawDupOf, body.closes) : "";
@@ -1923,12 +2011,13 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       if (!text) return sendJson(res, 400, { ok: false, error: "empty text" });
       const isVerifiedOwner = caller === null && callerOf(req)?.kind === "owner";
       const ownerCloseAgent = () => {
-        const name = String(loadUserSettings().userName ?? "").trim();
+        const name = String(loadUserSettings(opts.homeDir).userName ?? "").trim();
         return name && !isRunnerId(name) ? name : "you";
       };
       const who = caller
         ? agentLogFields(caller, { type, refs: body.refs, closes: body.closes })
-        : { agent: (hasCloses && isVerifiedOwner) ? ownerCloseAgent() : (body.agent || body.agentId || loadUserSettings().userName), type, refs: body.refs };
+        : { agent: ((hasCloses || supersedes) && isVerifiedOwner) ? ownerCloseAgent() : (body.agent || body.agentId || loadUserSettings().userName), type, refs: body.refs };
+      if (supersedes && !caller && !isVerifiedOwner) throw forbidden("superseding asks requires a verified agent or owner");
       const reviewOverrideAuthority = await resolveReviewOverrideAuthority(caller, req, { type: who.type, teamId, backend: opts.backend, rootDir });
       // G2 / idea-1674: `closes` (decision only; verified agent or verified owner) is checked against the open items before anything is written.
       const close = hasCloses
@@ -1940,9 +2029,10 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       // in-flight Desk answer. Taken after the last await before the append, so append runs with no interleaving.
       const releaseClose = close?.closed ? claimDecision(close.id) : () => {};
       if (!releaseClose) return sendJson(res, 409, { ok: false, error: `the owner is answering ${close.id} on the Decision Desk right now; nothing was logged, retry in a moment` });
+      const appendLog = opts.appendLog ?? appendVsLogEntry;
       let resEntry;
       try {
-        resEntry = appendVsLogEntry({
+        resEntry = appendLog({
           teamId,
           laneId,
           agent: who.agent,
@@ -1957,17 +2047,25 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
           do: body.do,
           alt: body.alt,
           kind: body.kind,
+          gate: body.gate,
           action: body.action,
-          closes: close?.closed ? [close.id] : undefined,
-          duplicateOf: close?.closed && dupOf ? dupOf : undefined,
+          slot,
+          // Two identical asks logged in the same millisecond still need different Desk IDs.
+          askNonce: supersedes ? randomUUID() : undefined,
+          ...logCloseFields(close, dupOf),
           reviewOverrideAuthority,
-        });
+        }, { homeDir: opts.homeDir });
       } finally {
         releaseClose();
       }
       // G2: a needs-you answer names its Decision Desk id (so the asker can close it); a close says what it did.
       const decisionId = resEntry.entry?.type === "needs-you" ? logItemId(teamId, resEntry.entry) : undefined;
-      return sendJson(res, 200, { ok: true, entry: resEntry.entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}) }); // idea-242 L1: no host log path in the answer
+      const { warnings, slotUpdate } = supersedes && decisionId
+        ? await queueLogSupersession({ entry: resEntry.entry, decisionId, replaces, caller, owner: isVerifiedOwner, teamId, homeDir: opts.homeDir, backend: opts.backend ?? sharedRunnerBackend(), teams, appendLog })
+        : {};
+      const entry = slotUpdate ? { ...resEntry.entry, slotUpdate } : resEntry.entry;
+      const warning = needsYouWarnings(resEntry.entry?.type, resEntry.entry?.text, resEntry.entry).join("; ");
+      return sendJson(res, 200, { ok: true, entry, ...(decisionId ? { decisionId } : {}), ...(warning ? { warning } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
     }
     res.statusCode = 405;
     res.end();
@@ -2032,7 +2130,27 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
     const agents = await backend.listAgents();
     const items = await collectOpenDecisions({ teams, agents, homeDir: opts.homeDir, maxItems: Infinity });
     const card = items.find((item) => item.id === cardId && item.source === "log" && item.action);
-    if (!card) return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
+    if (!card) {
+      const supersededMap = await collectSupersededDecisions({ teams, agents, homeDir: opts.homeDir });
+      const supTarget = resolveSupersededTarget(cardId, supersededMap);
+      if (supTarget) {
+        const targetOpen = items.some((item) => item.id === supTarget && item.source === "log" && Boolean(item.action));
+        const targetExistsOpen = targetOpen || items.some((item) => item.id === supTarget);
+        return sendJson(res, 409, {
+          ok: false,
+          code: "DECISION_SUPERSEDED",
+          superseded: true,
+          supersededBy: supTarget,
+          ...(targetOpen ? { currentReplacement: supTarget } : {}),
+          error: targetOpen
+            ? `decision ${cardId} was superseded by ${supTarget}; answer ${supTarget} instead`
+            : targetExistsOpen
+              ? `decision ${cardId} was superseded by ${supTarget} (which is not an open owner action card)`
+              : `decision ${cardId} was superseded by ${supTarget} (which is already closed)`,
+        });
+      }
+      return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
+    }
     if (card.actionFailed) {
       return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_FAILED", error: "Action failed. Dismiss this card and ask the lead to post a new one." });
     }
@@ -2152,17 +2270,8 @@ async function handleLeadHandoff(req, res, rootDir, actionOverride) {
     return res.end();
   }
   try {
-    // X1c: an agent's callerId is the verified id (performLeadHandoffHttp then re-checks self/Buddy/Overlord from its record);
-    // a takeover is confirmed by the successor itself. The owner keeps today's path.
-    const caller = agentCaller(req);
-    const body = bindCallerId(caller, await readCleanBody(req), "lead-handoff");
-    if (caller && (actionOverride === "confirm" || body.action === "confirm" || body.confirmSuccessorId)) {
-      const succ = String(body.confirmSuccessorId || body.successorId || body.agentId || "");
-      if (succ !== caller.id) {
-        console.warn(`[vibesquad] lead-handoff: refused confirm caller=${caller.id} target=${succ || "?"}`);
-        throw forbidden(`lead-handoff: only the successor (${succ || "?"}) or the owner confirms its takeover, not ${caller.id}`);
-      }
-    }
+    // Bind the verified caller before performLeadHandoffHttp validates the effective action and checks the caller.
+    const body = bindCallerId(agentCaller(req), await readCleanBody(req), "lead-handoff");
     const result = await performLeadHandoffHttp(
       actionOverride ? { ...body, action: actionOverride } : { httpWaitMs: 2000, ...body },
       rootDir,
@@ -4839,6 +4948,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
   };
   const verifyAgent = opts.verifyAgent ?? ((c) => (opts.backend ?? sharedRunnerBackend()).verifyAgent(c));
   const tryFrame = opts.tryFrame ?? createTryFrameStore();
+  const scratchDownload = createScratchDownloadRoute({ secretsDir: opts.secretsDir });
   refreshRunnerRoster(); // background scan so the first file request already knows the runner worktrees
   // idea-2923 round 4 M1: start the guest CLI version probes now (async, bounded, never throws), so the first seat list
   // already has a verdict instead of `pending` seats.
@@ -4858,6 +4968,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (isApi && String(req.headers?.origin ?? "").trim().toLowerCase() === "null") {
       return sendCrossSiteRefused(req, res);
     }
+    if (req.url === SCRATCH_DOWNLOAD_PATH || req.url === SCRATCH_ROOT_PATH) return scratchDownload(req, res);
     if (path === "/__vibesquad/proposals/stages" && req.method === "GET") useReadOnlyAuth(req);
     if (path === "/__vibesquad/proposals/find") useReadOnlyAuth(req);
     if (path === "/api/health" || path === "/__vibesquad/health") return handleHealth(req, res, rootDir);
@@ -5058,7 +5169,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleDesktopUpdateJson(req, res, rootDir);
     }
     if (!path.startsWith("/__vibesquad/")) return next?.();
-    if (path.startsWith("/__vibesquad/runner/")) return handleRunnerApi(req, res, { readBody: (r) => readBody(r, bodyLimit), sendJson, caller, rootDir, testerTeams: null, appendLog: appendVsLogEntry, ...(opts.homeDir ? { homeDir: opts.homeDir } : {}), ...(opts.backend ? { backend: opts.backend } : {}) });
+    if (path.startsWith("/__vibesquad/runner/")) return handleRunnerApi(req, res, { readBody: (r) => readBody(r, bodyLimit), sendJson, caller, rootDir, testerTeams: null, appendLog: appendVsLogEntry, ...(opts.homeDir ? { homeDir: opts.homeDir } : {}), ...(opts.backend ? { backend: opts.backend } : {}), ...(opts.suiteProgressReader ? { suiteProgressReader: opts.suiteProgressReader } : {}), ...(opts.teamsRegistryReader ? { teamsRegistryReader: opts.teamsRegistryReader } : {}) });
     if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return handleSchedulesApi(req, res, { readBody, sendJson });
     // idea-343: gh-repos / gh-clone (git-api NO_CWD_ACTIONS) need the owner, by the same gate as every git route and as runner
     // spawn above: GET gh-repos is a gated read (isGatedRead -> isGitPath), POST gh-clone a write, so a local-token owner,

@@ -9,6 +9,7 @@ import { AUTONOMY_MODES } from "./studio-autonomy-policy.mjs";
 import { isForbiddenRealHome, isForbiddenRepoTeams } from "./test-guard.mjs";
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "./lead-thresholds.mjs";
 import { clearConfigWarning, readJsonFileWithBom } from "./user-settings.mjs";
+import { safeSegment } from "./brainstorm-paths.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const TEAM_ID = /^[A-Za-z0-9_-]+$/;
@@ -333,6 +334,16 @@ export function validateTeamsBody(teams) {
   const collisions = registryIdCollisions(teams);
   if (collisions.length) {
     throw Object.assign(new Error(`duplicate id (case-insensitive): ${collisions.join("; ")}`), { code: "AMBIGUOUS_ID" });
+  }
+  // Brainstorm uses these segments for shared logs. Compare case-insensitively for filesystems that fold case.
+  const idsByLogKey = new Map();
+  for (const { id } of teams) {
+    const key = safeSegment(id).toLowerCase();
+    const previous = idsByLogKey.get(key);
+    if (previous !== undefined) {
+      throw Object.assign(new Error(`team IDs ${previous} and ${id} share the sanitized log key ${key}`), { code: "AMBIGUOUS_ID" });
+    }
+    idsByLogKey.set(key, id);
   }
 }
 
@@ -739,8 +750,12 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders, raw 
         ? firstTeam.leadHardCapTokens
         : cur.leadHardCapTokens ?? LEAD_HARD_CAP_DEFAULT;
   const { leadTurnHandoff: _curTurnHandoff, ...curWithoutTurnHandoff } = cur;
+  // Rotation is retired, but settings clients may omit this field. Keep valid
+  // saved values (including zero) unless explicitly cleared with null.
+  const turnHandoff = parsed.leadTurnHandoff === undefined ? _curTurnHandoff : parsed.leadTurnHandoff;
   const next = {
     ...curWithoutTurnHandoff,
+    ...(isValidTurnHandoff(turnHandoff) ? { leadTurnHandoff: turnHandoff } : {}),
     leadHandoffTokens: leadFlagTokens,
     leadFlagTokens,
     leadAutoHandoffTokens,

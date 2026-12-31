@@ -526,7 +526,7 @@ test("w35 mask-cmd gap: secret env vars and flags after quotes, brackets, or doc
   }
 });
 
-test("w36 M1/L1/L3/L5: quoted headers and cookies keep closing quotes, stay critical, are idempotent, hide escaped cookies, and stay linear", () => {
+test("w36 M1/L1/L5: quoted headers and cookies keep closing quotes, stay critical, are idempotent, and hide escaped cookies", () => {
   // M1: all three git -c shapes keep their closing quote, hide the secret, stay critical, and are idempotent.
   const authBasic = ["AUTHORIZATION", ": basic "].join("");
   const authBearer = ["Authorization", ": Bearer "].join("");
@@ -581,19 +581,40 @@ test("w36 M1/L1/L3/L5: quoted headers and cookies keep closing quotes, stay crit
   assert.ok(!maskCommandSecrets('sh -c "TOKEN=FakeKv11"FakeTail12').includes("FakeTail12"));
   assert.equal(maskCommandSecrets('echo a\\"AUTHORIZATION: basic FakeEsc13\\"'), 'echo a\\"AUTHORIZATION: basic ***\\"');
   assert.equal(maskCommandSecrets(maskCommandSecrets('echo a\\"AUTHORIZATION: basic FakeEsc13\\"')), 'echo a\\"AUTHORIZATION: basic ***\\"');
+});
 
-  // L3: many quoted values on one long line and many Cookie lines stay linear (1 MB well under 500 ms).
-  const hugeKv = 'TOKEN="a" '.repeat(105_000);
-  maskCommandSecrets(hugeKv.slice(0, 2000));
-  const tKv = performance.now();
-  maskCommandSecrets(hugeKv);
-  const msKv = performance.now() - tKv;
-  assert.ok(msKv < 500, `1 MB TOKEN="a" took ${msKv.toFixed(1)} ms (expected < 500 ms)`);
+test("w36 L3: quoted assignments and Cookie headers redact with bounded scanning", () => {
+  const cases = [
+    ['quoted assignments on one long line', 'TOKEN="a" ', 'TOKEN=*** ', 105_000],
+    ['Cookie headers on many LF lines', '"Cookie: a\n', '"Cookie: ***\n', 96_000],
+  ];
+  const { charCodeAt, indexOf } = String.prototype;
+  for (const [label, raw, masked, count] of cases) {
+    const input = raw.repeat(count);
+    let scanned = 0;
+    let output;
+    String.prototype.charCodeAt = function (index) {
+      if (this === input) scanned++;
+      return charCodeAt.call(this, index);
+    };
+    String.prototype.indexOf = function (search, start = 0) {
+      const match = indexOf.call(this, search, start);
+      if (this === input && (search === "\n" || search === "\r")) {
+        scanned += (match === -1 ? input.length : match + 1) - start;
+      }
+      return match;
+    };
+    try {
+      output = maskCommandSecrets(input);
+    } finally {
+      String.prototype.charCodeAt = charCodeAt;
+      String.prototype.indexOf = indexOf;
+    }
 
-  const hugeCookie = '"Cookie: a\n'.repeat(96_000);
-  maskCommandSecrets(hugeCookie.slice(0, 2000));
-  const tCk = performance.now();
-  maskCommandSecrets(hugeCookie);
-  const msCk = performance.now() - tCk;
-  assert.ok(msCk < 500, `1 MB Cookie lines took ${msCk.toFixed(1)} ms (expected < 500 ms)`);
+    // Count search distance as well as character reads. A missing line ending
+    // scans all the way to EOF, so looking it up for each value costs quadratic work.
+    const budget = 16 * input.length;
+    assert.ok(scanned <= budget, `${label} scanned ${scanned} characters (budget ${budget})`);
+    assert.ok(output === masked.repeat(count), `${label} were not fully redacted`);
+  }
 });

@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RunnerHttpError } from "../server/backend/runner-client.mjs";
 import { createPlugin, classifyWakeSendError } from "../server/hooks/agent-duties.ts";
 import { addWatch, listWatches } from "../server/watch-sets.mjs";
 
@@ -154,6 +155,16 @@ function mkWorker(id, repo, extra = {}) {
   };
 }
 
+function runnerTransportError(code, timedOut = false) {
+  const reason = timedOut ? "no answer in 15s" : code;
+  return Object.assign(new RunnerHttpError(504, `runner not responding (${reason})`), {
+    transport: true,
+    port: 32123,
+    timedOut,
+    code,
+  });
+}
+
 test("classifyWakeSendError separates refused-before-acceptance from timed-out/unknown", () => {
   assert.equal(classifyWakeSendError(Object.assign(new Error("runner is not running"), { status: 0 })), "refused");
   assert.equal(classifyWakeSendError(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })), "refused");
@@ -163,6 +174,15 @@ test("classifyWakeSendError separates refused-before-acceptance from timed-out/u
   assert.equal(classifyWakeSendError(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })), "ambiguous");
   assert.equal(classifyWakeSendError(Object.assign(new Error("internal error"), { status: 500 })), "ambiguous");
   assert.equal(classifyWakeSendError(new Error("post-accept crash")), "ambiguous");
+});
+
+test("classifyWakeSendError distinguishes runner transport failures from HTTP 504 responses", () => {
+  assert.equal(classifyWakeSendError(runnerTransportError("ECONNREFUSED")), "refused");
+  assert.equal(classifyWakeSendError(runnerTransportError("EHOSTUNREACH")), "refused");
+  assert.equal(classifyWakeSendError(runnerTransportError("ECONNREFUSED", true)), "ambiguous");
+  assert.equal(classifyWakeSendError(runnerTransportError("ECONNRESET")), "ambiguous");
+  assert.equal(classifyWakeSendError(runnerTransportError("UND_ERR_SOCKET")), "ambiguous");
+  assert.equal(classifyWakeSendError(new RunnerHttpError(504, "connect ECONNREFUSED")), "ambiguous");
 });
 
 test(
@@ -557,7 +577,7 @@ test(
         if (mode === "refused" && n === 1) {
           const rec = listWatches({ all: true }, { home: sb.home }).find((x) => x.id === activeWatchId);
           attemptedBeforeFirstSend = Boolean(rec?.pings?.[0]?.attemptedAt);
-          throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+          throw runnerTransportError("ECONNREFUSED");
         }
         if (mode === "timeout-missing" && text.includes(`Watch ${activeWatchId} complete`)) {
           throw Object.assign(new Error("runner not responding (no answer in 15s)"), { status: 504, timedOut: true });
@@ -583,6 +603,9 @@ test(
       const refusedRec = listWatches({ all: true }, { home: sb.home }).find((x) => x.id === watchRefused);
       assert.ok(refusedRec?.pings?.[0]?.attemptedAt);
       assert.ok(refusedRec?.pings?.[0]?.deliveredAt, "refused watch ping delivered on retry");
+      const refusedAttempts = h.attempts.filter((a) => a.text.includes(`Watch ${watchRefused} complete`));
+      assert.equal(refusedAttempts.length, 2, "refused watch ping retried once");
+      assert.equal(refusedAttempts[0].opts.clientMsgId, refusedAttempts[1].opts.clientMsgId);
       assert.equal(h.sent.filter((s) => s.text.includes(`Watch ${watchRefused} complete`)).length, 1);
 
       // 2) Timed out and absent from timeline -> watch ping NOT resent, lead gets plain missed-ping notice.

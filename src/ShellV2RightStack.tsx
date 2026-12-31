@@ -2,6 +2,7 @@ import { type MouseEvent, type ReactNode, createContext, useCallback, useContext
 import { createPortal } from "react-dom";
 import { needsYouReason, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import type { ChatDecisionState } from "./DecisionCard";
+import { UndeliveredOwnerMessages } from "./UndeliveredOwnerMessages";
 import { AgentDrawer } from "./AgentDrawer";
 import { bustUrl } from "./boringBusts";
 import {
@@ -22,10 +23,13 @@ import { SHELL_NAV_SELECTOR, useChatHostSpot } from "./ShellV2ChatDock";
 import { startOneChatSwap } from "./oneChatSwap";
 import { handoffMountKey } from "./oneChatHandoff";
 import { etClock, etDateTime } from "./etTime";
-import { isWorkingAgent, quickBugsPinForSquad } from "./pins";
+import { hubPinForSquad, isWorkingAgent, quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
-import { RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError } from "./shellV2RightStackLogic";
+import {
+  isDecisionAnswerPending, markDecisionAnswerPending, RIGHT_STACK_DECISION_LIMIT, rightStackAnswerError,
+  subscribeDecisionAnswerPending,
+} from "./shellV2RightStackLogic";
 import { overlordStarting, rightChatFor } from "./skyZonesLogic";
 import { chooseFallbackChat, useFallbackChatChoice } from "./overlordFallbackChoice";
 import { getPaseoState } from "./paseo";
@@ -38,12 +42,12 @@ import { liveRunning } from "./workingSignalLogic";
 import { getOneChatArmed, oneChatFoldOn, setOneChatChip, useOneChatArmed, type OneChatChip } from "./oneChatPrefill";
 import { useOneChatReceipts } from "./oneChatReceipts";
 import { ONE_CHAT_SHOW_EVENT } from "./openOneChat";
+import { OneChatAsks } from "./OneChatAsks";
 import { focusOneChat } from "./prefillOverlordChat";
 import { MockChatContext, readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
 import "./shellV2RightStack.css";
 import "./shellV2Chat.css";
 
-const pendingAnswers = new Set<string>();
 /** One Chat's own composer. A minimized chat still shows it (only the transcript folds), so it can still take a reply. */
 const ONE_CHAT_COMPOSER = "#shell-v2-overlord-chat .composer textarea";
 const composerOnScreen = (selector: string) => !!document.querySelector<HTMLElement>(selector)?.offsetParent;
@@ -115,6 +119,12 @@ type OwnerResults = { onSweep: (result: SweepResult) => void; onCatchUp: (result
 function DecisionRow({ item, defaultOpen, reveal, chatReady, onDecide, results }: { item: DecisionItem; defaultOpen: boolean; reveal?: RailReveal; chatReady: boolean; onDecide?: () => void; results: OwnerResults }) {
   const { folded, setFolded, row } = useRailRow(item.id, defaultOpen, reveal);
   const [sending, setSending] = useState(false);
+  const pendingElsewhere = useSyncExternalStore(
+    subscribeDecisionAnswerPending,
+    () => isDecisionAnswerPending(item.id),
+    () => false,
+  );
+  const busy = sending || pendingElsewhere;
   const [error, setError] = useState("");
   const [proposalId, setProposalId] = useState<string | null>(null);
   const [reply, setReply] = useState("");
@@ -152,7 +162,7 @@ function DecisionRow({ item, defaultOpen, reveal, chatReady, onDecide, results }
       setProposalId(proposal);
       return false;
     }
-    if (pendingAnswers.has(item.id)) return false;
+    if (isDecisionAnswerPending(item.id)) return false;
     const active = document.activeElement;
     restoreFocus.current = active instanceof HTMLElement && row.current?.contains(active) ? active : null;
     try {
@@ -167,21 +177,21 @@ function DecisionRow({ item, defaultOpen, reveal, chatReady, onDecide, results }
 
   /** The one route for every answer to this decision: an option, this row's box and the One Chat chip. */
   async function post(choice: StagedChoice) {
-    pendingAnswers.add(item.id);
+    markDecisionAnswerPending(item.id, true);
     setSending(true);
     setError("");
     try {
       const response = await dispatchAnswerBatch(buildAnswerBatch([item], { [item.id]: choice }));
       return { failure: rightStackAnswerError(item.id, response), result: response.results.find(entry => entry.id === item.id) };
     } finally {
-      pendingAnswers.delete(item.id);
+      markDecisionAnswerPending(item.id, false);
       setSending(false);
     }
   }
 
   // One Chat's send. A throw is One Chat's to show: it puts the text and the chip back.
   sendReply.current = async typed => {
-    if (pendingAnswers.has(item.id)) throw new Error("An answer is already on its way.");
+    if (isDecisionAnswerPending(item.id)) throw new Error("An answer is already on its way.");
     const { failure, result } = await post({ choice: "reply", text: typed.trim() });
     if (failure) throw new Error(failure);
     // Someone answered first: the row closes like after an own answer, but One Chat must not claim this text was sent.
@@ -217,20 +227,20 @@ function DecisionRow({ item, defaultOpen, reveal, chatReady, onDecide, results }
   }, [sending, error]);
 
   return (
-    <li ref={row} className="shell-v2-right-decision" aria-busy={sending} data-folded={folded || undefined} data-need-id={item.id}>
+    <li ref={row} className="shell-v2-right-decision" aria-busy={busy} data-folded={folded || undefined} data-need-id={item.id}>
       <p className="shell-v2-right-need-kind">Decision · {item.lane || item.squadName || item.squad}</p>
       <h3><button type="button" className="shell-v2-right-fold" aria-expanded={!folded} title={item.ask} onClick={() => setFolded(value => !value)}>
         <span className="shell-v2-right-chevron" aria-hidden="true" /><span className="shell-v2-right-fold-text">{item.ask}</span></button></h3>
       <p className="shell-v2-right-reason" title={item.decides || undefined}>{item.decides || item.lane || item.squadName || item.squad}</p>
       <div className="shell-v2-right-actions" role="group" aria-label={item.ask}>
-        {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={sending} title={lean}
+        {lean && <button type="button" className="boring-decision-choice is-lean suggested" disabled={busy} title={lean}
           onClick={() => void choose(leanStage(item), lean)}>{lean}</button>}
         {alts.map(({ alt, index }) => (
           <button key={index} type="button" className={index === leanAlt ? "boring-decision-choice is-lean suggested" : "boring-decision-choice"}
-            disabled={sending} title={alt} onClick={() => void choose({ choice: `alt:${index}` }, alt)}>{alt}</button>
+            disabled={busy} title={alt} onClick={() => void choose({ choice: `alt:${index}` }, alt)}>{alt}</button>
         ))}
         {explicitLean && classifyDecisionRow(item) === "yesno" && (
-          <button type="button" className="boring-decision-choice is-not" disabled={sending}
+          <button type="button" className="boring-decision-choice is-not" disabled={busy}
             onClick={() => void choose({ choice: "not" }, "")}>{notChoiceLabel({ lean, alts: alts.map(o => o.alt) })}</button>
         )}
         {!lean && alts.length === 0 && !freeText && !ownerAction && <a href="?view=decisions" onClick={decideClick(onDecide)}>Open Decision Desk</a>}
@@ -239,17 +249,17 @@ function DecisionRow({ item, defaultOpen, reveal, chatReady, onDecide, results }
         onSweep={result => { results.onSweep(result); void refreshDecisions(); }} onCatchUp={result => { results.onCatchUp(result); void refreshDecisions(); }}
         onWaiver={() => void refreshDecisions()} />}
       {replyable && !folded && inChat && <div className="shell-v2-right-reply-chat">
-        <button type="button" className="btn ok" data-testid="decision-answer-in-one-chat" aria-pressed={answering} disabled={sending} onClick={answerInOneChat}>{answering ? "Answering in One Chat" : "Answer in One Chat"}</button>
+        <button type="button" className="btn ok" data-testid="decision-answer-in-one-chat" aria-pressed={answering} disabled={busy} onClick={answerInOneChat}>{answering ? "Answering in One Chat" : "Answer in One Chat"}</button>
         {answering && <span role="status" data-testid="decision-armed-hint">Type it in One Chat, then send. Esc in that box cancels.</span>}
       </div>}
       {replyable && !folded && !inChat && <form className="shell-v2-right-reply" onSubmit={event => {
         event.preventDefault();
         const text = reply.trim();
-        if (text && !sending) void choose({ choice: "reply", text }, "").then(ok => { if (ok) setReply(""); });
+        if (text && !busy) void choose({ choice: "reply", text }, "").then(ok => { if (ok) setReply(""); });
       }}>
-        <textarea ref={textarea} aria-label={`Answer: ${item.ask}`} rows={2} value={reply} disabled={sending} placeholder="Type your answer"
+        <textarea ref={textarea} aria-label={`Answer: ${item.ask}`} rows={2} value={reply} disabled={busy} placeholder="Type your answer"
           onChange={event => { setOwn(true); setReply(event.target.value); }} />
-        <button type="submit" disabled={sending || !reply.trim()}>Send</button>
+        <button type="submit" disabled={busy || !reply.trim()}>Send</button>
       </form>}
       {!folded && proposalId && <ChatProposalApplyCard key={proposalId} teamId={item.squad} proposalId={proposalId}
         onDismiss={() => setProposalId(null)} />}
@@ -517,7 +527,10 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const chatReady = useComposer(ONE_CHAT_COMPOSER);
   const compact = !showPanels && !centreComposer;
   useLayoutEffect(() => { if (host) { if (compact) host.dataset.compact = "true"; else delete host.dataset.compact; } }, [host, compact]);
-  useLayoutEffect(() => { if (host) host.dataset.narrowView = expanded ? "chat" : "page"; }, [host, expanded]);
+  // Keep the composer visible until the breakpoint listener can read its focus.
+  useLayoutEffect(() => {
+    if (host) host.dataset.narrowView = wide ? "wide" : expanded ? "chat" : "page";
+  }, [host, wide, expanded]);
   useEffect(() => {
     if (!host) return;
     const show = () => setExpanded(true);
@@ -578,6 +591,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const chatOffers = chatDecisions?.agentId === overlord?.id ? chatDecisions?.offers ?? [] : [];
   // Chat offers belong to the resolved chat project (the hub on Home), so mirror-suppress against it, not the null route.
   const chatProjectId = chatView?.team.id ?? projectId;
+  const chatLaneId = overlord
+    ? chatView?.members.find(member => member.agent.id === overlord.id)?.laneId
+    : hubPinForSquad(view)?.lane.id;
   // One selector (cockpitNeeds) builds every card; this header count and the project's rail badge read the same list.
   // In a hub fallback the shown chat is not this project's: its offers stay in that chat and mirror nothing.
   const attentionRows = canDecide && view ? needsYouRows([view], Date.now()) : [];
@@ -654,9 +670,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   rowIds.current = new Set([...openChatOffers.map(o => o.id), ...shownDecisions.map(d => d.id), ...otherCards.map(card => card.id)]);
 
   useLayoutEffect(() => {
-    const parent = stack.current?.parentElement;
-    const cockpit = parent?.classList.contains("shell-v2-cockpit-grid") || parent?.dataset.railWide === "1091";
-    const media = window.matchMedia(cockpit ? "(min-width: 1091px)" : "(min-width: 1091px)");
+    const media = window.matchMedia("(min-width: 1091px)");
     const update = () => {
       setWide(media.matches);
       // The window got narrow while the owner was typing in the chat: keep the chat in front.
@@ -776,6 +790,8 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               </button>}
             </header>
           )}
+          {canDecide && chatProjectId && chatLaneId && <UndeliveredOwnerMessages key={`${chatProjectId}/${chatLaneId}`} team={chatProjectId} lane={chatLaneId} targetId={overlord?.id} />}
+          <OneChatAsks projectId={projectId} chatReady={chatReady} reveal={reveal} onDecide={onDecide} />
           {overlord
             ? <>
               <p className="shell-v2-right-chat-to" data-testid="shell-v2-right-chat-to" data-target-id={overlord.id} data-explicit={noteFallback || undefined}>To: <strong>{target.label}</strong>{target.kind === "hub-overlord" ? (hubFallback ? " (this project has none)" : "") : target.note && ` — ${target.note}`}</p>
@@ -784,6 +800,7 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
               <div className="shell-v2-right-chat" data-minimized={chatClosed || undefined}>
                 <MockChatContext.Provider value={mockChat}><AgentDrawer key={handoffMountKey(overlord)} agent={overlord} onClose={() => setChatClosed(true)}
                   chatOnly pinDecisions compactOverlordChat decisionsInRail={skinOn || !hubFallback} compactTarget={isOverlord ? undefined : target.label}
+                  compactProjectId={chatProjectId ?? undefined}
                   onSuccessor={onSuccessor ? (profileName, draft) => {
                     // A picked provider switches in place; without one, the Classic dialog asks which.
                     const lead = chatView?.members.find(m => m.agent.id === overlord.id);

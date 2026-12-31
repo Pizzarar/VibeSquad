@@ -14,9 +14,9 @@ import { TEAMS_REGISTRY, browserSkipReason, closeServer, ensureDist, findBrowser
 // idea-2700 I5: paste / drop / pick images in the pitch composer. Set CONF_IMAGES_SCREENSHOTS=<dir> to keep screenshots.
 // The codex seat needs its probed CLI version (idea-2923 M4); tests never run the real binary.
 const caps = { disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" };
-// Real registry flags (no forged images): Sonnet has a proven image transport; Sol (codex) and Grok do not.
+// Sonnet can receive images; Sol and Neon cannot. Neon's web search adds a second reply badge.
 const seats = guestSeats(caps).filter(s => s.available);
-const lineup = ["claude-sonnet-5-5", "gpt-6.2-sol", "grok-sub/grok-4.7"].map(model => seats.find(s => s.model === model));
+const lineup = ["claude-sonnet-5-5", "gpt-6.2-sol", "gemini-4-neon"].map(model => seats.find(s => s.model === model));
 const shots = process.env.CONF_IMAGES_SCREENSHOTS;
 
 let staticHost, browser;
@@ -138,7 +138,7 @@ for (const phone of [false, true]) {
       assert.ok(await thumbs.first().locator("img").evaluate(img => img.complete && img.naturalWidth === 64));
       // Hint names the seats that get text + file names only (live tray flags), before Pitch.
       assert.equal(await screen.getByTestId("conf-images-hint").textContent(),
-        "Text and file names only (can't see images): GPT 6.2 Sol, Grok 4.7 · 2 of 3 models");
+        "Text and file names only (can't see images): GPT 6.2 Sol, Gemini 4 Neon · 2 of 3 models");
       assert.equal(await cue.textContent(), "3 of 4 images · Paste or drop images here");
 
       // 4th is fine even with no MIME type (extension fallback, any case); 5th is refused with a visible message.
@@ -221,9 +221,10 @@ for (const phone of [false, true]) {
       assert.ok(fx.received[0].images[1].bytes.equals(Buffer.from(jpeg)));
       assert.ok(fx.received[0].images[2].bytes.equals(Buffer.from(webp)));
       // Expanded reply says "Images not sent" and why, as visible text (not a tooltip).
-      const grokReply = screen.locator(`[data-testid="conf-reply"][data-model="${lineup[2].model}"]`);
-      await grokReply.locator(".conf-reply-head").click();
-      const reason = grokReply.getByTestId("conf-images-not-sent-reason");
+      const neonReply = screen.locator(`[data-testid="conf-reply"][data-model="${lineup[2].model}"]`);
+      const replyHead = neonReply.locator(".conf-reply-head");
+      await replyHead.click();
+      const reason = neonReply.getByTestId("conf-images-not-sent-reason");
       await reason.waitFor();
       assert.ok(await reason.isVisible());
       assert.equal(await reason.textContent(), "Images not sent · this model can't read images, so it got the text and the file names only.");
@@ -233,6 +234,51 @@ for (const phone of [false, true]) {
       if (shots) await page.screenshot({ path: join(shots, `round-${phone ? "phone" : "desktop"}.png`) });
       // No sideways overflow in the relay (thumbs, note, composer) at the narrowest and widest checked sizes.
       await page.setViewportSize(phone ? { width: 320, height: 700 } : { width: 1920, height: 1080 });
+      const singleBadgeHead = screen.locator(`[data-testid="conf-reply"][data-model="${lineup[1].model}"] .conf-reply-head`);
+      const wrap = head => head.evaluate(el => getComputedStyle(el).flexWrap);
+      assert.equal(await wrap(replyHead), phone ? "wrap" : "nowrap");
+      assert.equal(await wrap(singleBadgeHead), "nowrap");
+      const checkBadgeBounds = async () => {
+        for (const selector of [".conf-search-badge", ".conf-img-badge"]) {
+          const badge = replyHead.locator(selector);
+          await badge.waitFor();
+          const overhang = await badge.evaluate(el => {
+            const badge = el.getBoundingClientRect();
+            const relay = el.closest(".conf-panel.conf-relay").getBoundingClientRect();
+            return Math.max(0, relay.left - badge.left, badge.right - relay.right);
+          });
+          assert.equal(overhang, 0, `${selector} overflows the relay`);
+        }
+      };
+      await checkBadgeBounds();
+      if (phone) {
+        // Emulate an engine that rejects :has() in both selectors and feature queries.
+        const replaced = await page.evaluate(() => {
+          for (const sheet of document.styleSheets) {
+            const index = [...sheet.cssRules].findIndex(rule =>
+              rule instanceof CSSMediaRule && rule.cssText.includes(".conf-reply-head:has("));
+            if (index === -1) continue;
+            const legacy = sheet.cssRules[index].cssText.replaceAll(":has(", ":unsupported-pseudo(");
+            sheet.deleteRule(index);
+            sheet.insertRule(legacy, index);
+            return true;
+          }
+          return false;
+        });
+        assert.ok(replaced, "conference narrow header rules found in the built CSS");
+        assert.equal(await wrap(replyHead), "wrap");
+        await checkBadgeBounds();
+        const singleBadgeLayout = await singleBadgeHead.evaluate(head => {
+          const excerpt = head.querySelector(".conf-seat-excerpt");
+          const badge = head.querySelector(".conf-img-badge");
+          excerpt.textContent = "A long reply preview. ".repeat(30);
+          return {
+            sameLine: excerpt.getBoundingClientRect().top < badge.getBoundingClientRect().bottom,
+            truncated: excerpt.clientWidth > 0 && excerpt.scrollWidth > excerpt.clientWidth,
+          };
+        });
+        assert.deepEqual(singleBadgeLayout, { sameLine: true, truncated: true });
+      }
       const overflow = await page.evaluate(() => [".conf-relay", '[data-testid="conf-pitch-form"]', ".conf-img-note"]
         .map(sel => document.querySelector(sel)).filter(Boolean).filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className));
       assert.deepEqual(overflow, []);

@@ -1,5 +1,6 @@
 import { wakeFields } from "../wake-origin.mjs";
 import { wakeRecord } from "../../runner/wake-record.mjs";
+import { OWNER_RESEND_CONFLICT } from "../input-provenance.mjs";
 // HTTP client + process lifecycle for the VS agent runner (runner/server.mjs).
 // Discovery: <home>/runner.json (port, pid) and <home>/token (bearer, mode 0600).
 import { spawn } from "node:child_process";
@@ -248,7 +249,11 @@ export class RunnerClient {
       done = true;
       clearTimeout(timer);
     }
-    if (!res.ok) throw new RunnerHttpError(res.status, data.error || `runner ${res.status}`);
+    if (!res.ok) {
+      const error = new RunnerHttpError(res.status, data.error || `runner ${res.status}`);
+      if (res.status === 409 && data.code === OWNER_RESEND_CONFLICT) error.code = data.code;
+      throw error;
+    }
     return data;
   }
 

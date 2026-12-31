@@ -155,15 +155,16 @@ test("idea-1842: removeWorkerTempDir refuses non-vs-w- dirs, symlinks, root itse
   }
 });
 
-test("dir-guard allows subdirs inside a worker's own vs-w-* TMPDIR while still refusing bare /tmp/other", () => {
+test("dir-guard allows subdirs inside a worker's own vs-w-* TMPDIR while refusing loose siblings", () => {
   const base = mkdtempSync(path.join(tmpdir(), "vs-dg-base-"));
   const fakeHome = path.join(base, "home");
   mkdirSync(fakeHome, { recursive: true });
+  mkdirSync(path.join(base, ".git"));
   try {
     const workerTmp = createWorkerTempDir("rn-dg", { TMPDIR: base });
     const env = { ...process.env, HOME: fakeHome, TMPDIR: workerTmp };
     assert.equal(isManagedDir(path.join(workerTmp, "shots"), { env }), true);
-    assert.equal(isManagedDir(path.join("/tmp", "not-vs-dir-guard-probe"), { env }), false);
+    assert.equal(isManagedDir(path.join(base, "not-vs-dir-guard-probe"), { env }), false);
     removeWorkerTempDir(workerTmp);
   } finally {
     rmSync(base, { recursive: true, force: true });

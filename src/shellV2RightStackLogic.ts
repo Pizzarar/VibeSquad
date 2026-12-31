@@ -31,3 +31,26 @@ export function rightStackAnswerError(id: string, response: { results: AnswerRes
   if (result?.status === "delivered" || result?.already) return null;
   return result?.error ?? response.error ?? "Could not send the decision.";
 }
+
+const pendingDecisionAnswers = new Set<string>();
+const pendingDecisionListeners = new Set<() => void>();
+const notifyPendingDecisionAnswers = () => {
+  for (const listener of pendingDecisionListeners) listener();
+};
+
+export function isDecisionAnswerPending(id: string): boolean {
+  return pendingDecisionAnswers.has(id);
+}
+
+export function markDecisionAnswerPending(id: string, active: boolean): void {
+  const changed = active ? !pendingDecisionAnswers.has(id) : pendingDecisionAnswers.has(id);
+  if (!changed) return;
+  if (active) pendingDecisionAnswers.add(id);
+  else pendingDecisionAnswers.delete(id);
+  notifyPendingDecisionAnswers();
+}
+
+export function subscribeDecisionAnswerPending(listener: () => void): () => void {
+  pendingDecisionListeners.add(listener);
+  return () => { pendingDecisionListeners.delete(listener); };
+}

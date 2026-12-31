@@ -2916,6 +2916,52 @@ test("Live promise status: workers appear and clear on refresh, evidence/lastCha
   });
 });
 
+test("Long Donut labels stay inside the ring stage and clear of the details pane", { skip, timeout: 120_000 }, async (t) => {
+  const { promises: [source] } = makeDemoPromisesPayload();
+  const titles = ["Updates are easy to ship and get", "Keeps going without interruption", "Phones and PCs stay paired"];
+  const parts = source.parts.slice(0, titles.length).map((part, index) => ({ ...part, title: titles[index] }));
+  const payload = { promises: [{ ...source, parts }] };
+
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDistWithWebp }, async ({ baseUrl, openPage }) => {
+    for (const width of [1920, 1100, 640]) {
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width, height: width === 1920 ? 1080 : 768 } },
+        initScript: makeInitScript(`localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "donut");`),
+        routeHandlers: makeRoutes((r) => r.fulfill({ json: payload })),
+        url: `${baseUrl}/?team=vibesquad&focus=1&agent=station%3Atimeline`,
+      });
+
+      const labels = page.locator(".pv-donut-label");
+      await labels.first().waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      const layout = await labels.evaluateAll((buttons) => {
+        const stage = document.querySelector(".pv-donut-stage").getBoundingClientRect();
+        const detail = document.querySelector(".pv-donut-detail-col").getBoundingClientRect();
+        return {
+          split: detail.left >= stage.right,
+          labels: buttons.map((button) => {
+            const rect = button.getBoundingClientRect();
+            return {
+              text: button.textContent.trim(),
+              inside: rect.left >= stage.left && rect.right <= stage.right && rect.top >= stage.top && rect.bottom <= stage.bottom,
+              clear: rect.right <= detail.left || rect.left >= detail.right || rect.bottom <= detail.top || rect.top >= detail.bottom,
+              textFits: button.scrollWidth <= button.clientWidth && button.scrollHeight <= button.clientHeight,
+            };
+          }),
+        };
+      });
+      assert.equal(layout.split, width !== 640, `${width}px layout`);
+      assert.deepEqual(layout.labels, titles.map((text) => ({ text, inside: true, clear: true, textFits: true })), `${width}px label bounds`);
+      for (const part of [parts[2], parts[0]]) {
+        const button = page.getByTestId(`pv-donut-label-${part.id}`);
+        await button.click();
+        assert.equal(await button.getAttribute("aria-pressed"), "true");
+      }
+      await context.close();
+    }
+  });
+});
+
 test("Donut preview at 2000x1070 with chat open fills right column without cropping, and opens/closes lightbox by click and keyboard in Donut and Map", { skip, timeout: 120_000 }, async (t) => {
   const realPayload = loadRealUiPromisePayload();
 

@@ -652,7 +652,11 @@ function hasCompleteStatementMatch(packetNorm, qNorm) {
 function groundTodayFromQuote(rawToday, rawQuote, packetNorm) {
   const today = plainText(rawToday, MAX_FIELD_LEN);
   if (!today || /^not\s+stated\.?$/i.test(today)) return { today: "Not stated" };
-  const quote = plainText(rawQuote, MAX_FIELD_LEN);
+  // Keep cut markers in the corpus so truncation cannot look like a statement boundary.
+  // Check the whole quote before clipping the display field.
+  const cleanQuote = plainText(rawQuote, Infinity);
+  if (/(?:…|\.{3})\(cut\)/i.test(cleanQuote)) return { today: "Not stated" };
+  const quote = clipSurrogateSafe(cleanQuote, MAX_FIELD_LEN).trim();
   const qNorm = normQuote(quote);
   if (!qNorm || !packetNorm) return { today: "Not stated" };
   const wordCount = qNorm.split(/\s+/).filter(Boolean).length;
@@ -1498,8 +1502,31 @@ function minUsablePieceShare(piece) {
   return Math.min(piece.text.length, headingNeed + 1 + bodyNeed);
 }
 
+function findOpenFence(text) {
+  const lines = text.split("\n");
+  let fence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence) {
+      if (isFenceClose(line, fence)) fence = null;
+    } else {
+      const m = FENCE_OPEN_RE.exec(line);
+      if (m && !(m[1][0] === "`" && m[2].includes("`"))) fence = { char: m[1][0], len: m[1].length, idx: i };
+    }
+  }
+  return fence;
+}
+
+function closeBaselineFence(text) {
+  const fence = findOpenFence(text);
+  return fence ? `${text}\n${fence.char.repeat(fence.len)}` : text;
+}
+
 function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
-  if (piece.text.length <= share) return piece.text;
+  if (piece.text.length <= share) {
+    const closed = closeBaselineFence(piece.text);
+    if (closed.length <= share) return closed;
+  }
   const headingNeed = piece.hasChildren
     ? piece.heading.length
     : Math.min(piece.heading.length, MIN_CLIPPED_HEADING_BUDGET);
@@ -1508,48 +1535,46 @@ function formatBaselinePiece(piece, share, clipFn = clipForPrompt) {
     : Math.min(piece.heading.length, Math.max(headingNeed, Math.floor(share * HEADING_SHARE_RATIO)));
   const bodyFits = piece.body.length <= share - headingCap - 1;
   const hLimit = bodyFits ? Math.min(piece.heading.length, share - piece.body.length - 1) : headingCap;
+  const isSafeSetextTitleLine = (line) => Boolean(
+    line
+    && line.trim()
+    && !parseAtxHeading(line)
+    && !isFenceBoundary(line)
+    && !NON_PARAGRAPH_BOUNDARY_RE.test(line)
+    && !INDENTED_CODE_LINE_RE.test(line),
+  );
   const clipHeading = (heading, limit) => {
     if (heading.length <= limit) return heading;
     const hLines = heading.split("\n");
     const setext = hLines.length >= 2 ? SETEXT_UNDERLINE_RE.exec(hLines.at(-1)) : null;
     if (!setext) return clipFn(heading, limit, true);
-    const title = hLines.slice(0, -1).join("\n").trimEnd();
+    // A truncated continuation (e.g. "- …(cut)") or block-like prefix (e.g. "### …(cut)"
+    // or a backtick fence stripped of its closing backtick) can start a new Markdown block.
+    const title = hLines.slice(0, -1)
+      .map((line, i) => i === 0 ? line.trimEnd() : line.trim())
+      .join(" ");
     const mark = setext[1][0];
     const clipped = clipFn(title, limit - 4, true);
-    if (clipped) return `${clipped}\n${mark.repeat(3)}`;
+    if (isSafeSetextTitleLine(clipped)) return `${clipped}\n${mark.repeat(3)}`;
     const atxPrefix = mark === "=" ? "# " : "## ";
-    const atxTitle = clipFn(title.replace(/\s*\n\s*/g, " "), limit - atxPrefix.length, true);
+    const atxTitle = clipFn(title, limit - atxPrefix.length, false);
     return atxTitle ? `${atxPrefix}${atxTitle}` : "";
   };
   const hPart = clipHeading(piece.heading, hLimit);
-  if (bodyFits) return hPart ? `${hPart}\n${piece.body}` : piece.body;
+  if (bodyFits) {
+    const closed = closeBaselineFence(hPart ? `${hPart}\n${piece.body}` : piece.body);
+    if (closed.length <= share) return closed;
+  }
   const bodyBudget = share - (hPart ? hPart.length + 1 : 0);
   const clipBody = (limit) => {
     const s = clipFn(piece.body, limit, true);
     return !s || !s.replace(/ …\(cut\)$/, "").trim() ? clipFn(piece.body, limit, false) : s;
   };
-  const findOpenFence = (text) => {
-    const lines = text.split("\n");
-    let fence = null;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (fence) {
-        if (isFenceClose(line, fence)) fence = null;
-      } else {
-        const m = FENCE_OPEN_RE.exec(line);
-        if (m && !(m[1][0] === "`" && m[2].includes("`"))) fence = { char: m[1][0], len: m[1].length, idx: i };
-      }
-    }
-    return fence;
-  };
   let bPart = clipBody(bodyBudget);
   const openFence = bPart ? findOpenFence(bPart) : null;
   if (openFence) {
     const reclipped = clipBody(bodyBudget - (openFence.len + 1));
-    const stillOpen = reclipped ? findOpenFence(reclipped) : null;
-    const closed = reclipped && stillOpen
-      ? `${reclipped}\n${stillOpen.char.repeat(stillOpen.len)}`
-      : reclipped;
+    const closed = closeBaselineFence(reclipped);
     if (closed && closed.length <= bodyBudget) {
       bPart = closed;
     } else {

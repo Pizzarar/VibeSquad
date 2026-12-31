@@ -1317,11 +1317,21 @@ test("w35 maskCommandSecrets parity: nothing oldMaskCommandSecrets hid becomes v
 });
 
 test("w36 L5: repeated placeholder query params hit queryCache and avoid rescan slowdown", () => {
-  const inp = `${"?pw=<".repeat(4000)}>`;
-  redactSecrets(`${"?pw=<".repeat(200)}>`);
-  const t0 = performance.now();
-  const out = redactSecrets(inp);
-  const ms = performance.now() - t0;
+  const inp = `${"?pw=<".repeat(256)}>`;
+  const charCodeAt = String.prototype.charCodeAt;
+  let reads = 0;
+  let out;
+  String.prototype.charCodeAt = function (index) {
+    if (this === inp) reads++;
+    return charCodeAt.call(this, index);
+  };
+  try {
+    out = redactSecrets(inp);
+  } finally {
+    String.prototype.charCodeAt = charCodeAt;
+  }
   assert.equal(out, inp, "angle-bracket placeholders must remain verbatim");
-  assert.ok(ms < 250, `repeated ?pw=< took ${ms.toFixed(1)} ms (expected < 250 ms with queryCache)`);
+  // Allow multiple linear passes over the input. Rescanning every overlapping query value is quadratic.
+  const maxReads = 16 * inp.length;
+  assert.ok(reads <= maxReads, `repeated ?pw=< read ${reads} character codes (expected at most ${maxReads})`);
 });

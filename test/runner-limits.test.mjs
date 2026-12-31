@@ -6,10 +6,12 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import os from 'node:os';
 import path from 'node:path';
-import { parseClaudeRateLimit, parseAgyUsage, LimitStore, createAgyUsagePoller, runAgyUsage, runAgyUsageIsolated, makeAgyIsolatedHome, winCurrentUserSid, isWinUserSid, parseWhoamiUserSid, winOwnerOnlySddlOk, winPrivateParent } from '../runner/limits.mjs';
+import { parseClaudeRateLimit, parseAgyUsage, parseOpencodeGoUsage, LimitStore, createAgyUsagePoller, runAgyUsage, runAgyUsageIsolated, makeAgyIsolatedHome, winCurrentUserSid, isWinUserSid, parseWhoamiUserSid, winOwnerOnlySddlOk, winPrivateParent } from '../runner/limits.mjs';
 import { execFileSync } from 'node:child_process';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { Runner } from '../runner/runner.mjs';
+import { liveQuotaUsage } from '../server/limits-read.mjs';
+import { isProviderOverQuota } from '../server/provider-failover.mjs';
 import { until } from './helpers/load-budget.mjs';
 import './helpers/keep-alive.mjs';
 
@@ -272,31 +274,66 @@ test('usa-45: readLimits survives a bogus numeric sidecar value and never report
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(sc, 'utf8'))), ['claude|weekly'], 'array sidecar replaced by an object');
 });
 
-test('idea-1330: parseClaudeRateLimit, parseAgyUsage, and LimitStore.record normalize epoch-0/missing/invalid resetsAt to null', () => {
-  for (const bad of [0, -10, null, undefined, '', Number.NaN, Infinity]) {
-    const [w] = parseClaudeRateLimit({ rate_limit_info: { unifiedWindows: { five_hour: { utilization: 0.4, resetsAt: bad } } } });
-    assert.equal(w.resetsAt, null, `claude unified resetsAt=${JSON.stringify(bad)}`);
-    const [w2] = parseClaudeRateLimit({ rate_limit_info: { rateLimitType: 'seven_day', utilization: 0.2, resetsAt: bad } });
-    assert.equal(w2.resetsAt, null, `claude top-level resetsAt=${JSON.stringify(bad)}`);
+for (const [description, sample, expected] of [
+  ['omitted reset clears the cap', '99%', false],
+  ['blank reset clears the cap', '99%\t ', false],
+  ['dash reset clears the cap', '99%\t-', false],
+  ['N/A reset clears the cap', '99%\tN/A', false],
+  ['malformed agy reset preserves the cap', '99%\tnot-a-date', true],
+  ['malformed stored reset preserves the cap', { resetsAt: 'not-a-date' }, true],
+  ['corrupted stored percentage preserves the cap', { usedPct: false }, true],
+  ['late-arriving older reading preserves the cap', { at: '2026-12-01T11:58:00Z' }, true],
+]) {
+  test(`idea-4041: ${description}`, () => {
+    const home = tmp();
+    const file = path.join(home, 'runner', 'limits.jsonl');
+    const store = new LimitStore(file);
+    const now = Date.parse('2026-12-01T12:00:00Z');
+    const future = '2026-12-04T12:00:00Z';
+    const parse = (usage) => parseAgyUsage(`Gemini Models\tWeekly Limit Remaining\t${usage}`);
+    const capped = () => isProviderOverQuota('antigravity-cli', liveQuotaUsage({ home, now }), 95, { now, ignoreDiskCaps: true }).overQuota;
+    store.record(parse(`1%\t${future}`)[0], now - 60_000);
+    assert.equal(capped(), true);
+    if (typeof sample === 'string') {
+      for (const row of parse(sample)) store.record(row, now);
+    } else {
+      writeFileSync(file, JSON.stringify({
+        at: new Date(now).toISOString(), provider: 'antigravity-cli', window: 'weekly',
+        usedPct: 1, resetsAt: null, source: 'provider', ...sample,
+      }) + '\n', { flag: 'a' });
+    }
+    assert.equal(capped(), expected);
+    if (expected) assert.equal(liveQuotaUsage({ home, now: Date.parse(future) }).length, 0);
+  });
+}
+
+test('idea-1330 / idea-4041: missing resets stay null and invalid resets are discarded', () => {
+  const claude = (resetsAt) => parseClaudeRateLimit({ rate_limit_info: { rateLimitType: 'seven_day', utilization: 0.01, resetsAt } });
+  const go = (resetsAt) => parseOpencodeGoUsage({ usage: { weekly: { percent: 1, resetsAt } } });
+  for (const missing of [null, undefined, '', ' ']) {
+    assert.equal(claude(missing)[0].resetsAt, null);
+    assert.equal(go(missing)[0].resetsAt, null);
   }
-  const agy = parseAgyUsage('Gemini Models\tFive Hour Limit Remaining\t80%\t1970-01-01T00:00:00Z\nClaude and GPT models\tWeekly Limit Remaining\t50%\t1970-01-01T00:00:00.000Z\n');
-  assert.equal(agy.length, 2);
-  assert.equal(agy[0].resetsAt, null);
-  assert.equal(agy[1].resetsAt, null);
+  for (const invalid of [0, -10, NaN, Infinity, 'not-a-date']) {
+    assert.deepEqual(claude(invalid), []);
+    assert.equal(go(invalid), null);
+  }
+  assert.deepEqual(parseAgyUsage('Gemini Models\tFive Hour Limit Remaining\t80%\t1970-01-01T00:00:00Z'), []);
 
   const f = path.join(tmp(), 'limits.jsonl');
   const s = new LimitStore(f);
   const t0 = Date.parse('2026-12-01T10:00:00.000Z');
-  const first = s.record({ provider: 'claude', window: '5h', usedPct: 25, resetsAt: '1970-01-01T00:00:00.000Z' }, t0);
-  assert.equal(first.resetsAt, null);
-  assert.equal(s.record({ provider: 'claude', window: '5h', usedPct: 25, resetsAt: 0 }, t0 + 1000), null, 'epoch 0 dedupes with null');
-  assert.equal(s.record({ provider: 'claude', window: '5h', usedPct: 25, resetsAt: 'not-a-date' }, t0 + 2000), null, 'invalid date dedupes with null');
-  const got = lines(f);
-  assert.equal(got.length, 1);
-  assert.equal(got[0].resetsAt, null);
+  const capped = { provider: 'claude', window: '5h', usedPct: 99, resetsAt: '2026-12-01T12:00:00Z' };
+  s.record(capped, t0);
+  for (const invalid of [0, '1970-01-01T00:00:00Z', 'not-a-date']) {
+    assert.equal(s.record({ ...capped, usedPct: 1, resetsAt: invalid }, t0 + 1000), null);
+  }
+  assert.deepEqual(lines(f).map(r => r.usedPct), [99]);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(path.dirname(f), 'limits-checked.json'), 'utf8')),
+    { 'claude|5h': new Date(t0).toISOString() });
 });
 
-test('idea-1439 / idea-1330: readLimits drops expired windows (resetsAt <= now), keeps future/null, honors includeExpired, and normalizes legacy epoch-0', async () => {
+test('idea-1439 / idea-1330: readLimits keeps future/unset resets, honors includeExpired, and skips epoch-zero resets', async () => {
   const { readLimits } = await import('../server/limits-read.mjs');
   const home = tmp();
   const dir = path.join(home, 'runner');
@@ -312,7 +349,7 @@ test('idea-1439 / idea-1330: readLimits drops expired windows (resetsAt <= now),
     JSON.stringify({ at, provider: 'claude', window: 'weekly', usedPct: 42, resetsAt: new Date(now + 24 * 3600_000).toISOString(), source: 'provider' }),
     // Unknown resetsAt: null (kept)
     JSON.stringify({ at, provider: 'antigravity-cli', window: '5h', usedPct: 15, resetsAt: null, source: 'provider' }),
-    // Legacy epoch-0 resetsAt in limits.jsonl (normalized to null and kept)
+    // Invalid epoch-0 resetsAt in limits.jsonl
     JSON.stringify({ at, provider: 'antigravity-cli', window: 'weekly', usedPct: 30, resetsAt: '1970-01-01T00:00:00.000Z', source: 'provider' }),
   ].join('\n') + '\n');
 
@@ -321,16 +358,14 @@ test('idea-1439 / idea-1330: readLimits drops expired windows (resetsAt <= now),
     active.map((r) => [r.provider, r.window, r.resetsAt]),
     [
       ['antigravity-cli', '5h', null],
-      ['antigravity-cli', 'weekly', null],
       ['claude', 'weekly', new Date(now + 24 * 3600_000).toISOString()],
     ],
   );
 
   const all = readLimits(home, { now, includeExpired: true });
-  assert.equal(all.length, 5);
+  assert.equal(all.length, 4);
   assert.equal(all.find((r) => r.provider === 'claude' && r.window === '5h')?.usedPct, 100);
   assert.equal(all.find((r) => r.provider === 'codex' && r.window === '5h')?.usedPct, 80);
-  assert.equal(all.find((r) => r.provider === 'antigravity-cli' && r.window === 'weekly')?.resetsAt, null);
 });
 
 test('idea-701: makeAgyIsolatedHome copies only the sign-in files into a scratch HOME; none when signed out', () => {

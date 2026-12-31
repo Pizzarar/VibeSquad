@@ -1,5 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import fs, { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -459,7 +460,7 @@ test("round 13: schedulerStatus reviewVerdicts returns newest attested entry per
   assert.equal(all.reviewVerdicts?.["rv-a"]?.line, `PASS 0/0/0 ${tip1}`);
   assert.equal(all.reviewVerdicts?.["rv-other"]?.line, `PASS 0/0/0 ${tip1}`);
 
-  // Appending a newer verdict updates the incremental cache and result.
+  // Appending a newer verdict updates the cached result.
   const updatedSite = [
     ...siteEntries,
     { ts: "2026-12-27T10:30:00.000Z", agent: "dg-1", type: "done", text: secretMsg, verdict: { reviewer: "rv-a", line: `FAIL 1/0/0 ${tip1}` } },
@@ -522,7 +523,7 @@ test("round 14 M1 / round 17 M2: reviewVerdicts carries optional branch, profile
   });
 });
 
-test("round 13b / round 17 M1: incremental append reader, partial line, truncation, inode replacement, multibyte boundary, failed read, and verdictsRev gating", () => {
+test("round 13b / round 17 M1: log cache, append, partial line, truncation, inode replacement, multibyte boundary, failed read, and verdictsRev gating", () => {
   const opts = setup();
   const teamDir = join(opts.homeDir, "teams", "site");
   mkdirSync(teamDir, { recursive: true });
@@ -621,12 +622,11 @@ test("round 13b / round 17 M1: incremental append reader, partial line, truncati
   assert.equal(nonVerdict.reviewVerdicts, undefined);
   assert.equal(nonVerdict.reviewVerdictsRev, first.result.reviewVerdictsRev);
 
-  // Append a single verdict line: bytes read should be ~size of the append, rev changes, full map sent.
+  // Append a verdict line: rescan the changed file and send the new revision and map.
   const appended = lineOf({ ts: new Date(t3).toISOString(), type: "done", verdict: { reviewer: "rv-app", line: `FAIL 2/0/0 ${tip1}` } });
-  const appBytes = Buffer.byteLength(appended);
   appendFileSync(logFile, appended);
   const inc = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: first.result.reviewVerdictsRev }));
-  assert.equal(inc.bytes, appBytes, `expected incremental read of ${appBytes}B, got ${inc.bytes}B`);
+  assert.equal(inc.bytes, fs.statSync(logFile).size);
   assert.notEqual(inc.result.reviewVerdictsRev, first.result.reviewVerdictsRev);
   assert.deepEqual(inc.result.reviewVerdicts["rv-app"], { line: `FAIL 2/0/0 ${tip1}`, at: t3 });
   assert.deepEqual(inc.result.reviewVerdicts["rv-1"], { line: `PASS 0/0/0 ${tip1}`, at: t1 });
@@ -638,14 +638,14 @@ test("round 13b / round 17 M1: incremental append reader, partial line, truncati
   assert.notEqual(incTie.reviewVerdictsRev, inc.result.reviewVerdictsRev);
   assert.deepEqual(incTie.reviewVerdicts["rv-app"], { line: `PASS 0/0/0 ${tip1}`, at: t3 });
 
-  // Failed read during append omits both verdict fields (never returns cached snapshot) and preserves offset for retry.
+  // Failed reads omit both verdict fields. The next read retries the changed file.
   const failAppend = lineOf({ ts: new Date(t4).toISOString(), type: "done", verdict: { reviewer: "rv-after-fail", line: `PASS 0/0/0 ${tip2}` } });
   appendFileSync(logFile, failAppend);
   const failed = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" }), { failOnReadCall: 1 });
   assert.equal("reviewVerdicts" in failed.result, false);
   assert.equal("reviewVerdictsRev" in failed.result, false);
   const retried = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: "" }));
-  assert.equal(retried.bytes, Buffer.byteLength(failAppend), "retry reads from preserved offset");
+  assert.equal(retried.bytes, fs.statSync(logFile).size, "retry reads the changed file");
   assert.deepEqual(retried.result.reviewVerdicts["rv-after-fail"], { line: `PASS 0/0/0 ${tip2}`, at: t4 });
 
   // Partial line (no trailing newline) stays unread until its newline arrives.
@@ -684,6 +684,78 @@ test("round 13b / round 17 M1: incremental append reader, partial line, truncati
   const rotRes = spyReads(() => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev: beforeRot.reviewVerdictsRev }));
   assert.equal(rotRes.bytes, Buffer.byteLength(rotContent));
   assert.deepEqual(Object.keys(rotRes.result.reviewVerdicts), ["rv-rot"]);
+});
+
+test("idea-4006: schedulerStatus ignores a FIFO verdict log without blocking", { skip: process.platform === "win32" }, t => {
+  const opts = setup();
+  const teamDir = join(opts.homeDir, "teams", "site");
+  mkdirSync(teamDir, { recursive: true });
+  const log = join(teamDir, "log.jsonl");
+  const pipe = join(teamDir, "verdict-pipe");
+  try {
+    execFileSync("mkfifo", [pipe]);
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+    return t.skip("mkfifo is unavailable");
+  }
+  const schedulerUrl = new URL("../server/studio-scheduler.mjs", import.meta.url).href;
+  const code = `
+    import assert from "node:assert/strict";
+    import { renameSync, symlinkSync, writeFileSync } from "node:fs";
+    import { schedulerStatus } from ${JSON.stringify(schedulerUrl)};
+    const opts = ${JSON.stringify({ ...opts, project: "site", verdictsRev: "" })};
+    const log = ${JSON.stringify(log)};
+    const pipe = ${JSON.stringify(pipe)};
+    writeFileSync(log, JSON.stringify({ type: "done", verdict: { reviewer: "rv", line: "PASS 0/0/0 abcd1234" } }) + "\\n");
+    const warm = schedulerStatus(opts);
+    assert.deepEqual(Object.keys(warm.reviewVerdicts), ["rv"]);
+    symlinkSync(pipe, log + ".link");
+    renameSync(log + ".link", log);
+    assert.deepEqual(schedulerStatus({ ...opts, verdictsRev: warm.reviewVerdictsRev }).reviewVerdicts, {});
+    renameSync(pipe, log);
+    assert.deepEqual(schedulerStatus(opts).reviewVerdicts, {});
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", code], { timeout: 5000 });
+});
+
+test("idea-3992: same-mtime rewrites and replacements drop removed verdicts in a warm tab", () => {
+  const opts = setup();
+  const teamDir = join(opts.homeDir, "teams", "site");
+  mkdirSync(teamDir, { recursive: true });
+  const log = join(teamDir, "log.jsonl");
+  const stamp = new Date("2026-12-27T10:00:00Z");
+  const line = reviewer => JSON.stringify({ type: "done", verdict: { reviewer, line: "PASS 0/0/0 abcd1234" } }) + "\n";
+  const read = verdictsRev => scheduler.schedulerStatus({ ...opts, project: "site", verdictsRev });
+  const poll = cache => applyReviewVerdictsResponse(cache, "site", read(cache.rev));
+  writeFileSync(log, line("rv-a"));
+  fs.utimesSync(log, stamp, stamp);
+  const initial = poll(emptyReviewVerdictCache("site"));
+  const original = fs.statSync(log);
+  assert.deepEqual(Object.keys(initial.statusPatch.reviewVerdicts), ["rv-a"]);
+
+  writeFileSync(log, line("rv-b"));
+  fs.utimesSync(log, stamp, stamp);
+  const rewritten = fs.statSync(log);
+  assert.deepEqual([rewritten.ino, rewritten.size, rewritten.mtimeMs], [original.ino, original.size, original.mtimeMs]);
+  const sameSize = poll(initial.cache);
+  assert.notEqual(sameSize.cache.rev, initial.cache.rev);
+  assert.deepEqual(Object.keys(sameSize.statusPatch.reviewVerdicts), ["rv-b"]);
+
+  writeFileSync(log, line("rv-c") + line("rv-d"));
+  const grown = poll(sameSize.cache);
+  assert.deepEqual(Object.keys(grown.statusPatch.reviewVerdicts), ["rv-c", "rv-d"]);
+
+  writeFileSync(log + ".new", line("rv-e") + line("rv-f"));
+  fs.utimesSync(log + ".new", stamp, stamp);
+  fs.utimesSync(log, stamp, stamp);
+  renameSync(log + ".new", log);
+  const replaced = poll(grown.cache);
+  assert.deepEqual(Object.keys(replaced.statusPatch.reviewVerdicts), ["rv-e", "rv-f"]);
+
+  fs.unlinkSync(log);
+  const removed = poll(replaced.cache);
+  assert.deepEqual(removed.statusPatch.reviewVerdicts, {});
+  assert.equal(removed.statusPatch.reviewVerdictsStale, false);
 });
 
 test("round 15 M2: reviewVerdicts keeps at=ts for paging, emits doneAt when completedAt differs, ranks by completion time", () => {

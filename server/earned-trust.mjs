@@ -19,6 +19,8 @@ const key = (...parts) => createHash("sha256").update(JSON.stringify(parts)).dig
 const unique = items => [...new Set(items.filter(Boolean))].sort();
 const only = items => items.length === 1 ? items[0] : null;
 const hash = value => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+const stampHash = value => typeof value === "string" && /^(?:[a-f0-9]{7,40}|[a-f0-9]{64})$/i.test(value);
+const compatiblePrefixes = (left, right) => left.startsWith(right) || right.startsWith(left);
 function iso(value) {
   if (typeof value !== "string" && typeof value !== "number") return null;
   const date = new Date(value);
@@ -189,12 +191,11 @@ function firstReply(agent, reasons) {
     if (e.type === "error" || e.type === "exit") break;
     if (e.type === "turn_done") {
       if (e.stopReason && !["end_turn", "success", "stop"].includes(e.stopReason)) break;
-      // Usage deduplicates all lines after trimming trailing whitespace.
-      // Distinct PASS lines stay ambiguous and FAIL still takes precedence.
-      const distinct = [...new Set(text.split(/\r?\n/).map(line => line.trimEnd()))];
-      const result = reviewVerdict(distinct.join("\n"));
+      const result = reviewVerdict(text);
       if (!reasons.length && result?.kind !== "code") {
-        const targets = distinct.map(parseVerdictLine).filter(Boolean);
+        // Count distinct target lines only when identifying non-code reviews.
+        const targets = [...new Set(text.split(/\r?\n/).map(line => line.trimEnd()))]
+          .map(parseVerdictLine).filter(Boolean);
         if (targets.length === 1 && (isDocsTarget(targets[0].hash) || result?.kind === "plan")) {
           return { kind: "non-code" };
         }
@@ -205,21 +206,30 @@ function firstReply(agent, reasons) {
   return null;
 }
 
-function verdictOf(agent, team, attest, reasons) {
+export function earnedTrustVerdictOf(agent, team, attest, reasons) {
   const tip = agent.labels["vs.review-tip"];
-  if (!hash(tip)) return null;
+  if (!stampHash(tip)) return null;
+  const base = agent.labels["vs.review-base"];
   const source = agent.reply;
-  const valid = v => v?.kind === "code" && tip.startsWith(v.sha) &&
-    (!v.base || agent.labels["vs.review-base"]?.startsWith(v.base));
+  const valid = v => v?.kind === "code" && compatiblePrefixes(tip.toLowerCase(), v.sha) &&
+    (base == null ? !v.base : stampHash(base) && (!v.base || compatiblePrefixes(base.toLowerCase(), v.base)));
   if (!valid(source)) {
     reasons.push(source ? "stale-verdict" : "missing-verdict");
     return null;
   }
+  // The longest observed prefix captures every compatible shorter prefix.
+  let longestTip = source.sha;
+  let longestBase = source.base;
   for (const entry of attest.get(agent.id) ?? []) {
     const v = reviewVerdict(entry.line);
-    if (entry.team !== team || !valid(v) || v.verdict !== source.verdict || v.high !== source.high) {
+    if (entry.team !== team || !valid(v) || v.verdict !== source.verdict || v.high !== source.high ||
+        !compatiblePrefixes(longestTip, v.sha) ||
+        Boolean(longestBase) !== Boolean(v.base) || (longestBase && !compatiblePrefixes(longestBase, v.base))) {
       reasons.push("conflicting-verdict");
+      break;
     }
+    if (v.sha.length > longestTip.length) longestTip = v.sha;
+    if (v.base && v.base.length > longestBase.length) longestBase = v.base;
   }
   return source;
 }
@@ -357,7 +367,7 @@ function evidence(unit, repository, attest) {
     paths.push(...names);
     if (l["vs.review-writers"]) stampedFamilies.push(...l["vs.review-writers"].split("+"));
     if (l["vs.review-tip"] !== labels["vs.review-tip"]) reasons.push("changed-tip");
-    results.push(verdictOf(run, team, attest, reasons));
+    results.push(earnedTrustVerdictOf(run, team, attest, reasons));
   }
   const floor = classifyRisk(paths).floorStakes;
   if (floor) stakesSeen.add(floor);

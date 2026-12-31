@@ -1,12 +1,14 @@
 // Batched, cached git verifier for Timeline true states ("live", "built", "doneNoCode", "unknown").
 // Never spawns one git process per unit: resolves all commits and branches in a single `cat-file --batch-check`,
 // computes commit ancestry of the boot running commit once per (repo, commit) via `rev-list`, and caches merge
-// subjects keyed on the spawn-free `trackedRefSha`. Never blocks synchronous status polls.
+// subjects keyed on the spawn-free resolved default landing ref SHA. Never blocks synchronous status polls.
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { getBootBuildStamp, gitCommonDirOf, readRefSha, trackedRefSha } from "./stale-runtime.mjs";
-import { parseMergeSubjectUnit } from "./timeline-history.mjs";
+import { getBootBuildStamp, gitCommonDirOf } from "./stale-runtime.mjs";
+import { parseMergeSubjectUnit, resolveLandingRefs } from "./timeline-history.mjs";
+
+const landingRefSha = (repoDir) => resolveLandingRefs(repoDir)[0]?.sha ?? null;
 
 export const CODE_TRUTH_CACHE_MS = 60 * 1000;
 const GIT_TIMEOUT_MS = 15 * 1000;
@@ -139,10 +141,8 @@ async function loadMergesIndex(repoKey, repoDir, masterSha, cache, gitFn, now) {
     return null;
   }
   let stdout = null;
-  const refs = [];
-  if (readRefSha(repoDir, "refs/remotes/origin/master")) refs.push("origin/master");
-  if (readRefSha(repoDir, "refs/heads/master")) refs.push("master");
-  for (const ref of refs.length ? [...refs, "HEAD"] : ["origin/master", "master", "HEAD"]) {
+  const refs = resolveLandingRefs(repoDir).map(r => r.ref);
+  for (const ref of [...refs, "HEAD"]) {
     try {
       stdout = await gitFn(repoDir, ["log", "--merges", "--format=%H%x00%P%x00%s", ref]);
       break;
@@ -191,10 +191,8 @@ async function loadCommitParents(repoKey, repoDir, masterSha, cache, gitFn, now)
     return null;
   }
   let stdout = null;
-  const refs = [];
-  if (readRefSha(repoDir, "refs/remotes/origin/master")) refs.push("origin/master");
-  if (readRefSha(repoDir, "refs/heads/master")) refs.push("master");
-  for (const ref of refs.length ? [...refs, "HEAD"] : ["origin/master", "master", "HEAD"]) {
+  const refs = resolveLandingRefs(repoDir).map(r => r.ref);
+  for (const ref of [...refs, "HEAD"]) {
     try {
       stdout = await gitFn(repoDir, ["rev-list", "--parents", ref]);
       break;
@@ -346,7 +344,7 @@ export async function scanTimelineCodeTruth({
   const repoKey = resolve(repoDir);
   const now = nowFn();
   const scope = resolveRunningScope({ repoDir, projectKey, runningStamp, runningCommit: explicitRunningCommit });
-  const masterSha = trackedRefSha(repoDir);
+  const masterSha = landingRefSha(repoDir);
   const inputs = collectCandidateInputs({ units, historyUnits, workItems });
 
   const [ancestors, mergesByUnit, batch] = await Promise.all([
@@ -512,7 +510,7 @@ export function getTimelineCodeTruth({
     }
     const now = nowFn();
     const scope = resolveRunningScope({ repoDir, projectKey, runningStamp, runningCommit: explicitRunningCommit });
-    const masterSha = trackedRefSha(repoDir);
+    const masterSha = landingRefSha(repoDir);
     const sig = inputSignature(units, historyUnits, workItems);
     const needsRefresh = entry.lastScanAt === null
       || now - entry.lastScanAt >= refreshIntervalMs

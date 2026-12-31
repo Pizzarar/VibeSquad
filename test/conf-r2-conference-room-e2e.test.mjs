@@ -10,7 +10,8 @@ import { createConferenceRoom } from "../server/conference-room.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
-import { TEAMS_REGISTRY, browserSkipReason, closeServer, ensureDist, findBrowser, resolvePlaywright, serveDist } from "../scripts/ui-overlap/env.mjs";
+import { DEFAULT_LAUNCH_TIMEOUT_MS, DEFAULT_STEP_TIMEOUT_MS, TEAMS_REGISTRY, browserSkipReason, closeBrowser, closeServer, ensureDist, findBrowser, resolvePlaywright, serveDist } from "../scripts/ui-overlap/env.mjs";
+import { acquireBrowserSlot, runWithSlotHeld } from "../scripts/ui-overlap/browser-slots.mjs";
 
 // The codex seat needs its probed CLI version (idea-2923 M4); tests never run the real binary.
 const caps = { disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" };
@@ -18,12 +19,13 @@ const seats = guestSeats(caps).map(seat => /opus/i.test(seat.model) ? { ...seat,
 const lineup = seats.filter(seat => seat.available).slice(0, 3);
 const firstPitch = "Raw round one owner marker";
 const secondPitch = "Current round owner marker";
+const stoppedPitch = "Stop this round";
 const firstReplies = ["Raw round one seat A", "Raw round one seat B", "Raw round one seat C"];
 const slate = "Keep the fallback behind a flag.";
 const inertFence = ["```vs:conference", "title: Untrusted room", "```"].join("\n");
 const untrusted = [inertFence, "```vs:spin-off", "team: untrusted", "```", "[outside](https://example.test)"].join("\n");
 
-let staticHost, browser;
+let staticHost, browser, browserSlot;
 before(async () => {
   process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
   const pw = resolvePlaywright({ npx: false });
@@ -31,11 +33,21 @@ before(async () => {
   assert.ok(!browserSkipReason({ pw, exe }), browserSkipReason({ pw, exe }));
   await ensureDist();
   staticHost = await serveDist();
-  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+  // Queue once for the file's shared browser, outside the individual test deadlines.
+  browserSlot = await acquireBrowserSlot();
+  browser = await runWithSlotHeld(() => pw.chromium.launch({
+    executablePath: exe,
+    headless: true,
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
+  }));
 });
 after(async () => {
-  await browser?.close();
-  await staticHost?.close();
+  try {
+    await Promise.all([closeBrowser(browser), staticHost?.close()]);
+  } finally {
+    browserSlot?.release();
+  }
 });
 
 async function relayFixture({ docs = false } = {}) {
@@ -50,7 +62,7 @@ async function relayFixture({ docs = false } = {}) {
       const isFinalizer = prompt.includes("\`\`\`slate");
       const index = calls.push({ prompt, isFinalizer }) - 1;
       if (index === 0) await firstSeat.promise;
-      if (!docs && index >= 6) return new Promise(() => {});
+      if (prompt.includes(`\nOwner: ${stoppedPitch}\n`)) return new Promise(() => {});
       let result = index < 3 ? firstReplies[index] : `Second round response ${index - 2}`;
       if (index === 0) result += `\n\n${untrusted}`;
       if (isFinalizer && (docs || index < 3)) result += `\n\n\`\`\`slate\n${slate}\n\`\`\``;
@@ -77,11 +89,14 @@ for (const phone of [false, true]) {
   test(`conference room slow seat (>130s), relay, lineup and navigation (${device})`, { timeout: 180_000 }, async () => {
     assert.equal(lineup.length, 3);
     const fixture = await relayFixture();
-    const context = await browser.newContext({
-      viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
-      isMobile: phone, hasTouch: phone,
-    });
+    const rejectedPitch = Promise.withResolvers();
+    let context;
     try {
+      context = await browser.newContext({
+        viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
+        isMobile: phone, hasTouch: phone,
+      });
+      context.setDefaultTimeout(DEFAULT_STEP_TIMEOUT_MS);
       const theme = phone ? "dark" : "light";
       await context.addInitScript(theme => {
         localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
@@ -89,10 +104,8 @@ for (const phone of [false, true]) {
       }, theme);
       const page = await context.newPage();
       await page.clock.install({ time: Date.now() });
-      page.setDefaultTimeout(20_000);
       const errors = [];
       const graduatePosts = [];
-      const rejectedPitch = Promise.withResolvers();
       let rejectNextPitch = true;
       page.on("request", request => {
         const path = new URL(request.url()).pathname;
@@ -131,10 +144,10 @@ for (const phone of [false, true]) {
       await openConference();
       await screen.waitFor();
       assert.equal(new URL(page.url()).searchParams.get("view"), "conference");
-      await page.goBack();
+      await page.goBack({ waitUntil: "domcontentloaded" });
       await screen.waitFor({ state: "hidden" });
       assert.equal(new URL(page.url()).searchParams.has("view"), false);
-      await page.goForward();
+      await page.goForward({ waitUntil: "domcontentloaded" });
       await screen.waitFor();
 
       await screen.getByLabel("New room name").fill("Release planning");
@@ -188,17 +201,20 @@ for (const phone of [false, true]) {
       await screen.getByRole("region", { name: "Relay chat" }).getByRole("alert")
         .filter({ hasText: "Pitch exceeds the server limit" }).waitFor();
       assert.equal(await compose.inputValue(), draft);
-      const accepted = page.waitForResponse(response => response.url().endsWith("/round"));
-      await pitch(firstPitch);
-      const response = await accepted;
+      const [response] = await Promise.all([
+        page.waitForResponse(res => res.request().method() === "POST" && res.url().endsWith("/round")),
+        pitch(firstPitch),
+      ]);
       assert.equal(response.status(), 202);
       const { roundId, room } = await response.json();
       assert.equal(roundId, room.rounds.at(-1).roundId);
       const thinking = screen.locator(".conf-thinking");
       await thinking.waitFor();
-      const polled = page.waitForResponse(res => res.request().method() === "GET" && res.url().endsWith("/rooms/" + room.id));
-      await page.clock.fastForward(132_000);
-      const active = (await (await polled).json()).room.rounds.at(-1);
+      const [polled] = await Promise.all([
+        page.waitForResponse(res => res.request().method() === "GET" && res.url().endsWith("/rooms/" + room.id)),
+        page.clock.fastForward(132_000),
+      ]);
+      const active = (await polled.json()).room.rounds.at(-1);
       assert.equal(active.roundId, roundId);
       assert.equal(active.status, "running");
       await thinking.filter({ hasText: /thinking · 2:[1-5]\d/ }).waitFor();
@@ -228,7 +244,11 @@ for (const phone of [false, true]) {
       assert.deepEqual(fixture.calls.map(call => call.isFinalizer), [false, true, false]);
 
       await pitch(secondPitch);
-      await rounds.nth(1).getByText("Complete").waitFor();
+      const failedRound = rounds.nth(1);
+      await failedRound.getByText("No new Slate", { exact: true }).waitFor();
+      await failedRound.getByRole("status").filter({ hasText: "Finalizer (Seat 2) answered without a Slate. The retry did not write a Slate." }).waitFor();
+      assert.deepEqual(fixture.calls.slice(3).map(call => call.isFinalizer), [false, true, true, false]);
+      assert.equal(fixture.calls[5].prompt, fixture.calls[4].prompt);
       const packet = fixture.calls[3].prompt;
       assert.ok(packet.includes(slate));
       assert.ok(packet.includes(secondPitch));
@@ -240,7 +260,7 @@ for (const phone of [false, true]) {
       assert.equal(await screen.getByRole("textbox", { name: "Room Slate" }).inputValue(), slate);
       assert.match(await screen.locator("footer").innerText(), /Latest round 45 tokens · \$0.03[\s\S]*Room total 90 tokens · \$0.06/);
 
-      await pitch("Stop this round");
+      await pitch(stoppedPitch);
       await thinking.waitFor();
       assert.ok(await graduate.isDisabled());
       await screen.getByRole("button", { name: "Stop", exact: true }).click();
@@ -249,7 +269,9 @@ for (const phone of [false, true]) {
       await screen.getByRole("textbox", { name: "Room name", exact: true }).fill("New title");
       await screen.getByRole("button", { name: "Save name" }).click();
       await screen.getByRole("button", { name: "Rename room" }).waitFor();
-      assert.equal(await screen.getByRole("combobox", { name: "Room", exact: true }).locator("option:checked").textContent(), "New title");
+      const selectedRoom = screen.getByRole("combobox", { name: "Room", exact: true }).locator("option:checked");
+      await selectedRoom.filter({ hasText: /^New title$/ }).waitFor({ state: "attached" });
+      assert.equal(await selectedRoom.textContent(), "New title");
       await screen.getByRole("button", { name: "Archive room" }).click();
       await screen.getByTestId("conf-archive-confirm-yes").click();
       await screen.getByText("Create a room to assemble your lineup.").waitFor();
@@ -265,9 +287,13 @@ for (const phone of [false, true]) {
       assert.deepEqual(errors, []);
       assert.ok(await screen.evaluate(el => el.scrollWidth <= el.clientWidth), "Conference fits the viewport");
     } finally {
+      rejectedPitch.resolve();
       fixture.firstSeat.resolve();
-      await context.close();
-      await fixture.close();
+      try {
+        await context?.close();
+      } finally {
+        await fixture.close();
+      }
     }
   });
 }
@@ -804,6 +830,10 @@ for (const phone of [false, true]) {
       assert.equal(await toggle.getAttribute("aria-controls"), panelId);
       assert.equal(await drawer.getAttribute("role"), "dialog");
       assert.equal(await drawer.getAttribute("data-placement"), phone ? "sheet" : "popover");
+      if (phone) {
+        assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true,
+          "opening Context on a phone must move focus inside the sheet");
+      }
 
       // Immediate visibility: attached doc and controls are visible without a second nested expand button.
       const shelf = drawer.getByRole("region", { name: "Context", exact: true });
@@ -954,6 +984,28 @@ for (const phone of [false, true]) {
       assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "outside/backdrop click must restore focus to toggle");
 
       if (!phone) {
+        await page.setViewportSize({ width: 1920, height: 1080 });
+        await toggle.click();
+        await drawer.waitFor();
+        const roomMenu = shell.getByTestId("conf-room-menu-btn");
+        await roomMenu.focus();
+        assert.equal(await roomMenu.evaluate(el => el === document.activeElement), true);
+        await page.setViewportSize({ width: 390, height: 844 });
+        await drawer.and(page.locator('[data-placement="sheet"]')).waitFor();
+        assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true,
+          "resizing an open desktop popover into a phone sheet must move focus inside");
+        await page.keyboard.press("Enter");
+        assert.equal(await roomMenu.evaluate(el => el.closest("details").open), false,
+          "Enter must leave the background Room menu closed");
+        await page.setViewportSize({ width: 320, height: 700 });
+        assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true,
+          "focus must stay in the sheet at 320px");
+        await page.keyboard.press("Escape");
+        await drawer.waitFor({ state: "hidden" });
+        assert.equal(await toggle.evaluate(el => el === document.activeElement), true,
+          "Escape after resizing must restore focus to the Context toggle");
+        await page.setViewportSize({ width: 1280, height: 800 });
+
         // M2: Escape closes ONLY the highest-priority overlay (Context before Make Inbox to-dos preview).
         const toInboxBtn = shell.getByTestId("conf-to-inbox-btn");
         await toInboxBtn.waitFor();
@@ -983,7 +1035,41 @@ for (const phone of [false, true]) {
         );
         await page.keyboard.press("Escape");
         await page.setViewportSize({ width: 1280, height: 800 });
+
+        // Moving keyboard focus outside a desktop popover is allowed until it becomes modal.
+        await page.setViewportSize({ width: 1920, height: 1080 });
+        await toggle.click();
+        await drawer.and(page.locator("[data-placement=popover]")).waitFor();
+        await toggle.focus();
+        assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), false);
+        await page.setViewportSize({ width: 680, height: 800 });
+        await drawer.and(page.locator("[aria-modal=true]")).waitFor();
+        assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true, "newly modal sheet must take focus from outside");
+
+        const close = drawer.getByTestId("conf-context-close");
+        await close.focus();
+        await page.setViewportSize({ width: 681, height: 800 });
+        await drawer.and(page.locator("[data-placement=popover]")).waitFor();
+        await page.setViewportSize({ width: 680, height: 800 });
+        await drawer.and(page.locator("[aria-modal=true]")).waitFor();
+        assert.equal(await close.evaluate(el => el === document.activeElement), true, "focus already inside must stay on its control");
+        await close.click();
+        await page.setViewportSize(vp);
       }
+
+      // At the short-height breakpoint, scroll from a body control back to Close.
+      await toggle.click();
+      await drawer.waitFor();
+      await page.setViewportSize({ width: phone ? 320 : 1280, height: 125 });
+      const documentName = shelf.getByLabel("Document name");
+      await documentName.scrollIntoViewIfNeeded();
+      assert.equal(await drawer.evaluate(el => getComputedStyle(el).overflowY), "auto", "short viewport must scroll the whole panel");
+      assert.ok(await drawer.evaluate(el => el.scrollTop > 0), "reaching the form must scroll the drawer");
+      await documentName.click();
+      await drawer.getByTestId("conf-context-close").click();
+      await drawer.waitFor({ state: "detached" });
+      assert.equal(await toggle.evaluate(el => el === document.activeElement), true, "Close must stay reachable and restore focus");
+      await page.setViewportSize(vp);
 
       // Zero layout shift after close.
       const relayAfter = await relay.boundingBox();

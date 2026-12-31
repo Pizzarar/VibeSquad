@@ -1034,7 +1034,7 @@ function hashReviewVerdicts(merged) {
   return h.digest("hex");
 }
 
-function processVerdictLine(rawLine, getTarget) {
+function processVerdictLine(rawLine, verdicts) {
   let entry;
   try { entry = JSON.parse(rawLine); } catch { return; }
   const rv = entryVerdict(entry);
@@ -1067,47 +1067,40 @@ function processVerdictLine(rawLine, getTarget) {
     ...(attempt ? { attempt } : {}),
     ...(startedAt !== undefined ? { startedAt } : {}),
   };
-  const current = getTarget(false);
-  const prev = Object.hasOwn(current, reviewer) ? current[reviewer] : null;
+  const prev = Object.hasOwn(verdicts, reviewer) ? verdicts[reviewer] : null;
   // Forward scan: >= keeps the later line in the file on equal completion times.
   if (!prev || verdictDoneAt(rec) >= verdictDoneAt(prev)) {
-    getTarget(true)[reviewer] = rec;
+    verdicts[reviewer] = rec;
   }
+}
+
+function verdictLogIdentity(stat) {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
 function readSquadReviewVerdicts(file) {
   const hit = reviewVerdictLogCache.get(file);
   let fd;
   try {
-    fd = fs.openSync(file, "r");
-    const fstat = fs.fstatSync(fd);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const fstat = fs.fstatSync(fd, { bigint: true });
     if (!fstat.isFile()) {
       reviewVerdictLogCache.delete(file);
       return EMPTY_VERDICTS;
     }
-    if (hit && hit.ino === fstat.ino && hit.offset === fstat.size && hit.mtimeMs === fstat.mtimeMs) return hit.verdicts;
-    const fSameSizeRewrite = Boolean(hit && hit.ino === fstat.ino && hit.offset === fstat.size && hit.mtimeMs !== fstat.mtimeMs);
-    const isAppend = Boolean(hit && !fSameSizeRewrite && hit.ino === fstat.ino && fstat.size >= hit.offset);
-    const startOffset = isAppend ? hit.offset : 0;
-    let verdicts = isAppend ? hit.verdicts : {};
-    let cloned = !isAppend;
-    const getTarget = (mutate) => {
-      if (mutate && !cloned) {
-        verdicts = { ...verdicts };
-        cloned = true;
-      }
-      return verdicts;
-    };
-    let offset = startOffset;
-    let pos = startOffset;
+    const identity = verdictLogIdentity(fstat);
+    if (hit?.identity === identity) return hit.verdicts;
+    // A growing file may have been rewritten in place, so rebuild from byte zero.
+    const verdicts = {};
+    const size = Number(fstat.size);
+    let pos = 0;
     let carry = null;
-    const remaining = fstat.size - startOffset;
-    if (remaining > 0) {
-      const buf = Buffer.allocUnsafe(Math.min(VERDICT_READ_CHUNK, remaining));
-      while (pos < fstat.size) {
-        const want = Math.min(buf.length, fstat.size - pos);
+    if (size > 0) {
+      const buf = Buffer.allocUnsafe(Math.min(VERDICT_READ_CHUNK, size));
+      while (pos < size) {
+        const want = Math.min(buf.length, size - pos);
         const n = fs.readSync(fd, buf, 0, want, pos);
-        if (n <= 0) break;
+        if (n <= 0) return null;
         pos += n;
         const data = carry ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
         let from = 0;
@@ -1116,15 +1109,16 @@ function readSquadReviewVerdicts(file) {
         while ((nl = data.indexOf(0x0a, from)) !== -1) {
           const lineEnd = nl > from && data[nl - 1] === 0x0d ? nl - 1 : nl;
           if (lineEnd > from && data.subarray(from, lineEnd).includes(VERDICT_KEY_BYTES)) {
-            processVerdictLine(data.toString("utf8", from, lineEnd), getTarget);
+            processVerdictLine(data.toString("utf8", from, lineEnd), verdicts);
           }
-          offset += nl - from + 1;
           from = nl + 1;
         }
         carry = from < data.length ? Buffer.from(data.subarray(from)) : null;
       }
     }
-    reviewVerdictLogCache.set(file, { ino: fstat.ino, offset, mtimeMs: fstat.mtimeMs, verdicts });
+    // A concurrent write may leave this read with a mix of old and new content.
+    if (verdictLogIdentity(fs.fstatSync(fd, { bigint: true })) !== identity) return null;
+    reviewVerdictLogCache.set(file, { identity, verdicts });
     return verdicts;
   } catch (err) {
     if (err?.code === "ENOENT") {

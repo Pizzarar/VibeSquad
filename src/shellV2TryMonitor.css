@@ -466,6 +466,7 @@ html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty)
 html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks ul { margin: 12px 0 0; padding: 0; list-style: none; }
 html[data-vibe="boring"][data-skin="final-mock"] :is(.try-mock, .try-mock-empty) .try-mock-picks li {
   display: flex;
+  max-width: 960px;
   align-items: center;
   gap: 16px;
   padding: 10px 0;

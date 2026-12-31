@@ -27,6 +27,8 @@ import {
 import {
   featureName,
   ownerText,
+  parseRevision,
+  promiseGroupKey,
   type ActionableItem,
   type ComingRow,
   type FeatureRow,
@@ -141,7 +143,7 @@ export type FloorMovingCard = {
   stepRatio?: string | null;
   /** Hover summary matching the row count (e.g. "73 done · 103 left"). */
   chunksTitle?: string | null;
-  /** Current turn start timestamp (epoch ms) when known from activeTurn / running lastUserMessageAt. Never falls back to total row age. */
+  /** Current turn or run start for the displayed worker, when recorded. */
   turnStartedAt: number | null;
   /** Current turn elapsed label (e.g. "8 min"). */
   turnElapsedText: string | null;
@@ -498,6 +500,27 @@ function parseMsOrNull(value: unknown): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function currentTurnStartedAt(
+  agent: Member["agent"] | undefined,
+  workIds: readonly string[],
+  worksById: ReadonlyMap<string, SchedulerWork>,
+  now: number,
+): number | null {
+  if (agent?.status !== "running") return null;
+  const turnStart = parseMsOrNull(agent.activeTurn?.startedAt);
+  if (turnStart !== null && turnStart <= now) return turnStart;
+  const userMessage = parseMsOrNull(agent.lastUserMessageAt);
+  let start = userMessage !== null && userMessage <= now ? userMessage : null;
+  for (const id of workIds) {
+    for (const attempt of worksById.get(id)?.dispatch?.attempts ?? []) {
+      if (attempt?.agentId !== agent.id || attempt.outcome) continue;
+      const dispatchedAt = parseMsOrNull(attempt.ts);
+      if (dispatchedAt !== null && dispatchedAt <= now && (start === null || dispatchedAt > start)) start = dispatchedAt;
+    }
+  }
+  return start;
+}
+
 const isUxReviewProfile = (raw: unknown): boolean => {
   const p = low(typeof raw === "string" ? raw : "");
   return Boolean(p) && (p === "ux review" || p === "ux reviewer" || /^ux[\s_-]*review/i.test(p));
@@ -763,14 +786,9 @@ function isOwnJobPiece(
 ): boolean {
   const title = clean(p.title);
   if (!title || BOOKKEEPING_STEP_RE.test(title)) return false;
-  if (p.rowKey === row.key) return true;
+  if (p.key === row.key || p.key.startsWith(`${row.key}#`)) return true;
   if (p.agentIds.some(id => rowAgentIds.has(id))) return true;
-  const pk = low(p.key);
-  for (const wid of rowWorkIds) {
-    if (!wid) continue;
-    if (pk === wid || pk.endsWith(`#${wid}`) || pk.endsWith(`:${wid}`) || pk.endsWith(`/${wid}`)) return true;
-  }
-  return false;
+  return rowWorkIds.has(extractUnitKey(p.key));
 }
 
 function reviewAttemptStartedAt(m: Member): number {
@@ -1364,54 +1382,54 @@ function reviewLoopForRow(
   workIds: readonly string[],
   worksById: ReadonlyMap<string, SchedulerWork>,
   allMembers: readonly Member[],
-  isChecking: boolean,
   reviewVerdicts?: SchedulerStatus["reviewVerdicts"],
 ): { checkRound: number | null; failedChecks: number | null; checkLoopLabel: string | null } {
   let reviewAttempts = 0;
   let failedReviews = 0;
+  const attemptIds = new Set<string>();
+  const attemptAgents = new Set<string>();
+  const unitKeys = new Set(workIds);
+  const branches = new Set<string>();
   for (const wid of workIds) {
-    const w = worksById.get(low(wid));
-    const attempts = Array.isArray(w?.dispatch?.attempts) ? w!.dispatch!.attempts!.filter(Boolean) : [];
-    const revs = attempts.filter(a => low(a.profile) === "review");
-    if (revs.length > reviewAttempts) {
-      reviewAttempts = revs.length;
-      failedReviews = revs.filter(a => low(a.outcome) === "failed" || low(a.outcome) === "unparseable").length;
+    const w = worksById.get(wid);
+    const branch = low((w?.dispatch as { branch?: string } | undefined)?.branch);
+    if (branch) branches.add(branch);
+    const reviews = (w?.dispatch?.attempts ?? []).filter(a => low(a?.profile) === "review");
+    for (const attempt of reviews) {
+      const id = clean((attempt as WorkDispatchAttempt & { id?: string }).id);
+      if (id) attemptIds.add(id);
+      if (attempt.agentId) attemptAgents.add(attempt.agentId);
+    }
+    if (reviews.length > reviewAttempts) {
+      reviewAttempts = reviews.length;
+      failedReviews = reviews.filter(a => low(a.outcome) === "failed" || low(a.outcome) === "unparseable").length;
     }
   }
 
-  if (reviewAttempts === 0) {
-    const matchKeys = new Set(workIds.map(low).filter(Boolean));
-    const rowAgents = new Set(row.agentIds);
-    for (const wid of workIds) {
-      const wb = low((worksById.get(low(wid))?.dispatch as { branch?: string } | undefined)?.branch);
-      if (wb) matchKeys.add(wb);
-    }
-    for (const m of allMembers) {
-      if (!rowAgents.has(m.agent.id)) continue;
-      const mb = memberBranchOf(m);
-      if (mb) matchKeys.add(mb);
-    }
-    const matchedReviewers = allMembers.filter(m => {
-      if (!isReviewerMember(m)) return false;
-      if (rowAgents.has(m.agent.id)) return true;
-      const labels = (m.agent.labels ?? {}) as Record<string, string>;
-      return matchKeys.has(low(labels.unit))
-        || matchKeys.has(low(labels.branch))
-        || matchKeys.has(low(labels["vs.review-branch"]));
-    });
-    if (matchedReviewers.length > 0) {
-      reviewAttempts = matchedReviewers.length;
-      failedReviews = matchedReviewers.filter(m => memberFailedReview(m, reviewVerdicts)).length;
-    }
+  const rowAgents = new Set(row.agentIds);
+  for (const m of allMembers) {
+    if (!rowAgents.has(m.agent.id)) continue;
+    const branch = memberBranchOf(m);
+    if (branch) branches.add(branch);
+  }
+  for (const m of allMembers) {
+    if (!isReviewerMember(m) || attemptAgents.has(m.agent.id)) continue;
+    const labels = m.agent.labels ?? {};
+    if (attemptIds.has(clean(labels["vs.scheduler-attempt"]))) continue;
+    const unit = low(labels.unit);
+    const matches = unit
+      ? unitKeys.has(unit)
+      : rowAgents.has(m.agent.id) || branches.has(memberBranchOf(m));
+    if (!matches) continue;
+    reviewAttempts++;
+    if (memberFailedReview(m, reviewVerdicts)) failedReviews++;
   }
 
   if (reviewAttempts < 2 && failedReviews < 1) {
     return { checkRound: null, failedChecks: null, checkLoopLabel: null };
   }
   const failWord = failedReviews === 1 ? "time" : "times";
-  const label = isChecking
-    ? (failedReviews >= 1 ? `Check ${reviewAttempts} · failed ${failedReviews} ${failWord}` : `Check ${reviewAttempts}`)
-    : (failedReviews >= 1 ? `Failed ${failedReviews} ${failedReviews === 1 ? "check" : "checks"}` : `Check ${reviewAttempts}`);
+  const label = failedReviews >= 1 ? `Check ${reviewAttempts} · failed ${failedReviews} ${failWord}` : `Check ${reviewAttempts}`;
   return { checkRound: reviewAttempts, failedChecks: failedReviews, checkLoopLabel: label };
 }
 
@@ -2097,10 +2115,12 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
 
   const landedPromiseIds = new Set<string>();
   const openPromiseIds = new Set<string>();
+  const promiseWorkIds = new Map<string, readonly string[]>();
   for (const p of status?.promises ?? []) {
     if (projectLow && low(p.project) !== projectLow) continue;
     const pid = normPromiseKey(p.proposalId);
     if (!pid) continue;
+    promiseWorkIds.set(promiseGroupKey(pid, parseRevision(p.revision)), p.workIds ?? []);
     if (p.state === "landed") landedPromiseIds.add(pid);
     else openPromiseIds.add(pid);
   }
@@ -2972,35 +2992,30 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           ? `REWORK r${reworkCount}`
           : "BUILDING";
     const group = groupByRowKey.get(row.key);
-    const primaryAgent = row.agentIds
+    const rowAgents = row.agentIds
       .map(id => agentsById.get(id))
-      .filter((m): m is Member => !!m)
-      .sort((a, b) => Number(b.agent.status === "running") - Number(a.agent.status === "running"))[0];
-    // Include agent unit labels so review loops & total age still link even when a feature row lacks workIds.
-    const linkedWorkIdSet = new Set(workIds.map(low).filter(Boolean));
-    for (const id of row.agentIds) {
-      const m = agentsById.get(id);
-      if (!m) continue;
-      const labels = (m.agent.labels ?? {}) as Record<string, string>;
-      if (clean(labels.unit)) linkedWorkIdSet.add(low(labels.unit));
-      if (clean(labels.branch)) linkedWorkIdSet.add(low(labels.branch));
+      .filter((m): m is Member => !!m);
+    const runningAgents = rowAgents.filter(m => m.agent.status === "running");
+    const primaryAgent = (rt?.isChecking ? runningAgents.find(isReviewerMember) : undefined)
+      ?? runningAgents[0] ?? rowAgents[0];
+    const jobIds = new Set(workIds.map(low).filter(Boolean));
+    for (const m of rowAgents) {
+      const unit = low(m.agent.labels?.unit);
+      if (unit) jobIds.add(unit);
     }
-    const linkedWorkIds = [...linkedWorkIdSet];
-    // UX M1: own-job rules still determine which worker owns the card,
-    // while progress counts and bar fill reflect the whole feature (same as Inspect).
-    const featurePieces = group?.pieces ?? [];
-    const hasStepList = featurePieces.length >= 2;
-    const chunks = hasStepList
-      ? chunksForPieces(featurePieces, state, reworkCount)
-      : chunksForPieces(undefined, state, reworkCount);
+    const linkedWorkIds = [...jobIds];
+    // A promise can explicitly record steps that no longer have an open work row.
+    const stepIds = new Set(jobIds);
+    for (const key of row.promiseGroups ?? []) {
+      for (const wid of promiseWorkIds.get(key) ?? []) stepIds.add(low(wid));
+    }
+    const rowAgentIds = new Set(row.agentIds);
+    const ownPieces = (group?.pieces ?? []).filter(p => isOwnJobPiece(p, row, stepIds, rowAgentIds));
+    const hasStepList = ownPieces.length >= 2;
+    const chunks = chunksForPieces(hasStepList ? ownPieces : undefined, state, reworkCount);
     const workerLabel = workerLabelForAgent(primaryAgent, rt?.providers ?? []);
-    // Current turn clock comes ONLY from the live agent's activeTurn (or running lastUserMessageAt) — never from total row age.
-    const rawTurnStart = primaryAgent
-      ? (parseMsOrNull(primaryAgent.agent.activeTurn?.startedAt)
-          ?? (primaryAgent.agent.status === "running" ? parseMsOrNull(primaryAgent.agent.lastUserMessageAt) : null))
-      : null;
-    const turnStartedAt = rawTurnStart !== null && rawTurnStart <= activityNow ? rawTurnStart : null;
-    const turnElapsedText = turnStartedAt !== null ? formatDurationShort(Math.max(0, activityNow - turnStartedAt)) : null;
+    const turnStartedAt = currentTurnStartedAt(primaryAgent?.agent, linkedWorkIds, worksById, activityNow);
+    const turnElapsedText = turnStartedAt !== null ? formatDurationShort(activityNow - turnStartedAt) : null;
     // M5: "Last active" is the newest of every activity time recorded (owner message, turn start, agent update, open tool, lastPromptAt, timing.lastSignAt).
     const activityCandidates: number[] = [];
     for (const id of row.agentIds) {
@@ -3031,19 +3046,16 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     }
     const elapsedText = startedAt !== null ? formatDurationShort(Math.max(0, activityNow - startedAt)) : null;
     const startedLabel = formatStartedLabel(startedAt, activityNow);
-    const checkLoop = reviewLoopForRow(row, linkedWorkIds, worksById, allMembers, state === "checking" || rt?.isChecking === true, status?.reviewVerdicts);
-    const featureDoneCount = hasStepList ? countDonePieces(featurePieces) : 0;
-    const stepRatio = hasStepList ? formatProgressRatio(featureDoneCount, featurePieces.length) : null;
-    const stepText = stepTextForRow(row, { done: featureDoneCount, total: hasStepList ? featurePieces.length : 0 });
+    const checkLoop = reviewLoopForRow(row, linkedWorkIds, worksById, allMembers, status?.reviewVerdicts);
+    const doneCount = countDonePieces(ownPieces);
+    const stepRatio = formatProgressRatio(doneCount, ownPieces.length);
+    const stepText = stepTextForRow(row, { done: doneCount, total: ownPieces.length });
     const chunksTitle = stepRatio;
     const lastLine = lastMeaningfulLineForRow(row, agentsById, worksById);
     const key = `mv:${row.key}`;
     const featureKey = group ? pickFeatureKeyForGroup(group) : null;
     const waitsOn = (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
     const unblocks = (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x);
-    const rowAgents = row.agentIds
-      .map(id => agentsById.get(id))
-      .filter((m): m is Member => !!m);
     const featureLabelByLow = new Map<string, string>();
     const rawIdCandidates: string[] = [];
     for (const wid of workIds) {
@@ -3095,7 +3107,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       : row.name;
     const pieceFeatureTitle = titleFallback && !isRawIdText(titleFallback) ? titleFallback : null;
     const orderedPieces = hasStepList
-      ? orderedOwnPiecesForList(featurePieces, state, { featureTitle: pieceFeatureTitle, idSlugs: rowIdSlugs })
+      ? orderedOwnPiecesForList(ownPieces, state, { featureTitle: pieceFeatureTitle, idSlugs: rowIdSlugs })
       : [];
     const stalledReason = stalled ? (cachedRowReason(row, "stalled") ?? "Worker has been quiet") : null;
     const cleanedRowActions = (row.actionableItems ?? []).map(cleanActionItem);
@@ -3160,7 +3172,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       reason: stalledReason,
       detail: null,
       chunks: hasStepList ? chunks : [],
-      pieces: hasStepList ? buildInspectorPieces(featurePieces, featurePieces.map(truthForPiece), rowByKey, worksById, goalByUnitId, cleanText) : [],
+      pieces: hasStepList ? buildInspectorPieces(ownPieces, ownPieces.map(truthForPiece), rowByKey, worksById, goalByUnitId, cleanText) : [],
       waitsOn,
       unblocks,
       featureKey,

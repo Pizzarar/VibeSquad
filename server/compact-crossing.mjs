@@ -1,3 +1,5 @@
+import { PROVIDERS } from "./provider-registry.mjs";
+
 // K2c (docs/PLAN_PER_K2_1124.md): compaction is the default context path for leads and Buddies, once per threshold CROSSING
 // (it was once per agent life: 65 of 70 long former-lead runs compacted once, then handed off later anyway; EXP7b).
 //
@@ -21,6 +23,7 @@
 export const COMPACTED_AT = "vs.compacted-at"; // = compact-step COMPACTED_AT_LABEL (not imported: compact-step imports lead-handoff)
 export const COMPACT_STAGE_LABEL = "vs.compact-stage";
 export const COMPACT_COUNT_LABEL = "vs.compact-count";
+export const COMPACT_FAILURES_LABEL = "vs.compact-failures";
 export const COMPACT_OUTCOME_LABEL = "vs.compact-outcome";
 export const COMPACT_ATTEMPT_AT_LABEL = "vs.compact-attempt-at";
 
@@ -44,6 +47,7 @@ export function parseCompactAttempt(raw, defaultThreshold = 0) {
   return { ms, threshold: Number.isFinite(parsed) && parsed > 0 ? parsed : (Number.isFinite(fallback) && fallback > 0 ? fallback : 0) };
 }
 /** Return the newest recorded compaction attempt from `vs.compact-attempt-at` and `vs.compacted-at`.
+ *  During a failed retry cycle the attempt anchors cooldown even if a later still-over updated compacted-at.
  *  On a timestamp tie, `vs.compact-attempt-at` wins because it names its threshold.
  *  When `vs.compacted-at` wins, its threshold is `vs.compact-stage` if above 0, else `defaultThreshold`. */
 export function latestCompactAttempt(labels, defaultThreshold = 0) {
@@ -53,6 +57,8 @@ export function latestCompactAttempt(labels, defaultThreshold = 0) {
   const compactedThreshold = Number.isFinite(stage) && stage > 0 ? stage : defaultThreshold;
   const fromCompacted = parseCompactAttempt(l[COMPACTED_AT], compactedThreshold);
   if (fromAttempt.ms <= 0 && fromCompacted.ms <= 0) return { ms: 0, threshold: 0 };
+  if (fromAttempt.ms > 0 && Number(l[COMPACT_FAILURES_LABEL]) > 0 &&
+      fromAttempt.threshold === fromCompacted.threshold) return fromAttempt;
   if (fromAttempt.ms >= fromCompacted.ms) return fromAttempt;
   return fromCompacted;
 }
@@ -68,20 +74,59 @@ export const compactPending = new Set();
 /** Shared across token-watch and lead-handoff: agent ids currently inside a provider-native auto-compaction (id -> startedAt ms). */
 export const autoCompactPending = new Map();
 
-/** compact-step outcomes that leave no attempt behind: busy (retry at the next idle, K2a), no-compact (provider without one, K2b), and role-changed (idea-2845). */
+/** A skipped plan never produced an attempt, regardless of the reason. */
 export function compactNotAttempted(res) {
-  return res?.outcome === "skipped" && (res.reason === "busy" || res.reason === "no-compact" || res.reason === "role-changed");
+  return res?.outcome === "skipped";
+}
+
+// Match compact-step's registry and alias lookup. Only known legacy providers
+// may complete an attempt without an ownership declaration.
+export function isManagedCompactResult(agent, res) {
+  if (res?.labelOwnership !== undefined) return true;
+  const id = String(agent?.provider ?? "").toLowerCase();
+  const compact = (Object.hasOwn(PROVIDERS, id) ? PROVIDERS[id].compact : undefined)
+    ?? Object.values(PROVIDERS).find(p => p.compact?.aliases?.includes(id))?.compact;
+  return !compact || compact.runtime === true;
+}
+
+function isValidAttemptPin(pin) {
+  const map = pin?.ifLabels;
+  if (typeof pin?.ifArchived !== "boolean" || !map || typeof map !== "object" || Array.isArray(map)) return false;
+  const entries = Object.entries(map);
+  return entries.length > 0 && entries.every(([key, allowed]) =>
+    key.length > 0 && Array.isArray(allowed) && allowed.length > 0 && Array.from(allowed).every(v => typeof v === "string"));
+}
+
+export function ownsCompactAttempt(res) {
+  // A successful rollback relinquishes the attempt. Never replay its snapshot.
+  return res?.labelOwnership === "owned" && isValidAttemptPin(res.attemptPin);
+}
+
+export async function writeWithAttemptPin(updateLabelsIf, id, patch, res) {
+  if (compactNotAttempted(res) || !ownsCompactAttempt(res) || typeof updateLabelsIf !== "function") return false;
+  const { ifLabels, ifArchived } = res.attemptPin;
+  try {
+    const result = await updateLabelsIf(id, { labels: patch, ifLabels, ifArchived });
+    return result?.applied === true;
+  } catch {
+    return false;
+  }
 }
 
 /**
- * K2b: no turn will ever come to compact in (errored / closed / lost / exited). compact-step reports any non-idle status as busy,
- * so without this check the caller would defer every time; the meter of a dead agent does not grow, so the hard cap never fires either.
- * The lead path skips compaction for these and runs its pre-K2 ladder. A deny-list, not an idle/running allow-list: a lead
- * that is queued / starting must still defer (falling through could write the 250k packet and rule out compaction for that crossing).
+ * Closed, lost, and exited leads skip compaction and go straight to handoff at the threshold.
+ * A lead whose last turn errored can take a new turn. Queued and starting leads defer until the runner is ready.
  */
-const DEAD_FOR_COMPACT = new Set(["error", "errored", "closed", "lost", "exited"]);
-export function isDeadForCompact(agent) {
-  return Boolean(agent?.lost || agent?.exited) || DEAD_FOR_COMPACT.has(String(agent?.status ?? "").trim().toLowerCase());
+const DEAD_FOR_COMPACT = new Set(["closed", "lost", "exited"]);
+const compactStatus = (agent) => String(agent?.status ?? "").trim().toLowerCase();
+export function isDeadForCompact(agent, { retryTurnError = false } = {}) {
+  return Boolean(agent?.lost || agent?.exited) || DEAD_FOR_COMPACT.has(compactStatus(agent)) ||
+    (!retryTurnError && hasTurnError(agent));
+}
+
+export function hasTurnError(agent) {
+  const status = compactStatus(agent);
+  return status === "error" || status === "errored";
 }
 
 /** K2b: the agent's meter is the ACP adapter's post-compact estimate (runner-backend usageFields), not a real reading. */
@@ -144,7 +189,9 @@ export function createCrossingTracker({ lifeCap = COMPACT_LIFE_CAP, rearmRatio =
     // M1: ignore any saved stage once the 10-minute retry cooldown since the latest attempt has elapsed.
     const attemptMs = latestCompactAttempt(agent?.labels, stages[0]).ms;
     const now = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
-    const cooldownElapsed = attemptMs > 0 && now - attemptMs > COMPACT_RETRY_COOLDOWN_MS;
+    const elapsed = now - attemptMs;
+    const cooldownElapsed = attemptMs > 0 && (elapsed > COMPACT_RETRY_COOLDOWN_MS ||
+      (elapsed === COMPACT_RETRY_COOLDOWN_MS && Number(agent?.labels?.[COMPACT_FAILURES_LABEL]) > 0));
     if (st.stage >= cap && !cooldownElapsed) return { action: "none", count: st.count };
     const effectiveLifeCap = opts?.lifeCap !== undefined ? opts.lifeCap : lifeCap;
     if (Number.isFinite(effectiveLifeCap) && st.count >= effectiveLifeCap) {

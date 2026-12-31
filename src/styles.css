@@ -4447,6 +4447,18 @@ html, body, #root { overflow-x: hidden; }
 .tl-icode { color: var(--muted); cursor: text; }
 .tl-file-link.tl-icode { color: var(--cyan-t); cursor: pointer; }
 .tl-file-link:hover { text-decoration: underline; }
+.tl-scratch-download {
+  min-height: 24px;
+  margin-inline: 0.4em;
+  padding: 2px 6px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--cyan-t);
+  font: inherit;
+  cursor: pointer;
+}
+.tl-scratch-download:disabled { color: var(--muted); cursor: wait; }
 
 /* Context refs (`` `msg:-N` `` / `` `idea-N` ``): cyan + clickable like a file link. */
 .tl-ref-link.tl-icode { color: var(--cyan-t); cursor: pointer; }
@@ -4661,6 +4673,11 @@ button.file-chip { cursor: pointer; font: inherit; }
   min-width: 0;
 }
 
+.dropped-queued-item + .dropped-queued-item {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
 .dropped-queued-actions {
   order: 1;
   display: flex;
@@ -4669,14 +4686,22 @@ button.file-chip { cursor: pointer; font: inherit; }
   flex: none;
 }
 
-.dropped-queued-text {
+.dropped-queued-item > .dropped-queued-text {
   order: 0;
   flex: 1;
   min-width: 0;
+}
+
+/* Recovered images share the row's content slot with the message text. */
+.dropped-queued-item > div.dropped-queued-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+pre.dropped-queued-text {
   margin: 0;
   white-space: pre-wrap;
-  word-break: break-word;
-  overflow-wrap: anywhere;
   font-family: inherit;
   color: inherit;
 }
@@ -4684,6 +4709,46 @@ button.file-chip { cursor: pointer; font: inherit; }
 .dropped-queued-banner .btn {
   flex: none;
   color: inherit;
+}
+
+[data-testid="undelivered-owner-messages"] {
+  flex: none;
+  max-height: 25vh;
+  overflow: auto;
+}
+
+[data-testid="undelivered-owner-messages"] > div > strong {
+  display: block;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel-hi);
+}
+
+[data-testid="undelivered-owner-messages"] .dropped-queued-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+[data-testid="undelivered-owner-messages"] .dropped-queued-actions .undelivered-owner-resend {
+  font-weight: 700;
+}
+
+[data-testid="undelivered-owner-messages"] .dropped-queued-actions .undelivered-owner-dismiss {
+  font-weight: 600;
+}
+
+.undelivered-owner-error {
+  order: 2;
+  grid-column: 1 / -1;
+}
+
+.phone-cockpit [data-testid="undelivered-owner-messages"] {
+  padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right));
+}
+
+.phone-cockpit [data-testid="undelivered-owner-messages"] .btn {
+  min-height: 44px;
 }
 
 @container dropped-queued (max-width: 560px) {
@@ -4698,10 +4763,22 @@ button.file-chip { cursor: pointer; font: inherit; }
     justify-content: flex-end;
   }
 
-  .dropped-queued-text {
+  .dropped-queued-item > .dropped-queued-text {
     order: 1;
     flex: none;
     width: 100%;
+  }
+
+  [data-testid="undelivered-owner-messages"] .dropped-queued-item {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  [data-testid="undelivered-owner-messages"] .dropped-queued-item > .dropped-queued-text {
+    order: 0;
+  }
+
+  [data-testid="undelivered-owner-messages"] .dropped-queued-actions {
+    order: 1;
   }
 }
 
@@ -7283,7 +7360,6 @@ html[data-skin="final-mock"] .phone-more-warn-badge { border-radius: 2px; }
   color: var(--muted);
 }
 .phone-more.is-open { position: relative; z-index: 20; }
-.phone-drawer-backdrop { position: fixed; inset: 0; z-index: 19; background: transparent; }
 .phone-drawer {
   /* Size from the cockpit's real height (100%) so a limits/banner strip above .phone-cockpit never pushes the drawer bottom off screen. */
   max-height: calc(100% - var(--phone-bar-bottom, 61px) - 8px - env(safe-area-inset-bottom, 0px));
@@ -8498,9 +8574,9 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 .phone-actions { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; padding: 10px 10px calc(10px + env(safe-area-inset-bottom, 0px)); box-sizing: border-box; min-width: 0; }
 .phone-actions > * { flex: 0 0 auto; min-width: 0; }
 .phone-actions-empty { padding: 24px; text-align: center; }
-.phone-actions .boring-decision-card { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 12px; display: flex; flex-direction: column; gap: 8px; overflow-wrap: break-word; }
+.phone-actions .boring-decision-card { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 12px; display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
 .phone-actions .boring-decision-ask { font-weight: 650; }
-.phone-actions .boring-owner-action { display: grid; gap: 8px; min-width: 0; overflow-wrap: break-word; }
+.phone-actions .boring-owner-action { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .phone-actions button { min-height: 44px; }
 .phone-actions .boring-decision-choices { display: flex; flex-wrap: wrap; gap: 8px; }
 .phone-actions .boring-decision-choices > button { flex: 1 1 8rem; }

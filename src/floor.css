@@ -2736,6 +2736,18 @@ html[data-theme="light"] .floor-win .floor-tile.tone-live.is-selected {
   .floor-body {
     scroll-padding-bottom: 6px;
   }
+  .floor-approved-band {
+    flex-basis: auto;
+    flex-shrink: 0;
+    max-height: none;
+  }
+  .floor-approved-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  }
+  .floor-approved-card {
+    /* Keep width queries and let the card's content determine its height. */
+    container-type: inline-size;
+  }
   .floor-map {
     flex: 0 0 auto;
     max-height: none;

@@ -592,14 +592,14 @@ test("w27-l5: createManagedWorktree retries node_modules clone on an existing wo
 
     // 1. First create while main is mid-sync (.vs-deps-incomplete) -> returns "incomplete" with retry hint.
     writeFileSync(join(repo, "node_modules", ".vs-deps-incomplete"), "1");
-    const wt1 = createManagedWorktree(repo, "unit-l5-inc", { env, lockDir, warn: () => {} });
+    const wt1 = createManagedWorktree(repo, "unit-l5-inc", { unit: "folder l5", env, lockDir, warn: () => {} });
     assert.equal(wt1.nodeModules, "incomplete");
-    assert.match(wt1.nodeModulesNote || "", /worktree create|npm ci/i);
+    assert.ok(wt1.nodeModulesNote?.includes("vs worktree create 'folder l5' --branch unit-l5-inc"), wt1.nodeModulesNote);
     assert.equal(existsSync(join(wt1.path, "node_modules")), false);
 
     // Clear marker and re-run createManagedWorktree on the same branch: reuses worktree and clones node_modules.
     rmSync(join(repo, "node_modules", ".vs-deps-incomplete"), { force: true });
-    const wt1Retry = createManagedWorktree(repo, "unit-l5-inc", { env, lockDir, warn: () => {} });
+    const wt1Retry = createManagedWorktree(repo, "unit-l5-inc", { unit: "folder l5", env, lockDir, warn: () => {} });
     assert.equal(wt1Retry.path, wt1.path);
     assert.equal(wt1Retry.reused, true);
     assert.equal(wt1Retry.nodeModules, "hardlinked");
@@ -612,7 +612,7 @@ test("w27-l5: createManagedWorktree retries node_modules clone on an existing wo
     const wt2 = createManagedWorktree(repo, "unit-l5-lock", { env, lockDir, lockTimeoutMs: 40, warn: () => {} });
     rmSync(`${lockTarget}.lock`, { force: true });
     assert.equal(wt2.nodeModules, "lock-timeout");
-    assert.match(wt2.nodeModulesNote || "", /worktree create|npm ci/i);
+    assert.ok(wt2.nodeModulesNote?.includes("vs worktree create unit-l5-lock"), wt2.nodeModulesNote);
     assert.equal(existsSync(join(wt2.path, "node_modules")), false);
 
     // Lock released; re-run createManagedWorktree on the same branch -> clones node_modules.

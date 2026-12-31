@@ -37,6 +37,10 @@ import type { TimelinePromise } from "./timelinePromiseLogic";
 import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
 import { isTypingTarget } from "./squadFloorLogic";
 import { providerBoxes, USAGE_LIMITS_URL, type UsageLimits } from "./usageHelpers";
+import { SuiteProgressRow } from "./SuiteProgress.tsx";
+import { matchSuiteProgressForSelection, projectTimingForSuiteMatch, useSuiteProgress, type MatchedSuiteProgress } from "./suiteProgressStore.ts";
+import type { PaseoAgent } from "./agentTypes.ts";
+import type { FeatureRow } from "./featureTimelineLogic.ts";
 import "./floor.css";
 
 function hasOtherOpenOverlay(ownDrawer: HTMLElement | null): boolean {
@@ -66,6 +70,8 @@ export type FloorViewProps = {
   onOpenAgent?: (agentId: string) => void;
   onOpenDecide?: (target?: TimelineDecideTarget) => void;
   onAskOverlord?: (text?: string) => void;
+  /** True when the viewer is the owner and may poll the owner-only suite-progress feed. */
+  suiteEnabled?: boolean;
 };
 
 type ListDrawerKind = "moving" | "next" | "done" | "checking" | "ready" | null;
@@ -447,6 +453,7 @@ export function FloorView({
   onOpenAgent,
   onOpenDecide,
   onAskOverlord,
+  suiteEnabled = false,
 }: FloorViewProps) {
   // Single shared clock — runs while mounted and the tab is visible; activity elapsed/age labels freeze at lastSyncedMs when disconnected.
   const [now, setNow] = useState(() => Date.now());
@@ -516,11 +523,73 @@ export function FloorView({
   const isPhone = rootSize.w > 0 && rootSize.w <= 480;
   const colGap = isWide ? 10 : 8;
 
+  const suiteFeed = useSuiteProgress({ enabled: suiteEnabled && !!projectId, projectId });
+  const suiteFreshnessBucket = Math.floor(now / 15_000);
+  const suiteRoster = useMemo(() => {
+    const byId = new Map<string, PaseoAgent>();
+    for (const v of views) {
+      for (const m of v.members ?? []) if (m?.agent?.id) byId.set(m.agent.id, m.agent);
+      for (const l of v.lanes ?? []) for (const m of l.members ?? []) if (m?.agent?.id) byId.set(m.agent.id, m.agent);
+    }
+    return { byId, list: [...byId.values()] };
+  }, [views]);
+  const suiteProjection = useMemo(() => {
+    const matchByRowKey = new Map<string, MatchedSuiteProgress>();
+    const projectedRows: Record<string, FeatureTimelineTiming["rows"][string]> = {};
+    const sigParts: string[] = [];
+    if (projectId && suiteFeed.items.length > 0) {
+      const work = status?.work ?? [];
+      const evalNow = Date.now();
+      const rows: readonly FeatureRow[] = [...timing.timeline.shown, ...timing.timeline.quiet];
+      for (const row of rows) {
+        const rowWorkIds = row.workIds ?? (row.key.startsWith("work:") ? [row.key.slice(5)] : []);
+        const matched = matchSuiteProgressForSelection({
+          items: suiteFeed.items,
+          projectId,
+          rowKey: row.key,
+          rowWorkIds,
+          rowAgentIds: row.agentIds,
+          work,
+          agents: suiteRoster.list,
+        });
+        if (!matched) continue;
+        matchByRowKey.set(row.key, matched);
+        if (disconnected || !suiteFeed.live) continue;
+        const proj = projectTimingForSuiteMatch({
+          timing: timing.rows[row.key],
+          row,
+          matched,
+          agentsById: suiteRoster.byId,
+          now: evalNow,
+          feedLive: suiteFeed.live,
+        });
+        if (proj.timing && (proj.clearedQuietBadge || proj.clearedQuietFrozen)) {
+          projectedRows[row.key] = proj.timing;
+          sigParts.push(`${row.key}:${proj.clearedQuietBadge ? 1 : 0}:${proj.clearedQuietFrozen ? 1 : 0}`);
+        }
+      }
+    }
+    return { matchByRowKey, projectedRows, sig: sigParts.join("|") };
+    // suiteFreshnessBucket keeps expiry checks moving without rebuilding buildFloorModel on every 1s tick.
+  }, [projectId, suiteFeed.items, suiteFeed.live, disconnected, status?.work, timing, suiteRoster, suiteFreshnessBucket]);
+  const projectedRowsRef = useRef(suiteProjection.projectedRows);
+  projectedRowsRef.current = suiteProjection.projectedRows;
+  const effectiveTiming = useMemo(() => {
+    if (!suiteProjection.sig) return timing;
+    return {
+      ...timing,
+      rows: {
+        ...timing.rows,
+        ...projectedRowsRef.current,
+      },
+    };
+  }, [timing, suiteProjection.sig]);
+
   // Build model ONLY when data changes (NOT on every 1s clock tick).
   const model = useMemo(
     () =>
       buildFloorModel({
-        timing,
+        timing: effectiveTiming,
         groupsExtra,
         status,
         projectId,
@@ -531,7 +600,7 @@ export function FloorView({
         lastSyncedMs,
         isHidden: isLocallyHidden,
       }),
-    [timing, groupsExtra, status, projectId, views, promises, disconnected, lastSyncedMs, dismissTick],
+    [effectiveTiming, groupsExtra, status, projectId, views, promises, disconnected, lastSyncedMs, dismissTick],
   );
 
   // Brief highlight on real state change ONLY — never on first load or project switch.
@@ -603,6 +672,13 @@ export function FloorView({
   const lastSyncedLabel = formatSyncAge(lastSyncedMs, now, disconnected);
   const fuel = useAccountFuel(minuteBucket);
   const inspector: FloorInspectorTarget | null = selectedKey ? model.inspectors[selectedKey] ?? null : null;
+  const inspectorSuiteMatch = useMemo(() => {
+    if (!inspector || !inspector.rowKey) return null;
+    // Never show one piece's suite readout as if it describes a whole multi-piece tile.
+    const isTile = !inspector.key.startsWith("mv:") && !inspector.key.startsWith("ub:");
+    if (isTile && inspector.pieces.length > 1) return null;
+    return suiteProjection.matchByRowKey.get(inspector.rowKey) ?? null;
+  }, [inspector, suiteProjection.matchByRowKey]);
   const activeDrawerKey = inspector
     ? `insp:${inspector.key}`
     : listDrawer
@@ -1644,6 +1720,14 @@ export function FloorView({
                           const isSolo = model.moving.length === 1;
                           const isSpacious = model.moving.length === 2;
                           const lastActiveText = formatLastActiveLabel(card.lastActiveAt ?? null, activityNow, card.stalled);
+                          const turn = formatLiveDuration(card.turnStartedAt, card.turnElapsedText, activityNow);
+                          const age = formatLiveDuration(card.startedAt, card.elapsedText, activityNow);
+                          const title = card.title.trim().toLowerCase();
+                          const feature = card.featureTitle?.trim().toLowerCase();
+                          const featureContext = feature && title !== feature && !title.startsWith(`${feature} · `)
+                            ? card.featureTitle
+                            : null;
+                          const stepDetail = [card.stepText, featureContext].filter(Boolean).join(" · ");
                           const showPieces = card.pieces.length >= 2;
                           const showDeps = (isSolo || isSpacious) && (card.waitsOn.length > 0 || card.unblocks.length > 0);
                           const hasSparseSoloContent = isSolo && !showPieces && !showDeps;
@@ -1677,7 +1761,7 @@ export function FloorView({
                                 </span>
                                 <span className="floor-st-right">
                                   {lastActiveText && (
-                                    <span className={`floor-st-last-active state-${card.state}`} title={card.elapsedText ? `Total age: ${card.elapsedText}` : undefined}>
+                                    <span className={`floor-st-last-active state-${card.state}`}>
                                       {lastActiveText}
                                     </span>
                                   )}
@@ -1693,29 +1777,21 @@ export function FloorView({
                                 </span>
                               </div>
 
-                              {(card.workerLabel || card.stepText) && (() => {
-                                const titleLow = card.title.trim().toLowerCase();
-                                const featLow = card.featureTitle?.trim().toLowerCase() ?? "";
-                                const showFeat = Boolean(
-                                  card.stepRatio
-                                  && featLow
-                                  && featLow !== titleLow
-                                  && !titleLow.startsWith(`${featLow} · `),
-                                );
-                                const stepWithFeat = card.stepText && showFeat
-                                  ? `${card.stepText} · ${card.featureTitle}`
-                                  : card.stepText;
-                                return (
+                              {(card.workerLabel || stepDetail || turn || age) && (
                                 <div className="floor-st-meta">
                                   <span className="floor-st-meta-left">
                                     {card.workerLabel && (
                                       <span className="floor-st-worker" title={card.workerLabel}>{card.workerLabel}</span>
                                     )}
+                                    {(turn || age) && (
+                                      <span className="floor-st-started" data-testid="floor-st-ages">
+                                        {[turn && `Turn ${turn}`, age && `Feature age ${age}`].filter(Boolean).join(" · ")}
+                                      </span>
+                                    )}
                                   </span>
-                                  {stepWithFeat && <span className="floor-st-step" title={stepWithFeat}>{stepWithFeat}</span>}
+                                  {stepDetail && <span className="floor-st-step" title={stepDetail}>{stepDetail}</span>}
                                 </div>
-                                );
-                              })()}
+                              )}
 
                               {card.doing && (
                                 <div className="floor-st-doing" data-testid="floor-st-doing" title={card.doing}>
@@ -2278,7 +2354,7 @@ export function FloorView({
                 const liveTotal = formatLiveDuration(inspector.startedAt, inspector.elapsedText, activityNow);
                 return (
                   <>
-                    {lastActive && <span>{`Last active: ${lastActive === "active now" ? "now" : lastActive.replace(/^last active\s+/i, "")}`}</span>}
+                    {lastActive && <span>{`${inspectorSuiteMatch ? "Last agent activity" : "Last active"}: ${lastActive === "active now" ? "now" : lastActive.replace(/^last active\s+/i, "")}`}</span>}
                     {liveTurn && <span>{`Current turn age: ${liveTurn}`}</span>}
                     {liveTotal && (
                       <span>{`${inspector.startedLabel ? `${inspector.startedLabel} · ` : ""}Total age: ${liveTotal}`}</span>
@@ -2287,6 +2363,14 @@ export function FloorView({
                 );
               })()}
             </div>
+
+            {inspectorSuiteMatch && (
+              <SuiteProgressRow
+                item={inspectorSuiteMatch.item}
+                lastKnown={!suiteFeed.live || disconnected}
+                compact
+              />
+            )}
 
             {inspector.chunks.length > 0 && <ChunkStrip chunks={inspector.chunks} title={inspector.chunksTitle} />}
 
@@ -2390,16 +2474,23 @@ export function FloorView({
                   </button>
                 )
               )}
-              {inspector.featureKey && onOpenFeature && (
-                <button
-                  type="button"
-                  className="floor-btn floor-btn-cyan"
-                  data-testid="floor-insp-feature"
-                  onClick={() => onOpenFeature(inspector.featureKey!)}
-                >
-                  Open feature
-                </button>
-              )}
+              {(() => {
+                // For row inspectors (moving / unblock), open the exact timeline row rather than a synthetic group key so FeatureDetailView matches the inspected work item.
+                const openFeatureKey =
+                  (inspector.key.startsWith("mv:") || inspector.key.startsWith("ub:")) && inspector.rowKey
+                    ? inspector.rowKey
+                    : inspector.featureKey;
+                return openFeatureKey && onOpenFeature ? (
+                  <button
+                    type="button"
+                    className="floor-btn floor-btn-cyan"
+                    data-testid="floor-insp-feature"
+                    onClick={() => onOpenFeature(openFeatureKey)}
+                  >
+                    Open feature
+                  </button>
+                ) : null;
+              })()}
               {inspector.agentId && onOpenAgent && (
                 <button
                   type="button"

@@ -3,7 +3,7 @@
 //
 //   roles[<role key>] = {
 //     name, tier ("top"|"mid"|"cheap"), providers: [family, ...]   // preference order walked on cap/quota
-//     providersExplicit?: true                                    // keep even an exact historical default
+//     providersExplicit?: true                                    // apply the saved order at every tier
 //     prompt, mcpExtras?, icon?, color?, brief?                     // from the role's own profile on its first provider
 //     modes: { [family]: { modeId, effort?, featureValues?, prompt?, mcpExtras?, from? } }
 //   }
@@ -185,11 +185,12 @@ export function normalizeRole(raw, fallback = null) {
   let providers = Array.isArray(r.providers)
     ? [...new Set(r.providers.map((p) => routeProviderFamily(p)).filter(Boolean))]
     : [];
+  const providersExplicit = providers.length > 0 && r.providersExplicit === true;
   if (!providers.length) providers = fb.providers ? [...fb.providers] : [];
   if (!name || !tier || !providers.length) return null;
   const out = { name, tier, providers, prompt: typeof r.prompt === "string" ? r.prompt : "" };
   // Preserve deliberate choices through Settings saves, even when they match a retired default.
-  if (r.providersExplicit === true) out.providersExplicit = true;
+  if (providersExplicit) out.providersExplicit = true;
   const extras = cleanExtras(r.mcpExtras);
   if (extras?.length) out.mcpExtras = extras;
   for (const k of ["icon", "color", "brief"]) if (typeof r[k] === "string") out[k] = r[k];
@@ -463,7 +464,12 @@ export function loadRoles(filePath) {
   }
   const version = parsed ? profilesSchemaVersion(parsed) : 0;
   if (version >= PROFILES_SCHEMA_VERSION && hasRoles(parsed.roles)) {
-    return { schemaVersion: version, roles: normalizeRoles(parsed.roles, { profiles: parsed.profiles, effortPolicy: parsed.roleEffortPolicy }), source: "v2" };
+    const roles = normalizeRoles(parsed.roles, { profiles: parsed.profiles, effortPolicy: parsed.roleEffortPolicy });
+    // Older unmarked built-in lists still supply eligible providers for automatic ordering.
+    for (const [key, role] of Object.entries(roles)) {
+      role.providersExplicit = role.providersExplicit === true || !Object.hasOwn(ROLE_TABLE, key);
+    }
+    return { schemaVersion: version, roles, source: "v2" };
   }
   const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.profiles) ? parsed.profiles : null;
   if (list?.length) {

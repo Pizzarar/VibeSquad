@@ -583,6 +583,32 @@ test("usa-67: deliberate cap classification distinguishes manual/cli caps from a
   assert.equal(isProviderDeliberatelyCapped("deepseek", { opencode: { reason: "insufficient balance: x" } }), false);
 });
 
+test("past-due provider billing reasons take precedence over manual cap markers", () => {
+  for (const reason of [
+    "payment past due",
+    "Error: Your payment is past due. Update your payment method.",
+    "402 Payment Past Due",
+    "billing past due",
+    "account past due",
+    "subscription past due",
+  ]) {
+    assert.equal(isDeliberateCap({ source: "manual", reason }), false, reason);
+    assert.equal(isDeliberateCap(`manual: ${reason}`), false, reason);
+  }
+});
+
+test("past-due file errors do not override manual cap markers", () => {
+  for (const reason of [
+    "Error: Invoice past due report could not be loaded",
+    "Error: Past-due invoice.pdf could not be read",
+    "Error: Account past due report could not be loaded",
+    "Error: Could not read Payment past due.pdf",
+  ]) {
+    assert.equal(isDeliberateCap({ source: "manual", reason }), true, reason);
+    assert.equal(isDeliberateCap(`manual: ${reason}`), true, reason);
+  }
+});
+
 test("usa-67: manual cap skips alert without persisting state; lifting cap fires once; balance-fault auto cap still fires; no caps unchanged", async () => {
   const home = makeHome();
   const capFile = path.join(home, "capped-providers.json");

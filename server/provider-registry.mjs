@@ -595,6 +595,7 @@ const providerEntries = {
     legacyTurnCap: "other",
     cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
     adapter: "acp",
+    compact: { focus: false, runtime: true },
     acpThinkingConfig: true,
     process: {
       wrapped: /@(?:zed-industries|agentclientprotocol)[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i,
@@ -1310,12 +1311,45 @@ export function providerUsesThinkingSuffixes(provider) {
   return Boolean(PROVIDERS[provider]?.modelDrift?.thinkingSuffixes);
 }
 
-/** Split an effort-suffixed model id ("gemini-4-neon-high") into { base: "gemini-4-neon", effort: "high" }. */
-export function splitThinkingSuffix(modelId) {
+function advertisedModelId(model) {
+  return String((typeof model === "string" ? model : model?.modelId ?? model?.id) ?? "").trim();
+}
+
+/** Split only staged effort variants. A suffix-shaped ending can be part of a model's actual ID. */
+export function splitThinkingSuffix(modelId, available = []) {
   const id = String(modelId ?? "").trim();
   const match = THINKING_SUFFIX_RE.exec(id);
   if (!match) return { base: id, effort: null };
-  return { base: id.slice(0, match.index), effort: match[1].toLowerCase() };
+  const base = id.slice(0, match.index);
+  const effort = match[1].toLowerCase();
+  const key = base.toLowerCase();
+  const slash = key.lastIndexOf("/");
+  const head = slash < 0 ? "" : key.slice(0, slash);
+  const pool = head && poolOfKey(head);
+  const runner = pool ? ROUTE_POOLS[pool].runner : head && providerOfAlias(head);
+  const findRow = model => {
+    const row = rowsById.get(model);
+    if (row || !providerUsesThinkingSuffixes(runner)) return row;
+    const qualified = rowsById.get(model.slice(slash + 1));
+    return qualified?.provider === runner && (!pool || qualified.pool === pool) ? qualified : undefined;
+  };
+  const exactRow = findRow(id.toLowerCase());
+  const baseRow = findRow(key);
+  const isBound = (row, level) => providerUsesThinkingSuffixes(row?.provider)
+    && row.bestRoles.some(role => role.thinking === level);
+  // Built-in lines can be registered as a base (Neon) or an effort-bound row (agy Claude).
+  const isRegisteredVariant = exactRow
+    ? (exactRow === baseRow && providerUsesThinkingSuffixes(exactRow.provider)) || isBound(exactRow, effort)
+    : providerUsesThinkingSuffixes(baseRow?.provider) || THINKING_SUFFIX_ORDER.some(level =>
+      isBound(findRow(`${key}-${level}`), level));
+  if (isRegisteredVariant) return { base, effort };
+  if (exactRow || !Array.isArray(available) || available.some(model => advertisedModelId(model) === id)) {
+    return { base: id, effort: null };
+  }
+  const stagedBase = available.find(model => advertisedModelId(model) === base);
+  return Array.isArray(stagedBase?.thinkingOptions) && stagedBase.thinkingOptions.some(option => option?.id === effort)
+    ? { base, effort }
+    : { base: id, effort: null };
 }
 
 /** Concrete effort-suffixed variant id that will launch on thinkingSuffixes providers (else `model`).
@@ -1327,7 +1361,8 @@ export function effortVariantModel(provider, model, effort) {
   if (!providerUsesThinkingSuffixes(runner)) return model;
   const row = modeRow(model);
   if (!row || row.provider !== runner) return model;
-  const { base } = splitThinkingSuffix(model);
+  const { base, effort: inlineEffort } = splitThinkingSuffix(model);
+  if (!inlineEffort && THINKING_SUFFIX_RE.test(base)) return model;
   return base ? `${base}-${String(effort).trim().toLowerCase()}` : model;
 }
 
@@ -1337,13 +1372,13 @@ export function effortVariantModel(provider, model, effort) {
 export function resolveSuffixedModelId(modelOrBase, effort = "", available = []) {
   const raw = String(modelOrBase ?? "").trim();
   if (!raw) return "";
-  const { base, effort: inlineEffort } = splitThinkingSuffix(raw);
+  const { base, effort: inlineEffort } = splitThinkingSuffix(raw, available);
   const wantEffort = String(effort ?? "").trim().toLowerCase() || inlineEffort || "";
   const ids = (Array.isArray(available) ? available : [])
-    .map((m) => (typeof m === "string" ? m : m?.modelId ?? m?.id))
-    .map((id) => String(id ?? "").trim())
+    .map(advertisedModelId)
     .filter(Boolean);
   const variants = ids.filter((id) => {
+    // The advertised ID itself is exact, so only registered variants can be siblings.
     const parsed = splitThinkingSuffix(id);
     return parsed.effort !== null && parsed.base === base;
   });
@@ -1380,9 +1415,9 @@ export function resolveModelRequest(want, available = [], effort = '', provider 
     if (ids.includes(sibling)) return sibling;
   }
   const bound = effort && rowsById.get(wantStr.toLowerCase());
-  const suffix = bound && bound.id === want && !bound.routeId && want.match(EFFORT_SUFFIX);
-  if (suffix && suffix[1] !== effort) {
-    const sibling = `${want.slice(0, -suffix[0].length)}-${effort}`;
+  const suffix = bound && bound.id === want && !bound.routeId && splitThinkingSuffix(want);
+  if (suffix?.effort && suffix.effort !== effort) {
+    const sibling = `${suffix.base}-${effort}`;
     return ids.includes(sibling) ? sibling : null;
   }
   const row = rowsById.get(want);

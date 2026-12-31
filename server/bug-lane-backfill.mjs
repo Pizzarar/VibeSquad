@@ -102,6 +102,7 @@ export async function persistTemplateReconcile(rootDir) {
   }
   const home = vibesquadHome();
   const seenFile = path.join(home, SEEN_FILE);
+  if (isForbiddenRealHome(seenFile)) return { changed, auto: rec.auto, logOnly: rec.logOnly };
   const seen = readJsonFileWithBom(seenFile, { fallback: {} }).value ?? {};
   const seenNext = { ...seen };
   for (const t of rec.teams) {

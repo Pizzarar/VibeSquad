@@ -818,6 +818,20 @@ export function withHeadlessGpuFlag(options) {
 }
 
 /**
+ * idea-4522: Playwright's default Chromium args include --enable-unsafe-swiftshader, so headless snap
+ * Chromium still spawns a separate --type=gpu-process even with --disable-gpu. Under parallel suite
+ * load, snap confinement can fail that child launch with error_code=1002 and kill the browser fatally.
+ * Running SwiftShader in-process avoids spawning the GPU child process while keeping WebGL and screenshots working.
+ */
+export function withSnapInProcessGpuFlag(options) {
+  const opts = options ?? {};
+  if (opts.headless === false || opts.ignoreDefaultArgs === true) return options;
+  const args = Array.isArray(opts.args) ? opts.args : [];
+  if (args.some((a) => /^--(?:in-process-gpu|enable-gpu)(?:=|$)/.test(String(a)))) return options;
+  return { ...opts, args: [...args, "--in-process-gpu"] };
+}
+
+/**
  * Wrap a loaded Playwright module so plain `chromium.launch()` / `launchPersistentContext()` / `launchServer()` and
  * `chromium.executablePath()` default to the resolved host/snap-safe `exe` instead of Playwright's cached binary under
  * `~/.cache/ms-playwright` (idea-3031). Explicit `executablePath` or `channel` options are always respected.
@@ -886,6 +900,7 @@ export function withDefaultBrowserExecutable(mod, { exe = findBrowser(), applyTm
     try {
       let launchInput = withGpu;
       if (iso.isSnap) {
+        launchInput = withSnapInProcessGpuFlag(launchInput);
         const snapTmpFallback = iso.overrideTmpdir || iso.parentDir || (iso.isoDir ? path.dirname(iso.isoDir) : null);
         const forceTmpdir = Boolean(iso.overrideTmpdir);
         const isoHome = iso.home ?? os.homedir();
@@ -1676,37 +1691,25 @@ export async function withBrowserSession({
 } = {}, fn) {
   let server = null;
   let baseUrl = "";
-  let browser = null;
   let forceClose = false;
-  let preLaunchKids = null;
-  const spawnedKids = new Set();
-  const captureNewKids = () => {
-    if (!preLaunchKids) return [];
-    for (const h of activeChildHandles()) {
-      if (!preLaunchKids.has(h)) spawnedKids.add(h);
-    }
-    return [...spawnedKids];
-  };
-
-  let slot = null; // idea-3277: held from launch to teardown so only a few Chromium sessions run at once suite-wide
+  let attempt;
+  let firstPageFailure;
   let workTimer = null;
   let workController = null;
   let sessionSignal = signal;
-  let gracefulCleanup = null;
-  let forcedCleanup = null;
-  const teardown = (force = false) => {
+  let serverCleanup;
+  const closeAttempt = (current, force) => {
+    if (!current) return;
     if (force) {
-      forcedCleanup ??= Promise.all([
-        closeServer(server, closeTimeoutMs),
-        closeBrowser(browser, { timeoutMs: closeTimeoutMs, force: true, extraProcs: captureNewKids() }),
-      ]);
-      return forcedCleanup;
+      current.forcedCleanup ??= closeBrowser(current.browser, { timeoutMs: closeTimeoutMs, force, extraProcs: current.captureNewKids() });
+      return current.forcedCleanup;
     }
-    gracefulCleanup ??= Promise.all([
-      closeServer(server, closeTimeoutMs),
-      closeBrowser(browser, { timeoutMs: closeTimeoutMs, force: false, extraProcs: captureNewKids() }),
-    ]);
-    return gracefulCleanup;
+    current.gracefulCleanup ??= closeBrowser(current.browser, { timeoutMs: closeTimeoutMs, force, extraProcs: current.captureNewKids() });
+    return current.gracefulCleanup;
+  };
+  const teardown = (force = false) => {
+    serverCleanup ??= closeServer(server, closeTimeoutMs);
+    return Promise.all([serverCleanup, closeAttempt(attempt, force)]);
   };
 
   const onAbort = () => {
@@ -1726,6 +1729,33 @@ export async function withBrowserSession({
       throw err;
     }
   };
+  const launch = async (slot) => {
+    const preLaunchKids = activeChildHandles();
+    const spawnedKids = new Set();
+    const current = {
+      slot,
+      captureNewKids() {
+        for (const h of activeChildHandles()) {
+          if (!preLaunchKids.has(h)) spawnedKids.add(h);
+        }
+        return [...spawnedKids];
+      },
+    };
+    attempt = current;
+    const launchPromise = Promise.resolve().then(() => runWithSlotHeld(() =>
+      chromium.launch(withHeadlessGpuFlag({ executablePath: exe, headless, args, timeout: launchTimeoutMs })),
+    ));
+    launchPromise.then(
+      (browser) => {
+        if (forceClose || sessionSignal?.aborted) {
+          void closeBrowser(browser, { timeoutMs: closeTimeoutMs, force: true, extraProcs: current.captureNewKids() });
+        }
+      },
+      () => {},
+    );
+    current.browser = await step("chromium.launch", () => launchPromise, launchTimeoutMs + 2_000);
+    current.captureNewKids();
+  };
 
   try {
     if (ensure) {
@@ -1740,8 +1770,11 @@ export async function withBrowserSession({
     // Only a real Playwright BrowserType queues: the hang-guard tests inject fakes under 2s deadlines that a queue wait would eat.
     const isRealBrowser = typeof chromium?.name === "function";
     const effectiveWorkTimeoutMs = resolveWorkTimeoutMs({ workTimeoutMs, chromium });
-    if (isRealBrowser) {
-      slot = await acquireBrowserSlot({ signal, waitMs: slotWaitMs }); // outside any step(): queueing must not eat the launch/step/work deadlines
+    // The initial queue stays outside the work deadline. Retry acquisition shares the running work deadline.
+    const slot = isRealBrowser ? await acquireBrowserSlot({ signal, waitMs: slotWaitMs }) : null;
+    if (signal?.aborted) {
+      slot?.release();
+      signal.throwIfAborted();
     }
     if (effectiveWorkTimeoutMs > 0) {
       workController = new AbortController();
@@ -1752,21 +1785,23 @@ export async function withBrowserSession({
       workController.signal.addEventListener("abort", onAbort, { once: true });
       sessionSignal = signal ? AbortSignal.any([signal, workController.signal]) : workController.signal;
     }
-    preLaunchKids = activeChildHandles();
-    const launchPromise = Promise.resolve().then(() => runWithSlotHeld(() =>
-      chromium.launch(withHeadlessGpuFlag({ executablePath: exe, headless, args, timeout: launchTimeoutMs })),
-    ));
-    launchPromise.then(
-      (b) => {
-        if (forceClose || sessionSignal?.aborted) {
-          void closeBrowser(b, { timeoutMs: closeTimeoutMs, force: true, extraProcs: captureNewKids() });
-        }
-      },
-      () => {},
-    );
-    browser = await step("chromium.launch", () => launchPromise, launchTimeoutMs + 2_000);
-    captureNewKids();
+    await launch(slot);
 
+    let startupOnly = isRealBrowser && inTestContext();
+    let pageRequested = false;
+    let restarting;
+    const restartBrowser = async (failed) => {
+      await closeAttempt(failed, true);
+      failed.slot?.release();
+      sessionSignal?.throwIfAborted();
+      const nextSlot = await acquireBrowserSlot({ signal: sessionSignal, waitMs: slotWaitMs, throwOnTimeout: true });
+      if (sessionSignal?.aborted) {
+        nextSlot.release();
+        sessionSignal.throwIfAborted();
+      }
+      forceClose = false;
+      await launch(nextSlot);
+    };
     const openPage = async ({
       label = "openPage",
       contextOptions = {},
@@ -1777,31 +1812,68 @@ export async function withBrowserSession({
       waitUntil = "domcontentloaded",
       defaultTimeout = stepTimeoutMs,
     } = {}) => {
-      const context = await step(`${label}: browser.newContext`, () => browser.newContext(contextOptions));
-      try {
-        context.setDefaultTimeout?.(defaultTimeout);
-        context.setDefaultNavigationTimeout?.(defaultTimeout);
-        if (initScript) await step(`${label}: context.addInitScript`, () => context.addInitScript(initScript));
-        if (routes) await step(`${label}: installRoutes`, () => routes(context));
-        for (const [pattern, handler] of routeHandlers) {
-          await step(`${label}: context.route(${pattern})`, () => context.route(pattern, handler));
+      // Caller-provided route setup can run arbitrary code. Only replay built-in setup and registrations.
+      if (pageRequested || (routes && routes !== installRoutes)) startupOnly = false;
+      pageRequested = true;
+      if (restarting) await restarting;
+      let retried = false;
+      const pageLabel = `${label}: context.newPage`;
+      for (;;) {
+        const current = attempt;
+        const context = await step(`${label}: browser.newContext`, () => current.browser.newContext(contextOptions));
+        let pageStartedAt;
+        try {
+          context.setDefaultTimeout?.(defaultTimeout);
+          context.setDefaultNavigationTimeout?.(defaultTimeout);
+          if (initScript) await step(`${label}: context.addInitScript`, () => context.addInitScript(initScript));
+          if (routes) await step(`${label}: installRoutes`, () => routes(context));
+          for (const [pattern, handler] of routeHandlers) {
+            await step(`${label}: context.route(${pattern})`, () => context.route(pattern, handler));
+          }
+          pageStartedAt = performance.now();
+          const page = await step(pageLabel, () => context.newPage());
+          pageStartedAt = undefined;
+          if (retried) firstPageFailure = undefined;
+          startupOnly = false;
+          page.setDefaultTimeout?.(defaultTimeout);
+          page.setDefaultNavigationTimeout?.(defaultTimeout);
+          if (url) await step(`${label}: page.goto`, () => page.goto(url, { waitUntil, timeout: defaultTimeout }));
+          return { context, page };
+        } catch (err) {
+          const pageTimeout = err?.message === `${pageLabel} timed out after ${stepTimeoutMs}ms`
+            || (err?.name === "TimeoutError" && /^context\.newPage: Timeout \d+ms exceeded/.test(err.message));
+          const retryable = startupOnly && pageStartedAt !== undefined && pageTimeout && !sessionSignal?.aborted;
+          if (retryable) {
+            const elapsedMs = Math.round(performance.now() - pageStartedAt);
+            firstPageFailure = {
+              error: err,
+              details: `slot ${current.slot?.slot ?? -1}, context.newPage elapsed ${elapsedMs}ms: ${err.stack ?? err.message}`,
+            };
+          }
+          // Closing the failed context also closes any page that appeared after the deadline.
+          await withStepTimeout(`${label}: context.close`, () => context.close?.(), closeTimeoutMs).catch(() => {});
+          if (!retryable || !startupOnly || sessionSignal?.aborted) throw err;
+          startupOnly = false;
+          retried = true;
+          console.warn(`[browser-session] retrying page startup once; ${firstPageFailure.details}`);
+          restarting = restartBrowser(current);
+          await restarting;
         }
-        const page = await step(`${label}: context.newPage`, () => context.newPage());
-        page.setDefaultTimeout?.(defaultTimeout);
-        page.setDefaultNavigationTimeout?.(defaultTimeout);
-        if (url) await step(`${label}: page.goto`, () => page.goto(url, { waitUntil, timeout: defaultTimeout }));
-        return { context, page };
-      } catch (err) {
-        // idea-2924: never leak a half-opened context when addInitScript / routes / newPage / goto fails or times out.
-        await withStepTimeout(`${label}: context.close`, () => context.close?.(), closeTimeoutMs).catch(() => {});
-        throw err;
       }
     };
 
+    const runBody = () => fn({
+      // A caller using the browser or running a step directly may already have test work in progress.
+      get browser() { startupOnly = false; return attempt.browser; },
+      server,
+      baseUrl,
+      step(...args) { startupOnly = false; return step(...args); },
+      openPage,
+    });
     if (!workController) {
-      return await fn({ browser, server, baseUrl, step, openPage });
+      return await runBody();
     }
-    const fnPromise = Promise.resolve().then(() => fn({ browser, server, baseUrl, step, openPage }));
+    const fnPromise = Promise.resolve().then(runBody);
     fnPromise.catch(() => {});
     return await new Promise((resolve, reject) => {
       const onWorkAbort = () => {
@@ -1819,11 +1891,16 @@ export async function withBrowserSession({
       );
     });
   } catch (err) {
+    const browser = attempt?.browser;
     if (browser && isBrowserClosedError(err)) {
       const info = browser?.[CONSUME_BROWSER_CRASH_LOG]?.();
       if (info?.full && err && typeof err === "object" && typeof err.message === "string" && !err.message.includes("-- chromium log --") && !err.message.includes("-- playwright browser stderr --")) {
         err.message += `\n${info.full}`;
       }
+    }
+    if (firstPageFailure) {
+      const errors = new Set([firstPageFailure.error, err]);
+      throw new AggregateError(errors, `${err?.message ?? err}\nFirst page startup failure: ${firstPageFailure.details}`);
     }
     throw err;
   } finally {
@@ -1833,7 +1910,7 @@ export async function withBrowserSession({
     try {
       await teardown(forceClose || !!sessionSignal?.aborted);
     } finally {
-      slot?.release();
+      attempt?.slot?.release();
     }
   }
 }

@@ -34,11 +34,12 @@ import {
 } from "../server/inbox.mjs";
 import { moveInboxCard } from "../server/inbox-move.mjs";
 import { validatePlanPath } from "../server/plan-log.mjs";
-import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYouFields } from "../server/needs-you-fields.mjs";
+import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYouFields, validateNeedsYouSlot } from "../server/needs-you-fields.mjs";
 
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
-import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
+import { agentDisplayStatus } from "../server/agent-display-status.mjs";
+import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, readRunnerCwdSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { historyWaiverAudited, waiverAudited } from "../server/review-waiver.mjs";
 import { canonicalOverrideLane, formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
@@ -47,6 +48,7 @@ import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTur
 import { reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
+import { isForbiddenRealHome } from "../server/test-guard.mjs";
 import { resolveTeam as resolveRegistryTeam } from "../server/registry-resolve.mjs";
 import {
   addTimelinePromisePiece,
@@ -311,6 +313,7 @@ const PROPOSAL_FIELDS = new Set(Object.values(PROPOSAL_WRITES).flatMap(({ fields
 
 export function parseArgs(argv) {
   const flags = { _: [], ref: [], alt: [] };
+  let reasonConsumedOption = false;
   const valued = new Set([
     "reason",
     "toSquad",
@@ -332,6 +335,7 @@ export function parseArgs(argv) {
     "delete",
     "archive",
     "park",
+    "waitForEvidence",
     "accept",
     "ownerGo",
     "reject",
@@ -406,10 +410,13 @@ export function parseArgs(argv) {
     "lean",
     "alt",
     "kind",
+    "gate",
     "verb",
     "args",
     "closes",
     "dupOf",
+    "slot",
+    "replaces",
     "stepTimeout",
     "hit",
     "reproJson",
@@ -498,6 +505,7 @@ export function parseArgs(argv) {
     const proposal = flags._[0] === "proposal";
     const pref = flags._[0] === "pref";
     const review = ["evidence", "version", "judgment", "review-waiver"].includes(flags._[0]);
+    const logFlagNeedsValue = flags._[0] === "log" && (key === "slot" || key === "replaces" || key === "gate");
     if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
     const commandValue = (proposal && (PROPOSAL_FIELDS.has(key) || key === "sha"))
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
@@ -525,13 +533,14 @@ export function parseArgs(argv) {
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment" || (flags._[0] === "task" && key === "reason")) && value.startsWith("--"))) {
+      if (value === undefined || ((proposal || pref || review || logFlagNeedsValue || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment" || (flags._[0] === "task" && key === "reason")) && value.startsWith("--"))) {
         throw new Error(flags._[0] === "task" && key === "reason" ? '--reason needs a value (use --reason "" to clear)' : `--${rawKey} needs a value`);
       }
     }
     if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
       throw new Error("--owner-go needs a non-empty approval reference");
     }
+    if (key === "reason" && inline === undefined && value.startsWith("--")) reasonConsumedOption = true;
     if (flags._[0] === "review-waiver" && key === "branch") (flags.branches ??= []).push(value);
     else if (flags._[0] === "review-waiver" && key === "commit") (flags.commits ??= []).push(value);
     else if (flags._[0] === "review-waiver" && key === "writer") (flags.writers ??= []).push(...value.split("+").filter(Boolean));
@@ -543,6 +552,9 @@ export function parseArgs(argv) {
     else if (key === "alt") flags.alt.push(value);
     else flags[key] = value;
     if (key === "team") (flags.teamList ??= []).push(value); // E6c: `vs pair --team a --team b,c`
+  }
+  if (flags._[0] === "lead" && flags._[1]?.toLowerCase() === "handoff" && reasonConsumedOption) {
+    throw new Error("--reason needs a value");
   }
   if (flags._[0] === "review-waiver" && flags.all && argv.some(arg => arg.startsWith("--all=")))
     throw new Error("--all takes no value");
@@ -680,11 +692,13 @@ function readLog(identity) {
 }
 
 function appendLog(identity, entry) {
+  const teamFile = logFile(identity);
+  const laneFile = laneLogFile(identity);
+  if (isForbiddenRealHome(teamFile) || isForbiddenRealHome(laneFile)) return;
   fs.mkdirSync(identity.teamDir, { recursive: true });
   const line = JSON.stringify(entry) + "\n";
-  fs.appendFileSync(logFile(identity), line, "utf8");
+  fs.appendFileSync(teamFile, line, "utf8");
   try {
-    const laneFile = laneLogFile(identity);
     fs.mkdirSync(path.dirname(laneFile), { recursive: true });
     fs.appendFileSync(laneFile, line, "utf8");
   } catch {
@@ -730,6 +744,9 @@ function formatEntry(entry) {
 
 const buddyRestartUsage = () => `vs buddy restart --lane <code> [--reason "<why>"] [--profile "<Brainstorm profile>" | --provider <id>] (active providers: ${activeCoordinatorProviderIds().join(", ") || "none"})`;
 
+const leadUsage = `vs lead handoff [--lane <code>] [--steer "<note>"] [--reason "<why>"] [--force] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]`;
+const leadHandoffHelp = 'Pass --reason "<why>" if wedged or the owner asked. For a healthy self-handoff, --force still requires --reason.';
+
 const usage = () => `vs — VibeSquad team log, live roster, profiles, handoff packet, and idea inbox
 
 Usage:
@@ -740,8 +757,9 @@ Usage:
   vs log <type> "<text>" [--ref <ref>...]
   vs log --since-me [--limit <N>] [--peek]
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
-  vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id)
+  vs log needs-you "<ask>" [--gate secrets|delete|money|tierA-security|irreversible|public-outward] [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; missing/unknown --gate warns and records gate=none; legacy master-push/scope-change stay readable on old logs; free-text without flags still works; prints the Decision Desk id)
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
+    [--slot <key>] [--replaces <id>]   supersede open asks in the same Squad by slot key (1–64 characters from a-z, 0-9, ".", "_" and "-") or Decision Desk id, subject to --closes authorization
   vs log decision ["<why>"] --closes <decision-id|last> [--dup-of <decision-id>]   withdraw/close a Decision Desk card that is duplicate or obsolete (never counts as an owner answer/approval; last = your own newest open needs-you); the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner
   vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a 15-min caller-bound Review-pin authorization record (owner or Squad Overlord; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp
   vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]   issue a standing lane-scoped Review-pin window (owner or Squad Overlord, max 12h; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>][; <note>]" and prints the --override-auth-ref timestamp
@@ -753,6 +771,8 @@ Usage:
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
   vs inbox move <idea-N> --to-squad <squad id or name> [--reason "<why>"] [--dry-run]   owner or live Overlord of the card's Squad: move an open card to another Squad's inbox
   vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
+  vs inbox triage --wait-for-evidence <cardId>   hold an accepted card from idle kicks until a newer evidence entry in its lane
+    Record qualifying evidence with vs log done "<evidence>" --ref evidence:<cardId>.
   vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...> [--until <YYYY-MM-DD|ISO>] [--owner-principle]
     --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again. Owner-principle cards require --until.
     Triage is available to the card's Squad leads/Buddies and the owner.
@@ -849,7 +869,7 @@ Usage:
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>] [--feature "<title>"]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
     Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision (authorizes a provider/model pin only, never waives writer-family or Tier A checks): either a 15-min caller-bound record (vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>) or a standing lane-scoped window up to 12h (vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]). Text after the first ";", " -- " or newline is an annotation, ignored for matching.
-  vs lead handoff [--lane <code>] [--steer "<note>"] [--reason "<why>"] [--force] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (healthy self-handoff is refused; pass --reason if wedged; --profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
+  ${leadUsage}   hand the lane's lead to a successor (${leadHandoffHelp} --profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--server-only] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). --server-only bounces serve.mjs only (zero drain on POSIX when runner closure + pending["runner-restart"] are clean; refused when server-only is not possible—run vs restart request for a full restart with a drain). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
   vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] [--force-full] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately after a quiet period. A successful restart queues normal requests for 15 minutes from its finish. --urgent bypasses the cooldown. --force-full skips the server-only fast path and runs a full drain + runner restart. Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
     Only if the owner asks, --window queues for the next fixed UTC window (13:00Z / 21:00Z; VS_RESTART_WINDOWS="HH:MM,HH:MM" overrides). Window requests batch while queued and are refused during a drain or fire. An immediate request promotes queued tips.
@@ -893,7 +913,7 @@ Usage:
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
   vs archive <agent>   archive a single agent
-  vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json] | sweep [--apply] [--here] [--keeps [--json]] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch; --orphan creates an unborn branch, also auto-selected when the repo has no commits yet; default sparse checkout omits root /docs/shots, /docs/ux-*, /artifacts, /scratch when present, pass --full for the whole tree)
+  vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json] | sweep [--apply] [--here] [--keeps [--json]] | retention [--apply] [--days N] [--summary] [--here] | restore <unit> [--repo <path>] | cleanup-projects [--apply] | root   managed git worktrees in the sanctuary (default base: origin/<default> after a bounded fetch; pass <base-ref> or --base <ref> to branch from a specific commit, tag, or branch; --orphan creates an unborn branch, also auto-selected when the repo has no commits yet; default sparse checkout omits root /docs/shots, /docs/ux-*, /artifacts, /scratch when present, pass --full for the whole tree; --branch uses the named branch in the unit folder)
   vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; place .vs-keep at the unit directory root to pin it; each lane owns cleanup when its units close, merge, or are abandoned
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
   vs archive --sweep [--apply]   long-done worker sweep across all Squads (same predicate as the 5-min sweep): dry run by default, --apply archives; needs the running server
@@ -986,6 +1006,14 @@ async function commandLog(flags) {
   }
   const isMetricSubtype = rawType === "tokens-per-plan" || rawType === "restart-feedback" || rawType === "audit-delta";
   const type = isMetricSubtype ? "metric" : rawType;
+  if ((flags.slot !== undefined || flags.replaces !== undefined) && type !== "needs-you") {
+    throw new Error("--slot and --replaces apply to needs-you entries only");
+  }
+  const slot = validateNeedsYouSlot(flags.slot);
+  const replaces = flags.replaces?.trim();
+  if (flags.replaces !== undefined && !DECISION_ID_SHAPE.test(replaces)) {
+    throw new Error("--replaces needs a Decision Desk id (ny-… / nl-…)");
+  }
   const text = isMetricSubtype && !textRaw.startsWith(`${rawType}:`) ? `${rawType}: ${textRaw}` : textRaw;
 
   const trimmed = textRaw.trim();
@@ -1010,8 +1038,8 @@ async function commandLog(flags) {
     throw new Error("Reviews never need the owner: --review-override-ask is removed. Fix and spawn the next Review.");
   }
   const hasActionFlags = flags.verb !== undefined || flags.args !== undefined;
-  const hasNeedsYouFlags = flags.decides !== undefined || flags.lean !== undefined || flags.alt.length > 0 || flags.kind !== undefined || hasActionFlags;
-  if (hasNeedsYouFlags && !isNeedsYouType(type)) throw new Error("--decides, --lean, --alt, --kind, --verb and --args apply to needs-you entries only");
+  const hasNeedsYouFlags = flags.decides !== undefined || flags.lean !== undefined || flags.alt.length > 0 || flags.kind !== undefined || hasActionFlags || flags.gate !== undefined;
+  if (hasNeedsYouFlags && !isNeedsYouType(type)) throw new Error("--gate, --decides, --lean, --alt, --kind, --verb and --args apply to needs-you entries only");
   let action;
   if (hasActionFlags) {
     if (typeof flags.verb !== "string") throw new Error("--verb requires an owner action verb");
@@ -1025,8 +1053,11 @@ async function commandLog(flags) {
     }
     action = { verb: flags.verb, args };
   }
-  const needsYou = hasNeedsYouFlags
-    ? validateNeedsYouFields(type, text, { decides: flags.decides, do: flags.lean, alt: flags.alt.length ? flags.alt : undefined, kind: flags.kind, action })
+  const needsYou = isNeedsYouType(type)
+    ? validateNeedsYouFields(type, text, {
+        ...(hasNeedsYouFlags ? { decides: flags.decides, do: flags.lean, alt: flags.alt.length ? flags.alt : undefined, kind: flags.kind, action } : {}),
+        gate: flags.gate === undefined ? "none" : String(flags.gate),
+      })
     : null;
   for (const w of needsYouWarnings(type, text, needsYou)) {
     process.stderr.write(`warning: ${w} (logged anyway)\n`);
@@ -1041,8 +1072,12 @@ async function commandLog(flags) {
     ...(needsYou ?? {}),
     ...(closes ? { closes } : {}),
     ...(dupOf ? { duplicateOf: dupOf } : {}),
+    slot,
+    replaces,
   });
-  process.stdout.write(JSON.stringify(entry) + "\n");
+  const { warnings: serverWarnings, ...logged } = entry ?? {};
+  for (const warning of serverWarnings ?? []) process.stderr.write(`warning: ${warning}\n`);
+  process.stdout.write(JSON.stringify(entry ? logged : entry) + "\n");
   // idea-2958: print the ref only when the server stamped the row with verified owner/Overlord authority; the Review-pin gate
   // refuses any other issuer, so a ref for an ordinary lead's record would only fail later.
   if ((overrideCallerAuth || overrideWindowAuth) && entry?.ts && !isOverrideAuthorityStamped(entry)) {
@@ -1535,6 +1570,12 @@ async function commandInbox(flags) {
 `);
       return 0;
     }
+    if (flags.waitForEvidence) {
+      const cardId = String(flags.waitForEvidence).trim();
+      const { card } = await viaServer({ action: "update", cardId, patch: { waitForEvidence: true } });
+      process.stdout.write(`waiting for evidence on ${card.id}\n`);
+      return 0;
+    }
     if (flags.archive || flags.park) {
       const verb = flags.archive ? "archive" : "park";
       const cardIds = [String(flags.archive || flags.park), ...flags._].map((s) => String(s).trim()).filter(Boolean);
@@ -1556,7 +1597,7 @@ async function commandInbox(flags) {
 `);
       return 0;
     }
-    throw new Error("inbox triage needs --merge <targetId> <sourceId...>, --bounce <cardId> --lane <newLane>, --accept|--reject <cardId>, --archive|--park <cardId...>, or --set-status <cardId> --status <status>");
+    throw new Error("inbox triage needs --merge <targetId> <sourceId...>, --bounce <cardId> --lane <newLane>, --accept|--reject <cardId>, --archive|--park <cardId...>, --wait-for-evidence <cardId>, or --set-status <cardId> --status <status>");
   }
 
   if (sub === "reply") {
@@ -1717,7 +1758,7 @@ async function commandWho(flags) {
     const hit = whoCandidate(a, { teams: TEAM_DEFS, wantTeamId, wantLane, squadWide, removedLanes });
     if (!hit) continue;
     const { teamId, lane, role } = hit;
-    const status = a.lost ? "lost" : a.exited ? "exited" : String(a.status ?? "unknown").trim();
+    const status = agentDisplayStatus(a);
     const title = String(a.title ?? a.name ?? "").trim();
 
     if (target === "lead" && role !== "lead") continue;
@@ -1986,7 +2027,7 @@ async function commandWhoami(flags) {
       const lead = winner;
       const { tokens, tokensLabel } = extractAgentTokens(lead);
       const title = String(lead.title ?? lead.name ?? lead.id).trim();
-      const status = lead.lost ? "lost" : lead.exited ? "exited" : String(lead.status ?? "unknown").trim();
+      const status = agentDisplayStatus(lead);
       const line = formatWhoLine({ id: lead.id, title, status, tokensLabel });
       currentLead = {
         id: lead.id,
@@ -2162,7 +2203,8 @@ function roleRungView(key, r, ladder, includeCapabilities) {
   if (!includeCapabilities) return { rungs };
 
   // Apply the same reordering condition as the role walk to the displayed tier and rungs.
-  const ranked = isRegistryOrder(key, r.providers) && [...picks.values()].every(x => x.row)
+  const customOrder = r.providersExplicit ?? !isRegistryOrder(key, r.providers);
+  const ranked = !customOrder && [...picks.values()].every(x => x.row)
     ? rankRoleWalk([...picks.keys()], key, pool => picks.get(pool))
     : [];
   const positions = new Map(ranked.map((pool, index) => [pool, index + 1]));
@@ -3273,7 +3315,10 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
   if (verb === "lead") {
     const sub = String(flags._.shift() ?? "").toLowerCase();
     if (sub !== "handoff" && sub !== "retire") {
-      throw new Error('usage: vs lead handoff [--lane <code>] [--steer "<note>"] [--reason "<why>"] [--force] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]');
+      throw new Error(`usage: ${leadUsage}. ${leadHandoffHelp}`);
+    }
+    if (sub === "handoff" && flags.reason !== undefined && (typeof flags.reason !== "string" || !flags.reason.trim())) {
+      throw new Error("vs lead handoff --reason needs a non-empty explanation");
     }
     if (flags.profile === true || (flags.profile !== undefined && !String(flags.profile).trim())) throw new Error('vs lead handoff --profile needs a lead profile name (see `vs profiles --role lead`)');
     if (sub === "retire" && flags.profile !== undefined) throw new Error("vs lead retire does not take --profile (it only applies to vs lead handoff)");
@@ -5396,7 +5441,7 @@ function commandWorktree(flags) {
   if (sub === "help" || sub === "-h") {
     process.stdout.write(
       "Usage:\n" +
-      "  vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]\n" +
+      "  vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]\n" +
       "  vs worktree sweep [--apply] [--here] [--keeps [--json]]\n" +
       "  vs worktree retention [--apply] [--days N] [--summary] [--here]\n" +
       "  vs worktree restore <unit> [--repo <path>]\n" +
@@ -5411,35 +5456,33 @@ function commandWorktree(flags) {
     for (const [k, v] of Object.entries(flags)) {
       if (!allowedCreateFlags.has(k) || ((k === "ref" || k === "alt") && Array.isArray(v) && v.length > 0)) {
         const cliFlag = "--" + k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
-        throw new Error(`unknown option "${cliFlag}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
+        throw new Error(`unknown option "${cliFlag}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]`);
       }
     }
-    const posBranch = flags._[1];
+    const posUnit = flags._[1]?.trim();
     const hasFlagBranch = Object.hasOwn(flags, "branch");
     const flagBranch = hasFlagBranch ? String(flags.branch ?? "").trim() : "";
     if (hasFlagBranch && !flagBranch) {
       throw new Error("worktree create: --branch requires a non-empty branch name");
     }
-    if (posBranch !== undefined && flagBranch) {
-      throw new Error("worktree create: pass either positional <unit> or --branch, not both");
-    }
-    const branch = String(posBranch ?? flagBranch).trim();
+    const branch = flagBranch || posUnit || "";
     if (!branch) {
-      throw new Error("worktree create needs a branch: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]");
+      throw new Error("worktree create needs a branch: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]");
     }
-    if (branch.startsWith("-")) {
-      throw new Error(`unknown option "${branch}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
+    const unexpectedOption = [posUnit, branch].find((value) => value?.startsWith("-"));
+    if (unexpectedOption) {
+      throw new Error(`unknown option "${unexpectedOption}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]`);
     }
     const posBase = flags._[2] !== undefined ? String(flags._[2]).trim() : "";
     if (flags._[2] !== undefined && !posBase) {
       throw new Error("worktree create: base ref cannot be empty");
     }
     if (posBase.startsWith("-")) {
-      throw new Error(`unknown option "${posBase}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`);
+      throw new Error(`unknown option "${posBase}" for worktree create. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]`);
     }
     if (flags._.length > 3) {
       throw new Error(
-        `unexpected extra argument(s) for worktree create: ${flags._.slice(3).join(" ")}. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--orphan] [--full] [--json]`,
+        `unexpected extra argument(s) for worktree create: ${flags._.slice(3).join(" ")}. Usage: vs worktree create <unit> [<base-ref> | --base <ref>] [--branch <name>] [--orphan] [--full] [--json]`,
       );
     }
     const hasFlagBase = Object.hasOwn(flags, "base");
@@ -5458,6 +5501,7 @@ function commandWorktree(flags) {
       throw new Error("worktree create: cannot pass both --orphan and a base ref");
     }
     const res = createManagedWorktree(repoRoot, branch, {
+      ...(flagBranch && posUnit !== undefined ? { unit: posUnit } : {}),
       ...(explicitBase ? { baseRef: explicitBase } : {}),
       ...(flags.orphan ? { orphan: true } : {}),
       ...(flags.full ? { full: true } : {}),
@@ -6423,10 +6467,10 @@ async function commandScratch(flags) {
     return 0;
   }
   if (sub === "list" || sub === "ls") {
-    let creatorCwds = null;
-    if (isLocal) {
-      try { creatorCwds = scratchCreatorCwds(listRunnerAgentsSync()); } catch {}
-    }
+    // Only legacy review rows need the creator's cwd. Resolve it on demand within the listing budget.
+    const creatorCwds = { get(id) {
+      try { return readRunnerCwdSync(id); } catch { return null; }
+    } };
     const rows = isLocal ? listLocalScratch({ root, creatorCwds }) : await listRemoteScratch({ root, host });
     process.stdout.write(flags.json ? JSON.stringify(rows, null, 2) + "\n" : formatScratchList(rows));
     return 0;
@@ -6507,13 +6551,10 @@ export async function commandRemote(argv, { logMetric: logMetricOpt } = {}) {
   try {
     opts = remoteExec.parseRemoteArgs(argv);
   } catch (err) {
-    if (String(err?.message ?? "").startsWith("missing <program> after --")) {
-      const dd = argv.indexOf("--");
-      const before = dd >= 0 ? argv.slice(0, dd) : argv;
-      const mode = before.includes("--gui-dry-run") ? "gui-dry" : "gui";
+    if (err?.remoteGuiMode) {
       try {
         const { formatGuiMetricLine } = await import("./remote-gui.mjs");
-        await logMetric(formatGuiMetricLine({ host: "unknown", mode, outcome: "invalid-request" }));
+        await logMetric(formatGuiMetricLine({ host: "unknown", mode: err.remoteGuiMode, outcome: "invalid-request" }));
       } catch {
         // Best-effort telemetry: never mask the parse error.
       }

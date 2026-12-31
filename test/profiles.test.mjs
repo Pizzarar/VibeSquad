@@ -1,6 +1,7 @@
 import { PREAMBLE } from "../server/conference-room.mjs";
 import { findProfileOrFallback, normalizeProfile } from "../server/profiles.mjs";
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "../server/coordinator-profiles.mjs";
+import { MERGE_SUITE_GUIDANCE, OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
 import { leadContextNote } from "../server/lead-thresholds.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -203,7 +204,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
         "Check - Haiku": PRE_CHECK_ROUTING_TEXT,
         "Senior Reasoning - DSP": CHEAP_REASONING_TEXT,
       }[paseoProf.name];
-      if (["Lead - Claude", "Lead - Gemini", "Brainstorm - Claude", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
+      if (["Lead - Claude", "Lead - Gemini", "Brainstorm - Claude", "Brainstorm - Gemini", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
         // These briefs have evolved since the Paseo snapshot. Check the complete shipped spawn notes.
         assert.equal(vsSpawn.notes, DEFAULT_PACK_PROFILES.find((p) => p.name === paseoProf.name).notes);
       } else if (generatedBrief) assert.ok(vsSpawn.notes.includes(generatedBrief), paseoProf.name);
@@ -238,7 +239,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
     assert.equal(restartCall.config.modeId, bsGemini.modeId);
     assert.equal(restartCall.config.thinkingOptionId, bsGemini.thinkingOptionId);
     assert.deepEqual(restartCall.config.featureValues, bsGemini.featureValues);
-    assert.equal(stripRuleLines(restartCall.config.systemPrompt), stripRuleLines(bsGemini.notes));
+    assert.equal(restartCall.config.systemPrompt, DEFAULT_PACK_PROFILES.find((p) => p.name === bsGemini.name).notes);
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
     else process.env.VIBESQUAD_HOME = prevHome;
@@ -607,7 +608,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_PRECHECK_MODEL,
     GATE_JUSTIFICATION_NOTE, renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
     MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE,
-    leadContextNote,
+    leadContextNote, MERGE_SUITE_GUIDANCE, OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE,
   };
   const evaluated = new Function(...Object.keys(bindings), jsSlice + "\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };")(...Object.values(bindings));
 
@@ -834,16 +835,30 @@ test("P1: saveProfiles({profile:{name,id}}) keeps provider/model/notes/role; not
   }
 });
 
-test("just-send-it rule: identical sentence in all three prompt sources, old ask-to-confirm phrases gone", () => {
-  const SENTENCE =
-    "Once the owner has picked an option or approved the direction, act: hand off, send to another lane, park in the Inbox, then report what you did in one line. Ask only for real choices between options, or before merges the owner hasn't seen, deletes, releases, force-pushes or settings changes.";
-  const root = resolve(import.meta.dirname, "..");
-  for (const rel of ["server/profiles.mjs", "src/profiles.ts", "server/hooks/agent-duties.ts"]) {
-    const src = readFileSync(join(root, rel), "utf8").replace(/\\(['"])/g, "$1");
-    assert.ok(src.includes(SENTENCE), `${rel}: missing the just-send-it sentence`);
-    assert.ok(!src.includes('owner says "send it"'), `${rel}: old send-it trigger`);
-    assert.ok(!src.includes("Send it there?"), `${rel}: old confirm question`);
+test("coordinators act on reversible work discussed in live chat and reserve cards for hard gates", async () => {
+  const { rolePack } = await import("../server/hooks/agent-duties.ts");
+  for (const prompt of [
+    rolePack("lead", "", false, true),
+    rolePack("lead", ""),
+    rolePack("brainstorm", ""),
+    rolePack("lead", "", true, true),
+    rolePack("brainstorm", "", true, true),
+    ...PACK.filter((profile) => profile.role === "lead" || profile.role === "brainstorm").map((profile) => profile.notes),
+  ]) {
+    assert.match(prompt, /Act on the owner's reversible live-chat requests and ideas right away/);
+    assert.match(prompt, /Skip Decide, needs-you and Apply/);
+    assert.match(prompt, /Use `vs:decision` and `vs log needs-you` only for hard gates/);
+    assert.match(prompt, /`public-outward` = releases\/repos\/posts\/3rd-party\/ext msgs \(no private push\)/);
+    assert.match(prompt, /`--gate secrets\|delete\|money\|tierA-security\|irreversible\|public-outward`/);
+    assert.doesNotMatch(prompt, /forks you hit on your own/);
+    assert.match(prompt, /Define each option in one `--alt` line/);
+    assert.doesNotMatch(prompt, /Once the owner has picked an option or approved the direction/);
   }
+  const hubPrompt = rolePack("lead", "", false, true);
+  assert.match(hubPrompt, /Private-repo master pushes \(idea-4599 D3 \/ idea-4603\): after independent review \+ passing full suite, proceed without an owner Decide card\. The push post carries tip \+ reviewer ids \+ suite result \+ a one-line revert command\. Public pushes\/releases, money, secrets, irreversible deletes, and Tier A independence stay hard gates\./);
+  assert.doesNotMatch(rolePack("lead", ""), /Private-repo master pushes \(idea-4599 D3 \/ idea-4603\)/);
+  const wf = readFileSync(join(resolve(import.meta.dirname, ".."), "docs", "WORKFLOWS.md"), "utf8");
+  assert.match(wf, /\| Private-repo master push \| .*After independent review \+ passing full suite.*tip \+ reviewer ids \+ suite result \+ a one-line revert command.*Public pushes\/releases, money, secrets, irreversible deletes, and Tier A independence stay hard gates/);
 });
 
 test("B1 bug-routing rule (R11, <=240 chars): same text in the shared prefix of all three sources, so every role gets it", () => {
@@ -871,7 +886,7 @@ test("R12 owner-principles rule: same text in the shared prefix of all three sou
 });
 
 test("R13 act-on-lean rule: same text in the shared prefix of all three sources, <=240 chars, after R12", () => {
-  const RULE = "- R13 (Act on your lean): If you have a lean, act on it and report after: inbox triage, next steps, spikes. Ask only for scope changes, outward actions (push to others, release, external post), money, deletes or irreversible steps.";
+  const RULE = "- R13 (Act on your lean): Act on your lean and report after. Ask only at hard gates (secrets, irreversible deletes, money, Tier A security review independence, and irreversible or public-outward actions).";
   assert.ok(RULE.length <= 240);
   assert.ok(SHARED_NOTE_PREFIX.includes(RULE), "server SHARED_NOTE_PREFIX missing R13");
   assert.ok(SHARED_NOTE_PREFIX.indexOf("R12 (Owner principles)") < SHARED_NOTE_PREFIX.indexOf(RULE));
@@ -1160,17 +1175,23 @@ test("idea-2880: lead notes render leadContextNote() from the thresholds (compac
   assert.equal(kTokens(150_000), "150k");
   assert.equal(kTokens(1500), "1.5k");
   const note = leadContextNote();
-  assert.match(note, /~150k \(leadFlagTokens\) VS compacts you in place/);
+  assert.match(note, /VS compacts in place at ~150k \(leadFlagTokens\)/);
   assert.doesNotMatch(note, /when VS asks/i);
-  assert.match(note, /keep working/);
-  assert.match(note, /250k, hard cap 300k\.$/);
+  assert.match(note, /If unable, keep working in One Chat/);
+  assert.match(note, /Classic then hands off at 250k, hard cap 300k\./);
+  assert.match(note, /Wedged\/owner asks\? `vs lead handoff --reason "<why>"`/);
+  assert.match(note, /Context, tokens, stopping points, routine\/compaction never qualify\.$/);
   assert.doesNotMatch(note, /stop dispatching and write a handoff/, "no self-handoff at the flag");
-  assert.match(leadContextNote({ flagTokens: 175_000, autoHandoffTokens: 260_000 }), /~175k.*at 260k, hard cap 300k/, "custom thresholds render");
+  assert.match(leadContextNote({ flagTokens: 175_000, autoHandoffTokens: 260_000 }), /~175k.*Classic then hands off at 260k, hard cap 300k/, "custom thresholds render");
   const leads = PACK.filter((p) => p.role === "lead");
   assert.ok(leads.length > 0);
   for (const p of leads) {
     assert.ok(p.notes.includes(note), `${p.name}: lead note carries the rendered context sentence`);
     assert.doesNotMatch(p.notes, /~100k/, `${p.name}: no stale 100k`);
+  }
+  const exported = JSON.parse(readFileSync(join(import.meta.dirname, "../docs/profiles/vibesquad-profiles-pack.json"), "utf8"));
+  for (const p of exported.profiles.filter((p) => p.role === "lead")) {
+    assert.ok(p.notes.includes(note), `${p.name}: exported lead note carries the rendered context sentence`);
   }
 });
 

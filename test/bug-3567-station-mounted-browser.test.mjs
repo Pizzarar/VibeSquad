@@ -59,7 +59,8 @@ const assertOnTop = async (locator, what) => {
 
 async function visit(t, body, { skin = "off" } = {}) {
   const skinInit = skin === "off" ? `localStorage.setItem("vs.skin","off");` : "";
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  // withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522).
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       defaultTimeout: 8000,
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
@@ -87,7 +88,7 @@ async function visit(t, body, { skin = "off" } = {}) {
   });
 }
 
-test("idea-3567: tab-clicked station and right rail stay mounted across Project overview and back", { skip, timeout: 90_000 }, async t => {
+test("idea-3567: tab-clicked station and right rail stay mounted across Project overview and back", { skip }, async t => {
   await visit(t, async page => {
     await page.getByTestId("shell-v2-build-timeline").waitFor();
     // Open a non-Build station by tab-click (not via URL query).
@@ -143,7 +144,7 @@ test("idea-3567: tab-clicked station and right rail stay mounted across Project 
   });
 });
 
-test("idea-3567: Escape while Project overview hides a station keeps selection and focus intact", { skip, timeout: 90_000 }, async t => {
+test("idea-3567: Escape while Project overview hides a station keeps selection and focus intact", { skip }, async t => {
   await visit(t, async page => {
     await page.getByTestId("shell-v2-build-timeline").waitFor();
     await page.locator("#station-tab-usage").click();
@@ -199,7 +200,7 @@ test("idea-3567: Escape while Project overview hides a station keeps selection a
   });
 });
 
-test("idea-3567: overview shows its title and clears active state on all station tabs (including Build/Try)", { skip, timeout: 90_000 }, async t => {
+test("idea-3567: overview shows its title and clears active state on all station tabs (including Build/Try)", { skip }, async t => {
   await visit(t, async page => {
     await page.getByTestId("shell-v2-build-timeline").waitFor();
     const tryTab = page.locator("#station-tab-try");
@@ -235,7 +236,7 @@ test("idea-3567: overview shows its title and clears active state on all station
   });
 });
 
-test("idea-3567: all classic chrome controls are reachable from Project overview", { skip, timeout: 90_000 }, async t => {
+test("idea-3567: all classic chrome controls are reachable from Project overview", { skip }, async t => {
   await visit(t, async page => {
     await page.getByTestId("shell-v2-build-timeline").waitFor();
     await openOverview(page);
@@ -293,7 +294,7 @@ test("idea-3567: all classic chrome controls are reachable from Project overview
   });
 });
 
-test("idea-3567: Decide buttons show the waiting ask count while Project overview is open", { skip, timeout: 90_000 }, async t => {
+test("idea-3567: Decide buttons show the waiting ask count while Project overview is open", { skip }, async t => {
   await visit(t, async page => {
     await page.getByTestId("shell-v2-build-timeline").waitFor();
     const headerDecide = page.getByTestId("shell-v2-decide-open");
@@ -311,7 +312,7 @@ test("idea-3567: Decide buttons show the waiting ask count while Project overvie
   });
 });
 
-test("idea-3567: second Project overview click re-shows overview after station tab click (classic vs.skin=off)", { skip, timeout: 90_000 }, async t => {
+test("idea-3567: second Project overview click re-shows overview after station tab click (classic vs.skin=off)", { skip }, async t => {
   await visit(t, async page => {
     await page.getByTestId("shell-v2-build-timeline").waitFor();
     const toggle = page.getByTestId("boring-done-lanes-toggle");
@@ -357,7 +358,7 @@ test("idea-3567: second Project overview click re-shows overview after station t
   }, { skin: "off" });
 });
 
-test("idea-3567: second Project overview click re-shows overview after station tab click (default final-mock)", { skip, timeout: 90_000 }, async t => {
+test("idea-3567: second Project overview click re-shows overview after station tab click (default final-mock)", { skip }, async t => {
   await visit(t, async page => {
     await page.getByTestId("shell-v2-mock-more-trigger").waitFor();
     const toggle = page.getByTestId("boring-done-lanes-toggle");
@@ -404,7 +405,7 @@ test("idea-3567: second Project overview click re-shows overview after station t
   }, { skin: "default" });
 });
 
-test("idea-3567: final-mock clears station aria-pressed and preserves state on Escape while overview shows (Bug280 L2)", { skip, timeout: 90_000 }, async t => {
+test("idea-3567: final-mock clears station aria-pressed and preserves state on Escape while overview shows (Bug280 L2)", { skip }, async t => {
   await visit(t, async page => {
     await page.getByTestId("shell-v2-mock-more-trigger").waitFor();
     await clickStationTab(page, "usage");

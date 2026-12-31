@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Modal } from "./TeamActions";
 import { Ago } from "./ui";
 import {
@@ -608,6 +608,7 @@ export function PairDeviceModal({
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const revokeCancelRef = useRef<HTMLButtonElement | null>(null);
   const revokeTriggersRef = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   // E6c: DEVICE ACCESS ROLE. A tester invite is never auto-minted: switching role or toggling a Squad clears the old code.
@@ -937,8 +938,8 @@ export function PairDeviceModal({
     return () => clearInterval(id);
   }, []);
 
-  // Capture-phase Escape cancels only the inline revoke question, keeping the pairing window open.
-  useEffect(() => {
+  // Keep the capture listener in sync with the question's DOM so it cannot swallow Escape after the row disappears.
+  useLayoutEffect(() => {
     if (!confirmRevokeId) return;
     revokeCancelRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
@@ -952,6 +953,12 @@ export function PairDeviceModal({
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [confirmRevokeId]);
+
+  useLayoutEffect(() => {
+    if (!revokeErr || revokingId !== null || document.activeElement !== document.body) return;
+    // Wait for the confirmation buttons to be enabled again before returning focus.
+    (revokeCancelRef.current ?? closeButtonRef.current)?.focus({ preventScroll: true });
+  }, [revokeErr, revokingId]);
 
   const closeRevokeConfirm = (id: string) => {
     setConfirmRevokeId(null);
@@ -974,6 +981,11 @@ export function PairDeviceModal({
         setRevokeErr(msg);
         setErr(msg);
         return;
+      }
+      // Removing the row can strand focus on the page. Keep focus in this dialog so Escape returns to Settings.
+      const focused = document.activeElement;
+      if (focused === document.body || revokeCancelRef.current?.parentElement?.contains(focused)) {
+        closeButtonRef.current?.focus({ preventScroll: true });
       }
       if (Array.isArray(data?.devices)) {
         setDevices(data.devices);
@@ -1236,7 +1248,7 @@ export function PairDeviceModal({
       footer={
         <>
           {showFooterErr && <span className="stat-alert small" role="alert" data-testid="pair-error">{err}</span>}
-          <button className="btn ghost" onClick={onClose}>
+          <button ref={closeButtonRef} className="btn ghost" onClick={onClose}>
             Close
           </button>
         </>

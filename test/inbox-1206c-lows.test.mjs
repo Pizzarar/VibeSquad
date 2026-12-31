@@ -9,11 +9,11 @@ import { maskCommandSecrets } from "../runner/mask-cmd.mjs";
 import { readLaneCodes } from "../server/providers-catalog.mjs";
 import { beginSpinOffStart, endSpinOffStart, isSpinOffRunning, subscribeSpinOff, spinOffVersion } from "../src/pins.ts";
 
-test("C1: tiny positive resetsAt (1/true) is null; real epoch seconds convert", () => {
-  const mk = (resetsAt) => parseClaudeRateLimit({ rate_limit_info: { rateLimitType: "five_hour", utilization: 0.5, resetsAt } })[0].resetsAt;
-  assert.equal(mk(1), null);
-  assert.equal(mk(true), null);
-  assert.equal(mk(1_800_000_000), new Date(1_800_000_000_000).toISOString());
+test("C1: Claude skips invalid resetsAt (1/true) and converts real epoch seconds", () => {
+  const mk = (resetsAt) => parseClaudeRateLimit({ rate_limit_info: { rateLimitType: "five_hour", utilization: 0.5, resetsAt } });
+  assert.deepEqual(mk(1), []);
+  assert.deepEqual(mk(true), []);
+  assert.equal(mk(1_800_000_000)[0].resetsAt, new Date(1_800_000_000_000).toISOString());
 });
 
 test("C2: URL creds glued to a short flag are masked; normal URLs unchanged", () => {

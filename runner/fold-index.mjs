@@ -72,7 +72,7 @@ export function newFold() {
 //     finds own inputs no job carries re-queues them on the agent's next resume or send (_owedOwn), so each is delivered once
 //     and none is left to replay on a later queued restart (recoverQueued replays `pending` whole when the log ends queued).
 function newSpecFold() {
-  return { seqMono: true, archived: false, park: null, refused: null, stopped: null, lastStatus: null, lastState: null, pending: [] };
+  return { seqMono: true, archived: false, park: null, refused: null, stopped: null, lastStatus: null, lastState: null, pending: [], ownerInputs: new Map() };
 }
 
 /**
@@ -103,12 +103,34 @@ export function foldEvent(st, e) {
     // idea-868: a park tagged `queued: true` freed a queued agent's process: its queued inputs are still owed (not delivered).
     // idea-869: a status delivers the inputs that ride the next turn (untagged: the legacy rule, every older log); an input that
     // waits for a turn of its own (`own`) is another turn's status away from delivery and leaves only by an `inputs-consumed` marker.
-    if (e.status !== 'queued') { if (!(e.status === 'parked' && e.queued === true)) st.pending = st.pending.filter((p) => p.own === true); if (e.status !== 'parked') st.park = null; }
+    // H2: pending managed compaction inputs (`compactManaged: true`) may only be consumed by exact delivery (`inputs-consumed`)
+    // or durable atomic pre-delivery drop (`compacting { preDelivery: true, compactInputSeq }`), never by status transitions (incl. rate-limit park).
+    if (e.status !== 'queued') {
+      if (!(e.status === 'parked' && e.queued === true)) st.pending = st.pending.filter((p) => p.own === true || p.compactManaged === true);
+      if (e.status !== 'parked') st.park = null;
+    }
   }
   // idea-869: the runner delivered (or failed/dropped) the job holding every input up to seq `upTo` (an agent's jobs run in send order).
-  else if (e.type === 'inputs-consumed') st.pending = Number.isSafeInteger(e.upTo) ? st.pending.filter((p) => !(Number.isSafeInteger(p.seq) && p.seq <= e.upTo)) : [];
+  // H1 (idea-4285): `seqs` removes only the named input seqs (e.g. dropping transient server-managed compactions on recovery while keeping ordinary queued work).
+  else if (e.type === 'inputs-consumed') {
+    if (Array.isArray(e.seqs)) {
+      const seqs = new Set(e.seqs);
+      st.pending = st.pending.filter((p) => !seqs.has(p.seq));
+    } else {
+      st.pending = Number.isSafeInteger(e.upTo) ? st.pending.filter((p) => !(Number.isSafeInteger(p.seq) && p.seq <= e.upTo)) : [];
+    }
+  }
   // idea-869: untagged inputs (an older runner's coalesced queue) re-admitted as a later turn of their own: owed until consumed.
+  else if (e.type === 'owner-input-delivery') {
+    const input = st.ownerInputs.get(e.input);
+    if (e.outcome === 'undelivered' && input) input.undelivered = true;
+    else if (e.outcome === 'delivered' || e.outcome === 'dismissed') st.ownerInputs.delete(e.input);
+  }
   else if (e.type === 'inputs-held') { const seqs = new Set(Array.isArray(e.seqs) ? e.seqs : []); st.pending = st.pending.map((p) => (seqs.has(p.seq) ? { ...p, own: true } : p)); }
+  else if (e.type === 'compacting' && e.active === false && e.result === 'cancelled' && e.preDelivery === true && Number.isSafeInteger(e.compactInputSeq)) {
+    // H2: single atomic durable operation consumes exact managed input seq while preserving ordinary queued inputs.
+    st.pending = st.pending.filter((p) => p.seq !== e.compactInputSeq);
+  }
   else if (e.type === 'parked') st.park = {
     seq: e.seq, ts: e.ts, sessionId: e.sessionId, prompt: e.systemPrompt != null,
     ...(typeof e.resendRules === 'boolean' ? { resendRules: e.resendRules } : {}),
@@ -120,7 +142,15 @@ export function foldEvent(st, e) {
     if (!e.steerOnly) { // a steer-only input joined a running turn: the notices still owe, and it never starts a turn
       st.refused = null;
       st.stopped = null;
-      if (typeof e.text === 'string') {
+      // Tracked coordinator input belongs to the delivery ledger, outside the restart replay queue.
+      if (e.ownerInput && Number.isSafeInteger(e.seq) && typeof e.text === 'string') {
+        // Older ledger entries predate the lane field. Use the source lane as it stood at this input event.
+        const lane = e.ownerInput.lane ?? st.meta?.lane ?? st.meta?.labels?.lane;
+        st.ownerInputs.set(e.seq, {
+          text: e.ownerInput.text, team: String(e.ownerInput.team ?? '').trim().toLowerCase(),
+          lane: String(lane ?? '').trim().toLowerCase(), ts: e.ts, undelivered: false,
+        });
+      } else if (typeof e.text === 'string') {
         const seq = Number.isSafeInteger(e.seq) ? { seq: e.seq } : {};
         // idea-869: `resume` marks a cut turn's continue (CONTINUE_PROMPT): recovery keeps it first and its own turn (turnGroups).
         st.pending.push({
@@ -132,6 +162,8 @@ export function foldEvent(st, e) {
           ...(e.ownTurn === true && seq.seq !== undefined ? { own: true } : {}),
           ...(e.resume === true ? { resume: true } : {}),
           ...(e.serverPing === true ? { serverPing: true } : {}),
+          ...(e.compactManaged === true ? { compactManaged: true } : {}),
+          ...(typeof e.compactSessionId === 'string' && e.compactSessionId ? { compactSessionId: e.compactSessionId } : {}),
           ...(typeof e.senderId === 'string' && e.senderId ? { senderId: e.senderId } : {}),
           ...(typeof e.origin === 'string' && e.origin ? { origin: e.origin } : {}),
         });
@@ -161,7 +193,13 @@ export function foldEvent(st, e) {
     Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
   }
   else if (e.type === 'session') {
-    if (e.sessionId) st.sessionId = e.sessionId;
+    if (e.sessionId) {
+      st.sessionId = e.sessionId;
+      // Replacement/new session resets session-scoped compactSupported unless explicitly set on this event.
+      st.compactSupported = typeof e.compactSupported === 'boolean' ? e.compactSupported : undefined;
+    } else if (typeof e.compactSupported === 'boolean') {
+      if (!e.compactSessionId || e.compactSessionId === st.sessionId) st.compactSupported = e.compactSupported;
+    }
     if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: Array.isArray(e.models) ? e.models : [] };
     if (Array.isArray(e.efforts)) st.offered = { ...(st.offered ?? { modes: [], models: [] }), efforts: e.efforts };
   }
@@ -176,8 +214,9 @@ export function saveFold(st) {
     wake: st.wake, wakeClosed: st.wakeClosed,
     created: st.created, lastSeq: st.lastSeq, lastTs: st.lastTs, lastActivityTs: st.lastActivityTs, status: st.status, ahead: st.ahead, turns: st.turns ?? 0, usage: st.usage,
     perms: [...st.perms], tools: [...st.tools], meta: st.meta, sessionId: st.sessionId, offered: st.offered,
+    ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}),
     archivedAt: st.archivedAt, exit: st.exit, offset: st.offset,
-    seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending,
+    seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending, ownerInputs: [...st.ownerInputs],
   };
 }
 
@@ -206,6 +245,7 @@ export function loadFold(o) {
   st.meta = o.meta;
   if (o.sessionId !== undefined) st.sessionId = o.sessionId;
   if (o.offered !== undefined) st.offered = o.offered;
+  if (typeof o.compactSupported === 'boolean') st.compactSupported = o.compactSupported;
   st.archivedAt = o.archivedAt ?? null;
   st.exit = o.exit ?? null;
   st.offset = o.offset;
@@ -213,7 +253,7 @@ export function loadFold(o) {
   // resume paths decide park/resume/lost/cut from them, so the entry is folded from 0 instead. FOLD_VERSION already drops an
   // index from older fold code wholesale; this is the per-entry backstop. A missing key reads as undefined, which fails here.
   if (typeof o.seqMono !== 'boolean' || typeof o.archived !== 'boolean') throw new Error('bad spec fold');
-  if (!Array.isArray(o.pending) || !o.pending.every((p) => isObj(p) && typeof p.text === 'string' && (p.seq === undefined || Number.isSafeInteger(p.seq)) && (p.own === undefined || p.own === true) && (p.resume === undefined || p.resume === true) && (p.serverPing === undefined || p.serverPing === true) && (p.senderId === undefined || typeof p.senderId === 'string') && (p.origin === undefined || typeof p.origin === 'string'))) throw new Error('bad spec fold');
+  if (!Array.isArray(o.pending) || !o.pending.every((p) => isObj(p) && typeof p.text === 'string' && (p.seq === undefined || Number.isSafeInteger(p.seq)) && (p.own === undefined || p.own === true) && (p.resume === undefined || p.resume === true) && (p.serverPing === undefined || p.serverPing === true) && (p.compactManaged === undefined || p.compactManaged === true) && (p.compactSessionId === undefined || typeof p.compactSessionId === 'string') && (p.senderId === undefined || typeof p.senderId === 'string') && (p.origin === undefined || typeof p.origin === 'string'))) throw new Error('bad spec fold');
   for (const k of ['park', 'refused', 'stopped', 'lastStatus']) if (o[k] !== null && !isObj(o[k])) throw new Error('bad spec fold');
   if (o.park !== null && (typeof o.park.prompt !== 'boolean' || (o.park.resendRules !== undefined && typeof o.park.resendRules !== 'boolean') || (o.park.resendPrimer !== undefined && o.park.resendPrimer !== true))) throw new Error('bad spec fold');
   if (o.lastState !== null && typeof o.lastState !== 'string') throw new Error('bad spec fold'); // a non-string status already fails o.status
@@ -225,6 +265,9 @@ export function loadFold(o) {
   st.lastStatus = o.lastStatus;
   st.lastState = o.lastState;
   st.pending = o.pending;
+  if (!pairs(o.ownerInputs) || !o.ownerInputs.every(([seq, input]) =>
+    Number.isSafeInteger(seq) && typeof input.text === 'string' && typeof input.team === 'string' && typeof input.lane === 'string' && typeof input.undelivered === 'boolean')) throw new Error('bad owner input fold');
+  st.ownerInputs = new Map(o.ownerInputs);
   return st;
 }
 

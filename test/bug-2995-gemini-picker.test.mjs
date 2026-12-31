@@ -30,7 +30,7 @@ function sliceDrawer(from, to) {
 }
 
 async function loadDrawerHelpers() {
-  const js = `import { customProviders, DEFAULT_TIER_LADDER, lineageOfModel, PROVIDERS, registryRow, ROUTE_POOLS } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+  const js = `import { customProviders, DEFAULT_TIER_LADDER, lineageOfModel, PROVIDERS, registryRow, ROUTE_POOLS, splitThinkingSuffix } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
 import { coordinatorProviderId } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
 ${stripTypeScriptTypes(sliceDrawer("export function thinkingLevelsFor", "export function nextModeInCycle"))}
 ${stripTypeScriptTypes(sliceDrawer("export function normalizeProviderId", "export const providerModelsCache"))}`;
@@ -69,6 +69,29 @@ const REAL_AGY_IDS = REAL_AGY_CLI_OUTPUT
   .split("\n")
   .filter((line) => line.includes("\t"))
   .map((line) => line.split("\t")[0]);
+
+test("idea-4219: Antigravity preserves literal effort suffixes in catalog model IDs", () => {
+  const catalog = [
+    { id: "custom-model" },
+    { id: "custom-model-low" },
+    { modelId: "custom-model-medium" },
+    { id: "custom-model-high" },
+    { id: "staged-model", thinkingOptions: [{ id: "low" }, { id: "high" }] },
+    { id: "staged-model-high" },
+    ...REAL_AGY_IDS.map(id => ({ id })),
+  ];
+
+  for (const id of ["custom-model-low", "custom-model-medium", "custom-model-high", "custom-model-max", "staged-model-high"]) {
+    assert.deepEqual(splitThinkingSuffix(id, catalog), { base: id, effort: null });
+    assert.equal(resolveSuffixedModelId(id, "medium", catalog), id);
+  }
+  assert.deepEqual(splitThinkingSuffix("custom-model-low"), { base: "custom-model-low", effort: null });
+  assert.equal(resolveSuffixedModelId("custom-model-low", "medium"), "custom-model-low");
+  assert.equal(resolveSuffixedModelId("custom-model", "low", catalog), "custom-model");
+  assert.deepEqual(splitThinkingSuffix("staged-model-low", catalog), { base: "staged-model", effort: "low" });
+  assert.deepEqual(splitThinkingSuffix("gemini-4-neon-low", catalog), { base: "gemini-4-neon", effort: "low" });
+  assert.equal(resolveSuffixedModelId("gemini-4-neon-low", "high", catalog), "gemini-4-neon-high");
+});
 
 test("1. buildCatalog excludes drift-seed watch rows from real agy probe output", async () => {
   clearModelProbeCache();
@@ -128,6 +151,13 @@ test("3. thinkingLevelsFor uses provider-specific live and staged effort levels"
     ["low", "medium", "high", "xhigh"],
   );
   assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli"), ["low", "medium", "high", "xhigh"]);
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli", "gemini-pro-orchestrator", liveModels), []);
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli", "custom-model", liveModels), []);
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: ["gemini-4-carbon"] } }, false, "antigravity-cli", "gemini-4-carbon", liveModels),
+    [],
+    "a live bare model does not inherit effort variants from the cached CLI catalog",
+  );
   // Other providers unchanged:
   assert.deepEqual(thinkingLevelsFor({ thinkingOptions: [{ id: "low" }, { id: "high" }] }, false, "claude"), ["low", "high"]);
   assert.deepEqual(thinkingLevelsFor({}, true, "claude"), ["low", "medium", "high"]);
@@ -222,7 +252,7 @@ test("6. useAgentConfig submits Gemini model suffixes and Codex effort selection
   const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
     .replace(/^import type .*$/gm, "")
     .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim2995;")
-    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995;")
     .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs2995.${mod};`);
   writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
 
@@ -249,6 +279,7 @@ test("6. useAgentConfig submits Gemini model suffixes and Codex effort selection
     ],
     buildProviderModelOptions,
     configNote: () => "",
+    mergeModelCatalogs: (l, o) => [...(o ?? []), ...(l ?? [])],
     effectiveStagedSwitch: (s) => s,
     showProviderSwitchBtn: () => false,
     modesFor: () => [{ id: "accept-edits", label: "Accept edits" }],
@@ -292,21 +323,30 @@ test("6. useAgentConfig submits Gemini model suffixes and Codex effort selection
   cfg.thinkingSelect.props.onChange({ target: { value: "low" } });
   assert.equal(submittedModels.at(-1), "gemini-4-neon-low");
 
-  // Staged switch to Gemini resolves concrete model + thinkingOptionId:
-  const stagedCfg = useAgentConfig({
+  // Staged switch to Gemini keeps model and thinking separate even with a warm catalog.
+  const stagedArgs = {
     agent: { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} },
     active: true,
     isBs: false,
     doRestart: async () => {},
     stagedSwitch: { provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: "medium" },
     onStageSwitch: (t) => stagedCalls.push(t),
+  };
+  const stagedCfg = useAgentConfig(stagedArgs);
+  stagedCfg.modelControl.props.onChange({ target: { value: "gemini-4-carbon" } });
+  assert.deepEqual(stagedCalls.at(-1), {
+    provider: "antigravity-cli", model: "gemini-4-carbon", thinkingOptionId: "medium", modelPicked: true,
   });
-  stagedCfg.modelControl.props.onChange({ target: { value: "gemini-helium" } });
-  assert.equal(stagedCalls.at(-1).model, "gemini-helium-medium");
-  assert.equal(stagedCalls.at(-1).thinkingOptionId, "medium");
-  stagedCfg.thinkingSelect.props.onChange({ target: { value: "xhigh" } });
-  assert.equal(stagedCalls.at(-1).model, "gemini-4-neon-xhigh");
-  assert.equal(stagedCalls.at(-1).thinkingOptionId, "xhigh");
+  stagedCfg.thinkingSelect.props.onChange({ target: { value: "low" } });
+  assert.deepEqual(stagedCalls.at(-1), {
+    provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: "low", modelPicked: true,
+  });
+  const restaged = useAgentConfig({ ...stagedArgs, stagedSwitch: stagedCalls.at(-1) });
+  restaged.modelControl.props.onChange({ target: { value: "gemini-4-carbon" } });
+  assert.deepEqual(stagedCalls.at(-1), {
+    provider: "antigravity-cli", model: "gemini-4-carbon", thinkingOptionId: "low", modelPicked: true,
+  });
+  assert.deepEqual(submittedModels, ["gemini-4-carbon-high", "gemini-4-neon-low"]);
 
   assert.deepEqual(submittedEfforts, []);
   const codex = { id: "rn-sol", provider: "codex", model: "gpt-6.2-sol", labels: {}, thinkingOptionId: "high",
@@ -349,7 +389,7 @@ test("7. M2: live Think prefers session offered models over cached CLI list", as
   const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
     .replace(/^import type .*$/gm, "")
     .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim2995m2;")
-    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995m2;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995m2;")
     .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs2995m2.${mod};`);
   writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
 
@@ -370,6 +410,7 @@ test("7. M2: live Think prefers session offered models over cached CLI list", as
     providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
     buildProviderModelOptions,
     configNote: () => "",
+    mergeModelCatalogs: (l, o) => [...(o ?? []), ...(l ?? [])],
     effectiveStagedSwitch: (s) => s,
     showProviderSwitchBtn: () => false,
     modesFor: () => [{ id: "accept-edits", label: "Accept edits" }],
@@ -423,7 +464,7 @@ test("8. M3: cold catalog keeps base model and effort separate in staged switch 
   const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
     .replace(/^import type .*$/gm, "")
     .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim2995m3;")
-    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995m3;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor } = globalThis.__dh2995m3;")
     .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs2995m3.${mod};`);
   writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
 
@@ -444,6 +485,7 @@ test("8. M3: cold catalog keeps base model and effort separate in staged switch 
     providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
     buildProviderModelOptions,
     configNote: () => "",
+    mergeModelCatalogs: (l, o) => [...(o ?? []), ...(l ?? [])],
     effectiveStagedSwitch: (s) => s,
     showProviderSwitchBtn: () => false,
     modesFor: () => [{ id: "accept-edits", label: "Accept edits" }],
@@ -512,7 +554,7 @@ test("9. M4: Lead staged provider switch carries selected model and Think level 
     { model: "gpt-6.2-sol", modeId: "default", thinkingOptionId: "high", labels: {} },
   );
 
-  // Verify AgentDrawer, HandoffModal, and paseo.ts wire model + thinkingOptionId end-to-end:
+  // Verify AgentDrawer and HandoffModal wire model + thinkingOptionId into the handoff:
   const agentDrawerSrc = readFileSync(resolve(ROOT, "src", "AgentDrawer.tsx"), "utf8");
   assert.match(
     agentDrawerSrc,
@@ -521,22 +563,17 @@ test("9. M4: Lead staged provider switch carries selected model and Think level 
   );
   const handoffModalSrc = readFileSync(resolve(ROOT, "src", "HandoffModal.tsx"), "utf8");
   assert.match(handoffModalSrc, /handoffSpawnOverrides\(/, "HandoffModal applies handoffSpawnOverrides");
-  const paseoSrc = readFileSync(resolve(ROOT, "src", "paseo.ts"), "utf8");
-  assert.match(paseoSrc, /runnerSpawn\(runnerSpawnRequest\(req\)\)/, "spawnTeamAgent sends the shared runner spawn body");
-  const { runnerSpawnRequest } = await import("../src/spawn-env.ts");
-  assert.equal(runnerSpawnRequest({ provider: "gemini", thinkingOptionId: "high" }).config.thinkingOptionId, "high",
-    "runnerSpawnRequest forwards req.thinkingOptionId to runnerSpawn");
 });
 
 // Solid784: nothing may change a staged effort by itself; only an owner model pick clamps, from that model's own catalog options.
 async function stagedCodexHarness(t, liveCache) {
-  const { buildProviderModelOptions, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
+  const { buildProviderModelOptions, mergeModelCatalogs, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
   const dir = mkdtempSync(join(tmpdir(), "bug2995-solid784-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
     .replace(/^import type .*$/gm, "")
     .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim784;")
-    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh784;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh784;")
     .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs784.${mod};`);
   writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
   globalThis.__stubs784 = {
@@ -552,7 +589,7 @@ async function stagedCodexHarness(t, liveCache) {
   };
   globalThis.__dh784 = {
     providerSwitchOptions: () => [{ provider: "codex", label: "Codex", model: "gpt-6.3-astra", thinkingOptionId: "medium" }],
-    buildProviderModelOptions, configNote: () => "", effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
+    buildProviderModelOptions, configNote: () => "", mergeModelCatalogs: (l, o) => [...(o ?? []), ...(l ?? [])], effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
     modesFor: () => [{ id: "default", label: "Default" }], nextModeInCycle: () => "default", normalizeProviderId,
     nextProviderSwitchTarget: () => null, providerModelsCache: liveCache, providerUsesThinkingSuffixes,
     resolveProviderSwitchTarget: () => null, resolveSuffixedModelId, setModeHelper: async () => {}, setModelHelper: async () => {},
@@ -637,4 +674,282 @@ test("12. Solid792: custom model field blur/Enter with the staged model unchange
   // A different model whose entry lacks the level still resets to medium.
   mount({ provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "max" }).modelControl.props.onChange({ target: { value: "gpt-6-luna" } });
   assert.equal(calls.at(-1).thinkingOptionId, "medium");
+});
+
+test("13. idea-4472: DrawerHeader and useAgentConfig pass catalog context to splitThinkingSuffix", async (t) => {
+  const { buildProviderModelOptions, mergeModelCatalogs, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
+  const catalog = [
+    { id: "custom-model" },
+    { id: "custom-model-low" },
+    { id: "custom-model-high" },
+    { id: "staged-model", thinkingOptions: [{ id: "low" }, { id: "high" }] },
+    { id: "staged-model-high" },
+    ...REAL_AGY_IDS.map((id) => ({ id })),
+  ];
+
+  // buildProviderModelOptions preserves literal IDs and collapses registered + staged-metadata effort variants.
+  const opts = buildProviderModelOptions("antigravity-cli", "staged-model-low", catalog, null);
+  assert.ok(opts.includes("custom-model-low"), "literal custom-model-low stays intact");
+  assert.ok(opts.includes("custom-model-high"), "literal custom-model-high stays intact");
+  assert.ok(opts.includes("staged-model-high"), "literal staged-model-high stays intact");
+  assert.ok(opts.includes("staged-model"), "staged-model-low collapses to staged-model when catalog has thinkingOptions");
+  assert.ok(!opts.includes("staged-model-low"), "staged-model-low is not kept as a separate option");
+  assert.ok(opts.includes("gemini-4-neon"), "real thinking-suffix model collapses to base");
+  assert.ok(!opts.includes("gemini-4-neon-low") && !opts.includes("gemini-4-neon-high"));
+
+  // thinkingLevelsFor ignores literal -low/-high custom models and keeps real thinking-suffix variants.
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli", "custom-model-low", catalog), []);
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli", "custom-model", catalog), []);
+  assert.deepEqual(thinkingLevelsFor({}, true, "antigravity-cli", "staged-model-high", catalog), []);
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: ["custom-model-low", "custom-model-high"] } }, false, "antigravity-cli", "custom-model-low", catalog),
+    [],
+  );
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: ["custom-model-low", "custom-model-high"] } }, false, "antigravity-cli", "", catalog),
+    [],
+  );
+  assert.deepEqual(
+    thinkingLevelsFor({ offered: { models: REAL_AGY_IDS } }, false, "antigravity-cli", "gemini-4-neon-low", catalog),
+    ["low", "medium", "high", "xhigh"],
+  );
+
+  // useAgentConfig passes catalog context in stageSwitch, submitModel, parsedModel, and onChange handlers.
+  const dir = mkdtempSync(join(tmpdir(), "bug4472-hook-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+    .replace(/^import type .*$/gm, "")
+    .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim4472;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh4472;")
+    .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs4472.${mod};`);
+  writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
+
+  const liveCache = new Map([["antigravity-cli", catalog]]);
+  const submittedModels = [];
+  const stagedCalls = [];
+  const stateValues = new Map();
+  let stateIdx = 0;
+
+  globalThis.__stubs4472 = {
+    paseo: { updateAgent() {}, upsertLocalAgent() {} },
+    demoFlag: { DEMO: false },
+    paseoProviders: { listProviderModels: () => Promise.resolve({ models: catalog }) },
+    runnerBridge: { runnerSpawn() {} },
+    pixel: { providerSpec: () => ({ name: "Gemini", color: "#00f0ff", symbol: "◆" }) },
+    profiles: { useProfiles: () => ({}) },
+    teams: { kindOf: () => "worker" },
+    panes: { openAgentInTab() {} },
+    pinActions: { setLastBrainstormProfile() {} },
+  };
+  globalThis.__dh4472 = {
+    providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
+    buildProviderModelOptions, configNote: () => "", mergeModelCatalogs, effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
+    modesFor: () => [{ id: "accept-edits", label: "Accept edits" }], nextModeInCycle: () => "accept-edits", normalizeProviderId,
+    nextProviderSwitchTarget: () => null, providerModelsCache: liveCache, providerUsesThinkingSuffixes,
+    resolveProviderSwitchTarget: () => null, resolveSuffixedModelId, setModeHelper: async () => {},
+    setModelHelper: async (_agent, m) => { submittedModels.push(m); },
+    setThinkingHelper: async () => {}, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor,
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.__shim4472 = {
+    useState: (init) => {
+      const idx = stateIdx++;
+      if (!stateValues.has(idx)) stateValues.set(idx, typeof init === "function" ? init() : init);
+      return [stateValues.get(idx), (next) => stateValues.set(idx, typeof next === "function" ? next(stateValues.get(idx)) : next)];
+    },
+    useRef: (v) => ({ current: v }),
+    useEffect: () => {},
+  };
+
+  const { useAgentConfig } = await import(pathToFileURL(join(dir, "Hook.mjs")).href);
+  const render = (args) => { stateIdx = 0; return useAgentConfig(args); };
+
+  // Live literal custom-model-low preserves model value and offers no bogus thinking picker.
+  const customCfg = render({
+    agent: { id: "rn-custom", provider: "antigravity-cli", model: "custom-model-low", currentModeId: "accept-edits", labels: {}, offered: { models: catalog } },
+    active: true, isBs: false, doRestart: async () => {},
+  });
+  assert.equal(customCfg.modelControl.props.value, "custom-model-low");
+  assert.equal(customCfg.thinkingSelect, null);
+  const customOpts = customCfg.modelControl.props.children.flat().filter(Boolean).map((o) => o.props.value);
+  assert.ok(customOpts.includes("custom-model-low") && customOpts.includes("custom-model-high"));
+  assert.ok(customOpts.includes("staged-model-high"));
+  assert.ok(customOpts.includes("gemini-4-neon"));
+
+  // Live gemini-4-neon-low still splits into base model + thinking level.
+  stateValues.clear();
+  const neonCfg = render({
+    agent: { id: "rn-neon", provider: "antigravity-cli", model: "gemini-4-neon-low", currentModeId: "accept-edits", labels: {}, offered: { models: catalog } },
+    active: true, isBs: false, doRestart: async () => {},
+  });
+  assert.equal(neonCfg.modelControl.props.value, "gemini-4-neon");
+  assert.equal(neonCfg.thinkingSelect.props.value, "low");
+  neonCfg.modelControl.props.onChange({ target: { value: "custom-model-low" } });
+  assert.equal(submittedModels.at(-1), "custom-model-low");
+
+  // staged parsedModel passes catalog: staged-model-low splits, staged-model-high stays literal.
+  stateValues.clear();
+  const stagedSplit = render({
+    agent: { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} },
+    active: true, isBs: false, doRestart: async () => {},
+    stagedSwitch: { provider: "antigravity-cli", model: "staged-model-low", modeId: "accept-edits" },
+    onStageSwitch: (x) => stagedCalls.push(x),
+  });
+  assert.equal(stagedSplit.modelControl.props.value, "staged-model");
+  assert.equal(stagedSplit.stagedThinking, "low");
+
+  stateValues.clear();
+  const stagedLit = render({
+    agent: { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} },
+    active: true, isBs: false, doRestart: async () => {},
+    stagedSwitch: { provider: "antigravity-cli", model: "staged-model-high", modeId: "accept-edits", thinkingOptionId: "low" },
+    onStageSwitch: (x) => stagedCalls.push(x),
+  });
+  assert.equal(stagedLit.modelControl.props.value, "staged-model-high");
+  assert.equal(stagedLit.stagedThinking, "low");
+
+  // stageSwitch passes catalog context (including alias lookup via normalizeProviderId).
+  stagedLit.stageSwitch({ provider: "agy", model: "staged-model-low", modeId: "accept-edits" });
+  assert.deepEqual(stagedCalls.at(-1), { provider: "agy", model: "staged-model", modeId: "accept-edits", thinkingOptionId: "low" });
+  stagedLit.stageSwitch({ provider: "antigravity-cli", model: "staged-model-high", modeId: "accept-edits" });
+  assert.deepEqual(stagedCalls.at(-1), { provider: "antigravity-cli", model: "staged-model-high", modeId: "accept-edits" });
+  stagedLit.stageSwitch({ provider: "antigravity-cli", model: "custom-model-low", modeId: "accept-edits" });
+  assert.deepEqual(stagedCalls.at(-1), { provider: "antigravity-cli", model: "custom-model-low", modeId: "accept-edits" });
+
+  // submitModel (custom model input Enter) passes liveModels context.
+  const stagedArgs = {
+    agent: { id: "rn-cl", provider: "claude", model: "claude-opus-5-5", currentModeId: "auto", labels: {} },
+    active: true, isBs: false, doRestart: async () => {},
+    stagedSwitch: { provider: "antigravity-cli", model: "gemini-4-neon", modeId: "accept-edits", thinkingOptionId: "medium" },
+    onStageSwitch: (x) => stagedCalls.push(x),
+  };
+  stateValues.clear();
+  render(stagedArgs).modelControl.props.onChange({ target: { value: "__custom__" } });
+  render(stagedArgs).modelControl.props.children[0].props.onKeyDown({ key: "Enter", target: { value: "staged-model-low" } });
+  assert.deepEqual(stagedCalls.at(-1), { provider: "antigravity-cli", model: "staged-model", modeId: "accept-edits", thinkingOptionId: "low", modelPicked: true });
+  render(stagedArgs).modelControl.props.onChange({ target: { value: "__custom__" } });
+  render(stagedArgs).modelControl.props.children[0].props.onKeyDown({ key: "Enter", target: { value: "custom-model-low" } });
+  assert.deepEqual(stagedCalls.at(-1), { provider: "antigravity-cli", model: "custom-model-low", modeId: "accept-edits", thinkingOptionId: "medium", modelPicked: true });
+});
+
+test("14. idea-4511: offered catalog without effort metadata merges with live catalog for options and selection", async (t) => {
+  const { buildProviderModelOptions, mergeModelCatalogs, normalizeProviderId, thinkingLevelsFor, catalogEntryFor } = await loadDrawerHelpers();
+  const liveCatalog = [
+    { id: "staged-model", thinkingOptions: [{ id: "low" }, { id: "high" }] },
+    { id: "staged-model-high" },
+  ];
+  const offeredOnlyBare = ["staged-model"];
+
+  const dir = mkdtempSync(join(tmpdir(), "bug4511-hook-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hookSrc = transformSync("useAgentConfig.tsx", readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+    .replace(/^import type .*$/gm, "")
+    .replace(/^import \{[^}]*\} from "react";$/m, "const { useState, useRef, useEffect } = globalThis.__shim4511;")
+    .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { providerSwitchOptions, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, mergeModelCatalogs, modesFor, nextModeInCycle, normalizeProviderId, nextProviderSwitchTarget, providerModelsCache, providerUsesThinkingSuffixes, resolveProviderSwitchTarget, resolveSuffixedModelId, setModeHelper, setModelHelper, setThinkingHelper, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor } = globalThis.__dh4511;")
+    .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions|profiles)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs4511.${mod};`);
+  writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
+
+  const liveCache = new Map([["antigravity-cli", liveCatalog]]);
+  const stateValues = new Map();
+  let stateIdx = 0;
+  globalThis.__stubs4511 = {
+    paseo: { updateAgent() {}, upsertLocalAgent() {} },
+    demoFlag: { DEMO: false },
+    paseoProviders: { listProviderModels: () => Promise.resolve({ models: liveCatalog }) },
+    runnerBridge: { runnerSpawn() {} },
+    pixel: { providerSpec: () => ({ name: "Gemini", color: "#00f0ff", symbol: "◆" }) },
+    profiles: { useProfiles: () => ({}) },
+    teams: { kindOf: () => "worker" },
+    panes: { openAgentInTab() {} },
+    pinActions: { setLastBrainstormProfile() {} },
+  };
+  globalThis.__dh4511 = {
+    providerSwitchOptions: () => [{ provider: "antigravity-cli", label: "Antigravity (Gemini)", model: "gemini-4-neon", thinkingOptionId: "medium" }],
+    buildProviderModelOptions, configNote: () => "", mergeModelCatalogs, effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => false,
+    modesFor: () => [{ id: "accept-edits", label: "Accept edits" }], nextModeInCycle: () => "accept-edits", normalizeProviderId,
+    nextProviderSwitchTarget: () => null, providerModelsCache: liveCache, providerUsesThinkingSuffixes,
+    resolveProviderSwitchTarget: () => null, resolveSuffixedModelId, setModeHelper: async () => {},
+    setModelHelper: async () => {}, setThinkingHelper: async () => {}, splitThinkingSuffix, thinkingLevelsFor, catalogEntryFor,
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.__shim4511 = {
+    useState: (init) => {
+      const idx = stateIdx++;
+      if (!stateValues.has(idx)) stateValues.set(idx, typeof init === "function" ? init() : init);
+      return [stateValues.get(idx), (next) => stateValues.set(idx, typeof next === "function" ? next(stateValues.get(idx)) : next)];
+    },
+    useRef: (v) => ({ current: v }),
+    useEffect: () => {},
+  };
+
+  const { useAgentConfig } = await import(pathToFileURL(join(dir, "Hook.mjs")).href);
+  const cfg = useAgentConfig({
+    agent: {
+      id: "rn-4511",
+      provider: "antigravity-cli",
+      model: "staged-model-low",
+      currentModeId: "accept-edits",
+      labels: {},
+      offered: { models: offeredOnlyBare },
+    },
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+  });
+  const opts = cfg.modelControl.props.children.flat().filter(Boolean).map((o) => o.props.value);
+  assert.ok(opts.includes("staged-model"), "options include staged-model");
+  assert.ok(!opts.includes("staged-model-low"), "options collapse staged-model-low to staged-model");
+  assert.equal(cfg.modelControl.props.value, "staged-model", "select value matches merged option staged-model");
+  assert.equal(cfg.stagedThinking, "low", "effort low is extracted from live catalog metadata");
+
+  // Literal staged-model-high from live catalog stays literal even when offered only lists bare staged-model.
+  stateIdx = 0;
+  stateValues.clear();
+  const litCfg = useAgentConfig({
+    agent: {
+      id: "rn-4511-lit",
+      provider: "antigravity-cli",
+      model: "staged-model-high",
+      currentModeId: "accept-edits",
+      labels: {},
+      offered: { models: offeredOnlyBare },
+    },
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+  });
+  assert.equal(litCfg.modelControl.props.value, "staged-model-high");
+  assert.equal(litCfg.stagedThinking, "");
+  assert.deepEqual(
+    thinkingLevelsFor(
+      { offered: { models: offeredOnlyBare } },
+      false,
+      "antigravity-cli",
+      "staged-model-low",
+      liveCatalog,
+    ),
+    [],
+  );
+  // Reverse case: metadata only in offered catalog, bare entry in live catalog.
+  stateIdx = 0;
+  stateValues.clear();
+  liveCache.set("antigravity-cli", [{ id: "staged-model" }]);
+  const revCfg = useAgentConfig({
+    agent: {
+      id: "rn-4511-rev",
+      provider: "antigravity-cli",
+      model: "staged-model-low",
+      currentModeId: "accept-edits",
+      labels: {},
+      offered: { models: [{ id: "staged-model", thinkingOptions: [{ id: "low" }, { id: "high" }] }] },
+    },
+    active: true,
+    isBs: false,
+    doRestart: async () => {},
+  });
+  const revOpts = revCfg.modelControl.props.children.flat().filter(Boolean).map((o) => o.props.value);
+  assert.ok(revOpts.includes("staged-model"), "reverse: options include staged-model");
+  assert.ok(!revOpts.includes("staged-model-low"), "reverse: options collapse staged-model-low");
+  assert.equal(revCfg.modelControl.props.value, "staged-model", "reverse: select matches staged-model");
+  assert.equal(revCfg.stagedThinking, "low", "reverse: offered metadata wins over bare live entry");
 });

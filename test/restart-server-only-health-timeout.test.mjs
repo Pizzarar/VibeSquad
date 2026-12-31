@@ -2674,15 +2674,15 @@ test("idea-4011 r5 L1: matching helper result abort during idle wait drops 'did 
   assert.doesNotMatch(legacyStatus, /did not confirm/i);
 });
 
-test("idea-4072: releaseDrain stops retrying when DELETE response shows drain is gone, keeps retrying while same id is held", async () => {
-  const makeLoop = ({ clearFn, healthFn }) => {
+test("idea-4072/4074: releaseDrain retries until DELETE confirms the request drain is gone", async (t) => {
+  const makeLoop = ({ clearFn, healthFn, withRequest = true }) => {
     const home = tmp("vs-4072-home-");
     const runtimeDir = tmp("vs-4072-rt-");
     const env = { ...process.env, VIBESQUAD_HOME: home, VIBESQUAD_RUNTIME_DIR: runtimeDir };
     const logs = [];
     const setCalls = [];
     let nowMs = T0;
-    const req = createRestartRequest(home, {
+    const req = withRequest ? createRestartRequest(home, {
       tip: TARGET_SHA.slice(0, 7),
       needs: "server-restart",
       requestedBy: "rn-lead",
@@ -2690,7 +2690,7 @@ test("idea-4072: releaseDrain stops retrying when DELETE response shows drain is
       lane: "bug-chaser",
       deadlineMin: 15,
       now: nowMs,
-    });
+    }) : null;
     const loop = createRestartRequestLoop({
       home,
       env,
@@ -2819,4 +2819,66 @@ test("idea-4072: releaseDrain stops retrying when DELETE response shows drain is
   await wSwap.tick();
   await wSwap.tick();
   assert.deepEqual(swapCalls, [wSwap.req.id, "rr-orphan-b"], "probed holder swap must re-probe and clear orphaned B");
+
+  for (const [name, response] of [
+    ["without a drain field", { ok: true, cleared: false }],
+    ["with ok:false and drain:null", { ok: false, cleared: false, drain: null }],
+  ]) {
+    await t.test(`unprobed DELETE retries ${name}`, async () => {
+      const calls = [];
+      let reply = response;
+      const w = makeLoop({ clearFn: async (id) => { calls.push(id); return reply; } });
+      await w.tick();
+      abortRestartRequest(w.home, { by: "owner", reason: "cancel A", now: w.now() });
+      await w.tick();
+      assert.ok(calls.length > 0, "must try to clear A on abort");
+      const afterAbort = calls.length;
+      await w.tick();
+      assert.deepEqual(calls.slice(afterAbort), [w.req.id], "unconfirmed clear must retry on the next tick");
+      assert.equal(w.logs.filter((line) => /runner drain clear not confirmed/.test(line)).length, calls.length);
+      reply = { ok: true, cleared: false, drain: null };
+      for (let i = 0; i < 3; i++) await w.tick();
+      assert.deepEqual(calls, Array(afterAbort + 2).fill(w.req.id), "confirmed absence must stop further retries");
+    });
+  }
+
+  await t.test("unprobed null target retries an id-less holder and stops on rr-b", async () => {
+    const calls = [];
+    let holder = { tip: TARGET_SHA.slice(0, 7) };
+    const w = makeLoop({
+      withRequest: false,
+      healthFn: async () => ({ ok: true, pid: 5001, bootCommit: BOOT_SHA }),
+      clearFn: async (id) => {
+        calls.push(id);
+        return { ok: true, cleared: false, drain: { kind: "request", request: holder } };
+      },
+    });
+    await w.tick();
+    await w.tick();
+    assert.deepEqual(calls, [null, null], "an id-less holder matches a null target");
+    holder = { ...holder, id: "rr-b" };
+    for (let i = 0; i < 3; i++) await w.tick();
+    assert.deepEqual(calls, [null, null, null], "a named holder ends null-target retries");
+  });
+
+  await t.test("unprobed DELETE stops on a restart-only drain", async () => {
+    const calls = [];
+    const w = makeLoop({
+      clearFn: async (id) => {
+        calls.push(id);
+        return { ok: true, cleared: false, drain: { kind: "restart" } };
+      },
+    });
+    await w.tick();
+    abortRestartRequest(w.home, { by: "owner", reason: "cancel A", now: w.now() });
+    for (let i = 0; i < 3; i++) await w.tick();
+    assert.deepEqual(calls, [w.req.id]);
+    assert.deepEqual(w.logs.filter((line) => /runner drain clear not confirmed|runner drain held by/.test(line)), []);
+  });
+
+  await t.test("unprobed DELETE logs the foreign holder once", () => {
+    assert.deepEqual(wOther.logs.filter((line) => line.includes("runner drain held by")), [
+      `restart-request ${wOther.req.id}: runner drain held by rr-other-9999; stopping clear retries`,
+    ]);
+  });
 });

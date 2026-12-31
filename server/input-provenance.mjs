@@ -1,3 +1,5 @@
+export const OWNER_RESEND_CONFLICT = "OWNER_RESEND_CONFLICT";
+
 // Single shared sender rule for runner input rows (timeline, handoff, recap, recovery, read hint).
 // Marks only, never wording: a server or agent sender mark means not the owner; otherwise owner:true means the owner.
 

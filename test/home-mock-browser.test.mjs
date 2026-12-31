@@ -436,7 +436,7 @@ const SYNTHETIC_TEAMS = {
   ],
 };
 
-function makeRoutes({ empty = false, proposals = () => ({ json: { ok: true, items: [] } }) } = {}) {
+function makeRoutes({ empty = false, chatAsks, proposals = () => ({ json: { ok: true, items: [] } }) } = {}) {
   const decisions = empty ? [] : [
     {
       id: "dec-alpha-1",
@@ -543,7 +543,7 @@ function makeRoutes({ empty = false, proposals = () => ({ json: { ok: true, item
     ["**/api/teams", route => route.fulfill({ json: SYNTHETIC_TEAMS })],
     ["**/__vibesquad/health", route => route.fulfill({ json: { ok: true, role: "owner", localAccess: "owner" } })],
     ["**/__vibesquad/log", route => route.fulfill({ json: [] })],
-    ["**/__vibesquad/decisions", route => route.fulfill({ json: { ok: true, items: decisions, agentsOk: true } })],
+    ["**/__vibesquad/decisions", route => route.fulfill({ json: { ok: true, items: decisions, agentsOk: true, chatAsks } })],
     ["**/__vibesquad/proposals/find?*", route => {
       const query = new URL(route.request().url()).searchParams;
       return route.fulfill(proposals(query.get("teamId"), query.get("proposalId")));
@@ -1350,28 +1350,32 @@ test("Settings final-mock: Reset section and Reset all ask in the page and name 
   });
 });
 
+// An authoritative Decide response keeps its fallback transcript scan out of the search fixtures.
+const searchRoutes = () => [
+  ...makeRoutes({ chatAsks: [] }),
+  ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })],
+];
+
 test("Search chats final-mock: says how many chats were searched and searches the rest on request", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const agents = Array.from({ length: 15 }, (_, i) => ({ id: `rn-s${i}`, title: `Worker ${i}`, status: "idle", provider: "claude", cwd: "/tmp/alpha", createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW - i * 1000).toISOString(), labels: { team: "alpha", lane: "core", role: "worker" } }));
-    const read = new Set();
+    const agents = Array.from({ length: 15 }, (_, i) => ({ id: `rn-s${i}`, title: `Worker ${i}`, status: i === 0 ? "running" : "idle", provider: "claude", cwd: "/tmp/alpha", createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW - i * 1000).toISOString(), labels: { team: "alpha", lane: "core", role: "worker" } }));
+    const reads = [];
     const { page } = await openPage({
-      routeHandlers: [...makeRoutes(), ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })], [/\/agents\/rn-s\d+\/timeline/, route => {
+      routeHandlers: [...searchRoutes(), [/\/agents\/rn-s\d+\/timeline/, route => {
         const id = route.request().url().match(/rn-s\d+/)[0];
-        read.add(id);
-        // Only a chat outside the first batch has the word.
-        const text = read.size > 12 ? "the heron landed" : "nothing here";
+        reads.push(id);
+        // Only the oldest chat, outside the first batch, has the word.
+        const text = id === "rn-s14" ? "the heron landed" : "nothing here";
         return route.fulfill({ json: { entries: [{ item: { type: "assistant_message", text } }] } });
       }]],
       url: baseUrl + "/?view=home",
       contextOptions: { viewport: { width: 1440, height: 900 } },
-      initScript: skinInit("dark", `window.EventSource = class extends EventTarget {
-        constructor() { super(); setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: ${JSON.stringify(JSON.stringify({ kind: "roster", agents }))} }); }, 0); }
-        close() {}
-      };`),
+      initScript: skinInit("dark", liveRunner(agents)),
       defaultTimeout: 10_000,
     });
-    await page.waitForTimeout(500);
-    read.clear();
+    await page.getByTestId("home-kpi-working").getByText("1", { exact: true }).waitFor();
+    assert.deepEqual(reads, [], "Home made no timeline requests before Search opened");
+    reads.length = 0;
     await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:open-overlay", { detail: "search" })));
     const box = page.getByRole("dialog", { name: "Search chats" });
     await box.getByRole("textbox", { name: "Search chats" }).fill("heron");
@@ -1382,19 +1386,20 @@ test("Search chats final-mock: says how many chats were searched and searches th
     await scope.getByRole("button", { name: "Search 3 more" }).click();
     await box.getByTestId("transcript-search-result").first().waitFor();
     assert.match(await scope.textContent(), /^Searched the latest messages in 15 of 15 chats\.\s*$/);
+    assert.deepEqual([...reads].sort(), agents.map(agent => agent.id).sort(), "each chat was read exactly once");
     assert.equal(await box.getByTestId("transcript-search-more").count(), 0);
   });
 });
 
 test("Search chats final-mock: an error answer is not counted, and a reorder between presses neither repeats nor skips a chat", { skip }, async t => {
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const total = 27;
-    const roster = age => Array.from({ length: total }, (_, i) => ({ id: `rn-s${i}`, title: `Worker ${i}`, status: "idle", provider: "claude", cwd: "/tmp/alpha", createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW - age(i) * 1000).toISOString(), labels: { team: "alpha", lane: "core", role: "worker" } }));
+    const initialRoster = Array.from({ length: 27 }, (_, i) => ({ id: `rn-s${i}`, title: `Worker ${i}`, status: i === 0 ? "running" : "idle", provider: "claude", cwd: "/tmp/alpha", createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW - i * 1000).toISOString(), labels: { team: "alpha", lane: "core", role: "worker" } }));
+    const ids = initialRoster.map(agent => agent.id);
     const message = agents => JSON.stringify({ kind: "roster", agents });
     for (const theme of ["dark", "light"]) {
-      let reads = [];
+      const reads = [];
       const { page } = await openPage({
-        routeHandlers: [...makeRoutes(), ["**/__vibesquad/runner/status", route => route.fulfill({ json: { enabled: true } })], [/\/agents\/rn-s\d+\/timeline/, route => {
+        routeHandlers: [...searchRoutes(), [/\/agents\/rn-s\d+\/timeline/, route => {
           const id = route.request().url().match(/rn-s\d+/)[0];
           reads.push(id);
           if (id === "rn-s3") return route.fulfill({ json: { error: "log is locked" } });
@@ -1403,13 +1408,32 @@ test("Search chats final-mock: an error answer is not counted, and a reorder bet
         url: baseUrl + "/?view=home",
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },
         initScript: skinInit(theme, `window.EventSource = class extends EventTarget {
-          constructor() { super(); (window.__streams ??= []).push(this); setTimeout(() => { this.onopen?.(); this.onmessage?.({ data: ${JSON.stringify(message(roster(i => i)))} }); }, 0); }
+          constructor() {
+            super();
+            (window.__streams ??= []).push(this);
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: '{"kind":"connected"}' });
+              this.onmessage?.({ data: ${JSON.stringify(message(initialRoster))} });
+            }, 0);
+          }
           close() {}
         };`),
         defaultTimeout: 10_000,
       });
-      await page.waitForTimeout(500);
-      reads = [];
+      const workingCount = page.getByTestId("home-kpi-working");
+      const waitForWorking = count => workingCount.getByText(String(count), { exact: true }).waitFor();
+      const publishSnapshots = (...snapshots) => page.evaluate(messages => {
+        for (const data of messages) window.__streams.forEach(stream => stream.onmessage?.({ data }));
+      }, snapshots.map(message));
+      await waitForWorking(1);
+      // Confirm that an empty snapshot removes the existing roster before Search has any results to preserve.
+      await publishSnapshots([]);
+      await waitForWorking(0);
+      await publishSnapshots(initialRoster);
+      await waitForWorking(1);
+      assert.deepEqual(reads, [], "Home made no timeline requests before Search opened");
+      reads.length = 0;
       await page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:open-overlay", { detail: "search" })));
       const box = page.getByRole("dialog", { name: "Search chats" });
       const input = box.getByRole("textbox", { name: "Search chats" });
@@ -1419,8 +1443,7 @@ test("Search chats final-mock: an error answer is not counted, and a reorder bet
       await input.fill("heron");
       await scope.waitFor();
       assert.equal(await words(), "Searched the latest messages in 11 of 27 chats. 1 chat could not be read. Search 12 more");
-      let searched = [...reads];
-      assert.equal(searched.length, 12);
+      assert.deepEqual([...reads].sort(), ids.slice(0, 12).sort(), "initial search batch");
       const result = box.getByTestId("transcript-search-result");
       assert.equal(await result.count(), 1);
       const ratio = await minContrast(result);
@@ -1430,25 +1453,25 @@ test("Search chats final-mock: an error answer is not counted, and a reorder bet
       assert.notEqual(await more.evaluate(el => getComputedStyle(el).borderTopWidth), "0px", "Search more looks like a button");
       await shot(box, `search-more-${theme}`);
 
-      // Everyone not searched yet moves to the front, and everyone searched to the back, in turn.
-      const reorder = async done => {
-        await page.evaluate(data => window.__streams.forEach(s => s.onmessage?.({ data })), message(roster(i => (done.includes(`rn-s${i}`) ? 100 : 0) + total - i)));
-        await page.waitForTimeout(400);
-        reads = []; // the app itself reads chats that changed; only the search's own reads count
+      const reorder = async (agents, working) => {
+        const nextRoster = agents.map((agent, i) => ({ ...agent, status: i < working ? "running" : "idle" }));
+        // Apply both snapshots in one browser turn so Search keeps its results for the same roster size.
+        await publishSnapshots([], nextRoster);
+        await waitForWorking(working);
       };
-      await reorder(searched);
+      // Reverse the 15 unsearched chats to put rn-s26 through rn-s15 first.
+      await reorder([...initialRoster.slice(12).reverse(), ...initialRoster.slice(0, 12)], 2);
       await more.click();
       await box.getByRole("button", { name: "Search 3 more" }).waitFor();
-      assert.equal(reads.length, 12);
-      searched = [...searched, ...reads];
-      await reorder(searched);
+      assert.deepEqual(reads.slice(12).sort(), ids.slice(15).sort(), "second batch uses the new roster order");
+      // Move the three remaining chats to the front on the next update.
+      await reorder([...initialRoster.slice(12, 15), ...initialRoster.slice(0, 12), ...initialRoster.slice(15)], 3);
       await more.click();
       await more.waitFor({ state: "detached" });
       await scope.waitFor();
-      searched = [...searched, ...reads];
       assert.equal(await words(), "Searched the latest messages in 26 of 27 chats. 1 chat could not be read.");
-      assert.equal(searched.length, total, "no chat was read twice");
-      assert.equal(new Set(searched).size, total, "no chat was skipped");
+      assert.deepEqual(reads.slice(24).sort(), ids.slice(12, 15).sort(), "third batch reads the remaining chats");
+      assert.deepEqual([...reads].sort(), [...ids].sort(), "each chat was read exactly once");
       assert.equal(await result.count(), 1);
 
       await input.fill("pelican");

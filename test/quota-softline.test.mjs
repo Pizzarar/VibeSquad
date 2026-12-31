@@ -325,7 +325,7 @@ test("8. spawn hook stamps soft line reason into vs.route label and shows why=so
   const teamsFile = join(vsHome, "teams.json");
   writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
   const profilesPath = join(vsHome, "profiles.json");
-  writeFileSync(profilesPath, JSON.stringify({ schemaVersion: 2, profiles: DEFAULT_PACK_PROFILES, roles: { implement: { providers: ["claude", "antigravity-cli", "codex"] } } }));
+  writeFileSync(profilesPath, JSON.stringify({ schemaVersion: 2, profiles: DEFAULT_PACK_PROFILES, roles: { implement: { providers: ["claude", "antigravity-cli", "codex"], providersExplicit: true } } }));
   const prev = { VIBESQUAD_HOME: process.env.VIBESQUAD_HOME, VIBESQUAD_TEAMS_FILE: process.env.VIBESQUAD_TEAMS_FILE, VIBESQUAD_PROFILES_PATH: process.env.VIBESQUAD_PROFILES_PATH };
   process.env.VIBESQUAD_HOME = vsHome;
   process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
@@ -459,7 +459,9 @@ test("fu1 L2: the New Agent badge (roles GET capped + softCapped + quotaUnknown)
     assert.equal(soft.softCapped.claude, "claude pool 78% >= soft 70: interruptible only");
     assert.deepEqual(soft.quotaUnknown, ["codex", "opencode-go"]);
     assert.ok(getRolesState({ ...paths, usage: cases[2] }).capped.includes("claude"), "a family past its hard line is capped on the badge too");
-    const badge = roleLandingPick("planner", { ...soft.roles.planner, providers: ["claude", "antigravity-cli", "codex"] }, soft.ladder, "normal", null, soft);
+    const badge = roleLandingPick("planner", {
+      ...soft.roles.planner, providers: ["claude", "antigravity-cli", "codex"], providersExplicit: true,
+    }, soft.ladder, "normal", null, soft);
     assert.equal(badge.via, "soft"); // C fu2 m2: short badge label, no repeated route text
     assert.equal(badge.detail, "Claude (AGY) pool at 78%, soft line 70%; Claude pool at 78%, soft line 70%. Runs on Gemini.");
     // Coordinator badges take the lane's default Claude rung and follow the same quota walk.
@@ -524,7 +526,7 @@ test("fu1 L3: the soft reason is its own reason (result, drawer, tooltip) and a 
   mkdirSync(vsHome, { recursive: true });
   const TEAMS = [{ id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"], lanes: [{ id: "vibesquad", name: "Hub", hub: true, paths: ["VibeSquad"] }, { id: "feat", name: "Feat" }] }];
   writeFileSync(join(vsHome, "teams.json"), JSON.stringify({ teams: TEAMS }));
-  writeFileSync(join(vsHome, "profiles.json"), JSON.stringify({ schemaVersion: 2, profiles: DEFAULT_PACK_PROFILES, roles: { implement: { providers: ["claude", "antigravity-cli", "codex"] } } }));
+  writeFileSync(join(vsHome, "profiles.json"), JSON.stringify({ schemaVersion: 2, profiles: DEFAULT_PACK_PROFILES, roles: { implement: { providers: ["claude", "antigravity-cli", "codex"], providersExplicit: true } } }));
   const keys = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH", "VS_DEFAULT_BACKEND", "VIBESQUAD_IGNORE_HOME_TEAMS", "VS_BACKEND"];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   Object.assign(process.env, { VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: join(vsHome, "teams.json"), VIBESQUAD_PROFILES_PATH: join(vsHome, "profiles.json"), VIBESQUAD_CAPPED_PROVIDERS_PATH: join(vsHome, "capped-providers.json"), VS_DEFAULT_BACKEND: "paseo", VIBESQUAD_IGNORE_HOME_TEAMS: "1" });

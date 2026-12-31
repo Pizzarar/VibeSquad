@@ -495,12 +495,55 @@ export function failureVerdictLine(text) {
 export const UNTYPED_FAIL_TAG = "untyped FAIL (no PASS|FAIL H/M/L <target> line):";
 /** idea-3556: the marker a NO-VERDICT digest carries before a PASS that reports critical/high findings or names two commits. */
 export const CONTRADICTORY_PASS_TAG = "contradictory PASS (reports critical/high findings or two commits):";
+/** idea-3958: the marker a NO-VERDICT digest carries when a reviewer stopped at STEP 0 for an offline/network/env reason. */
+export const BLOCKED_ENV_TAG = "blocked (offline/STEP 0):";
 const UNTYPED_FAIL_DIGEST_RE = /^NO-VERDICT: untyped FAIL \(no PASS\|FAIL H\/M\/L <target> line\): (.+?)(?: — |$)/;
+const BLOCKED_ENV_DIGEST_RE = /^NO-VERDICT: blocked \(offline\/STEP 0\):\s*(.+?)(?: — |$)/;
+const NONZERO_FAIL_COUNTS_RE = /^[ \t]*(?:[-*+#\d.)]+[ \t]+)?(?:[*_`]{1,3})?(?:VERDICT(?:[ \t]*:[ \t]*|[ \t]+))?(?:[*_`]{1,3})?FAIL\b[^\n]{0,200}\b(?:[1-9]\d*\/\d+\/\d+|\d+\/[1-9]\d*\/\d+|(?:crit|major)=[1-9]\d*)/i;
+const VERDICT_FAIL_LINE_RE = /^[ \t]*(?:(?:[-*+•]|\d{1,3}[.)]|#{1,6})[ \t]+)?(?:[*_`]{1,3})?VERDICT(?:[*_`]{1,3})?(?:[ \t]*:[ \t]*|[ \t]+)(?:[*_`]{1,3})?FAIL\b/i;
+const REVIEW_FINDING_CODE_RE = /^[ \t]*(?:[-*+•][ \t]+|\d+\.[ \t]+)?(?:#{1,6}[ \t]+)?(?:[*_`]{1,3})?(?:C|H|M)\d+(?:[*_`]{1,3})?(?=[ \t]*[:—–\-.)(\[]|[ \t]+`|[ \t]+[A-Za-z_./][A-Za-z0-9_./-]*:\d+|[ \t]*$)/;
+const REVIEW_FINDING_WORD_RE = /^[ \t]*[-*+•][ \t]+(?:[*_`]{1,3})?(?:critical|high|major|medium|med)(?:[*_`]{1,3})?(?:[ \t]*[\[(][^\]\)\n]{1,64}[\])])?[ \t]*(?:[—–:\-][ \t]*|\.[ \t]+).+$/i;
+const INLINE_FINDING_CODE_RE = /(?:^|[\s;,—–-])(?:C|H|M)\d+(?=[ \t]*[:—–\-.(\[]|[ \t]+`|[ \t]+[A-Za-z_./][A-Za-z0-9_./-]*:\d+)/;
+const hasReviewFindingLine = (line) => REVIEW_FINDING_CODE_RE.test(line) || REVIEW_FINDING_WORD_RE.test(line);
+const OFFLINE_ENV_HINT_RE = /step[ \t]*0|resolve host|name resolution|github\.com|unreachable|no network|network (?:is )?(?:disabled|blocked|off)|ls-remote|fetch|pull|\bgh\b/i;
+const STEP_0_STOP_RE = /\bSTEP[ \t]*0\b[^\n]{0,120}\b(?:stop(?:ped)?|block(?:ed)?|fail(?:ed)?|abort(?:ed)?|halt(?:ed)?|cannot|can't|unable|could not|couldn't|unreachable|offline|sandbox|no network|missing)\b|\b(?:stop(?:ped)?|block(?:ed)?|abort(?:ed)?|halt(?:ed)?)\b[^\n]{0,60}\bSTEP[ \t]*0\b/i;
+const OFFLINE_NET_CMD_RE = /(?:could not resolve host|temporary failure in name resolution|could not reach (?:api\.)?github\.com|error connecting to (?:api\.)?github\.com|unable to access ['"]?https?:\/\/[^\s'"]{1,200}['"]?:[^\n]{0,160}(?:resolve host|connect|network|unreachable|refused|timed out)|network is unreachable|no network access|network (?:is )?(?:disabled|blocked|off)(?: in (?:the )?sandbox)?|git[ \t]+(?:ls-remote|fetch|pull)[^\n]{0,160}(?:resolve host|network|unreachable|could not reach|unable to access|failed to connect)|\bgh\b[^\n]{0,160}(?:api\.github\.com|could not reach|error connecting|resolve host|network))/i;
+const isEnvStopFailLine = (line) =>
+  !VERDICT_FAIL_LINE_RE.test(line) &&
+  !INLINE_FINDING_CODE_RE.test(line) &&
+  (OFFLINE_NET_CMD_RE.test(line) || STEP_0_STOP_RE.test(line));
+
+/** idea-3958: when a reviewer stopped at STEP 0 for an offline/network/env reason without a real verdict line,
+ * `VERDICT: FAIL` line, non-env-stop FAIL line, or H/M finding, return the one-line stop reason (capped at 160 chars);
+ * null for real typed verdicts, findings, or ordinary untyped FAILs.
+ * Stricter rule: any `VERDICT: FAIL` line (including `VERDICT: FAIL 0/0/0` alongside STEP 0) is FAIL, never blocked. */
+export function reviewEnvStopReason(text) {
+  const s = stripUnverifiedPrefix(String(text ?? ""));
+  const trimmed = s.trim();
+  if (!trimmed) return null;
+  if (UNTYPED_FAIL_DIGEST_RE.test(trimmed)) return null;
+  const fromDigest = BLOCKED_ENV_DIGEST_RE.exec(trimmed)?.[1]?.trim();
+  if (!fromDigest && !OFFLINE_ENV_HINT_RE.test(s)) return null;
+  if (extractVerdictLine(s)) return null;
+  const lines = s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.some((l) =>
+    VERDICT_FAIL_LINE_RE.test(l) ||
+    NONZERO_FAIL_COUNTS_RE.test(l) ||
+    hasReviewFindingLine(l) ||
+    contradictoryPass(l) ||
+    (failureVerdictLine(l) !== null && !isEnvStopFailLine(l))
+  )) return null;
+  if (fromDigest) return fromDigest.slice(0, 160);
+  const hit = lines.find((l) => OFFLINE_NET_CMD_RE.test(l)) ?? lines.find((l) => STEP_0_STOP_RE.test(l));
+  if (!hit) return null;
+  return hit.replace(/^[*_`\s]+|[*_`\s]+$/g, "").slice(0, 160) || null;
+}
 
 /** idea-3381: the FAIL a reviewer wrote that the gate cannot type (no target, garbled, or a malformed FAIL beside a PASS), read
  * from its final or from a NO-VERDICT digest that carries it; null when there is none. Display/watch only: never a gate input. */
 export function untypedFailLine(text) {
   const s = stripUnverifiedPrefix(String(text ?? ""));
+  if (reviewEnvStopReason(s)) return null;
   return failureVerdictLine(s) ?? UNTYPED_FAIL_DIGEST_RE.exec(s.trim())?.[1] ?? null;
 }
 
@@ -614,6 +657,16 @@ export function reviewVerdict(text) {
 const isDeltaStamp = (agent) => agent?.labels?.["vs.review-evidence"] === "delta";
 const isNonCodeStamp = (agent) => agent?.labels?.["vs.review-evidence"] === "non-code";
 
+const HEX_COMMIT_RE = /^[0-9a-f]{7,64}$/;
+
+/** idea-3834: two commit SHAs (full or >=7-char hex prefix) agree when both are valid hex and one prefixes the other. */
+function shaPrefixMatch(a, b) {
+  const x = String(a ?? "").trim().toLowerCase();
+  const y = String(b ?? "").trim().toLowerCase();
+  if (!HEX_COMMIT_RE.test(x) || !HEX_COMMIT_RE.test(y)) return false;
+  return x.startsWith(y) || y.startsWith(x);
+}
+
 /** A reviewer stamped for a particular range cannot attest a different one. */
 function matchesStamp(agent, review) {
   if (review.kind === "plan") return true;
@@ -622,8 +675,9 @@ function matchesStamp(agent, review) {
   if (isDeltaStamp(agent) || isNonCodeStamp(agent)) return false;
   const tip = agent.labels?.["vs.review-tip"];
   const base = agent.labels?.["vs.review-base"];
-  return (!tip || String(tip).startsWith(review.sha)) &&
-    (!base || !review.base || String(base).startsWith(review.base));
+  const tipOk = tip == null || tip === "" || shaPrefixMatch(tip, review.sha);
+  const baseOk = base == null || base === "" || (HEX_COMMIT_RE.test(String(base).trim().toLowerCase()) && (!review.base || shaPrefixMatch(base, review.base)));
+  return tipOk && baseOk;
 }
 
 /**
@@ -694,6 +748,12 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
     return { text: rest ? `${stamped} — ${rest}` : stamped, verdictLine: line, mismatch, noVerdict: false };
   }
   if (reviewer) {
+    // idea-3958: a reviewer that stopped at STEP 0 for an offline/network/env reason (no typed verdict line, no findings)
+    // is recorded as NO-VERDICT: blocked (offline/STEP 0), never as an untyped FAIL.
+    const envStop = reviewEnvStopReason(workerText);
+    if (envStop) {
+      return { text: `NO-VERDICT: ${BLOCKED_ENV_TAG} ${envStop}${summary && !envStop.includes(summary) ? ` — ${summary}` : ""}`, verdictLine: null, mismatch: false, noVerdict: true, blocked: true };
+    }
     // idea-3381: a reviewer FAIL the gate cannot type (rn-b7f53029fa4f: `VERDICT: FAIL 4/3/0`, no target) stays a NO-VERDICT
     // format failure, but its FAIL line rides along so neither the watch nor a reader sees it as a missing review.
     const failLine = failureVerdictLine(workerText);
@@ -738,6 +798,11 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
   }
   const review = reviewVerdict(lastMessage);
   if (!review) {
+    // idea-3958: a reviewer that stopped at STEP 0 for an offline/network/env reason gets a blocked/no-verdict result, never FAIL.
+    const envStop = reviewEnvStopReason(lastMessage);
+    if (envStop) {
+      return out(GATE_EXIT.noVerdict, `blocked (offline/STEP 0): ${envStop} (no verdict line; review did not run)`);
+    }
     // idea-2827: name the commonest cheap-tier miss (counts but no target) instead of implying there was no line at all.
     const lines = String(lastMessage ?? "").split(/\r?\n/);
     const tipless = lines.some((l) => KV_TIPLESS_RE.test(l) || NUMERIC_TIPLESS_RE.test(l));
@@ -1267,14 +1332,13 @@ export function formatVerdictOverrides(result, { action = "push", logged = [] } 
 /** The five typed outcomes, in display order. */
 export const VERDICT_STATUS = Object.freeze(["pass", "fail", "unreadable", "stale", "unchecked"]);
 
-const HEX_COMMIT_RE = /^[0-9a-f]{7,64}$/;
 const FULL_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 const lowerOrNull = (v) => (v == null || String(v).trim() === "" ? null : String(v).trim().toLowerCase());
 
 /** C1 H2: a full commit id for `sha`, or null when it cannot be proven (no resolver, resolver error/garbage).
  * Review M2: a 40-hex id is only an abbreviation in a SHA-256 repo, so every id goes through the resolver (rev-parse). */
-function fullCommit(sha, resolve, base = "") {
+function fullCommit(sha, resolve, base = undefined) {
   if (!sha || !HEX_COMMIT_RE.test(sha)) return null;
   if (typeof resolve !== "function") return null;
   let full;
@@ -1322,7 +1386,7 @@ export function classifyVerdict({ text, reviewed, current, resolve } = {}) {
   }
   const curFull = fullCommit(cur.commit, resolve);
   if (!curFull) return out("unchecked", `unchecked: current commit ${cur.commit.slice(0, 12)} does not resolve to a full id`, review);
-  const shaFull = fullCommit(sha, resolve, review.base ?? "");
+  const shaFull = fullCommit(sha, resolve, review.base ?? undefined);
   if (!shaFull) return out("unchecked", `unchecked: verdict commit ${sha.slice(0, 12)} does not resolve to a full id`, review, sha);
   if (shaFull !== curFull) return out("stale", `stale commit: reviewed ${shaFull.slice(0, 12)}, current ${curFull.slice(0, 12)}`, review, shaFull);
   if (!rev.commit) return out("unchecked", "unchecked: no recorded review commit binding", review);

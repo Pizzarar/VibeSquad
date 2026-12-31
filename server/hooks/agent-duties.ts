@@ -3,16 +3,18 @@ import { createOpenAskIndex } from "../decisions.mjs";
 import { agentMay, callerSpawnFields, identityOf } from "../../runner/runner.mjs";
 import { ownerNeedsYouOf } from "../token-flag-text.mjs";
 import { WORKER_PREFIX_LABEL, WORKER_PREFIX_TRIAL_LABEL, WORKER_PREFIX_TRIAL_UNIT_LABEL, WORKER_PREFIX_TRIAL_VALUE, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, readWorkerPrefixTrial, workerPrefixTrialUnit, workerPrefixUnit } from "../exp-worker-prefix.mjs";
+import { MERGE_SUITE_GUIDANCE, OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../dispatch-guidance.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { LEAD_MODEL_PICK_LABEL, LEAD_PROFILE_AUTO_LABEL, LEAD_PROFILE_OWNER_LABEL, coordinatorProfileAlias, currentShippedLeadModel, isShippedClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
-import { leadContextNote } from "../lead-thresholds.mjs";
+import { kTokens, leadContextNote } from "../lead-thresholds.mjs";
+import { RULES_HASH_LABEL, hashRulesBlock, shouldRefreshRulesForRole } from "../rules-refresh.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
 //   1. before("agent.create")  fixed-order, cache-stable prompt layering + A1 spawn guard
 //      agent.created           team/lane auto-labelling + first-dispatch context metric
 //   2. agent.turn_ended        worker digest via Pre-check - Flash (direct-write fallback)
-//   3. log.jsonl watcher       event-driven lead wakeups (replaces heartbeats / A2 nudge)
+//   3. log.jsonl watcher       event-driven lead wakeups
 //   4. agent.turn_ended        A4 retry (the lead context check, compact-first at the flag, lives in server/token-watch.mjs)
 //
 // Note: the before("agent.create") request carries no labels or parent (only
@@ -35,6 +37,7 @@ import {
   isAgentNotFoundError,
 } from "../lead-handoff.mjs";
 import {
+  LEAD_HANDOFF_MIN_TOKENS,
   UNASSIGNED_TEAM_ID,
   effectiveAgentRole,
   findLaneInRegistry,
@@ -182,8 +185,17 @@ import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model
 import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextFor, maskVerdictWords, openWatchScope, retargetWatchesAsync, verdictBlock } from "../watch-sets.mjs";
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, BLOCKED_ENV_TAG, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewEnvStopReason, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins, withExactWakeOrigins, resolveWakeSources, runnerWakeRefs, snapshotWake } from "../wake-origin.mjs";
+import { findCompletedTurnAssistant } from "../backend/runner-backend.mjs";
+import {
+  buildFindingEvidenceV1,
+  extractFindingEvidenceBlock,
+  resolveRegisteredReviewRepo,
+  resolveReviewTargetBinding,
+  REVIEW_FINDING_EVIDENCE_TEXT,
+  type FindingEvidenceV1,
+} from "../finding-evidence.mjs";
 import type { DeliveredWatchFinal, WatchDelivery, WatchEngine, WatchEngineOptions, WatchScope, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -605,11 +617,11 @@ export const EVERYONE_LAYER = [
   "Team rules (VibeSquad):",
   "- Your lead is the agent in your team and lane with label role=lead (never one titled (old)). Find it with `vs who lead`.",
   "- A Squad (`team` label) can run multiple feature lanes (`lane` label) in parallel, each with 1 Buddy (`role=brainstorm`, mascot name \"Buddy\") and 1 Lead (`role=lead`).",
-  `- To flag something for the owner (${loadUserSettings().userName}), run \`vs log needs-you "<ask>" --decides "<what it changes>" --lean "<option>" [--alt "<opt>"]... [--kind yesno|answer|offscreen]\` (workers have no vs verb for this: put it in your final message as a blocker).`,
+  `- For hard gates only, ask the owner (${loadUserSettings().userName}), run \`vs log needs-you "<ask>" --gate secrets|delete|money|tierA-security|irreversible|public-outward --decides "<what it changes>" --lean "<option>" [--alt "<opt>"]... [--kind yesno|answer|offscreen]\` (workers have no vs verb for this: put it in your final message as a blocker).`,
   "- Never log a needs-you that asks \"A, B or C?\" without one `--alt` per option, each option defined in one line.",
   "- Catch up on Squad state with `vs log --since-me` (shares `decision` / `you` / `needs-you` entries across all lanes in the Squad). Naming conventions: docs/NAMING.md.",
-  "- R0 (North star): VS is a swarm of scarabs building in place. Crash course: develop and try fast, jump between areas, while the team gets the scaffolding ready for the final flesh-out phases. Act, keep it reversible, try it live, fix forward. Hard gates only for secrets, master push, deletes, money and Tier A security review independence. Any other gate, refusal or wait that blocks harmless work or leaves capacity idle is a bug: card it to @bug, don't obey it silently.",
-  "- Process: after one repair pass the owner can try safe slices and residuals are carded (an H on a protected boundary still escalates); to try, run affected tests + typecheck, the full suite at merge only; preview UX to the owner first, UX Review runs alongside, not as a gate, on normal UI; for reversible choices act on your lean, log it, keep the undo, and ask only for protected or outward actions (secrets, master push, deletes, money, Tier A security independence).",
+  "- R0 (North star): VS is a swarm of scarabs building in place. Crash course: develop and try fast, jump between areas, while the team gets the scaffolding ready for the final flesh-out phases. Act, keep it reversible, try it live, fix forward. Hard gates only for secrets, irreversible deletes, money, Tier A security review independence, and irreversible or public-outward actions (releases/repos/posts, 3rd-party/ext). Any other gate, refusal or wait that blocks harmless work or leaves capacity idle is a bug: card it to @bug, don't obey it silently.",
+  "- Process: after one repair pass the owner can try safe slices and residuals are carded (an H on a protected boundary still escalates); to try, run affected tests + typecheck, the full suite at merge only; preview UX to the owner first, UX Review runs alongside, not as a gate, on normal UI; for reversible choices act on your lean, log it, keep the undo, and ask only at the R0 hard gates.",
   "- R1 (Search/Read): Use your provider's native search/read tools. If you must use the shell, cap the output (`| head -50`, `-m`, `Select-Object -First`).",
   "- R3 (Images): Don't re-read an image file you've already seen unless it changed. Take screenshots at the needed size, not full-page tall captures.",
   "- R4 (Large files): For files over ~30k chars, grep first, then read with offset/limit. Never re-read from byte 0.",
@@ -620,7 +632,7 @@ export const EVERYONE_LAYER = [
   "- R10 (Releases): Never run release, publish, tag or signing scripts yourself (release.mjs/sign-windows refuse outside the desk). When the owner asks for a release, send `vs log handoff \"release <project> <stable|beta> <commit|branch>\" -> Release Desk` plus a `send` (VS MCP / `vs send`) message to the Release Desk Buddy (`vs who brainstorm --lane release-desk`) with the change list and credits, then go back to your work. The desk versions, audits, signs, publishes and reports back.",
   "- R11 (Bugs & fixes): Fix small in-unit root causes, report after. Other bugs/fixes: queue, keep working (leads/Buddies: `vs inbox add --lane <bug lane> --from-brainstorm \"<item>\"`; workers: final msg). Workarounds need a queued follow-up.",
   "- R12 (Owner principles): When the owner states a cross-lane principle (UI, process), escalate it to the hub Overlord (`vs who lead --lane vibesquad`) and queue a @bug audit item; don't keep it lane-local. (Workers: final message.)",
-  "- R13 (Act on your lean): If you have a lean, act on it and report after: inbox triage, next steps, spikes. Ask only for scope changes, outward actions (push to others, release, external post), money, deletes or irreversible steps.",
+  "- R13 (Act on your lean): Act on your lean and report after. Ask only at hard gates (secrets, irreversible deletes, money, Tier A security review independence, and irreversible or public-outward actions).",
   "- R14 (Already covered): Before acting on an owner suggestion, check docs/WORKFLOWS.md (plus docs/lanes, vs --help); if an existing workflow covers it, say already-covered-by-X instead of rebuilding it.",
   "- R15 (Owner time zone): In any text the owner reads (chat replies, needs-you, decision blocks, lane briefs), write clock times in US Eastern with the zone, e.g. \"8:00 AM ET\" (convert from UTC; mind EST/EDT). Machine fields (ISO timestamps, logs, JSON, CLI flags, restart windows config) stay UTC.",
   "- R16 (Cite, don't rehash): Point at earlier context with `msg:-N` (your Nth earlier reply) or `idea-N` in backticks; the owner hovers/taps it for the full text. Don't restate what a ref covers.",
@@ -643,7 +655,7 @@ export const WORKER_PACK = [
   "- Run your tests, builds and audits in the FOREGROUND (a plain Bash call; raise `timeout` if needed). Never use `run_in_background` or Monitor for them, and never end your turn while one is still running: your final message is the report and goes out as DONE, so a turn ended on a running job reaches your lead with no verdict. If a run is too long, split it or run fewer files.",
 ].join("\n");
 
-const PROMISE_FENCE_RULE = "- Offer a named proposal for one-tap Apply with a fenced ```vs:promise block. Put proposal: prop-83bab5ab (the actual proposal ID) on its own line and an optional `lane:` line below it.";
+const PROMISE_FENCE_RULE = "- For a hard-gate owner decision with a named proposal, you can offer one-tap Apply with a fenced ```vs:promise block. Put proposal: prop-83bab5ab (the actual proposal ID) on its own line and an optional `lane:` line below it.";
 
 export const CONFERENCE_FENCE_RULE =
   "- Conference Room: ```vs:conference with separate lines for title:, seats: Fable 5.2 -> gemini-4-carbon -> gpt-6.3-astra (exact seat labels or models, last seat finalizes), docs: docs/plan.md, notes.txt (Squad-relative Markdown or text for room context; no unrelated chat attachments), optional room: <id>|latest (for another pass, use room: latest or the given id — never open a new room unless asked), optional pitch: |.";
@@ -663,13 +675,16 @@ export function isConferenceFenceRuleLine(line: string): boolean {
 export const BRAINSTORM_PACK = [
   "Role: brainstorm (the Brainstorm, head of a Team).",
   "- Read `docs/brainstorm/<lane>.md` before anything else. After every decision update it as a short diff (<5k tokens; sections: Who's here / Done when / Decided / Open / In flight). Keep `## Done when`; never edit `## Who's here` (VS writes it). The brief is the handoff: don't write dated docs/BRAINSTORM_HANDOFF_*.md files.",
-  "- You may write `vs log decision \"...\"`, `vs log needs-you \"<ask>\" --decides \"...\" --lean \"...\" [--alt \"...\"] [--kind yesno|answer|offscreen]`, `vs log handoff \"...\"`, and `vs log metric \"...\"` (240 chars max). Hand build work to a lead (if your lane has no live lead, you may spawn one — or several in parallel across lanes that have none); do not implement. Lead at budget -> `handoff_lead` (MCP, or `vs lead handoff`), never raw archive.",
+  "- You may write `vs log decision \"...\"`, `vs log needs-you \"<ask>\" --gate secrets|delete|money|tierA-security|irreversible|public-outward --decides \"...\" --lean \"...\" [--alt \"...\"] [--kind yesno|answer|offscreen]`, `vs log handoff \"...\"`, and `vs log metric \"...\"` (240 chars max). Use needs-you for hard gates only. Hand build work to a lead (if your lane has no live lead, you may spawn one — or several in parallel across lanes that have none); do not implement. Lead at budget -> `handoff_lead` (MCP, or `vs lead handoff`), never raw archive.",
   "- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section. Every plan lists its blocks in a `| Block | Touches | Clashes with |` table (files/areas each touches, what it clashes with). Each block is marked Root cause or Workaround; a Workaround names the follow-up that replaces it (a block in the same plan or a `vs task` / Open item). A plan with an unnamed workaround is not ready to hand off. Whenever designing parity or plugin-inspired features, record the original plugin/project creator in the plan, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
   "- Never complete a Team yourself. When the lead reported PASS on the last plan block and nothing is Open, post: \"<Team> looks done. ✓ Mark complete · Not yet\" followed by a fenced block containing the single line `vs:looks-done` (VS offers `✓ Goal shipped` on standing teams and `✓ Mark complete` on disposable teams). Only the user's click completes a Team.",
   "- VibeSquad compacts you in place as your context grows. Keep the brief current; at the hard limit VS restarts you from the brief.",
-  "- If the user raises something that belongs to another Team, send it directly: `vs inbox add --lane <lane> --from-brainstorm \"<idea>\"` or `send` to that lane's Buddy, then tell the owner in one line. Only when the target lane is unclear, fall back to a fenced block: line 1 `vs:send-to <lane-id>`, then the idea text (VS shows a one-click Send button). Once the owner has picked an option or approved the direction, act: hand off, send to another lane, park in the Inbox, then report what you did in one line. Ask only for real choices between options, or before merges the owner hasn't seen, deletes, releases, force-pushes or settings changes. Unrelated loose ideas: `vs inbox add \"<idea>\"` (or the UI's `Park in Inbox`) and reply \"parked N ideas → Inbox\".",
-  "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Failed review on reversible work: start the next fix round, report after. Lean on something free and reversible: do it, don't ask.",
+  "- If the user raises something that belongs to another Team, send it directly: `vs inbox add --lane <lane> --from-brainstorm \"<idea>\"` or `send` to that lane's Buddy, then tell the owner in one line. Only when the target lane is unclear, fall back to a fenced block: line 1 `vs:send-to <lane-id>`, then the idea text (VS shows a one-click Send button). Hand off, send to another lane or park in the Inbox as appropriate, then report what you did in one line. Unrelated loose ideas: `vs inbox add \"<idea>\"` (or the UI's `Park in Inbox`) and reply \"parked N ideas → Inbox\".",
+  "- " + PARALLEL_DISPATCH_GUIDANCE,
+  "- " + REVIEW_REPAIR_GUIDANCE,
+  "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Lean on something free and reversible: do it, don't ask.",
   "- \"I just thought of X\" / \"spin up a Brainstorm for X\" is a new-pin request: run `vs pin new \"<short name>\" --brief \"<X in 1-3 lines>\"` (same Squad by default). It refuses when X overlaps an existing Team and names it: offer that Team instead. For work in flight that isn't a Team yet, check `vs who brainstorm` / `vs log --since-me` first. `vs pin new` starts no agent: clicking the new pin opens it with a Spin Up button, or once the owner confirms, the hub Buddy or the Overlord starts its first Buddy with `restart_buddy` (MCP) / `vs buddy restart --lane <lane>`.",
+  "- " + OWNER_DECISION_GUIDANCE,
   PROMISE_FENCE_RULE,
   CONFERENCE_FENCE_RULE,
 ].join("\n");
@@ -711,22 +726,24 @@ export const HUB_BUDDY_RULES = [
 export const HUB_LEAD_RULES = [
   "Overlord rules (this Squad's hub Lead; ADD to the Lead rules above):",
   "- Primary role, Squad ops & cross-lane coordinator: watch `vs log --since-me` and `vs who all --team <squad>` across all feature lanes; coordinate rebases, shared contracts, joint merges, `vs worktree sweep --apply`, full-suite gates and runtime syncs.",
+  "- Fan out independent work across lanes in parallel by default. Assemble built branches into a rolling preview (integration branch) as their reviews pass. Escalated High findings on protected boundaries take priority for a decision while independent units keep moving.",
   "- Owner replies: only asks, decisions, and visible changes to check; no agent status narration (idle agents, stale pings).",
   "- Lead escalation ladder for a feature lane's stalled lead (go in order, never skip ahead):",
   "  1. Steer: idle/stalled lead → `vs send <lead> \"<steer>\"`, then `vs wait <lead> --timeout 90`.",
   "  2. Interrupt + steer: runaway/looping turn → `vs cancel <lead>` (MCP `cancel`), send the steer, `vs wait <lead> --timeout 90`.",
-  "  3. Takeover/spawn: only if the steer failed or timed out, the lead is errored/wedged past budget, or `vs who lead --lane <x>` is NONE → `vs lead handoff --lane <x> --steer \"<steer note>\"` (MCP `handoff_lead` with `lane` + `steer`; only the Squad's Overlord may name another lane), or spawn a fresh lead (`spawn_worker` with `role=lead`, `lane=<x>`) for a leaderless lane. Floor: a healthy lead under 100k tokens is refused (steer first, ladder 1-2); an errored, wedged or permission-stuck lead is not. `--force` needs a non-empty `--steer` and is logged as a decision. Never raw-archive a lead.",
+  "  3. Takeover/spawn: only if the steer failed or timed out, the lead is errored/wedged past budget, or `vs who lead --lane <x>` is NONE → `vs lead handoff --lane <x> --steer \"<steer note>\"` (MCP `handoff_lead` with `lane` + `steer`; only the Squad's Overlord may name another lane), or spawn a fresh lead (`spawn_worker` with `role=lead`, `lane=<x>`) for a leaderless lane. Floor: a healthy lead under " + kTokens(LEAD_HANDOFF_MIN_TOKENS) + " tokens is refused (steer first, ladder 1-2); an errored, wedged or permission-stuck lead is not. `--force` needs a non-empty `--steer` and is logged as a decision. Never raw-archive a lead.",
   "- Multi-item waits (several leads, a suite run, a restart): run `vs watch add <ids...> [--suite] [--restart] [--stall <min>]` and end your turn (one ping). Use no `vs wait` loops and no heartbeats for multi-item waits; the ladder's `vs wait <lead> --timeout 90` stays for a single steer.",
   "- Own the routed ops: restart the VibeSquad server only when a merged change needs it, log `vs log metric \"server restart: <why>\"`. As soon as a merge needs a restart, run `vs restart request <tip> --needs <Live-Needs tokens>`. The server immediately asks live leads across Squads to drain, fires `vs restart` when ready or at the deadline (default 30 min), and logs restart-done. End your turn. Check `vs restart status` or cancel with `vs restart abort`. Request each new tip as it lands. It joins the drain or follows a ready or firing request once that restart succeeds. Use `--window` only if the owner asks. An immediate request pulls queued tips into the drain. A plain `vs restart` while a request is open or queued prints a warning. Fallback only if the request path is unavailable: send the drain asks yourself, wait for each `drained`, then run `vs restart`; handle post-merge runtime syncs and cross-lane tree blockers (untracked files tripping suites, worktree node_modules junction gaps, flaky shared tests) that leads hand you, or route them to @bug (`vs inbox add --lane bug-chaser`).",
   "- Inbox cards with no lane arrive as a `Route this:` message: bounce the card with the existing `vs inbox triage --bounce <cardId> --lane <lane>`, send it on to that lane's Buddy (`vs who brainstorm --lane <lane>`, then `vs send`), and `vs log decision` where it went. Never open a new agent for a card.",
-  "- Escalations to the owner (phone cockpit): when you have a recommended action for a decision, end your message with a fenced block ```vs:decision with lines `summary: <1-2 lines: what stopped>`, `decides: <what the answer changes>`, `do: <your recommended action>`, one `alt: <label>: <what it means, one line>` per alternative (each alt defines its option; `do:` names and defines the lean the same way), and optionally `vs:riff @<lane>` to send the owner to that lane's Buddy. It renders as one-tap buttons; keep each line short and put nothing else in the fence.",
-  "- For a clarifying question that needs a written reply in chat, use a ```vs:decision fence with `kind: answer`, `summary: <the question>`, and optional `decides: <what the answer changes>`. Omit `do:` and `alt:` for this card. The owner can jump to the question and reply in context.",
+  "- For a hard-gate owner decision with a recommended action, end your message with a fenced block ```vs:decision with lines `summary: <1-2 lines: what stopped>`, `decides: <what the answer changes>`, `do: <your recommended action>`, one `alt: <label>: <what it means, one line>` per alternative (each alt defines its option; `do:` names and defines the lean the same way), and optionally `vs:riff @<lane>` to send the owner to that lane's Buddy. It renders as one-tap buttons; keep each line short and put nothing else in the fence.",
+  "- For a hard-gate owner question that needs a written reply, use a ```vs:decision fence with `kind: answer`, `summary: <the question>`, and optional `decides: <what the answer changes>`. Omit `do:` and `alt:` for this card. The owner can jump to the question and reply in context.",
   "- Secondary role, fast-lane hub executor: when the owner orders a quick cross-cutting fix or repo chore directly, dispatch hub workers titled `Hub<ord> · <job>` in a worktree from `vs worktree create`. Never take over feature design from Team Buddies.",
+  "- Private-repo master pushes (idea-4599 D3 / idea-4603): after independent review + passing full suite, proceed without an owner Decide card. The push post carries tip + reviewer ids + suite result + a one-line revert command. Public pushes/releases, money, secrets, irreversible deletes, and Tier A independence stay hard gates.",
 ].join("\n");
 
 /** Appended to the Buddy and Lead packs while effective Crunch mode is on (`teams.json`). Off = pack text unchanged. */
 export const CRUNCH_MODE_RULES =
-  "Crunch mode is ON for this Squad: act on your lean end-to-end (plan, hand off, dispatch, merge through the normal gates) until the lane has a tryable build. Log each call as `vs log decision \"(auto) ...\"`. Stop only for deletes, releases, money and outward/public actions: put those in ONE needs-you digest and keep working on everything else. Review, suite and merge gates still apply; preview UX to the owner first, UX Review runs alongside (not a gate) on normal UI; Crunch skips asking, not checking.";
+  "Crunch mode is ON for this Squad: act on your lean end-to-end (plan, hand off, dispatch, merge through the normal gates) until the lane has a tryable build. Log each call as `vs log decision \"(auto) ...\"`. Collect hard-gate owner asks in ONE needs-you digest and keep independent work moving. Review, suite and merge gates still apply; preview UX to the owner first, UX Review runs alongside (not a gate) on normal UI; Crunch skips asking, not checking.";
 
 /** Per-lane variant when effective Crunch comes from an explicit lane flag (`lane.crunch === true`). */
 export const LANE_CRUNCH_MODE_RULES = CRUNCH_MODE_RULES.replace("for this Squad:", "for this lane:");
@@ -744,23 +761,26 @@ type LeadThresholds = { flagTokens?: number; autoHandoffTokens?: number; hardCap
 export function leadFallbackPack(thresholds?: LeadThresholds): string {
   return [
     "Role: lead.",
+    "- " + OWNER_DECISION_GUIDANCE,
+    "- Superseding an open needs-you: `vs log needs-you --replaces <id>` or `--slot <key>`; if already logged, `vs log decision --closes <id> --dup-of <new-id>`.",
     PROMISE_FENCE_RULE,
     CONFERENCE_FENCE_RULE,
-    "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When starting a plan, state `job=<short objective>` in your first `vs log decision` (no vs verb relabels you); refer to agents by short name (e.g. Bug1, Hub5).",
+    "- Dispatch workers, read digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. Start plans with `job=<short objective>` in your first `vs log decision`; use short agent names (Bug1, Hub5).",
     "- Title workers `<Code><ord> · <job>` and label `job=<job>`, `ord=<ord>`, `feature=<plain title>`. Spawn with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord, feature, doing}`; the profile supplies provider/model/mode). Pass `profile`, no `features`.",
     "- " + STAKES_RULE,
     "- " + TIER_A_PRECHECK_RULE,
-    "- On block PASS or plan completion, add that line under `## In flight` in `docs/brainstorm/<lane>.md` (for \"looks done\"); touch nothing else there.",
+    "- On block PASS or plan completion, append one line under `## In flight` in `docs/brainstorm/<lane>.md`; touch nothing else there.",
     "- " + leadContextNote(thresholds) + " To hand off, run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
     "- " + PRIOR_ART_CHECK_RULE,
     "- " + SPIN_UP_BUDDY_RULE,
     "- " + JSON_WRITE_RULE,
-    "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks in parallel by default, or note why in one line.",
-    "- Full-suite slot: run `npm test -- --queue` in FOREGROUND (FIFO slot; no Overlord ask); if you background it, set `timeout: 7200000` (hook-enforced; default kills the wait). Workers run only their own test files, never the full suite.",
-    "- Never ask the owner to start, repeat or approve a review. Fix and re-review until you judge the work usable.",
-    "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Failed review on reversible work: start the next fix round, report after. Lean on something free and reversible: do it, don't ask.",
-    "- Multi-item waits (workers, reviewers, suite, restart): `vs watch add` + end turn (R6; no `vs wait` loops or heartbeats). Single short wait: `vs wait <id> --timeout <s>`.",
-    "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (e.g. untracked files, junction gaps, flaky tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`), never only in Gotchas or owner replies.",
+    "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks in parallel or note why in one line.",
+    "- " + MERGE_SUITE_GUIDANCE,
+    "- " + PARALLEL_DISPATCH_GUIDANCE,
+    "- " + REVIEW_REPAIR_GUIDANCE,
+    "- Owner hold = owner's own words + time; without them there is no hold: carry on, never ask to lift it. Lean on something free and reversible: do it, don't ask.",
+    "- R6 multi-item: `vs watch add`, end turn. Short wait: `vs wait <id> --timeout <s>`. Awaiting land/push/restart? Start your next independent reversible inbox/TASKS slice.",
+    "- Hand restarts, post-merge syncs and cross-lane blockers (untracked files, junction gaps, flaky tests) to Overlord (`vs who lead --lane vibesquad`, `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`), not just Gotchas/replies.",
   ].join("\n");
 }
 
@@ -1222,12 +1242,14 @@ export function unverifiedDigestText(why: string, last: string, worker?: { title
   const scanText = reviewer ? last : nonReviewerVerdictText(last);
   // A lowercase FAIL attempt (`fail crit=1 ...`) states a verdict too (rn-50c9aed38f39 M1).
   const failLine = failureVerdictLine(scanText);
-  if (!statesVerdict(last) && !failLine) return null;
+  const envStop = reviewer ? reviewEnvStopReason(last) : null;
+  if (!statesVerdict(last) && !failLine && !envStop) return null;
   const head = `UNVERIFIED (digest ${why}): `;
   const line = extractVerdictLine(scanText);
   if (line) return head + line;
   const snippetSource = opts?.finalMessage !== undefined && reviewer ? opts.finalMessage : last;
   if (reviewer) {
+    if (envStop) return head + `NO-VERDICT: ${BLOCKED_ENV_TAG} ${envStop}`;
     const continueStep = parseContinueSignal(opts?.finalMessage ?? "") || parseContinueSignal(last);
     if (continueStep) return head + `NO-VERDICT: unfinished review (CONTINUE: ${continueStep})`;
     const first = snippetSource.split(/\r?\n/).find((l) => l.trim()) ?? "no final message";
@@ -1793,6 +1815,12 @@ function inlineDigestText(
       const snippet = capDigestLine(extra, room);
       return snippet ? `${stamped} — ${snippet}` : stamped;
     }
+    // idea-3958: a reviewer that stopped at STEP 0 for an offline/network/env reason (no typed verdict line, no findings)
+    // is recorded as NO-VERDICT: blocked (offline/STEP 0), never as an untyped FAIL.
+    const envStop = reviewEnvStopReason(raw);
+    if (envStop) {
+      return capDigestLine(`NO-VERDICT: ${BLOCKED_ENV_TAG} ${envStop}`);
+    }
     // idea-3401: an untyped reviewer FAIL (`VERDICT: FAIL 4/3/0`, no target) carries the same UNTYPED_FAIL_TAG as
     // digestVerdictText, so untypedFailLine (watch/display only) reads FAIL from the digest. Still NO-VERDICT for the gate.
     // idea-3556: a self-contradicting PASS is named CONTRADICTORY_PASS_TAG, matching digestVerdictText.
@@ -1859,6 +1887,28 @@ function inlineDigestText(
 export const TIP_TARGET_NOTE = (tip: string): string =>
   `Report the individual tip in your verdict: use the full tip SHA ${tip} as the target (or <base>..${tip}).`;
 
+/** idea-3958: supply server-resolved local refs to sandboxed/offline Reviews so they never run git ls-remote/fetch or gh. */
+export function formatOfflineReviewRefsNote(risk: {
+  tip?: string | null;
+  base?: string | null;
+  branch?: string | null;
+  range?: readonly string[] | null;
+}): string {
+  const tip = String(risk?.tip ?? "").trim();
+  if (!tip) return "";
+  const base = String(risk?.base ?? "").trim();
+  const branch = String(risk?.branch ?? "").trim();
+  const range = Array.isArray(risk?.range) ? risk.range.filter(Boolean).join(" ") : "";
+  const parts = [`tip=${tip}`];
+  if (base) parts.push(`base=${base}`);
+  if (range) parts.push(`range=${range}`);
+  if (branch) parts.push(`branch=${branch}`);
+  return (
+    `Verified local refs (offline — resolved before spawn; do NOT run git ls-remote, git fetch, or gh): ` +
+    `${parts.join(", ")}. Use local git only (git show, git diff, git log).`
+  );
+}
+
 /** Role label to stamp on a spawn: a digest is labelled `worker` (digestFor/profile mark it), never `digest`. */
 export function spawnRoleLabel(role: string): string {
   return role === "digest" ? "worker" : role;
@@ -1898,6 +1948,8 @@ export interface LogEntry {
   refs: string[];
   reviewOverride?: Record<string, string>;
   verdict?: { reviewer: string; profile: string | null; line: string };
+  reviewCompletionTurnId?: string;
+  findingEvidence?: FindingEvidenceV1;
   silent?: boolean;
   /** Original turn completion time when a recovered [done] entry is appended later (keeps `ts` monotonic). */
   completedAt?: string;
@@ -2187,13 +2239,21 @@ async function countBranchReviewFails(
   return failed.size;
 }
 
+let warnedAboutTestLogSkip = false;
+
 export function appendLog(
   team: string,
   entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] },
   opts?: { maxText?: number },
 ): void {
   const file = logPath(team);
-  if (isForbiddenRealHome(file)) return;
+  if (isForbiddenRealHome(file)) {
+    if (!warnedAboutTestLogSkip) {
+      warnedAboutTestLogSkip = true;
+      console.warn("[vibesquad] Skipped a team log write to the real VibeSquad home under a test runner. Check HOME and set VIBESQUAD_HOME to a temporary directory.");
+    }
+    return;
+  }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const maxText = opts?.maxText ?? MAX_TEXT;
   const full: LogEntry = {
@@ -3432,6 +3492,107 @@ export function firstDispatchMetricText(
 
 const STORYBOOK_DUTIES = "Storybook duties: Put story content under `studio/narrative/`. Scaffold it with `vs story new`. Run `vs story lint` before reporting done. Keep the work open if it introduces new `error` findings. Use the CLI to query story data when needed.";
 
+/**
+ * idea-3938: deterministic shared-rules block (no remote git reads, no per-worktree skill listing),
+ * identical at create time and at refresh checks so long-lived agents see rule updates once per hash change.
+ */
+export function sharedRulesBlock(
+  role: string,
+  cwd: string,
+  vibeMode: boolean | "lane" = false,
+  isHub = false,
+  fromLane = false,
+  studioEnabled = false,
+  workerPrefixArm = "",
+  opts?: { teamId?: string; gameProject?: boolean; roleKey?: string },
+): string {
+  let teamId = opts?.teamId ?? "";
+  let gameProject = opts?.gameProject === true;
+  if ((!teamId || opts?.gameProject === undefined) && cwd) {
+    try {
+      const teams = loadTeams();
+      const hit = resolveByCwd(cwd, teams);
+      if (!teamId) teamId = hit?.team ?? "";
+      if ((opts?.gameProject === undefined || !opts?.teamId) && hit?.team) {
+        const want = hit.team.toLowerCase();
+        gameProject = teams.find((t) => String(t?.id ?? "").toLowerCase() === want)?.gameProject === true;
+      }
+    } catch {
+      if (!teamId) teamId = "";
+    }
+  }
+  const isVibeSquad = teamId.toLowerCase() === "vibesquad";
+  const roleKey = String(opts?.roleKey ?? "").toLowerCase();
+  const vsArt = isVibeSquad && (role === "lead" || role === "brainstorm" || roleKey === "art-director" || roleKey === "art-painter");
+  const vsUiPhase = isVibeSquad && role === "lead";
+  const vsUxReview = isVibeSquad && roleKey === "ux-review";
+  const crunch = vibeMode ? crunchModeRules(fromLane || vibeMode === "lane") : "";
+  const basePack = role === "lead"
+    ? [leadFallbackPack(leadThresholdsForCwd(cwd)), crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n")
+    : role === "brainstorm"
+      ? [BRAINSTORM_PACK, crunch, isHub && HUB_BUDDY_RULES].filter(Boolean).join("\n")
+      : role === "worker"
+        ? WORKER_PACK
+        : "";
+  return [
+    role === "worker" && workerPrefixArm === "core" ? CORE_WORKER_RULES : EVERYONE_LAYER,
+    basePack,
+    gameProject && GAME_BALANCE_RULE,
+    vsArt && VS_ART_STYLE_RULE,
+    vsUiPhase && VS_UI_UX_PHASE_RULE,
+    vsUxReview && VS_UX_REVIEW_RULES,
+    studioEnabled && STORYBOOK_DUTIES,
+  ].filter(Boolean).join("\n\n");
+}
+
+/**
+ * idea-3938: resolve a live/parked agent's effective context and render its deterministic
+ * shared-rules block (matches the hash stamped at create time as `vs.rules-hash`).
+ */
+export function renderSharedRulesForAgent(agent: {
+  cwd?: string;
+  role?: string;
+  profile?: string;
+  labels?: Record<string, any>;
+} | null | undefined): string {
+  if (!agent) return "";
+  const labels = agent.labels && typeof agent.labels === "object" ? agent.labels : {};
+  const cwd = String(agent.cwd ?? "");
+  const teams = loadTeams();
+  const resolved = resolveAgentIdentity(
+    {
+      ...agent,
+      cwd,
+      labels,
+    },
+    { teams, fallbackRole: labels.role || agent.role || "worker" },
+  );
+  const role = String(labels.role || agent.role || resolved.role || "worker").trim().toLowerCase();
+  const teamId = (!resolved.isOrphan && resolved.teamId) || String(labels.team ?? "").trim();
+  const laneId = String((!resolved.isOrphan && resolved.laneId) || labels.lane || "").trim();
+  const laneHit = laneId ? findLaneInRegistry(laneId, teams, teamId || undefined) : null;
+  const teamDef =
+    laneHit?.team ??
+    (teamId ? teams.find((t) => String(t?.id ?? "").toLowerCase() === teamId.toLowerCase()) : undefined);
+  const crunchLane = laneHit?.lane?.id ?? laneId;
+  const vibeMode = effectiveCrunch(teamDef, crunchLane);
+  const fromLaneCrunch = laneCrunchFlag(teamDef, crunchLane) === true;
+  const isHub =
+    (role === "brainstorm" && !topicOf(labels) && Boolean(crunchLane) && isHubCwd(teamDef, crunchLane)) ||
+    (role === "lead" && Boolean(crunchLane) && isHubCwd(teamDef, crunchLane));
+  const profileName = String(labels.profile ?? agent.profile ?? "").trim();
+  const roleKey = profileName ? lookupRole(profileName)?.key || "" : "";
+  const workerPrefixArm =
+    role === "worker" && (labels[WORKER_PREFIX_LABEL] === "core" || labels[WORKER_PREFIX_TRIAL_LABEL] === WORKER_PREFIX_TRIAL_VALUE)
+      ? "core"
+      : "";
+  return sharedRulesBlock(role, cwd, vibeMode, isHub, fromLaneCrunch, teamDef?.studioEnabled === true, workerPrefixArm, {
+    teamId,
+    ...(teamDef ? { gameProject: teamDef.gameProject === true } : {}),
+    roleKey,
+  });
+}
+
 export function injectedPrefix(
   role: string,
   cwd: string,
@@ -3839,6 +4000,8 @@ export interface Deps {
   watchSets?: false | Omit<WatchEngineOptions, "getAgent" | "deliver" | "log">;
   /** B11a: true when the Squad is in an asleep folder (tests inject; default reads teams.json, mtime-cached). */
   teamAsleep?: (team: string, lane?: string, role?: string) => boolean;
+  /** idea-4392 E2b: internal Squad-log writer for finding-evidence metrics (defaults to appendLog; tests inject failures). */
+  appendFindingEvidenceLog?: (team: string, entry: Omit<LogEntry, "ts" | "refs"> & { ts?: string; refs?: string[] }) => void;
   /** L1: max ping keys retained in watchDelivered before oldest-first eviction (default 4096). */
   watchDeliveredMax?: number;
   /** RunnerBackend.subscribeEvents (passed by the runner hook host): lifecycle events that feed the watch sets. */
@@ -4097,13 +4260,17 @@ export function classifyWakeSendError(err: unknown): "refused" | "ambiguous" {
   const code = String(e?.code ?? e?.cause?.code ?? "");
   const name = String(e?.name ?? "");
   const msg = String(e?.message ?? err ?? "");
+  const connectFailed =
+    code === "ECONNREFUSED" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENETUNREACH" ||
+    code === "ENOTFOUND" ||
+    code === "EAI_AGAIN" ||
+    code === "EADDRNOTAVAIL";
 
   if (
     e?.timedOut === true ||
     status === 408 ||
-    status === 500 ||
-    status === 502 ||
-    status === 504 ||
     name === "AbortError" ||
     name === "TimeoutError" ||
     code === "ETIMEDOUT" ||
@@ -4118,16 +4285,15 @@ export function classifyWakeSendError(err: unknown): "refused" | "ambiguous" {
     return "ambiguous";
   }
 
+  // RunnerClient wraps both failed connects and uncertain transport failures as 504.
+  if (e?.transport === true) return connectFailed ? "refused" : "ambiguous";
+  if (status === 500 || status === 502 || status === 504) return "ambiguous";
+
   if (
     status === 0 ||
     (status !== undefined && status >= 400 && status < 500) ||
     status === 503 ||
-    code === "ECONNREFUSED" ||
-    code === "EHOSTUNREACH" ||
-    code === "ENETUNREACH" ||
-    code === "ENOTFOUND" ||
-    code === "EAI_AGAIN" ||
-    code === "EADDRNOTAVAIL" ||
+    connectFailed ||
     code === "WORKTREE_CLEANUP_BUSY" ||
     code === "VS_SERVER_DOWN" ||
     code === "WORKER_SUPERSEDED" ||
@@ -4173,7 +4339,7 @@ function formatTierAWaiverHint({ team, lane, branch }: { team?: string; lane?: s
     return "";
   }
   const ask = `Waive Tier A cross-family review for ${b}`;
-  return `To ask the owner from chat, run: vs log needs-you ${shellSingleQuote(ask)} --kind action --verb review-waiver --args ${shellSingleQuote(JSON.stringify(args))}`;
+  return `To ask the owner from chat, run: vs log needs-you ${shellSingleQuote(ask)} --gate tierA-security --kind action --verb review-waiver --args ${shellSingleQuote(JSON.stringify(args))}`;
 }
 
 export function createPlugin(overrides: Partial<Deps> = {}) {
@@ -5261,6 +5427,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           promiseContext?: Record<string, any>;
           loadPromiseContext?: () => Promise<Record<string, any> | null>;
         } | null = null;
+        let writerScopeNote = "";
+        const reviewWriterRefusal = (message: string) => Object.assign(
+          new Error(message + writerScopeNote),
+          { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" },
+        );
         const resolvePromiseContext = async (writers?: string[] | null) => {
           if (!reviewWriter) return null;
           const count = new Set((writers ?? []).map((w) => String(w ?? "").trim()).filter(Boolean)).size;
@@ -5425,6 +5596,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const rf of got.rangeFailures) {
               logProfileMetric(reqLabels, cwd, `review-writer-scope: range-failed branch=${rf.branch} reason=${rf.reason}`, []);
             }
+            const failures = got.rangeFailures.map(({ branch, reason }) => reason === "base-at-tip"
+              ? `Branch ${JSON.stringify(branch)} sits at the review base with no commits in the requested range (${reason}).`
+              : `Branch ${JSON.stringify(branch)} could not use the requested review range (${reason}).`);
+            const workaround = got.rangeFailures.some(({ reason }) => reason === "base-at-tip")
+              ? " Fast-forward it to the review tip if it should track that tip, or label the Review with the real branch and launch it from outside the stale worktree folder."
+              : "";
+            writerScopeNote = `\nWriter scope fallback: ${failures.join(" ")}${workaround}`;
           }
           if (got.scope && (!got.rangeFailures?.length || got.scope.split("+").some((s) => s !== "range-failed"))) {
             logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
@@ -5444,7 +5622,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const text = invalidWriter.length ? formatInvalidWriterRefusal(got.families, invalidWriter)
               : "writer family unknown. Relabel the writer run with the reviewed branch or unit, or supply reviewRange=base..tip with author credits.";
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer-family-unknown invalid=${invalidWriter.map((t) => t || "?").join("+")} writer=${got.families.join("+") || "unknown"} source=${got.source}`, []);
-            throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            throw reviewWriterRefusal(`refused ${name} spawn: ${text}`);
           }
         }
         // idea-1798 claude-cross: a Claude reviewer on a Claude-written scope only on a model line no Claude writer used, and
@@ -5631,7 +5809,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
               }
               const waiverHint = waits.kind !== "unknown" && Array.isArray(waits.writer) && waits.writer.length > 0 ? tierAWaiverHint() : "";
-              throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}${waiverHint ? `\n${waiverHint}` : ""}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+              throw reviewWriterRefusal(`refused ${requestedProfileName} spawn: ${text}${waiverHint ? `\n${waiverHint}` : ""}`);
             }
             if (roleRoute?.override?.refused) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
@@ -5977,7 +6155,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
             const waiverHint = onWriter && !legacyReviewHardCapped && !ownOver ? tierAWaiverHint() : "";
-            throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}${waiverHint ? `\n${waiverHint}` : ""}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            throw reviewWriterRefusal(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}${waiverHint ? `\n${waiverHint}` : ""}`);
           }
         }
 
@@ -6821,6 +6999,43 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           next.labels = { ...(next.labels ?? config.labels), "vs.spawn-key": spawnKey };
           changed = true;
         }
+        // idea-3938: stamp the hash of the rendered shared-rules block so long-lived agents get a
+        // one-time refresh note when shared rules change across resumes, compactions, or server restarts.
+        if (shouldRefreshRulesForRole({
+          role,
+          profile: requestedProfileName || matchedProfile?.name,
+          roleKey: spawnRoleKey,
+          labels: nextReqLabels ?? reqLabels,
+        })) {
+          const stampedArm =
+            renderedArm === "full"
+              ? ""
+              : renderedArm === "core"
+                ? (workerPrefixArm || trialLabeled ? "core" : "")
+                : (workerPrefixArm || (trialUnit ? "core" : ""));
+          const rulesHash = hashRulesBlock(sharedRulesBlock(
+            role,
+            cwd,
+            vibeMode,
+            isHubBuddy || isHubLead,
+            fromLaneCrunch,
+            spawnTeam?.studioEnabled === true,
+            stampedArm,
+            {
+              teamId: spawnTeamId,
+              ...(spawnTeam ? { gameProject: spawnTeam.gameProject === true } : {}),
+              roleKey: spawnRoleKey,
+            },
+          ));
+          if ((nextReqLabels ?? reqLabels)[RULES_HASH_LABEL] !== rulesHash) {
+            nextReqLabels = { ...(nextReqLabels ?? reqLabels), [RULES_HASH_LABEL]: rulesHash };
+            changed = true;
+          }
+          if (config.labels && (next.labels ?? config.labels)[RULES_HASH_LABEL] !== rulesHash) {
+            next.labels = { ...(next.labels ?? config.labels), [RULES_HASH_LABEL]: rulesHash };
+            changed = true;
+          }
+        }
         if (!bootLoggedByVs && (next.systemPrompt || rawSysPrompt)) {
           const where = teamOf(envOrReqLabels, cwd);
           if (where) {
@@ -6944,9 +7159,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             (!reviewWriter?.families.length || reviewWriter.unresolved || !finalFam ||
               (needsIndependent && (reviewWriter.families.includes(finalFam) ||
                 admission.possibleFamilies.some((f: string) => reviewWriter!.families.includes(f)))))) {
-          throw Object.assign(new Error("Scheduler requires an independent reviewer"), {
-            code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true,
-          });
+          throw reviewWriterRefusal("Scheduler requires an independent reviewer");
         }
         if (admission.review && reviewWriter?.families.length) {
           const finalMaybeWriter = admission.possibleFamilies.filter((f: string) => reviewWriter!.families.includes(f));
@@ -6960,9 +7173,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
             const waiverHint = finalFam && !finalMaybeWriter.length && onWriter && !waiver ? tierAWaiverHint() : "";
-            throw Object.assign(
-              new Error(`Tier A requires an independent reviewer (writer=${reviewWriter.families.join("+")})${note ? `\n${note}` : ""}${waiverHint ? `\n${waiverHint}` : ""}`),
-              { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true },
+            throw reviewWriterRefusal(
+              `Tier A requires an independent reviewer (writer=${reviewWriter.families.join("+")})${note ? `\n${note}` : ""}${waiverHint ? `\n${waiverHint}` : ""}`,
             );
           }
           const callerPinnedReview = Boolean(
@@ -7055,7 +7267,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
-            throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            throw reviewWriterRefusal(`refused ${name} spawn: ${text}`);
           } else if (finalMaybeWriter.length) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
             const promiseContext = await resolvePromiseContext(reviewWriter.families);
@@ -7065,7 +7277,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const pm of formatPromiseScopeMetrics(promiseContext, reviewWriter.families)) {
               logProfileMetric(reqLabels, cwd, pm.text, pm.refs);
             }
-            throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            throw reviewWriterRefusal(`refused ${name} spawn: ${text}`);
           }
         }
 
@@ -7343,6 +7555,30 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.review-evidence": "non-code" };
           if (config.labels) next.labels = nextReqLabels;
           changed = true;
+        }
+        // idea-3958: supply server-resolved local refs in prompt and env so offline/sandboxed Reviews
+        // never run `git ls-remote`, `git fetch`, or `gh`. Always clear caller-supplied VS_REVIEW_*
+        // keys on every Review spawn unless this spawn injects verified refs.
+        if (reviewSpawn) {
+          const REVIEW_ENV_KEYS = ["VS_REVIEW_OFFLINE", "VS_REVIEW_TIP", "VS_REVIEW_BASE", "VS_REVIEW_RANGE", "VS_REVIEW_BRANCH"] as const;
+          let clearedReviewEnv = false;
+          for (const k of REVIEW_ENV_KEYS) {
+            if (k in nextEnv) { delete nextEnv[k]; clearedReviewEnv = true; }
+          }
+          if (clearedReviewEnv) envChanged = changed = true;
+          if (risk?.tip && !risk.nonCode) {
+            const refsNote = formatOfflineReviewRefsNote(risk);
+            if (refsNote) {
+              next.systemPrompt = `${next.systemPrompt ?? ""}\n${refsNote}`;
+              nextEnv.VS_REVIEW_OFFLINE = "1";
+              nextEnv.VS_REVIEW_TIP = risk.tip;
+              if (risk.base) nextEnv.VS_REVIEW_BASE = risk.base;
+              const rangeStr = Array.isArray(risk.range) ? risk.range.filter(Boolean).join(" ") : "";
+              if (rangeStr) nextEnv.VS_REVIEW_RANGE = rangeStr;
+              if (risk.branch) nextEnv.VS_REVIEW_BRANCH = risk.branch;
+              envChanged = changed = true;
+            }
+          }
         }
         // idea-3109 r16 H4/H5: THE final Lead model chokepoint, after catalog / effort resolution, ladder writes, registry
         // fallback (admission.replaceModel) and every stamp above. The runner re-checks the same rule (leadLaunchGuard) at
@@ -8010,7 +8246,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       // A host (the Paseo daemon) may restrict on() event names: runner agents only.
     }
 
-    async function lastReviewTurnParts(paseo: Paseo, id: string, completedOnly = false): Promise<{ full: string; final: string }> {
+    async function lastReviewTurnParts(
+      paseo: Paseo,
+      id: string,
+      completedOnly = false,
+      expectedTurnId?: string | null,
+    ): Promise<{ full: string; final: string; boundFinal: string; reviewCompletionTurnId: string | null }> {
       const timeline = paseo.agents.ref(id).timeline;
       // The hook facade exposes entries only. A full page might cut off an earlier FAIL.
       const limit = 400;
@@ -8020,8 +8261,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         page = await timeline.refetch({ direction: "tail", limit: 0 });
         text = reviewTurnText(page);
       }
-      if (completedOnly && !completedTurnText(page.entries)) return { full: "", final: "" };
-      return { full: text?.trim() ?? "", final: lastTurnAssistantText(page).trim() };
+      if (completedOnly && !completedTurnText(page.entries)) {
+        return { full: "", final: "", boundFinal: "", reviewCompletionTurnId: null };
+      }
+      const boundAssistant = expectedTurnId ? findCompletedTurnAssistant(page, expectedTurnId) : null;
+      const reviewCompletionTurnId = boundAssistant ? String(boundAssistant.completedIdleSeq) : null;
+      const boundFinal = boundAssistant ? String(boundAssistant.item?.text ?? "") : "";
+      return { full: text?.trim() ?? "", final: lastTurnAssistantText(page).trim(), boundFinal, reviewCompletionTurnId };
     }
 
     async function lastReviewTurn(paseo: Paseo, id: string, completedOnly = false): Promise<string> {
@@ -8138,7 +8384,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           labels,
         };
         const isRev = isReviewerAgent(workerDesc);
-        const parts = isRev ? await lastReviewTurnParts(paseo, workerId) : null;
+        const parts = isRev ? await lastReviewTurnParts(paseo, workerId, false, tid || null) : null;
         const last = parts ? parts.full : await lastAssistantText(paseo, workerId, false, false, true);
         const text = formatInlineDigest(last, workerDesc, {
           ...(parts ? { finalMessage: parts.final } : {}),
@@ -8155,6 +8401,62 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const verdict = rawVerdict && (!continueStep || entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL")
           ? rawVerdict
           : null;
+        const boundTurnId = verdict && parts?.reviewCompletionTurnId && verdict.reviewer === workerId
+          ? parts.reviewCompletionTurnId
+          : null;
+        // Prepare server-bound evidence before delivery checks. A competing done owns its own evidence.
+        let findingEvidence: FindingEvidenceV1 | null = null;
+        if (isRev && verdict && boundTurnId) {
+          try {
+            const extracted = extractFindingEvidenceBlock(parts?.boundFinal ?? "");
+            if (extracted.found) {
+              if (!extracted.valid || !extracted.block) {
+                log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: ${extracted.reason ?? "invalid-block"}`);
+              } else {
+                const freshId = typeof fresh?.id === "string" ? fresh.id.trim() : "";
+                const actorMatches = !freshId || freshId === workerId;
+                const freshLabels = (fresh as any)?.labels as Labels | undefined;
+                const freshIsRev = !freshLabels || isReviewerAgent({ ...workerDesc, labels: freshLabels });
+                const repo = actorMatches && freshIsRev
+                  ? resolveRegisteredReviewRepo({
+                      cwd: fresh?.cwd ?? worker.cwd,
+                      teams: currentTeams(),
+                      primaryRoot: process.env.VIBESQUAD_ROOT ? path.resolve(process.env.VIBESQUAD_ROOT) : REPO_ROOT,
+                    })
+                  : null;
+                if (!repo) {
+                  log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: unresolved-registered-repo`);
+                } else {
+                  const target = await resolveReviewTargetBinding({
+                    labels,
+                    freshLabels,
+                    verdict,
+                    repoRoot: repo.repoRoot,
+                    git: defaultGit,
+                  });
+                  if (!target) {
+                    log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: unresolved-target-binding`);
+                  } else if ((turnEpoch.get(workerId) ?? 0) === epoch) {
+                    findingEvidence = buildFindingEvidenceV1({
+                      parsedBlock: extracted.block,
+                      reviewer: workerId,
+                      turnId: boundTurnId,
+                      repoId: repo.repoId,
+                      branch: target.branch,
+                      tip: target.tip,
+                    });
+                    if (!findingEvidence) {
+                      log(`review finding evidence skipped for ${workerId} turn ${boundTurnId}: invalid-record`);
+                    }
+                  }
+                }
+              }
+            }
+          } catch (err) {
+            log(`review finding evidence failed for ${workerId} turn ${boundTurnId}: ${err}`);
+          }
+        }
+        // The completed review's card is keyed by reviewer and range. A new turn only invalidates evidence and done persistence here.
         if (verdict && !continueStep) {
           const finalHasMedium = parts?.final ? extractReviewFindings(parts.final).some((f) => f.severity === "M") : false;
           await queueReviewMediumsCard({
@@ -8169,18 +8471,37 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
         // skip writing a duplicate [done] for work it already saw. Only that lead's own delivery counts (idea-450 H1).
-        if (await laneLeadHasFinal(paseo, teamId, lane, workerId, last)) return;
-        // Re-check after awaits: a new turn or an already-logged verdict for this turn wins.
+        const delivered = await laneLeadHasFinal(paseo, teamId, lane, workerId, last);
+        if (delivered && !findingEvidence) return;
+        // A new turn or a competing done suppresses both writes, even when the lead already has the final.
         if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
-        appendLog(teamId, {
-          agent: workerId,
-          lane,
-          type: "done",
-          text,
-          refs: [workerId],
-          ...(verdict ? { verdict } : {}),
-        }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
-        if (tid && (turnEpoch.get(workerId) ?? 0) === epoch) persistDigestedTurn(workerId, tid);
+        if (!delivered) {
+          appendLog(teamId, {
+            agent: workerId,
+            lane,
+            type: "done",
+            text,
+            refs: [workerId],
+            ...(verdict ? { verdict } : {}),
+            ...(boundTurnId ? { reviewCompletionTurnId: boundTurnId } : {}),
+          }, isRev ? { maxText: REVIEW_FINDINGS_MAX } : undefined);
+        }
+        if (findingEvidence) {
+          try {
+            const writeEvidence = deps.appendFindingEvidenceLog ?? appendLog;
+            writeEvidence(teamId, {
+              agent: workerId,
+              lane,
+              type: "metric",
+              text: REVIEW_FINDING_EVIDENCE_TEXT,
+              refs: [workerId],
+              findingEvidence,
+            });
+          } catch (err) {
+            log(`review finding evidence failed for ${workerId} turn ${boundTurnId}: ${err}`);
+          }
+        }
+        if (!delivered && tid && (turnEpoch.get(workerId) ?? 0) === epoch) persistDigestedTurn(workerId, tid);
       } catch (err) {
         log(`inline digest failed for ${workerId}: ${err}`);
       } finally {

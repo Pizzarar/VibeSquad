@@ -20,6 +20,8 @@ import * as runnerClientModule from "../server/backend/runner-client.mjs";
 import { RunnerBackend, VS_SERVER_SPAWN_TIMEOUT_MS, spawnViaVsServer, toTimeline } from "../server/backend/runner-backend.mjs";
 import { runnerPaseoFacade } from "../server/backend/runner-hooks.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
+import { renderSharedRulesForAgent } from "../server/hooks/agent-duties.ts";
+import { RULES_HASH_LABEL, hashRulesBlock } from "../server/rules-refresh.mjs";
 import { checkPoolBudget } from "../server/provider-budget.mjs";
 import http from "node:http";
 
@@ -772,6 +774,7 @@ test("X1d guard: runner-client with VS_AGENT_ID and no VS_AGENT_TOKEN never fall
 
 test("X1a: runner-backend passes the caller through: an agent caller's spawn is stamped by the runner, protected meta is refused before any request, admin calls are unchanged", async () => {
   const s = await squad();
+  const savedHome = process.env.VIBESQUAD_HOME;
   try {
     const home = tmp();
     writeDiscovery(home, { port: s.port, token: ADMIN });
@@ -808,11 +811,12 @@ test("X1a: runner-backend passes the caller through: an agent caller's spawn is 
     assert.equal(s.runner.status(s.ids.worker2).meta.labels["vs.auto-archived"], "", "marker cleared by the backend as admin");
     assert.equal(s.runner.timeline(s.ids.worker2).findLast((e) => e.type === "input").senderId, s.ids.lead);
     await assert.rejects(() => backend.sendAgentPrompt(s.ids.worker2, "x", { caller: { id: s.ids.foreign, token: s.runner.tokensById.get(s.ids.foreign) } }), (e) => e.status === 403);
-  } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
+  } finally { if (savedHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = savedHome; await s.stop(); }
 });
 
 test("idea-1205: vs.route is written only by the spawn hook: a caller's value is dropped before the hook, the hook's survives an agent spawn, an agent meta patch is 403", async () => {
   const s = await squad();
+  const savedHome = process.env.VIBESQUAD_HOME;
   try {
     const home = tmp();
     writeDiscovery(home, { port: s.port, token: ADMIN });
@@ -855,7 +859,7 @@ test("idea-1205: vs.route is written only by the spawn hook: a caller's value is
     // Admin (the VS server) is unchanged.
     await backend.updateAgent(routed.id, { labels: { "vs.route": "stakes=high why=default" } });
     assert.equal(s.runner.status(routed.id).meta.labels["vs.route"], "stakes=high why=default");
-  } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
+  } finally { if (savedHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = savedHome; await s.stop(); }
 });
 
 test("X1d R1 H1 guard: a leftover VS_AGENT_TOKEN with the id cleared, or an id without a token, is an incomplete agent caller: 403 in-process, nothing sent, never the admin bearer; a shell with no identity is still admin", async () => {
@@ -1050,6 +1054,11 @@ test("clientMsgId dedupes concurrent composer POSTs through both servers", async
     const home = tmp();
     writeDiscovery(home, { port: s.port, token: ADMIN });
     const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }) });
+    // squad() creates workers directly via runner.create (bypassing agent.create); stamp current rules hash so raw log assertions test clientMsgId dedupe rather than one-time rules refresh.
+    for (const id of [s.ids.worker, s.ids.worker2]) {
+      const { agent } = await backend.fetchAgent(id);
+      await s.runner.updateMeta(id, { labels: { [RULES_HASH_LABEL]: hashRulesBlock(renderSharedRulesForAgent(agent)) } });
+    }
     vs = await miniVsServer(backend);
     const send = async (id, body) => {
       const res = await fetch(`http://127.0.0.1:${vs.port}/__vibesquad/runner/agents/${id}/input`, {
@@ -1151,6 +1160,7 @@ test("clientMsgId is persisted on input events and projected onto user_message t
 test("idea-1214 #7/#8: an agent process's createAgent goes to the VS server (never the runner); the server runs the hook once and calls the runner with bearer + that agent's headers; a body caller is ignored", async () => {
   const s = await squad();
   let vs;
+  const savedHome = process.env.VIBESQUAD_HOME;
   try {
     const home = tmp();
     writeDiscovery(home, { port: s.port, token: ADMIN });
@@ -1208,13 +1218,14 @@ test("idea-1214 #7/#8: an agent process's createAgent goes to the VS server (nev
     assert.equal(hookCalls.sidecar.length, 1, "the owner's shell runs the hook in-process as before");
     assert.equal(s.runner.status(own.id).meta.role, "lead", "admin: unscoped");
     assert.deepEqual(runnerSeen.filter((x) => x.method === "POST" && x.url === "/agents").at(-1), { method: "POST", url: "/agents", bearer: true, agent: null });
-  } finally { delete process.env.VIBESQUAD_HOME; if (vs) await close(vs.srv); await s.stop(); }
+  } finally { if (savedHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = savedHome; if (vs) await close(vs.srv); await s.stop(); }
 });
 
 const tokenOk = (h) => String(h ?? "") === `Bearer ${ADMIN}`;
 
 test("idea-1214 #8: VS server down → the agent's spawn fails closed naming the VS server, nothing is spawned, the runner is never asked", async () => {
   const s = await squad();
+  const savedHome = process.env.VIBESQUAD_HOME;
   try {
     const home = tmp();
     writeDiscovery(home, { port: s.port, token: ADMIN });
@@ -1251,7 +1262,7 @@ test("idea-1214 #8: VS server down → the agent's spawn fails closed naming the
     assert.equal(fetchImpl.calls.length, 0, "the live port was never tried");
     await assert.rejects(() => spawnViaVsServer({}, { id: "rn-a", token: "" }, { env: { VIBESQUAD_PORT: "1" }, fetchImpl }), (e) => e.status === 403);
     assert.equal(fetchImpl.calls.length, 0, "an incomplete pair sends nothing");
-  } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
+  } finally { if (savedHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = savedHome; await s.stop(); }
 });
 
 test("idea-1214 #8: spawnViaVsServer: agent headers only, the spawn route, a timeout of at least 120 s, a non-2xx keeps its status", async () => {
@@ -1294,6 +1305,7 @@ test("idea-1381 L2: spawnViaVsServer accepts only a 1-5 digit VIBESQUAD_PORT in 
 
 test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in createAgent (hooks off, admin or forwarded agent), so enforceProfileAfterSpawn keeps its backstop; a hook that ran sets it", async () => {
   const s = await squad();
+  const savedHome = process.env.VIBESQUAD_HOME;
   try {
     const home = tmp();
     writeDiscovery(home, { port: s.port, token: ADMIN });
@@ -1348,7 +1360,7 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     const stamping = { before: async (_n, { request }) => ({ ...request, labels: { ...(request.labels ?? {}), "vs.claude-cross": cross } }) };
     const granted = await mk(stamping).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "gx" }, labels: { job: "g" } });
     assert.equal(s.runner.status(granted.id).meta.labels["vs.claude-cross"], cross, "the hook's own stamp is kept");
-  } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
+  } finally { if (savedHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = savedHome; await s.stop(); }
 });
 
 test("idea-2746: only the spawn hook can mark a Review as a shadow, including through config.labels", async () => {
@@ -1398,6 +1410,7 @@ test("idea-2746: only the spawn hook can mark a Review as a shadow, including th
 
 test("idea-1381 L1: vs.spawn-configured is protected after spawn: an agent meta patch is 403 (backend and runner), the hook's stamp survives, admin writes still land", async () => {
   const s = await squad();
+  const savedHome = process.env.VIBESQUAD_HOME;
   try {
     const home = tmp();
     writeDiscovery(home, { port: s.port, token: ADMIN });
@@ -1425,7 +1438,7 @@ test("idea-1381 L1: vs.spawn-configured is protected after spawn: an agent meta 
     // Admin (the VS server: agent-duties setLabels full-label resend, token-watch) is unchanged.
     await backend.updateAgent(plain.id, { labels: { job: "k", "vs.spawn-configured": "1" } });
     assert.equal(s.runner.status(plain.id).meta.labels["vs.spawn-configured"], "1");
-  } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
+  } finally { if (savedHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = savedHome; await s.stop(); }
 });
 
 test("idea-1214 test-safety: under a test runner an agent shell's own identity (process.env) never turns an injected client's spawn into a VS server hop", async () => {
@@ -1878,4 +1891,50 @@ test("r9 token watcher respects the original Lead restriction through HTTP and c
     await watcher.evaluate({ ...a, status: "idle", lastUsage: { contextWindowUsedTokens: 310000 } });
   }
   assert.equal(evaluateLead.mock.calls.filter(c => c.arguments[0].id === id).length, 0);
+});
+
+test("owner delivery notices and resend use the existing owner input route", async (t) => {
+  const s = await squad();
+  t.after(s.stop);
+  const source = s.ids.lead;
+  const destination = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: { role: "lead", team: "sq", lane: "art" } });
+  const text = "Preserve  this exact owner text.";
+  await s.call("admin", "POST", `/agents/${source}/input`, { owner: true, text });
+  s.runner.updateMeta(source, { role: "former-lead" });
+  const noticePath = "/undelivered-owner-inputs?team=sq&lane=art";
+  assert.equal((await s.call(s.via(s.ids.worker), "GET", noticePath)).status, 403);
+  const home = tmp();
+  const localClient = new RunnerClient({ home, caller: null });
+  void localClient.home;
+  localClient.conn = { port: s.port, token: ADMIN };
+  const backend = new RunnerBackend({ client: localClient, hooks: false });
+  const api = async (caller, method, path, body) => {
+    let reply;
+    await handleRunnerApi({ method, url: "/__vibesquad/runner" + path }, {}, {
+      caller, backend, homeDir: home, readBody: async () => body,
+      sendJson: (_res, status, response) => { reply = { status, response }; },
+    });
+    return reply;
+  };
+  assert.equal((await api({ kind: "unknown" }, "GET", noticePath)).status, 403);
+  const owner = { kind: "owner" };
+  const list = await api(owner, "GET", noticePath);
+  assert.equal(list.status, 200);
+  const [{ agentId, seq, text: original }] = list.response.items;
+  assert.equal(original, text);
+  assert.equal(agentId, source);
+  const forged = await s.call(s.via(s.ids.worker), "POST", `/agents/${destination}/input`, {
+    owner: true, text, resendOwnerInput: { agentId, seq },
+  });
+  assert.equal(forged.status, 403);
+  assert.match(forged.body.error, /resend requires owner input/);
+  assert.deepEqual((await api(owner, "GET", "/undelivered-owner-inputs?team=sq&lane=sq")).response.items, []);
+  assert.equal((await api(owner, "GET", "/undelivered-owner-inputs?team=sq")).status, 400);
+  const rejected = await api(owner, "POST", `/agents/${s.ids.overlord}/input`, { text, resendOwnerInput: { agentId, seq } });
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.response.code, "OWNER_RESEND_CONFLICT");
+  const sent = await api(owner, "POST", `/agents/${destination}/input`, { text, resendOwnerInput: { agentId, seq } });
+  assert.equal(sent.status, 200);
+  assert.deepEqual(s.runner.timeline(destination).filter(row => row.type === "input").map(row => row.text), [text]);
+  assert.deepEqual((await api(owner, "GET", noticePath)).response.items, []);
 });

@@ -336,8 +336,11 @@ Check it (one entry, `maxRuns: 1`, `runCount: 0`, `nextRunAt` about 14 days out)
 ## Rollback notes (C3)
 
 - After cutover only the dev pp STANDBY copy (the stopped server instance + its ~/.vibesquad standby copy) is retired after 2 weeks clean; the Windows install/run/release path stays first-class (C3 retires only that standby copy).
-- Rollback: drain agents, `systemctl --user stop vibesquad` on the forge, copy the forge `~/.vibesquad` (minus `runtime/` and
-  `worktrees/`) back to the dev pp, start dev pp VS, point clients' `server_url` back.
+- For rollback, drain agents. On the forge, run `systemctl --user disable vibesquad.service` to prevent start at boot,
+  then `systemctl --user stop vibesquad.service`. Copy the forge `~/.vibesquad` (minus `runtime/` and `worktrees/`) back
+  to the dev pp, start dev pp VS, and point clients' `server_url` back.
+- For cutback, drain and stop dev pp VS before bringing the forge back online. On the forge, run
+  `systemctl --user enable vibesquad.service` to restore start at boot, then `systemctl --user start vibesquad.service`.
 - One writer at a time: never run both servers against the same copy of `~/.vibesquad`.
 - Push all branches from the forge before stopping it; worktrees are recreated from pushed branches.
 

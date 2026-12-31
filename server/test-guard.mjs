@@ -1,6 +1,7 @@
 // Test isolation at the source: under a test runner, nothing may read or write the developer's REAL ~/.vibesquad
 // (teams.json, the runner). A test that wants state points VIBESQUAD_HOME at a temp dir; forgetting to must fail closed,
 // not reach live agents. VS_ALLOW_REAL_HOME=1 opts out (deliberate live checks only).
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,11 +18,43 @@ const osHome = () => { try { return os.userInfo().homedir || os.homedir(); } cat
 // VS_TEST_REAL_HOME (honored only under a test runner) lets a test declare a temp dir as "the real home" to exercise the guard.
 export const realVibesquadHome = () => (underTestRunner() && process.env.VS_TEST_REAL_HOME ? path.resolve(process.env.VS_TEST_REAL_HOME) : path.resolve(osHome(), ".vibesquad"));
 
+function resolveExistingAncestor(target) {
+  const missing = [];
+  const followed = new Set();
+  let ancestor = target;
+  while (true) {
+    try {
+      return path.join(fs.realpathSync(ancestor), ...missing.reverse());
+    } catch {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) return target;
+      // A dangling symlink can still be followed by a write that creates its target.
+      if (!followed.has(ancestor)) {
+        try {
+          const link = fs.readlinkSync(ancestor);
+          const destination = path.resolve(fs.realpathSync(parent), link);
+          followed.add(ancestor);
+          ancestor = destination;
+          continue;
+        } catch {}
+      }
+      missing.push(path.basename(ancestor));
+      ancestor = parent;
+    }
+  }
+}
+
+function isInside(home, target) {
+  const rel = path.relative(home, target);
+  return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+}
+
 /** True when `dir` is (inside) the real ~/.vibesquad and we are under a test runner without the opt-out. */
 export function isForbiddenRealHome(dir, env = process.env) {
   if (!underTestRunner(env) || env.VS_ALLOW_REAL_HOME === "1") return false;
-  const rel = path.relative(realVibesquadHome(), path.resolve(dir));
-  return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+  const home = realVibesquadHome();
+  const target = path.resolve(dir);
+  return isInside(home, target) || isInside(resolveExistingAncestor(home), resolveExistingAncestor(target));
 }
 
 const repoRoot = () => path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

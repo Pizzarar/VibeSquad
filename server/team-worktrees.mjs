@@ -11,6 +11,7 @@ export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
 import { acquireWorktreeRunLock } from "../runner/lock.mjs";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { isAutoArchivedAgent, isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
+import { isReviewerAgent } from "./verdict.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { gitCommonDirOf } from "./stale-runtime.mjs";
 import {
@@ -138,7 +139,8 @@ export function selectWin32BackstopTargets({
 
 /**
  * Run git. Options (R1 retention): `env` extra environment (e.g. GIT_INDEX_FILE), `input` stdin, `buffer` returns the raw
- * stdout Buffer (untrimmed, for blob bytes). `timeoutMs` lowers the default timeout (idea-1059: the sweep's per-step budget).
+ * stdout Buffer (untrimmed, for blob bytes). `timeoutMs` lowers the default timeout (5 seconds for patch-id).
+ * `hardTimeout` is for read-only calls that can be sent SIGKILL immediately on POSIX.
  */
 export function defaultGit(
   args,
@@ -149,6 +151,7 @@ export function defaultGit(
     input,
     buffer = false,
     timeoutMs,
+    hardTimeout = false,
     platform = process.platform,
     exec = execFileSync,
     kill = killTrees,
@@ -160,7 +163,8 @@ export function defaultGit(
     backstopExtraMs = WIN_BACKSTOP_EXTRA_MS,
   } = {},
 ) {
-  const base = buffer || input !== undefined ? 300_000 : 30_000;
+  const patchId = args[0] === "patch-id";
+  const base = patchId ? 5_000 : buffer || input !== undefined ? 300_000 : 30_000;
   const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.min(base, Math.ceil(timeoutMs))) : base;
   const opts = {
     cwd,
@@ -228,13 +232,18 @@ export function defaultGit(
     }
     return buffer ? out : out.trim();
   }
-  // idea-1210: off win32 git leads its own session/process group (`detached`), and once execFileSync's timeout fires we
-  // SIGKILL that group via proc-tree (the group id survives git's death while any member lives).
+  // idea-1210: git leads its own process group. Node waits for the direct child even after the timeout, so use SIGKILL
+  // there too: a child ignoring SIGTERM could hold execFileSync in a blocked stdin write indefinitely (idea-4417).
   let out;
   try {
-    out = exec("git", args, { ...opts, detached: true, timeout });
+    out = exec("git", args, {
+      ...opts, detached: true, timeout,
+      ...(hardTimeout || patchId ? { killSignal: "SIGKILL" } : {}),
+    });
   } catch (e) {
-    if (e?.code === "ETIMEDOUT" && Number.isInteger(e.pid)) kill([e.pid], { sync: true, platform });
+    if (Number.isInteger(e?.pid) && (e.code === "ETIMEDOUT" || e.code === "ENOBUFS" || e.signal)) {
+      kill([e.pid], { sync: true, platform });
+    }
     throw e;
   }
   return buffer ? out : out.trim();
@@ -806,20 +815,22 @@ function* isSameManagedWorktreeSteps(repoRoot, dest, cleanBranch) {
   }
 }
 
-function nodeModulesRetryNote(cleanBranch, status) {
+function nodeModulesRetryNote(unitName, cleanBranch, status) {
+  if (status !== "incomplete" && status !== "lock-timeout") return undefined;
+  const quoteArg = (arg) => /^[\w./-]+$/.test(arg)
+    ? arg
+    : "'" + arg.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
+  const create = `vs worktree create ${quoteArg(unitName)}${unitName === cleanBranch ? "" : ` --branch ${quoteArg(cleanBranch)}`}`;
   if (status === "incomplete") {
-    return `main node_modules is mid-sync (${DEPS_INCOMPLETE_MARKER}); rerun \`vs worktree create ${cleanBranch}\` after sync finishes or run \`npm ci\` in the worktree`;
+    return `main node_modules is mid-sync (${DEPS_INCOMPLETE_MARKER}); rerun \`${create}\` after sync finishes or run \`npm ci\` in the worktree`;
   }
-  if (status === "lock-timeout") {
-    return `timed out waiting for main node_modules dependency lock; rerun \`vs worktree create ${cleanBranch}\` or run \`npm ci\` in the worktree`;
-  }
-  return undefined;
+  return `timed out waiting for main node_modules dependency lock; rerun \`${create}\` or run \`npm ci\` in the worktree`;
 }
 
 function* prepareManagedWorktreeCheckoutSteps(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+  { unit, baseRef, full = false, orphan = false, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
 ) {
   const cleanBranch = String(branch ?? "").trim();
   if (!cleanBranch || cleanBranch.startsWith("-")) {
@@ -842,7 +853,12 @@ function* prepareManagedWorktreeCheckoutSteps(
       throw new Error(`worktree baseRef not found: ${JSON.stringify(explicitBase)}${hint}`);
     }
   }
-  const dest = resolveManagedWorktreePath(repoRoot, cleanBranch, env);
+  const unitName = String(unit ?? cleanBranch).trim();
+  const unitSlug = safeSlug(unitName);
+  if (unitName.startsWith("-") || !unitSlug || unitSlug === "." || unitSlug === "..") {
+    throw new Error(`invalid worktree unit: ${JSON.stringify(unit ?? cleanBranch)}`);
+  }
+  const dest = resolveManagedWorktreePath(repoRoot, unitName, env);
   const existingTip = (yield { args: ["rev-parse", "--verify", "--quiet", `refs/heads/${cleanBranch}^{commit}`], cwd: repoRoot, safe: true })?.trim() || null;
   let useSparse = false;
   let reused = false;
@@ -936,27 +952,27 @@ function* prepareManagedWorktreeCheckoutSteps(
       }
     }
   }
-  return { cleanBranch, dest, sparse, reused, orphan: useOrphan };
+  return { cleanBranch, unitName, dest, sparse, reused, orphan: useOrphan };
 }
 
 function prepareManagedWorktreeCheckout(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+  { unit, baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
 ) {
-  return runGitStepsSync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { baseRef, full, orphan, env, warn, fetchTimeoutMs }), git);
+  return runGitStepsSync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { unit, baseRef, full, orphan, env, warn, fetchTimeoutMs }), git);
 }
 
 function prepareManagedWorktreeCheckoutAsync(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+  { unit, baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
 ) {
-  return runGitStepsAsync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { baseRef, full, orphan, env, warn, fetchTimeoutMs }), toAsyncGit(git));
+  return runGitStepsAsync(prepareManagedWorktreeCheckoutSteps(repoRoot, branch, { unit, baseRef, full, orphan, env, warn, fetchTimeoutMs }), toAsyncGit(git));
 }
 
-function finalizeManagedWorktree(repoRoot, { cleanBranch, dest, sparse, reused, orphan = false }, { git, nodeModules, nodeModulesNote }) {
-  const retryNote = nodeModulesNote ?? nodeModulesRetryNote(cleanBranch, nodeModules);
+function finalizeManagedWorktree(repoRoot, { cleanBranch, unitName, dest, sparse, reused, orphan = false }, { git, nodeModules, nodeModulesNote }) {
+  const retryNote = nodeModulesNote ?? nodeModulesRetryNote(unitName, cleanBranch, nodeModules);
   let venv = "none";
   try {
     venv = linkVenv(repoRoot, dest, git);
@@ -995,6 +1011,7 @@ function setupPnpmForWorktree(cleanBranch, dest, { env, warn, pnpmInstall }) {
 
 /**
  * Create a managed worktree for `repoRoot` on `branch`, rooted under the sanctuary.
+ * Pass `unit` to name the folder independently of the branch.
  * An existing local branch is checked out as-is (never reset); a new branch is based on `baseRef` when passed,
  * else `resolveWorktreeBase(repoRoot)` (`origin/<default>` after a bounded fetch, or local `<default>` with a warning).
  * When `full` is false (default) and the target ref contains heavy review/media dirs (SPARSE_EXCLUDE_PATTERNS),
@@ -1004,9 +1021,9 @@ function setupPnpmForWorktree(cleanBranch, dest, { env, warn, pnpmInstall }) {
 export function createManagedWorktree(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
+  { unit, baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
 ) {
-  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
+  const prep = prepareManagedWorktreeCheckout(repoRoot, branch, { unit, baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
   let nodeModules = "none";
   let nodeModulesNote;
   if (isPnpmRepo(prep.dest)) {
@@ -1029,9 +1046,9 @@ export function createManagedWorktree(
 export async function createManagedWorktreeAsync(
   repoRoot,
   branch,
-  { baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
+  { unit, baseRef, full = false, orphan = false, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, lockDir, lockTimeoutMs } = {},
 ) {
-  const prep = await prepareManagedWorktreeCheckoutAsync(repoRoot, branch, { baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
+  const prep = await prepareManagedWorktreeCheckoutAsync(repoRoot, branch, { unit, baseRef, full, orphan, git, env, warn, fetchTimeoutMs });
   let nodeModules = "none";
   let nodeModulesNote;
   if (isPnpmRepo(prep.dest)) {
@@ -2138,16 +2155,21 @@ export function idleFinishedWorker(agent, { now = Date.now(), idleMs = sweepIdle
 
 /**
  * idea-3484: the live cwds the worktree sweep honours (CLI, server auto-sweep, owner sweep card): liveAgentCwds minus
- * idleFinishedWorker records. Holds (holdAgentCwds) keep the full live set.
+ * idleFinishedWorker records. Unarchived Reviews keep their checkout for follow-up even when parked as idle.
+ * Holds (holdAgentCwds) keep the full live set.
  */
 export function sweepLiveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
   const list = Array.isArray(agents) ? agents : [];
-  return liveAgentCwds(list.filter((a) => !idleFinishedWorker(a, { now, idleMs })), { now, holdMs });
+  const holders = list.filter((a) => {
+    if (!idleFinishedWorker(a, { now, idleMs })) return true;
+    // Review runs carry role=worker, and the runner roster reports parked runs as idle.
+    return !a.archivedAt && !a.archived && isReviewerAgent(a);
+  });
+  return liveAgentCwds(holders, { now, holdMs });
 }
 
 /**
- * idea-3793: the live agent IDs the scratch sweep honours: liveAgentIds minus idleFinishedWorker records,
- * reusing the same idleFinishedWorker rule as sweepLiveAgentCwds (idea-3484).
+ * idea-3793: the live agent IDs the scratch sweep honours: liveAgentIds minus idleFinishedWorker records.
  */
 export function sweepLiveAgentIds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS, idleMs = sweepIdleWorkerMs() } = {}) {
   const list = Array.isArray(agents) ? agents : [];
@@ -3106,14 +3128,14 @@ export const SWEEP_STEP_TIMEOUT_MS = 60_000;
  * Every call through it is a read-only judgement call that a timeout may kill, so it runs with GIT_OPTIONAL_LOCKS=0: git
  * takes no optional lock (the index refresh of status/diff), and a kill leaves no stale index.lock behind (Review-Gemini 1043 r1).
  */
-function stepGit(git, step, clock = Date.now) {
+export function stepGit(git, step, clock = Date.now) {
   const withEnv = (opts) => ({ ...(opts ?? {}), env: { ...(opts?.env ?? {}), GIT_OPTIONAL_LOCKS: "0" } });
   if (!Number.isFinite(step.deadline)) return (args, cwd, opts) => git(args, cwd, withEnv(opts));
   return (args, cwd, opts) => {
     const left = step.deadline - clock();
-    if (left <= 0) {
+    if (step.timedOut || left <= 0) {
       step.timedOut = true;
-      throw Object.assign(new Error("sweep step timed out"), { code: "ETIMEDOUT" });
+      throw Object.assign(new Error("Git deadline exceeded"), { code: "ETIMEDOUT" });
     }
     try {
       return git(args, cwd, { ...withEnv(opts), timeoutMs: left });

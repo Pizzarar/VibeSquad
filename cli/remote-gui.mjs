@@ -330,31 +330,34 @@ export async function runRemoteGui(
   const dryRun = Boolean(opts.guiDryRun);
   const mode = dryRun ? "gui-dry" : "gui";
   let metricHost = "unknown";
-  let metricPromise = null;
-  const emitMetricOnce = (outcome) => {
-    if (metricPromise) return metricPromise;
+  let metricPromise = Promise.resolve();
+  let metricOutcome;
+  const emitMetric = (outcome) => {
+    if (metricOutcome && (metricOutcome === "interrupted" || outcome !== "interrupted")) return metricPromise;
+    // A write already sent to the append-only log can still succeed. Record a late interruption after it.
+    metricOutcome = outcome;
     const line = formatGuiMetricLine({ host: metricHost, mode, outcome });
-    metricPromise = (async () => {
+    metricPromise = metricPromise.then(async () => {
       if (typeof logMetric !== "function") return;
       try {
         await logMetric(line);
       } catch {
         // best-effort telemetry
       }
-    })();
+    });
     return metricPromise;
   };
   const argv = Array.isArray(opts.argv) ? opts.argv.map(String) : [];
   if (!argv.length || !argv[0].trim()) {
     stderr.write("vs remote --gui: missing <program> after --\n");
-    await emitMetricOnce("invalid-request");
+    await emitMetric("invalid-request");
     return 1;
   }
   let hostCfg;
   try {
     hostCfg = resolveHost(opts.host, { env, configPath });
   } catch (e) {
-    await emitMetricOnce("invalid-request");
+    await emitMetric("invalid-request");
     throw e;
   }
   metricHost = hostCfg.name;
@@ -368,23 +371,23 @@ export async function runRemoteGui(
 
   if (screenshotSec > timeoutSec) {
     say(`--screenshot ${screenshotSec} is after --timeout ${timeoutSec}`);
-    await emitMetricOnce("invalid-request");
+    await emitMetric("invalid-request");
     return 1;
   }
   // The 8100 cap (Windows cmd.exe line limit, as for headless calls): the program line and every remote step.
   if (cmdLine.length > MAX_WIN_CMD_LEN) {
     say(`program command line is ${cmdLine.length} chars (exceeds the ${MAX_WIN_CMD_LEN}-char limit); nothing was posted or run`);
-    await emitMetricOnce("invalid-request");
+    await emitMetric("invalid-request");
     return 1;
   }
   if (!dryRun && !agentId) {
     say("needs an agent identity (VS_AGENT_ID + VS_AGENT_TOKEN): the owner's approval card is attributed to the calling agent");
-    await emitMetricOnce("invalid-request");
+    await emitMetric("invalid-request");
     return 1;
   }
   if (!dryRun && !guiApi) {
     say("no VS server client for the approval card");
-    await emitMetricOnce("invalid-request");
+    await emitMetric("invalid-request");
     return 1;
   }
 
@@ -514,7 +517,7 @@ export async function runRemoteGui(
     if (state.aborted) return;
     state.aborted = true;
     state.outcome = "interrupted";
-    const metricDone = emitMetricOnce("interrupted");
+    const metricDone = emitMetric("interrupted");
     const code = sig === "SIGINT" ? 130 : 143;
     (async () => {
       try {
@@ -522,7 +525,11 @@ export async function runRemoteGui(
         await cleanupTask();
         await removeStagedDir();
       } finally {
-        releaseSlot();
+        try {
+          releaseSlot();
+        } catch {
+          say("WARNING: could not release the local GUI slot");
+        }
         await metricDone;
         exitFn(code);
       }
@@ -774,9 +781,16 @@ export async function runRemoteGui(
         if (!threw) code = EXIT_GUI_CLEANUP;
         if (!state.aborted && state.outcome === "ok") state.outcome = "cleanup-failed";
       }
-      await emitMetricOnce(state.aborted ? "interrupted" : state.outcome);
+    } catch (error) {
+      if (!state.aborted && state.outcome === "ok") state.outcome = "cleanup-failed";
+      throw error;
     } finally {
-      disposeSignals();
+      try {
+        await emitMetric(state.aborted ? "interrupted" : state.outcome);
+        await metricPromise; // A signal may have queued an interrupted metric during the first write.
+      } finally {
+        disposeSignals();
+      }
     }
   }
   return code;

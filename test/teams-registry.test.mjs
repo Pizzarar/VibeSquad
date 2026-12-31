@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { laneWorkingDir } from "../server/brainstorm.mjs";
-import { resolveTeamsFilePath, resolveTeamsWritePath } from "../server/teams-file.mjs";
+import { resolveTeamsFilePath, resolveTeamsWritePath, validateTeamsBody } from "../server/teams-file.mjs";
 import { createVibesquadMiddleware, performBrainstormRestart, resetBrainstormRestartState, seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
 
@@ -126,6 +126,50 @@ test(
 
       const again = await (await fetch(`${base}/__vibesquad/teams`)).json();
       assert.deepEqual(again.teams[0].lanes.map((l) => l.id), ["pinned", "fresh"]);
+    });
+  }),
+);
+
+test("team validation rejects shared log keys and preserves distinct IDs", () => {
+  const teams = (...ids) => ids.map((id) => ({ id }));
+  for (const [first, second, key] of [
+    ["alpha", "alpha-", "alpha"],
+    ["-beta", "beta-", "beta"],
+    ["Alpha", "alpha-", "alpha"],
+    ["-", "vibesquad", "vibesquad"],
+  ]) {
+    assert.throws(() => validateTeamsBody(teams(first, second)), {
+      code: "AMBIGUOUS_ID",
+      message: `team IDs ${first} and ${second} share the sanitized log key ${key}`,
+    });
+  }
+  assert.doesNotThrow(() => validateTeamsBody(teams("alpha-", "a--b", "a-b", "Other_Team")));
+});
+
+test(
+  "PUT /api/teams rejects a colliding addition or ID update and saves a distinct ID",
+  withEnv(async ({ repo, vsHome }) => {
+    const file = join(vsHome, "teams.json");
+    const alpha = { id: "alpha" };
+    const beta = { id: "beta" };
+    writeJson(file, { teams: [alpha, beta] });
+    const before = readFileSync(file, "utf8");
+    await withServer(repo, async (base) => {
+      const put = (teams) => fetch(`${base}/api/teams`, {
+        method: "PUT", headers: ownerHeaders({ "content-type": "application/json" }), body: JSON.stringify({ teams }),
+      });
+      const colliding = { id: "alpha-" };
+      for (const teams of [[alpha, beta, colliding], [alpha, colliding]]) {
+        const rejected = await put(teams);
+        assert.equal(rejected.status, 400);
+        assert.match(await rejected.text(), /alpha and alpha- share the sanitized log key alpha/);
+        assert.equal(readFileSync(file, "utf8"), before);
+      }
+
+      const distinct = { id: "gamma-" };
+      const saved = await put([alpha, beta, distinct]);
+      assert.equal(saved.status, 200, await saved.text());
+      assert.deepEqual(readJson(file).teams.map(({ id }) => id), ["alpha", "beta", "gamma-"]);
     });
   }),
 );
@@ -331,6 +375,27 @@ test(
       assert.match(await bad.text(), /bad gameProject/);
       assert.equal(readFileSync(homeFile, "utf8"), before);
       assert.equal((await get()).teams[0].gameProject, false);
+    });
+  }),
+);
+
+test(
+  "N1 amendment: unrelated settings save preserves leadTurnHandoff zero at both scopes",
+  withEnv(async ({ repo, vsHome }) => {
+    const homeFile = join(vsHome, "teams.json");
+    const team = { id: "vibesquad", name: "VibeSquad", lanes: [], paths: [] };
+    writeJson(homeFile, { leadTurnHandoff: 0, teams: [{ ...team, leadTurnHandoff: 0 }] });
+    await withServer(repo, async (base) => {
+      const { revision } = await (await fetch(`${base}/api/teams`)).json();
+      const saved = await fetch(`${base}/api/teams`, {
+        method: "PUT",
+        headers: ownerHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ teams: [{ ...team, name: "Renamed" }], revision }),
+      });
+      assert.equal(saved.status, 200, await saved.clone().text());
+      const next = readJson(homeFile);
+      assert.equal(next.teams[0].leadTurnHandoff, 0);
+      assert.equal(next.leadTurnHandoff, 0);
     });
   }),
 );

@@ -45,13 +45,13 @@ test("CLI: lettered ask without --alt warns and still logs", () => {
   assert.match(r.stderr, /warning:.*--alt/);
   assert.equal(JSON.parse(r.stdout.trim()).type, "needs-you");
 });
-test("CLI: with --alt there is no warning", () => {
-  const r = run(["Which one: A, B, or C?", "--decides", "x", "--lean", "A: do it", "--alt", "B: wait", "--alt", "C: skip"]);
+test("CLI: with --alt and --gate there is no warning", () => {
+  const r = run(["Which one: A, B, or C?", "--gate", "public-outward", "--decides", "x", "--lean", "A: do it", "--alt", "B: wait", "--alt", "C: skip"]);
   assert.equal(r.status, 0, r.stderr);
   assert.doesNotMatch(r.stderr, /warning/);
 });
-test("CLI: non-option text gives no warning", () => {
-  const r = run(["A new lane needs a name, Plan B if refused?"]);
+test("CLI: non-option text with --gate gives no warning", () => {
+  const r = run(["A new lane needs a name, Plan B if refused?", "--gate", "public-outward"]);
   assert.equal(r.status, 0, r.stderr);
   assert.doesNotMatch(r.stderr, /warning/);
 });
@@ -87,11 +87,11 @@ test("idea-1155: bare-letter lean without a matching lettered alt warns (helper 
   assert.equal(rDash.status, 0, rDash.stderr);
   assert.match(rDash.stderr, /warning:.*bare letter/);
 
-  const rOk = run(["Which cache policy?", "--lean", "Option B", "--alt", "A: LRU", "--alt", "B: LFU"]);
+  const rOk = run(["Which cache policy?", "--gate", "public-outward", "--lean", "Option B", "--alt", "A: LRU", "--alt", "B: LFU"]);
   assert.equal(rOk.status, 0, rOk.stderr);
   assert.doesNotMatch(rOk.stderr, /warning/);
 
-  const rSpelled = run(["Which cache policy?", "--lean", "B: LFU", "--alt", "A: LRU"]);
+  const rSpelled = run(["Which cache policy?", "--gate", "public-outward", "--lean", "B: LFU", "--alt", "A: LRU"]);
   assert.equal(rSpelled.status, 0, rSpelled.stderr);
   assert.doesNotMatch(rSpelled.stderr, /warning/);
 });

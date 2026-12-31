@@ -24,6 +24,15 @@ test("default kind table: one file per kind, SB1 order, v1 + reserved", () => {
   }
 });
 
+test("validateEntity requires empty data for a reserved cutscene", () => {
+  const cutscene = entity({ id: "intro", kind: "cutscene", display: "Intro", source: src, data: {} });
+  assert.deepEqual(reg.validateEntity(cutscene), { ok: true, errors: [] });
+  assert.deepEqual(reg.validateEntity({ ...cutscene, data: { script: "Intro" } }), {
+    ok: false,
+    errors: ["reserved kind cutscene must have empty data"],
+  });
+});
+
 test("storybook schema.mjs re-exports the registry (same objects, every SB1 name)", () => {
   for (const k of ["SCHEMA_VERSION", "KINDS", "RESERVED_KINDS", "ALL_KINDS", "PRODUCTION_STATES", "SEVERITIES", "CHECK_IDS", "validateEntity", "validateFinding", "validateSnapshot", "entityKey", "makeRegistry", "makeSnapshot", "entity"]) {
     assert.ok(k in sb, k);

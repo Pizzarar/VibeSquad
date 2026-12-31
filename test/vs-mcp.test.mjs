@@ -438,6 +438,68 @@ test('status / get_agent_status read "archived" for an archived agent, never its
   assert.equal((await callTool(ctx, 'status', { id: 'rn-1' })).status, 'idle');
 });
 
+test('unchanged MCP status polls steer callers to watch without counting as alias hits (idea-3955)', async () => {
+  const id = 'rn-polled';
+  const identity = { agentId: 'rn-poller', team: 'efi', lane: 'own', role: 'lead' };
+  const runnerBackend = fakeBackend('rn');
+  let now = 100_000;
+  let status = 'running';
+  let message = 'x'.repeat(5000);
+  runnerBackend.fetchAgent = async (id) => ({ agent: { id, status, title: 'Worker' } });
+  runnerBackend.fetchAgentTimeline = async () => ({ entries: [{ item: { type: 'assistant_message', text: message } }] });
+  const contextFor = (identity) => Object.assign(fakeCtx({ identity, runnerBackend }), { now: () => now });
+  const ctx = contextFor(identity);
+  const poll = (ctx, options) => callTool(ctx, 'get_agent_status', { agentId: id, ...options });
+  const first = await poll(ctx);
+  assert.equal(first.lastMessage.length, 600);
+
+  now += 2_000;
+  const { hint, ...unchanged } = await poll(ctx);
+  assert.deepEqual(unchanged, first);
+  assert.equal(hint, 'unchanged since 2s ago; use watch (vs watch add rn-polled) instead of polling');
+  for (let repeat = 2; repeat <= 5; repeat++) {
+    now += 1_000;
+    const { hint } = await callTool(ctx, 'status', { id });
+    assert.match(hint, repeat < 5 ? /; use watch/ : /; stop polling/);
+  }
+  assert.match((await poll(contextFor(identity))).hint, /stop polling/, 'same caller across contexts');
+  assert.equal(ctx.logs.length, 1);
+
+  const other = contextFor({ ...identity, agentId: 'rn-other-poller' });
+  assert.deepEqual(await poll(other), first);
+  assert.equal(other.logs.length, 1);
+  assert.equal((await callTool(ctx, 'status', { id: 'rn-another-target' })).hint, undefined);
+
+  message = message.slice(0, 2500) + 'y' + message.slice(2501);
+  assert.deepEqual(await poll(ctx), first, 'change in the clipped middle still resets the streak');
+  assert.equal(ctx.logs.length, 2);
+  assert.match((await poll(ctx)).hint, /; use watch/, 'fresh change starts a new streak');
+
+  status = 'idle';
+  assert.equal((await poll(ctx)).hint, undefined);
+  const full = await poll(ctx, { full: true });
+  assert.equal(full.hint, undefined);
+  assert.equal(full.lastMessage, message);
+  now += 59_999;
+  assert.match((await poll(ctx)).hint, /unchanged since 59s ago/);
+  now += 60_000;
+  assert.equal((await poll(ctx)).hint, undefined, 'a full minute between polls resets the streak');
+});
+
+test('status poll history evicts the least recently used caller/target pair', async () => {
+  const ctx = fakeCtx({
+    identity: { agentId: 'rn-lru-poller', team: 'efi', lane: 'own', role: 'lead' },
+    runnerBackend: { ...fakeBackend('rn'), fetchAgentTimeline: async () => ({ entries: [] }) },
+  });
+  ctx.now = () => 100_000;
+  const poll = (index) => callTool(ctx, 'status', { id: `rn-lru-${index}` });
+  for (let index = 0; index < 1024; index++) await poll(index);
+  assert.ok((await poll(0)).hint, 'reading the oldest pair makes it most recent');
+  await poll(1024);
+  assert.equal((await poll(1)).hint, undefined, 'the next oldest pair was evicted');
+  assert.ok((await poll(0)).hint);
+});
+
 test('report writes as the caller; types are restricted', async () => {
   const ctx = fakeCtx({ runnerBackend: fakeBackend('rn'), paseoBackend: fakeBackend('ps') });
   await callTool(ctx, 'report', { type: 'blocker', text: 'stuck' });
@@ -450,8 +512,10 @@ test('report needs-you: lettered options without alts warn (idea-1142); alts pre
   const r1 = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick A, B, or C?' });
   assert.match(r1.warning, /lettered/);
   assert.equal(ctx.logs.length, 1, 'still logged');
-  const r2 = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick A, B, or C?', do: 'A: fast', alt: ['B: slow', 'C: skip'] });
+  const r2 = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick A, B, or C?', gate: 'public-outward', do: 'A: fast', alt: ['B: slow', 'C: skip'] });
   assert.equal(r2.warning, undefined);
+  const rNoGate = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick A, B, or C?', do: 'A: fast', alt: ['B: slow', 'C: skip'] });
+  assert.match(rNoGate.warning, /hard gates only/);
   const rd = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick A, B, or C?', do: 'A: fast', alt: ['A: fast'] });
   assert.match(rd.warning, /lettered/, 'an alt that duplicates do is stripped, so it still warns');
   const r3 = await callTool(ctx, 'report', { type: 'blocker', text: 'Pick A, B, or C?' });
@@ -465,23 +529,34 @@ test('report needs-you: bare-letter lean without a matching alt warns (idea-1155
     assert.match(r.warning, /bare letter/, lean);
     assert.equal(r.logged, true, lean);
   }
-  const ok = await callTool(ctx, 'report', { type: 'needs-you', text: 'Which policy?', do: 'Option B', alt: ['A: fast', 'B: slow'] });
+  const ok = await callTool(ctx, 'report', { type: 'needs-you', text: 'Which policy?', gate: 'public-outward', do: 'Option B', alt: ['A: fast', 'B: slow'] });
   assert.equal(ok.warning, undefined);
-  const spelled = await callTool(ctx, 'report', { type: 'needs-you', text: 'Which policy?', do: 'B: slow', alt: ['A: fast'] });
+  const spelled = await callTool(ctx, 'report', { type: 'needs-you', text: 'Which policy?', gate: 'public-outward', do: 'B: slow', alt: ['A: fast'] });
   assert.equal(spelled.warning, undefined);
 });
 
 test('report needs-you carries validated structured fields (D1); fields on other types are refused', async () => {
   const ctx = fakeCtx({ runnerBackend: fakeBackend('rn'), paseoBackend: fakeBackend('ps') });
-  await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick a db', decides: 'storage engine', do: 'sqlite', alt: ['postgres', 'sqlite'], kind: 'answer' });
+  const rStruct = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick a db', decides: 'storage engine', do: 'sqlite', alt: ['postgres', 'sqlite'], kind: 'answer' });
   assert.equal(ctx.logs.length, 1);
-  assert.deepEqual({ ...ctx.logs[0] }, { type: 'needs-you', text: 'Pick a db', refs: undefined, summary: 'Pick a db', decides: 'storage engine', do: 'sqlite', alt: ['postgres'], kind: 'answer' });
+  assert.match(rStruct.warning, /hard gates only/);
+  assert.deepEqual({ ...ctx.logs[0] }, { type: 'needs-you', text: 'Pick a db', refs: undefined, summary: 'Pick a db', decides: 'storage engine', do: 'sqlite', alt: ['postgres'], kind: 'answer', gate: 'none' });
   await assert.rejects(callTool(ctx, 'report', { type: 'needs-you', text: 'x', decides: 'y', kind: 'maybe' }), /invalid kind/);
   await assert.rejects(callTool(ctx, 'report', { type: 'needs-you', text: 'x', alt: ['1', '2', '3', '4', '5', '6', '7'] }), /max 6/);
   await assert.rejects(callTool(ctx, 'report', { type: 'blocker', text: 'x', decides: 'y' }), /only apply to type needs-you/);
   assert.equal(ctx.logs.length, 1, 'rejected calls write nothing');
-  await callTool(ctx, 'report', { type: 'needs-you', text: 'plain' });
-  assert.deepEqual({ ...ctx.logs[1] }, { type: 'needs-you', text: 'plain', refs: undefined }, 'no structured fields: free-text entry unchanged');
+  const rPlain = await callTool(ctx, 'report', { type: 'needs-you', text: 'plain' });
+  assert.equal(rPlain.logged, true);
+  assert.match(rPlain.warning, /hard gates only/);
+  assert.deepEqual({ ...ctx.logs[1] }, { type: 'needs-you', text: 'plain', refs: undefined, gate: 'none' }, 'no structured fields: only gate=none added (unstructured)');
+  const badGate = await callTool(ctx, 'report', { type: 'needs-you', text: 'Unknown gate', gate: 'nope' });
+  assert.equal(badGate.logged, true);
+  assert.match(badGate.warning, /hard gates only/);
+  assert.equal(ctx.logs[2].gate, 'none');
+  const goodGate = await callTool(ctx, 'report', { type: 'needs-you', text: 'Rotate secret?', gate: 'secrets' });
+  assert.equal(goodGate.logged, true);
+  assert.equal(goodGate.warning, undefined);
+  assert.deepEqual({ ...ctx.logs[3] }, { type: 'needs-you', text: 'Rotate secret?', refs: undefined, gate: 'secrets' }, 'gate-only stays unstructured');
 });
 
 test('every Paseo-name alias maps to its VS tool and logs a metric with caller + lane', async () => {
@@ -496,8 +571,8 @@ test('every Paseo-name alias maps to its VS tool and logs a metric with caller +
 
   await callTool(ctx, 'send_agent_prompt', { agentId: 'rn-1', prompt: 'next' });
   assert.deepEqual(runnerBackend.calls.at(-1), ['send', 'rn-1', 'next']);
-  const st = await callTool(ctx, 'get_agent_status', { agentId: 'rn-1' });
-  assert.equal(st.agentId, 'rn-1');
+  const st = await callTool(ctx, 'get_agent_status', { agentId: created.agentId });
+  assert.equal(st.agentId, created.agentId);
   assert.equal(st.status, 'idle');
   const la = await callTool(ctx, 'list_agents', {});
   assert.equal(la.agents[0].agentId, 'rn-1');

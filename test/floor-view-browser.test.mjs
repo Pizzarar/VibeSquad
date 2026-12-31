@@ -2122,6 +2122,7 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
       const selectors = [
         ".floor-btn-primary",
         ".floor-st-last-active",
+        ".floor-st-started",
         ".floor-ub-age",
         ".floor-ub-tag",
         ".floor-ub-restore",
@@ -2167,7 +2168,7 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
       const movingText = await page.getByTestId("floor-moving").innerText();
       assert.match(movingText, /active now/i, `desk ${theme}: shows active now`);
       assert.match(movingText, /last active 4 min ago/i, `desk ${theme}: shows last active 4 min ago`);
-      assert.doesNotMatch(movingText, /\bthis turn\b|Started yesterday|\b9h \d+m\b/i, `desk ${theme}: no turn age / Started yesterday on cards`);
+      assert.match(movingText, /Turn .+ · Feature age .+/, `desk ${theme}: turn and feature ages are both labeled`);
       assert.match(floorText, /Anchor winch solver exited with code 1/, `desk ${theme}: cleaned failure reason without guessing`);
       assert.match(floorText, /Stopped with an error/, `desk ${theme}: missing failure reason`);
       assert.match(floorText, /stopped .+ ago/i, `desk ${theme}: labeled age on failed row`);
@@ -2407,7 +2408,7 @@ test("round 11 section 4 (1920x1080): compact single-piece card shows full featu
       scrollW: el.scrollWidth,
       clientW: el.clientWidth,
     }));
-    assert.match(bigCheck.text, /Full Harbor Rewrite/);
+    assert.equal(bigCheck.text, "Full Harbor Rewrite", "show the feature name without its backlog count");
     assert.match(bigCheck.title, /Full Harbor Rewrite/);
     assert.ok(bigCheck.scrollW <= bigCheck.clientW + 1, `feature name clipped: ${JSON.stringify(bigCheck)}`);
 

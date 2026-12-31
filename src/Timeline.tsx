@@ -5,6 +5,7 @@ import type { PaseoAgentTimelineEvent, TimelineInputProvenance } from "./agentTy
 import { inputSender } from "../server/input-provenance.mjs";
 import { messageCtxItems, openContextMenu, selectionWithin, type CtxItem } from "./CommandPalette";
 import { fileActionItems, usePaneGuard } from "./ChatFileActions";
+import { bareScratchPattern, downloadScratchFile, loadScratchRoot, scratchDeliveryPath, scratchRootSnapshot, subscribeScratchRoot } from "./scratchDownload";
 import { actionAttrs, parseHrefLiteral, parseLiteral, parseTokenLiteral } from "./literalPath";
 import { getPaseoState, retrySend, subscribePaseo } from "./paseo";
 import { DEMO } from "./demoFlag";
@@ -79,6 +80,8 @@ import {
 import { readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
 import { usePhoneBackLayer } from "./phoneBack";
 import { cleanTitle } from "./ui";
+import { SuiteProgressList } from "./SuiteProgress";
+import { selectProjectSuiteProgress, useSuiteProgress } from "./suiteProgressStore";
 import "./oneChat.css";
 
 const LiveCommitmentsContext = createContext<readonly OneChatCommitment[]>([]);
@@ -252,6 +255,15 @@ export { isFailedTool, isSubAgentTool };
  */
 export function stripBootPreamble(text: string): string {
   if (typeof text !== "string") return text;
+  const rulesPrefix = "Shared rules updated since you started; current rules:\n";
+  const rulesSep = "\n\nEnd of updated shared rules.\n\n";
+  if (text.startsWith(rulesPrefix)) {
+    const end = text.indexOf(rulesSep, rulesPrefix.length);
+    if (end >= 0) {
+      const rest = text.slice(end + rulesSep.length);
+      if (rest.length > 0) text = rest;
+    }
+  }
   const userMarker = "User message to answer now:\n";
   const pendingMarker = "Pending message from the user to answer now:\n";
   if (text.includes(userMarker)) {
@@ -410,7 +422,30 @@ function ProseText({ text, agentId, entries, citing, hasMore }: { text: string; 
     : <span key={i}>{part.text}</span>)}</>;
 }
 
-function renderInline(text: string, agentId?: string, entries?: Entry[], citing?: Entry, hasMore?: boolean): React.ReactNode[] {
+function ScratchDownloadButton({ path }: { path: string }) {
+  const active = useRef<AbortController | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => () => active.current?.abort(), []);
+
+  const download = async () => {
+    if (active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setBusy(true);
+    try {
+      await downloadScratchFile(path, controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted) showPinToast(error instanceof Error && !(error instanceof TypeError) ? error.message : "Download interrupted");
+    } finally {
+      active.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  };
+
+  return <button type="button" className="tl-scratch-download" aria-label={`Download ${path.slice(path.lastIndexOf("/") + 1)}`} disabled={busy} onClick={download}>Download</button>;
+}
+
+function renderInline(text: string, agentId?: string, entries?: Entry[], citing?: Entry, hasMore?: boolean, scratchRoot: string | null = null): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   // Process: bold, inline code, links, file:line, images, plain text
   const patterns = [
@@ -432,11 +467,10 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
     { re: BARE_NAME_RE, key: "barename" },
   ];
 
-  // Build a combined regex
-  const combined = new RegExp(
-    patterns.map((p) => `(${p.re.source})`).join("|"),
-    "g",
-  );
+  const alternatives = patterns.map((p) => `(${p.re.source})`);
+  const scratchPattern = bareScratchPattern(scratchRoot);
+  if (scratchPattern) alternatives.push(`(?<scratch>${scratchPattern.source})`);
+  const combined = new RegExp(alternatives.join("|"), "g");
 
   let last = 0;
   let keyIdx = 0;
@@ -493,23 +527,31 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
           <code key={keyIdx++} className="tl-icode">{m[7]}</code>
         ),
       );
+      const scratch = scratchDeliveryPath(m[7], scratchRoot);
+      if (scratch) nodes.push(<ScratchDownloadButton key={keyIdx++} path={scratch} />);
     } else if (m[8] !== undefined) {
+      const scratch = scratchDeliveryPath(m[10], scratchRoot);
       // link; a file:// or drive-path href can't open from an http origin, so route it to the Files dock
-      if (isLocalHref(m[10])) {
+      if (scratch && !isLocalHref(m[10])) {
+        nodes.push(<span key={keyIdx++}>{m[9]}</span>, <ScratchDownloadButton key={keyIdx++} path={scratch} />);
+      } else if (isLocalHref(m[10])) {
         const hcwd = agentId ? getAgentCwd(agentId) : undefined;
         const hlit = parseHrefLiteral(m[10], hcwd);
         const lt = hlit ? { path: hlit.rel, line: null, isDir: false as const } : localLinkTarget(m[10], hcwd);
         const open = () => (lt.path !== null ? openFileTarget(lt) : showPinToast(`Can't open ${lt.name}: outside the workspace`));
-        nodes.push(
-          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" title={m[10]} {...actionAttrs(hlit, hcwd)}
-            onClick={open}>{m[9]}</button>,
-        );
-        last = m.index + m[0].length;
-        continue;
+        nodes.push(scratch && lt.path === null
+          ? <span key={keyIdx++}>{m[9]}</span>
+          : <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" title={m[10]} {...actionAttrs(hlit, hcwd)}
+              onClick={open}>{m[9]}</button>);
+        if (scratch) nodes.push(<ScratchDownloadButton key={keyIdx++} path={scratch} />);
+      } else {
+        nodes.push(<a key={keyIdx++} href={m[10]} target="_blank" rel="noopener noreferrer">{m[9]}</a>);
       }
-      nodes.push(
-        <a key={keyIdx++} href={m[10]} target="_blank" rel="noopener noreferrer">{m[9]}</a>,
-      );
+    } else if (m.groups?.scratch) {
+      const raw = m.groups.scratch;
+      const scratch = scratchDeliveryPath(raw.replace(/[.,;:!?]+$/, ""), scratchRoot);
+      nodes.push(<span key={keyIdx++}>{raw}</span>);
+      if (scratch) nodes.push(<ScratchDownloadButton key={keyIdx++} path={scratch} />);
     } else if (m[11] !== undefined || m[14] !== undefined) {
       // path:line / path#L12 (incl. :200-213); gated by parseFileToken like every other chat path
       const raw = (m[11] ?? m[14]) as string;
@@ -680,6 +722,12 @@ function ProposalChips({ teamId, message, ids, slots }: { teamId: string; messag
 
 export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, entries, citing, hasMore }: { text: string; agentId?: string; doc?: boolean; messageLegacyId?: string; entries?: Entry[]; citing?: Entry; hasMore?: boolean }) {
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+  const scratchRoot = useSyncExternalStore(subscribeScratchRoot, scratchRootSnapshot, scratchRootSnapshot);
+  const mayContainScratchPath = !doc && !DEMO && text.includes("/");
+  useEffect(() => {
+    if (mayContainScratchPath) void loadScratchRoot();
+  }, [mayContainScratchPath]);
+  const deliveryRoot = mayContainScratchPath ? scratchRoot : null;
   const launch = useContext(ConferenceLaunchContext);
   const mock = useContext(MockChatContext);
   const liveLooksDoneId = useLooksDoneId(agentId ?? null);
@@ -715,7 +763,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
     let ki = 0;
     for (const m of t.matchAll(new RegExp(MD_IMAGE.source, "g"))) {
       if (m.index! > last) {
-        parts.push(...renderInline(t.slice(last, m.index), agentId, entries, citing, hasMore).map((n, i) =>
+        parts.push(...renderInline(t.slice(last, m.index), agentId, entries, citing, hasMore, deliveryRoot).map((n, i) =>
           typeof n === "string" ? n : <span key={`${ki}-${i}`}>{n}</span>
         ));
       }
@@ -732,7 +780,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
       last = m.index! + m[0].length;
     }
     if (last < t.length) {
-      parts.push(...renderInline(t.slice(last), agentId, entries, citing, hasMore));
+      parts.push(...renderInline(t.slice(last), agentId, entries, citing, hasMore, deliveryRoot));
     }
     return parts;
   };
@@ -1568,7 +1616,7 @@ export function TimelineItem({
             <div className="boring-toolrow" data-testid="boring-toolrow" data-kind={kind} data-state={failed ? "failed" : running ? "running" : "ok"}>
               <span className="bt-chev" aria-hidden="true">{open ? "▾" : "▸"}</span>
               <span className="bt-glyph" aria-hidden="true">{KIND_GLYPH[kind]}</span>
-              <span className="tool-name">{it.name}</span>
+              <span className="tool-name" title={it.name}>{it.name}</span>
               <span className="bt-target" title={toolTarget(it, d)} onClick={(ev) => { if ((ev.target as Element).closest?.("button")) ev.stopPropagation(); }}>{d.type !== "shell" && typeof d.filePath === "string" && parseLiteral(d.filePath, agentId ? getAgentCwd(agentId) : undefined)
                 ? <SummaryWithLinks text={formatToolError(toolTarget(it, d)).slice(0, 160)} cwd={getAgentCwd(agentId)} rawPath={d.filePath} />
                 : formatToolError(toolTarget(it, d)).slice(0, 160)}</span>
@@ -3106,6 +3154,8 @@ type TimelineProps = {
   phoneChat?: boolean;
   /** Speaker label shown on assistant replies in compact/mock mode (defaults to "Overlord"). */
   assistantSpeaker?: string;
+  /** Canonical project id used to scope live suite-progress rows in compact Agent Traffic. */
+  trafficProjectId?: string;
   entries: Entry[];
   error: string | null;
   onParkText?: (text: string) => void;
@@ -3159,6 +3209,7 @@ export function Timeline({
   compactOverlordChat = false,
   phoneChat = false,
   assistantSpeaker,
+  trafficProjectId,
 }: TimelineProps) {
   const scopeKey = conversationKey || agentId;
   const cleanedAgentTitle = agentTitle?.trim() ? cleanTitle(agentTitle) : "";
@@ -3353,6 +3404,15 @@ export function Timeline({
   const readOnly = useLocalReadOnly();
   const canDecide = role === "owner" && !readOnly;
   const isReadOnlyViewer = (role === "owner" && readOnly) || role === "read-only";
+  const suiteFeed = useSuiteProgress({
+    enabled: compactOverlordChat && role === "owner" && !!trafficProjectId,
+    projectId: trafficProjectId,
+  });
+  const trafficSuiteItems = useMemo(
+    () => (compactOverlordChat && trafficProjectId ? selectProjectSuiteProgress(suiteFeed.items, trafficProjectId) : []),
+    [compactOverlordChat, trafficProjectId, suiteFeed.items],
+  );
+  const hasTraffic = agentTraffic.length > 0 || trafficSuiteItems.length > 0;
   const [retainedWaiversState, setRetainedWaiversState] = useState<{
     scope: string;
     map: ReadonlyMap<string, { item: DecisionItem; outcome: RetainedWaiverOutcome }>;
@@ -3785,13 +3845,18 @@ export function Timeline({
     ? { teamId: pin.squad.id, laneId: pin.lane.id } : undefined;
 
   const trafficButton = (
-    <button type="button" aria-expanded={agentTrafficOpen} onClick={() => {
-      pinned.current = false;
-      setIsPinned(false);
-      setAgentTrafficOpen(open => !open);
-      // The button sits away from the rows it opens, so bring them into view.
-      if (mockOn && !agentTrafficOpen) requestAnimationFrame(() => trafficList.current?.scrollIntoView({ block: "start" }));
-    }}>
+    <button
+      type="button"
+      aria-expanded={agentTrafficOpen}
+      title={trafficSuiteItems.length > 0 ? "Includes suite progress" : undefined}
+      onClick={() => {
+        pinned.current = false;
+        setIsPinned(false);
+        setAgentTrafficOpen(open => !open);
+        // The button sits away from the rows it opens, so bring them into view.
+        if (mockOn && !agentTrafficOpen) requestAnimationFrame(() => trafficList.current?.scrollIntoView({ block: "start" }));
+      }}
+    >
       {mockOn ? `Agent traffic ${agentTraffic.length}` : `Agent traffic (${agentTraffic.length})`}
     </button>
   );
@@ -4104,13 +4169,21 @@ export function Timeline({
           ...(receiptSlots.before[i] ?? []).map((r) => <ReceiptLine key={r.id} receipt={r} />),
           ...(agentTrafficRows.has(i) ? [] : [renderShownRow(e, i)]),
         ])}
-        {agentTraffic.length > 0 && (!mock?.trafficSlot || agentTrafficOpen) && (
+        {hasTraffic && (!mock?.trafficSlot || agentTrafficOpen) && (
           <div className="shell-v2-chat-traffic" ref={trafficList}>
             {!mock?.trafficSlot && trafficButton}
+            {agentTrafficOpen && trafficSuiteItems.length > 0 && (
+              <SuiteProgressList
+                items={trafficSuiteItems}
+                lastKnown={!suiteFeed.live}
+                compact
+                label="Suite progress"
+              />
+            )}
             {agentTrafficOpen && agentTraffic.map(i => renderShownRow(shown[i], i))}
           </div>
         )}
-        {agentTraffic.length > 0 && mock?.trafficSlot && createPortal(trafficButton, mock.trafficSlot)}
+        {hasTraffic && mock?.trafficSlot && createPortal(trafficButton, mock.trafficSlot)}
       </ProposalTimelineContext.Provider>
       {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
       {receiptSlots.tail.map((r) => <ReceiptLine key={r.id} receipt={r} />)}

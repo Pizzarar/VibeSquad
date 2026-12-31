@@ -14,7 +14,7 @@ import { getProfilesPath, loadProfiles, profileMcpExtras } from "../profiles.mjs
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { lookupRole } from "../role-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
-import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn } from "../../runner/runner.mjs";
+import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn, validateCompactGuard } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { inputSender } from "../input-provenance.mjs";
@@ -41,6 +41,8 @@ import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline, seatLabelsKnown } from "../../runner/seat-transcript.mjs";
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 import { makeServerPortResolver, retryOnConnRefused } from "../local-token.mjs";
+import { COMPACTED_AT } from "../compact-crossing.mjs";
+import { RULES_HASH_LABEL, hashRulesBlock, prependRulesRefreshNote, shouldRefreshRules, shouldRefreshRulesForRole, stripRulesRefreshNote } from "../rules-refresh.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 // Log event types that change the roster row (everything else is timeline-only).
@@ -313,6 +315,8 @@ export function toAgent(rec) {
     thinkingOptions: (providerConfig?.nativePermissionConfig ? CLAUDE_EFFORTS : (rec.offered?.efforts ?? []))
       .filter((id) => typeof id === "string" && id.trim())
       .map((id) => ({ id, label: id })),
+    ...(typeof rec.sessionId === "string" && rec.sessionId ? { sessionId: rec.sessionId } : {}),
+    ...(typeof rec.compactSupported === "boolean" ? { compactSupported: rec.compactSupported } : {}),
     ...(meta.featureValues ? { featureValues: meta.featureValues } : {}),
     ...(rec.queued ? { queued: { ahead: rec.queued.ahead } } : {}),
     requiresAttention: (rec.pendingPermissions ?? []).length > 0,
@@ -343,7 +347,7 @@ function recCacheKey(r) {
   if (p?.length) {
     for (let i = 0; i < p.length; i++) perms += `${i ? "," : ""}${p[i].id}:${p[i].toolName ?? ""}`;
   }
-  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.model ?? ""}:${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted === true ? 1 : 0}` : ""}`;
+  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.sessionId ?? ""}|${typeof r.compactSupported === "boolean" ? (r.compactSupported ? 1 : 0) : ""}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.model ?? ""}:${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted === true ? 1 : 0}` : ""}`;
 }
 
 /**
@@ -423,6 +427,7 @@ export function newFoldState() {
     exited: false,
     archivedAt: null,
     hasLast: false,
+    lastSeq: undefined,
     lastTs: undefined,
     lastLiveTs: undefined, // last event that proves a child ran: meta/archive appends happen on lost agents too
     lastPromptTs: undefined, // last input/created event (the "most recent prompt/created" clock for staleness)
@@ -432,6 +437,7 @@ export function newFoldState() {
     perms: new Map(),
     meta: {},
     offered: null,
+    compactSupported: undefined,
     sessionId: null,
     tools: new Map(), // R4-1: open tool calls, same reducer as the runner's own fold
     turns: 0,
@@ -448,6 +454,7 @@ export function feedFoldLine(st, line) {
   if (typeof e?.type !== "string") { st.invalidLine = true; return; }
   foldWake(st, e);
   st.hasLast = true;
+  st.lastSeq = e.seq;
   st.lastTs = e?.ts;
   applyToolEvent(st.tools, e);
   if (e.type !== "meta" && e.type !== "archive") st.lastLiveTs = e.ts;
@@ -461,7 +468,13 @@ export function feedFoldLine(st, line) {
     Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
   }
   else if (e.type === "session") {
-    if (e.sessionId) st.sessionId = e.sessionId;
+    if (e.sessionId) {
+      st.sessionId = e.sessionId;
+      // Replacement/new session resets session-scoped compactSupported unless explicitly set on this event.
+      st.compactSupported = typeof e.compactSupported === "boolean" ? e.compactSupported : undefined;
+    } else if (typeof e.compactSupported === "boolean") {
+      if (!e.compactSessionId || e.compactSessionId === st.sessionId) st.compactSupported = e.compactSupported;
+    }
     if (Array.isArray(e.modes)) st.offered = { modes: e.modes, models: Array.isArray(e.models) ? e.models : [] };
     if (Array.isArray(e.efforts)) st.offered = { ...(st.offered ?? { modes: [], models: [] }), efforts: e.efforts };
   }
@@ -500,8 +513,9 @@ export function finishFold(id, st, home, env, liveness) {
     !st.sessionId.startsWith("-");
   const { created, meta } = st;
   return toAgent({
-    ...st.wake, readOnlySpawn: created.readOnlySpawn, id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}),
+    ...st.wake, readOnlySpawn: created.readOnlySpawn, id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === "string" && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === "boolean" ? { compactSupported: st.compactSupported } : {}),
     status: st.exited ? "exited" : status, createdAt: created.ts, updatedAt: st.hasLast ? st.lastTs : undefined, archivedAt: st.archivedAt,
+    lastSeq: st.lastSeq,
     lastPromptAt: st.lastPromptTs ?? null, lastProgressAt: st.lastProgressTs ?? null,
     usage: st.usage, turns: st.turns ?? 0, pendingPermissions: [...st.perms.values()], resumable, openTool: oldestOpenTool(st.tools), bgHeld: st.bgHeld === true && status === "idle" && !st.exited,
     ...(status === "queued" && !st.exited && st.queued ? { queued: st.queued } : {}),
@@ -708,6 +722,21 @@ function findCleanTurnBoundary(events) {
   return null;
 }
 
+// Status and exit clear pending completion in toTimeline. Other intervening events may also clear it, so a
+// turn_done followed by an ordinary idle here is only a reason to look farther back, never evidence by itself.
+function hasPossibleCompletion(events, firstSeq) {
+  let pendingDone = false;
+  for (const e of events) {
+    if (e.seq < firstSeq) continue;
+    if (e.type === "turn_done") pendingDone = true;
+    if (e.type === "status" || e.type === "exit") {
+      if (pendingDone && e.type === "status" && e.status === "idle" && e.resume !== true) return true;
+      pendingDone = false;
+    }
+  }
+  return false;
+}
+
 const WAKE_TOOL_ID_RE = /^[\w-]{1,128}$/;
 
 /**
@@ -784,6 +813,12 @@ export function toTimeline(events, opts = {}) {
     : -Infinity;
   const newTurn = (owner = undefined, untrusted = false) => ({ index: nextTurnIdx++, owner, mixed: false, untrusted });
   let currentTurn = newTurn(undefined, wakeTrustedFromSeq > -Infinity);
+  // idea-4392 E2b: mirror reduceTurn on the exact same event stream to bind a completed turn's
+  // last assistant_message to its closing idle seq. Windowed reads fail closed until a clean reducer reset.
+  const turnState = { status: "initializing", errored: false };
+  let completionTrusted = !(opts?.windowStart > 0);
+  let turnLastAssistantIdx = -1;
+  let pendingCompletionIdx = -1;
   let turnOwner;
   let isQueued = false;
   let errSinceInput = false;
@@ -795,6 +830,9 @@ export function toTimeline(events, opts = {}) {
   };
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
+    const wasInTurn = turnState.status === "running" || !!turnState.awaiting;
+    const lifecycle = reduceTurn(turnState, e);
+    const nowInTurn = turnState.status === "running" || !!turnState.awaiting;
     // idea-2837: once the owner has spoken in a turn the whole turn is theirs. A later agent relay / steer must not take it over,
     // or the reply to the owner folds into the backstage group. Fail open: only a turn with no owner input stays agent-owned.
     // An input tagged ownTurn waits for a turn of its own: it is owned at delivery (inputs-consumed), not at log time.
@@ -881,9 +919,16 @@ export function toTimeline(events, opts = {}) {
       currentTurn = newTurn(undefined, e.seq < wakeTrustedFromSeq);
     }
     switch (e.type) {
-      case "input":
+      case "input": {
+        pendingCompletionIdx = -1;
+        if (!wasInTurn || e.ownTurn !== true) turnLastAssistantIdx = -1;
+        const itemText = typeof e.displayText === "string"
+          ? e.displayText
+          : typeof e.ownerInput?.text === "string"
+            ? e.ownerInput.text
+            : stripRulesRefreshNote(e.text);
         entries.push({ ...base, item: {
-          type: "user_message", text: e.text, ...(e.images ? { images: e.images } : {}),
+          type: "user_message", text: itemText, ...(e.images ? { images: e.images } : {}),
           ...(e.owner !== undefined ? { owner: e.owner } : {}),
           ...(e.senderId !== undefined ? { senderId: e.senderId } : {}),
           ...(e.serverPing === true ? { serverPing: true } : {}),
@@ -892,22 +937,39 @@ export function toTimeline(events, opts = {}) {
           ...(typeof e.clientMsgId === "string" && e.clientMsgId ? { clientMsgId: e.clientMsgId } : {}),
         } });
         break;
+      }
+      case "inputs-consumed":
+        if (e.how !== "dropped") {
+          pendingCompletionIdx = -1;
+          turnLastAssistantIdx = -1;
+        }
+        break;
       case "output": {
         // The log is walked in order and input / tool / error / turn_done are the separators, so no seq arithmetic:
         // stderr / raw / meta lines mid-reply must not split it. Text after a thought rejoins the message before it.
+        pendingCompletionIdx = -1;
         const next = { ...base, item: { type: "assistant_message", text: e.text, ...(typeof e.messageId === "string" && e.messageId ? { messageId: e.messageId } : {}) } };
-        const i = joinTarget(entries, next);
-        if (i >= 0) entries[i] = joinInto(entries[i], next, { trailing: entries.slice(i + 1) });
-        else entries.push(next);
+        const joinedIdx = joinTarget(entries, next);
+        let assistantIdx;
+        if (joinedIdx >= 0) {
+          entries[joinedIdx] = joinInto(entries[joinedIdx], next, { trailing: entries.slice(joinedIdx + 1) });
+          assistantIdx = joinedIdx;
+        } else {
+          assistantIdx = entries.length;
+          entries.push(next);
+        }
+        turnLastAssistantIdx = completionTrusted && nowInTurn ? assistantIdx : -1;
         break;
       }
       case "thought":
+        pendingCompletionIdx = -1;
         if (canExtendThought(entries)) {
           last.item.text += e.text;
           last.seqEnd = e.seq;
         } else entries.push({ ...base, item: { type: "reasoning", text: e.text } });
         break;
       case "tool":
+        pendingCompletionIdx = -1;
         if (e.phase === "call") {
           if (typeof e.id === "string" && e.id) {
             let list = toolTurns.get(e.id);
@@ -949,13 +1011,58 @@ export function toTimeline(events, opts = {}) {
         }
         break;
       case "turn_done":
+        if (completionTrusted && wasInTurn && !turnState.errored && !turnState.cancelled && turnLastAssistantIdx >= 0) {
+          pendingCompletionIdx = turnLastAssistantIdx;
+        } else {
+          pendingCompletionIdx = -1;
+        }
+        turnLastAssistantIdx = -1;
+        break;
+      case "status":
+        if (e.status === "idle") {
+          if (
+            e.resume !== true
+            && completionTrusted
+            && lifecycle?.kind === "turn_ended"
+            && lifecycle.outcome?.kind === "completed"
+            && pendingCompletionIdx >= 0
+            && Number.isSafeInteger(e.seq)
+            && e.seq >= 0
+          ) {
+            const target = entries[pendingCompletionIdx];
+            if (target?.item?.type === "assistant_message") target.completedIdleSeq = e.seq;
+          }
+          pendingCompletionIdx = -1;
+          turnLastAssistantIdx = -1;
+          completionTrusted = true;
+        } else {
+          pendingCompletionIdx = -1;
+          turnLastAssistantIdx = -1;
+        }
+        break;
+      case "cancel":
+        pendingCompletionIdx = -1;
+        turnLastAssistantIdx = -1;
+        break;
+      case "wake":
+        pendingCompletionIdx = -1;
         break;
       case "error":
+        pendingCompletionIdx = -1;
+        turnLastAssistantIdx = -1;
         entries.push({ ...base, item: { type: "error", message: e.message } });
         break;
       case "exit":
+        pendingCompletionIdx = -1;
+        turnLastAssistantIdx = -1;
+        completionTrusted = true;
         // idea-442: a non-zero exit's reason (acp.mjs puts the last prompt error on it) must be visible to vs status / digests.
         if (e.error) entries.push({ ...base, item: { type: "error", message: e.error } });
+        break;
+      case "archive":
+      case "unarchive":
+        pendingCompletionIdx = -1;
+        turnLastAssistantIdx = -1;
         break;
       default:
         break;
@@ -974,6 +1081,32 @@ export function toTimeline(events, opts = {}) {
     }
   }
   return entries;
+}
+
+const CANONICAL_TURN_ID_RE = /^(?:0|[1-9]\d{0,19})$/;
+
+/**
+ * idea-4392 E2b: resolve the latest completed turn's last assistant_message when its projected
+ * `completedIdleSeq` matches the reducer's `turn_ended` turnId, with no newer user prompt or active turn.
+ */
+export function findCompletedTurnAssistant(timeline, turnId) {
+  const raw = typeof turnId === "number" ? (Number.isSafeInteger(turnId) && turnId >= 0 ? String(turnId) : "") : typeof turnId === "string" ? turnId : "";
+  if (!CANONICAL_TURN_ID_RE.test(raw)) return null;
+  const targetSeq = Number(raw);
+  if (!Number.isSafeInteger(targetSeq) || targetSeq < 0 || String(targetSeq) !== raw) return null;
+  const entries = Array.isArray(timeline) ? timeline : timeline?.entries;
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  if (entries[entries.length - 1]?.turnEnd !== true) return null;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (i < entries.length - 1 && (entry?.turnEnd || entry?.ownerBoundary)) break;
+    const type = entry?.item?.type;
+    if (type === "user_message" || type === "error") return null;
+    if (type === "assistant_message") {
+      return entry.completedIdleSeq === targetSeq ? entry : null;
+    }
+  }
+  return null;
 }
 
 let profilesCache = { key: "", profiles: undefined };
@@ -1745,8 +1878,13 @@ export class RunnerBackend {
    * watcher), unless the caller injected its own `buildPrefix` (tests) or passed `hooks: false`. startRunnerLifecycle() attaches
    * the server's watcher-enabled host with attachHooks().
    */
-  constructor({ client = new RunnerClient(), buildPrefix = injectedPrefix, whosHere = refreshWhosHere, rootDir = REPO_ROOT, hooks, spawnViaServer = spawnViaVsServer } = {}) {
+  constructor({ client = new RunnerClient(), buildPrefix = injectedPrefix, whosHere = refreshWhosHere, rootDir = REPO_ROOT, hooks, spawnViaServer = spawnViaVsServer, rulesRenderer } = {}) {
     Object.defineProperty(this, "spawnViaServer", { value: spawnViaServer });
+    Object.defineProperty(this, "rulesRenderer", { value: rulesRenderer });
+    Object.defineProperty(this, "_rulesRefreshLocks", { value: new Map() }); // id -> Promise chain
+    Object.defineProperty(this, "_rulesHashFallback", { value: new Map() }); // id -> { prevHash, sentHash, compactSeq } when label write failed
+    Object.defineProperty(this, "_rulesCompactSeenSeq", { value: new Map() }); // id -> highest compacted event seq observed
+    Object.defineProperty(this, "_rulesCompactInvalidatedSeq", { value: new Map() }); // id -> highest compacted event seq cleared/refreshed
     const hooksOff = hooks === false || (hooks === undefined && buildPrefix !== injectedPrefix);
     Object.defineProperty(this, "hooksState", { value: { host: hooks && hooks !== true ? hooks : null, pending: null, off: hooksOff } });
     Object.defineProperty(this, "rc", { value: client });
@@ -1968,6 +2106,16 @@ export class RunnerBackend {
       let systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
       if (useDefaultBackup && config.cwd && typeof promptModule?.applyProjectRulesBlock === "function") {
         systemPrompt = promptModule.applyProjectRulesBlock(systemPrompt || "", config.cwd, config.provider || "", backupAgentsRule) || undefined;
+      }
+      if (!host && useDefaultBackup && typeof promptModule?.renderSharedRulesForAgent === "function" && shouldRefreshRulesForRole({
+        role: meta.role,
+        profile: meta.profile,
+        labels: meta.labels,
+      })) {
+        try {
+          const rulesHash = hashRulesBlock(promptModule.renderSharedRulesForAgent({ cwd: config.cwd, role: meta.role, profile: meta.profile, labels: meta.labels }) ?? prefix);
+          meta.labels = { ...(meta.labels ?? {}), [RULES_HASH_LABEL]: rulesHash };
+        } catch { /* best effort */ }
       }
       let id;
       let created;
@@ -2204,6 +2352,14 @@ export class RunnerBackend {
     return agents;
   }
 
+  listUndeliveredOwnerInputs(team, lane) {
+    return this.rc.request("GET", `/undelivered-owner-inputs?${new URLSearchParams({ team, lane })}`);
+  }
+
+  dismissOwnerInput(input) {
+    return this.rc.request("POST", "/undelivered-owner-inputs", input);
+  }
+
   /**
    * opts: { senderId (calling agent, for the retired-lead redirect), images: [{ data (base64), mimeType }], activeTurnBehavior:
    * 'steer' (default) | 'interrupt', owner (a human UI/`vs send` turn that jumps the queue), caller ({ id, token }: forwarded to
@@ -2213,6 +2369,14 @@ export class RunnerBackend {
    * { ok, queued, ahead? } (queued: the turn waits for a family slot), or { redirectedTo } for a retired-lead redirect.
    */
   async sendAgentPrompt(id, text, opts = {}) {
+    // M1: validate explicitly supplied compactGuard BEFORE redirect hook, steerOnly, or send.
+    let validatedGuard = null;
+    if (Object.hasOwn(opts, "compactGuard") && opts.compactGuard !== undefined) {
+      if (opts.steerOnly === true) throw Object.assign(new Error("compactGuard cannot be combined with steerOnly"), { status: 400 });
+      const checked = validateCompactGuard(opts.compactGuard);
+      if (!checked.ok) throw Object.assign(new Error(checked.error), { status: 400 });
+      validatedGuard = checked.guard;
+    }
     // Scoped live steers still go through runner agentMay. An admin send
     // can implicitly resume a parked session even without serverPing.
     const scopedCaller = "caller" in opts ? opts.caller : this.selfAgentCaller?.();
@@ -2273,11 +2437,17 @@ export class RunnerBackend {
     if (isClientMsgId(opts.clientMsgId)) body.clientMsgId = opts.clientMsgId;
     if (opts.images?.length) body.images = opts.images;
     if (opts.activeTurnBehavior) body.activeTurnBehavior = opts.activeTurnBehavior;
-    if (opts.owner) body.owner = true;
+    if (opts.owner) {
+      body.owner = true;
+      if (typeof opts.ownerText === "string") body.ownerText = opts.ownerText;
+      if (opts.queueAfterTurn) body.queueAfterTurn = true;
+      if (opts.resendOwnerInput) body.resendOwnerInput = opts.resendOwnerInput;
+    }
     else if (opts.owner === false) body.owner = false;
     if (opts.senderId) body.senderId = opts.senderId;
     if (opts.redirectGuard) body.redirectGuard = opts.redirectGuard;
     if (opts.serverPing === true) body.serverPing = true;
+    if (validatedGuard) body.compactGuard = validatedGuard;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
       body.steerOnly = true;
@@ -2402,26 +2572,181 @@ export class RunnerBackend {
     };
     // The runner's answer ({ ok, queued, ahead? }) goes back: the compact step (K2a) must know whether its /compact is waiting in the queue.
     const REDIRECT_REVIVE_CODES = new Set(["LEAD_ALREADY_LIVE", "LEAD_REVIVE_LOSER", "BUDDY_ALREADY_LIVE", "BUDDY_REVIVE_LOSER", "WORKER_SUPERSEDED"]);
-    try {
-      return await post();
-    } catch (err) {
-      if (!/not running/.test(String(err?.message ?? err))) throw err;
-      let revived;
+    const postOrRevive = async (postFn) => {
       try {
-        const target = (await this.fetchAgent(id)).agent;
-        await authorizeRevive(target);
-        revived = await revive(target);
-      } catch (revErr) {
-        const redirectedTo = revErr?.successorId ?? revErr?.winnerId;
-        if (REDIRECT_REVIVE_CODES.has(revErr?.code) && redirectedTo && !opts.senderId && !opts.caller && !opts.skipRedirect) {
-          const delivered = await this.sendAgentPrompt(redirectedTo, text, { ...opts, skipRedirect: true });
-          return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo };
+        return await postFn();
+      } catch (err) {
+        if (opts.resendOwnerInput || !/not running/.test(String(err?.message ?? err))) throw err;
+        let revived;
+        try {
+          const target = (await this.fetchAgent(id)).agent;
+          await authorizeRevive(target);
+          revived = await revive(target);
+        } catch (revErr) {
+          const redirectedTo = revErr?.successorId ?? revErr?.winnerId;
+          if (REDIRECT_REVIVE_CODES.has(revErr?.code) && redirectedTo && !opts.senderId && !opts.caller && !opts.skipRedirect) {
+            const delivered = await this.sendAgentPrompt(redirectedTo, text, { ...opts, skipRedirect: true });
+            return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo };
+          }
+          throw revErr;
         }
-        throw revErr;
+        if (!revived) throw err;
+        return await postFn();
       }
-      if (!revived) throw err;
-      return await post();
+    };
+    const sendWithRulesRefresh = async () => {
+      const refresh = await this._prepareRulesRefresh(id, text, opts);
+      const originalDisplayText = typeof body.ownerText === "string" ? body.ownerText : text;
+      const bodyToSend = refresh.inject
+        ? {
+            ...body,
+            text: refresh.text,
+            ...(opts.owner && typeof body.ownerText !== "string" ? { ownerText: text } : {}),
+            displayText: originalDisplayText,
+          }
+        : body;
+      const result = await postOrRevive(() => retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, bodyToSend, as)));
+      // L1: only stamp vs.rules-hash when the runner accepted delivery to this agent (never on undelivered/dropped/redirected sends).
+      const delivered = result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && !result?.redirectedTo;
+      if (refresh.inject && delivered) {
+        if (refresh.compactSeq !== undefined) {
+          const prevInvalidated = this._rulesCompactInvalidatedSeq.get(id);
+          if (prevInvalidated === undefined || refresh.compactSeq > prevInvalidated) {
+            this._rulesCompactInvalidatedSeq.set(id, refresh.compactSeq);
+          }
+        }
+        try {
+          await this.updateAgent(id, { labels: { [RULES_HASH_LABEL]: refresh.hash } }, { caller: null });
+          this._rulesHashFallback.delete(id);
+        } catch (err) {
+          this._rulesHashFallback.set(id, { prevHash: refresh.prevHash, sentHash: refresh.hash, compactSeq: refresh.compactSeq });
+          console.warn(`[vibesquad] rules-hash update failed for ${id}: ${err?.message ?? err}`);
+        }
+      }
+      return result;
+    };
+    if (opts.steerOnly || opts.resendOwnerInput || !shouldRefreshRules({ labels: { role: "lead" } }, text, opts)) {
+      return await postOrRevive(post);
     }
+    return await this._withRulesRefreshLock(id, sendWithRulesRefresh);
+  }
+
+  _rulesRefreshEnabled() {
+    return typeof this.rulesRenderer === "function" || !this.hooksState.off;
+  }
+
+  async _withRulesRefreshLock(id, fn) {
+    const prevLock = this._rulesRefreshLocks.get(id) ?? Promise.resolve();
+    let releaseLock;
+    const gate = new Promise((r) => { releaseLock = r; });
+    const chain = prevLock.then(() => gate);
+    this._rulesRefreshLocks.set(id, chain);
+    await prevLock;
+    try {
+      return await fn();
+    } finally {
+      releaseLock();
+      if (this._rulesRefreshLocks.get(id) === chain) this._rulesRefreshLocks.delete(id);
+    }
+  }
+
+  _noteCompactSeen(id, e) {
+    if (!id || e?.type !== "compacted" || !Number.isInteger(e.seq)) return;
+    const prevSeen = this._rulesCompactSeenSeq.get(id);
+    if (prevSeen === undefined || e.seq > prevSeen) this._rulesCompactSeenSeq.set(id, e.seq);
+  }
+
+  _withCompactionRulesInvalidation(id, labels) {
+    if (!this._rulesRefreshEnabled() || !labels || typeof labels !== "object") return labels;
+    if (!Object.prototype.hasOwnProperty.call(labels, COMPACTED_AT)) return labels;
+    const nextCompactedAt = String(labels[COMPACTED_AT] ?? "").trim();
+    if (!nextCompactedAt || Object.prototype.hasOwnProperty.call(labels, RULES_HASH_LABEL)) return labels;
+    const seenSeq = this._rulesCompactSeenSeq.get(id);
+    const invalidatedSeq = this._rulesCompactInvalidatedSeq.get(id);
+    if (seenSeq !== undefined && invalidatedSeq !== undefined && seenSeq <= invalidatedSeq) return labels;
+    return { ...labels, [RULES_HASH_LABEL]: "" };
+  }
+
+  async _invalidateRulesForCompaction(id, seq) {
+    if (!this._rulesRefreshEnabled()) return;
+    const known = this.live?.known?.get?.(id);
+    if (known && !shouldRefreshRulesForRole({ role: known.labels?.role ?? known.role, profile: known.labels?.profile ?? known.profile, labels: known.labels ?? {} })) {
+      return;
+    }
+    await this._withRulesRefreshLock(id, async () => {
+      const invalidated = this._rulesCompactInvalidatedSeq.get(id);
+      if (Number.isInteger(seq) && invalidated !== undefined && seq <= invalidated) return;
+      try {
+        await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/meta`, { labels: { [RULES_HASH_LABEL]: "" } });
+        this._rulesHashFallback.delete(id);
+        if (Number.isInteger(seq)) this._rulesCompactInvalidatedSeq.set(id, seq);
+      } catch (err) {
+        console.warn(`[vibesquad] rules-hash compaction clear failed for ${id}: ${err?.message ?? err}`);
+      }
+    });
+  }
+
+  /**
+   * idea-3938: check whether `id`'s stamped `vs.rules-hash` differs from the current rendered shared-rules block
+   * or a compaction happened since the last refresh.
+   * Fail open if the agent or renderer is unavailable; never injects into Review/Pre-check/slash/steer-only sends.
+   */
+  async _prepareRulesRefresh(id, text, opts = {}) {
+    if (opts.steerOnly || opts.resendOwnerInput) return { inject: false, text };
+    if (!this._rulesRefreshEnabled()) return { inject: false, text };
+    let agent;
+    try {
+      agent = (await this.fetchAgent(id))?.agent;
+    } catch {
+      return { inject: false, text };
+    }
+    if (!shouldRefreshRules(agent, text, opts)) return { inject: false, text };
+    let currentBlock = "";
+    try {
+      if (typeof this.rulesRenderer === "function") {
+        currentBlock = String(await this.rulesRenderer(agent) ?? "");
+      } else {
+        promptModule ??= await import("../hooks/agent-duties.ts");
+        if (typeof promptModule?.renderSharedRulesForAgent !== "function") return { inject: false, text };
+        currentBlock = String(promptModule.renderSharedRulesForAgent(agent) ?? "");
+      }
+    } catch {
+      return { inject: false, text };
+    }
+    if (!currentBlock.trim()) return { inject: false, text };
+    const currentHash = hashRulesBlock(currentBlock);
+    const labels = agent.labels && typeof agent.labels === "object" ? agent.labels : {};
+    const hasRulesHash = Object.prototype.hasOwnProperty.call(labels, RULES_HASH_LABEL);
+    const stampedHash = String(labels[RULES_HASH_LABEL] ?? "").trim();
+    const compactSeq = this._rulesCompactSeenSeq.get(id);
+    const invalidatedSeq = this._rulesCompactInvalidatedSeq.get(id);
+    const compactPending = compactSeq !== undefined && (invalidatedSeq === undefined || compactSeq > invalidatedSeq);
+    // Unstamped agents with VS role labels (e.g. live leads/buddies/workers spawned before vs.rules-hash existed)
+    // count as stale so they refresh once and get stamped on delivery. Unhooked/test agents without VS role labels
+    // keep skipping unless a compaction happened.
+    const hasRefreshableRoleLabel = shouldRefreshRulesForRole({
+      role: labels.role,
+      profile: labels.profile ?? agent.profile,
+      labels,
+    });
+    if (!hasRulesHash && !compactPending && !hasRefreshableRoleLabel) {
+      return { inject: false, text };
+    }
+    if (!compactPending && stampedHash === currentHash) {
+      this._rulesHashFallback.delete(id);
+      return { inject: false, text };
+    }
+    const fb = this._rulesHashFallback.get(id);
+    if (fb && fb.prevHash === stampedHash && fb.sentHash === currentHash && fb.compactSeq === compactSeq) {
+      return { inject: false, text };
+    }
+    return {
+      inject: true,
+      hash: currentHash,
+      prevHash: stampedHash,
+      compactSeq,
+      text: prependRulesRefreshNote(text, currentBlock),
+    };
   }
 
   /**
@@ -2516,6 +2841,13 @@ export class RunnerBackend {
       if (r.events.some((e) => e.type === "inputs-consumed" && e.seq > boundary.seq && (!Number.isSafeInteger(e.upTo) || e.upTo < from || hasUnsafeEarlyOwn || e.upTo >= earlyOwnSeq))) continue;
       const cand = entries.slice(b).filter((e) => e.seqStart >= boundary.seq && (before == null || e.seqStart < before));
       if (cand.length <= limit) continue; // may still have older rows (hasOlder / startCursor need one more)
+      if (boundary.type === "turn_done") {
+        const firstCandSeq = cand[0].seqStart;
+        const hasReducerResetBeforeCand = r.events.some(
+          (e) => e.seq >= boundary.seq && e.seq <= firstCandSeq && (e.type === "exit" || (e.type === "status" && e.status === "idle")),
+        );
+        if (!hasReducerResetBeforeCand && hasPossibleCompletion(r.events, firstCandSeq)) continue;
+      }
       // A tool result whose call sits before the window still counts toward lastSeq.
       const calls = new Set(r.events.filter((e) => e.type === "tool" && e.phase === "call").map((e) => e.id));
       let lastSeq = -1;
@@ -2625,9 +2957,13 @@ export class RunnerBackend {
    * write. Resolves { applied }. A runner without the route answers 404 and nothing is written.
    */
   async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
+    const nextLabels = typeof this._withCompactionRulesInvalidation === "function"
+      ? this._withCompactionRulesInvalidation(id, labels)
+      : labels;
     const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, {
-      labels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}),
+      labels: nextLabels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}),
     });
+    if (nextLabels !== labels && r?.applied === true) this._rulesHashFallback?.delete?.(id);
     return { applied: r?.applied === true };
   }
 
@@ -2646,12 +2982,21 @@ export class RunnerBackend {
       const hit = protectedMetaIn(patch);
       if (hit) throw new RunnerHttpError(403, `an agent may not set ${hit.join(", ")} (admin only)`);
     }
+    let invalidatedRules = false;
+    if (!opts.caller?.id && patch.labels && typeof this._withCompactionRulesInvalidation === "function") {
+      const nextLabels = this._withCompactionRulesInvalidation(id, patch.labels);
+      if (nextLabels !== patch.labels) {
+        patch.labels = nextLabels;
+        invalidatedRules = true;
+      }
+    }
     // role / lane changes (a Lead or Buddy retiring to former-*) change who is listed
     const mayMove = patch.role !== undefined || patch.lane !== undefined || patch.labels?.role !== undefined;
     // Callers often re-send the full label set with role/lane unchanged (a lead handoff re-points every open worker this
     // way): only a write that changes what Who's here reads pays for the full-roster re-read (unit-loop-stall: repoint 41s).
     const before = mayMove ? whosHereKey((await this.fetchAgent(id).catch(() => null))?.agent) : null;
     await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/meta`, patch, asCaller(opts));
+    if (invalidatedRules) this._rulesHashFallback?.delete?.(id);
     if (mayMove) {
       const after = (await this.fetchAgent(id).catch(() => null))?.agent;
       if (before === null || before !== whosHereKey(after)) await this.refreshLaneWhosHere(after?.labels?.lane);
@@ -2765,6 +3110,9 @@ export class RunnerBackend {
   emitTimeline({ id, event: e }) {
     if (!id || !e || this.live.emitted.has(e)) return;
     this.live.emitted.add(e);
+    if (e.type === "compacted" && (!this.live.hwm || !Number.isInteger(e.seq) || e.seq > (this.live.hwm.get(id) ?? -1))) {
+      this._noteCompactSeen(id, e);
+    }
     const extra =
       e.type === "compacted"
         ? {
@@ -2772,11 +3120,18 @@ export class RunnerBackend {
             ...(Number.isFinite(e.after) ? { after: e.after } : {}),
             ...(typeof e.trigger === "string" && e.trigger ? { trigger: e.trigger } : {}),
             ...(Number.isFinite(e.durationMs) ? { durationMs: e.durationMs } : {}),
+            ...(typeof e.sessionId === "string" && e.sessionId ? { sessionId: e.sessionId } : {}),
+            ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
           }
         : e.type === "compacting"
           ? {
               active: Boolean(e.active),
               ...(typeof e.result === "string" && e.result ? { result: e.result } : {}),
+              ...(typeof e.trigger === "string" && e.trigger ? { trigger: e.trigger } : {}),
+              ...(e.preDelivery === true ? { preDelivery: true } : {}),
+              ...(typeof e.reason === "string" && e.reason ? { reason: e.reason } : {}),
+              ...(typeof e.sessionId === "string" && e.sessionId ? { sessionId: e.sessionId } : {}),
+              ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
               ...(typeof e.error === "string" && e.error ? { error: e.error } : {}),
             }
           : {};
@@ -3142,7 +3497,11 @@ export class RunnerBackend {
     }
     this.emitTimeline({ id, event: e });
     if (ROSTER_MSG_CHANGING_EVENTS.has(e.type)) this.lastMessageCache.delete(id);
-    if (e.type === "compacted") logRunnerMetric(`compacted agent=${id} before=${e.before ?? "?"} after=${e.after ?? "?"}${e.trigger ? ` trigger=${e.trigger}` : ""}`); // once per event: the hwm gate above drops replays
+    if (e.type === "compacted") {
+      logRunnerMetric(`compacted agent=${id} before=${e.before ?? "?"} after=${e.after ?? "?"}${e.trigger ? ` trigger=${e.trigger}` : ""}`); // once per event: the hwm gate above drops replays
+      this._noteCompactSeen(id, e);
+      await this._invalidateRulesForCompaction(id, e.seq);
+    }
     const t0 = this.live.turn.get(id);
     const from = t0 && viewStatus(t0);
     // idea-3453: an unarchive (a follow-up reviving an auto-archived worker, sendInput's revive) re-opens the agent's stream.
@@ -3245,7 +3604,15 @@ export class RunnerBackend {
       if (quotaExhausted) Object.assign(failedError, { quota: true, quotaExhausted });
       else if (rateLimited) Object.assign(failedError, { kind: "transient-rate-limit", at: e.ts });
     }
-    if (lifecycle) this.emitEvent({ ...lifecycle, agentId: id, agent: shown });
+    if (lifecycle) {
+      this.emitEvent({
+        ...lifecycle,
+        agentId: id,
+        agent: shown,
+        ...(Number.isSafeInteger(e.seq) ? { seq: e.seq } : {}),
+        ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
+      });
+    }
     // Retain the diagnostic event for subscribers. The lifecycle bridge only
     // forwards non-quota exits to the automatic respawn hook.
     if (failedError?.quotaExhausted) {
@@ -3256,6 +3623,10 @@ export class RunnerBackend {
     if (from !== undefined && from !== to) this.emitEvent({ kind: "status", agentId: id, from, to, agent: shown });
     if (e.type === "permission" && e.phase === "request") this.emitEvent({ kind: "permission", agentId: id, agent: shown, request: { id: e.id, toolName: e.toolName } }); // snapshot lets watch-sets see an already auto-resolved request (ACP) is not pending
     if (e.type === "exit") {
+      if (Number.isSafeInteger(e.compactInputSeq)) {
+        // H3: emit exact tagged process exit on the timeline stream so managed compaction settles without borrowing another turn.
+        this.emitEvent({ kind: "timeline", agentId: id, seq: e.seq, type: "exit", compactInputSeq: e.compactInputSeq, ...(Number.isFinite(e.ts) ? { ts: e.ts } : {}) });
+      }
       const fam = pool;
       if (fam === OPENCODE_GO_POOL) noteGoRunEnded();
       if (fam === GROK_SUB_POOL) void noteGrokRunEnded();

@@ -214,7 +214,7 @@ export const VERDICT_LINE_NOTE =
   "Verdict rule: PASS when you have no critical or high findings (H=0); list mediums and lows as follow-ups, they do not fail a review. FAIL only for any critical or high finding, or a medium you judge must block the merge. Never FAIL for lows only (e.g. `FAIL 0/0/2` is wrong: write `PASS 0/0/2`). " +
   "Start each high or medium finding with its number and one category, e.g. `H1 [validation]` or `M1 [race-state]`. Choose from " + FINDING_CATEGORIES.join(" | ") + ".";
 
-export const GATE_JUSTIFICATION_NOTE = "Gate check: a change that adds a gate, refusal, allowlist, wait or date hold must name which hard gate it guards (secrets, master push, deletes, money, Tier A security review independence), else the verdict is FAIL.";
+export const GATE_JUSTIFICATION_NOTE = "Gate check: a change that adds a gate, refusal, allowlist, wait or date hold must name which hard gate it guards (secrets, push-guard / public push, deletes, money, Tier A security review independence), else the verdict is FAIL.";
 
 /** What a reviewer of this family reviews. */
 export function reviewerDutyText(family) {

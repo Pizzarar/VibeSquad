@@ -553,7 +553,7 @@ test("idea-2787/2671/2681: detached HEAD still follows origin/master, and getUsa
   });
 });
 
-test("w18-followups M1/M2: async and sync numstat failures preserve last-good LOC and back off until expiry or HEAD move", async () => {
+test("idea-3645: async and sync numstat failures preserve last-good LOC and retry the same HEAD", async () => {
   const L = (sha, parents, ct, subject) => [sha, parents, ct, subject].join("\x1f");
   const M1 = "a".repeat(40), M2 = "e".repeat(40), M3 = "1".repeat(40);
   const A1 = "b".repeat(40), B1 = "c".repeat(40), B2 = "f".repeat(40), B3 = "2".repeat(40), ROOT = "d".repeat(40);
@@ -613,14 +613,14 @@ test("w18-followups M1/M2: async and sync numstat failures preserve last-good LO
       assert.equal(units.gitSource[0].locIncomplete, true);
       assert.equal(numstatCalls, 2);
 
-      // Past HEAD_CHECK_TTL_MS (15s) but inside NUMSTAT_BACKOFF_MS at the SAME HEAD: backs off.
-      t += 60_000;
+      // Past the 15s HEAD check TTL, but still inside the first retry window.
+      t += 30_000;
       await hooks.warm(home, now, { readHead: () => head, gitAsync });
       assert.equal(numstatCalls, 2, "async warm backs off during numstat backoff window");
 
-      // Past NUMSTAT_BACKOFF_MS at the same HEAD: retries and recovers M2.
+      // At one minute the same HEAD recovers and caches the real LOC.
       numstatFails = false;
-      t += catalog.NUMSTAT_BACKOFF_MS;
+      t += 30_000;
       await hooks.warm(home, now, { readHead: () => head, gitAsync });
       units = hooks.read(home, now, { spawn: false });
       assert.equal(numstatCalls, 3, "async warm retries after backoff expires");
@@ -628,6 +628,9 @@ test("w18-followups M1/M2: async and sync numstat failures preserve last-good LO
       assert.equal(units.find((x) => x.sha === M2).locDeleted, 3);
       assert.equal(units.find((x) => x.sha === M2).locIncomplete, undefined);
       assert.equal(units.gitSource[0].locIncomplete, false);
+      t += catalog.NUMSTAT_BACKOFF_MS;
+      await hooks.warm(home, now, { readHead: () => head, gitAsync });
+      assert.equal(numstatCalls, 3, "async warm reuses the recovered HEAD cache");
 
       // Verify moving HEAD breaks out of async numstat backoff immediately.
       const r2 = mkRepo();
@@ -680,16 +683,23 @@ test("w18-followups M1/M2: async and sync numstat failures preserve last-good LO
       assert.equal(units.find((x) => x.sha === M2).locIncomplete, true);
       assert.equal(numstatCalls, 2);
 
-      // Past HEAD_CHECK_TTL_MS but inside NUMSTAT_BACKOFF_MS at the same HEAD: backs off.
-      t += 60_000;
+      // Past the HEAD check TTL, but still inside the first retry window.
+      t += 30_000;
       hooks.read(home, now, { spawn: true, git, readHead: () => head });
       assert.equal(numstatCalls, 2, "sync reader backs off during numstat backoff window");
 
-      // Past NUMSTAT_BACKOFF_MS: retries and fills in M2.
+      // A second failure at the same HEAD triggers the longer backoff.
+      t += 30_000;
+      hooks.read(home, now, { spawn: true, git, readHead: () => head });
+      assert.equal(numstatCalls, 3, "sync reader retries after the first minute");
       numstatFails = false;
-      t += catalog.NUMSTAT_BACKOFF_MS;
+      t += catalog.NUMSTAT_BACKOFF_MS - 1;
+      hooks.read(home, now, { spawn: true, git, readHead: () => head });
+      assert.equal(numstatCalls, 3, "sync reader backs off after repeated failure");
+
+      t += 1;
       units = hooks.read(home, now, { spawn: true, git, readHead: () => head });
-      assert.equal(numstatCalls, 3, "sync reader retries after backoff expires");
+      assert.equal(numstatCalls, 4, "sync reader retries after backoff expires");
       assert.equal(units.find((x) => x.sha === M2).locAdded, 7);
       assert.equal(units.find((x) => x.sha === M2).locIncomplete, undefined);
     });

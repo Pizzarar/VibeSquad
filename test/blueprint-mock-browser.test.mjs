@@ -60,6 +60,128 @@ function makeBlueprintFixture() {
   return { nodes, edges, issues };
 }
 
+test("Blueprint distinguishes an empty scan from filters and recovers in map and list views", { skip }, async (t) => {
+  const cwd = mkdtempSync(join(process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp"), "bp-empty-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const shots = process.env.BP_STATE_SHOTS;
+  if (shots) mkdirSync(shots, { recursive: true });
+  const graph = buildGraph({ root: cwd, scannedAt: now, limits: {}, truncated: false,
+    results: [{ adapter: "react", ...makeBlueprintFixture() }] });
+  const empty = { ...graph, adapters: [], nodes: [], edges: [], issues: [] };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    for (const [width, height] of [[1440, 900], [412, 915], [1920, 1080], [320, 700]]) {
+      const refreshes = [];
+      const { page } = await openPage({
+        label: `bp-empty-${width}`,
+        contextOptions: { viewport: { width, height }, colorScheme: "dark", isMobile: width === 320, hasTouch: width === 320 },
+        initScript: () => {
+          localStorage.setItem("vs.vibeMigratedNormal", "1");
+          localStorage.setItem("vs.vibePicked", "1");
+          localStorage.setItem("vs.shell", "v2");
+          localStorage.setItem("vs.skin", "final-mock");
+          localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
+        },
+        routes: (context) => context.route("**/*", async (route) => {
+          const url = new URL(route.request().url());
+          if (url.pathname === "/api/teams") return route.fulfill({ json: { teams: [project], revision: "bp-empty" } });
+          if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { ok: true, role: "owner" } });
+          if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+          if (url.pathname === "/__vibesquad/runner/events") {
+            return route.fulfill({ contentType: "text/event-stream", body: 'data: {"kind":"roster","agents":[]}\n\n' });
+          }
+          if (url.pathname === "/__vibesquad/blueprint/graph") {
+            const refresh = url.searchParams.get("refresh");
+            refreshes.push(refresh);
+            return route.fulfill({ json: refresh === "1" ? graph : empty });
+          }
+          if (url.pathname === "/__vibesquad/files") return route.fulfill({ json: { cwd, files: [], truncated: false } });
+          if (url.pathname === "/__vibesquad/first-run/status" || url.pathname.startsWith("/api/storybook/")) {
+            return route.fulfill({ status: 404 });
+          }
+          if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: [] });
+          return route.continue();
+        }),
+        url: null,
+        defaultTimeout: 5000,
+      });
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      if (width === 320) {
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 20, right: 12, bottom: 24, left: 12 } });
+      }
+      const focus = width === 320 ? "&focus=needs-you" : "";
+      await page.goto(`${baseUrl}/?team=${project.id}&bp=${project.id}${focus}`);
+      const canvas = page.getByRole("region", { name: "Blueprint canvas" });
+      const state = canvas.locator(".bp-empty-state");
+      const capture = async (name) => {
+        if (shots && [1440, 412].includes(width)) {
+          await page.screenshot({ path: join(shots, `blueprint-${name}-${width}.png`) });
+        }
+      };
+      const checkBounds = async () => {
+        const box = await state.boundingBox();
+        const area = await canvas.boundingBox();
+        assert.ok(box && area && box.x >= area.x && box.y >= area.y && box.x + box.width <= area.x + area.width + 1
+          && box.y + box.height <= area.y + area.height + 1 && box.x + box.width <= width && box.y + box.height <= height);
+        if (width === 320) assert.ok(box.x >= 12 && box.x + box.width <= width - 12 && box.y >= 20 && box.y + box.height <= height - 24);
+      };
+
+      await state.getByRole("heading", { name: "No map yet" }).waitFor();
+      assert.match(await state.textContent(), /React apps and Godot games/);
+      await checkBounds();
+      await capture("empty");
+      await state.getByRole("button", { name: "Rebuild map", exact: true }).click();
+      const items = canvas.locator(".bp-node, .bp-list-item");
+      await items.first().waitFor();
+      const search = page.getByRole("searchbox", { name: "Search Blueprint" });
+      await page.getByText("Filters ▾", { exact: true }).click();
+      await page.getByRole("button", { name: /Duplicates/ }).click();
+      await page.keyboard.press("Escape");
+      await page.getByText("Filters (1) ▾", { exact: true }).waitFor();
+      await state.getByRole("button", { name: "Show everything", exact: true }).waitFor();
+      await search.fill("Billing");
+      await state.getByRole("heading", { name: "No matches" }).waitFor();
+      assert.match(await state.textContent(), /search.*Duplicates/i);
+      await checkBounds();
+      await capture("filtered");
+      await state.getByRole("button", { name: "Clear search and filters" }).click();
+      await items.first().waitFor();
+      await page.getByText("Filters ▾", { exact: true }).waitFor();
+      assert.equal(await search.inputValue(), "");
+      assert.equal(await canvas.evaluate((element) => document.activeElement === element), true);
+      const inspector = page.getByRole("complementary", { name: "Inspector" });
+      const viewMode = page.getByRole("group", { name: "View mode" });
+      const narrow = width <= 412;
+      const views = narrow ? ["List", "Map"] : ["Map"];
+      for (const view of views) {
+        if (narrow) await viewMode.getByRole("button", { name: view, exact: true }).click();
+        const viewItems = canvas.locator(view === "List" ? ".bp-list-item" : ".bp-node");
+        await viewItems.first().waitFor();
+        const itemCount = await viewItems.count();
+
+        await search.fill("Billing");
+        const status = state.getByRole("status");
+        await status.getByRole("heading", { name: "No matches" }).waitFor();
+        await status.getByText("Nothing matches your search.", { exact: true }).waitFor();
+        assert.equal(await viewItems.count(), 0);
+        await inspector.getByRole("heading", { name: "Blueprint", exact: true }).waitFor();
+        await inspector.getByText("No matches. Try changing the search or filters.", { exact: true }).waitFor();
+
+        await state.getByRole("button", { name: "Clear search", exact: true }).click();
+        await viewItems.first().waitFor();
+        await state.waitFor({ state: "hidden" });
+        assert.equal(await viewItems.count(), itemCount);
+        assert.equal(await search.inputValue(), "");
+        assert.equal(await canvas.evaluate((element) => document.activeElement === element), true);
+      }
+      assert.deepEqual(refreshes, [null, "1"]);
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+  });
+});
+
 async function checkContrast(root) {
   const failures = await root.evaluate((el) => {
     const lum = (str) => {
@@ -572,12 +694,19 @@ test("Blueprint final-mock skin renders a 40-screen graph cleanly", { skip }, as
     };
     const menuClosed = async () => !(await filters.evaluate((el) => el.open));
     const rewireOff = async () => (await rewire.getAttribute("aria-pressed")) === "false";
-    const openFilters = () => filters.locator("summary").click();
+    const filterSummary = filters.locator("summary");
+    const openFilters = () => filterSummary.click();
     await openFilters();
     await step("Filters menu open", menuClosed);
     await openFilters();
     await filters.getByLabel("Zoom level").click(); // Plain text: the click leaves focus off every button.
     await step("Filters menu open after a click on its text", menuClosed);
+    await openFilters();
+    const zoomIn = filters.getByRole("button", { name: "Zoom in" });
+    await zoomIn.focus();
+    assert.equal(await zoomIn.evaluate((el) => el === document.activeElement), true);
+    await step("Filters menu open with focus inside", menuClosed);
+    assert.equal(await filterSummary.evaluate((el) => el === document.activeElement), true, "Esc returns focus to Filters");
     await openFilters();
     await rewire.click();
     assert.equal(await rewireOff(), false);
@@ -587,6 +716,8 @@ test("Blueprint final-mock skin renders a 40-screen graph cleanly", { skip }, as
     await openFilters();
     await step("Filters menu open during Rewire", menuClosed);
     assert.equal(await rewireOff(), false, "that Esc closes only the menu");
+    assert.equal(await root.getByRole("region", { name: "Blueprint canvas" }).evaluate((el) => el === document.activeElement), true,
+      "Esc returns focus to the canvas during Rewire");
     await step("Rewire after its menu closed", rewireOff);
     await openFilters();
     await rewire.click();

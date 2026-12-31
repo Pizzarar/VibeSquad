@@ -142,6 +142,77 @@ test("idea-3000: invalid/unknown base ref refuses loudly without creating a work
   }
 });
 
+test("idea-4396: a managed worktree can start on the real branch without creating a folder-named ref", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "vs-wt-4396-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  runGit(["init", "-q", "-b", "master", repo], root);
+  runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base"], repo);
+  const wtDir = join(root, "sanctuary");
+  const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: wtDir };
+  const result = runVs(["worktree", "create", "unit-folder", "--branch", "real-unit", "--base", "master", "--json"], { cwd: repo, env });
+
+  assert.equal(result.status, 0, result.stderr);
+  const worktree = JSON.parse(result.stdout);
+  assert.equal(worktree.path, join(wtDir, "repo", "unit-folder"));
+  assert.equal(worktree.branch, "real-unit");
+  assert.equal(runGit(["symbolic-ref", "--short", "HEAD"], worktree.path), "real-unit");
+  assert.equal(runGit(["for-each-ref", "--format=%(refname:short)", "refs/heads"], repo), "master\nreal-unit");
+
+  const invalid = runVs(["worktree", "create", "..", "--branch", "invalid-unit", "--base", "master"], { cwd: repo, env });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /invalid worktree unit/);
+  assert.equal(runGit(["for-each-ref", "--format=%(refname:short)", "refs/heads"], repo), "master\nreal-unit");
+});
+
+test("idea-4396: --branch checks out an existing branch and honors a positional base for a new branch", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-wt-4396-branch-"));
+  const wtDir = join(root, "sanctuary");
+  const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: wtDir };
+  try {
+    const { clone, c1 } = initOriginAndClone(root);
+    const existing = runVs(["worktree", "create", "existing-folder", "--branch", "pinned-base", "--json"], { cwd: clone, env });
+    assert.equal(existing.status, 0, existing.stderr);
+    const newBranch = runVs(["worktree", "create", "new-folder", c1, "--branch", "real-new", "--json"], { cwd: clone, env });
+    assert.equal(newBranch.status, 0, newBranch.stderr);
+    for (const [result, folder, branch] of [[existing, "existing-folder", "pinned-base"], [newBranch, "new-folder", "real-new"]]) {
+      const { path } = JSON.parse(result.stdout);
+      assert.equal(path, join(wtDir, "clone", folder));
+      assert.equal(runGit(["symbolic-ref", "--short", "HEAD"], path), branch);
+      assert.equal(runGit(["rev-parse", "HEAD"], path), c1);
+    }
+    assert.equal(runGit(["for-each-ref", "--format=%(refname:short)", "refs/heads"], clone), "master\npinned-base\nreal-new");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idea-4396: worktree creation rejects leading dashes in branch and unit names", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-wt-4396-dash-"));
+  const wtDir = join(root, "sanctuary");
+  const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: wtDir };
+  try {
+    const { clone, c1 } = initOriginAndClone(root);
+    const cases = [
+      ["unit", "--branch=-bad"],
+      ["-bad", "--branch", "real"],
+      [" -bad", "--branch", "real"],
+    ];
+    for (const args of cases) {
+      const result = runVs(["worktree", "create", ...args, "--base", c1], { cwd: clone, env });
+      assert.notEqual(result.status, 0, args.join(" "));
+      assert.match(result.stderr, /unknown option "-bad"/);
+    }
+    for (const unit of ["-bad", " -bad"]) {
+      assert.throws(() => createManagedWorktree(clone, "real", { env, baseRef: c1, unit }), /invalid worktree unit/);
+    }
+    assert.equal(existsSync(wtDir), false);
+    assert.equal(runGit(["for-each-ref", "--format=%(refname:short)", "refs/heads"], clone), "master\npinned-base");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("idea-3000: unexpected extra positional args and unknown/unsupported flags refuse loudly", () => {
   const root = mkdtempSync(join(tmpdir(), "vs-wt-3000-args-"));
   const wtDir = join(root, "sanctuary");
@@ -153,7 +224,6 @@ test("idea-3000: unexpected extra positional args and unknown/unsupported flags 
     const badCases = [
       { args: ["worktree", "create", "u-extra", shortC1, "extra-arg"], pattern: /unexpected extra argument/ },
       { args: ["worktree", "create", "u-both-base", shortC1, "--base", shortC1], pattern: /not both/ },
-      { args: ["worktree", "create", "u-both-branch", "--branch", "u-other"], pattern: /not both/ },
       { args: ["worktree", "create", "u-empty-base", "--base="], pattern: /--base requires a non-empty ref/ },
       { args: ["worktree", "create", "u-missing-base", "--base", "--json"], pattern: /--base needs a value/ },
       { args: ["worktree", "create", "u-unknown-flag", "--from", shortC1], pattern: /unknown option "--from"/ },

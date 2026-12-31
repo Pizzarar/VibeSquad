@@ -288,6 +288,7 @@ type CardRoomLike = {
 const CARD_STATUS_LABELS: Record<string, string> = {
   running: "Running",
   done: "Complete",
+  error: "No new Slate",
   stopped: "Stopped",
   interrupted: "Interrupted by restart",
 };

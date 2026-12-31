@@ -1,3 +1,4 @@
+import { failedCompactRetry } from "./helpers/compact-retry.mjs";
 import "./setup/hermetic.mjs";
 // idea-3138: claude-opus-5-6 catalog row, spatial-role first rung, trial line beside opus-5-5 on the top/tierA rungs.
 import assert from "node:assert/strict";
@@ -1408,7 +1409,7 @@ test("idea-3947 r13: saved note alone decides; owner records every claude-* mode
         labels: {
           "vs.profile-owner": "1",
           [LEAD_MODEL_PICK_LABEL]: O55,
-          ...(trigger === "auto-250" ? { "vs.compact-outcome": "failed" } : {}),
+          ...(trigger === "auto-250" ? failedCompactRetry : {}),
         },
       },
       cappedProviders: isCapped ? { claude: true } : {},
@@ -1421,7 +1422,7 @@ test("idea-3947 r13: saved note alone decides; owner records every claude-* mode
         writeFileSync(join(pktDir, "packet-vibesquad.md"), "# packet\n");
       }
       const targetId = isOverlord ? "art-lead" : "lead-1";
-      const callerProps = trigger === "self" ? { callerId: "lead-1", reason: "test self handoff" }
+      const callerProps = trigger === "self" ? { callerId: "lead-1", reason: "owner asked for a handoff" }
         : trigger === "buddy" ? { callerId: "buddy" }
         : isOverlord ? { callerId: "lead-1" }
         : { callerId: undefined, usedTokens };

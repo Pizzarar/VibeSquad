@@ -3784,6 +3784,38 @@ test("idea-883 itemVerdict: the agent's own verdict line, a FAIL anywhere wins, 
   assert.equal(itemVerdict(agent("UNVERIFIED (digest orphaned): PASS 0/0/1 9aa9be4e")), "PASS 0/0/1 9aa9be4e");
 });
 
+test("idea-3853 watch displays a typed PASS around FAIL prose in a review body", () => {
+  const pass = "PASS 0/1/4 194f37cc0..9aa9be4e";
+  const body = "### Findings\nFAIL is the expected result in the negative test.\nOne medium and four low findings.";
+  const item = { kind: "agent", ref: "rv-3853", state: "done" };
+  const done = { type: "done", ts: iso(T0 + 1000), agent: item.ref, text: "Review complete" };
+
+  for (const report of [`${pass}\n${body}\n${pass}`, `${pass}\n${body}`, `${body}\nVERDICT: ${pass}`]) {
+    assert.equal(itemVerdict({ ...item, report }), pass);
+    assert.equal(itemVerdict({ ...item, report: done.text, final: report }), pass);
+
+    const completion = classifyItem(item, { createdAt: iso(T0), stallMin: 5 }, {
+      now: T0 + 2000,
+      agents: new Map([[item.ref, { status: "idle", finalText: report }]]),
+      reports: new Map([[item.ref, [done]]]),
+    });
+    assert.equal(itemVerdict({ ...item, ...completion }), pass, "self-reported completion keeps the final's typed PASS");
+  }
+});
+
+test("idea-3853 watch keeps FAIL verdicts and preserves the untyped fallback", () => {
+  const pass = "PASS 0/1/4 194f37cc0..9aa9be4e";
+  const fail = "FAIL 1/1/4 194f37cc0..9aa9be4e";
+  const untyped = "VERDICT: FAIL 1/1/4";
+  const verdict = (report) => itemVerdict({ kind: "agent", ref: "rv-3853", state: "done", report });
+
+  assert.equal(verdict("FAIL: tests are still red.\n### Findings"), "FAIL (untyped) FAIL: tests are still red.");
+  assert.equal(verdict(`${pass}\n${fail}\n${pass}`), fail);
+  assert.equal(verdict(`${pass}\n${untyped}\n${pass}`), `FAIL (untyped) ${untyped}`);
+  assert.equal(verdict(`${pass}\nFAIL is the expected result in the negative test.\nCONTINUE: check another case`),
+    "FAIL (untyped) FAIL is the expected result in the negative test.");
+});
+
 test("idea-2408 itemVerdict: a 4-count C/H/M/L line reads as the canonical 3-count tag (critical folds into high)", () => {
   const agent = (report) => ({ kind: "agent", ref: "r", state: "done", report });
   assert.equal(itemVerdict(agent("PASS 0/0/0/2 9c961780")), "PASS 0/0/2 9c961780");
@@ -3872,6 +3904,87 @@ test(
     }
   }),
 );
+
+const planTarget = `plan:${"a".repeat(64)}`;
+const planFail = `FAIL 1/2/0 ${planTarget}`;
+const planPass = `PASS 0/0/0 ${planTarget}`;
+
+for (const source of ["live log", "missed log event", "latest turn", "plan PASS", "new prompt", "prior turn", "no report"]) {
+  test(`idea-4252: plan review watch with ${source}`, async () => {
+    const sb = sandbox();
+    try {
+      const ref = "rn-plan-review";
+      const clock = { t: T0 };
+      const snap = {
+        ...cleanSnapshot(ref),
+        status: "idle", labels: { role: "worker", profile: "Review" },
+        lastPromptAt: iso(T0 - 3_000), lastProgressAt: iso(T0 - 1_000),
+      };
+      const { engine, delivered } = engineFor(sb, {
+        clock, getAgent: async () => snap,
+        lastMessage: async () => {
+          if (source === "plan PASS" || source === "live log") return planPass;
+          if (source === "latest turn" || source === "new prompt") return `${planFail}\n${planPass}`;
+          return "";
+        },
+      });
+      const { id } = addWatch({ owner: "lead-1", team: "vibesquad", lane: "vibesquad", items: [{ kind: "agent", ref }], stallMin: 1 }, { home: sb.home, now: T0 });
+      const report = { ...doneEntry(ref, T0 - 500, `${planFail} reviewer=Review — Findings`), verdict: { reviewer: ref, line: planFail } };
+      if (source === "new prompt") {
+        snap.lastPromptAt = iso(T0);
+        writeLog(sb, [report]);
+      }
+      if (source === "prior turn") {
+        snap.lastPromptAt = iso(T0 - 100);
+        snap.lastProgressAt = iso(T0 + 100);
+        writeLog(sb, [report]);
+      }
+      if (source === "live log") engine.onLogEntry("vibesquad", report);
+      if (source === "missed log event") writeLog(sb, [report]);
+      await engine.tick();
+      if (source === "live log" || source === "latest turn") assert.equal(engine.get(id).items[0].state, "done");
+      clock.t += 2 * MIN;
+      await engine.tick();
+      await engine.tick();
+      const item = engine.get(id).items[0];
+      assert.equal(delivered.length, 1);
+      if (source === "new prompt" || source === "prior turn" || source === "no report") {
+        assert.equal(item.reason, "idle-no-report");
+        assert.match(delivered[0].text, /idle-no-report/);
+      } else {
+        assert.equal(item.state, "done");
+        assert.equal(itemVerdict(item), source === "plan PASS" ? planPass : planFail);
+        assert.match(delivered[0].text, /complete/);
+        assert.doesNotMatch(delivered[0].text, /idle-no-report/);
+      }
+    } finally {
+      sb.cleanup();
+    }
+  });
+}
+
+test("idea-4252: the same late plan FAIL is covered; a different FAIL still wakes", async () => {
+  const sb = sandbox();
+  try {
+    const ref = "rn-plan-review";
+    const { engine, delivered, clock } = engineFor(sb, { getAgent: cleanSnapshot, lastMessage: async () => planFail });
+    const { id } = addWatch({ owner: "lead-1", items: [{ kind: "agent", ref }] }, { home: sb.home, now: clock.t });
+    engine.onRunnerEvent(agentEv(ref, "running", { labels: { profile: "Review" } }));
+    clock.t += 1_000;
+    engine.onRunnerEvent(agentEv(ref, "idle", { labels: { profile: "Review" } }));
+    await engine.tick();
+    clock.t += 1_000;
+    const same = doneEntry(ref, clock.t, `${planFail} reviewer=Review`);
+    assert.deepEqual(engine.onLogEntry("vibesquad", same), [id]);
+    assert.equal((await engine.holdingSets(same, [id])).length, 1);
+    const changed = doneEntry(ref, clock.t, `FAIL 2/2/0 ${planTarget}`);
+    assert.deepEqual(engine.onLogEntry("vibesquad", changed), []);
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
 
 // ---- idea-897: a delivered report must not read as idle-no-report when the turn events were missed ----
 
@@ -5421,4 +5534,542 @@ test("r9 watch backfill checks a report's other sources before using its text", 
   });
   await engine.tick();
   assert.equal(delivered.length, 0);
+});
+
+test("idea-4055: mixed primary/legacy snapshot during mirror reap does not mask a published PASS with stalled/died", async () => {
+  const sb = sandbox();
+  const legacy = join(sb.dir, "legacy");
+  const orig = fsDefault.readFileSync;
+  try {
+    mkdirSync(legacy, { mode: 0o700 });
+    const mine = suitePaths(sb.tmp);
+    const old = suitePaths(legacy);
+    const run = FULL(111, { startedAt: NOW - 3 * MIN });
+    const next = FULL(222, { startedAt: NOW + 1000 });
+    writeFileSync(mine.lock, JSON.stringify(run));
+    writeFileSync(old.lock, JSON.stringify({ ...run, mirrorOf: mine.lock }));
+
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW - 10 * MIN });
+    const ctl = engineFor(sb, { clock: { t: NOW + 2000 }, alive: (pid) => pid === 111 || pid === 222, legacyTmpdir: legacy });
+    await ctl.engine.tick();
+    assert.equal(ctl.engine.get(a.id).items[0].phase, "running");
+
+    // Simulate the race at mirror reap: while reading legacy, the runner publishes PASS to primary/last and drops
+    // primary/lock (exiting before releasing legacy/lock), then the next runner takes primary/lock and reaps the mirror.
+    fsDefault.readFileSync = function (f, ...rest) {
+      const out = orig.call(this, f, ...rest);
+      if (String(f) === old.lock) {
+        fsDefault.readFileSync = orig;
+        writeFileSync(mine.last, JSON.stringify({ ...run, finishedAt: NOW + 2500, tests: 9, pass: 9, fail: 0, failingFiles: [] }));
+        rmSync(mine.lock, { force: true });
+        writeFileSync(mine.lock, JSON.stringify(next));
+        recordDied(old, run);
+        writeFileSync(old.lock, JSON.stringify({ ...next, mirrorOf: mine.lock }));
+      }
+      return out;
+    };
+    ctl.clock.t = NOW + 3000;
+    await ctl.engine.tick();
+    const settled = ctl.engine.get(a.id);
+    assert.equal(settled.items[0].state, "done");
+    assert.match(settled.items[0].report, /^PASS 9\/9/);
+    assert.ok(settled.firedAt, "watch set fires completion ping");
+    assert.equal(ctl.delivered.length, 1);
+    assert.match(ctl.delivered[0].text, /PASS 9\/9/);
+  } finally {
+    fsDefault.readFileSync = orig;
+    sb.cleanup();
+  }
+});
+
+test("idea-4055: a saved legacy-sourced died verdict is superseded by a primary PASS of the same run (fires done)", async () => {
+  const sb = sandbox();
+  const legacy = join(sb.dir, "legacy");
+  const orig = fsDefault.readFileSync;
+  try {
+    mkdirSync(legacy, { mode: 0o700 });
+    const mine = suitePaths(sb.tmp);
+    const old = suitePaths(legacy);
+    const run = FULL(111, { startedAt: NOW - 3 * MIN });
+    writeFileSync(mine.last, JSON.stringify({ ...run, finishedAt: NOW + 2000, tests: 7, pass: 7, fail: 0, failingFiles: [] }));
+    recordDied(old, run);
+
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW - 10 * MIN });
+    const ctl = engineFor(sb, { clock: { t: NOW + 3000 }, alive: () => false, legacyTmpdir: legacy });
+
+    // Force a one-tick mixed snapshot where primary/last fails transiently while legacy/last shows the reaped mirror's died record.
+    fsDefault.readFileSync = function (f, ...rest) {
+      if (String(f) === mine.last) {
+        fsDefault.readFileSync = orig;
+        const err = new Error("ENOENT");
+        err.code = "ENOENT";
+        throw err;
+      }
+      return orig.call(this, f, ...rest);
+    };
+    await ctl.engine.tick();
+    const stalled = ctl.engine.get(a.id);
+    assert.equal(stalled.items[0].state, "stalled");
+    assert.equal(stalled.items[0].reason, "died");
+    assert.equal(stalled.items[0].run?.source, "legacy");
+    assert.equal(stalled.firedAt, undefined);
+
+    // Next tick sees the published PASS from primary -> transitions stalled/died -> done, PASS, fired=true.
+    ctl.clock.t = NOW + 4000;
+    await ctl.engine.tick();
+    const done = ctl.engine.get(a.id);
+    assert.equal(done.items[0].state, "done");
+    assert.equal(done.items[0].phase, "finished");
+    assert.equal(done.items[0].reason, undefined);
+    assert.equal(done.items[0].run?.source, undefined);
+    assert.match(done.items[0].report, /^PASS 7\/7/);
+    assert.ok(done.firedAt, "watch set must fire after PASS supersedes legacy died");
+    assert.equal(ctl.delivered.filter((d) => /PASS 7\/7/.test(d.text)).length, 1);
+  } finally {
+    fsDefault.readFileSync = orig;
+    sb.cleanup();
+  }
+});
+
+test("idea-4055: a legacy died verdict stays stalled/died against another legacy record or a still-died primary record", () => {
+  const created = NOW - 10 * MIN;
+  const startedAt = NOW - 4 * MIN;
+  const item = {
+    kind: "suite",
+    ref: "rn-a",
+    phase: "died",
+    state: "stalled",
+    reason: "died",
+    report: "suite holder pid 22 died with no result",
+    run: { agentId: "rn-a", pid: 22, startedAt, source: "legacy" },
+  };
+  const set = { id: "w", createdAt: created, items: [item] };
+  const baseCtx = { now: NOW, startedAt: created, agents: new Map(), reports: new Map(), restarts: [], alive: () => false };
+  const passSame = FULL(22, { startedAt, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] });
+
+  // Still from legacy: must not supersede.
+  const fromLegacy = classifyItem(item, set, { ...baseCtx, suite: { result: passSame, lock: null, resultSource: "legacy" } });
+  assert.equal(fromLegacy.state, "stalled");
+  assert.equal(fromLegacy.reason, "died");
+
+  // Still died in primary: must not supersede.
+  const stillDied = classifyItem(item, set, { ...baseCtx, suite: { result: { ...FULL(22, { startedAt }), died: true }, lock: null } });
+  assert.equal(stillDied.state, "stalled");
+  assert.equal(stillDied.reason, "died");
+});
+
+test("idea-4519: pre-upgrade stalled/died without run.source recovers on same-run primary PASS only", () => {
+  const created = NOW - 10 * MIN;
+  const startedAt = NOW - 4 * MIN;
+  const item = {
+    kind: "suite",
+    ref: "rn-a",
+    phase: "died",
+    state: "stalled",
+    reason: "died",
+    report: "suite holder pid 22 died with no result",
+    run: { agentId: "rn-a", pid: 22, startedAt },
+  };
+  const set = { id: "w", createdAt: created, items: [item] };
+  const baseCtx = { now: NOW, startedAt: created, agents: new Map(), reports: new Map(), restarts: [], alive: () => false };
+  const passSame = FULL(22, { agentId: "rn-a", startedAt, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] });
+
+  // Authoritative primary PASS of the same run recovers a pre-upgrade stalled/died item.
+  const recovered = classifyItem(item, set, { ...baseCtx, suite: { result: passSame, lock: null, resultSource: "primary" } });
+  assert.equal(recovered.state, "done");
+  assert.equal(recovered.phase, "finished");
+  assert.equal(recovered.reason, undefined);
+  assert.equal(recovered.run?.source, undefined);
+  assert.match(recovered.report, /^PASS 5\/5/);
+
+  // Same-run primary FAIL must not supersede a pre-upgrade died verdict.
+  const failSame = FULL(22, { agentId: "rn-a", startedAt, finishedAt: NOW - MIN, tests: 5, pass: 4, fail: 1, failingFiles: ["a.test.mjs"] });
+  const fromFail = classifyItem(item, set, { ...baseCtx, suite: { result: failSame, lock: null, resultSource: "primary" } });
+  assert.equal(fromFail.state, "stalled");
+  assert.equal(fromFail.reason, "died");
+
+  // Same-run primary record with missing/null fail count must not falsely settle as PASS.
+  for (const badFail of [null, undefined]) {
+    const unknownFail = FULL(22, { agentId: "rn-a", startedAt, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: badFail, failingFiles: [] });
+    const res = classifyItem(item, set, { ...baseCtx, suite: { result: unknownFail, lock: null, resultSource: "primary" } });
+    assert.equal(res.state, "stalled");
+    assert.equal(res.reason, "died");
+  }
+
+  // Same-run legacy PASS must not supersede.
+  const fromLegacy = classifyItem(item, set, { ...baseCtx, suite: { result: passSame, lock: null, resultSource: "legacy" } });
+  assert.equal(fromLegacy.state, "stalled");
+  assert.equal(fromLegacy.reason, "died");
+
+  // Same-run still-died primary record must not supersede.
+  const stillDied = classifyItem(item, set, { ...baseCtx, suite: { result: { ...FULL(22, { agentId: "rn-a", startedAt }), died: true }, lock: null, resultSource: "primary" } });
+  assert.equal(stillDied.state, "stalled");
+  assert.equal(stillDied.reason, "died");
+
+  // Different run (different pid, same startedAt) must not supersede.
+  const diffRun = FULL(99, { agentId: "rn-a", startedAt, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] });
+  const fromDiff = classifyItem(item, set, { ...baseCtx, suite: { result: diffRun, lock: null, resultSource: "primary" } });
+  assert.equal(fromDiff.state, "stalled");
+  assert.equal(fromDiff.reason, "died");
+
+  // Post-upgrade primary-sourced died verdict stays stalled/died even against a same-run primary PASS.
+  const primaryDied = { ...item, run: { ...item.run, source: "primary" } };
+  const fromPrimaryDied = classifyItem(primaryDied, { ...set, items: [primaryDied] }, { ...baseCtx, suite: { result: passSame, lock: null, resultSource: "primary" } });
+  assert.equal(fromPrimaryDied.state, "stalled");
+  assert.equal(fromPrimaryDied.reason, "died");
+});
+
+test("idea-4519: pre-upgrade stalled/died saved on disk settles to done PASS after restart when primary PASS is present; new primary died is tagged", async () => {
+  const sb = sandbox();
+  const legacy = join(sb.dir, "legacy");
+  try {
+    mkdirSync(legacy, { mode: 0o700 });
+    const mine = suitePaths(sb.tmp);
+    const old = suitePaths(legacy);
+    const run = FULL(111, { agentId: "rn-pre", startedAt: NOW - 3 * MIN });
+    writeFileSync(mine.last, JSON.stringify({ ...run, finishedAt: NOW - MIN, tests: 5, pass: 5, fail: 0, failingFiles: [] }));
+    recordDied(old, run);
+
+    // Seed an open pre-upgrade watch set whose stalled/died item has no run.source.
+    const a = addWatch({ owner: "lead-a", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW - 10 * MIN });
+    const regFile = watchesPath({ home: sb.home });
+    const doc = JSON.parse(readFileSync(regFile, "utf8"));
+    const saved = doc.sets.find((s) => s.id === a.id);
+    const stalledAt = iso(NOW - 2 * MIN);
+    Object.assign(saved.items[0], {
+      phase: "died",
+      state: "stalled",
+      reason: "died",
+      since: stalledAt,
+      phaseSince: stalledAt,
+      stallFiredAt: stalledAt,
+      report: "suite holder pid 111 died with no result",
+      run: { agentId: "rn-pre", pid: 111, startedAt: run.startedAt },
+    });
+    saved.lastPingAt = stalledAt;
+    saved.pings = [{ key: "stall-1", at: stalledAt, text: "stalled", attemptedAt: stalledAt, deliveredAt: stalledAt }];
+    writeFileSync(regFile, JSON.stringify(doc, null, 2));
+
+    // Fresh engine after restart sees primary PASS and settles the pre-upgrade stalled/died item.
+    const ctl = engineFor(sb, { clock: { t: NOW + 1000 }, alive: () => false, legacyTmpdir: legacy });
+    await ctl.engine.tick();
+    const done = ctl.engine.get(a.id);
+    assert.equal(done.items[0].state, "done");
+    assert.equal(done.items[0].phase, "finished");
+    assert.equal(done.items[0].reason, undefined);
+    assert.equal(done.items[0].run?.source, undefined);
+    assert.match(done.items[0].report, /^PASS 5\/5/);
+    assert.ok(done.firedAt, "watch set fires completion ping after recovery");
+    assert.equal(ctl.delivered.filter((d) => /PASS 5\/5/.test(d.text)).length, 1);
+
+    // A new primary-sourced died record is tagged source: "primary".
+    const deadRun = FULL(222, { agentId: "rn-dead", startedAt: NOW + 2000 });
+    rmSync(old.last, { force: true });
+    recordDied(mine, deadRun);
+    const b = addWatch({ owner: "lead-b", items: [{ kind: "suite" }] }, { home: sb.home, now: NOW });
+    ctl.clock.t = NOW + 3000;
+    await ctl.engine.tick();
+    const stalled = ctl.engine.get(b.id);
+    assert.equal(stalled.items[0].state, "stalled");
+    assert.equal(stalled.items[0].reason, "died");
+    assert.equal(stalled.items[0].run?.source, "primary");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-4325: live FIFO ticket behind an active suite reports queued (position N), keeps FIFO order, and completes on PASS", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const writeQ = (recs) => writeFileSync(paths.queue, recs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const alive = new Set([100, 200, 300]);
+    const clock = { t: NOW };
+    const arm = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-e7b52158a004" }, { kind: "agent", ref: "w-1" }], stallMin: 15 }, { home: sb.home, now: clock.t });
+    const { engine, delivered } = engineFor(sb, { clock, alive: (pid) => alive.has(pid) });
+    const item = () => engine.get(arm.id).items[0];
+
+    // Active full suite held by another agent; dead waiter ahead of live waiter (pid 200), our ticket (pid 300) at live position 2.
+    writeFileSync(paths.lock, JSON.stringify({ pid: 100, agentId: "rn-holder", startedAt: clock.t - MIN, full: true, files: [] }));
+    writeQ([
+      { op: "join", id: "dead-1", pid: 999, agentId: "rn-dead", at: clock.t - 5000 },
+      { op: "join", id: "live-1", pid: 200, agentId: "rn-ahead", full: false, at: clock.t - 4000 },
+      { op: "join", id: "mine", pid: 300, agentId: "rn-e7b52158a004", full: true, at: clock.t - 3000 },
+    ]);
+    clock.t += MIN;
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 2)");
+    assert.equal(item().state, "waiting");
+    assert.equal(delivered.length, 0);
+
+    // Waiter ahead leaves -> our ticket advances to position 1; still waiting within the bounded queue deadline.
+    writeQ([
+      { op: "join", id: "dead-1", pid: 999, agentId: "rn-dead", at: clock.t - 5000 },
+      { op: "join", id: "live-1", pid: 200, agentId: "rn-ahead", full: false, at: clock.t - 4000 },
+      { op: "done", id: "live-1" },
+      { op: "join", id: "mine", pid: 300, agentId: "rn-e7b52158a004", full: true, at: clock.t - 3000 },
+      { op: "beat", id: "mine", at: clock.t + 20 * MIN },
+    ]);
+    clock.t += 20 * MIN;
+    engine.onRunnerEvent(agentEv("w-1", "running"));
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 1)");
+    assert.equal(item().state, "waiting");
+    assert.equal(delivered.length, 0, "live queued ticket advancing within queue deadline must not stall");
+
+    // Sibling stalls while our suite is queued -> stall ping prints "queued (position 1)".
+    engine.onRunnerEvent(agentEv("w-1", "closed"));
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /suite \(rn-e7b52158a004\): queued \(position 1\)/);
+
+    // Active holder finishes and our queued ticket takes the lock -> running -> PASS completion ping.
+    const myRun = { pid: 300, agentId: "rn-e7b52158a004", startedAt: clock.t + 1000, full: true, files: [] };
+    writeFileSync(paths.lock, JSON.stringify(myRun));
+    rmSync(paths.queue);
+    clock.t += 2000;
+    await engine.tick();
+    assert.equal(item().phase, "running");
+    assert.equal(item().state, "waiting");
+
+    finishSlot(paths, myRun, { tests: 10, pass: 10, fail: 0, failingFiles: [] });
+    clock.t += 5000;
+    await engine.tick();
+    assert.equal(item().phase, "finished");
+    assert.equal(item().state, "done");
+    assert.equal(delivered.length, 2);
+    assert.match(delivered[1].text, /suite \(rn-e7b52158a004, pid 300\): done — PASS 10\/10/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-4325: wait time behind an active suite does not eat the stall budget; dead, stale, or missing ticket still stalls", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const writeQ = (recs) => writeFileSync(paths.queue, recs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const alive = new Set([100, 300]);
+    const clock = { t: NOW };
+    const arm = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-e7b52158a004" }], stallMin: 15 }, { home: sb.home, now: clock.t });
+    const { engine, delivered } = engineFor(sb, { clock, alive: (pid) => alive.has(pid) });
+    const item = () => engine.get(arm.id).items[0];
+
+    writeFileSync(paths.lock, JSON.stringify({ pid: 100, agentId: "rn-holder", startedAt: clock.t - MIN, full: true, files: [] }));
+    writeQ([{ op: "join", id: "mine", pid: 300, agentId: "rn-e7b52158a004", full: true, at: clock.t }]);
+    clock.t += 20 * MIN;
+    writeQ([{ op: "join", id: "mine", pid: 300, agentId: "rn-e7b52158a004", full: true, at: NOW }, { op: "beat", id: "mine", at: clock.t }]);
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 1)");
+    assert.equal(item().state, "waiting");
+
+    // Stale beat with live pid is skipped by readQueue -> leaves queued (position 1), fresh stall budget starts now.
+    clock.t += 3 * MIN; // past QUEUE_BEAT_STALE_MS (120s) without a new beat
+    await engine.tick();
+    assert.equal(item().phase, "queued");
+    assert.equal(item().state, "waiting", "stale beat leaves the queued phase and starts a fresh stall clock");
+    assert.equal(delivered.length, 0);
+
+    // Fresh beat restores the live position; then the ticket dies while active suite is still running -> fresh stall budget.
+    writeQ([{ op: "join", id: "mine", pid: 300, agentId: "rn-e7b52158a004", full: true, at: NOW }, { op: "beat", id: "mine", at: clock.t }]);
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 1)");
+    assert.equal(item().state, "waiting");
+
+    alive.delete(300);
+    clock.t += MIN;
+    await engine.tick();
+    assert.equal(item().phase, "queued");
+    assert.equal(item().state, "waiting", "dead ticket starts a fresh stall clock after leaving queue");
+    assert.equal(delivered.length, 0);
+
+    clock.t += 16 * MIN;
+    await engine.tick();
+    assert.equal(item().state, "stalled");
+    assert.equal(item().reason, "not-started");
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /stalled \(not-started\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-4325: missing ticket, non-full ticket (full:false), legacy ticket omitting full, or no active holder still stalls with not-started", () => {
+  const created = NOW;
+  const item = { kind: "suite", ref: "rn-e7b52158a004", phase: "queued", phaseSince: iso(created), state: "waiting" };
+  const set = { id: "w", createdAt: iso(created), stallMin: 15, items: [item] };
+  const base = { now: created + 16 * MIN, startedAt: created, agents: new Map(), reports: new Map(), restarts: [], alive: (pid) => pid === 100 || pid === 300 };
+  const holder = { pid: 100, agentId: "rn-other", startedAt: created, full: true, files: [] };
+
+  // Missing ticket behind active holder -> stalled.
+  const rMissing = classifyItem(item, set, { ...base, suite: { result: null, lock: holder, queue: [] } });
+  assert.deepEqual(rMissing, { phase: "queued", state: "stalled", reason: "not-started" });
+
+  // Dead ticket pid behind active holder -> stalled.
+  const rDead = classifyItem(item, set, { ...base, suite: { result: null, lock: holder, queue: [{ id: "q", pid: 999, agentId: "rn-e7b52158a004", full: true, at: created }] } });
+  assert.deepEqual(rDead, { phase: "queued", state: "stalled", reason: "not-started" });
+
+  // Explicit non-full ticket behind active holder -> stalled.
+  const rPartial = classifyItem(item, set, { ...base, suite: { result: null, lock: holder, queue: [{ id: "q", pid: 300, agentId: "rn-e7b52158a004", full: false, at: created }] } });
+  assert.deepEqual(rPartial, { phase: "queued", state: "stalled", reason: "not-started" });
+
+  // Legacy ticket omitting `full` behind active holder -> stalled (may be a targeted run from an older worktree).
+  const rLegacy = classifyItem(item, set, { ...base, suite: { result: null, lock: holder, queue: [{ id: "q", pid: 300, agentId: "rn-e7b52158a004", at: created }] } });
+  assert.deepEqual(rLegacy, { phase: "queued", state: "stalled", reason: "not-started" });
+
+  // Live ticket with no active holder -> stalled.
+  const rNoHolder = classifyItem(item, set, { ...base, suite: { result: null, lock: null, queue: [{ id: "q", pid: 300, agentId: "rn-e7b52158a004", full: true, at: created }] } });
+  assert.deepEqual(rNoHolder, { phase: "queued", state: "stalled", reason: "not-started" });
+
+  // Live ticket behind active non-full large-run holder -> queued (position 1).
+  const rBehindPartial = classifyItem(item, set, {
+    ...base,
+    suite: { result: null, lock: { ...holder, full: false }, queue: [{ id: "q", pid: 300, agentId: "rn-e7b52158a004", full: true, at: created }] },
+  });
+  assert.deepEqual(rBehindPartial, { phase: "queued (position 1)", phaseSince: iso(base.now), state: "waiting" });
+});
+
+test("idea-4325 H1: live ticket stuck at position 1 with rotating non-queue holders stalls with queue-stalled and still completes on PASS", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const writeQ = (recs) => writeFileSync(paths.queue, recs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const alive = new Set([300]);
+    const clock = { t: NOW };
+    const arm = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-starved" }], stallMin: 15 }, { home: sb.home, now: clock.t });
+    const { engine, delivered } = engineFor(sb, { clock, alive: (pid) => alive.has(pid) });
+    const item = () => engine.get(arm.id).items[0];
+
+    let holderPid = 100;
+    const setRotatingHolder = () => {
+      holderPid += 1;
+      alive.add(holderPid);
+      writeFileSync(paths.lock, JSON.stringify({ pid: holderPid, agentId: `rn-barge-${holderPid}`, startedAt: clock.t, full: true, files: [] }));
+      writeQ([
+        { op: "join", id: "mine", pid: 300, agentId: "rn-starved", full: true, at: NOW },
+        { op: "beat", id: "mine", at: clock.t },
+      ]);
+    };
+
+    // Simulate a 2-hour run where every tick sees a different holder and the head's heartbeat stays fresh.
+    setRotatingHolder();
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 1)");
+    assert.equal(item().state, "waiting");
+
+    for (let elapsed = 5; elapsed <= 120; elapsed += 5) {
+      clock.t = NOW + elapsed * MIN;
+      setRotatingHolder();
+      await engine.tick();
+      if (elapsed <= 15) {
+        assert.equal(item().state, "waiting", `at +${elapsed}m still inside stallMin`);
+        assert.equal(delivered.length, 0);
+      } else {
+        assert.equal(item().phase, "queued (position 1)");
+        assert.equal(item().state, "stalled", `at +${elapsed}m must stall`);
+        assert.equal(item().reason, "queue-stalled");
+        assert.equal(delivered.length, 1, "exactly one stall ping over the 2h run");
+      }
+    }
+    assert.match(delivered[0].text, /stalled \(queue-stalled\)/);
+    assert.match(delivered[0].text, /STALLED \(queue-stalled\)/);
+
+    // Watch stays armed: if the ticket eventually runs and passes, completion still fires.
+    const myRun = { pid: 300, agentId: "rn-starved", startedAt: clock.t + 1000, full: true, files: [] };
+    writeFileSync(paths.lock, JSON.stringify(myRun));
+    rmSync(paths.queue);
+    clock.t += 2000;
+    await engine.tick();
+    assert.equal(item().phase, "running");
+    assert.equal(item().state, "waiting");
+
+    finishSlot(paths, myRun, { tests: 4, pass: 4, fail: 0, failingFiles: [] });
+    clock.t += 5000;
+    await engine.tick();
+    assert.equal(item().state, "done");
+    assert.equal(delivered.length, 2);
+    assert.match(delivered[1].text, /PASS 4\/4/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-4325 H1: live ticket oscillating between queue positions stalls once enqueue age exceeds 2 * stallMin", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const writeQ = (recs) => writeFileSync(paths.queue, recs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const alive = new Set([100, 200, 300]);
+    const clock = { t: NOW };
+    const arm = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-osc" }], stallMin: 15 }, { home: sb.home, now: clock.t });
+    const { engine, delivered } = engineFor(sb, { clock, alive: (pid) => alive.has(pid) });
+    const item = () => engine.get(arm.id).items[0];
+
+    writeFileSync(paths.lock, JSON.stringify({ pid: 100, agentId: "rn-holder", startedAt: NOW, full: true, files: [] }));
+    const writePos = (pos2) => {
+      const ahead = pos2 ? [{ op: "join", id: "ahead", pid: 200, agentId: "rn-ahead", full: true, at: NOW - 1000 }, { op: "beat", id: "ahead", at: clock.t }] : [];
+      writeQ([
+        ...ahead,
+        { op: "join", id: "mine", pid: 300, agentId: "rn-osc", full: true, at: NOW },
+        { op: "beat", id: "mine", at: clock.t },
+      ]);
+    };
+
+    writePos(true);
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 2)");
+    assert.equal(item().state, "waiting");
+
+    for (const [elapsed, pos2] of [[10, false], [20, true], [30, false]]) {
+      clock.t = NOW + elapsed * MIN;
+      writePos(pos2);
+      await engine.tick();
+      assert.equal(item().phase, pos2 ? "queued (position 2)" : "queued (position 1)");
+      assert.equal(item().state, "waiting", `at +${elapsed}m within 2 * stallMin`);
+      assert.equal(delivered.length, 0);
+    }
+
+    clock.t = NOW + 31 * MIN;
+    writePos(true);
+    await engine.tick();
+    assert.equal(item().phase, "queued (position 2)");
+    assert.equal(item().state, "stalled");
+    assert.equal(item().reason, "queue-stalled");
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /stalled \(queue-stalled\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-4325 M1: pre-change ticket omitting full does not suppress not-started behind an active holder", async () => {
+  const sb = sandbox();
+  try {
+    const paths = suitePaths(sb.tmp);
+    const alive = new Set([100, 300]);
+    const clock = { t: NOW };
+    const arm = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-legacy" }], stallMin: 15 }, { home: sb.home, now: clock.t });
+    const { engine, delivered } = engineFor(sb, { clock, alive: (pid) => alive.has(pid) });
+    const item = () => engine.get(arm.id).items[0];
+
+    writeFileSync(paths.lock, JSON.stringify({ pid: 100, agentId: "rn-holder", startedAt: NOW, full: true, files: [] }));
+    writeFileSync(paths.queue, JSON.stringify({ op: "join", id: "legacy", pid: 300, agentId: "rn-legacy", at: NOW }) + "\n");
+    await engine.tick();
+    assert.equal(item().phase, "queued");
+    assert.equal(item().state, "waiting");
+
+    clock.t = NOW + 16 * MIN;
+    writeFileSync(paths.queue, [
+      { op: "join", id: "legacy", pid: 300, agentId: "rn-legacy", at: NOW },
+      { op: "beat", id: "legacy", at: clock.t },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    await engine.tick();
+    assert.equal(item().phase, "queued");
+    assert.equal(item().state, "stalled");
+    assert.equal(item().reason, "not-started");
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /stalled \(not-started\)/);
+  } finally {
+    sb.cleanup();
+  }
 });

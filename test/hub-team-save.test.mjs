@@ -396,7 +396,10 @@ test("Must-fix 3, 4, 5 & Minor: Pair modal badge contrast, plain wording, no 700
             revoke: async route => {
               const body = JSON.parse(route.request().postData() || "{}");
               revokeCalls.push(body);
-              if (failRevoke) return route.fulfill({ status: 500, json: { error: "store locked" } });
+              if (failRevoke) {
+                await page.getByTestId("pair-revoke-confirm-yes").and(page.locator(":disabled")).waitFor();
+                return route.fulfill({ status: 500, json: { error: "store locked" } });
+              }
               devices = devices.filter(d => d.id !== body.id);
               return route.fulfill({ json: { ok: true, devices } });
             },
@@ -509,17 +512,28 @@ test("Must-fix 3, 4, 5 & Minor: Pair modal badge contrast, plain wording, no 700
         await page.getByTestId("pair-revoke-error").waitFor();
         assert.match(await page.getByTestId("pair-revoke-error").innerText(), /Could not remove "This Laptop".*store locked/i);
         assert.equal(await page.getByTestId("pair-device-row-dev-cur").count(), 1, "failed remove keeps device row");
+        assert.equal(await page.getByTestId("pair-revoke-confirm-cancel").evaluate(el => el === document.activeElement), true,
+          `${tag} focus returns to Cancel after a failed removal`);
+        assert.deepEqual(revokeCalls, [{ id: "dev-cur" }], "failed removal submitted once");
+        await page.keyboard.press("Escape");
+        await page.getByTestId("pair-revoke-confirm").waitFor({ state: "detached" });
+        assert.equal(await page.locator(".pair-modal-dialog").count(), 1, "Escape after failed remove dismissed only the confirmation");
 
         // Successful remove deletes the device.
         failRevoke = false;
         await page.getByTestId("pair-revoke-btn-dev-tester").click();
         await page.getByTestId("pair-revoke-confirm-yes").click();
         await page.getByTestId("pair-device-row-dev-tester").waitFor({ state: "detached" });
+        assert.equal(await page.locator(".pair-modal-dialog").evaluate(el => el.contains(document.activeElement)), true,
+          `${tag} focus stays in Pairing when the focused Remove control disappears`);
 
         // Must-fix 5: Escape closes ONLY the pairing window, leaving Settings open with dirty project edits.
         await page.keyboard.press("Escape");
         await page.locator(".pair-modal-dialog").waitFor({ state: "detached" });
         assert.equal(await page.locator(".settings-home").count(), 1, "Settings stayed open after closing Pair modal with Escape");
+        assert.equal(await page.getByTestId("settings-unsaved-confirm").count(), 0, "Escape did not reach Settings");
+        assert.equal(await page.getByTestId("settings-open-pair-device-btn").evaluate(el => el === document.activeElement), true,
+          `${tag} focus returned to the Pairing opener in Settings`);
         await page.getByTestId("settings-nav-projects").click();
         assert.equal(await page.locator('[data-setting-id="teams"] input[aria-label="Project name"]').inputValue(), "KeptAfterPairEsc");
 

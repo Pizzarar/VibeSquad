@@ -1,7 +1,7 @@
 export const LEAD_FLAG_DEFAULT: number;
 export const LEAD_COMPACT_LIFE_CAP: number;
 export const COMPACT_OUTCOME_LABEL: string;
-export function latestCompactOutcomeFromLog(opts: { leadId: string; teamId: string; laneId?: string; baseHome?: string }): string | null;
+export function latestCompactOutcomeFromLog(opts: { leadId: string; teamId: string; laneId?: string; baseHome?: string; sinceMs?: number }): string | null;
 export function handoffPacketIsCurrent(packetPath: string, lead?: { createdAt?: string } | null): boolean;
 export function selfHandoffVerdict(
   lead: any,

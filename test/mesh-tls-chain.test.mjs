@@ -150,6 +150,10 @@ test("Godot addon: pinned HTTPRequest to the listener succeeds (result 0, HTTP 2
     const [cmd, args, opts] = godotCmd(godot, ["--headless", "--path", tmpProj, "-s", "tests/pinned_https_probe.gd", "--", caFile, `https://127.0.0.1:${port}/ca.crt`]);
     const out = await run(cmd, args, 120000, opts);
     assert.match(out, /PROBE result=0 http=200/, out);
+    // Negative (idea-4434 H1): an out-of-constraint host is refused before any TLS connect.
+    const [ncCmd, ncArgs, ncOpts] = godotCmd(godot, ["--headless", "--path", tmpProj, "-s", "tests/pinned_https_probe.gd", "--", caFile, `https://evil.example.test:${port}/ca.crt`]);
+    const ncOut = await run(ncCmd, ncArgs, 120000, ncOpts);
+    assert.match(ncOut, /PROBE result=-1 http=0 \(CA did not load or host outside nameConstraints\)/, ncOut);
   } finally {
     rmSync(stage, { recursive: true, force: true });
   }

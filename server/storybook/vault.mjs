@@ -1,7 +1,7 @@
 // Storybook Obsidian vault round trip (Block B1): read-only vault sync, baseline seeding,
 // snapshot history on forge, 3-way & duplicate-ID conflict detection, and owner-only Apply/Undo
 // through marks.mjs onto the storybook/review-* branch (never pushes, never touches main checkout).
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -371,6 +371,7 @@ export function seedVaultBaseline(projectKey, sourceDir, { home, formatId = "exp
     format: parsed.formatId,
     baseRef,
     baseSha,
+    seedId: randomUUID(),
     seededAt: at,
     lastReadAt: prev?.lastReadAt ?? null,
     lastReachableAt: prev?.lastReachableAt ?? null,
@@ -1341,24 +1342,22 @@ async function resolveFreshLastApply(initial, { key, home, repoPath, allowedGitR
     if (typeof beforeFreshSheetReadFn === "function") await beforeFreshSheetReadFn(attempt);
     let fresh = null;
     try {
-      fresh = await readFreshSheetFn(repoPath, { allowedGitRoots, now });
+      const read = () => readFreshSheetFn(repoPath, { allowedGitRoots, now });
+      fresh = repoPath ? await locked(repoPath, read) : await read();
     } catch {
       const afterErrState = readState(key, home);
       if (afterErrState) current = afterErrState.lastApply ?? null;
-      return current ? { ...current, ...storedUndoState(current) } : null;
+      return { record: current, status: storedUndoState(current) };
     }
     const afterState = readState(key, home);
     const after = afterState ? (afterState.lastApply ?? null) : current;
     if (hashJson(after ?? null) === hashJson(current ?? null)) {
-      return current ? { ...current, ...undoStatusFor({ lastApply: current }, fresh.branch, fresh.sha) } : null;
+      return { record: current, status: undoStatusFor({ lastApply: current }, fresh.branch, fresh.sha) };
     }
     current = after;
-    if (!current) return null;
-    if (current.undoneAt) {
-      return { ...current, ...storedUndoState(current) };
-    }
+    if (!current || current.undoneAt) break;
   }
-  return current ? { ...current, ...storedUndoState(current) } : null;
+  return { record: current, status: storedUndoState(current) };
 }
 
 /**
@@ -1375,7 +1374,7 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
   const sDir = stateDirFor(key, home);
   const cacheDir = path.join(sDir, CACHE_DIR);
   const historyDir = path.join(sDir, HISTORY_DIR);
-  const state = readState(key, home);
+  const stateAtStart = readState(key, home);
   const warnings = [];
   let reachable = true;
   let cached = false;
@@ -1420,6 +1419,7 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
       readRes = fallback;
       cached = true;
     } else {
+      const state = readState(key, home) ?? stateAtStart;
       return {
         configured: true,
         project: key,
@@ -1443,7 +1443,7 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     }
   }
 
-  const parsed = parseVaultFiles(readRes.files, { formatId: cfg.format });
+  let parsed = parseVaultFiles(readRes.files, { formatId: cfg.format });
   const sheetInfo = await readLiveReviewSheet(repoPath, { allowedGitRoots, now });
   if (typeof afterSheetReadFn === "function") await afterSheetReadFn(sheetInfo);
   if (Array.isArray(sheetInfo.warnings)) {
@@ -1452,6 +1452,7 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     }
   }
 
+  const state = stateAtStart?.files ? stateAtStart : readState(key, home);
   if (!state?.files) {
     return {
       configured: true,
@@ -1497,29 +1498,72 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
     warnings.push("Could not finish checking whether an earlier applied edit landed in the main game; will try again next refresh.");
   }
   const activeState = landed.state;
+  let record = readState(key, home)?.lastApply ?? null;
+  let undoStatus = undoStatusFor({ lastApply: record }, sheetInfo.branch, sheetInfo.sha);
+  if (record && !record.undoneAt &&
+      (hashJson(record) !== hashJson(stateAtStart?.lastApply ?? null) || undoStatus.undoUnavailableReason)) {
+    // A review commit can be visible before Apply publishes its state. Verify under the review lock.
+    ({ record, status: undoStatus } = await resolveFreshLastApply(record, {
+      key, home, repoPath, allowedGitRoots, now, readFreshSheetFn, beforeFreshSheetReadFn,
+    }));
+  }
 
+  // Everything from this read through the cache, history and state writes is synchronous.
+  const latest = readState(key, home) ?? state;
+  const currentApply = latest.lastApply ?? null;
+  const lastApply = currentApply && {
+    ...currentApply,
+    ...(hashJson(currentApply) === hashJson(record) ? undoStatus : storedUndoState(currentApply)),
+  };
+  const stillSameSeed =
+    latest.seedId === stateAtStart?.seedId && latest.seededAt === stateAtStart?.seededAt;
+  const canPersistDerived = stillSameSeed && (seeded.changed || landed.changed) &&
+    hashJson(latest.lastApply ?? null) === hashJson(state.lastApply ?? null) &&
+    hashJson(latest.pendingApplied ?? null) === hashJson(state.pendingApplied ?? null) &&
+    latest.legacyLastApplySeededFor === state.legacyLastApplySeededFor &&
+    hashJson(latest.files ?? null) === hashJson(state.files ?? null);
+  const baseline = canPersistDerived ? activeState : latest;
+  const nowIso = new Date(now).toISOString();
+  const olderReachableRead = Date.parse(nowIso) < Date.parse(latest.lastReachableAt);
+  if (olderReachableRead || (!stillSameSeed && cached)) {
+    const newerCache = readCacheDir(cacheDir);
+    if (newerCache) {
+      parsed = parseVaultFiles(newerCache.files, { formatId: cfg.format });
+      skippedInfo.clear();
+      truncatedReason = null;
+      cached = true;
+    }
+  }
   const diff = computeVaultDiff({
-    baselineFiles: activeState.files,
+    baselineFiles: baseline.files,
     parsedFiles: parsed.files,
     rowsById: sheetInfo.rowsById,
     skippedInfo,
     truncatedReason,
-    keptGame: activeState.keptGame,
+    keptGame: latest.keptGame,
   });
 
-  const nowIso = new Date(now).toISOString();
-  const contentHash = hashJson(Object.fromEntries(Object.entries(parsed.files).map(([k, v]) => [k, v.fileHash])));
-  const hasChanges = diff.ready.length > 0 || diff.conflicts.length > 0 || diff.seen.length > 0;
-  const partialRead = skippedInfo.size > 0 || Boolean(truncatedReason);
-
-  let snapshotCommitted = false;
-  if (reachable) {
+  const nextState = {
+    ...latest,
+    ...(canPersistDerived ? {
+      files: baseline.files,
+      pendingApplied: baseline.pendingApplied,
+      legacyLastApplySeededFor: baseline.legacyLastApplySeededFor,
+    } : {}),
+  };
+  if (stillSameSeed && !(Date.parse(nowIso) < Date.parse(latest.lastReadAt))) {
+    nextState.lastReadAt = nowIso;
+  }
+  if (stillSameSeed && reachable && !olderReachableRead) {
+    nextState.lastReachableAt = nowIso;
     try {
       replaceCacheDir(cacheDir, readRes.files, skippedInfo, { preserveAllMissing: Boolean(truncatedReason) });
     } catch {
       warnings.push("Could not update local vault cache.");
     }
-    if (hasChanges && contentHash !== state.lastSnapshotHash) {
+    const contentHash = hashJson(Object.fromEntries(Object.entries(parsed.files).map(([k, v]) => [k, v.fileHash])));
+    const hasChanges = diff.ready.length > 0 || diff.conflicts.length > 0 || diff.seen.length > 0;
+    if (hasChanges && contentHash !== latest.lastSnapshotHash) {
       try {
         const snap = commitHistorySnapshot(
           historyDir,
@@ -1527,66 +1571,19 @@ export async function getVaultStatus(projectKey, { repoPath, home, rootDir, team
           `vault read ${nowIso}: ${diff.ready.length} ready, ${diff.conflicts.length} conflict, ${diff.seen.length} seen`,
           { preserveSkipped: skippedInfo, preserveAllMissing: Boolean(truncatedReason) },
         );
-        if (snap.committed && !partialRead) {
-          snapshotCommitted = true;
+        if (snap.committed && skippedInfo.size === 0 && !truncatedReason) {
+          nextState.lastSnapshotHash = contentHash;
+          nextState.lastSnapshotAt = nowIso;
         }
       } catch {
         warnings.push("Could not save vault history snapshot.");
       }
     }
   }
-  const derivedChanged = seeded.changed || landed.changed;
-  let lastApplyChanged = false;
-  let nextState = {
-    ...activeState,
-    lastReadAt: nowIso,
-    ...(reachable ? { lastReachableAt: nowIso } : {}),
-    ...(snapshotCommitted ? { lastSnapshotHash: contentHash, lastSnapshotAt: nowIso } : {}),
-  };
-  try {
-    // Re-read synchronously and merge only refresh-owned fields so an interleaved Apply/Undo/re-seed is never overwritten.
-    const latest = readState(key, home);
-    if (latest) {
-      const sameSeed = (latest.seededAt ?? null) === (state.seededAt ?? null);
-      lastApplyChanged = hashJson(latest.lastApply ?? null) !== hashJson(state.lastApply ?? null);
-      const canPersistDerived = derivedChanged && sameSeed &&
-        !lastApplyChanged &&
-        hashJson(latest.pendingApplied ?? null) === hashJson(state.pendingApplied ?? null) &&
-        (latest.legacyLastApplySeededFor ?? null) === (state.legacyLastApplySeededFor ?? null) &&
-        hashJson(latest.files ?? null) === hashJson(state.files ?? null);
-      nextState = {
-        ...latest,
-        ...(canPersistDerived ? {
-          files: activeState.files,
-          pendingApplied: activeState.pendingApplied,
-          ...(activeState.legacyLastApplySeededFor !== undefined
-            ? { legacyLastApplySeededFor: activeState.legacyLastApplySeededFor }
-            : {}),
-        } : {}),
-        lastReadAt: nowIso,
-        ...(reachable ? { lastReachableAt: nowIso } : {}),
-        ...(snapshotCommitted && sameSeed ? { lastSnapshotHash: contentHash, lastSnapshotAt: nowIso } : {}),
-      };
+  if (stillSameSeed) {
+    try {
       writeState(key, nextState, home);
-    }
-  } catch { warnings.push("Could not update vault state."); }
-
-  let lastApply = null;
-  if (nextState.lastApply) {
-    if (lastApplyChanged && !nextState.lastApply.undoneAt) {
-      // Do not judge a newer interleaved lastApply against the stale sheetInfo HEAD read earlier.
-      lastApply = await resolveFreshLastApply(nextState.lastApply, {
-        key,
-        home,
-        repoPath,
-        allowedGitRoots,
-        now,
-        readFreshSheetFn,
-        beforeFreshSheetReadFn,
-      });
-    } else {
-      lastApply = { ...nextState.lastApply, ...undoStatusFor(nextState, sheetInfo.branch, sheetInfo.sha) };
-    }
+    } catch { warnings.push("Could not update vault state."); }
   }
 
   return {
@@ -1694,8 +1691,7 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
         changedItems.push({ id: c.id, label: c.label, reason: "missing option hash" });
         continue;
       }
-      const liveMatches = pick.liveHash === undefined || pick.liveHash === c.liveHash;
-      if (pick.hash !== opt.hash || pick.baseHash !== c.baseHash || !liveMatches) {
+      if (pick.hash !== opt.hash || pick.baseHash !== c.baseHash || pick.liveHash !== c.liveHash) {
         changedItems.push({ id: c.id, label: c.label, reason: "changed since you looked" });
         continue;
       }
@@ -1892,18 +1888,21 @@ export async function applyVaultChanges(projectKey, body = {}, { repoPath, home,
   const mainAtApply = await resolveMainCommitSha(repoPath);
   const api = marksFor(repoPath, { allowedGitRoots, now: () => now, autoCommitMs: 0, ...marksOpts });
   const applied = await api.applyAtomic(marksToWrite);
-  const beforeHead = applied.beforeHead;
-
-  const postSes = await ensureSession(repoPath, { now, create: false, allowedGitRoots });
-  const afterHead = applied.committed ?? (postSes.path ? await git(postSes.path, ["rev-parse", "HEAD"]) : null);
+  let beforeHead = typeof applied.beforeHead === "string" && COMMIT_SHA_RE.test(applied.beforeHead) ? applied.beforeHead : null;
+  let afterHead = applied.committed;
+  if (!beforeHead || !afterHead) {
+    const postSes = await ensureSession(repoPath, { now, create: false, allowedGitRoots });
+    if (postSes.path) {
+      afterHead ??= await git(postSes.path, ["rev-parse", "HEAD"]);
+      beforeHead ??= await git(postSes.path, ["rev-parse", `${afterHead}~1`]).catch(() => null);
+    }
+  }
   const state = readState(key, home);
   const at = new Date(now).toISOString();
   const lastApply = {
     branch: applied.branch,
-    beforeHead: (typeof beforeHead === "string" && /^[0-9a-f]{7,40}$/i.test(beforeHead))
-      ? beforeHead
-      : (afterHead && postSes.path ? await git(postSes.path, ["rev-parse", `${afterHead}~1`]).catch(() => null) : null),
-    afterHead,
+    beforeHead,
+    afterHead: afterHead ?? null,
     committed: applied.committed,
     appliedCount: applied.appliedCount,
     files: applied.files,
@@ -2008,10 +2007,12 @@ export async function undoVaultApply(projectKey, { repoPath, home, allowedGitRoo
       clearStagedTx(txGitDir);
       txGitDir = null;
       const undoneAt = new Date(now).toISOString();
-      const prevPending = Array.isArray(state.pendingApplied) ? state.pendingApplied : [];
+      // Refresh and re-seed can write vault state while Undo is waiting on Git.
+      const latest = readState(key, home) ?? state;
+      const prevPending = Array.isArray(latest.pendingApplied) ? latest.pendingApplied : [];
       const pendingApplied = prevPending.filter((entry) => entry?.commit !== la.afterHead);
       writeState(key, {
-        ...state,
+        ...latest,
         lastApply: { ...la, undoneAt, undoCommit: committed },
         ...(prevPending.length ? { pendingApplied } : {}),
       }, home);

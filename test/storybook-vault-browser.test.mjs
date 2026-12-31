@@ -144,7 +144,9 @@ function makeRouteHandlers(stateRef) {
     ["**/api/storybook/harbor/suggestions*", (route) => json(route, { exists: false, suggestions: [], dismissed: [] })],
     ["**/api/storybook/harbor/changes*", (route) => json(route, { first: true, from: null, to: { sha: MINI_SNAP.sha, at: MINI_SNAP.generatedAt, total: 2 }, counts: { new: 0, changed: 0, gone: 0 }, new: [], changed: [], gone: [] })],
     ["**/api/storybook/harbor/marks*", (route) => json(route, { branch: "storybook/review-2026-12-26", exists: false, head: null, pending: 0, marks: [], hasApplyTool: true, applyableCount: 0 })],
-    ["**/api/storybook/harbor/vault", (route) => json(route, withHashes(stateRef.current))],
+    ["**/api/storybook/harbor/vault", (route) => stateRef.onRead
+      ? stateRef.onRead(route, json)
+      : json(route, withHashes(stateRef.current))],
     ["**/api/storybook/harbor/vault/undo", (route) => {
       stateRef.undone = true;
       stateRef.current = CHANGES_PAYLOAD;
@@ -161,6 +163,99 @@ function makeRouteHandlers(stateRef) {
     }],
   ];
 }
+
+test("Vault read retries back off and keep controls available while a background read is pending", { skip }, async (t) => {
+  const stateRef = { current: CHANGES_PAYLOAD };
+  const staleRead = Promise.withResolvers();
+  let reads = 0;
+  stateRef.onRead = async (route, json) => {
+    reads++;
+    if (reads === 5) {
+      await staleRead.promise;
+      return json(route, { error: "Outdated read error" }, 503);
+    }
+    if ([2, 3, 4, 7].includes(reads)) return json(route, { error: "Vault read failed" }, 503);
+    return json(route, withHashes(stateRef.current));
+  };
+
+  await withBrowserSession(
+    { signal: t.signal, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ baseUrl, openPage }) => {
+      const { page } = await openPage({
+        url: `${baseUrl}/?sb=harbor`,
+        contextOptions: { viewport: { width: 320, height: 740 }, reducedMotion: "reduce" },
+        initScript: makeInitScript("dark") + `
+          window.vaultReadOffset = 0;
+          window.vaultReadCount = 0;
+          const now = Date.now();
+          Date.now = () => now + window.vaultReadOffset;
+          const originalFetch = window.fetch;
+          window.fetch = (url, ...args) => {
+            if (String(url).endsWith("/api/storybook/harbor/vault")) window.vaultReadCount++;
+            return originalFetch(url, ...args);
+          };
+        `,
+        routeHandlers: makeRouteHandlers(stateRef),
+        defaultTimeout: 10_000,
+      });
+      const refresh = page.getByTestId("sb-vault-refresh");
+      const apply = page.getByTestId("sb-vault-apply");
+      const error = page.getByTestId("sb-vault-read-error");
+      const focusAt = (offset) => page.evaluate((ms) => {
+        window.vaultReadOffset = ms;
+        window.dispatchEvent(new Event("focus"));
+        return window.vaultReadCount;
+      }, offset);
+      const readResponse = () => page.waitForResponse((r) => r.url().endsWith("/api/storybook/harbor/vault"));
+
+      try {
+        await apply.waitFor({ state: "visible" });
+        await refresh.click();
+        assert.equal(await error.innerText(), "Vault read failed");
+        await error.evaluate((el) => { window.firstVaultError = el; });
+        assert.equal(await focusAt(4_999), 2);
+        const failedRetry = readResponse();
+        assert.equal(await focusAt(5_000), 3);
+        await (await failedRetry).finished();
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+        assert.equal(await error.evaluate((el) => el === window.firstVaultError), true);
+        assert.equal(await focusAt(10_000), 3);
+
+        // Refresh bypasses the longer cooldown and a failed manual read starts back at five seconds.
+        const manualFailure = readResponse();
+        await refresh.click();
+        await (await manualFailure).finished();
+        await page.waitForFunction(() => document.querySelector('[data-testid="sb-vault-refresh"]').textContent === "Refresh");
+        assert.equal(await focusAt(14_999), 4);
+        assert.equal(await focusAt(15_000), 5);
+        assert.equal(await apply.isEnabled(), true);
+        assert.equal(await refresh.isEnabled(), true);
+
+        // A manual read can overtake a pending automatic read. The old response must stay invisible.
+        await refresh.click();
+        await error.waitFor({ state: "hidden" });
+        const staleResponse = readResponse();
+        staleRead.resolve();
+        await (await staleResponse).finished();
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+        assert.equal(await error.count(), 0);
+        assert.equal(await focusAt(75_000), 6);
+
+        // A failed post-Apply read gets the first retry delay again. Automatic success clears it.
+        await apply.click();
+        await error.waitFor({ state: "visible" });
+        assert.equal(stateRef.applied, true);
+        assert.equal(await focusAt(79_999), 7);
+        assert.equal(await focusAt(80_000), 8);
+        await error.waitFor({ state: "hidden" });
+        await page.getByTestId("sb-vault-undo").waitFor({ state: "visible" });
+        assert.equal(await focusAt(140_000), 8);
+      } finally {
+        staleRead.resolve();
+      }
+    },
+  );
+});
 
 test("StorybookVault browser verification: 4 states, 1-click Apply/Undo/Browse, 1920x1080 & 3200x1800", { skip }, async (t) => {
   fs.mkdirSync(SHOTS, { recursive: true });
@@ -439,7 +534,49 @@ test("StorybookVault look fixes 1-7 & L2-L4: sticky Apply, preserved state, word
   assert.deepEqual(errors, [], `Browser errors: ${errors.join("\n")}`);
 });
 
+test("Storybook guide waits for a slow vault lookup before deciding to open", { skip }, async (t) => {
+  await withBrowserSession(
+    { signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist },
+    async ({ baseUrl, openPage }) => {
+      for (const configured of [true, false]) {
+        const stateRef = { current: configured ? EMPTY_PAYLOAD : { configured: false } };
+        const { promise: vaultReply, resolve: releaseVault } = Promise.withResolvers();
+        const { page } = await openPage({
+          url: `${baseUrl}/?sb=harbor`,
+          contextOptions: { viewport: { width: configured ? 1920 : 320, height: configured ? 1080 : 740 }, reducedMotion: "reduce" },
+          initScript: makeInitScript(),
+          routeHandlers: [
+            ...makeRouteHandlers(stateRef),
+            ["**/api/storybook/harbor/vault", async (route) => {
+              await vaultReply;
+              await route.fallback();
+            }],
+          ],
+          defaultTimeout: 10_000,
+        });
+        const guide = page.getByTestId("sb-guide-back");
+        try {
+          await page.getByTestId("sb-guide-btn").waitFor({ state: "visible" });
+          // Give the snapshot render and its effects time to paint while the vault route is held.
+          await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          assert.equal(await guide.count(), 0, "guide opened while vault lookup was pending");
+        } finally {
+          releaseVault();
+        }
+        if (configured) {
+          await page.getByTestId("sb-vault-view").waitFor({ state: "visible" });
+          assert.equal(await guide.count(), 0);
+        } else {
+          await guide.waitFor({ state: "visible" });
+        }
+      }
+    },
+  );
+});
+
 test("StorybookVault 409 stale-apply flow: sends hashes, refreshes, unticks and marks changed items, drops stale picks, keeps new ticked", { skip }, async (t) => {
+  const shots = fs.mkdtempSync(path.join(os.tmpdir(), "sb-vault-409-"));
+  t.after(() => fs.rmSync(shots, { recursive: true, force: true }));
   const errors = [];
   let applyBody = null;
   const stateRef = {
@@ -492,17 +629,22 @@ test("StorybookVault 409 stale-apply flow: sends hashes, refreshes, unticks and 
 
       await page.getByTestId("sb-vault-view").waitFor({ state: "visible" });
       await page.getByTestId("sb-vault-conflict-bram_1").locator("input[type=radio]").first().check();
-      await page.getByTestId("sb-vault-apply").click();
+      const [response] = await Promise.all([
+        page.waitForResponse((r) => r.url().endsWith("/vault/apply") && r.request().method() === "POST"),
+        page.getByTestId("sb-vault-apply").click(),
+      ]);
+      assert.equal(response.status(), 409);
 
       // Plain-words banner explaining nothing was applied
       await page.getByTestId("sb-vault-message").waitFor({ state: "visible" });
       assert.match(await page.getByTestId("sb-vault-message").innerText(), /changed while you were looking/i);
 
-      // Client sent beforeHash + afterHash for ready items and hash + baseHash for duplicate pick
+      // Client sent before/after hashes for ready items and option/base/live hashes for the duplicate pick.
       assert.ok(applyBody?.expected?.bram_1?.beforeHash, "expected beforeHash sent for bram_1");
       assert.ok(applyBody?.expected?.bram_1?.afterHash, "expected afterHash sent for bram_1");
       assert.ok(applyBody?.picks?.bram_1?.hash, "expected option hash sent for duplicate pick");
       assert.ok(applyBody?.picks?.bram_1?.baseHash, "expected baseHash sent for duplicate pick");
+      assert.equal(applyBody?.picks?.bram_1?.liveHash, h(CONFLICT_PAYLOAD.conflicts[0].liveText));
 
       // After refresh: bram_1 is unticked and marked "changed since you looked"
       await page.getByTestId("sb-vault-changed-bram_1").waitFor({ state: "visible" });
@@ -520,6 +662,7 @@ test("StorybookVault 409 stale-apply flow: sends hashes, refreshes, unticks and 
       // Duplicate pick on bram_1 was dropped because its option text changed
       assert.equal(await page.getByTestId("sb-vault-conflict-bram_1").locator("input[type=radio]:checked").count(), 0);
       assert.match(await page.getByTestId("sb-vault-conflict-changed-bram_1").innerText(), /changed since you looked/i);
+      await page.screenshot({ path: path.join(shots, "vault-stale-apply-1920x1080.png") });
     },
   );
   assert.deepEqual(errors, [], `Browser errors: ${errors.join("\n")}`);

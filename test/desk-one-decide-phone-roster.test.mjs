@@ -87,7 +87,8 @@ async function emitError(page) {
 }
 
 async function openPhoneWithControlledStream(t, { path, agents = [], registry = REGISTRY, localTeam = null, timelineByAgent = {} }, body) {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  // withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522).
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + path,
       contextOptions: { viewport: { width: 390, height: 844 } },
@@ -140,7 +141,7 @@ async function openPhoneWithControlledStream(t, { path, agents = [], registry = 
   });
 }
 
-test("L3 phone deep link: shows Loading… while roster loads, never flashes gone message, then opens worker chat", { skip, timeout: 60_000 }, async (t) => {
+test("L3 phone deep link: shows Loading… while roster loads, never flashes gone message, then opens worker chat", { skip }, async (t) => {
   const agents = [lead("alpha"), runningWorker("rn-al", "alpha", "main")];
   await openPhoneWithControlledStream(t, { path: "/?riff=1&calm=1&team=alpha&agent=rn-al", agents }, async (page) => {
     await page.getByText("Loading…").waitFor({ timeout: 5_000 });
@@ -153,7 +154,7 @@ test("L3 phone deep link: shows Loading… while roster loads, never flashes gon
   });
 });
 
-test("L3 phone deep link: missing worker in known project opens Overlord chat only after roster loads", { skip, timeout: 60_000 }, async (t) => {
+test("L3 phone deep link: missing worker in known project opens Overlord chat only after roster loads", { skip }, async (t) => {
   const agents = [lead("alpha"), runningWorker("rn-other", "alpha", "main")];
   await openPhoneWithControlledStream(t, { path: "/?riff=1&calm=1&team=alpha&agent=rn-missing", agents }, async (page) => {
     await page.getByText("Loading…").waitFor({ timeout: 5_000 });
@@ -167,7 +168,7 @@ test("L3 phone deep link: missing worker in known project opens Overlord chat on
   });
 });
 
-test("L3 phone deep link: failed roster stream does not stay on Loading… forever", { skip, timeout: 60_000 }, async (t) => {
+test("L3 phone deep link: failed roster stream does not stay on Loading… forever", { skip }, async (t) => {
   await openPhoneWithControlledStream(t, { path: "/?riff=1&calm=1&team=alpha&agent=rn-al" }, async (page) => {
     await page.getByText("Loading…").waitFor({ timeout: 5_000 });
     await emitError(page);
@@ -176,7 +177,7 @@ test("L3 phone deep link: failed roster stream does not stay on Loading… forev
   });
 });
 
-test("idea-3612: finished worker link with known project opens that project's Overlord chat with a note, even if another project was selected", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612: finished worker link with known project opens that project's Overlord chat with a note, even if another project was selected", { skip }, async (t) => {
   const agents = [lead("alpha"), lead("beta"), runningWorker("rn-other", "alpha", "main")];
   const timelineByAgent = {
     "lead-alpha": [{ timestamp: new Date().toISOString(), seqStart: 1, item: { type: "assistant_message", text: "Alpha Overlord ready" } }],
@@ -206,7 +207,7 @@ test("idea-3612: finished worker link with known project opens that project's Ov
   );
 });
 
-test("idea-3612: Back works in one press after a finished worker link and does not bounce back to the dead link", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612: Back works in one press after a finished worker link and does not bounce back to the dead link", { skip }, async (t) => {
   const agents = [lead("alpha"), lead("beta")];
   await openPhoneWithControlledStream(
     t,
@@ -243,7 +244,7 @@ test("idea-3612: Back works in one press after a finished worker link and does n
   );
 });
 
-test("idea-3612: finished worker link with known project and no Overlord shows Start Overlord for that project", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612: finished worker link with known project and no Overlord shows Start Overlord for that project", { skip }, async (t) => {
   const agents = [lead("alpha")]; // beta has no Overlord running
   await openPhoneWithControlledStream(
     t,
@@ -261,7 +262,7 @@ test("idea-3612: finished worker link with known project and no Overlord shows S
   );
 });
 
-test("idea-3612: unknown project keeps gone message and never opens another project's chat", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612: unknown project keeps gone message and never opens another project's chat", { skip }, async (t) => {
   const agents = [lead("alpha"), lead("beta")];
   await openPhoneWithControlledStream(
     t,
@@ -275,7 +276,7 @@ test("idea-3612: unknown project keeps gone message and never opens another proj
   );
 });
 
-test("idea-3612: link with no team whose worker is gone keeps gone message", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612: link with no team whose worker is gone keeps gone message", { skip }, async (t) => {
   const agents = [lead("alpha"), lead("beta")];
   await openPhoneWithControlledStream(
     t,
@@ -290,7 +291,7 @@ test("idea-3612: link with no team whose worker is gone keeps gone message", { s
   );
 });
 
-test("idea-3612: worker opened from Decide keeps gone message and Back to Decide", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612: worker opened from Decide keeps gone message and Back to Decide", { skip }, async (t) => {
   const initialAgents = [lead("alpha"), waitingWorker("rn-wait", "alpha", "main", "Pick A or B")];
   await openPhoneWithControlledStream(
     t,
@@ -315,7 +316,7 @@ test("idea-3612: worker opened from Decide keeps gone message and Back to Decide
   );
 });
 
-test("idea-3612 (Hub457 repro): /?agent=station:timeline without team= opens selected project Overlord with no finished note", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612 (Hub457 repro): /?agent=station:timeline without team= opens selected project Overlord with no finished note", { skip }, async (t) => {
   const agents = [lead("alpha"), lead("beta")];
   const timelineByAgent = {
     "lead-alpha": [{ timestamp: new Date().toISOString(), seqStart: 1, item: { type: "assistant_message", text: "Alpha Overlord for timeline" } }],
@@ -339,7 +340,7 @@ test("idea-3612 (Hub457 repro): /?agent=station:timeline without team= opens sel
   );
 });
 
-test("idea-3612: /?team=beta&agent=station:timeline opens Beta Overlord with no finished note and Back does not bounce", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612: /?team=beta&agent=station:timeline opens Beta Overlord with no finished note and Back does not bounce", { skip }, async (t) => {
   const agents = [lead("alpha"), lead("beta")];
   const timelineByAgent = {
     "lead-alpha": [{ timestamp: new Date().toISOString(), seqStart: 1, item: { type: "assistant_message", text: "Alpha Overlord for timeline" } }],
@@ -371,7 +372,7 @@ test("idea-3612: /?team=beta&agent=station:timeline opens Beta Overlord with no 
   );
 });
 
-test("idea-3612: station:timeline with known project and no Overlord shows Start Overlord without finished note", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612: station:timeline with known project and no Overlord shows Start Overlord without finished note", { skip }, async (t) => {
   const agents = [lead("alpha")];
   await openPhoneWithControlledStream(
     t,
@@ -387,7 +388,7 @@ test("idea-3612: station:timeline with known project and no Overlord shows Start
   );
 });
 
-test("idea-3612: station:timeline with unknown project keeps gone message", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612: station:timeline with unknown project keeps gone message", { skip }, async (t) => {
   const agents = [lead("alpha"), lead("beta")];
   await openPhoneWithControlledStream(
     t,
@@ -401,7 +402,7 @@ test("idea-3612: station:timeline with unknown project keeps gone message", { sk
   );
 });
 
-test("idea-3612: station:try, station:projects, and station:decide open their own phone screens", { skip, timeout: 60_000 }, async (t) => {
+test("idea-3612: station:try, station:projects, and station:decide open their own phone screens", { skip }, async (t) => {
   const agents = [lead("alpha")];
   await openPhoneWithControlledStream(t, { path: "/?team=alpha&agent=station:try", agents, registry: TWO_TEAM_REGISTRY }, async (page) => {
     await page.getByRole("region", { name: "Playable results" }).waitFor({ timeout: 5_000 });

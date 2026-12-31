@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync,
-  renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -121,13 +121,34 @@ function discard(path) {
   try { rmSync(path, { recursive: true, force: true }); } catch {} // open handles on Windows
 }
 
+const sharingBackoff = [20, 40];
+const sharingWait = new Int32Array(new SharedArrayBuffer(4));
+const isSharingError = (err) => err.code === "EPERM" || err.code === "EBUSY";
+
+function renameWithSharingRetry(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try { return renameSync(from, to); }
+    catch (err) {
+      if (!isSharingError(err) || attempt === sharingBackoff.length) throw err;
+      Atomics.wait(sharingWait, 0, 0, sharingBackoff[attempt]);
+    }
+  }
+}
+
+class DependencyInUseError extends Error {
+  constructor(path, cause) {
+    super(`Cannot move installed dependency ${path} (${cause.code}). Stop the running VibeSquad server and runner, then retry the dependency upgrade.`, { cause });
+    this.code = cause.code;
+  }
+}
+
 function samePackage(src, dest) {
   const next = json(join(src, "package.json"));
   const old = json(join(dest, "package.json"));
   return !!next?.version && next.version === old?.version && next.name === old.name;
 }
 
-function replaceEntry(src, dest, workspace, shim, sameLock) {
+function replaceEntry(src, dest, workspace, shim, sameLock, journal) {
   const existing = info(dest);
   const next = info(src);
   if (workspace) {
@@ -142,13 +163,24 @@ function replaceEntry(src, dest, workspace, shim, sameLock) {
   try {
     if (workspace) symlinkSync(workspace, tmp, "junction");
     else cpSync(src, tmp, { recursive: true, verbatimSymlinks: true });
-    if (existing) renameSync(dest, old);
+    if (existing) {
+      try { renameWithSharingRetry(dest, old); }
+      catch (err) {
+        if (!isSharingError(err)) throw err;
+        throw new DependencyInUseError(dest, err);
+      }
+    }
     try { renameSync(tmp, dest); }
     catch (err) {
-      if (existing) renameSync(old, dest);
+      if (existing) renameWithSharingRetry(old, dest);
       throw err;
     }
-    if (existing) discard(old);
+    if (existing) journal.disposable.push(old);
+    journal.undo.push(() => {
+      renameWithSharingRetry(dest, tmp);
+      if (existing) renameWithSharingRetry(old, dest);
+      discard(tmp);
+    });
   } finally {
     discard(tmp);
   }
@@ -162,6 +194,7 @@ function merge(stage, repoRoot, packages) {
   const installed = info(join(dest, pending)) ? null : json(join(dest, hiddenLock))?.packages;
   const stagedNested = nestedPackages(staged);
   const installedNested = nestedPackages(installed);
+  const journal = { undo: [], disposable: [] };
 
   function sameTree(path) {
     if (!sameLockEntry(installed?.[path], packages[path]) ||
@@ -176,11 +209,11 @@ function merge(stage, repoRoot, packages) {
   }
 
   function visit(from, to, group = "") {
-    mkdirSync(to, { recursive: true });
+    if (mkdirSync(to, { recursive: true })) journal.undo.push(() => rmdirSync(to));
     // Never sweep or copy through a scope symlink into another tree.
     if (!info(to).isDirectory()) throw new Error(`Expected real dependency directory: ${to}`);
     for (const name of readdirSync(to)) {
-      if (name.startsWith(".vs-old-")) discard(join(to, name));
+      if (name.startsWith(".vs-old-")) journal.disposable.push(join(to, name));
     }
     for (const name of readdirSync(from)) {
       if (name === hiddenLock || name.startsWith(".vs-")) continue;
@@ -194,20 +227,37 @@ function merge(stage, repoRoot, packages) {
         const pkg = packages[path];
         const workspace = pkg?.link ? resolve(repoRoot, safePath(pkg.resolved)) : null;
         const shim = group === ".bin";
-        replaceEntry(source, target, workspace, shim, !workspace && !shim && sameTree(path));
+        replaceEntry(source, target, workspace, shim, !workspace && !shim && sameTree(path), journal);
       }
     }
   }
 
-  mkdirSync(dest, { recursive: true });
+  const createdDest = mkdirSync(dest, { recursive: true });
   if (!info(dest).isDirectory()) throw new Error(`Expected real dependency directory: ${dest}`);
-  // Invalidate the previous digest before the first swap. An interrupted merge must not pass
-  // either the old stamp check or the hidden-lock fallback on retry.
-  atomicWrite(dest, pending, "1");
+  // The marker disables both lock checks until the upgrade or rollback is complete.
+  const marker = join(dest, pending);
+  const wasIncomplete = info(marker);
+  if (!wasIncomplete) atomicWrite(dest, pending, "1");
+  try { visit(src, dest); }
+  catch (err) {
+    if (err instanceof DependencyInUseError) {
+      try {
+        for (const undo of journal.undo.reverse()) undo();
+        if (!wasIncomplete) rmSync(marker);
+        if (createdDest) rmdirSync(dest);
+      } catch (rollbackError) {
+        throw new Error(`${err.message} Rollback failed: ${rollbackError.message}`, { cause: err });
+      }
+    } else {
+      rmSync(join(dest, stamp), { force: true });
+      for (const path of journal.disposable) discard(path);
+    }
+    throw err;
+  }
   rmSync(join(dest, stamp), { force: true });
-  visit(src, dest);
   atomicWrite(dest, hiddenLock, lock);
-  rmSync(join(dest, pending));
+  rmSync(marker);
+  for (const path of journal.disposable) discard(path);
 }
 
 function resolveDepsCacheDir({ repoRoot, env = process.env, lockDir }) {

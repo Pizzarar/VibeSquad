@@ -670,3 +670,186 @@ test("conference-room allows starting a round during restart drain, records/clea
   assert.equal(finRes.round.status, "done");
   assert.equal(finRes.round.serverPid, undefined, "retry finalizer cleared serverPid on done");
 });
+
+test("M1: liveConferenceRounds budgets active finalizer recovery and preserved-reply manual retries as 20m finalizers", async () => {
+  const home = mkHome("vs-conf-drain-m1-");
+  const now = Date.parse("2026-12-31T00:00:00.000Z");
+  const fifteenMinAgo = new Date(now - 15 * 60_000).toISOString();
+  const capOpts = { disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" };
+  const avail = guestSeats(capOpts).filter((s) => s.available);
+  const seatA = avail[0];
+  const seatB = avail[1] ?? avail[0];
+  const baseRoom = {
+    id: "room-m1",
+    title: "Recovery Room",
+    squad: "vibesquad",
+    lineup: [seatA, seatB],
+    finalizer: 0,
+  };
+  const writeRooms = (rooms) => fs.writeFileSync(path.join(home, CONFERENCE_ROOMS_FILE), JSON.stringify({ rooms }));
+
+  // 1) Automatic recovery carrying finalizationNotice with finalizer reply still present -> 20m finalizer.
+  writeRooms([{
+    ...baseRoom,
+    rounds: [{
+      roundId: "r-auto",
+      status: "running",
+      seatStartedAt: fifteenMinAgo,
+      serverPid: process.pid,
+      finalizationNotice: "The finalizer timed out. Asking Carbon to finalize.",
+      replies: [{ seatIndex: 0, seat: seatA, status: "timeout", text: "" }],
+    }],
+  }]);
+  let live = liveConferenceRounds(home, { now, alive: () => true });
+  assert.equal(live.length, 1);
+  assert.equal(live[0].isFinalizer, true);
+  assert.equal(live[0].seatLimitMs, CONFERENCE_FINALIZER_TIMEOUT_MS);
+  assert.equal(live[0].seatIndex, 0);
+
+  // 2) Manual retry with finalizerRetry=true and preserved contributing reply at seatIndex=0 -> 20m finalizer.
+  writeRooms([{
+    ...baseRoom,
+    rounds: [{
+      roundId: "r-manual",
+      status: "running",
+      seatStartedAt: fifteenMinAgo,
+      serverPid: process.pid,
+      finalizerRetry: true,
+      replies: [
+        { seatIndex: 0, seat: seatA, status: "ok", text: "Preserved prose" },
+        { seatIndex: 1, seat: seatB, status: "ok", text: "Other seat prose" },
+      ],
+    }],
+  }]);
+  live = liveConferenceRounds(home, { now, alive: () => true });
+  assert.equal(live.length, 1);
+  assert.equal(live[0].isFinalizer, true);
+  assert.equal(live[0].seatLimitMs, CONFERENCE_FINALIZER_TIMEOUT_MS);
+  assert.equal(live[0].seatIndex, 0);
+
+  // 3) After seat 0's finalizer retry finishes (finalizerRetry cleared), seat 1 is budgeted as a 10m normal seat.
+  writeRooms([{
+    ...baseRoom,
+    rounds: [{
+      roundId: "r-next-seat",
+      status: "running",
+      seatStartedAt: new Date(now - 5 * 60_000).toISOString(),
+      serverPid: process.pid,
+      finalizerNotice: "Finalizer (Seat 1) answered without a Slate. The retry did not write a Slate.",
+      replies: [{ seatIndex: 0, seat: seatA, status: "ok", text: "Seat 0 prose" }],
+    }],
+  }]);
+  live = liveConferenceRounds(home, { now, alive: () => true });
+  assert.equal(live.length, 1);
+  assert.equal(live[0].isFinalizer, false);
+  assert.equal(live[0].seatLimitMs, CONFERENCE_SEAT_TIMEOUT_MS);
+  assert.equal(live[0].seatIndex, 1);
+
+  // 4) Real startRetryFinalizer preserves contributing reply at seat 0 and sets finalizerRetry=true.
+  const retryStarted = Promise.withResolvers();
+  const releaseRetry = Promise.withResolvers();
+  let calls = 0;
+  const svc = createConferenceRoom({
+    baseHome: home,
+    capOpts,
+    runGuest: async () => {
+      calls += 1;
+      if (calls <= 2) return { ok: true, text: `reply-${calls}` };
+      if (calls === 3) return { ok: true, text: "seat-1-reply" };
+      retryStarted.resolve();
+      await releaseRetry.promise;
+      return { ok: true, text: "final\n```slate\nsummary\n```" };
+    },
+  });
+  const created = await svc.create({ title: "Live M1", squad: "vibesquad", lineup: [seatA, seatB], finalizer: 0 });
+  await svc.round(created.id, { message: "go" });
+  const retry = await svc.startRetryFinalizer(created.id);
+  await retryStarted.promise;
+  const liveRetry = liveConferenceRounds(home, { now: Date.now(), alive: () => true }).find(r => r.roomId === created.id);
+  assert.equal(liveRetry.isFinalizer, true);
+  assert.equal(liveRetry.seatLimitMs, CONFERENCE_FINALIZER_TIMEOUT_MS);
+  assert.equal(liveRetry.seatIndex, 0);
+  releaseRetry.resolve();
+  await retry.done;
+});
+
+test("idea-4515 M1: completed finalizationNotice does not keep finalizer budget for subsequent seats", () => {
+  const home = mkHome("vs-conf-drain-4515-");
+  const now = Date.parse("2026-12-31T02:00:00.000Z");
+  const fiveMinAgo = new Date(now - 5 * 60_000).toISOString();
+  const fifteenMinAgo = new Date(now - 15 * 60_000).toISOString();
+  const baseRoom = {
+    id: "room-4515",
+    title: "Three Seat Recovery",
+    squad: "vibesquad",
+    lineup: [
+      { provider: "claude", model: "opus", label: "Seat 1" },
+      { provider: "gemini", model: "pro", label: "Seat 2" },
+      { provider: "codex", model: "gpt-5", label: "Seat 3" },
+    ],
+    finalizer: 0,
+  };
+  const twoReplies = [
+    { seatIndex: 0, status: "ok", text: "Seat 1 prose" },
+    { seatIndex: 1, status: "ok", text: "Seat 2 prose" },
+  ];
+  const completedNotice = "Finalizer (Seat 1) timed out. The retry did not write a Slate.";
+  const completedWithAskPrefix = "The finalizer timed out. Asking Seat 1 to finalize. The retry wrote the Slate.";
+
+  // Completed finalizationNotice with seat 3 running at minute 15 -> past 10m + 2m grace, not live.
+  writeRooms(home, [{
+    ...baseRoom,
+    rounds: [{
+      roundId: "r-completed-15m",
+      status: "running",
+      seatStartedAt: fifteenMinAgo,
+      serverPid: process.pid,
+      finalizationNotice: completedNotice,
+      replies: twoReplies,
+    }],
+  }]);
+  assert.deepEqual(liveConferenceRounds(home, { now, alive: () => true }), []);
+
+  // Same fixture at minute 5 -> seat 3 budgeted as a normal 10m seat, not seat 1 as finalizer.
+  writeRooms(home, [{
+    ...baseRoom,
+    rounds: [{
+      roundId: "r-completed-5m",
+      status: "running",
+      seatStartedAt: fiveMinAgo,
+      serverPid: process.pid,
+      finalizationNotice: completedWithAskPrefix,
+      replies: twoReplies,
+    }],
+  }]);
+  let live = liveConferenceRounds(home, { now, alive: () => true });
+  assert.equal(live.length, 1);
+  assert.equal(live[0].isFinalizer, false);
+  assert.equal(live[0].seatLimitMs, CONFERENCE_SEAT_TIMEOUT_MS);
+  assert.equal(live[0].seatIndex, 2);
+
+  // In-flight legacy finalizationNotice phrases still keep the 20m finalizer budget on seat 1.
+  for (const notice of [
+    "The finalizer timed out. Asking Seat 1 to finalize.",
+    "The finalizer timed out. Asking Seat 1 to finalize again.",
+    "Finalizer (Seat 1) answered without a Slate. Started one retry of this seat.",
+    "The finalizer failed. Retrying the finalizer once.",
+  ]) {
+    writeRooms(home, [{
+      ...baseRoom,
+      rounds: [{
+        roundId: "r-inflight",
+        status: "running",
+        seatStartedAt: fifteenMinAgo,
+        serverPid: process.pid,
+        finalizationNotice: notice,
+        replies: twoReplies,
+      }],
+    }]);
+    live = liveConferenceRounds(home, { now, alive: () => true });
+    assert.equal(live.length, 1, `expected live for in-flight notice: ${notice}`);
+    assert.equal(live[0].isFinalizer, true);
+    assert.equal(live[0].seatLimitMs, CONFERENCE_FINALIZER_TIMEOUT_MS);
+    assert.equal(live[0].seatIndex, 0);
+  }
+});

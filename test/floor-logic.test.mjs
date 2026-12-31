@@ -758,11 +758,63 @@ test("moving card separates current turn clock from total age, shows check loop,
   assert.equal(card.checkRound, 9);
   assert.equal(card.failedChecks, 8);
   assert.equal(card.checkLoopLabel, "Check 9 · failed 8 times");
-  // UX M1: Moving card counts & piece list reflect the whole feature (same as Inspect).
-  assert.equal(card.stepRatio, "0 done · 4 left");
-  assert.equal(card.stepText, "0 done · 4 left · Running tests");
-  assert.equal(card.pieces.length, 4);
+  assert.equal(card.stepRatio, null);
+  assert.equal(card.stepText, "Running tests");
+  assert.deepEqual(card.chunks.map((chunk) => chunk.state), ["now"]);
+  assert.equal(card.pieces.length, 0);
+  assert.equal(m.inspectors[card.key].stepRatio, null);
   assert.doesNotMatch(card.stepText ?? "", /Step \d+\/\d+/);
+});
+
+test("Moving now uses the displayed worker's current run when turn metadata is missing", () => {
+  const runStart = NOW - 8 * 60_000;
+  const featureStart = NOW - 24 * 60 * 60_000;
+  const worker = makeAgent("review-live", {
+    labels: { profile: "Review", unit: "check-guard", feature: "Guard hardening" },
+    createdAt: new Date(featureStart).toISOString(),
+  });
+  const input = {
+    status: makeStatus({ work: [{
+      workId: "check-guard", project: P, lane: "core", state: "review",
+      dispatch: { attempts: [
+        { profile: "Review", agentId: "review-old", ts: new Date(featureStart).toISOString(), outcome: "failed" },
+        { profile: "Review", agentId: worker.id, ts: new Date(runStart).toISOString() },
+      ] },
+    }] }),
+    views: [makeView([{ id: "core", members: [makeMember(worker, { agentType: "review" })] }])],
+  };
+  const findCard = () => build(input).moving.find((item) => item.agentId === worker.id);
+  const card = findCard();
+  assert.equal(card?.turnStartedAt, runStart);
+  assert.equal(card.turnElapsedText, "8 min");
+  assert.equal(card.startedAt, featureStart);
+
+  input.status.work[0].dispatch.attempts[1].ts = new Date(NOW + 60_000).toISOString();
+  assert.equal(findCard()?.turnElapsedText, null, "omit the turn age when no credible timestamp is available");
+});
+
+test("Moving now counts a live manual review after scheduler failures once", () => {
+  const previous = makeAgent("review-8", {
+    status: "error", labels: { profile: "Review", unit: "guard-check", "vs.scheduler-attempt": "attempt-8" },
+  });
+  const current = makeAgent("review-9", {
+    labels: { profile: "Review", unit: "guard-check", "vs.review-branch": "guard-branch" },
+  });
+  const other = makeAgent("review-other", {
+    status: "error", labels: { profile: "Review", unit: "other-check", "vs.review-branch": "guard-branch" },
+  });
+  const model = build({
+    status: makeStatus({ work: [{
+      workId: "guard-check", project: P, lane: "core", state: "review",
+      dispatch: { branch: "guard-branch", attempts: Array.from({ length: 8 }, (_, i) => ({
+        id: `attempt-${i + 1}`, profile: "Review", agentId: `scheduled-${i + 1}`,
+        ts: new Date(NOW - (i + 1) * 60_000).toISOString(), outcome: "failed",
+      })) },
+    }] }),
+    views: [makeView([{ id: "core", members: [previous, current, other].map((agent) => makeMember(agent, { agentType: "review" })) }])],
+  });
+  const card = model.moving.find((item) => item.agentId === current.id);
+  assert.equal(card?.checkLoopLabel, "Check 9 · failed 8 times");
 });
 
 test("multi-step own job orders filled bars before active so Step X/Y always agrees with bars", () => {
@@ -3326,7 +3378,7 @@ test("round 10 M4: recorded code beats generic text and free text never creates 
   assert.equal(codeUb.reason, "The work changed before this run could start", "recorded DISPATCH_STALE code must beat generic worker error text");
 });
 
-test("round 10 L1, m1, m5, m6, m7: numeric Inspect order, feature title, stalled card reason, >4 piece list, urgent Unblock ahead of 6th question", () => {
+test("round 10: numeric Map Inspect order, job-scoped card, stalled reason, and urgent Unblock", () => {
   const items = [];
   const laneNext = [];
   const hist = [];
@@ -3398,11 +3450,8 @@ test("round 10 L1, m1, m5, m6, m7: numeric Inspect order, feature title, stalled
   // m1: card exposes featureTitle when different from job title.
   assert.equal(card.featureTitle, "Full Harbor");
 
-  // m6: >4 piece card lists current piece first, then next ones by number; finished pieces omitted.
-  assert.equal(card.pieces[0]?.state === "now" || card.pieces[0]?.state === "stalled", true, "m6: current piece must be first");
-  assert.match(card.pieces[0]?.title ?? "", /tide tables/i);
-  assert.match(card.pieces[1]?.title ?? "", /piece 75$/i);
-  assert.equal(card.pieces.some((p) => p.state === "done"), false, "m6: finished pieces must be omitted while others remain");
+  assert.deepEqual(card.pieces, [], "the job has no recorded substeps");
+  assert.deepEqual(card.chunks.map((chunk) => chunk.state), ["now"]);
 
   // m5: stalled feature with no pieces carries its reason on the moving card.
   const stalledCard = m.moving.find((c) => c.title === "Floor refinement");
@@ -4159,11 +4208,11 @@ test("round 17 M1: applyReviewVerdictsResponse keeps ref on same rev, replaces o
   assert.equal(olderServer.statusPatch.reviewVerdicts, initialMap);
   assert.equal(olderServer.statusPatch.reviewVerdictsStale, true);
 
-  // Missing verdicts and mismatched rev: must not wipe kept map, marks stale, next request asks for everything.
+  // A different advertised revision invalidates the old snapshot even if the new map was missing.
   const mismatched = applyReviewVerdictsResponse(step1.cache, "proj-a", { reviewVerdictsRev: "rev-other" });
-  assert.equal(mismatched.cache.map, initialMap);
+  assert.equal(mismatched.cache.map, undefined);
   assert.equal(mismatched.cache.rev, "");
-  assert.equal(mismatched.statusPatch.reviewVerdicts, initialMap);
+  assert.equal(mismatched.statusPatch.reviewVerdicts, undefined);
   assert.equal(mismatched.statusPatch.reviewVerdictsStale, true);
 
   // Full map in answer REPLACES kept map (removed verdict disappears) and clears stale.
@@ -5461,8 +5510,7 @@ test("floor-reachable item 5: branch/unit-id moving names prefer shared feature 
     withFeat.checkingStrip.map(c => c.title).sort(),
     ["MCP Tool Guard", "One restart at a time"],
   );
-  assert.ok(mutexCard.pieces.every(p => !/solid w42/i.test(p.title)), `piece chips must not leak branch id: ${JSON.stringify(mutexCard.pieces)}`);
-  assert.ok(mutexCard.pieces.some(p => p.title === "One restart at a time"), `expected branch piece chip lifted to feature title: ${JSON.stringify(mutexCard.pieces)}`);
+  assert.deepEqual(mutexCard.pieces, [], "a sibling feature piece does not create a step list");
 
   // 2. When no title/feature exists at all, drop leading w<digits>- after solid-.
   const noFeat = build({

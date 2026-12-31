@@ -74,6 +74,58 @@ test('every profile provider has a registered adapter (aliases included)', () =>
   assert.deepEqual(Object.keys(ACP_PROVIDERS).sort(), ['antigravity-cli', 'codex', 'grok', 'opencode']);
 });
 
+test('ACP spawn defaults native auto-compaction and respects provider settings', async (t) => {
+  const compactKey = 'model_auto_compact_token_limit';
+  const agyKey = 'AGY_CLI_AUTO_COMPACT_OVERRIDE';
+  for (const [label, provider, overrides, files, expected, resume] of [
+    ['Antigravity default', 'agy', {}, {}, '220000'],
+    ['Antigravity environment override', 'antigravity-cli', { [agyKey]: '75%' }, {}, '75%'],
+    ['Codex merges the default into bridge config', 'codex', { CODEX_CONFIG: '{"model":"configured"}' }, {}, { model: 'configured', [compactKey]: 220_000 }],
+    ['Codex bridge override', 'codex', { CODEX_CONFIG: JSON.stringify({ [compactKey]: 180_000 }) }, {}, { [compactKey]: 180_000 }],
+    ['Codex home config override', 'codex', {}, { 'home/config.toml': `"${compactKey}" = 180000\n` }, {}],
+    ['Codex ancestor project override', 'codex', {}, { 'project/.codex/config.toml': `${compactKey} = 180000\n` }, {}],
+    ['OpenCode retains its environment', 'opencode', {}, {}, undefined],
+    ['Codex resume default', 'codex', {}, {}, { [compactKey]: 220_000 }, 'saved-session'],
+    ['Antigravity resume default', 'antigravity-cli', {}, {}, '220000', 'saved-session'],
+  ]) {
+    await t.test(label, async () => {
+      const root = tmp();
+      const cwd = path.join(root, 'project', 'nested');
+      mkdirSync(cwd, { recursive: true });
+      // Restrict config reads to fixtures, including during system and ancestor lookups.
+      const configs = new Map(Object.entries(files).map(([relative, content]) => [path.join(root, relative), content]));
+      const readCodexConfig = (file) => {
+        if (configs.has(file)) return configs.get(file);
+        throw Object.assign(new Error(`No fixture for ${file}`), { code: 'ENOENT' });
+      };
+      const spawnImpl = fakeSpawn((m, child) => {
+        if (m.method === 'initialize') {
+          child.stdin.once('end', () => child.emit('exit', 0, null));
+          child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+        }
+        if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+        if (m.method === 'session/resume') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      });
+      const env = { CODEX_HOME: path.join(root, 'home'), ...overrides };
+      const adapter = createAcpAdapter({ spawnImpl, provider, mcp: false, resolved: { file: '/bin/fake', args: [] }, readCodexConfig });
+      const handle = adapter.start({ cwd, env, resume, emit() {}, onExit() {} });
+      try {
+        await handle.ready;
+        if (resume) {
+          const sessionCalls = spawnImpl.last.written.filter((m) => m.method.startsWith('session/'));
+          assert.deepEqual(sessionCalls.map((m) => m.method), ['session/resume']);
+          assert.equal(sessionCalls[0].params.sessionId, resume);
+        }
+        const launched = spawnImpl.calls[0].opts.env;
+        assert.deepEqual(provider === 'codex' ? JSON.parse(launched.CODEX_CONFIG ?? '{}') : launched[agyKey], expected);
+        assert.deepEqual(env, { CODEX_HOME: path.join(root, 'home'), ...overrides });
+      } finally {
+        handle.kill();
+      }
+    });
+  }
+});
+
 test('pickModel: exact id, variant suffix (prefers medium), provider/model, unknown', () => {
   const av = ['gemini-4-argon-low', 'gemini-4-argon-medium', 'gemini-4-argon-high', 'deepseek/deepseek-flash'].map((modelId) => ({ modelId }));
   assert.equal(pickModel('gemini-4-argon-high', av), 'gemini-4-argon-high');
@@ -435,7 +487,7 @@ for (const method of ['session/resume', 'session/load']) {
     const model = 'gpt-6.2-sol';
     const effort = 'high';
     const sessionId = 'saved-codex-thread';
-    const inheritedConfig = { model: 'gpt-6.3-astra', model_reasoning_effort: 'low', features: { example: true } };
+    const inheritedConfig = { model: 'gpt-6.3-astra', model_reasoning_effort: 'low', model_auto_compact_token_limit: 190_000, features: { example: true } };
     const originalConfig = process.env.CODEX_CONFIG;
     process.env.CODEX_CONFIG = JSON.stringify(inheritedConfig);
     t.after(() => {
@@ -1036,7 +1088,11 @@ test('K2b agy: a bare /compact ending in end_turn -> synthesized compacted befor
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 150000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
     // the probe: /compact's usage_update reads ABOVE the pre-compact size (it is the summarizer call's prompt)
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 152000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 3000, cachedReadTokens: 147000, outputTokens: 4000 } } }); },
-    (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 41000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
+    (c, m) => {
+      upd(c, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The last number was 152000.' } });
+      upd(c, { sessionUpdate: 'usage_update', used: 41000, size: 1048576 });
+      c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    },
   ]);
   await settle();
   const n0 = runner.timeline(id).length;
@@ -1163,6 +1219,77 @@ test('K2b opencode: the opencode/compaction completed marker -> one compacted (n
 });
 
 // --- idea-3850: stale pre-compaction usage_update on agy's next turn (in-process and across park/resume) ---
+test('idea-3860 agy: a dropped post-compact reading recovers from the current planner response without turn totals', async (t) => {
+  const home = tmp();
+  const dir = path.join(home, '.gemini', 'antigravity-cli', 'brain', 'S', '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  const transcript = path.join(dir, 'transcript.jsonl');
+  const planner = (input, cache, output) => JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: input, cache_read_tokens: cache, output_tokens: output }) + '\n';
+  process.env.VS_AGY_HOME = home;
+  t.after(() => { delete process.env.VS_AGY_HOME; });
+  const { runner, id } = usageHarness('antigravity-cli', 'gemini-4-neon-low', [
+    (c, m) => c.push({ id: m.id, result: { stopReason: 'end_turn' } }),
+    (c, m) => {
+      writeFileSync(transcript, planner(200000, 0, 5000));
+      c.push({ id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 200000, outputTokens: 5000 } } });
+    },
+    (c, m) => {
+      upd(c, { sessionUpdate: 'usage_update', used: 205000, size: 1048576 });
+      upd(c, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Checking context' } });
+      appendFileSync(transcript, planner(2000, 48000, 100));
+      c.push({ id: m.id, result: { stopReason: 'end_turn' } });
+    },
+  ]);
+  t.after(() => runner.shutdown());
+  await settle();
+  runner.send(id, '/compact');
+  await settle();
+  const start = runner.timeline(id).length;
+  runner.send(id, 'resume work');
+  await settle();
+  const usage = runner.timeline(id).slice(start).filter((e) => e.type === 'usage');
+  assert.deepEqual(usage.map((e) => [e.contextTokens, e.inputTokens, e.estimated, e.compacted]), [[50100, undefined, undefined, undefined]]);
+  assert.equal(runner.status(id).usage.compacted, undefined);
+});
+
+for (const toolCall of [false, true]) {
+  test(`idea-3860 agy: a lone unverified reading with ${toolCall ? 'a tool call' : 'an empty turn'} stays hidden`, async (t) => {
+    const home = tmp();
+    const dir = path.join(home, '.gemini', 'antigravity-cli', 'brain', 'S', '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'transcript.jsonl'), '{"type":"PLANNER_RESPONSE","input_tokens":200000,"output_tokens":5000}\n');
+    process.env.VS_AGY_HOME = home;
+    t.after(() => { delete process.env.VS_AGY_HOME; });
+    const { runner, id } = usageHarness('antigravity-cli', 'gemini-4-neon-low', [
+      (c, m) => c.push({ id: m.id, result: { stopReason: 'end_turn' } }),
+      (c, m) => c.push({ id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 200000, outputTokens: 5000 } } }),
+      (c, m) => {
+        upd(c, { sessionUpdate: 'usage_update', used: 205000, size: 1048576 });
+        if (toolCall) upd(c, { sessionUpdate: 'tool_call', toolCallId: 'tc', title: 'read', kind: 'read' });
+        c.push({ id: m.id, result: { stopReason: 'end_turn' } });
+      },
+      (c, m) => {
+        upd(c, { sessionUpdate: 'usage_update', used: 205000, size: 1048576 });
+        upd(c, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Resuming' } });
+        upd(c, { sessionUpdate: 'usage_update', used: 48000, size: 1048576 });
+        c.push({ id: m.id, result: { stopReason: 'end_turn' } });
+      },
+    ]);
+    t.after(() => runner.shutdown());
+    await settle();
+    runner.send(id, '/compact');
+    await settle();
+    const start = runner.timeline(id).length;
+    runner.send(id, 'first post-compact turn');
+    await settle();
+    assert.deepEqual(runner.timeline(id).slice(start).filter((e) => e.type === 'usage'), []);
+    assert.equal(runner.status(id).usage.compacted, true);
+    runner.send(id, 'next turn');
+    await settle();
+    assert.deepEqual(runner.timeline(id).slice(start).filter((e) => e.type === 'usage').map((e) => e.contextTokens), [48000]);
+  });
+}
+
 test('idea-3850 agy: stale pre-compact usage_update before thought is held and dropped; real reading after thought replaces estimate (across park/resume and in-process)', async () => {
   // Production order (rn-1b1b8b8a5d67 seq 2721-2736, rn-0a7e4ff998b1 seq 4173-4189):
   // /compact -> compacted + usage(est,cmp) -> parked -> resumed new process -> usage_update(208193) -> thought -> usage_update(51494) -> tool_call -> end_turn
@@ -1299,7 +1426,7 @@ test('idea-3850 agy: stale pre-compact usage_update followed by errored turn nev
   assert.equal(runner.status(id).usage.compacted, undefined);
 });
 
-test('idea-3850 agy: context really still large after compacting becomes a real reading immediately (including 300k hard cap and direct tool_call)', async () => {
+test('idea-3850 agy: context still large after compacting is reported (including 300k hard cap and direct tool_call)', async (t) => {
   // 1) Compaction freed little (200k -> 185k), then 300k hard cap (310k -> 305k)
   const { runner, id } = usageHarness('antigravity-cli', 'gemini-4-neon-low', [
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 200000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
@@ -1340,7 +1467,12 @@ test('idea-3850 agy: context really still large after compacting becomes a real 
     [[305000, false, false]],
   );
 
-  // 2) Direct tool_call without thought/output: both single real usage_update (seq 1350) and stale+real usage_update (seq 617)
+  // 2) Direct tool_call without thought/output: a single update needs transcript evidence, while a second update is already accepted.
+  const home = tmp();
+  const dir = path.join(home, '.gemini', 'antigravity-cli', 'brain', 'S', '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  process.env.VS_AGY_HOME = home;
+  t.after(() => { delete process.env.VS_AGY_HOME; });
   const { runner: r2, id: id2 } = usageHarness('antigravity-cli', 'gemini-4-neon-low', [
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 190000, size: 1048576 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },
     (c, m) => { c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 191000, outputTokens: 5000 } } }); },
@@ -1348,6 +1480,7 @@ test('idea-3850 agy: context really still large after compacting becomes a real 
     (c, m) => {
       upd(c, { sessionUpdate: 'usage_update', used: 182000, size: 1048576 });
       upd(c, { sessionUpdate: 'tool_call', toolCallId: 'tc1', title: 'bash', kind: 'execute' });
+      appendFileSync(path.join(dir, 'transcript.jsonl'), '{"type":"PLANNER_RESPONSE","input_tokens":181900,"output_tokens":100}\n');
       c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
     },
     (c, m) => { c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 191000, outputTokens: 5000 } } }); },
@@ -1831,6 +1964,39 @@ test('stderr tail reaches the agent error event on an RPC error without data', a
   assert.ok(!err.message.includes('sk-secret'));
 });
 
+test('Codex RPC turn failure ends before an already queued prompt completes', async () => {
+  let firstPrompt;
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+    if (m.method === 'session/prompt') {
+      if (firstPrompt === undefined) firstPrompt = m.id;
+      else child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    }
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
+  try {
+    const id = runner.create({ provider: 'codex', cwd: '.', prompt: 'First prompt' });
+    await tick();
+    assert.ok(firstPrompt);
+    runner.send(id, 'Follow-up');
+    await tick();
+    spawnImpl.last.push({ jsonrpc: '2.0', id: firstPrompt, error: {
+      code: -32603, message: 'Internal error', data: { message: 'Codex turn failed.' },
+    } });
+    await tick();
+    const state = { status: 'initializing', errored: false };
+    const outcomes = runner.timeline(id).map(e => reduceTurn(state, e))
+      .filter(e => e?.kind === 'turn_ended').map(e => e.outcome);
+    assert.deepEqual(outcomes, [
+      { kind: 'failed', error: { message: 'Internal error: Codex turn failed.' } },
+      { kind: 'completed' },
+    ]);
+  } finally {
+    runner.shutdown();
+  }
+});
+
 // astra-a0: codex receives the spawn's effort via codex-acp's reasoning_effort (thought_level) configOption, set after the model.
 const effortSpawn = (efforts, current = 'medium') => fakeSpawn((m, child) => {
   if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { agentCapabilities: { sessionCapabilities: { resume: {} } } } });
@@ -2048,7 +2214,14 @@ for (const source of ['reported', 'estimated']) {
 
 // idea-3024 H1: attested Tier A Codex Review fails closed on unverified reasoning_effort, and starts cleanly when confirmed.
 const codexTierARun = async ({ model = 'gpt-6.2-sol', thinkingOptionId = 'high', attestedEffort = 'high', handler }) => {
-  const spawnImpl = fakeSpawn(handler);
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'session/set_mode') {
+      assert.equal(m.params.modeId, 'read-only');
+      child.push({ jsonrpc: '2.0', id: m.id, result: { currentModeId: 'read-only' } });
+    } else {
+      handler(m, child);
+    }
+  });
   const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
   const id = runner.create({
     provider: 'codex',
@@ -2473,4 +2646,109 @@ test('idea-3116/3117: Tier A and non-default attested Review efforts still fail 
     assert.ok(emptyOpts.tl.some((e) => e.type === 'error' && /effort "default" not offered/i.test(e.message)));
     emptyOpts.runner.shutdown();
   }
+});
+
+test('ACP owner receipts follow session/prompt acceptance and rejection', async () => {
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { opencode: fakeAdapter(spawnImpl, 'opencode') } });
+  try {
+    const id = runner.create({ provider: 'opencode', cwd: '.', meta: { labels: { role: 'lead', team: 'sample', lane: 'sample' } } });
+    runner.send(id, 'accepted', { owner: true });
+    await tick();
+    const child = spawnImpl.last;
+    let prompt = child.written.findLast(row => row.method === 'session/prompt');
+    assert.ok(prompt);
+    assert.equal(runner._fold(id).ownerInputs.size, 1, 'writing an RPC only leaves an outstanding receipt');
+    child.push({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } });
+    await tick();
+    assert.equal(runner._fold(id).ownerInputs.size, 0);
+
+    runner.send(id, 'capped', { owner: true });
+    await tick();
+    prompt = child.written.findLast(row => row.method === 'session/prompt');
+    child.push({ jsonrpc: '2.0', id: prompt.id, error: { code: -32603, message: 'quota exhausted' } });
+    await tick();
+    assert.deepEqual(runner.undeliveredOwnerInputs().map(row => row.text), ['capped']);
+
+    runner.send(id, 'started before disconnect', { owner: true });
+    await tick();
+    child.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'S',
+      update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'started before disconnect' } } } });
+    child.kill();
+    assert.deepEqual(runner.undeliveredOwnerInputs().map(row => row.text), ['capped']);
+  } finally {
+    runner.shutdown();
+  }
+});
+
+for (const chunk of ['agent_message_chunk', 'agent_thought_chunk']) {
+  test(`ACP confirms an owner receipt on ${chunk} before disconnect`, async () => {
+    const spawnImpl = fakeSpawn((m, child) => {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+    });
+    const runner = new Runner({ dir: tmp(), adapters: { opencode: fakeAdapter(spawnImpl, 'opencode') } });
+    try {
+      const id = runner.create({ provider: 'opencode', cwd: '.', meta: { labels: { role: 'lead', team: 'sample', lane: 'sample' } } });
+      runner.send(id, 'started before disconnect', { owner: true });
+      await tick();
+      const child = spawnImpl.last;
+      assert.ok(child.written.some(row => row.method === 'session/prompt'));
+      const update = { sessionUpdate: chunk, content: { type: 'text', text: 'started' } };
+      child.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'other', update } });
+      assert.equal(runner._fold(id).ownerInputs.size, 1);
+      child.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'S', update } });
+      child.kill();
+      assert.deepEqual(runner.undeliveredOwnerInputs(), []);
+    } finally {
+      runner.shutdown();
+    }
+  });
+}
+
+test('ACP preserves rules and queued steers if an owner receipt settles before dispatch', { timeout: 5000 }, async (t) => {
+  const home = tmp();
+  writeFileSync(path.join(home, 'profiles.json'), JSON.stringify({ providers: { budgets: { 'opencode-xai': { usdMonth: 1 } } } }));
+  const model = 'xai/grok-4.7[high]';
+  const dispatched = new EventEmitter();
+  const events = [];
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', models: { currentModelId: model, availableModels: [{ modelId: model }] } } });
+    if (m.method === 'session/prompt') dispatched.emit('prompt', m);
+  });
+  let pending = true;
+  let first = true;
+  const handle = fakeAdapter(spawnImpl, 'opencode').start({
+    id: 'rn-acp-settled', cwd: '.', model, budgetHome: home, systemPrompt: 'Initial rules', env: {},
+    emit(type, fields) {
+      events.push({ type, ...fields });
+      if (first && type === 'status' && fields.status === 'running') {
+        pending = false;
+        first = false;
+      }
+    },
+    onExit() {},
+  });
+  t.after(() => handle.kill());
+  const ownerReceipt = { pending: () => pending, settle() {} };
+  const firstPrompt = once(dispatched, 'prompt');
+  handle.send('settled before meter', { ownerReceipt });
+  handle.send('first dispatched');
+  const [sentFirst] = await firstPrompt;
+  assert.equal(sentFirst.params.prompt[0].text, 'Initial rules\n\nfirst dispatched');
+  assert.equal(events.filter(e => e.type === 'meter_start').length, 1);
+
+  const secondPrompt = once(dispatched, 'prompt');
+  handle.send('keep this steer', { steerOnly: true, inputSeq: 17 });
+  handle.send('settled behind steer', { ownerReceipt });
+  handle.send('next dispatched');
+  spawnImpl.last.push({ jsonrpc: '2.0', id: sentFirst.id, result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } } });
+  const [sentSecond] = await secondPrompt;
+  assert.equal(sentSecond.params.prompt[0].text, 'keep this steer\n\nnext dispatched');
+  assert.equal(events.filter(e => e.type === 'meter_start').length, 2);
+  assert.equal(events.filter(e => e.type === 'meter_interrupted').length, 0);
 });

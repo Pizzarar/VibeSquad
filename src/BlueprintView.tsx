@@ -115,9 +115,6 @@ function isBinaryPreviewBytes(bytes: Uint8Array): boolean {
   return false;
 }
 
-const noMapReason = (graph: BlueprintGraph) => graph.adapters?.length === 0
-  ? "No map yet. Blueprint reads React apps and Godot games, and this project has no code of either kind."
-  : "No map yet. Blueprint read this project's code but found no screens in it.";
 const emptyGraph: BlueprintGraph = { nodes: [], edges: [], issues: [], truncated: false };
 const layers = { control: "Controls", screen: "Screens", system: "Systems" };
 const plainHealth: Record<HealthFilter, string> = {
@@ -539,6 +536,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
   const [openFolders, setOpenFolders] = useState<Set<string>>(() => new Set());
   const folderInitFor = useRef<string | undefined>(undefined);
   const folderMenuRef = useRef<HTMLDivElement>(null);
+  const filtersSummaryRef = useRef<HTMLElement>(null);
   const searchWrapRef = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
@@ -743,6 +741,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       event.preventDefault();
       setToolsOpen(false);
       if (rewire.step !== "off") focusStage();
+      else filtersSummaryRef.current?.focus({ preventScroll: true });
     } else if (rewire.step !== "off") {
       event.preventDefault();
       cancelRewire();
@@ -1267,8 +1266,10 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       startRewire("wire", selectedUnwiredControl);
     }
   }
+  const filterMatchedNothing = data.nodes.length > 0 && map.nodes.length === 0
+    && (health !== "all" || Boolean(search.trim()));
   const hideEmptyPhoneInspector = skinOn && isNarrow && !selectedNode && !selectedEdge && !draft
-    && (!graph || isFolderPickerStart || (folderGrouped && effectiveOpenFolders.size === 0));
+    && (!graph || isFolderPickerStart || (folderGrouped && effectiveOpenFolders.size === 0 && !filterMatchedNothing));
   const deadCount = counts.dead;
   const active = hovered ?? (selectionVisible ? selected : undefined);
   const activeHasEdge = active && edges.some(({ edge, from, to }) => active.id === edge.id || [from, to, edge.from, edge.to].includes(active.id));
@@ -1280,7 +1281,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
     return matches ? "active" : "dim";
   };
   function startPan(event: PointerEvent<HTMLDivElement>) {
-    if (event.button !== 0 || drag.current || (event.target as Element).closest("button, [role=button]")) return;
+    if (event.button !== 0 || drag.current || (event.target as Element).closest("button, [role=button], .bp-empty-state")) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, view };
   }
@@ -1293,6 +1294,59 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       scale: start.view.scale,
     }, stage, layout));
   }
+
+  const hasSearch = Boolean(search.trim());
+  const hasHealthFilter = health !== "all";
+  const healthFilterName = health === "dead" && isFolderScopedOnly ? "No link in folder"
+    : skinOn ? plainHealth[health] : healthLabels[health];
+  const emptyState = (() => {
+    if (!graph || isFolderPickerStart || (showListView ? map.nodes.length > 0 : layout.placements.size > 0 || folderLayout?.folderBoxes.length)) return null;
+
+    let title: string;
+    let description: string;
+    let action: { label: string; run: () => void; disabled?: boolean } | undefined;
+    if (!data.nodes.length) {
+      title = graph.scopedFolder ? "No items in this folder" : graph.truncated ? "No items in this partial scan" : "No map yet";
+      description = graph.scopedFolder || graph.truncated ? "Blueprint found no screens, buttons, or code files in this scan."
+        : graph.adapters?.length === 0 ? "Blueprint reads React apps and Godot games. This scan found neither."
+        : "Blueprint scanned this project's code and found nothing to map.";
+      action = { label: skinOn ? "Rebuild map" : "Refresh", run: refresh, disabled: busy };
+    } else if (pickingTarget) {
+      title = "No targets available";
+      description = "Blueprint found no other screens or systems to connect.";
+    } else if (!hasSearch && !hasHealthFilter && !showControls && controlCount) {
+      title = skinOn ? "This map only has buttons" : "This map only has controls";
+      description = skinOn ? "Show buttons to see them on the map." : "Show controls to see them on the map.";
+      action = { label: skinOn ? "Show buttons" : "Show controls", run: () => {
+        setShowControls(true);
+        setHovered(undefined);
+        moveCamera();
+        focusStage();
+      } };
+    } else {
+      title = "No matches";
+      description = hasSearch && hasHealthFilter ? `Nothing matches your search with the ${healthFilterName} filter active.`
+        : hasSearch ? "Nothing matches your search."
+        : `Nothing matches the ${healthFilterName} filter.`;
+      action = { label: hasSearch && hasHealthFilter ? "Clear search and filters" : hasSearch ? "Clear search" : "Show everything", run: () => {
+        setSearch("");
+        setSearchFocused(false);
+        setHealth("all");
+        setHovered(undefined);
+        moveCamera();
+        focusStage();
+      } };
+    }
+    return (
+      <div className="bp-empty-state">
+        <div role="status">
+          <h2>{title}</h2>
+          <p>{description}</p>
+        </div>
+        {action && <button type="button" disabled={action.disabled} onClick={action.run}>{action.label}</button>}
+      </div>
+    );
+  })();
 
   const ownsEscape = (rewire.step !== "off" || toolsOpen || folderMenuOpen || searchFocused || Boolean(search) || Boolean(filePreview)) || undefined;
   // The station frame moves this toolbar outside .bp-root, so it needs its own Esc marker.
@@ -1321,7 +1375,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
               jumpToNode(searchMatches[0].id);
             }
           }} />
-        {searchFocused && search.trim() && (
+        {searchFocused && hasSearch && (searchMatches.length > 0 || !emptyState || !data.nodes.length) && (
           <div className="bp-search-results" role="listbox" aria-label="Search results">
             {searchMatches.length === 0 ? (
               <p className="bp-search-empty">No matches for “{search.trim()}”.</p>
@@ -1356,7 +1410,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
       <button type="button" className="mock-t" onClick={() => moveCamera(fitViewport(stage, layout))}>Fit</button>
       <button type="button" className="mock-t" aria-busy={busy} disabled={busy} onClick={refresh}>Rebuild map</button>
       <details className="bp-mock-tools" open={toolsOpen} onToggle={(event) => setToolsOpen(event.currentTarget.open)}>
-        <summary className="mock-t">Filters ▾</summary>
+        <summary className="mock-t" ref={filtersSummaryRef}>Filters{health !== "all" ? " (1)" : ""} ▾</summary>
         <div className="bp-mock-tools-menu" tabIndex={-1} role="group" aria-label="Blueprint filters and tools">
           <div className="bp-tools" role="group" aria-label="Health filters">
             {filters.map((filter) => (
@@ -1400,7 +1454,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
         </div>
       </details>
       <span className="bp-mock-map-note">
-        {busy ? (graph ? "Refreshing map…" : "Loading map…") : !graph ? "No map" : graph.scopedFolder ? `Folder: ${graph.scopedFolder}` : graph.truncated ? `Partial map of ${name}` : `Live map of ${name}`}
+        {busy ? (graph ? "Refreshing map…" : "Loading map…") : !graph ? "No map" : graph.scopedFolder ? `Folder: ${graph.scopedFolder}` : graph.truncated ? `Partial map of ${name}` : data.nodes.length ? `Live map of ${name}` : null}
       </span>
     </div>
   ) : null;
@@ -1604,13 +1658,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
             );
           })() : showListView && graph ? (
             <section className="bp-list-view" aria-label="Blueprint list view">
-              {!map.nodes.length ? (
-                <p className="bp-empty">
-                  {!data.nodes.length ? noMapReason(graph)
-                    : health === "all" && !search && !showControls ? "Show controls to see the nodes in this scan."
-                    : "Nothing matches. Clear the search or pick Everything in Filters."}
-                </p>
-              ) : folderGroups.map((group) => (
+              {emptyState ?? folderGroups.map((group) => (
                 <div key={group.folder} className="bp-list-group">
                   <div className="bp-list-group-head">
                     <strong>{folderDisplayName(group.folder)}</strong>
@@ -1647,11 +1695,7 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
               ))}
             </section>
           ) : <>
-          {graph && !layout.placements.size && !folderLayout?.folderBoxes.length && <p className="bp-empty">
-            {!data.nodes.length ? skinOn ? noMapReason(graph) : "No screens, controls, or systems found."
-              : health === "all" && !search && !showControls ? "Show controls to see the nodes in this scan."
-              : skinOn ? "Nothing matches. Clear the search or pick Everything in Filters." : "No nodes match these filters."}
-          </p>}
+          {emptyState}
           <div className="bp-map" style={{
             width: layout.width, height: layout.height,
             transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
@@ -1820,7 +1864,13 @@ export function BlueprintView({ projectId, name, onClose, targets }: {
           links={simple.links}
           partial={graph?.truncated}
           folderScopedOnly={isFolderScopedOnly}
-          note={graph ? data.nodes.length ? (isFolderPickerStart ? "Pick a folder to inspect its screens." : showListView ? "Pick a screen from the list." : folderGrouped && effectiveOpenFolders.size === 0 ? "Pick a folder on the map to open its screens." : undefined) : "There is nothing to pick here yet." : busy ? "Reading the project…" : "The map could not be loaded."}
+          note={!graph ? (busy ? "Reading the project…" : "The map could not be loaded.")
+            : !data.nodes.length ? "There is nothing to pick here yet."
+            : isFolderPickerStart ? "Pick a folder to inspect its screens."
+            : filterMatchedNothing ? "No matches. Try changing the search or filters."
+            : showListView ? "Pick a screen from the list."
+            : folderGrouped && effectiveOpenFolders.size === 0 ? "Pick a folder on the map to open its screens."
+            : undefined}
           wireControl={rewire.step === "source" ? (control) => startRewire("wire", control) : undefined}
           close={() => { if (draft) cancelRewire(); else closeInspector(); }}
           actions={<div className="bp-tools bp-inspector-actions">{actionsFor(selectedNode, selectedEdge).map((action) => (

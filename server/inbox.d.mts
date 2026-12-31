@@ -15,6 +15,8 @@ export interface InboxCard {
   status: InboxStatus;
   parkedAt?: string;
   parkUntil?: string;
+  /** UTC start of an accepted card's idle-dispatch hold. Released by newer lane-log evidence. */
+  evidenceWaitAt?: string;
   ownerPrinciple?: boolean;
   topicAgentId?: string | null;
   deliveredTo?: string | null;
@@ -103,7 +105,7 @@ export function triageInboxCards(
     laneId?: string;
     lane?: string;
     scope?: InboxScope;
-    patch?: Partial<InboxCard>;
+    patch?: Partial<InboxCard> & { waitForEvidence?: true };
     archive?: boolean;
     baseHome?: string;
   },

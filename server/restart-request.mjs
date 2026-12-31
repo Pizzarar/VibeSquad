@@ -2188,8 +2188,12 @@ export function createRestartRequestLoop({
       const targetId = typeof id === "string" && id.trim() ? id.trim() : null;
       const resHolderId = typeof resHolder?.id === "string" && resHolder.id.trim() ? resHolder.id.trim() : null;
       const drainGone = hasDrain && res.ok !== false && (!resHolder || resHolderId !== targetId);
-      if (probed ? (res?.cleared === true || (drainGone && !resHolder)) : ((res?.cleared !== false && res?.ok !== false) || drainGone)) drainHeld = null;
-      else log(`restart-request ${id ?? "(earlier process)"}: runner drain clear not confirmed (cleared=${String(res?.cleared)}); will retry`);
+      if (probed ? (res?.cleared === true || (drainGone && !resHolder)) : ((res?.cleared !== false && res?.ok !== false) || drainGone)) {
+        drainHeld = null;
+        if (!probed && drainGone && resHolder) {
+          log(`restart-request ${id ?? "(earlier process)"}: runner drain held by ${clean(resHolderId) || "(unknown id)"}; stopping clear retries`);
+        }
+      } else log(`restart-request ${id ?? "(earlier process)"}: runner drain clear not confirmed (cleared=${String(res?.cleared)}); will retry`);
     } catch (e) { log(`restart-request ${id ?? "(earlier process)"}: runner drain not cleared (${e?.message ?? e}); it lapses within ${REQUEST_DRAIN_TTL_MS / 60_000} min`); }
   }
   let scanned = null; // { id, at }: the last drained-log scan for this request (in memory: a restarted server rescans once)
@@ -2882,9 +2886,11 @@ export function createRestartRequestLoop({
               catch (e) { log(`restart-request: cannot determine slot pressure for ${lead.leadId}: ${e.message}`); }
             }
             const plan = planLeadWake(active, agent, stamp?.commit, now(), { slotPressure: pressure, warmSessionMinIdleMs });
-            if (!isNoticeValid(req.id, req)) continue;
-            try { await updateLeadLabels?.(lead.leadId, plan.labels); }
-            catch (e) { log(`restart-request: could not label ${lead.leadId}: ${e.message}`); }
+            // A completion notice can outlive its request. Wake labels belong to the current request.
+            if (readLiveCurrent()?.id === req.id) {
+              try { await updateLeadLabels?.(lead.leadId, plan.labels); }
+              catch (e) { log(`restart-request: could not label ${lead.leadId}: ${e.message}`); }
+            }
             a.text += plan.context;
           }
         }

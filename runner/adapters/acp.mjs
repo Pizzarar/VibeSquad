@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { existsSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync, realpathSync } from 'node:fs';
 import { killTree, spawnNoShell, spawnErrorMessage, resolveExecutable } from '../spawn.mjs';
 import { REGION_BLOCKED_RE, redactStderr, formatStderrTail } from '../provider-errors.mjs';
 export { redactStderr };
@@ -15,6 +15,7 @@ import { MCP_SERVER_NAME, mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { leadLaunchGuard } from "../../server/lead-model-guard.mjs";
+import { LEAD_AUTO_HANDOFF_DEFAULT } from '../../server/lead-thresholds.mjs';
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
@@ -27,6 +28,7 @@ import { isRetiredRole } from '../../server/identity.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
+import { codexWriterTempRoot, resolveManagedScratchRoot, resolveManagedWorktreeRoot, testTempRoot } from '../../server/scratch-paths.mjs';
 
 const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : undefined);
 
@@ -37,26 +39,28 @@ const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null &
 export function agyTranscriptPath(sessionId, home = process.env.VS_AGY_HOME || os.homedir()) {
   return path.join(home, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl');
 }
-// Reads only the tail of the file (a line can hold big tool args, so the window grows up to 4 MB). Returns undefined if
-// the file is missing/unreadable or has no PLANNER_RESPONSE yet.
-export function lastPlannerContext(file) {
+// Reads only the tail of the file (a line can hold big tool args, so the window grows up to 4 MB).
+// With a byte offset, only consider planner responses appended since the start of the turn.
+export function lastPlannerContext(file, since = 0) {
   let fd;
   try {
     fd = openSync(file, 'r');
     const size = fstatSync(fd).size;
+    const available = size - since;
+    if (available <= 0) return undefined;
     for (let win = 64 * 1024; ; win *= 4) {
-      const n = Math.min(size, win);
+      const n = Math.min(available, win);
       const buf = Buffer.alloc(n);
       readSync(fd, buf, 0, n, size - n);
       const lines = buf.toString('utf8').split('\n');
-      if (n < size) lines.shift(); // first line is cut mid-way
+      if (n < available) lines.shift(); // first line is cut mid-way
       for (let i = lines.length - 1; i >= 0; i--) {
         if (!lines[i].includes('"PLANNER_RESPONSE"')) continue;
         let m; try { m = JSON.parse(lines[i]); } catch { continue; }
         if (m.type !== 'PLANNER_RESPONSE' || !Number.isFinite(m.input_tokens)) continue;
         return m.input_tokens + (num(m.cache_read_tokens) ?? 0) + (num(m.output_tokens) ?? 0);
       }
-      if (n >= size || win >= 4 * 1024 * 1024) return undefined;
+      if (n >= available || win >= 4 * 1024 * 1024) return undefined;
     }
   } catch { return undefined; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ } }
 }
@@ -128,6 +132,22 @@ export const compactMarker = (u) => u?._meta?.['opencode/compaction'] ?? null;
 // (Paseo drives `codex app-server` natively instead; we stay on ACP until it measurably fails). The @zed-industries/codex-acp
 // package is deprecated (0.16.0 bundles codex 0.137.0, which cannot parse effort 'max'); its successor keeps the `codex-acp` bin.
 export const CODEX_ACP_PACKAGE = '@agentclientprotocol/codex-acp';
+const CODEX_COMPACT_MIN_VERSION = [2, 18, 0];
+function parseSemverTuple(version) {
+  const m = /^\s*v?(\d+)\.(\d+)\.(\d+)/.exec(String(version ?? ''));
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+function semverAtLeast(version, min) {
+  const v = parseSemverTuple(version);
+  if (!v) return false;
+  for (let i = 0; i < 3; i++) {
+    if (v[i] !== min[i]) return v[i] > min[i];
+  }
+  return true;
+}
+export function isCodexCompactAgentInfo(agentInfo) {
+  return agentInfo?.name === CODEX_ACP_PACKAGE && semverAtLeast(agentInfo?.version, CODEX_COMPACT_MIN_VERSION);
+}
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
   grok: { command: 'grok', args: ['agent', 'stdio'] },
@@ -147,6 +167,404 @@ export function codexAcpLaunch({ resolveImpl = resolveExecutable } = {}) {
   let resolved = resolveNpx();
   if (!resolved) { try { resolved = resolveImpl('npx'); } catch { /* none */ } }
   return { via: 'npx', command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolved };
+}
+
+// Leave 30k of headroom before VS starts automatic lead handoff (and 80k before the default hard cap).
+const ACP_AUTO_COMPACT_TOKENS = LEAD_AUTO_HANDOFF_DEFAULT - 30_000;
+const CODEX_COMPACT_KEY = 'model_auto_compact_token_limit';
+const CODEX_STARTUP_TIMEOUT_MS = 30_000;
+const CODEX_POLICY_CONFIG_KEYS = new Set([
+  'sandbox_mode', 'sandbox_workspace_write', 'approval_policy', 'approvals_reviewer',
+  'default_permissions', 'permissions', 'profile', 'profiles',
+]);
+const SAFE_TEMP_UNIT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const CODEX_WRITER_PROFILE_RE = /^(?:implement|planner)(?:\s|$)/;
+
+function isCodexWriterProfile(profile) {
+  const norm = String(profile ?? '').normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+  return CODEX_WRITER_PROFILE_RE.test(norm);
+}
+
+function canonicalPathNoFollowTail(p) {
+  let cur = path.resolve(p);
+  const missing = [];
+  for (;;) {
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (e) {
+      if (e?.code === 'ENOENT') {
+        const parent = path.dirname(cur);
+        if (parent === cur) return null;
+        missing.push(path.basename(cur));
+        cur = parent;
+        continue;
+      }
+      return null;
+    }
+    let realExisting;
+    try {
+      realExisting = realpathSync.native(cur);
+    } catch {
+      return null;
+    }
+    const orderedMissing = missing.length ? [...missing].reverse() : [];
+    const real = orderedMissing.length ? path.join(realExisting, ...orderedMissing) : realExisting;
+    return {
+      real,
+      existingAncestor: realExisting,
+      missing: orderedMissing,
+      exists: orderedMissing.length === 0,
+      isSymlink: orderedMissing.length === 0 && st.isSymbolicLink(),
+      isDirectory: orderedMissing.length === 0 && st.isDirectory(),
+    };
+  }
+}
+
+function hasSymlinkSegment(rootDir, targetDir) {
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(targetDir);
+  const rel = path.relative(rootAbs, targetAbs);
+  if (!rel || rel === '.') return false;
+  if (rel.startsWith(`..${path.sep}`) || rel === '..' || path.isAbsolute(rel)) return true;
+  let cur = rootAbs;
+  for (const seg of rel.split(path.sep)) {
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (e) {
+      if (e?.code === 'ENOENT') continue;
+      return true;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) return true;
+  }
+  return false;
+}
+
+function isSameOrWithin(candidate, dir) {
+  const rel = path.relative(dir, candidate);
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+const CODEX_WRITER_DIR_MODE = 0o700;
+
+function statStrictRunnerDir(dirPath, expectedReal, expectedUid, { requireStrictMode = true, expectedDev = null, expectedIno = null } = {}) {
+  let st;
+  try {
+    st = lstatSync(dirPath);
+  } catch (e) {
+    return { ok: false, reason: `could not lstat ${dirPath}: ${e?.code ?? e?.message ?? 'error'}` };
+  }
+  if (st.isSymbolicLink()) return { ok: false, reason: `symlink detected at ${dirPath}` };
+  if (!st.isDirectory()) return { ok: false, reason: `non-directory detected at ${dirPath}` };
+  if (expectedUid !== null && st.uid !== expectedUid) {
+    return { ok: false, reason: `owner mismatch at ${dirPath} (expected uid ${expectedUid}, got ${st.uid})` };
+  }
+  if (requireStrictMode && (st.mode & 0o777) !== CODEX_WRITER_DIR_MODE) {
+    return { ok: false, reason: `unsafe mode ${(st.mode & 0o777).toString(8).padStart(4, '0')} at ${dirPath} (expected 0700)` };
+  }
+  if (expectedDev !== null && st.dev !== expectedDev) {
+    return { ok: false, reason: `device changed at ${dirPath}` };
+  }
+  if (expectedIno !== null && st.ino !== expectedIno) {
+    return { ok: false, reason: `inode changed at ${dirPath}` };
+  }
+  let actualReal;
+  try {
+    actualReal = realpathSync.native(dirPath);
+  } catch (e) {
+    return { ok: false, reason: `could not resolve realpath of ${dirPath}: ${e?.code ?? e?.message ?? 'error'}` };
+  }
+  if (actualReal !== expectedReal) {
+    return { ok: false, reason: `canonical path mismatch at ${dirPath} (expected ${expectedReal}, got ${actualReal})` };
+  }
+  return { ok: true, stat: st, real: actualReal };
+}
+
+function ensureStrictRunnerDir(dirPath, expectedReal, expectedUid) {
+  let st;
+  try {
+    st = lstatSync(dirPath);
+  } catch (e) {
+    if (e?.code !== 'ENOENT') {
+      return { ok: false, reason: `could not lstat ${dirPath}: ${e?.code ?? e?.message ?? 'error'}` };
+    }
+    try {
+      mkdirSync(dirPath, { mode: CODEX_WRITER_DIR_MODE });
+    } catch (e2) {
+      if (e2?.code !== 'EEXIST') {
+        return { ok: false, reason: `could not create ${dirPath}: ${e2?.code ?? e2?.message ?? 'error'}` };
+      }
+    }
+    st = null;
+  }
+  if (st && (st.isSymbolicLink() || !st.isDirectory())) {
+    return { ok: false, reason: `symlink or non-directory at ${dirPath}` };
+  }
+  return statStrictRunnerDir(dirPath, expectedReal, expectedUid, { requireStrictMode: true });
+}
+
+/**
+ * Re-verify every component (home, runner-owned 0700 parent, 0700 agent leaf) of a provisioned Codex writer
+ * temp grant via lstat + realpath + owner/mode/dev/ino and protected-root overlap checks.
+ */
+export function verifyCodexWriterTempGrant(grant) {
+  if (!grant || typeof grant !== 'object') {
+    return { ok: false, reason: 'missing Codex writer test-temp grant metadata' };
+  }
+  const {
+    root, homeAbs, homeReal, homeDev, homeIno,
+    parentDir, expectedParentReal, parentDev, parentIno,
+    unitDir, expectedReal, unitDev, unitIno,
+    expectedUid, overlapRoots = [],
+  } = grant;
+  if (!root || !homeAbs || !homeReal || !parentDir || !expectedParentReal || !unitDir || !expectedReal) {
+    return { ok: false, reason: 'incomplete Codex writer test-temp grant metadata' };
+  }
+  const homeCheck = statStrictRunnerDir(homeAbs, homeReal, expectedUid, {
+    requireStrictMode: false, expectedDev: homeDev, expectedIno: homeIno,
+  });
+  if (!homeCheck.ok) return homeCheck;
+  const parentCheck = statStrictRunnerDir(parentDir, expectedParentReal, expectedUid, {
+    requireStrictMode: true, expectedDev: parentDev, expectedIno: parentIno,
+  });
+  if (!parentCheck.ok) return parentCheck;
+  const unitCheck = statStrictRunnerDir(unitDir, expectedReal, expectedUid, {
+    requireStrictMode: true, expectedDev: unitDev, expectedIno: unitIno,
+  });
+  if (!unitCheck.ok) return unitCheck;
+  let rootReal;
+  try {
+    rootReal = realpathSync.native(root);
+  } catch (e) {
+    return { ok: false, reason: `could not resolve granted root ${root}: ${e?.code ?? e?.message ?? 'error'}` };
+  }
+  if (rootReal !== expectedReal) {
+    return { ok: false, reason: `granted root realpath mismatch (expected ${expectedReal}, got ${rootReal})` };
+  }
+  for (const p of new Set([parentDir, expectedParentReal, unitDir, expectedReal])) {
+    if (overlapRoots.some((r) => isSameOrWithin(p, r) || isSameOrWithin(r, p))) {
+      return { ok: false, reason: `granted path ${p} overlaps protected root` };
+    }
+  }
+  return { ok: true, reason: null };
+}
+
+/**
+ * idea-4120b: Resolve and safely provision the single extra writable root for a Codex Implement/Planner writer:
+ * `$HOME/.vs-codex-tmp/<agentId>`, under a runner-owned 0700 parent that is NOT a worker-writable managed root,
+ * derived strictly from runner-owned homeDir + agentId (never caller env/cwd/labels).
+ * Fails closed on Windows or any unverified/symlinked/wrong-mode/wrong-owner/overlapping path (returns { root: null, reason, grant: null }).
+ */
+export function resolveCodexWriterTempGrant({
+  agentId,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  vsHomes = [],
+  protectedRoots = [],
+  env = null,
+  expectedUid = typeof process.getuid === 'function' ? process.getuid() : null,
+  provision = true,
+} = {}) {
+  if (platform === 'win32') {
+    return { root: null, reason: 'Codex writer test-temp grant disabled on Windows (fail closed)', grant: null };
+  }
+  if (expectedUid === null || !Number.isInteger(expectedUid)) {
+    return { root: null, reason: 'Codex writer test-temp grant refused: runner uid unavailable', grant: null };
+  }
+  const unit = typeof agentId === 'string' ? agentId.trim() : '';
+  if (!unit || !SAFE_TEMP_UNIT_RE.test(unit) || unit.includes('..')) {
+    return { root: null, reason: 'Codex writer test-temp grant skipped: missing or invalid runner agent id', grant: null };
+  }
+  const rawHome = typeof homeDir === 'string' && homeDir.trim() ? homeDir.trim() : '';
+  if (!rawHome || !path.isAbsolute(rawHome)) {
+    return { root: null, reason: 'Codex writer test-temp grant skipped: runner home directory is not absolute', grant: null };
+  }
+  const homeAbs = path.resolve(rawHome);
+  const homeInfo = canonicalPathNoFollowTail(homeAbs);
+  if (!homeInfo || !homeInfo.exists || homeInfo.isSymlink || !homeInfo.isDirectory) {
+    return { root: null, reason: 'Codex writer test-temp grant skipped: runner home directory could not be verified', grant: null };
+  }
+  const homeCheck = statStrictRunnerDir(homeAbs, homeInfo.real, expectedUid, { requireStrictMode: false });
+  if (!homeCheck.ok) {
+    return { root: null, reason: `Codex writer test-temp grant refused: runner home directory failed verification (${homeCheck.reason})`, grant: null };
+  }
+  const envSources = [process.env, env].filter((e) => e && typeof e === 'object');
+  const rawOverlapRoots = new Set([
+    path.join(homeAbs, '.vibesquad'),
+    path.join(homeInfo.real, '.vibesquad'),
+    testTempRoot(homeAbs),
+    testTempRoot(homeInfo.real),
+    ...(Array.isArray(vsHomes) ? vsHomes : []).filter((v) => typeof v === 'string' && v.trim()),
+    ...(Array.isArray(protectedRoots) ? protectedRoots : []).filter((v) => typeof v === 'string' && v.trim()),
+  ]);
+  for (const e of envSources) {
+    rawOverlapRoots.add(resolveManagedWorktreeRoot(e, homeAbs));
+    rawOverlapRoots.add(resolveManagedScratchRoot(e, homeAbs));
+    if (typeof e.VIBESQUAD_WORKTREES_DIR === 'string' && e.VIBESQUAD_WORKTREES_DIR.trim()) {
+      rawOverlapRoots.add(e.VIBESQUAD_WORKTREES_DIR.trim());
+    }
+    if (typeof e.VIBESQUAD_SCRATCH_DIR === 'string' && e.VIBESQUAD_SCRATCH_DIR.trim()) {
+      rawOverlapRoots.add(e.VIBESQUAD_SCRATCH_DIR.trim());
+    }
+  }
+  const overlapRoots = [];
+  for (const r of rawOverlapRoots) {
+    const abs = path.resolve(r);
+    const info = canonicalPathNoFollowTail(abs);
+    if (!info) {
+      return { root: null, reason: 'Codex writer test-temp grant refused: protected state/worktree/scratch root could not be verified', grant: null };
+    }
+    overlapRoots.push(abs, info.real);
+  }
+  const parentDir = path.resolve(codexWriterTempRoot(homeAbs));
+  const expectedParentReal = path.join(homeInfo.real, '.vs-codex-tmp');
+  const unitDir = path.join(parentDir, unit);
+  const expectedReal = path.join(expectedParentReal, unit);
+  if (hasSymlinkSegment(homeAbs, unitDir)) {
+    return { root: null, reason: 'Codex writer test-temp grant refused: symlink or non-directory in test-temp path', grant: null };
+  }
+  const unitInfo = canonicalPathNoFollowTail(unitDir);
+  if (!unitInfo || unitInfo.real !== expectedReal || (unitInfo.exists && (unitInfo.isSymlink || !unitInfo.isDirectory))) {
+    return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path failed canonical verification', grant: null };
+  }
+  for (const p of new Set([parentDir, expectedParentReal, unitDir, expectedReal])) {
+    if (path.dirname(p) === p) {
+      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path resolves to filesystem root', grant: null };
+    }
+    if (isSameOrWithin(homeAbs, p) || isSameOrWithin(homeInfo.real, p)) {
+      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path encloses home directory', grant: null };
+    }
+    if (overlapRoots.some((vs) => isSameOrWithin(p, vs) || isSameOrWithin(vs, p))) {
+      return { root: null, reason: 'Codex writer test-temp grant refused: test-temp path overlaps protected VibeSquad state/worktree/scratch root', grant: null };
+    }
+  }
+  if (!provision) {
+    for (const [dir, expReal] of [[parentDir, expectedParentReal], [unitDir, expectedReal]]) {
+      try {
+        lstatSync(dir);
+      } catch (e) {
+        if (e?.code === 'ENOENT') continue;
+        return { root: null, reason: `Codex writer test-temp grant refused: could not inspect ${dir}`, grant: null };
+      }
+      const check = statStrictRunnerDir(dir, expReal, expectedUid, { requireStrictMode: true });
+      if (!check.ok) {
+        return { root: null, reason: `Codex writer test-temp grant refused: ${check.reason}`, grant: null };
+      }
+    }
+    return { root: expectedReal, reason: null, grant: null };
+  }
+  const parentCheck = ensureStrictRunnerDir(parentDir, expectedParentReal, expectedUid);
+  if (!parentCheck.ok) {
+    return { root: null, reason: `Codex writer test-temp grant refused: ${parentCheck.reason}`, grant: null };
+  }
+  const unitCheck = ensureStrictRunnerDir(unitDir, expectedReal, expectedUid);
+  if (!unitCheck.ok) {
+    return { root: null, reason: `Codex writer test-temp grant refused: ${unitCheck.reason}`, grant: null };
+  }
+  const grant = {
+    root: unitCheck.real,
+    homeAbs,
+    homeReal: homeInfo.real,
+    homeDev: homeCheck.stat.dev,
+    homeIno: homeCheck.stat.ino,
+    parentDir,
+    expectedParentReal,
+    parentDev: parentCheck.stat.dev,
+    parentIno: parentCheck.stat.ino,
+    unitDir,
+    expectedReal,
+    unitDev: unitCheck.stat.dev,
+    unitIno: unitCheck.stat.ino,
+    expectedUid,
+    overlapRoots,
+  };
+  return { root: unitCheck.real, reason: null, grant };
+}
+
+function pinCodexSandboxEnv(env, mode, { writableRoots = [] } = {}) {
+  const base = env ?? process.env;
+  let config;
+  try { config = JSON.parse(base.CODEX_CONFIG || '{}'); } catch (cause) {
+    throw new Error('Invalid CODEX_CONFIG while pinning the Codex sandbox', { cause });
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('CODEX_CONFIG must be an object to pin the Codex sandbox');
+  }
+  for (const key of Object.keys(config)) {
+    const table = key.split('.')[0].trim().replace(/^["']|["']$/g, '');
+    if (CODEX_POLICY_CONFIG_KEYS.has(table)) delete config[key];
+  }
+  const roots = mode === 'workspace-write' && Array.isArray(writableRoots)
+    ? writableRoots.filter((r) => typeof r === 'string' && r.length > 0).slice(0, 1)
+    : [];
+  config.sandbox_mode = mode;
+  config.approval_policy = 'on-request';
+  config.approvals_reviewer = 'user';
+  // Supply values explicitly so lower-precedence config cannot fill in writable roots or network access.
+  config.sandbox_workspace_write = {
+    writable_roots: roots, network_access: false, exclude_tmpdir_env_var: false, exclude_slash_tmp: false,
+  };
+  const pinned = { ...base };
+  for (const key of Object.keys(pinned)) {
+    if (['CODEX_ACP_EXTERNAL_SANDBOX', 'CODEX_CONFIG', 'INITIAL_AGENT_MODE', 'VS_TEST_TMPDIR'].includes(key.toUpperCase())) delete pinned[key];
+  }
+  if (mode === 'workspace-write' && roots.length === 1) pinned.VS_TEST_TMPDIR = roots[0];
+  return { ...pinned, INITIAL_AGENT_MODE: mode, CODEX_CONFIG: JSON.stringify(config) };
+}
+
+function codexModeOptions(configOptions) {
+  return Array.isArray(configOptions)
+    ? configOptions.filter(o => o?.id === 'mode' || o?.category === 'mode')
+    : [];
+}
+const AGY_COMPACT_ENV = 'AGY_CLI_AUTO_COMPACT_OVERRIDE';
+
+function codexConfigMaySetCompactLimit(file, readConfig) {
+  try {
+    const text = readConfig(file, 'utf8');
+    // A conservative check across TOML tables, including profiles. Match quoted and escaped keys too.
+    const uncommented = text.replace(/^\s*#.*$/gm, '').replace(/\\(?:u00|U000000)([0-7][\da-f])/gi,
+      (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    return uncommented.includes(CODEX_COMPACT_KEY);
+  } catch (error) {
+    // Preserve config precedence when we cannot inspect a config that may exist.
+    return error.code !== 'ENOENT' && error.code !== 'ENOTDIR';
+  }
+}
+
+function nativeAutoCompactEnv(provider, cwd, env, readCodexConfig) {
+  const base = env ?? process.env;
+  if (provider === 'antigravity-cli') {
+    if (base[AGY_COMPACT_ENV] !== undefined) return env;
+    return { ...base, [AGY_COMPACT_ENV]: String(ACP_AUTO_COMPACT_TOKENS) };
+  }
+  if (provider !== 'codex') return env;
+
+  // Normal ACP launch reads CODEX_CONFIG and forwards it to Codex as thread config; it does not forward CLI -c flags.
+  let config;
+  try { config = JSON.parse(base.CODEX_CONFIG || '{}'); } catch { return env; }
+  if (!config || typeof config !== 'object' || Array.isArray(config) || Object.hasOwn(config, CODEX_COMPACT_KEY)) return env;
+
+  const launchDir = path.resolve(cwd || process.cwd());
+  const home = base.HOME || base.USERPROFILE || os.homedir();
+  const codexHome = path.resolve(launchDir, base.CODEX_HOME || path.join(home, '.codex'));
+  if (codexConfigMaySetCompactLimit(path.join(codexHome, 'config.toml'), readCodexConfig)) return env;
+  if (process.platform !== 'win32' && codexConfigMaySetCompactLimit('/etc/codex/config.toml', readCodexConfig)) return env;
+
+  // A trusted ancestor can provide project config. Also inspect the physical path for symlinked workspaces.
+  let physicalDir = launchDir;
+  try { physicalDir = realpathSync(launchDir); } catch { /* use the launch path */ }
+  for (let dir of new Set([launchDir, physicalDir])) {
+    for (;;) {
+      if (codexConfigMaySetCompactLimit(path.join(dir, '.codex', 'config.toml'), readCodexConfig)) return env;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return { ...base, CODEX_CONFIG: JSON.stringify({ ...config, [CODEX_COMPACT_KEY]: ACP_AUTO_COMPACT_TOKENS }) };
 }
 // An ACP error response as text: message plus its data (string or {message|details|error}) and, when that adds nothing, the stderr tail.
 export function rpcErrorText(err, stderrTail = []) {
@@ -479,13 +897,14 @@ export function stripProviderEnv(provider, env) {
 // roleModes: a readOnlyWorker's per-role modes (default PROVIDERS[id].roleModes); tests pin a readOnlyModes role with it.
 // allowExplicitLead: test override for PROVIDERS[id].allowExplicitLead (default null -> read from registry).
 // platform: tests pin win32, where a readOnlyWorker always runs its strict readOnlyModes mode (no git shim there).
-export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform } = {}) {
+export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, allowExplicitLead = null, platform = process.platform, homeDir = null, readCodexConfig = readFileSync, codexStartupTimeoutMs = CODEX_STARTUP_TIMEOUT_MS } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
   const providerReadOnly = Boolean(PROVIDERS[id]?.readOnlyWorker);
   const explicitLeadAllowed = Boolean(allowExplicitLead ?? PROVIDERS[id]?.allowExplicitLead);
   const grok = def === ACP_PROVIDERS.grok;
   const agy = def === ACP_PROVIDERS['antigravity-cli'];
+  const codex = def === ACP_PROVIDERS.codex;
   const { commandHook, editPermissionConfig, acpResumeConfigEnv } = PROVIDERS[id] ?? customProviders().get(id) ?? {};
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
   const launch = !command && !args && !resolved ? def?.launch?.() : undefined;
@@ -557,6 +976,31 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const role = meta.role ?? meta.labels?.role;
       if ((worker || sourceGuard) && !env?.VS_ROLE && role) env = { ...(env ?? process.env), VS_ROLE: role };
       const reviewPolicy = Boolean(readOnly) || isReviewWorkerEnv(env) || (worker && isReviewProfile(meta.profile ?? meta.labels?.profile));
+      const codexReview = reviewPolicy || isReviewProfile(meta.profile ?? meta.labels?.profile);
+      const codexMode = id === 'codex' && (worker || isWorkerAgent(meta, {}) || codexReview)
+        ? (codexReview || meta.acpMode === 'read-only' ? 'read-only' : 'workspace-write')
+        : null;
+      let codexTempGrant = null;
+      if (codexMode) {
+        let writableRoots = [];
+        if (codexMode === 'workspace-write') {
+          const profile = meta.profile ?? meta.labels?.profile;
+          if (isCodexWriterProfile(profile)) {
+            const grantResult = resolveCodexWriterTempGrant({
+              agentId,
+              platform,
+              homeDir: homeDir ?? os.homedir(),
+              vsHomes: [process.env.VIBESQUAD_HOME, env?.VIBESQUAD_HOME].filter(Boolean),
+              env,
+            });
+            if (grantResult.root && grantResult.grant) {
+              writableRoots = [grantResult.root];
+              codexTempGrant = grantResult.grant;
+            } else if (grantResult.reason) emit?.('warning', { message: grantResult.reason });
+          }
+        }
+        env = pinCodexSandboxEnv(env, codexMode, { writableRoots });
+      }
       const gate = commandHook !== 'permission' && Boolean(env) && (Boolean(drainFile) || worker || sourceGuard);
       if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
       if (env && editPermissionConfig && (sourceGuard || worker)) guardEditPermissions(env, editPermissionConfig, cwd, worker);
@@ -580,9 +1024,16 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (effort) config.model_reasoning_effort = effort;
         env = { ...baseEnv, [acpResumeConfigEnv]: JSON.stringify(config) };
       }
+      env = nativeAutoCompactEnv(id, cwd, env, readCodexConfig);
       // acp-shell-gate-agy-verify: agy types run_command into a PTY terminal, never `$SHELL -c`, so the same checks reach it through
       // its native PreToolUse hook instead: `--add-dir runner/agy-gate` loads that dir's .agents/hooks.json (runner/agy-hook.mjs).
       const spawnArgs = commandHook === 'add-dir' ? agyGateArgs(args, { gate }) : args;
+      if (codexTempGrant) {
+        const preSpawnCheck = verifyCodexWriterTempGrant(codexTempGrant);
+        if (!preSpawnCheck.ok) {
+          throw new Error(`Codex writer test-temp grant failed pre-spawn verification: ${preSpawnCheck.reason}`);
+        }
+      }
       const child = spawnNoShell(command, spawnArgs, { cwd, ...(resolved ? { resolved } : {}), ...(env ? { env } : {}) }, spawnImpl);
       let nextId = 1;
       const pending = new Map();
@@ -596,9 +1047,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const id = nextId++;
         const timer = timeoutMs && setTimeout(() => {
           pending.delete(id);
-          reject(new Error(`${method} timed out`));
+          reject(Object.assign(new Error(`${method} timed out`), { code: 'ACP_RPC_TIMEOUT' }));
         }, timeoutMs);
         pending.set(id, {
+          method,
           resolve: (value) => { clearTimeout(timer); resolve(value); },
           reject: (error) => { clearTimeout(timer); reject(error); },
         });
@@ -607,6 +1059,27 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const sessionMcpServers = mcp && !readOnly ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [];
       let sessionId = null;
       let sessionReady = false;
+      let codexPolicyError;
+      let codexModeReported = false;
+      let codexModePinned = false;
+      const earlyCodexViolations = codexMode ? new Map() : null;
+      const startupRequest = (method, params) => request(method, params, codexMode ? codexStartupTimeoutMs : undefined);
+      const codexModeError = (actual) => new Error(`${name} left required Codex sandbox mode "${codexMode}" (reported "${actual ?? 'none'}")`);
+      const stopForCodexPolicy = (error) => {
+        stopped = true;
+        codexPolicyError = error;
+        lastError = error.message;
+        endRequests(error);
+        emit('error', { message: error.message });
+        killTree(child);
+      };
+      const bindSession = (id) => {
+        if (codexMode && (typeof id !== 'string' || !id)) throw new Error(`${name} did not identify the Codex session`);
+        bindSessionId(id);
+        const violation = earlyCodexViolations?.get(id);
+        earlyCodexViolations?.clear();
+        if (violation) throw violation;
+      };
       const handshakeRulesPending = resume
         ? (typeof resendRules === 'boolean' ? resendRules : (typeof afterCompact === 'boolean' ? afterCompact : undefined))
         : undefined;
@@ -615,6 +1088,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let reportedMode;
       let wakeModeCheck;
       let promptInFlight = false;
+      let promptOwnerReceipt;
       let imageCapable = false;
       let sessionReprompts = 0; // refusal re-prompts used by this session (cap MAX_REFUSAL_REPROMPTS)
       let turnRefusal = null; // idea-3372: the last command our own policy refused (reject_once) in the running prompt turn
@@ -673,7 +1147,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let costKnown = false;
       let meterId, allowance, estimatedInput, estimatedOutput, promptEstimate;
       function cancel() {
-        for (const q of queue.splice(0)) if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q)); // logged, so the recap skips it too
+        for (const q of queue.splice(0)) {
+          if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q));
+          q.ownerReceipt?.settle(false);
+        }
         if (promptInFlight) cancelling = true;
         interruptMeter();
         if (sessionId && !stopped) write({ method: 'session/cancel', params: { sessionId } });
@@ -710,15 +1187,49 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let leadGuardModel = null; // idea-3109 r17 H1: { effort } when the Lead guard replaced the catalog pick
       let lastError = null; // latest session/prompt (or handshake) failure: the agent often exits right after it, so the exit must carry it
       let compacting = false; // a /compact prompt is in flight: its usage_update is the summarizer call's prompt, not the new context
-      let compactSeen = false; // the agent's own compaction-completed marker arrived during that prompt (opencode)
+      let compactSeen = false; // the agent's own compaction-completed marker arrived during that prompt (opencode, codex)
       let compactStarted = false; // a compaction-started marker arrived and has not yet completed
       let compactReArmed = false; // a compaction already emitted/re-armed rules; ignore a late/repeated completed marker without a new start
       let compactHeld = null; // the usage_update held back during that prompt: applied if the prompt did not compact after all
+      let codexAgentSupportsCompact = false; // initialize agentInfo proves @agentclientprotocol/codex-acp >= 2.18.0
+      let codexHasCompactCommand = false; // available_commands_update for this session includes { name: "compact" }
+      let lastCompactSupported = false; // latest compactSupported published on session events (codex only)
+      const pendingCodexCommandsBySession = new Map(); // M1: sessionId -> hasCompact buffered before sessionId is bound
+      function bindSessionId(sid) {
+        sessionId = sid;
+        if (codex && sid && pendingCodexCommandsBySession.has(sid)) {
+          codexHasCompactCommand = pendingCodexCommandsBySession.get(sid);
+        }
+        pendingCodexCommandsBySession.clear();
+      }
+      let activeCompactionId = null; // correlated compactionId currently in_progress (codex)
+      const MAX_COMPLETED_COMPACTION_IDS = 128; // M3: bounded per-session replay retention
+      const completedCompactionIds = new Set(); // bounded FIFO of `${sessionId}:${compactionId}`
+      function rememberCompletedCompaction(sid, cid) {
+        if (!sid || !cid) return;
+        const key = `${sid}:${cid}`;
+        completedCompactionIds.delete(key);
+        completedCompactionIds.add(key);
+        while (completedCompactionIds.size > MAX_COMPLETED_COMPACTION_IDS) {
+          completedCompactionIds.delete(completedCompactionIds.values().next().value);
+        }
+      }
+      function hasCompletedCompaction(sid, cid) {
+        return Boolean(sid && cid && completedCompactionIds.has(`${sid}:${cid}`));
+      }
+      let compactPostUsageSeen = false; // real post-compaction usage_update observed after compaction_update(completed)
+      let compactFailedInTurn = false; // compaction_update(failed|cancelled) observed in the running turn
+      function publishCompactSupport() {
+        if (!codex || !sessionReady || stopped) return;
+        const next = Boolean(codexAgentSupportsCompact && codexHasCompactCommand);
+        if (next === lastCompactSupported) return;
+        lastCompactSupported = next;
+        emit('session', { compactSupported: next, ...(sessionId ? { compactSessionId: sessionId } : {}) });
+      }
       const synthCompact = SYNTH_COMPACT_PROVIDERS.has(PROVIDER_ALIASES[provider] ?? provider);
       // idea-3850: after a synthesized /compact (same process or resumed across a park), agy can emit a cached pre-compaction
       // usage_update at the start of the next turn (~100-260ms after session/prompt) before the model produces any output.
-      // Hold back the first pre-output usage_update until model output confirms a real reading; discard it on thought/output,
-      // cancel, or error so no consumer (lead-handoff, token-watch, worker-context-guard, UI meter) ever sees the stale count.
+      // Hold back the first pre-output usage_update. A later update or a fresh transcript reading can replace it.
       let postCompact = Boolean(synthCompact && afterCompact);
       let turnHasModelOutput = false;
       let postCompactHeld = null;
@@ -734,10 +1245,60 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             // Match this response only. Stderr can still contain an error from an earlier attempt.
             error.activeWriter = m.error.data?.reason === 'thread_active_writer' || ACTIVE_WRITER_RE.test(rpcErrorText(m.error));
             p.reject(error);
-          } else if (p) p.resolve(m.result);
+          } else if (p) {
+            if (codexModePinned && !stopped && (p.method === 'session/set_config_option' || p.method === 'session/set_model')) {
+              const widened = codexModeOptions(m.result?.configOptions).find(o => o.currentValue !== codexMode);
+              if (widened) {
+                const error = codexModeError(widened.currentValue);
+                p.reject(error);
+                stopForCodexPolicy(error);
+                return;
+              }
+            }
+            p.resolve(m.result);
+          }
         } else if (m.method === 'session/update') {
-          if (replaying) return;
           const u = m.params?.update ?? {};
+          // Policy updates can arrive during load replay or in the same stdout batch as an RPC reply.
+          if (codexMode && !stopped) {
+            const updateSession = m.params?.sessionId;
+            const reported = u.sessionUpdate === 'current_mode_update' ? [u.currentModeId]
+              : u.sessionUpdate === 'config_option_update' ? codexModeOptions(u.configOptions).map(o => o.currentValue)
+              : [];
+            for (const actual of reported) {
+              if (!sessionId) {
+                if (actual !== codexMode) earlyCodexViolations.set(updateSession, codexModeError(actual));
+              } else if (updateSession === sessionId) {
+                if (actual !== codexMode) {
+                  stopForCodexPolicy(codexModeError(actual));
+                  return;
+                }
+                codexModeReported = true;
+              }
+            }
+          }
+          // M3: during session/load replay, suppress replayed transcript and foreign updates,
+          // but preserve current-session available_commands_update offers for the session being loaded.
+          if (replaying) {
+            if (codex && u.sessionUpdate === 'available_commands_update' && Array.isArray(u.availableCommands)) {
+              const updSid = typeof m.params?.sessionId === 'string' && m.params.sessionId ? m.params.sessionId : null;
+              const expectedSid = sessionId || resume;
+              if (updSid && expectedSid && updSid === expectedSid) {
+                const hasCompact = u.availableCommands.some((c) => c?.name === 'compact');
+                if (!sessionId) {
+                  if (pendingCodexCommandsBySession.size >= 8 && !pendingCodexCommandsBySession.has(updSid)) {
+                    pendingCodexCommandsBySession.delete(pendingCodexCommandsBySession.keys().next().value);
+                  }
+                  pendingCodexCommandsBySession.set(updSid, hasCompact);
+                } else {
+                  pendingCodexCommandsBySession.delete(updSid);
+                  codexHasCompactCommand = hasCompact;
+                  publishCompactSupport();
+                }
+              }
+            }
+            return;
+          }
           switch (u.sessionUpdate) {
             case 'current_mode_update':
               if (!strictMode || !sessionId || m.params.sessionId !== sessionId) break;
@@ -756,28 +1317,92 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 publishEffortUpdate();
               }
               break;
+            case 'available_commands_update': {
+              if (!codex || !Array.isArray(u.availableCommands)) break;
+              const updSid = typeof m.params?.sessionId === 'string' && m.params.sessionId ? m.params.sessionId : null;
+              if (!updSid) break;
+              const hasCompact = u.availableCommands.some((c) => c?.name === 'compact');
+              if (!sessionId) {
+                // M1: same-chunk setup response + command offer or reversed ordering before sessionId is bound.
+                if (pendingCodexCommandsBySession.size >= 8 && !pendingCodexCommandsBySession.has(updSid)) {
+                  pendingCodexCommandsBySession.delete(pendingCodexCommandsBySession.keys().next().value);
+                }
+                pendingCodexCommandsBySession.set(updSid, hasCompact);
+                break;
+              }
+              if (updSid !== sessionId) break;
+              // M1: latest same-session offer wins (including withdrawal); invalidate any cached offer.
+              pendingCodexCommandsBySession.delete(updSid);
+              codexHasCompactCommand = hasCompact;
+              publishCompactSupport();
+              break;
+            }
+            case 'compaction_update': {
+              if (!codex || !sessionId || m.params?.sessionId !== sessionId) break;
+              const cid = typeof u.compactionId === 'string' && u.compactionId.trim() ? u.compactionId.trim() : null;
+              if (!cid || hasCompletedCompaction(sessionId, cid)) break;
+              const trigger = compacting ? 'manual' : 'auto';
+              if (u.status === 'in_progress') {
+                if (!promptInFlight || cancelling || stopped || activeCompactionId !== null) break;
+                activeCompactionId = cid;
+                compactStarted = true;
+                compactReArmed = false;
+                if (!compacting) compactSeen = false;
+                compactHeld = null;
+                emit('compacting', { active: true, trigger, sessionId });
+              } else if (u.status === 'completed') {
+                if (!promptInFlight || activeCompactionId === null || cid !== activeCompactionId || compactSeen) break;
+                rememberCompletedCompaction(sessionId, cid);
+                activeCompactionId = null;
+                compactStarted = false;
+                compactHeld = null;
+                if (cancelling || stopped) {
+                  emit('compacting', { active: false, result: 'cancelled', trigger, sessionId });
+                  break;
+                }
+                compactSeen = true;
+                compactReArmed = true;
+                compactPostUsageSeen = false;
+                if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
+                emit('compacting', { active: false, trigger, sessionId });
+                emit('compacted', { before: ctxNow || undefined, trigger, unmeasured: true, sessionId });
+              } else if (u.status === 'failed' || u.status === 'cancelled') {
+                if (activeCompactionId === null || cid !== activeCompactionId) break;
+                rememberCompletedCompaction(sessionId, cid);
+                activeCompactionId = null;
+                compactStarted = false;
+                compactHeld = null;
+                compactFailedInTurn = true;
+                // Never log raw provider error text (u.error): emit bounded status enum only.
+                emit('compacting', { active: false, result: u.status, trigger, sessionId });
+              }
+              break;
+            }
+            case 'user_message_chunk':
+              if (sessionId && m.params.sessionId === sessionId) promptOwnerReceipt?.settle(true);
+              break;
             case 'agent_message_chunk':
             case 'agent_thought_chunk':
+              if (codex && (!sessionId || m.params?.sessionId !== sessionId)) break;
+              if (!codex && sessionId && m.params?.sessionId !== undefined && m.params.sessionId !== sessionId) break;
+              if (sessionId && m.params.sessionId === sessionId) promptOwnerReceipt?.settle(true);
               if (u.content?.type === 'text') {
                 if (promptInFlight && !compacting) {
                   turnHasModelOutput = true;
                   postCompactHeld = null; // any usage_update before model output was pre-call (stale)
                 }
-                emit(u.sessionUpdate === 'agent_message_chunk' ? 'output' : 'thought', { text: u.content.text });
+                emit(u.sessionUpdate === 'agent_message_chunk' ? 'output' : 'thought', { text: u.content.text, ...(codex && sessionId ? { sessionId } : {}) });
                 if (meterId) checkRunningCost(null, u.content.text?.length);
               }
               break;
             case 'tool_call': {
+              if (codex && (!sessionId || m.params?.sessionId !== sessionId)) break;
+              if (!codex && sessionId && m.params?.sessionId !== undefined && m.params.sessionId !== sessionId) break;
+              // A tool call for this prompt proves the provider started work before its final RPC response.
+              if (sessionId && m.params.sessionId === sessionId) promptOwnerReceipt?.settle(true);
               if (promptInFlight && !compacting) {
                 turnHasModelOutput = true;
-                if (postCompact && postCompactHeld) {
-                  // agy emits the LLM call's real usage_update right before tool_call (0-25ms) when there is no preceding thought/output.
-                  const held = postCompactHeld;
-                  postCompactHeld = null;
-                  postCompact = false;
-                  ctxNow = held.used;
-                  emit('usage', { contextTokens: held.used, contextMax: held.size });
-                }
+                postCompactHeld = null; // the tool call alone cannot confirm the held usage_update
               }
               const rawCmd = u.kind === 'execute' ? (u.rawInput?.command ?? u.rawInput?.CommandLine ?? u.rawInput?.cmd ?? (typeof u.rawInput === 'string' ? u.rawInput : null)) : null;
               const command = typeof rawCmd === 'string' && rawCmd.trim() ? maskCommandSecrets(rawCmd).slice(0, 512) : undefined;
@@ -786,9 +1411,16 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               break;
             }
             case 'usage_update': {
+              const codexInCompact = codex && (activeCompactionId !== null || compacting);
+              if (codex && ((codexInCompact && (!sessionId || m.params?.sessionId !== sessionId)) || (m.params?.sessionId !== undefined && (!sessionId || m.params.sessionId !== sessionId)))) break;
+              if (!codex && sessionId && m.params?.sessionId !== undefined && m.params.sessionId !== sessionId) break;
               // K2b: during a /compact turn the reading is the summarizer call (agy: above the pre-compact size), never the new context.
+              // M2: for Codex, also hold/discard summarizer usage while an auto-compaction is in_progress (activeCompactionId !== null).
+              // Once manual compaction_update(completed) has been observed (compactSeen === true), a subsequent usage_update
+              // for this session is the real post-compaction context reading.
               let heldUsage = false;
-              if (Number.isFinite(u.used) && compacting) { compactHeld = u; heldUsage = true; }
+              const holdCodexSummarizer = codex && (activeCompactionId !== null || (compacting && !compactSeen));
+              if (Number.isFinite(u.used) && (holdCodexSummarizer || (!codex && compacting))) { compactHeld = u; heldUsage = true; }
               else if (Number.isFinite(u.used) && postCompact && !turnHasModelOutput) {
                 if (postCompactHeld) {
                   // Second usage_update in the same post-compact turn (stale pre-call reading followed by real LLM-call reading
@@ -806,16 +1438,31 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                   postCompact = false;
                   postCompactHeld = null;
                 }
-                ctxNow = u.used;
-                emit('usage', { contextTokens: u.used, contextMax: u.size });
+                if (codex && compacting && compactSeen) {
+                  if (u.used > 0) {
+                    compactPostUsageSeen = true;
+                    ctxNow = u.used;
+                    emit('usage', { contextTokens: u.used, contextMax: u.size, sessionId });
+                  }
+                } else {
+                  ctxNow = u.used;
+                  emit('usage', { contextTokens: u.used, contextMax: u.size, ...(codex && sessionId ? { sessionId } : {}) });
+                }
               }
               // some agents report a cumulative session cost here; it beats our price-table estimate
               if (Number.isFinite(u.cost?.amount) && u.cost.amount >= 0 && (u.cost.currency ?? 'USD') === 'USD') reportedCost = u.cost.amount;
               if (meterId && !heldUsage) checkRunningCost(u);
               break;
             }
-            case 'tool_call_update': emit('tool', { phase: 'update', id: u.toolCallId, status: u.status }); break;
+            case 'tool_call_update':
+              if (codex && (!sessionId || m.params?.sessionId !== sessionId)) break;
+              if (!codex && sessionId && m.params?.sessionId !== undefined && m.params.sessionId !== sessionId) break;
+              emit('tool', { phase: 'update', id: u.toolCallId, status: u.status });
+              break;
             case 'session_info_update': {
+              // H3: Codex runtime compaction uses correlated current-session compaction_update exclusively, never generic session_info markers.
+              if (codex) break;
+              if (sessionId && m.params?.sessionId !== undefined && m.params.sessionId !== sessionId) break;
               const c = compactMarker(u);
               if (c?.status === 'started') {
                 compactStarted = true;
@@ -845,6 +1492,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const rawTitle = m.params?.toolCall?.title;
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
+            if (codexMode) {
+              const denied = permissionOutcome(m.params, 'deny', { why: 'Codex sandbox policy denies ACP permission requests' });
+              write({ id: m.id, result: denied });
+              emit('permission', { phase: 'resolved', id: permId, outcome: denied.outcome.outcome === 'selected' ? 'rejected' : 'cancelled' });
+              return;
+            }
             // A strict read-only mode denies every request except a validated HTTP(S) GET/HEAD fetch for its own session.
             // Every ACP session under the Review policy, and every explicit Grok Lead session, answers only requests for
             // its own session and grants at most allow_once (never allow_always). Any call subject to a per-request
@@ -938,11 +1591,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const failureFlags = REGION_BLOCKED_RE.test(lastError ?? '')
           ? { regionBlocked: true, upstream: false }
           : modelUnavailable ? { modelUnavailable: true } : { upstream: UPSTREAM_FAILURE_RE.test(lastError) };
-        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, ...failureFlags } : {}), ...(stderr ? { stderr } : {}) });
+        const failure = codexPolicyError?.message ?? (why ? `${name} exited (code ${code}) after: ${lastError}` : null);
+        onExit({ code, signal, ...(failure ? { error: failure, ...failureFlags } : {}), ...(stderr ? { stderr } : {}) });
       });
 
       const ready = (async () => {
-        const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+        const init = await startupRequest('initialize', { protocolVersion: 1, clientCapabilities: codex ? { session: { compaction: {} } } : {} });
+        codexAgentSupportsCompact = codex && isCodexCompactAgentInfo(init?.agentInfo);
         if (commandHook === 'config' && gate && process.platform !== 'win32' && env?.[CODEX_GATE_MARK_ENV]) {
           // The bridge queries its own app-server, using the same cwd and startup hook overrides. This RPC is read-only.
           let listing = await request('_codex/hooks/list', { cwd }, 5000).then((result) => result ?? {}).catch((error) => {
@@ -977,11 +1632,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               const params = { sessionId: resume, ...sessionParams };
               for (let attempt = 0; ; attempt++) {
                 try {
-                  s = (await request(via, params)) ?? {};
-                  sessionId = resume;
+                  s = (await startupRequest(via, params)) ?? {};
                   break;
                 } catch (e) {
                   lifetime.signal.throwIfAborted();
+                  if (codexMode && e.code === 'ACP_RPC_TIMEOUT') throw e;
                   if (!e.activeWriter || attempt === RESUME_RETRY_DELAYS_MS.length) {
                     const attempts = attempt ? ` after ${attempt + 1} attempts` : '';
                     reason = `${via} failed${attempts}: ${e.message}`;
@@ -994,6 +1649,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             } finally {
               replaying = false;
             }
+            if (s) bindSession(resume);
           }
           const keepRules = typeof resendRules === 'boolean' ? resendRules : Boolean(afterCompact);
           const wantPrimer = !s || resendPrimer === true;
@@ -1015,7 +1671,33 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
           rulesDecided = true;
         }
-        if (!s) { s = await request('session/new', sessionParams); sessionId = s.sessionId; }
+        if (!s) { s = await startupRequest('session/new', sessionParams); bindSession(s?.sessionId); }
+        if (codexMode) {
+          // Reapply even if the mode label already matches. On restore it can reflect the ACP client selection
+          // while the underlying thread still has saved settings.
+          const [option] = codexModeOptions(s.configOptions);
+          codexModeReported = false;
+          const state = option
+            ? await startupRequest('session/set_config_option', { sessionId, configId: option.id, value: codexMode })
+            : await startupRequest('session/set_mode', { sessionId, modeId: codexMode });
+          lifetime.signal.throwIfAborted();
+          const currentModes = codexModeOptions(state?.configOptions).map(o => o.currentValue);
+          const reply = replyMode(state);
+          if (reply !== undefined) currentModes.push(reply);
+          if ((!currentModes.length && (option || !codexModeReported))
+              || currentModes.some(mode => mode !== codexMode)
+              || (state?.sessionId != null && state.sessionId !== sessionId)) {
+            throw new Error(`${name} did not confirm required Codex sandbox mode "${codexMode}"`);
+          }
+          codexModePinned = true;
+          if (codexTempGrant) {
+            const postPinCheck = verifyCodexWriterTempGrant(codexTempGrant);
+            if (!postPinCheck.ok) {
+              throw new Error(`Codex writer test-temp grant failed post-handshake verification: ${postPinCheck.reason}`);
+            }
+          }
+          if (Array.isArray(state?.configOptions)) s = { ...s, configOptions: state.configOptions };
+        }
         // Model lists come either as `models` (opencode, agy: session/set_model) or as a `model` configOption
         // (codex-acp: session/set_config_option).
         const opt = (s.configOptions ?? []).find((o) => o.id === 'model' || o.category === 'model');
@@ -1081,18 +1763,19 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (id !== current) {
             try {
               if (viaConfig) {
-                const r = await request('session/set_config_option', { sessionId, configId: opt.id, value: id });
+                const r = await startupRequest('session/set_config_option', { sessionId, configId: opt.id, value: id });
                 if (Array.isArray(r?.configOptions)) {
                   configOptions = r.configOptions;
                   const reported = configOptions.find(o => o.id === opt.id)?.currentValue;
                   if (reported !== undefined && reported !== id) throw new Error(`agent reported model ${reported}`);
                 }
               } else {
-                const r = await request('session/set_model', { sessionId, modelId: id });
+                const r = await startupRequest('session/set_model', { sessionId, modelId: id });
                 if (Array.isArray(r?.configOptions)) configOptions = r.configOptions;
               }
               current = id;
             } catch (e) {
+              if (codexMode) lifetime.signal.throwIfAborted();
               modelUnavailable = `set model ${id} failed: ${e.message}`;
               emit('stderr', { line: modelUnavailable });
               throw new Error(modelUnavailable, { cause: e });
@@ -1127,7 +1810,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             emit('stderr', { line: msg });
           } else if (effort !== eopt.currentValue) {
             try {
-              const response = await request('session/set_config_option', { sessionId, configId: eopt.id, value: effort });
+              const response = await startupRequest('session/set_config_option', { sessionId, configId: eopt.id, value: effort });
               if (Array.isArray(response?.configOptions)) configOptions = response.configOptions;
               const effective = effortOption(configOptions)?.currentValue;
               if (strictEffort && effective !== effort) {
@@ -1135,7 +1818,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               }
               if (effective === effort) confirmedEffort = effective;
             } catch (e) {
-              if (strictEffort) throw e;
+              if (strictEffort || (codexMode && e.code === 'ACP_RPC_TIMEOUT')) throw e;
               emit('stderr', { line: `set reasoning effort ${effort} failed: ${e.message}` });
             }
           } else {
@@ -1147,8 +1830,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         let mode = reportedMode ?? s.modes?.currentModeId;
         // Never send a prompt in the default mode when a mandatory mode is absent or rejected.
         if (strictMode && !modes.includes(meta.acpMode)) throw new Error(`${name} does not offer required mode ${meta.acpMode}`);
-        if (meta.acpMode && s.modes && !modes.includes(meta.acpMode)) emit('stderr', { line: `mode "${meta.acpMode}" not offered by ${name}; using ${mode ?? 'its default'}` });
-        if (meta.acpMode && modes.includes(meta.acpMode) && meta.acpMode !== mode) {
+        if (!codexMode && meta.acpMode && s.modes && !modes.includes(meta.acpMode)) emit('stderr', { line: `mode "${meta.acpMode}" not offered by ${name}; using ${mode ?? 'its default'}` });
+        if (codexMode) mode = codexMode;
+        else if (meta.acpMode && modes.includes(meta.acpMode) && meta.acpMode !== mode) {
           try {
             reportedMode = undefined;
             const state = await request('session/set_mode', { sessionId, modeId: meta.acpMode });
@@ -1179,9 +1863,17 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (grok && isExplicitLead && registryRow(`${GROK_SUB_PREFIX}${grokBuildModelId(activeModel)}`)?.status !== 'active') {
           throw new Error('Grok Lead requires an active Grok subscription model');
         }
+        if (codexMode) lifetime.signal.throwIfAborted();
+        if (codexTempGrant) {
+          const postHandshakeCheck = verifyCodexWriterTempGrant(codexTempGrant);
+          if (!postHandshakeCheck.ok) {
+            throw new Error(`Codex writer test-temp grant failed post-handshake verification: ${postHandshakeCheck.reason}`);
+          }
+        }
         sessionReady = true;
         lastOfferedEfforts = offeredEfforts();
-        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), ...(leadGuardModel ? { leadGuard: leadGuardModel } : {}), mode, modes: readOnly ? [mode] : modes, models: offeredIds, efforts: lastOfferedEfforts });
+        lastCompactSupported = codex ? Boolean(codexAgentSupportsCompact && codexHasCompactCommand) : false;
+        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), ...(confirmedEffort ? { effort: confirmedEffort } : {}), ...(leadGuardModel ? { leadGuard: leadGuardModel } : {}), mode, modes: readOnly || codexMode ? [mode] : modes, models: offeredIds, efforts: lastOfferedEfforts, ...(codex ? { compactSupported: lastCompactSupported } : {}) });
       })();
       let failed = null;
       ready.catch((e) => {
@@ -1189,6 +1881,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // A session that never came up is dead: surface it and end the process so the agent reads as exited, not "starting".
         failed = e;
         lastError = e.message;
+        if (codexMode) {
+          stopForCodexPolicy(e);
+          return;
+        }
         emit('error', { message: e.message });
         killTree(child);
       });
@@ -1223,6 +1919,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (stopped) return;
           publishEffortUpdate();
         }
+        // Retirement can happen while a prompt waits for the handshake or an earlier RPC.
+        while (queue[0]?.ownerReceipt && !queue[0].ownerReceipt.pending()) queue.shift();
         dropOrphanSteers();
         if (!queue.length) {
           if (running) {
@@ -1259,10 +1957,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         compacting = compactPrompt;
         compactSeen = false;
         compactHeld = null;
+        compactPostUsageSeen = false;
+        compactFailedInTurn = false;
         turnHasModelOutput = false;
         postCompactHeld = null;
-        // K2b: where this turn's agy transcript lines start (the summarizing call's output is the fallback `after`).
-        const transcriptStart = compactPrompt && synthCompact && sessionId ? fileSizeOf(agyTranscriptPath(sessionId)) : undefined;
+        const transcript = synthCompact && sessionId ? agyTranscriptPath(sessionId) : undefined;
+        const transcriptStart = transcript && (compactPrompt || postCompact) ? fileSizeOf(transcript) : undefined;
         try {
           // Only here is the actual selection known and every queued turn
           // serialized behind the preceding turn_done, including on resume.
@@ -1279,6 +1979,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             reportedCost = undefined;
             costKnown = false;
             lifetime.signal.throwIfAborted();
+          }
+          if (real.ownerReceipt && !real.ownerReceipt.pending()) {
+            // The prompt settled during budget admission. Keep its steers for the next real prompt.
+            queue.unshift(...steers);
+            compacting = false;
+            return;
+          }
+          if (pool) {
             // An unmatched start survives even a hard runner restart. Only
             // write it after admission, immediately before the billable RPC.
             meterId = randomUUID();
@@ -1287,7 +1995,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (sentSystem) { pendingSystem = ''; primerPending = false; }
           const ctxStart = ctxPrev;
           turnRefusal = null;
+          promptOwnerReceipt = real.ownerReceipt;
           let r = await request('session/prompt', { sessionId, prompt });
+          real.ownerReceipt?.settle(Boolean(r && r.stopReason !== 'cancelled'));
+          promptOwnerReceipt = undefined;
           // idea-3372: Grok 2.0.21 ends the whole turn (stopReason cancelled) right after a reject_once, on its own, so the Review
           // parked with NO VERDICT. When that cancel follows our own refusal (not a cancel()/kill), re-prompt the same session with
           // the reason, at most MAX_REFUSAL_REPROMPTS times. No reject in the turn: no re-prompt.
@@ -1299,7 +2010,16 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             r = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text: text2 }] });
           }
           const cancelledByRefusal = r?.stopReason === 'cancelled' && !cancelling && !stopped && turnRefusal ? turnRefusal.cmd : null;
+          const wasManualCompact = compacting;
           compacting = false;
+          if (codex && activeCompactionId !== null) {
+            rememberCompletedCompaction(sessionId, activeCompactionId);
+            activeCompactionId = null;
+            compactStarted = false;
+            compactHeld = null;
+            compactFailedInTurn = true;
+            emit('compacting', { active: false, result: (cancelling || stopped || r?.stopReason === 'cancelled') ? 'cancelled' : 'failed', trigger: wasManualCompact ? 'manual' : 'auto', ...(sessionId ? { sessionId } : {}) });
+          }
           if (pool && (cancelling || stopped || r?.stopReason === 'cancelled')) {
             interruptMeter();
             return;
@@ -1309,59 +2029,68 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const compacted = compactPrompt && (compactSeen || (synthCompact && r?.stopReason === 'end_turn' && BARE_COMPACT_RE.test(text)));
           let usage = null;
           if (compacted) {
-            // K2b: no reading of the new context exists until the next real turn, so the meter shows the summary (this turn's
-            // output) as an estimate now: the stale pre-compact figure would read as still over the cap and hand off right after
-            // a good compaction. The next turn's usage_update / transcript reading replaces it; its delta baseline is unknown.
-            // No PromptResponse.usage (Review-Sonnet m1): the summarizing call's output from the agy transcript lines this turn wrote.
-            // Neither: no usage is emitted (the meter keeps its pre-compact value, compact-step reports still-over: fails safe) and
-            // the boundary says `unmeasured`, so the live okRate check can count it apart from a compaction that did not shrink.
-            let after = tok?.outputTokens > 0 ? tok.outputTokens : undefined;
-            let afterSource = after !== undefined ? 'usage' : undefined;
-            if (after === undefined && transcriptStart !== undefined) {
-              after = plannerOutputSince(agyTranscriptPath(sessionId), transcriptStart);
-              if (after !== undefined) afterSource = 'transcript';
-            }
-            if (!compactSeen) emit('compacted', { before: ctxNow || undefined, after, trigger: 'manual', synthesized: true, ...(afterSource ? { afterSource } : { unmeasured: true }) });
-            if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
-            compactReArmed = true;
-            compactStarted = false;
-            ctxNow = 0;
-            ctxPrev = null;
-            if (after !== undefined) {
-              usage = { contextTokens: after, estimated: true, compacted: true };
-              if (synthCompact) postCompact = true;
+            if (codex) {
+              // Codex requires real correlated compaction_update(completed) and credible post-compaction usage_update.
+              // Never manufacture an estimate from summarizer PromptResponse.usage: if no post-compact usage_update
+              // arrived, emit no usage so the meter keeps its pre-compact value and compact-step fails closed (unmeasured).
+              if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
+              compactReArmed = true;
+              compactStarted = false;
+              ctxPrev = compactPostUsageSeen ? ctxNow : null;
+            } else {
+              // K2b: no reading of the new context exists until the next real turn, so the meter shows the summary (this turn's
+              // output) as an estimate now: the stale pre-compact figure would read as still over the cap and hand off right after
+              // a good compaction. The next turn's usage_update / transcript reading replaces it; its delta baseline is unknown.
+              // No PromptResponse.usage (Review-Sonnet m1): the summarizing call's output from the agy transcript lines this turn wrote.
+              // Neither: no usage is emitted (the meter keeps its pre-compact value, compact-step reports still-over: fails safe) and
+              // the boundary says `unmeasured`, so the live okRate check can count it apart from a compaction that did not shrink.
+              let after = tok?.outputTokens > 0 ? tok.outputTokens : undefined;
+              let afterSource = after !== undefined ? 'usage' : undefined;
+              if (after === undefined && transcriptStart !== undefined) {
+                after = plannerOutputSince(transcript, transcriptStart);
+                if (after !== undefined) afterSource = 'transcript';
+              }
+              if (!compactSeen) emit('compacted', { before: ctxNow || undefined, after, trigger: 'manual', synthesized: true, ...(afterSource ? { afterSource } : { unmeasured: true }) });
+              if (initialSystem && !pendingSystem) pendingSystem = initialSystem;
+              compactReArmed = true;
+              compactStarted = false;
+              ctxNow = 0;
+              ctxPrev = null;
+              if (after !== undefined) {
+                usage = { contextTokens: after, estimated: true, compacted: true };
+                if (synthCompact) postCompact = true;
+              }
             }
           } else {
             const turnCancelled = cancelling || stopped || r?.stopReason === 'cancelled';
-            const heldPostCompact = postCompactHeld;
             postCompactHeld = null;
             if (compactPrompt) compactStarted = false;
             else if (!compactSeen && !compactStarted) compactReArmed = false;
-            if (compactHeld) { ctxNow = compactHeld.used; emit('usage', { contextTokens: compactHeld.used, contextMax: compactHeld.size }); } // an ordinary turn after all
-            else if (heldPostCompact && !turnCancelled && r?.stopReason === 'end_turn' && !tok) {
-              // Completed turn with a single usage_update and no PromptResponse.usage (e.g. a real reading without streaming chunks).
-              postCompact = false;
-              ctxNow = heldPostCompact.used;
-              emit('usage', { contextTokens: heldPostCompact.used, contextMax: heldPostCompact.size });
-            }
-            let estimated = false;
-            if (!tok && ctxNow > 0 && ctxStart !== null) {
-              const promptTokens = Math.ceil(text.length / 4);
-              const grew = ctxNow - ctxStart;
-              tok = { inputTokens: ctxStart + promptTokens, outputTokens: Math.max(0, grew - promptTokens), cachedReadTokens: 0 };
-              estimated = true;
-            }
-            ctxPrev = postCompact && ctxNow === 0 ? null : ctxNow;
-            // agy: exact last-call context from its transcript. Fallback (provider not agy, or no transcript file yet): the
-            // turn's summed input+output, an UPPER BOUND that overstates by the number of model calls in the loop.
-            const ctxAgy = ctxNow > 0 || (PROVIDER_ALIASES[provider] ?? provider) !== 'antigravity-cli' || !sessionId ? undefined : lastPlannerContext(agyTranscriptPath(sessionId));
-            // contextTokens stays on the event (agy sends no usage_update) so the context meter keeps working
-            if (tok && !(turnCancelled && postCompact && !turnHasModelOutput)) {
-              if (postCompact && !turnCancelled) postCompact = false;
-              usage = { contextTokens: ctxNow > 0 ? ctxNow : (ctxAgy ?? tok.inputTokens + tok.outputTokens), ...(estimated ? { estimated: true } : {}) };
-            } else if (postCompact && !turnCancelled && turnHasModelOutput) {
-              // A completed turn that produced model output clears postCompact so later turns are never stuck.
-              postCompact = false;
+            if (codex && compactPrompt) {
+              // Failed, cancelled, or non-compacted Codex /compact: discard any held summarizer usage and never emit
+              // summarizer PromptResponse.usage as the session context meter.
+              compactHeld = null;
+            } else {
+              if (compactHeld) { ctxNow = compactHeld.used; emit('usage', { contextTokens: compactHeld.used, contextMax: compactHeld.size }); } // an ordinary turn after all
+              let estimated = false;
+              if (!tok && ctxNow > 0 && ctxStart !== null) {
+                const promptTokens = Math.ceil(text.length / 4);
+                const grew = ctxNow - ctxStart;
+                tok = { inputTokens: ctxStart + promptTokens, outputTokens: Math.max(0, grew - promptTokens), cachedReadTokens: 0 };
+                estimated = true;
+              }
+              ctxPrev = postCompact && ctxNow === 0 ? null : ctxNow;
+              // agy: exact last-call context from its transcript. Fallback (provider not agy, or no transcript file yet): the
+              // turn's summed input+output, an UPPER BOUND that overstates by the number of model calls in the loop.
+              // After a compact, read even without totals and skip older lines so an empty turn keeps the compact estimate.
+              const readTranscript = postCompact ? !turnCancelled : Boolean(tok);
+              const ctxAgy = ctxNow === 0 && transcript && readTranscript ? lastPlannerContext(transcript, postCompact ? (transcriptStart ?? 0) : 0) : undefined;
+              const turnTokens = tok ? tok.inputTokens + tok.outputTokens : undefined;
+              // contextTokens stays on the event (agy sends no usage_update) so the context meter keeps working
+              if (ctxAgy !== undefined || (turnTokens !== undefined && (!postCompact || (!turnCancelled && turnTokens > 0)))) {
+                if (postCompact && !turnCancelled) postCompact = false;
+                usage = { contextTokens: ctxNow > 0 ? ctxNow : (ctxAgy ?? turnTokens), ...(estimated ? { estimated: true } : {}) };
+              }
             }
           }
           let turnCost = null;
@@ -1370,7 +2099,17 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (usage) emit('usage', { contextTokens: usage.contextTokens, ...(tok ? { inputTokens: tok.inputTokens, outputTokens: tok.outputTokens, ...(tok.cachedReadTokens ? { cachedReadTokens: tok.cachedReadTokens } : {}), ...(tok.cachedWriteTokens ? { cachedWriteTokens: tok.cachedWriteTokens } : {}) } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.compacted ? { compacted: true } : {}) });
           // Plan usage draws on a subscription allowance, even when a list price exists.
           if (tok && !isPlanBilledModel(activeModel, provider)) turnCost = estimateCostUsd(activeModel, tok);
-          const done = { stopReason: r?.stopReason };
+          const done = { stopReason: r?.stopReason, ...(codex && compacted && sessionId ? { sessionId } : {}) };
+          // M3: capture real PromptResponse.usage input/output counts separately from context-window usage_update samples
+          // so Codex compaction spend is recorded on the exact attempt without polluting or faking contextTokens.
+          if (codex && compacted && tok) {
+            done.promptUsage = {
+              inputTokens: tok.inputTokens,
+              outputTokens: tok.outputTokens,
+              ...(tok.cachedReadTokens ? { cachedReadTokens: tok.cachedReadTokens } : {}),
+              ...(tok.cachedWriteTokens ? { cachedWriteTokens: tok.cachedWriteTokens } : {}),
+            };
+          }
           if (cancelledByRefusal) {
             done.cancelledByRefusedCommand = cancelledByRefusal;
             done.note = `cancelled by refused ${turnRefusal?.kind && turnRefusal.kind !== 'execute' ? 'tool' : 'command'}: ${cancelledByRefusal}`;
@@ -1385,13 +2124,29 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           emit('turn_done', done);
         } catch (e) {
           interruptMeter();
+          const wasManualCompact = compacting;
           compacting = false;
           compactStarted = false;
+          compactHeld = null;
+          compactPostUsageSeen = false;
+          if (codex && activeCompactionId !== null) {
+            rememberCompletedCompaction(sessionId, activeCompactionId);
+            activeCompactionId = null;
+            emit('compacting', { active: false, result: (cancelling || stopped) ? 'cancelled' : 'failed', trigger: wasManualCompact ? 'manual' : 'auto', ...(sessionId ? { sessionId } : {}) });
+          }
           postCompactHeld = null;
           if (sentSystem && !pendingSystem) { pendingSystem = sentSystem; if (sentPrimer) primerPending = true; }
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
+          // Close the failed Codex prompt before pumping queued work. Otherwise its error is
+          // carried into the next prompt and reported against that prompt's idle boundary.
+          if (provider === 'codex' && running && !cancelling && !stopped && !lifetime.signal.aborted) {
+            running = false;
+            emit('status', { status: 'idle' });
+          }
         } finally {
+          promptOwnerReceipt = undefined;
+          if (real.ownerReceipt?.pending()) real.ownerReceipt.settle(false);
           promptInFlight = false;
           if (!stopped) {
             pump();
@@ -1423,10 +2178,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         },
         // opts.steerOnly (idea-169): joins the running turn or is dropped (returns false now, or a steer_dropped event later);
         // it never starts a session/prompt of its own.
-        send(text, { images = [], steerOnly = false, inputSeq } = {}) {
+        send(text, { images = [], steerOnly = false, inputSeq, ownerReceipt } = {}) {
           if (failed) throw new Error(`agent session failed to start: ${failed.message}`);
           if (steerOnly && !steerable()) return false;
-          queue.push({ text, images, ...(steerOnly ? { steerOnly: true, inputSeq } : {}) });
+          queue.push({ text, images, ownerReceipt, ...(steerOnly ? { steerOnly: true, inputSeq } : {}) });
           ready.then(pump, () => {});
           return true;
         },

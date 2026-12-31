@@ -2260,11 +2260,12 @@ export function splitReviewWaits(families, exclusions = {}, opts = {}) {
   const { waitingOn: enabled, disabledOn } = splitDisabledWaits([...pools], opts);
   const waitingOn = [], reservedOn = [], structural = [];
   for (const f of enabled) {
-    // Legacy spill also uses "disabled" for model restrictions. Provider switches were split out first.
-    const manual = opts.manualRungs?.get(f);
-    const reason = opts.unavailable?.has(f) || exclusions[f] === "disabled"
+    const exclusion = exclusions[f];
+    // Legacy spill reports model restrictions as "disabled" or a profile-specific message.
+    const reason = opts.unavailable?.has(f) || exclusion === "disabled" || exclusion?.endsWith(" is disabled for automatic routing")
       ? "inactive-or-role-tier"
-      : exclusions[f];
+      : exclusion;
+    const manual = opts.manualRungs?.get(f);
     if (manual) {
       const tier = opts.tier === "top" ? "Tier A" : opts.tier;
       structural.push([f, `${tier} review rung ${manual} is manual-only (pin it with owner/Overlord approval or set it active)`]);

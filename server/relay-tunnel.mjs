@@ -375,6 +375,8 @@ export function createSyntheticRequest({ method, path, headers = {}, body = Buff
   return req;
 }
 
+export const RELAY_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+
 /** A ServerResponse-shaped Writable that records status/headers/body. set-cookie never survives. */
 export function createSyntheticResponse() {
   const chunks = [];
@@ -391,7 +393,7 @@ export function createSyntheticResponse() {
   });
   Object.assign(res, {
     statusCode: 200,
-    maxBodyBytes: 32 * 1024 * 1024,
+    maxBodyBytes: RELAY_MAX_RESPONSE_BYTES,
     bytesWritten: 0,
     setHeader(k, v) {
       headers.set(String(k).toLowerCase(), v);
@@ -453,7 +455,7 @@ export function createInProcessStreamBridge(requestListener, { maxBodyBytes } = 
       let text = true;
       const req = createSyntheticRequest({ method: "GET", path, headers: { accept: "text/event-stream, */*" }, deviceId });
       let total = 0;
-      const limit = maxBodyBytes ?? 32 * 1024 * 1024;
+      const limit = maxBodyBytes ?? RELAY_MAX_RESPONSE_BYTES;
       const finish = (code) => {
         if (ended) return;
         ended = true;

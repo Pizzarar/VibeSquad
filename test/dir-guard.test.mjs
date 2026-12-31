@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { analyzeDirsCreatedBy, dirsCreatedBy, isManagedDir, isVibesquadInternalPath, vibesquadBoundaryRoots, writeGuardRefusal } from "../runner/dir-guard.mjs";
+import { analyzeDirsCreatedBy, dirGuardSharedTempRootsOf, dirsCreatedBy, isManagedDir, isVibesquadInternalPath, vibesquadBoundaryRoots, writeGuardRefusal } from "../runner/dir-guard.mjs";
+import { POSIX_SHARED_TEMP_ROOTS, sharedTempRootsOf } from "../runner/git-guard.mjs";
 import { acpGateRefusal, hookRuleRefusal, mktempStateRefusal } from "../runner/rule-gates.mjs";
 import { agyHookDecision } from "../runner/agy-hook.mjs";
 
@@ -16,16 +17,23 @@ after(() => rmSync(root, { recursive: true, force: true }));
 // The fixture's own temp dir is <root>/tmp, so <root>/home and <root>/loose count as ordinary disk.
 const home = join(root, "home");
 const tmp = join(root, "tmp");
+const systemTmp = join(root, "system-tmp");
 const repo = join(home, "repo");
 mkdirSync(join(repo, ".git"), { recursive: true });
+writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
 mkdirSync(join(repo, "src"), { recursive: true });
 mkdirSync(tmp);
+mkdirSync(join(systemTmp, ".git"), { recursive: true });
 const env = { HOME: home, TMPDIR: tmp, VIBESQUAD_WORKTREES_DIR: join(root, "base", "worktrees") };
+// Inject the fixture's own shared temp root so ordinary checkout allow assertions stay independent of the host tmpdir() (e.g. /tmp).
+const fixtureSharedTempRoots = [systemTmp];
+const isFixtureManagedDir = (p, opts = {}) => isManagedDir(p, { env, sharedTempRoots: fixtureSharedTempRoots, ...opts });
 // win32: temp paths are C:\Users\..., and these commands are bash text. Unquoted, bash eats the backslashes, so spell them as a Git Bash
 // user does (C:/Users/...), same trap as test/git-guard.test.mjs:34. fw() forward-slashes a path for use inside a command string.
 const fw = (p) => (process.platform === "win32" ? p.replace(/\\/g, "/") : p);
 const made = (command, cwd = repo) => dirsCreatedBy(command, { cwd, env });
-const call = (command, agent, cwd = repo, tool_name = "Bash") => hookRuleRefusal({ tool_name, cwd, tool_input: { command } }, { env: { ...env, VS_AGENT_ID: agent } });
+const call = (command, agent, cwd = repo, tool_name = "Bash") =>
+  hookRuleRefusal({ tool_name, cwd, tool_input: { command } }, { env: { ...env, VS_AGENT_ID: agent }, sharedTempRoots: fixtureSharedTempRoots });
 
 test("mkdir / git clone / cp -r targets are found, following cd", () => {
   assert.deepEqual(made("mkdir -p -m 755 a b/c"), [join(repo, "a"), join(repo, "b/c")]);
@@ -39,9 +47,92 @@ test("mkdir / git clone / cp -r targets are found, following cd", () => {
 
 test("allowed: managed roots, tmpdir vs-*, inside a checkout; loose and tmp dirs are not", () => {
   for (const p of [join(root, "base", "worktrees", "P", "u"), join(root, "base", "scratch", "P", "u"), join(root, "base", "cache", "P"), join(tmp, "vs-x-AbC123", "d"), join(repo, "new", "deep")]) {
-    assert.equal(isManagedDir(p, { env }), true, p);
+    assert.equal(isFixtureManagedDir(p), true, p);
   }
-  for (const p of [join(tmp, "scratch"), join(home, "clone2"), join(root, "loose")]) assert.equal(isManagedDir(p, { env }), false, p);
+  for (const p of [join(tmp, "scratch"), join(home, "clone2"), join(root, "loose")]) assert.equal(isFixtureManagedDir(p), false, p);
+});
+
+test("idea-4340: TMPDIR can be a checkout, but an empty .git does not make it one", () => {
+  const checkout = join(root, "checkout-tmp");
+  mkdirSync(join(checkout, ".git"), { recursive: true });
+  const checkoutEnv = { ...env, TMPDIR: checkout };
+  const target = join(checkout, "ordinary", "deep");
+  assert.equal(isFixtureManagedDir(target, { env: checkoutEnv }), false);
+  assert.equal(isFixtureManagedDir(join(checkout, "vs-unit", "deep"), { env: checkoutEnv }), true);
+
+  const init = spawnSync("git", ["init", checkout], { encoding: "utf8" });
+  assert.equal(init.status, 0, init.stderr);
+  assert.equal(isFixtureManagedDir(target, { env: checkoutEnv }), true);
+
+  const gitfileCheckout = join(root, "gitfile-tmp");
+  const separate = spawnSync("git", ["init", "--separate-git-dir", join(root, "git-metadata"), gitfileCheckout], { encoding: "utf8" });
+  assert.equal(separate.status, 0, separate.stderr);
+  assert.equal(isFixtureManagedDir(join(gitfileCheckout, "ordinary"), { env: { ...env, TMPDIR: gitfileCheckout } }), true);
+});
+
+test("idea-4135 L1: injected sharedTempRoots excludes checkouts at, under, or enclosing a shared temp root without touching real /tmp", () => {
+  const sharedTmp = join(root, "shared-tmp");
+  mkdirSync(sharedTmp, { recursive: true });
+  const initAt = spawnSync("git", ["init", "-q", sharedTmp], { encoding: "utf8" });
+  assert.equal(initAt.status, 0, initAt.stderr);
+
+  const nestedCheckout = join(sharedTmp, "nested-repo");
+  mkdirSync(nestedCheckout, { recursive: true });
+  const initNested = spawnSync("git", ["init", "-q", nestedCheckout], { encoding: "utf8" });
+  assert.equal(initNested.status, 0, initNested.stderr);
+
+  const enclosingCheckout = join(root, "enclosing-shared");
+  const nestedSharedTmp = join(enclosingCheckout, "tmp");
+  mkdirSync(nestedSharedTmp, { recursive: true });
+  const initEnclosing = spawnSync("git", ["init", "-q", enclosingCheckout], { encoding: "utf8" });
+  assert.equal(initEnclosing.status, 0, initEnclosing.stderr);
+
+  const sharedRoots = [sharedTmp, nestedSharedTmp, "/"];
+  // Even with TMPDIR pointing elsewhere (env.TMPDIR = tmp), the injected shared temp roots block checkout exemption.
+  assert.equal(isManagedDir(join(sharedTmp, "loose", "deep"), { env, sharedTempRoots: sharedRoots }), false);
+  assert.equal(isManagedDir(join(nestedCheckout, "loose"), { env, sharedTempRoots: sharedRoots }), false);
+  assert.equal(isManagedDir(join(nestedSharedTmp, "loose", "deep"), { env, sharedTempRoots: sharedRoots }), false);
+  // Outside the shared temp roots, normal checkouts and TMPDIR/vs-* remain allowed (and "/" in sharedTempRoots is ignored).
+  assert.equal(isManagedDir(join(repo, "new", "deep"), { env, sharedTempRoots: sharedRoots }), true);
+  assert.equal(isManagedDir(join(tmp, "vs-unit", "deep"), { env, sharedTempRoots: sharedRoots }), true);
+
+  if (process.platform !== "win32") {
+    const alias = join(root, "shared-tmp-alias");
+    symlinkSync(sharedTmp, alias, "dir");
+    assert.equal(isManagedDir(join(sharedTmp, "via-alias"), { env, sharedTempRoots: [alias] }), false);
+  }
+});
+
+test("idea-4135 L2: dir-guard reuses git-guard shared temp roots and adds /dev/shm for checkout exclusions only", () => {
+  const gitPosixRoots = sharedTempRootsOf({ platform: "linux" });
+  assert.deepEqual(gitPosixRoots, [...POSIX_SHARED_TEMP_ROOTS]);
+  assert.ok(gitPosixRoots.includes("/tmp"));
+  assert.ok(gitPosixRoots.includes("/var/tmp"));
+  assert.equal(gitPosixRoots.includes("/dev/shm"), false, "git-guard must not exempt /dev/shm");
+
+  const dirPosixRoots = dirGuardSharedTempRootsOf({ platform: "linux" });
+  for (const required of [...POSIX_SHARED_TEMP_ROOTS, "/dev/shm"]) {
+    assert.ok(dirPosixRoots.includes(required), `missing ${required} in dirGuardSharedTempRootsOf`);
+  }
+
+  // Hermetic stand-ins for /tmp, /var/tmp, and /dev/shm with real git checkouts.
+  const fakeVarTmp = join(root, "fake-var-tmp");
+  const fakeDevShm = join(root, "fake-dev-shm");
+  for (const dir of [fakeVarTmp, fakeDevShm]) {
+    mkdirSync(dir, { recursive: true });
+    const init = spawnSync("git", ["init", "-q", dir], { encoding: "utf8" });
+    assert.equal(init.status, 0, init.stderr);
+  }
+  const injected = [fakeVarTmp, fakeDevShm];
+  assert.equal(isManagedDir(join(fakeVarTmp, "loose", "new"), { env, sharedTempRoots: injected }), false);
+  assert.equal(isManagedDir(join(fakeDevShm, "loose", "new"), { env, sharedTempRoots: injected }), false);
+  assert.equal(isManagedDir(join(repo, "still-ok"), { env, sharedTempRoots: injected }), true);
+
+  if (process.platform !== "win32") {
+    // Default sharedTempRoots path (no injection) denies loose dirs under /var/tmp and /dev/shm.
+    assert.equal(isManagedDir("/var/tmp/vs-4135-nonexistent/loose", { env }), false);
+    assert.equal(isManagedDir("/dev/shm/vs-4135-nonexistent/loose", { env }), false);
+  }
 });
 
 test("R19 test temp: ~/.cache/vs-test-tmp is allowed, and so is a $TMPDIR that resolves under it", () => {
@@ -63,7 +154,7 @@ test("a symlink inside a managed root is judged by where it points", () => {
   for (const [i, base] of [join(home, ".cache", "vs-test-tmp"), join(root, "base", "worktrees"), join(root, "base", "scratch"), join(root, "base", "cache"), join(repo, "src")].entries()) {
     mkdirSync(base, { recursive: true });
     const link = join(base, "lnk");
-    symlinkSync(process.platform === "win32" ? tmp : "/tmp", link, "junction");
+    symlinkSync(systemTmp, link, "junction");
     assert.equal(isManagedDir(join(link, "escaped", "deep"), { env }), false, base);
     assert.match(call(`mkdir ${fw(link)}/escaped`, `rn-lnk${i}`), /vs dir-guard: refused/, base);
     rmSync(link);
@@ -809,7 +900,8 @@ test("Solid627 H3: state overflow fails closed on subsequent mktemp -d and dir c
   mkdirSync(vsDir, { recursive: true });
   mkdirSync(safeTmp, { recursive: true });
   const safeEnv = { HOME: sHome, TMPDIR: safeTmp, VS_AGENT_ID: "rn-627-h3" };
-  const checkSafe = (command, cwd = repo) => hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: safeEnv });
+  const checkSafe = (command, cwd = repo) =>
+    hookRuleRefusal({ tool_name: "Bash", cwd, tool_input: { command } }, { env: safeEnv, sharedTempRoots: fixtureSharedTempRoots });
 
   // 17th branch carries protected TMPDIR=~/.vibesquad and gets dropped by the 16-state cap -> MUST fail closed
   const envOverflow = Array.from({ length: 16 }, (_, i) => `false && export TMPDIR=/unused/${i}`).join("; ")
@@ -916,7 +1008,7 @@ test("Solid630 M1: overflow allows fixed literal absolute destinations while sti
   assert.equal(checkSafe(`${tmpOverflow}; cp -r ${fw(repo)}/src ${fw(managedOk)}`), null);
   assert.equal(checkSafe(`${tmpOverflow}; new-item -ItemType Directory -Path ${fw(managedOk)}/ni-ok`), null);
   // Fixed literal target outside managed roots still gets ordinary R19 refusal, NOT state-overflow
-  assert.match(checkSafe(`${tmpOverflow}; mkdir /tmp/vs-guard-loose-630`) ?? "", /outside the managed roots/);
+  assert.match(checkSafe(`${tmpOverflow}; mkdir ${fw(systemTmp)}/vs-guard-loose-630`) ?? "", /outside the managed roots/);
 
   // Other dir-creating commands with env/cwd dependence after overflow MUST still fail closed
   // (use managed TMPDIR/cwd branches so all kept branches pass R19 and only state-overflow refuses it)
@@ -2218,4 +2310,31 @@ test("Solid673 M1: shifted timeout fallback treats invalid timeout options as un
     assert.match(checkHook(cmd) ?? "", /outside the managed roots|VibeSquad internal state/, `Solid673 M1 hook clone refuse: ${cmd}`);
   }
   assert.equal(checkMktemp('timeout --verb "$DURATION" git -C "$REPO" clone https://example.com/r dest'), checkMktemp('git -C "$REPO" clone https://example.com/r dest'));
+});
+
+test("idea-4120b H1: ~/.vs-codex-tmp is not a worker-writable managed root; only strict subdirs inside a provisioned 0700 VS_TEST_TMPDIR leaf are allowed", () => {
+  if (process.platform === "win32") return;
+  const parent = join(home, ".vs-codex-tmp");
+  const leafA = join(parent, "rn-codex-a");
+  const leafB = join(parent, "rn-codex-b");
+  mkdirSync(parent, { mode: 0o700 });
+  mkdirSync(leafA, { mode: 0o700 });
+  mkdirSync(leafB, { mode: 0o700 });
+
+  // Without matching VS_TEST_TMPDIR, neither parent nor leaves nor subdirs are allowed.
+  assert.equal(isManagedDir(parent, { env }), false, "runner-owned parent must not be a managed root");
+  assert.equal(isManagedDir(leafA, { env }), false, "writer leaf must not be a managed root");
+  assert.equal(isManagedDir(join(leafA, "sub"), { env }), false, "subdir without matching VS_TEST_TMPDIR must be refused");
+
+  // With VS_TEST_TMPDIR pointing at leafA, only strict subdirs under leafA are allowed.
+  const writerEnv = { ...env, VS_TEST_TMPDIR: leafA };
+  assert.equal(isManagedDir(parent, { env: writerEnv }), false, "parent remains refused even with VS_TEST_TMPDIR");
+  assert.equal(isManagedDir(leafA, { env: writerEnv }), false, "leaf itself cannot be created/replaced");
+  assert.equal(isManagedDir(join(leafA, "sub"), { env: writerEnv }), true, "strict subdir inside own 0700 leaf is allowed");
+  assert.equal(isManagedDir(join(leafB, "sub"), { env: writerEnv }), false, "sibling writer leaf remains refused");
+
+  // Symlinked leaf is refused.
+  const symLeaf = join(parent, "rn-codex-sym");
+  symlinkSync(join(home, ".vibesquad"), symLeaf);
+  assert.equal(isManagedDir(join(symLeaf, "sub"), { env: { ...env, VS_TEST_TMPDIR: symLeaf } }), false, "symlinked leaf must be refused");
 });

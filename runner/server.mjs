@@ -20,11 +20,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { admitPilotInput, liveReplyLead } from '../server/owner-replies.mjs';
+import { OWNER_RESEND_CONFLICT } from '../server/input-provenance.mjs';
 import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { RUNNER_ENTRY, readDiskFilesBatch, runnerImportClosure } from '../server/runner-closure.mjs';
 import { agentWakeFields } from "../server/wake-origin.mjs";
-import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
+import { isForbiddenRealHome } from '../server/test-guard.mjs';
+import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent, validateCompactGuard } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
 import { SEAT_PROMPT_FIELD, SEAT_SECURITY, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
 import { isTextOnlyAgent } from './adapters/claude.mjs';
@@ -220,6 +222,21 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       if (declared > (isInput ? maxInputBytes : maxBodyBytes)) { res.setHeader('connection', 'close'); return json(res, 413, { error: 'request body too large' }); }
       const url = new URL(req.url, 'http://x');
       const parts = url.pathname.split('/').filter(Boolean); // agents, :id, action
+      if (parts[0] === 'undelivered-owner-inputs' && parts.length === 1) {
+        if (isAgent) return forbid(res, 'owner input notices require admin access');
+        if (req.method === 'GET') {
+          res.setHeader('Cache-Control', 'no-store');
+          const team = url.searchParams.get('team')?.trim();
+          const lane = url.searchParams.get('lane')?.trim();
+          if (!team || !lane) return json(res, 400, { error: 'Squad and lane are required' });
+          return json(res, 200, { items: runner.undeliveredOwnerInputs(team, lane) });
+        }
+        if (req.method === 'POST') {
+          const b = await readBody(req, maxBodyBytes);
+          if (typeof b?.agentId !== 'string' || !/^rn-[A-Za-z0-9_-]{1,64}$/.test(b.agentId) || !Number.isSafeInteger(b?.seq)) return json(res, 400, { error: 'Invalid owner message reference' });
+          return json(res, 200, { dismissed: runner.dismissOwnerInput(b.agentId, b.seq) });
+        }
+      }
       if (req.method === 'GET' && parts[0] === 'health') {
         let running = 0;
         let quiet = 0;
@@ -457,17 +474,40 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const serverPing = !isAgent && b.serverPing === true;
         let activeTurnBehavior = b.activeTurnBehavior;
         if (isAgent && activeTurnBehavior === 'interrupt' && !agentMay(caller, 'cancel', target)) activeTurnBehavior = 'steer';
+        // M2: reject malformed or unauthorized explicitly supplied compactGuard before dispatch; preserve unguarded ordinary sends.
+        let compactGuard = null;
+        if (Object.hasOwn(b, 'compactGuard') && b.compactGuard !== undefined) {
+          if (isAgent) return forbid(res, 'compactGuard is server-only');
+          if (b.steerOnly === true) return json(res, 400, { error: 'compactGuard cannot be combined with steerOnly' });
+          const checked = validateCompactGuard(b.compactGuard);
+          if (!checked.ok) return json(res, 400, { error: checked.error });
+          compactGuard = checked.guard;
+        }
         // steerOnly (idea-169): join the open turn or drop ({ delivered: false, reason }); never starts a turn. Any caller may ask: it is strictly weaker.
+        const resend = b.resendOwnerInput;
+        if (resend !== undefined && (!owner || senderId || serverPing || b.steerOnly)) return forbid(res, 'resend requires owner input');
+        if (resend !== undefined && (typeof resend?.agentId !== 'string' || !/^rn-[A-Za-z0-9_-]{1,64}$/.test(resend.agentId) || !Number.isSafeInteger(resend.seq))) {
+          return json(res, 400, { error: 'Invalid owner message reference' });
+        }
         const send = pilotReceipt => runner.send(id, b.text, { ...origin, images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
           ...(auditCaller ? { verifiedCaller: auditCaller } : {}),
+          ...(!isAgent && typeof b.displayText === 'string' ? { displayText: b.displayText } : {}),
           ...(pilotReceipt ? { pilotReceipt } : {}), ...(b.steerOnly === true ? { steerOnly: true } : {}),
-          ...(owner && b.steerOnly !== true ? { includeDeliveryMeta: true } : {}) });
+          ...(compactGuard ? { compactGuard } : {}),
+          ...(owner && b.steerOnly !== true ? {
+            includeDeliveryMeta: true,
+            ownerText: typeof b.ownerText === 'string' ? b.ownerText : undefined,
+            queueAfterTurn: b.queueAfterTurn === true,
+            resendOwnerInput: resend,
+          } : {}) });
         const ticket = !isAgent && !b.steerOnly && b.pilotDelivery;
         const pos = ticket ? await admitPilotInput({ ...ticket, baseHome: path.dirname(path.dirname(runner.store.dir)) }, ticket, id, receipt => {
           const rec = runner.status(id);
           const labels = { ...rec?.meta?.labels, ...rec?.meta };
           if (!rec || rec.status === 'exited' || !liveReplyLead({ ...rec, labels }, ticket, loadTeamsRegistry())) {
-            throw new Error('Pilot delivery target changed');
+            const error = new Error('Pilot delivery target changed');
+            if (resend) Object.assign(error, { status: 409, code: OWNER_RESEND_CONFLICT });
+            throw error;
           }
           return send(receipt);
         }) : send();
@@ -567,7 +607,9 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       }
       return json(res, 404, { error: 'not found' });
     } catch (err) {
-      return json(res, err.status ?? 400, { error: err.message });
+      return json(res, err.status ?? 400, {
+        error: err.message, ...(err.status === 409 && err.code === OWNER_RESEND_CONFLICT ? { code: err.code } : {}),
+      });
     }
   };
   return http.createServer(async (req, res) => {
@@ -613,18 +655,21 @@ export function hubLaneReader(vsHome, env = process.env) {
   };
 }
 
-// The runner's writer for the VS team log, mirroring server/brainstorm.mjs appendVsLogEntry without importing server
-// code: one JSON line in <vsHome>/logs/<team>--<lane>.jsonl and <vsHome>/teams/<team>/log.jsonl.
+// The runner's writer for the VS team log, mirroring server/brainstorm.mjs appendVsLogEntry:
+// one JSON line in <vsHome>/logs/<team>--<lane>.jsonl and <vsHome>/teams/<team>/log.jsonl.
 export function teamLogWriter(vsHome) {
   const seg = (v) => String(v ?? '').trim().replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'vibesquad';
   return ({ team, lane, agent, type = 'metric', text, refs = [], wakeOrigins }) => {
     const t = seg(team);
     const l = seg(lane || team);
+    const laneFile = path.join(vsHome, 'logs', `${t}--${l}.jsonl`);
+    const teamFile = path.join(vsHome, 'teams', t, 'log.jsonl');
+    if (isForbiddenRealHome(laneFile) || isForbiddenRealHome(teamFile)) return;
     const line = JSON.stringify({ wakeOrigins, ts: new Date().toISOString(), agent: String(agent || 'runner'), lane: l, type, text: String(text ?? '').trim(), refs: refs.map(String) }) + '\n';
-    mkdirSync(path.join(vsHome, 'logs'), { recursive: true });
-    appendFileSync(path.join(vsHome, 'logs', `${t}--${l}.jsonl`), line, 'utf8');
-    mkdirSync(path.join(vsHome, 'teams', t), { recursive: true });
-    appendFileSync(path.join(vsHome, 'teams', t, 'log.jsonl'), line, 'utf8');
+    mkdirSync(path.dirname(laneFile), { recursive: true });
+    appendFileSync(laneFile, line, 'utf8');
+    mkdirSync(path.dirname(teamFile), { recursive: true });
+    appendFileSync(teamFile, line, 'utf8');
   };
 }
 

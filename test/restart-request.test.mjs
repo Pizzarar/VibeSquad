@@ -31,6 +31,7 @@ import {
   stepRequest,
   tipMatches,
 } from "../server/restart-request.mjs";
+import { createWork } from "../server/studio-scheduler.mjs";
 import { commandRestartRequest } from "../cli/vs.mjs";
 
 const dirs = [];
@@ -122,6 +123,48 @@ test("all leads drain -> fires exactly once -> restart-done logged and sent", as
   assert.equal(w.calls.length, n, "a finished request notifies once");
   assert.equal(w.fires, 1);
   assert.ok(w.calls.filter((c) => c[0] === "log").every((c) => c.includes("--team") && c.includes("vibesquad")), "logged in the requester's lane");
+});
+
+test("idea-4065: only the current completed restart patches lead wake labels", async (t) => {
+  for (const replaced of [false, true]) {
+    await t.test(replaced ? "successor promoted at completion" : "completed request remains current", async () => {
+      const home = tmp();
+      writeFileSync(path.join(home, "teams.json"), JSON.stringify({ teams: TEAMS }));
+      const work = await createWork({ project: "vibesquad", lane: "ui", kind: "deliver", state: "active", verificationSha: TIP }, { homeDir: home, rootDir: home });
+      const lead = ag(UI.id, "ui", "lead", { "vs.idle-min": "75" });
+      const reqA = request(home, { requestedBy: lead.id, lane: "ui" });
+      const at = new Date(T0).toISOString();
+      writeFileSync(requestPath(home), JSON.stringify({ current: { ...reqA, state: "firing", firedAt: at } }));
+      const reqB = replaced ? request(home, { tip: "bbbb2222", now: T0 + 1 }) : null;
+      if (reqB) assert.equal(reqB.state, "chained");
+      writeResult(home, T0, { ok: true });
+
+      const patches = [];
+      const notices = [];
+      const loop = createRestartRequestLoop({
+        home,
+        rootDir: home,
+        now: () => T0 + MIN,
+        teams: () => TEAMS,
+        listAgents: async () => [lead],
+        stampOf: () => ({ commit: TIP }),
+        requesterWatch: () => false,
+        updateLeadLabels: async (id, labels) => patches.push([readRestartRequest(home).id, id, labels]),
+        runVs: async (args) => {
+          if (args[0] === "send") notices.push(args[2]);
+          return { ok: true };
+        },
+      });
+
+      assert.equal((await loop.tick()).state, replaced ? "queued" : "done");
+      assert.equal(readRestartRequest(home).id, reqB?.id ?? reqA.id);
+      assert.equal(notices.length, 1);
+      assert.match(notices[0], new RegExp(`^restart-done: .*${reqA.id}`));
+      assert.deepEqual(patches, replaced ? [] : [[reqA.id, lead.id, {
+        "vs.work-id": work.workId, "vs.warm": "fallback", "vs.idle-min": "",
+      }]]);
+    });
+  }
 });
 
 test("deadline passes -> fires once with the laggards logged", async () => {

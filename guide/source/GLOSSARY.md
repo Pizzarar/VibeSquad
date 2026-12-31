@@ -5,7 +5,7 @@ Plain-word meanings of the terms in [WORKING_WITH_A_TEAM.md](../source/WORKING_W
 ## The team
 
 **Agent.** An AI session that can read files, run commands and change code on your behalf.
-Not the same as a chat: it acts.
+The chat is where you give it work and read its replies.
 
 **Brainstorm (chat).** A session just for thinking out loud. No code. It interviews you and
 ends by writing a brief.
@@ -15,8 +15,7 @@ never writes code itself.
 
 **Worker.** An agent that does one small job on its own branch and reports back with proof.
 
-**Reviewer.** A fresh agent that checks a change it didn't write, ideally from a different
-model family.
+**Reviewer.** A fresh agent that checks a change. VibeSquad prefers a family that did not write it. See [Cross-family review](../Concepts/Cross-Family-Review.md) for the fallback rules.
 
 **Pre-check.** A cheap model's quick pass over a worker's report, before the Lead reads it.
 It checks the evidence is there (raw output, matching diff, real commit, counts) and bounces
@@ -48,8 +47,7 @@ Medium is my default.
 
 **Quota (usage limit).** How much you can use a provider before it pauses you.
 
-**Profile.** A saved set of role instructions, model and effort for an agent, so it behaves
-the same way each time.
+**Profile.** Saved instructions and settings for an agent. In VibeSquad, choosing a role normally lets the routing ladder pick the model and effort for the job.
 
 ## Files and templates
 
@@ -64,8 +62,7 @@ what "done" means. The output of a brainstorm.
 **Work order.** Instructions so exact that a cheap model can follow them: goal, files, steps,
 tests, expected output, stop conditions.
 
-**Handoff.** A file that lets a fresh session pick up where an old one left off: what's in
-flight, open PRs, the queue, loose notes.
+**Handoff.** Giving a fresh session the state it needs to take over the work. A handoff note can carry what's in flight, open PRs, the queue and loose notes.
 
 **Report (report format).** The block a worker sends back: what changed, raw proof, anything
 unexpected.
@@ -110,7 +107,7 @@ failure even if nothing is red.
 **Worktree.** A second checked-out copy of the same repo in its own folder, on its own
 branch. It lets several agents work at once without editing the same files.
 
-**Lane.** One stream of parallel work: a branch, a worktree and a worker.
+**Lane.** One stream of work within a Squad. The app calls it a Team. It can have a Brainstorm, a Lead and several workers, each with its own task.
 
 **File-overlap check.** Before dispatching a job, compare its file list to every running
 job's. If any file appears twice, the job waits.
@@ -125,13 +122,12 @@ review happen.
 **Auto-merge.** A GitHub setting that merges a PR by itself once the required checks pass.
 Turn on the required check first, or it merges immediately.
 
-**Runner.** The machine that runs CI jobs. Hosted runners are GitHub's; self-hosted ones are
+**CI runner.** The machine that runs CI jobs. Hosted runners are GitHub's; self-hosted ones are
 your own.
 
 ## Context and tools
 
-**Context.** Everything an agent has read in the current session. The model re-reads all of
-it each turn, so long sessions cost more and get fuzzy.
+**Context.** The instructions, conversation and other information the model can see on a turn. A long context can cost more to run. **Compaction** summarizes earlier context so the same session can carry on.
 
 **Token.** A chunk of text, roughly a word fragment. Usage and context are counted in tokens.
 

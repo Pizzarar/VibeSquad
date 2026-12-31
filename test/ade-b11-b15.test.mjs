@@ -1,19 +1,20 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { createServer, request } from "node:http";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
 
 // ── B11: shouldShowLoadOlder ──────────────────────────────────────────────────
-// Fixed: hides the "Load older" button unless hasMore is explicitly true.
-// Old code: !!hasMore || entries.length >= 60  — showed even when hasMore=false
-// New code: hasMore === true  — only strict true shows the button
-
-function shouldShowLoadOlder(entries, hasMore) {
-  return hasMore === true;
-}
+// Load the pure export without importing the browser-only Timeline module.
+const timelineSource = readFileSync(new URL("../src/Timeline.tsx", import.meta.url), "utf8");
+const loadOlderExport = timelineSource.match(/^export function shouldShowLoadOlder\([^\n]*\n[\s\S]*?^\}/m);
+assert.ok(loadOlderExport, "shouldShowLoadOlder must be exported from Timeline.tsx");
+const { shouldShowLoadOlder } = await import(
+  "data:text/javascript," + encodeURIComponent(stripTypeScriptTypes(loadOlderExport[0]))
+);
 
 describe("B11: shouldShowLoadOlder — fixed behavior", () => {
   test("returns true when hasMore is true", () => {

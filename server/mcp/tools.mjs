@@ -1,5 +1,6 @@
 import { agentWakeFields, withWakeOrigins } from "../wake-origin.mjs";
 import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
+import { PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../dispatch-guidance.mjs";
 import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../provider-failover.mjs";
 // VS agent tools, shared by the VS MCP server (server/mcp/server.mjs) and the vs CLI (spawn/send/status/wait).
 // Every tool takes plain args and a context, and returns a plain object. Every agent is a runner agent (rn- id); the
@@ -10,6 +11,7 @@ import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../
 // a claim until then. Calls to the VS server carry x-vs-agent-id + x-vs-agent-token and never the owner's local token.
 // X1d: an agent id without its token is a 403 before any request leaves the process; there is no fallback to the env
 // identity, the disk record or the owner header (the X1a-X1b rollout flag VS_AGENT_TOKEN_REQUIRED is gone).
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
 import { VS_SERVER_SPAWN_ROUTE, VS_SERVER_SPAWN_TIMEOUT_MS, isRunnerId } from "../backend/runner-backend.mjs";
@@ -18,6 +20,7 @@ import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
 import { SERVER_DISCOVERY_FILE, SERVER_RECONNECT_DELAYS_MS, fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, readServerPort, retryOnConnRefused } from "../local-token.mjs";
 import { coalesceReplies } from "../reply-coalesce.mjs";
+import { agentDisplayStatus } from "../agent-display-status.mjs";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, isHubLane, isLiveAgent, isRetiredAgent, loadTeamsRegistry, resolveLeadWinner, whoCandidate } from "../identity.mjs";
 import { assertBuddyRestartAllowed } from "../buddy-restart-auth.mjs";
 import { NON_CLAUDE_LEAD_CAP_RULES, isNonClaudeProvider } from "../lead-handoff.mjs";
@@ -38,7 +41,7 @@ import { ART_DUET, ART_PAINTERS, isLiveDuetMember, normalizeDuetJob } from "../a
 import { MAX_ART_SPRITES, renderArtGallery } from "../art-gallery.mjs";
 import { resolveCanonicalFeature } from "../feature-aliases.mjs";
 import { checkTimelinePromisePartLabel } from "../timeline-promises.mjs";
-import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields } from "../needs-you-fields.mjs";
+import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields, validateNeedsYouSlot } from "../needs-you-fields.mjs";
 
 export const MAX_LAST_MESSAGE = 2000;
 /** G2: status/wait return a compact lastMessage by default (a lead polling 26x paid ~20k tokens); `full: true` returns the whole message up to a hard 64KB cap (idea-466 M1). */
@@ -285,7 +288,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
     // Direct disk append only for the owner's shell (local token in hand) when the server is down. Returns the entry.
     // G2: `closes` (decision id or "last") goes to the server, which checks it against the verified caller; the returned entry
     // carries the answer's `decisionId` (needs-you) and `close` result next to the stored fields.
-    async writeLog({ type, text, refs, agent, plan, pass, team, lane, summary, decides, do: leanDo, alt, kind, action, closes, duplicateOf }) {
+    async writeLog({ type, text, refs, agent, plan, pass, team, lane, summary, decides, do: leanDo, alt, kind, gate, action, closes, duplicateOf, slot, replaces }) {
       // `agent` names the owner's entry only (the CLI passes the configured user name); the server ignores it for an agent.
       const name = ctx.identity.agentId || clean(agent);
       // `team`/`lane` override the target only for the owner's shell (no lane identity); an agent always logs to its own.
@@ -296,10 +299,11 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         ...(leanDo !== undefined ? { do: leanDo } : {}),
         ...(alt !== undefined ? { alt } : {}),
         ...(kind !== undefined ? { kind } : {}),
+        ...(gate !== undefined ? { gate } : {}),
         ...(action !== undefined ? { action } : {}),
       };
-      const body = { teamId: (owner && clean(team)) || ctx.identity.team, laneId: (owner && clean(lane)) || ctx.identity.lane, type, text, refs, ...(plan ? { plan } : {}), ...(pass ? { pass: true } : {}), ...structured, ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}), ...(name ? { agent: name } : {}) };
-      const withMeta = (r) => (r?.entry && typeof r.entry === "object" ? { ...r.entry, ...(r.decisionId ? { decisionId: r.decisionId } : {}), ...(r.close ? { close: r.close } : {}) } : r?.entry);
+      const body = { teamId: (owner && clean(team)) || ctx.identity.team, laneId: (owner && clean(lane)) || ctx.identity.lane, type, text, refs, ...(plan ? { plan } : {}), ...(pass ? { pass: true } : {}), ...structured, ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}), ...(name ? { agent: name } : {}), ...(slot !== undefined ? { slot } : {}), replaces };
+      const withMeta = (r) => (r?.entry && typeof r.entry === "object" ? { ...r.entry, ...(r.decisionId ? { decisionId: r.decisionId } : {}), ...(r.close ? { close: r.close } : {}), ...(Array.isArray(r.warnings) ? { warnings: r.warnings } : {}) } : r?.entry);
       if (agentCallerOf(ctx)) return withMeta(await postToVsServer(ctx, "/__vibesquad/vs-log", body));
       // R1 H1: the owner's shell must hold the local token; a scrubbed shell (no id, no token) is nobody and writes nothing.
       if (!(await hasOwnerProof(ctx))) throw new Error("vs log: no owner proof; only the owner's shell (open VibeSquad from its launcher or run `vs open`) or an agent using the vs CLI / VibeSquad MCP tools may write the log. Agents must not use the owner's token.");
@@ -307,6 +311,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         return withMeta(await postToVsServer(ctx, "/__vibesquad/vs-log", body));
       } catch (e) {
         if (!e?.unreachable) throw e;
+        if (slot || replaces) throw new Error("vs log --slot/--replaces: the VS server is not reachable; supersession requires the server");
         if (closes || duplicateOf) throw new Error("vs log --closes: the VS server is not reachable; a close is only checked and written by the server");
         const { appendVsLogEntry } = await import("../brainstorm.mjs");
         return appendVsLogEntry({
@@ -477,7 +482,7 @@ async function isOwnLaneLead(ctx, id) {
   } catch { return false; }
 }
 
-async function snapshot(ctx, id, { full = false } = {}) {
+async function snapshot(ctx, id, cap) {
   return ctx.withBackend({ id }, async (b) => {
     const agent = agentOf(await b.fetchAgent(id));
     const tl = await (b.fetchAgentTimeline ?? b.getAgentTimeline)?.call(b, id, { direction: "tail", limit: 50, projection: "projected" });
@@ -486,7 +491,7 @@ async function snapshot(ctx, id, { full = false } = {}) {
     // instead of a bare "initializing" for a slow provider (agy) that sits in the queue for a while.
     // idea-783: an archived agent reads "archived", never its last log status (a parked one read "idle" while send answered
     // "not running"): status and send must agree. The runner refuses to resume an archived agent until it is unarchived.
-    return { id, status: agent?.archivedAt ? "archived" : agent?.status ?? "unknown", title: agent?.title ?? "", lastMessage: lastAssistantText(tl, full ? MAX_FULL_LAST_MESSAGE : COMPACT_LAST_MESSAGE), ...(agent?.queued ? { queued: { ahead: agent.queued.ahead } } : {}) };
+    return { id, status: agentDisplayStatus(agent), title: agent?.title ?? "", lastMessage: lastAssistantText(tl, cap), ...(agent?.queued ? { queued: { ahead: agent.queued.ahead } } : {}) };
   });
 }
 
@@ -1118,12 +1123,43 @@ async function waitTool(ctx, args = {}) {
   const id = need(args, "id", "agentId");
   const sec = Number(pick(args, "timeoutSec", "timeout") ?? 0);
   const res = await ctx.withBackend({ id }, (b) => b.waitForFinish(id, sec > 0 ? Math.round(sec * 1000) : 0));
-  const snap = await snapshot(ctx, id, { full: args.full === true }).catch(() => null);
+  const snap = await snapshot(ctx, id, args.full === true ? MAX_FULL_LAST_MESSAGE : COMPACT_LAST_MESSAGE).catch(() => null);
   return { id, status: res?.status ?? "error", ...(res?.error ? { error: String(res.error) } : {}), lastMessage: snap?.lastMessage ?? "" };
 }
 
+const STATUS_POLL_WINDOW_MS = 60_000;
+const STATUS_POLL_FIRM_AFTER = 5;
+const STATUS_POLL_MAX_PAIRS = 1024;
+const statusPolls = new Map();
+
 async function statusTool(ctx, args = {}) {
-  return snapshot(ctx, need(args, "id", "agentId"), { full: args.full === true });
+  const id = need(args, "id", "agentId");
+  const full = args.full === true;
+  const snap = await snapshot(ctx, id, Infinity);
+  const { status, title, queued, lastMessage } = snap;
+  // Fingerprint the whole reply so a change outside the compact excerpt still resets the streak.
+  const messageHash = createHash("sha256").update(lastMessage, "utf16le").digest("hex");
+  const key = JSON.stringify([callerAgentId(ctx), id]);
+  const now = ctx.now?.() ?? Date.now();
+  const previous = statusPolls.get(key);
+  const repeated = !full && previous && now >= previous.lastAt && now - previous.lastAt < STATUS_POLL_WINDOW_MS
+    && previous.status === status && previous.title === title && previous.ahead === queued?.ahead
+    && previous.wasQueued === Boolean(queued) && previous.messageHash === messageHash;
+  const since = repeated ? previous.since : now;
+  const repeats = repeated ? Math.min(previous.repeats + 1, STATUS_POLL_FIRM_AFTER) : 0;
+  // Refresh the LRU on every read. The short window expires a pair's streak after a gap in polling.
+  statusPolls.delete(key);
+  statusPolls.set(key, { lastAt: now, since, repeats, status, title, ahead: queued?.ahead, wasQueued: Boolean(queued), messageHash });
+  if (statusPolls.size > STATUS_POLL_MAX_PAIRS) statusPolls.delete(statusPolls.keys().next().value);
+
+  const cap = full ? MAX_FULL_LAST_MESSAGE : COMPACT_LAST_MESSAGE;
+  if (lastMessage.length > cap) snap.lastMessage = clipText(lastMessage, cap);
+  if (repeated) {
+    const watch = `watch (vs watch add ${id})`;
+    const advice = repeats >= STATUS_POLL_FIRM_AFTER ? `stop polling and use ${watch}` : `use ${watch} instead of polling`;
+    snap.hint = `unchanged since ${Math.floor((now - since) / 1000)}s ago; ${advice}`;
+  }
+  return snap;
 }
 
 async function cancelTool(ctx, args = {}) {
@@ -1143,7 +1179,7 @@ async function listTool(ctx) {
   return entriesOf(res)
     .map((e) => e?.agent ?? e)
     .filter((a) => a && !a.archivedAt && (!lane || clean(a.labels?.lane).toLowerCase() === lane.toLowerCase()) && (!team || !a.labels?.team || clean(a.labels.team).toLowerCase() === team.toLowerCase()))
-    .map((a) => ({ id: a.id, title: a.title ?? "", status: a.status ?? "unknown", role: a.labels?.role ?? "", profile: a.labels?.profile ?? "" }));
+    .map((a) => ({ id: a.id, title: a.title ?? "", status: agentDisplayStatus(a), role: a.labels?.role ?? "", profile: a.labels?.profile ?? "" }));
 }
 
 async function reportTool(ctx, args = {}) {
@@ -1154,11 +1190,15 @@ async function reportTool(ctx, args = {}) {
   if (args.reviewOverrideAsk === true) {
     throw new Error("Reviews never need the owner; fix and spawn the next Review instead of setting reviewOverrideAsk.");
   }
-  // @desk D1: optional structured needs-you fields (decides / do = lean / alt / kind), same validation as `vs log needs-you`.
-  const structured = { decides: args.decides, do: args.do, alt: args.alt, kind: args.kind };
+  // @desk D1: optional structured needs-you fields (decides / do = lean / alt / kind / gate), same validation as `vs log needs-you`.
+  const structured = { decides: args.decides, do: args.do, alt: args.alt, kind: args.kind, gate: args.gate };
   const given = Object.entries(structured).filter(([, v]) => v !== undefined);
   if (given.length && type !== "needs-you") throw new Error(`${given.map(([k]) => k).join(", ")} only apply to type needs-you`);
-  const fields = validateNeedsYouFields(type, text, structured);
+  const fields = validateNeedsYouFields(type, text, { ...structured, ...(type === "needs-you" && args.gate === undefined ? { gate: "none" } : {}) });
+  if ((args.slot !== undefined || args.replaces !== undefined) && type !== "needs-you") throw new Error("slot and replaces only apply to type needs-you");
+  const slot = validateNeedsYouSlot(args.slot);
+  const replaces = clean(args.replaces);
+  if (args.replaces !== undefined && !DECISION_ID_SHAPE.test(replaces)) throw new Error("replaces must be a Decision Desk id (ny-… / nl-…)");
   // G2 / idea-1674: closes = a decision id or "last" (your own newest open needs-you), on a decision entry only; the server decides.
   const closes = args.closes === undefined || args.closes === null ? "" : clean(args.closes);
   if (closes && type !== "decision") throw new Error("closes only applies to type decision");
@@ -1168,10 +1208,16 @@ async function reportTool(ctx, args = {}) {
   if (duplicateOf && !DECISION_ID_SHAPE.test(duplicateOf)) throw new Error("duplicateOf must be a decision id (ny-… / nl-…)");
   if (duplicateOf && duplicateOf === closes) throw new Error("duplicateOf must name a different card than closes");
   await verifyCaller(ctx); // X1b: 403 on a bad token before the server is asked; the server re-attributes the entry
-  const entry = await ctx.writeLog({ type, text, refs: args.refs, ...(fields ?? {}), ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}) });
+  const entry = await ctx.writeLog({ type, text, refs: args.refs, ...(fields ?? {}), ...(closes ? { closes } : {}), ...(duplicateOf ? { duplicateOf } : {}), ...(slot !== undefined ? { slot } : {}), ...(replaces ? { replaces } : {}) });
   const warning = needsYouWarnings(type, text, fields).join("; ");
   const meta = entry && typeof entry === "object" ? { agent: entry.agent, refs: entry.refs, ...(entry.decisionId ? { decisionId: entry.decisionId } : {}), ...(entry.close ? { close: entry.close } : {}) } : {};
-  return { logged: true, type, ...meta, ...(warning ? { warning } : {}) };
+  return {
+    logged: true, type, ...meta,
+    ...(entry?.slot ? { slot: entry.slot } : {}),
+    ...(entry?.slotUpdate ? { slotUpdate: entry.slotUpdate } : {}),
+    ...(warning ? { warning } : {}),
+    ...(entry?.warnings ? { warnings: entry.warnings } : {}),
+  };
 }
 
 const HANDOFF_DEDUPE_MS = 10 * 60_000;
@@ -1746,7 +1792,8 @@ export async function renderUnitArtGallery({ lane, env = process.env, cwd = proc
 /** Canonical VS tools. */
 export const VS_TOOLS = {
   spawn_worker: {
-    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (authorizes a provider/model pin only, never waives writer-family or Tier A checks; ISO timestamp of a Squad owner/Overlord decision: either a 15-min caller-bound `review-override-auth caller=<agent-id> lane=<lane-id>` issued with `vs log decision --override-caller <id> --override-lane <lane>`, or a standing lane-scoped window `review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>]` up to 12h issued with `vs log decision --override-lanes '<prefix*>' --override-until <ISO|+Nh> [--override-model <id>]`; optional `; <note>`). Review spawns are never capped by FAIL round count; fix and re-review until you judge the work usable. Returns {id, title}.",
+    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (authorizes a provider/model pin only, never waives writer-family or Tier A checks; ISO timestamp of a Squad owner/Overlord decision: either a 15-min caller-bound `review-override-auth caller=<agent-id> lane=<lane-id>` issued with `vs log decision --override-caller <id> --override-lane <lane>`, or a standing lane-scoped window `review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>]` up to 12h issued with `vs log decision --override-lanes '<prefix*>' --override-until <ISO|+Nh> [--override-model <id>]`; optional `; <note>`). " +
+      PARALLEL_DISPATCH_GUIDANCE + " " + REVIEW_REPAIR_GUIDANCE + " Returns {id, title}.",
     inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: SPAWN_LABELS, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM, promiseRef: PROMISE_REF_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
   },
@@ -1769,8 +1816,14 @@ export const VS_TOOLS = {
   },
   status: { description: "Agent status, title and its last assistant message (compact ~600 chars by default; full:true up to 64KB). To wait on many agents use watch, not repeated status.", inputSchema: obj({ id: S, full: { type: "boolean" } }, ["id"]), run: statusTool },
   report: {
-    description: "Write a done/decision/blocker/needs-you entry to your team log as yourself. needs-you (lead/Buddy only) takes optional structured fields: decides (what the answer changes), do (your lean), alt (other options, array), kind (yesno|answer|offscreen). Reviews never need the owner; do not log needs-you to repeat or approve a review. The VS server attributes it from your verified token (X1): a worker may only log done/blocker (refs forced to itself), a digest worker done (refs forced to the worker it digests), a lead/Buddy any type; decision from a worker is a 403. closes (type decision only): a Decision Desk id (ny-…/nl-…) or \"last\" (your own newest open needs-you) to withdraw/close that card because it is duplicate or obsolete (never counts as an owner answer/approval); optional duplicateOf names the card it duplicates; the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner, else logs the decision and returns close.closed=false. Returns {logged, type, agent, refs} as recorded, plus decisionId on a needs-you and close on a close.",
-    inputSchema: obj({ type: { type: "string", enum: REPORT_TYPES }, text: S, decides: S, do: S, alt: { type: "array", items: S }, kind: { type: "string", enum: NEEDS_YOU_KINDS }, closes: S, duplicateOf: S }, ["type", "text"]),
+    description: "Write a done/decision/blocker/needs-you entry to your team log as yourself. needs-you (lead/Buddy only) takes optional structured fields: gate (secrets|delete|money|tierA-security|irreversible|public-outward; missing/unknown warns and records gate=none), decides (what the answer changes), do (your lean), alt (other options, array), kind (yesno|answer|offscreen). Reviews never need the owner; do not log needs-you to repeat or approve a review. The VS server attributes it from your verified token (X1): a worker may only log done/blocker (refs forced to itself), a digest worker done (refs forced to the worker it digests), a lead/Buddy any type; decision from a worker is a 403. closes (type decision only): a Decision Desk id (ny-…/nl-…) or \"last\" (your own newest open needs-you) to withdraw/close that card because it is duplicate or obsolete (never counts as an owner answer/approval); optional duplicateOf names the card it duplicates; the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner, else logs the decision and returns close.closed=false. Returns {logged, type, agent, refs} as recorded, plus decisionId on a needs-you and close on a close.",
+    inputSchema: obj({
+      type: { type: "string", enum: REPORT_TYPES }, text: S, decides: S, do: S,
+      alt: { type: "array", items: S }, kind: { type: "string", enum: NEEDS_YOU_KINDS }, gate: S,
+      closes: S, duplicateOf: S,
+      slot: { ...S, description: "For needs-you, supersede open cards with this slot in the Squad when authorized." },
+      replaces: { ...S, description: "For needs-you, supersede this open Decision Desk card when authorized." },
+    }, ["type", "text"]),
     run: reportTool,
   },
   handoff_lead: {
@@ -1792,7 +1845,7 @@ export const VS_TOOLS = {
   cancel: { description: "Interrupt an agent's current turn; background:true instead stops an idle agent's held background shells (process trees).", inputSchema: obj({ id: S, background: { type: "boolean" } }, ["id"]), run: cancelTool },
 };
 
-/** Paseo-name aliases for prompts written against the Paseo MCP. Every hit is logged as a metric. */
+/** Paseo-name aliases for prompts written against the Paseo MCP. Unchanged status polls skip the alias metric. */
 export const ALIASES = {
   create_agent: "spawn_worker",
   send_agent_prompt: "send",
@@ -1829,19 +1882,23 @@ export const ALL_TOOLS = Object.fromEntries([
   }]),
 ]);
 
-/** Runs a tool by name (canonical or Paseo alias). Alias hits log `mcp-alias: tool=<name> caller=<id> lane=<lane>`. */
+/** Runs a tool by name (canonical or Paseo alias) and logs eligible alias hits. */
 export async function callTool(ctx, name, args = {}) {
   const target = ALIASES[name] ?? name;
   const def = VS_TOOLS[target];
   if (!def) throw new Error(`unknown tool "${name}"`);
-  if (ALIASES[name]) {
-    await verifyCaller(ctx); // R1 M2: the metric is logged as the verified caller (a bad token is a 403 before any log)
+  const run = async () => {
+    const fn = () => def.run(ctx, args ?? {});
+    return agentCallerOf(ctx) ? await withWakeOrigins(agentWakeFields(await verifyCaller(ctx)), fn) : await fn();
+  };
+  if (!ALIASES[name]) return run();
+  await verifyCaller(ctx); // R1 M2: the metric is logged as the verified caller (a bad token is a 403 before any log)
+  const status = target === "status" ? await run() : null;
+  if (!status?.hint) {
     const { agentId, lane } = ctx.identity;
     try {
       await ctx.writeLog({ type: "metric", text: `mcp-alias: tool=${name} caller=${agentId || "unknown"} lane=${lane || "unknown"}` });
     } catch { /* metrics are best effort */ }
   }
-  const run = () => def.run(ctx, args ?? {});
-  const result = agentCallerOf(ctx) ? await withWakeOrigins(agentWakeFields(await verifyCaller(ctx)), run) : await run();
-  return ALIASES[name] ? aliasResult(name, result) : result;
+  return aliasResult(name, status ?? await run());
 }

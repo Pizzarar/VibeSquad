@@ -164,6 +164,38 @@ test("idea-3893 (Solid928 M2): --dry-run with a restart-coord syntax error goes 
   } finally { await w.cleanup(); }
 });
 
+test("idea-4075: --dry-run uses the preflight's validated runner detector without reloading it", async () => {
+  const w = await deadWorld();
+  try {
+    let loaded = false;
+    const boom = async () => { throw new SyntaxError("restart-coord became unavailable"); };
+    const coord = async () => {
+      if (loaded) return boom();
+      loaded = true;
+      return coordMod;
+    };
+    const r = await w.run({ dryRun: true }, [], { coord, coordFallback: boom });
+    assert.equal(r.ok, true, JSON.stringify(r.errors));
+    assert.equal(r.plan.detected.runner.state, "absent");
+    assert.equal(existsSync(path.join(w.outDir, "restart-runtime.lock")), false);
+  } finally { await w.cleanup(); }
+});
+
+test("idea-4095: server-only coord-load refusals explain that runner detection is unavailable", async () => {
+  const w = await deadWorld();
+  try {
+    const boom = async () => { throw new SyntaxError("restart-coord syntax error"); };
+    for (const dryRun of [false, true]) {
+      const logs = [];
+      const r = await w.run({ serverOnly: true, dryRun }, logs, { coord: boom, coordFallback: boom });
+      assert.equal(r.ok, false);
+      assert.match(r.errors[0], /restart-coord failed to load \(restart-coord syntax error\); runner detection cannot run, so nothing was stopped/);
+      assert.match(r.errors[0], /Repair .*restart-coord\.mjs/);
+      if (!dryRun) assert.equal(guardLines(logs)[0].message, r.errors[0]);
+    }
+  } finally { await w.cleanup(); }
+});
+
 test("idea-3893 (Solid928 M2): a restart-coord without detectRunnerState refuses before detection (normal and --dry-run), never 'detectFn is not a function'", async () => {
   const w = await deadWorld();
   try {

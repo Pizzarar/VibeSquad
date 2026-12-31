@@ -31,6 +31,7 @@ await import("../server/storybook/vault-formats/export-v1.mjs");
 const { buildWindowsReadCommand, isValidSshHost, normalizeVaultConfig, parseRemoteReadPayload, readLocalVault, readSshVault } = await import("../server/storybook/vault-dropoff.mjs");
 const { applyVaultChanges, computeVaultDiff, getVaultStatus, resolveVaultConfig, seedVaultBaseline, undoVaultApply } = await import("../server/storybook/vault.mjs");
 const { handleStorybookVaultRoute } = await import("../server/storybook/api.mjs");
+const { locked } = await import("../server/storybook/marks.mjs");
 
 // Invented fictional vault pages matching the 29-page export format contract
 const FIXTURE_FILES = {
@@ -866,7 +867,7 @@ test("E1: stale ready text or missing/unmatched hashes return 409 and apply noth
   assert.equal(branches, "", "no review branch should be created on 409");
 });
 
-test("E2: stale duplicate pick or missing option hash returns 409 and applies nothing", async () => {
+test("E2: duplicate picks require matching option, base, and live hashes", async () => {
   const baseDir = path.join(tmp, "e2-base");
   const liveDir = path.join(tmp, "e2-live");
   const home = path.join(tmp, "e2-home");
@@ -886,6 +887,17 @@ test("E2: stale duplicate pick or missing option hash returns 409 and applies no
   const st = await getVaultStatus("harbor", o);
   const c = st.conflicts[0];
   const opt = c.options.find((q) => q.relPath.startsWith("Quests"));
+
+  assert.ok(c.liveHash);
+  const pick = { source: opt.source, hash: opt.hash, baseHash: c.baseHash };
+  await assert.rejects(
+    () => applyVaultChanges("harbor", { picks: { bram_1: pick } }, o),
+    (err) => err.status === 409 && err.changedIds.includes("bram_1"),
+  );
+  await assert.rejects(
+    () => applyVaultChanges("harbor", { picks: { bram_1: { ...pick, liveHash: "stale" } } }, o),
+    (err) => err.status === 409 && err.changedIds.includes("bram_1"),
+  );
 
   // Missing option hash refused
   await assert.rejects(
@@ -919,6 +931,13 @@ test("E2: stale duplicate pick or missing option hash returns 409 and applies no
 
   const branches = execFileSync("git", ["branch", "--list", "storybook/review-*"], { cwd: work, encoding: "utf8" }).trim();
   assert.equal(branches, "", "no review branch should be created on 409");
+
+  const result = await applyVaultChanges("harbor", {
+    picks: {
+      bram_1: { source: opt2.source, hash: opt2.hash, baseHash: c2.baseHash, liveHash: c2.liveHash },
+    },
+  }, o);
+  assert.equal(result.appliedCount, 1);
 });
 
 test("E3: unreadable folder keeps cached copies and history so later offline read shows zero false deletions", async () => {
@@ -2610,4 +2629,114 @@ test("M2 (rn-3adb85176c76): Apply changing across reads retries once and unsettl
   assert.equal(stAfter.lastApply?.afterHead, sha2, "must return the latest stored record");
   assert.equal(stAfter.lastApply?.canUndo, true, "unsettled record must return stored undo state");
   assert.equal(stAfter.lastApply?.undoUnavailableReason, null, "unsettled record must never report committed-after");
+});
+
+async function vaultRaceFixture(name) {
+  const baseDir = path.join(tmp, `${name}-base`);
+  const liveDir = path.join(tmp, `${name}-live`);
+  const home = path.join(tmp, `${name}-home`);
+  const { work } = makeStubGameRepo(path.join(tmp, `${name}-repo`));
+  const page = "Characters/Traders/Bram.md";
+  const edited = {
+    ...FIXTURE_FILES,
+    [page]: FIXTURE_FILES[page].replace("Bring thirty coils of dry salt rope to the slipway.", "Bring six dry coils to the dock."),
+  };
+  writeVault(baseDir, FIXTURE_FILES);
+  writeVault(liveDir, edited);
+  const now = new Date("2026-12-26T12:00:00Z");
+  seedVaultBaseline("harbor", baseDir, { home, now });
+  const opts = {
+    home, repoPath: work, allowedGitRoots: [tmp], now,
+    vaultConfig: { transport: "local", path: liveDir, format: "export-v1" },
+  };
+  const dir = path.join(home, "storybook", "harbor");
+  const statePath = path.join(dir, "vault-state.json");
+  const readState = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const apply = async () => {
+    const { ready: [row] } = await getVaultStatus("harbor", opts);
+    return applyVaultChanges("harbor", {
+      ids: [row.id],
+      expected: { [row.id]: { beforeHash: row.beforeHash, afterHash: row.afterHash } },
+    }, opts);
+  };
+  return { opts, dir, statePath, readState, liveDir, page, edited, apply };
+}
+
+test("idea-3985 M1: refresh checks a mismatched HEAD again when the Apply record is still being published", async () => {
+  const { opts, statePath, readState, apply } = await vaultRaceFixture("3985-m1");
+  const applied = await apply();
+  const complete = readState();
+  // Git already has the new Apply commit while the state file still has the preceding record.
+  fs.writeFileSync(statePath, JSON.stringify({
+    ...complete,
+    lastApply: { ...complete.lastApply, afterHead: applied.beforeHead },
+  }));
+  const status = await getVaultStatus("harbor", {
+    ...opts,
+    beforeFreshSheetReadFn: () => fs.writeFileSync(statePath, JSON.stringify(complete)),
+  });
+  assert.equal(status.lastApply.afterHead, applied.afterHead);
+  assert.equal(status.lastApply.canUndo, true);
+  assert.equal(status.lastApply.undoUnavailableReason, null);
+});
+
+test("idea-3985 L1: Undo preserves a refresh completed while it waits for the review lock", async () => {
+  const { opts, readState, liveDir, page, edited, apply } = await vaultRaceFixture("3985-l1");
+  await apply();
+  writeVault(liveDir, { ...edited, [page]: edited[page].replace("six dry coils", "seven dry coils") });
+  const later = new Date("2026-12-26T12:05:00Z");
+  let undo;
+  const refreshed = await locked(opts.repoPath, async () => {
+    undo = undoVaultApply("harbor", opts);
+    await getVaultStatus("harbor", { ...opts, now: later });
+    return readState();
+  });
+  assert.equal((await undo).ok, true);
+  const state = readState();
+  assert.equal(refreshed.lastReadAt, later.toISOString());
+  assert.equal(refreshed.lastSnapshotAt, later.toISOString());
+  for (const field of ["lastReadAt", "lastReachableAt", "lastSnapshotAt", "lastSnapshotHash"]) {
+    assert.equal(state[field], refreshed[field], field);
+  }
+  assert.deepEqual(state.pendingApplied, []);
+  await assert.rejects(() => undoVaultApply("harbor", opts), /no vault apply to undo/i);
+});
+
+test("idea-3985 L2: a refresh overlapping a same-time re-seed uses the new baseline and preserves its snapshot", async () => {
+  const { opts, dir, readState, page, edited } = await vaultRaceFixture("3985-l2");
+  const seedDir = path.join(tmp, "3985-l2-reseed");
+  // Only a baseline-equal edit should disappear from the diff. A distinct seed page identifies the cache.
+  const reseeded = { ...edited, "Start here.md": "# Replacement baseline\n" };
+  writeVault(seedDir, reseeded);
+  let seed;
+  const status = await getVaultStatus("harbor", {
+    ...opts,
+    afterSheetReadFn: () => { seed = seedVaultBaseline("harbor", seedDir, opts); },
+  });
+  assert.ok(!status.ready.some(({ id }) => id === "bram_1"), "diff must use the new baseline");
+  assert.equal(status.lastReadAt, null, "the discarded refresh must leave the seed's read timestamp alone");
+  assert.equal(fs.readFileSync(path.join(dir, "vault-cache", "Start here.md"), "utf8"), reseeded["Start here.md"]);
+  const history = path.join(dir, "vault-history");
+  assert.ok(seed.historySha);
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: history, encoding: "utf8" }).trim(), seed.historySha);
+  assert.equal(readState().files[page].fileHash, parseVaultFiles(reseeded).files[page].fileHash);
+});
+
+test("idea-3985 L3: an older refresh finishing last leaves newer refresh timestamps and cache intact", async () => {
+  const { opts, dir, readState, liveDir, page, edited } = await vaultRaceFixture("3985-l3");
+  const later = new Date("2026-12-26T12:05:00Z");
+  const newer = { ...edited, [page]: edited[page].replace("six dry coils", "eight dry coils") };
+  const status = await getVaultStatus("harbor", {
+    ...opts,
+    afterSheetReadFn: async () => {
+      writeVault(liveDir, newer);
+      await getVaultStatus("harbor", { ...opts, now: later });
+    },
+  });
+  assert.equal(readState().lastReadAt, later.toISOString());
+  assert.equal(readState().lastReachableAt, later.toISOString());
+  assert.equal(readState().lastSnapshotAt, later.toISOString());
+  assert.equal(status.lastReadAt, later.toISOString());
+  assert.match(status.ready.find(({ id }) => id === "bram_1")?.text ?? "", /eight dry coils/);
+  assert.equal(fs.readFileSync(path.join(dir, "vault-cache", page), "utf8"), newer[page]);
 });

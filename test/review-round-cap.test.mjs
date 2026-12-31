@@ -6,9 +6,9 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
-import { HUB_LEAD_RULES, createPlugin, leadFallbackPack, rolePack } from "../server/hooks/agent-duties.ts";
+import { BRAINSTORM_PACK, HUB_LEAD_RULES, createPlugin, leadFallbackPack, rolePack } from "../server/hooks/agent-duties.ts";
 import { VS_TOOLS, callTool, createContext } from "../server/mcp/tools.mjs";
-import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
+import { BRAINSTORM_NOTE_BODY, DEFAULT_PACK_PROFILES, LEAD_NOTE_BODY } from "../server/profiles.mjs";
 import { formatReviewOverrideAuth, formatReviewOverrideWindowAuth } from "../server/route-override.mjs";
 
 const home = process.env.VIBESQUAD_HOME;
@@ -387,11 +387,26 @@ test("M3: --review-override-ask is refused on CLI and MCP report; help text and 
   );
   assert.doesNotMatch(VS_TOOLS.spawn_worker.description, /Grant review override|grant:<id>/);
   assert.doesNotMatch(VS_TOOLS.report.description, /reviewOverrideAsk/);
+});
 
-  const ruleLine = "Never ask the owner to start, repeat or approve a review. Fix and re-review until you judge the work usable.";
-  assert.ok(leadFallbackPack().includes(ruleLine));
-  assert.ok(rolePack("lead", "", false, true).includes(ruleLine));
-  assert.ok(rolePack("lead", "", false, true).includes(HUB_LEAD_RULES));
+test("dispatch prompts give a single repair pass and fan out separate branches", () => {
+  const hubPack = rolePack("lead", "", false, true);
+  for (const prompt of [
+    BRAINSTORM_PACK, leadFallbackPack(), hubPack, BRAINSTORM_NOTE_BODY, LEAD_NOTE_BODY,
+    VS_TOOLS.spawn_worker.description,
+  ]) {
+    assert.match(prompt, /After a failed review, make one repair pass/);
+    assert.match(prompt, /offer safe slices for the owner to try or stage the work under the existing gates, and card residual findings/);
+    assert.match(prompt, /Escalate any High on a protected boundary \(secrets, push-guard \/ public push, deletes, money, Tier A security or invariants\) to the Overlord/);
+    assert.match(prompt, /Never ask the owner to start, repeat or approve a review/);
+    assert.match(prompt, /at most one active worker or review per unit \(branch\)/);
+    assert.match(prompt, /Fan out independent work into separate units in parallel/);
+    assert.doesNotMatch(prompt, /fix and re-review until|start the next fix round|Review spawns are never capped/i);
+  }
+  assert.ok(hubPack.includes(HUB_LEAD_RULES));
+  assert.match(HUB_LEAD_RULES, /Fan out independent work across lanes in parallel by default/);
+  assert.match(HUB_LEAD_RULES, /rolling preview \(integration branch\) as their reviews pass/);
+  assert.doesNotMatch(rolePack("lead", "", false, false), /rolling preview/);
 });
 
 test("L1: branch comparison is case-sensitive (unit-Case FAILs do NOT block unit-case)", async t => {

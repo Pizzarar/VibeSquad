@@ -285,6 +285,8 @@ const REASON_ORDER = ["provider-disabled", "model-disabled", "model-unavailable"
  * @param {string} [input.skipHostedPool] Hosted pool to leave out for a direct-route pin
  * @param {boolean} [input.directClaude] R10: never walk agy-claude (a caller's explicit Claude model/effort pins direct claude)
  * @param {object} [opts]           {roles, legacy, hops, aliases} table overrides (tests, P5b)
+ * @param {boolean} [opts.customOrder] whether an explicit saved chain takes precedence over automatic ordering
+ * @param {boolean} [opts.rankProviders] false when a spawn arm supplies a provider preference
  * @param {boolean} [opts.automaticPin] internal probes and automatic cross-line reviews use the automatic quota line
  * @returns {null | {provider, model, effort, modeId, tier, reason, reasons, capped, stakes, role, legacy, alias, hop}}
  *   hop = the legacy profile name the walk landed on (legacy names only, else null).
@@ -308,13 +310,17 @@ export function resolveRoute(input = {}, opts = {}) {
     const upEx = up?.spill?.exclusions;
     if (upEx && route.spill?.exclusions) {
       let merged = null;
+      let nextResetAt = route.spill.nextResetAt;
       for (const [pool, reason] of Object.entries(upEx)) {
-        if (isTemporaryExclusion(reason) && route.spill.exclusions[pool] === "inactive-or-role-tier") {
+        const quota = input.quota?.[pool];
+        const quotaBlocked = reason === "hard-capped" || reason === "capped" || (quota?.overQuota && reason === quota.reason);
+        if ((isTemporaryExclusion(reason) || quotaBlocked) && route.spill.exclusions[pool] === "inactive-or-role-tier") {
           merged ??= { ...route.spill.exclusions };
           merged[pool] = reason;
+          if (quotaBlocked) nextResetAt ??= up.spill.nextResetAt;
         }
       }
-      if (merged) return { ...route, spill: { ...route.spill, exclusions: merged } };
+      if (merged) return { ...route, spill: { ...route.spill, exclusions: merged, ...(nextResetAt ? { nextResetAt } : {}) } };
     }
     return route;
   }
@@ -472,9 +478,9 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     }
     order.push(p);
   }
-  // A2 (idea-986): stakes that force a tier with its own walk order (mechanical -> cheap)
-  // re-order the role's families; families the tier chain does not name keep their place after it. Role names only.
-  const tierChain = !legacy && forced ? TIER_PROVIDER_CHAINS[forced] : null;
+  const customOrder = !legacy && (opts.customOrder ?? roleDef?.providersExplicit ?? !isRegistryOrder(found?.key, roleDef?.providers));
+  // Forced tiers can reorder an automatic chain. A saved chain still uses the forced tier's eligible rungs.
+  const tierChain = !legacy && !customOrder && forced ? TIER_PROVIDER_CHAINS[forced] : null;
   if (tierChain) {
     const rank = (p) => (tierChain.includes(p) ? tierChain.indexOf(p) : tierChain.length);
     order.sort((a, b) => rank(a) - rank(b));
@@ -489,7 +495,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     }
   }
 
-  const useScores = !legacy && isRegistryOrder(found?.key, opts.originalProviders ?? roleDef?.providers)
+  const useScores = !legacy && !customOrder && opts.rankProviders !== false
     && order.every(pool => choice(pool)?.row);
   if (useScores) order = rankRoleWalk(order, found.key, choice, now, lookup);
 

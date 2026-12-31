@@ -1,4 +1,4 @@
-extends HBoxContainer
+extends HFlowContainer
 ## One choice shared by the dock and the capture composer.
 
 signal selected(mode: String)
@@ -9,6 +9,7 @@ var _effect := Label.new()
 
 
 func _init() -> void:
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var group := ButtonGroup.new()
 	for button: Button in [note, apply]:
 		button.toggle_mode = true

@@ -88,7 +88,7 @@ const mockArtifactsRoute = async (route) => {
   return json({ ...v1, html: MOCK_SEAT_HTML });
 };
 // @Dra seat fix4 L1: the mock document's own text (inner frame), polled (srcdoc reloads on Run it). A wrong text throws, so the setup
-// fails and the surface is a SKIP (which FAILs the run): a "Run it" that does not actually run the mock's script is caught.
+// fails if "Run scripts" did not actually run the mock's script.
 const mockFrameText = async (p, want, timeoutMs = 4000) => {
   // MockFrame's srcdoc is a fixed CSP shell; the mock itself is the nested sandboxed frame (mockFrameDoc.ts buildMockShell).
   const h1 = p.frameLocator(tidq("mock-frame")).frameLocator("iframe").locator("#m");
@@ -302,7 +302,7 @@ async function closeLayers(page, sig) {
 
 const ALL_SURFACES = () => [...O.SURFACES, ...RAIL_SURFACES, ...PHONE_SURFACES, ...BORING_SURFACES, ...MOCK_SURFACES];
 
-export async function run() {
+export async function run(env = E) {
   const sizeIds = arg("sizes", "1080,4k,mobile,1280").split(",");
   const themes = arg("themes", "dark,light").split(",");
   const vibe = arg("vibe", "fun");
@@ -314,19 +314,19 @@ export async function run() {
   const unknown = only.filter((id) => !known.has(id));
   if (unknown.length) throw new Error(`unknown --surfaces ${unknown.join(",")}; known: ${[...known].join(", ")}`);
   if (flag("rebuild")) process.env.UI_OVERLAP_REBUILD = "1";
-  const pw = E.resolvePlaywright({ npx: true });
-  const exe = E.findBrowser();
+  const pw = env.resolvePlaywright({ npx: true });
+  const exe = env.findBrowser();
   if (!pw || !exe) throw new Error(!pw ? E.PLAYWRIGHT_MISSING : "No Edge/Chrome found (set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH)");
-  await E.ensureDist();
-  const { server, baseUrl } = await E.serveDist();
+  await env.ensureDist();
+  const { server, baseUrl } = await env.serveDist();
   O.setBase(baseUrl);
   baseUrlRef.v = baseUrl;
   const browser = await pw.chromium.launch({ executablePath: exe, headless: true });
 
   const uniq = new Map();
-  const stats = {}; // combo -> { controls, popovers, mismatch:Set, clipped:Set, skipped, triggersSkipped, triggers, surfaces }
-  const skipped = [];
-  let crashCount = 0; // a crashed renderer is a skipped surface, which FAILs the run (pass needs skipped=0); the next surface gets a new context
+  const stats = {}; // combo -> { controls, popovers, mismatch:Set, clipped:Set, failedSurfaces, triggersSkipped, triggers, surfaces }
+  const surfaceFailures = [];
+  let crashCount = 0; // A renderer crash also forces the next surface to get a new context.
   const RECYCLE_EVERY = Number(arg("recycle-every", "6"));
   let controls = 0, popoversSeen = 0, triggersTotal = 0, triggersSkipped = 0;
   const t0 = Date.now();
@@ -337,7 +337,16 @@ export async function run() {
     if (!u.occurrences.some((o) => o.combo === combo && o.surface === surface)) u.occurrences.push({ combo, surface });
     stats[combo][kind === "hit-mismatch" ? "mismatch" : "clipped"].add(key);
   };
-  const skip = (combo, surface, reason) => { if (/crash/i.test(reason)) { reason = `RENDERER CRASH (not a legitimate skip): ${reason}`; crashCount++; } skipped.push({ surface, combo, reason }); stats[combo].skipped++; process.stderr.write(`  SKIP ${surface} ${combo}: ${reason}\n`); };
+  const failSurface = (combo, surface, phase, error) => {
+    let reason = String(error?.message ?? error).split("\n")[0].slice(0, 140);
+    if (/crash/i.test(reason)) {
+      reason = `RENDERER CRASH: ${reason}`;
+      crashCount++;
+    }
+    surfaceFailures.push({ surface, combo, phase, reason });
+    stats[combo].failedSurfaces++;
+    process.stderr.write(`  FAIL ${surface} ${combo}: ${phase} failed: ${reason}\n`);
+  };
 
   try {
     // idea-967: size x theme combos are independent (own context, own stats key) and the run is dominated by fixed sleeps, so a serial
@@ -348,14 +357,14 @@ export async function run() {
       const size = SIZES[sid];
       {
         const combo = `${sid}/${theme}${vibe === "fun" ? "" : `/${vibe}`}`;
-        stats[combo] = { controls: 0, popovers: 0, mismatch: new Set(), clipped: new Set(), skipped: 0, triggers: 0, triggersSkipped: 0, surfaces: 0 };
+        stats[combo] = { controls: 0, popovers: 0, mismatch: new Set(), clipped: new Set(), failedSurfaces: 0, triggers: 0, triggersSkipped: 0, surfaces: 0 };
         const st = stats[combo];
         // M1: one long-lived headless context crashes the renderer after ~10 min, so recycle it every RECYCLE_EVERY surfaces (and after a crash).
         let ctx, page, sinceRecycle = 0, seenCrash = crashCount;
         const open = async () => {
           if (ctx) await ctx.close().catch(() => {});
           ctx = await browser.newContext({ viewport: { width: size.w, height: size.h }, deviceScaleFactor: size.dpr, colorScheme: theme, ...(size.mobile ? { hasTouch: true } : {}) });
-          await E.installRoutes(ctx);
+          await env.installRoutes(ctx);
           // The app derives <html data-vibe> from the app.vibe pref (src/prefs.ts), so seed that, not the attribute.
           // Their known-hit lists were made on the old look, so that stays the default here; --skin new checks the new one.
           await ctx.addInitScript(`try { localStorage.setItem("vs.skin", "${arg("skin", "old") === "new" ? "final-mock" : "off"}"); } catch {}`);
@@ -383,17 +392,29 @@ export async function run() {
           st.surfaces++;
           // Below ~1300px the rails start collapsed and hide the controls some setups click (pin-team rows, footer buttons): when a
           // setup cannot find its target, expand the collapsed rails (as a user would) and rerun the setup. Rail-toggle surfaces never need this.
-          const redo = async () => {
+          const setup = async () => {
             await fresh();
             try { await surf.setup(page); } catch (e) {
-              if (size.mobile) throw e; // the failed setup left the page where the rails exist
+              if (size.mobile) throw e;
               for (let i = 0; i < 3; i++) await page.locator('[data-testid$="collapse-toggle"][aria-expanded="false"]').locator("visible=true").first().click({ timeout: 1500 }).catch(() => {});
               await sleep(400);
               await surf.setup(page);
             }
             await page.evaluate("delete window.__u1");
           };
-          try { await redo(); } catch (e) { skip(combo, surf.id, `setup failed: ${String(e?.message ?? e).split("\n")[0].slice(0, 140)}`); if (surf.after) await surf.after(page).catch(() => {}); continue; }
+          const redo = async () => {
+            try {
+              await setup();
+              return true;
+            } catch (e) {
+              failSurface(combo, surf.id, "setup", e);
+              return false;
+            }
+          };
+          if (!(await redo())) {
+            if (surf.after) await surf.after(page).catch(() => {});
+            continue;
+          }
           try {
             const base = await probe(page, `P.hitTest(null, ${JSON.stringify(OPEN_LAYER[surf.id] ?? "")})`);
             controls += base.count; st.controls += base.count;
@@ -407,7 +428,10 @@ export async function run() {
               for (const t of toRun) {
                 // Re-find by key: layout may have shifted since enumeration. A still-missing trigger after a clean redo counts as skipped.
                 let cur = (await probe(page, "P.triggers()")).find((x) => x.key === t.key);
-                if (!cur) { await redo(); cur = (await probe(page, "P.triggers()")).find((x) => x.key === t.key); }
+                if (!cur) {
+                  if (!(await redo())) break;
+                  cur = (await probe(page, "P.triggers()")).find((x) => x.key === t.key);
+                }
                 if (!cur) { triggersSkipped++; st.triggersSkipped++; process.stderr.write(`  trigger gone ${surf.id} ${combo}: ${t.sel} "${t.text}"\n`); continue; }
                 await probe(page, "P.snapshot()");
                 const pageSig = await stateSig(page);
@@ -425,11 +449,11 @@ export async function run() {
                 await closeLayers(page, pageSig);
                 const after = await probe(page, "P.hitTest(null).count").catch(() => -1);
                 // Re-run setup when the route/sidebar state drifted (or the control count did), so the next trigger is never measured on a collapsed rail.
-                if (after !== sig || (await stateSig(page)) !== pageSig) await redo();
+                if ((after !== sig || (await stateSig(page)) !== pageSig) && !(await redo())) break;
               }
             }
           } catch (e) {
-            skip(combo, surf.id, `probe failed: ${String(e?.message ?? e).split("\n")[0].slice(0, 140)}`);
+            failSurface(combo, surf.id, "probe", e);
           }
           process.stderr.write(`  ${surf.id} ${combo}: ${st.mismatch.size} mismatch, ${st.clipped.size} clipped so far\n`);
           if (surf.after) await surf.after(page).catch(() => {});
@@ -452,9 +476,9 @@ export async function run() {
 
   const hits = [...uniq.values()].sort((a, b) => a.kind.localeCompare(b.kind) || a.selector.localeCompare(b.selector));
   hits.forEach((h, i) => { h.id = i + 1; h.cssRefs = cssRefs([...h.classes, ...(h.other?.classes ?? [])]); h.srcRefs = tsxRefs(h.selector, h.classes); });
-  const perCombo = Object.fromEntries(Object.entries(stats).map(([k, v]) => [k, { controls: v.controls, popovers: v.popovers, triggers: v.triggers, mismatch: v.mismatch.size, clipped: v.clipped.size, skipped: v.skipped, triggersSkipped: v.triggersSkipped, surfaces: v.surfaces }]));
-  const pass = hits.length === 0 && skipped.length === 0 && triggersSkipped === 0 && controls > 0;
-  const report = { generatedAt: new Date().toISOString(), seconds: Math.round((Date.now() - t0) / 1000), vibe, surfaces: only, controls, popoversSeen, triggersTotal, triggersSkipped, perCombo, total: hits.length, skipped, pass, hits };
+  const perCombo = Object.fromEntries(Object.entries(stats).map(([k, v]) => [k, { controls: v.controls, popovers: v.popovers, triggers: v.triggers, mismatch: v.mismatch.size, clipped: v.clipped.size, failedSurfaces: v.failedSurfaces, triggersSkipped: v.triggersSkipped, surfaces: v.surfaces }]));
+  const pass = hits.length === 0 && surfaceFailures.length === 0 && triggersSkipped === 0 && controls > 0;
+  const report = { generatedAt: new Date().toISOString(), seconds: Math.round((Date.now() - t0) / 1000), vibe, surfaces: only, controls, popoversSeen, triggersTotal, triggersSkipped, perCombo, total: hits.length, surfaceFailures, pass, hits };
   const tag = only.length ? `-${only.join("+").slice(0, 60)}` : "";
   const base = `report${tag}-${sizeIds.join("+")}-${themes.join("+")}${vibe === "fun" ? "" : `-${vibe}`}`;
   fs.writeFileSync(path.join(outDir, `${base}.json`), JSON.stringify(report, null, 2));
@@ -465,15 +489,15 @@ export async function run() {
 }
 
 function renderMd(r) {
-  const L = ["# UI click matrix", "", `Generated ${r.generatedAt} in ${r.seconds}s (vibe ${r.vibe}); ${r.controls} control hit-tests, ${r.popoversSeen} popovers opened, ${r.triggersTotal} triggers (${r.triggersSkipped} skipped).`, "", `**${r.total} unique hits; ${r.pass ? "PASS" : "FAIL"}.**`, "", "| combo | controls | popovers | triggers | mismatch | clipped | skipped surfaces | skipped triggers |", "|---|---|---|---|---|---|---|---|"];
-  for (const [k, v] of Object.entries(r.perCombo)) L.push(`| ${k} | ${v.controls} | ${v.popovers} | ${v.triggers} | ${v.mismatch} | ${v.clipped} | ${v.skipped} | ${v.triggersSkipped} |`);
+  const L = ["# UI click matrix", "", `Generated ${r.generatedAt} in ${r.seconds}s (vibe ${r.vibe}); ${r.controls} control hit-tests, ${r.popoversSeen} popovers opened, ${r.triggersTotal} triggers (${r.triggersSkipped} skipped).`, "", `**${r.total} unique hits; ${r.pass ? "PASS" : "FAIL"}.**`, "", "| combo | controls | popovers | triggers | mismatch | clipped | failed surfaces | skipped triggers |", "|---|---|---|---|---|---|---|---|"];
+  for (const [k, v] of Object.entries(r.perCombo)) L.push(`| ${k} | ${v.controls} | ${v.popovers} | ${v.triggers} | ${v.mismatch} | ${v.clipped} | ${v.failedSurfaces} | ${v.triggersSkipped} |`);
   L.push("", "| # | control | kind | combos / surfaces | source |", "|---|---|---|---|---|");
   for (const h of r.hits) {
     const refs = [...h.cssRefs, ...h.srcRefs].slice(0, 3).join("; ");
     L.push(`| ${h.id} | \`${h.selector}\`${h.text ? ` "${h.text}"` : ""} | ${h.kind}${h.popover ? " (in popover)" : ""} | ${[...new Set(h.occurrences.map((o) => o.combo))].join(", ")} @ ${[...new Set(h.occurrences.map((o) => o.surface))].join(", ")} | ${refs} |`);
     if (h.detail || h.other || h.trigger) L.push(`|  | ${h.detail}${h.other ? ` other=\`${h.other.selector}\`` : ""}${h.trigger ? ` via ${h.trigger}` : ""} | | | |`);
   }
-  if (r.skipped.length) L.push("", "## Skipped", "", ...r.skipped.map((s) => `- ${s.surface} ${s.combo}: ${s.reason}`));
+  if (r.surfaceFailures.length) L.push("", "## Surface failures", "", ...r.surfaceFailures.map((s) => `- ${s.surface} ${s.combo}: ${s.phase} failed: ${s.reason}`));
   return L.join("\n");
 }
 
@@ -481,8 +505,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (flag("list-surfaces")) { console.log(ALL_SURFACES().map((x) => x.id).join("\n")); process.exit(0); }
   run()
     .then((r) => {
-      console.log(`ui-clicks ${r.pass ? "PASS" : "FAIL"}: ${r.total} unique hits; ${r.controls} hit-tests, ${r.popoversSeen} popovers, ${r.triggersTotal} triggers (${r.triggersSkipped} skipped), ${r.skipped.length} skipped surfaces, ${r.seconds}s`);
-      for (const [k, v] of Object.entries(r.perCombo)) console.log(`  ${k}: controls=${v.controls} popovers=${v.popovers} mismatch=${v.mismatch} clipped=${v.clipped} skippedSurfaces=${v.skipped} skippedTriggers=${v.triggersSkipped}`);
+      console.log(`ui-clicks ${r.pass ? "PASS" : "FAIL"}: ${r.total} unique hits; ${r.controls} hit-tests, ${r.popoversSeen} popovers, ${r.triggersTotal} triggers (${r.triggersSkipped} skipped), ${r.surfaceFailures.length} failed surfaces, ${r.seconds}s`);
+      for (const [k, v] of Object.entries(r.perCombo)) console.log(`  ${k}: controls=${v.controls} popovers=${v.popovers} mismatch=${v.mismatch} clipped=${v.clipped} failedSurfaces=${v.failedSurfaces} skippedTriggers=${v.triggersSkipped}`);
       console.log("report: scratch/ui-clicks/report.md");
       process.exit(!r.pass && !flag("no-fail") ? 1 : 0);
     })

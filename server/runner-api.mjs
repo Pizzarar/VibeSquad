@@ -3,8 +3,10 @@ import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "./spawn-call
 // Writes are gated by the caller (vibesquad-api.mjs: owner, or an allow-listed verified agent forwarded to the runner's scope rules).
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
-import { callerOf } from "./auth.mjs";
-import { assertTeamCanStart } from "./teams-file.mjs";
+import { CROSS_SITE_ERROR, callerOf, cookieReadOriginRefusal } from "./auth.mjs";
+import { assertTeamCanStart, resolveTeamsRegistry } from "./teams-file.mjs";
+import { loadRegistry, resolveTeam } from "./registry-resolve.mjs";
+import { readJsonFileWithBom } from "./user-settings.mjs";
 import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
 import { appendTesterThreadLine, onTesterThreadLine, testerThreadLines } from "./tester-thread.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
@@ -16,13 +18,285 @@ import { addCommitment, clientCollisionSourceId, formatAutoIntakeTitle, onCommit
 import { recordReplySourceMsgId } from "./owner-replies.mjs";
 import { isClientMsgId, protectedMetaIn } from "../runner/runner.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
+import { OWNER_RESEND_CONFLICT } from "./input-provenance.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import { annotateOwnerChatForOpenDecisions } from "./decisions.mjs";
+import { createSuiteProgressReader } from "./suite-progress.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
 
 const HEARTBEAT_MS = 15000;
+
+const SUITE_PROGRESS_PATH = `${PREFIX}suite-progress`;
+const SUITE_PROGRESS_KEY_RE = /^[wr]_[0-9a-f]{16}$/;
+const SUITE_PROGRESS_AGENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const SUITE_PROGRESS_TEAM_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SUITE_PROGRESS_PHASES = new Set(["waiting", "acquired", "running", "finished", "stale"]);
+const SUITE_PROGRESS_ARCHIVED_PHASES = new Set(["finished", "stale"]);
+const SUITE_PROGRESS_STALE_REASONS = new Set([
+  "waiter-dead",
+  "waiter-expired",
+  "holder-dead",
+  "holder-stale",
+  "holder-died",
+  "pid-reused",
+]);
+const SUITE_PROGRESS_UNAVAILABLE_REASONS = new Set([
+  "unsafe-lock-dir",
+  "read-error",
+  "lock-unsafe",
+  "result-unsafe",
+  "queue-unsafe",
+  "roster-unavailable",
+  "source-unavailable",
+]);
+const SUITE_PROGRESS_SIGNAL_RE = /^[A-Z0-9_]{1,16}$/;
+
+let defaultSuiteProgressReader = null;
+function sharedSuiteProgressReader() {
+  if (!defaultSuiteProgressReader) defaultSuiteProgressReader = createSuiteProgressReader();
+  return defaultSuiteProgressReader;
+}
+
+const suiteFiniteNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const suiteNonNegInt = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0);
+const suiteCleanLabel = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+const suiteNormLabel = (v) => (typeof v === "string" && v.trim() ? v.trim().toLowerCase() : null);
+
+function projectSuiteResult(r) {
+  if (!r || typeof r !== "object" || Array.isArray(r)) return null;
+  const signal = typeof r.signal === "string" && SUITE_PROGRESS_SIGNAL_RE.test(r.signal) ? r.signal : null;
+  return {
+    tests: suiteFiniteNum(r.tests),
+    pass: suiteFiniteNum(r.pass),
+    fail: suiteFiniteNum(r.fail),
+    failingFileCount: suiteNonNegInt(r.failingFileCount),
+    exitCode: suiteFiniteNum(r.exitCode),
+    signal,
+    incomplete: r.incomplete === true,
+    orphaned: r.orphaned === true,
+    died: r.died === true,
+  };
+}
+
+function unavailableSuiteProgressResponse(observedAt, reason) {
+  const safeReason =
+    typeof reason === "string" && SUITE_PROGRESS_UNAVAILABLE_REASONS.has(reason)
+      ? reason
+      : "source-unavailable";
+  return {
+    available: false,
+    observedAt: suiteFiniteNum(observedAt) ?? Date.now(),
+    unavailableReason: safeReason,
+    queueTotal: 0,
+    items: [],
+  };
+}
+
+function indexRegisteredTeams(validTeams) {
+  const uniqueTeams = new Set();
+  if (!Array.isArray(validTeams) || validTeams.length === 0) return uniqueTeams;
+  const idOwners = new Map();
+  const aliasOwners = new Map();
+  const poisonedNorms = new Set();
+
+  const recordOwner = (map, key, ownerIdx) => {
+    let owners = map.get(key);
+    if (!owners) {
+      owners = new Set();
+      map.set(key, owners);
+    }
+    owners.add(ownerIdx);
+  };
+
+  try {
+    for (let i = 0; i < validTeams.length; i++) {
+      const entry = validTeams[i];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return new Set();
+      if (typeof entry.id !== "string") return new Set();
+      const rawId = entry.id;
+      let aliases = null;
+      if (entry.aliases !== undefined) {
+        if (!Array.isArray(entry.aliases)) return new Set();
+        aliases = entry.aliases;
+      }
+      const trimmed = rawId.trim();
+      if (trimmed) {
+        const norm = trimmed.toLowerCase();
+        if (rawId !== trimmed || norm === "_unassigned" || !SUITE_PROGRESS_TEAM_RE.test(norm)) {
+          poisonedNorms.add(norm);
+        } else {
+          recordOwner(idOwners, norm, i);
+        }
+      }
+      if (aliases) {
+        for (let j = 0; j < aliases.length; j++) {
+          const rawAlias = aliases[j];
+          if (typeof rawAlias !== "string") continue;
+          const trimmedAlias = rawAlias.trim();
+          if (!trimmedAlias) continue;
+          const normAlias = trimmedAlias.toLowerCase();
+          if (rawAlias !== trimmedAlias || normAlias === "_unassigned" || !SUITE_PROGRESS_TEAM_RE.test(normAlias)) {
+            poisonedNorms.add(normAlias);
+          } else {
+            recordOwner(aliasOwners, normAlias, i);
+          }
+        }
+      }
+    }
+
+    const reg = loadRegistry(validTeams);
+    for (const [norm, owners] of idOwners.entries()) {
+      if (poisonedNorms.has(norm)) continue;
+      if (owners.size !== 1) continue;
+      const [soleOwner] = owners;
+      const resolved = resolveTeam(reg, norm);
+      if (resolved.kind !== "found" || resolved.team !== validTeams[soleOwner]) continue;
+      const aOwners = aliasOwners.get(norm);
+      if (aOwners && (aOwners.size > 1 || (aOwners.size === 1 && !aOwners.has(soleOwner)))) continue;
+      uniqueTeams.add(norm);
+    }
+  } catch {
+    return new Set();
+  }
+
+  return uniqueTeams;
+}
+
+/**
+ * Project a read-only suite-progress snapshot onto the owner-only minimal allowlist DTO (idea-4491).
+ * - Opaque reader keys only; never raw PIDs, queue IDs, host paths, filenames, commands, or output.
+ * - Attributes per-job items strictly against a unique canonical verified roster agent with exactly one
+ *   registered normalized team match (even without `?team`); rejects ambiguous/duplicate, non-canonical,
+ *   unverified, teamless, and unavailable/empty-registry attribution, and limits archived attribution to
+ *   `finished`/`stale` while keeping global machine `queueTotal` and per-waiter `position`/`total` intact.
+ */
+export function projectSuiteProgressSnapshot(snapshot, agents, { team = null, lane = null, validTeams = null } = {}) {
+  if (!snapshot || snapshot.available !== true) {
+    return unavailableSuiteProgressResponse(snapshot?.observedAt, snapshot?.unavailableReason);
+  }
+  const validTeamSet = indexRegisteredTeams(validTeams);
+  const rosterById = new Map();
+  const rosterByNormId = new Map();
+  const ambiguousNormIds = new Set();
+  if (Array.isArray(agents)) {
+    for (let i = 0; i < agents.length; i++) {
+      const rec = agents[i]?.agent ?? agents[i];
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+      const rawId = typeof rec.id === "string" ? rec.id : null;
+      const trimmed = rawId ? rawId.trim() : "";
+      if (!trimmed) continue;
+      const norm = trimmed.toLowerCase();
+      if (ambiguousNormIds.has(norm)) continue;
+      if (rosterByNormId.has(norm)) {
+        const prev = rosterByNormId.get(norm);
+        if (prev) rosterById.delete(prev);
+        rosterByNormId.delete(norm);
+        ambiguousNormIds.add(norm);
+        continue;
+      }
+      if (rawId !== trimmed || !SUITE_PROGRESS_AGENT_ID_RE.test(rawId)) {
+        ambiguousNormIds.add(norm);
+        continue;
+      }
+      rosterByNormId.set(norm, rawId);
+      rosterById.set(rawId, rec);
+    }
+  }
+  const scopeTeam = suiteNormLabel(team);
+  const scopeLane = suiteNormLabel(lane);
+  const rawItems = Array.isArray(snapshot.items) ? snapshot.items : [];
+  const items = [];
+  for (let i = 0; i < rawItems.length; i++) {
+    const item = rawItems[i];
+    if (!item || typeof item !== "object") continue;
+    if (typeof item.key !== "string" || !SUITE_PROGRESS_KEY_RE.test(item.key)) continue;
+    if (typeof item.phase !== "string" || !SUITE_PROGRESS_PHASES.has(item.phase)) continue;
+    if (typeof item.agentId !== "string" || !SUITE_PROGRESS_AGENT_ID_RE.test(item.agentId)) continue;
+    if (ambiguousNormIds.has(item.agentId.toLowerCase())) continue;
+    const verified = rosterById.get(item.agentId) ?? null;
+    if (!verified) continue;
+    const labels =
+      verified.labels && typeof verified.labels === "object" && !Array.isArray(verified.labels)
+        ? verified.labels
+        : null;
+    if (!labels) continue;
+    const agentTeam = suiteNormLabel(labels.team);
+    if (!agentTeam || agentTeam === "_unassigned" || !SUITE_PROGRESS_TEAM_RE.test(agentTeam)) continue;
+    if (!validTeamSet.has(agentTeam)) continue;
+    const archived = Boolean(verified.archivedAt);
+    if (archived && !SUITE_PROGRESS_ARCHIVED_PHASES.has(item.phase)) continue;
+    const agentLane = suiteNormLabel(labels.lane || labels.lead);
+    if (scopeTeam && agentTeam !== scopeTeam) continue;
+    if (scopeLane && agentLane !== scopeLane) continue;
+    const base = {
+      key: item.key,
+      phase: item.phase,
+      agentId: verified.id,
+      team: agentTeam,
+      lane: agentLane,
+      workId: suiteCleanLabel(labels["vs.work-id"]),
+      archived,
+      full: typeof item.full === "boolean" ? item.full : null,
+    };
+    if (item.phase === "waiting") {
+      items.push({
+        ...base,
+        joinedAt: suiteFiniteNum(item.joinedAt),
+        beatAt: suiteFiniteNum(item.beatAt),
+        position: suiteFiniteNum(item.position),
+        total: suiteFiniteNum(item.total),
+      });
+    } else if (item.phase === "acquired") {
+      items.push({
+        ...base,
+        startedAt: suiteFiniteNum(item.startedAt),
+      });
+    } else if (item.phase === "running") {
+      const filesSeenIncomplete = item.filesSeenIncomplete === true;
+      items.push({
+        ...base,
+        startedAt: suiteFiniteNum(item.startedAt),
+        lastEventAt: suiteFiniteNum(item.lastEventAt),
+        filesSeen: filesSeenIncomplete ? null : suiteFiniteNum(item.filesSeen),
+        filesSeenIncomplete,
+      });
+    } else if (item.phase === "finished") {
+      items.push({
+        ...base,
+        startedAt: suiteFiniteNum(item.startedAt),
+        finishedAt: suiteFiniteNum(item.finishedAt),
+        result: projectSuiteResult(item.result),
+      });
+    } else if (item.phase === "stale") {
+      const reason =
+        typeof item.reason === "string" && SUITE_PROGRESS_STALE_REASONS.has(item.reason)
+          ? item.reason
+          : null;
+      const staleItem = { ...base, reason };
+      const joinedAt = suiteFiniteNum(item.joinedAt);
+      const beatAt = suiteFiniteNum(item.beatAt);
+      const startedAt = suiteFiniteNum(item.startedAt);
+      const finishedAt = suiteFiniteNum(item.finishedAt);
+      const result = projectSuiteResult(item.result);
+      if (joinedAt !== null || beatAt !== null) {
+        staleItem.joinedAt = joinedAt;
+        staleItem.beatAt = beatAt;
+      }
+      if (startedAt !== null) staleItem.startedAt = startedAt;
+      if (finishedAt !== null) staleItem.finishedAt = finishedAt;
+      if (result !== null) staleItem.result = result;
+      items.push(staleItem);
+    }
+  }
+  return {
+    available: true,
+    observedAt: suiteFiniteNum(snapshot.observedAt) ?? Date.now(),
+    queueTotal: suiteNonNegInt(snapshot.queueTotal),
+    items,
+  };
+}
 
 export const SLIM_ARCHIVED_LABEL_KEYS = Object.freeze([
   "team", "lane", "lead", "role", "topic", "ord", "job", "squad", "orphan",
@@ -195,14 +469,91 @@ export async function runnerStatus() {
  * An agent caller is forwarded to the runner as that agent ({ id, token }), so the runner's scope rules decide (team, parent,
  * role, protected meta); `owner: true` on input is only ever set for the owner. The body can never name the caller.
  */
-export async function handleRunnerApi(req, res, { readBody, sendJson, backend = sharedRunnerBackend(), status = runnerStatus, caller = callerOf(req), testerTeams = null, rootDir, appendLog, homeDir }) {
+export async function handleRunnerApi(req, res, { readBody, sendJson, backend = sharedRunnerBackend(), status = runnerStatus, caller = callerOf(req), testerTeams = null, rootDir, appendLog, homeDir, suiteProgressReader = null, teamsRegistryReader = null }) {
   // E6a: a bug-tester device never reaches the owner/agent code below (deny-by-default, its own scoped handler).
   if (caller?.kind === "tester") return handleTesterRunnerApi(req, res, { readBody, sendJson, backend, caller, testerTeams });
   const agent = caller?.kind === "agent" ? { id: caller.id, token: caller.token } : null;
   const as = agent ? { caller: agent } : {};
   try {
-    const parts = (req.url ?? "").split("?")[0].slice(PREFIX.length).split("/").filter(Boolean);
+    const rawPathname = (req.url ?? "").split("?")[0];
+    const parts = rawPathname.slice(PREFIX.length).split("/").filter(Boolean);
     const url = new URL(req.url, "http://x");
+    if (rawPathname === SUITE_PROGRESS_PATH) {
+      res.setHeader?.("Cache-Control", "no-store");
+      if (caller?.kind !== "owner") return sendJson(res, 403, { error: "owner-only" });
+      if (cookieReadOriginRefusal(req)) return sendJson(res, 403, { error: CROSS_SITE_ERROR });
+      if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
+      let snapshot;
+      try {
+        const reader = suiteProgressReader ?? sharedSuiteProgressReader();
+        snapshot =
+          typeof reader === "function"
+            ? await reader()
+            : typeof reader.readAsync === "function"
+              ? await reader.readAsync()
+              : await reader.read();
+      } catch {
+        return sendJson(res, 503, unavailableSuiteProgressResponse(Date.now(), "read-error"));
+      }
+      if (!snapshot || snapshot.available !== true) {
+        return sendJson(
+          res,
+          503,
+          unavailableSuiteProgressResponse(snapshot?.observedAt, snapshot?.unavailableReason),
+        );
+      }
+      const rawItems = Array.isArray(snapshot.items) ? snapshot.items : [];
+      let agents = [];
+      if (rawItems.some((it) => typeof it?.agentId === "string" && it.agentId.trim())) {
+        try {
+          const listed = await backend.listAgents({ filter: { includeArchived: true } });
+          agents = Array.isArray(listed) ? listed : [];
+        } catch {
+          return sendJson(res, 503, unavailableSuiteProgressResponse(snapshot.observedAt, "roster-unavailable"));
+        }
+      }
+      let validTeams = [];
+      if (agents.length > 0) {
+        try {
+          let registered = null;
+          if (typeof teamsRegistryReader === "function") {
+            registered = await teamsRegistryReader(rootDir);
+          } else if (typeof rootDir === "string" && rootDir) {
+            const resolved = resolveTeamsRegistry(rootDir);
+            if (resolved && !resolved.example && typeof resolved.file === "string" && resolved.file) {
+              const res = readJsonFileWithBom(resolved.file, {
+                label: "teams.json",
+                fallback: null,
+                recordWarning: true,
+                rewriteBom: false,
+              });
+              registered = res.ok && Array.isArray(res.data?.teams) ? res.data.teams : [];
+            }
+          }
+          if (Array.isArray(registered)) validTeams = registered;
+        } catch {
+          validTeams = [];
+        }
+      }
+      const team = url.searchParams.get("team");
+      const lane = url.searchParams.get("lane");
+      return sendJson(res, 200, projectSuiteProgressSnapshot(snapshot, agents, { team, lane, validTeams }));
+    }
+    if (parts[0] === "undelivered-owner-inputs" && parts.length === 1) {
+      if (caller?.kind !== "owner") return sendJson(res, 403, { error: "owner-only" });
+      res.setHeader?.("Cache-Control", "no-store");
+      if (req.method === "GET") {
+        const team = url.searchParams.get("team")?.trim().toLowerCase();
+        const lane = url.searchParams.get("lane")?.trim().toLowerCase();
+        if (!team || !lane) return sendJson(res, 400, { error: "Squad and lane are required" });
+        return sendJson(res, 200, await backend.listUndeliveredOwnerInputs(team, lane));
+      }
+      if (req.method === "POST") {
+        const body = await readBody(req);
+        if (typeof body?.agentId !== "string" || !ID_RE.test(body.agentId) || !Number.isSafeInteger(body.seq)) return sendJson(res, 400, { error: "Invalid owner message reference" });
+        return sendJson(res, 200, await backend.dismissOwnerInput({ agentId: body.agentId, seq: body.seq }));
+      }
+    }
     if (parts[0] === "status") return sendJson(res, 200, await status());
     if (parts[0] === "events" && parts.length === 1 && req.method === "GET") {
       // Connect-only: the VS server's supervisor owns the runner; the stream retries until it is up.
@@ -303,6 +654,10 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           const inputText = String(body?.text ?? "");
           const trimmedInput = inputText.trim();
           const isOwnerChat = caller?.kind === "owner" && !agent && !steerOnly && Boolean(trimmedInput);
+          const resend = body?.resendOwnerInput;
+          if (resend !== undefined && (!isOwnerChat || typeof resend?.agentId !== "string" || !ID_RE.test(resend.agentId) || !Number.isSafeInteger(resend.seq))) {
+            return sendJson(res, 400, { error: "Invalid owner message reference" });
+          }
           let targetAgent = null;
           let targetFetched = false;
           const resolveTargetAgent = async () => {
@@ -324,6 +679,13 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             const target = await resolveTargetAgent();
             if (isPilotLead(target, pilotRootOpts)) pilot = target;
           }
+          let verifiedRosterPromise = null;
+          const readVerifiedRoster = () => {
+            if (!verifiedRosterPromise) {
+              verifiedRosterPromise = Promise.resolve().then(() => backend.listAgents());
+            }
+            return verifiedRosterPromise;
+          };
           // w2-chat-answer-names-card: when the owner chats with an agent that has open non-action needs-you card(s)
           // in its lane/context, annotate the delivered prompt with card IDs and `vs log decision "<why>" --closes <id>`.
           // Button-only approval cards are never annotated or closable by chat.
@@ -341,6 +703,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
                     text: inputText,
                     target,
                     agents: roster,
+                    listAgents: readVerifiedRoster,
                     teams,
                     ...(homeDir ? { homeDir } : {}),
                   });
@@ -361,6 +724,9 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
               // senderId from the verified caller, ignores a body `owner`, and downgrades an interrupt it may not cancel).
               // Also pass the verified agent id as senderId on non-steerOnly sends so same-Squad sends redirect like MCP.
               owner: !agent,
+              ...(isOwnerChat && text !== inputText ? { ownerText: inputText } : {}),
+              ...(isOwnerChat && body?.queueAfterTurn === true ? { queueAfterTurn: true } : {}),
+              ...(resend ? { resendOwnerInput: resend } : {}),
               ...(agent && !steerOnly ? { senderId: agent.id } : {}),
               ...(steerOnly ? { steerOnly: true } : {}),
               ...as,
@@ -372,8 +738,20 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             ...(homeDir ? { baseHome: homeDir } : {}),
             clientMsgId: body?.clientMsgId,
           };
-          const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), deliveredText, send, pilotChatOpts) : await send(deliveredText);
-          if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
+          let r;
+          if (pilot) {
+            try {
+              r = await sendPilotChat(pilot, readVerifiedRoster, deliveredText, send, pilotChatOpts);
+            } catch (err) {
+              if (!isOwnerChat || err?.code !== "PILOT_LEAD_CHANGED") throw err;
+              // The roster changed before any pilot ticket was opened. Let the normal send record the stale input.
+              pilot = null;
+              r = await send(deliveredText);
+            }
+          } else {
+            r = await send(deliveredText);
+          }
+          if (pilot && !r?.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
           // One Chat K6: auto-create one "ask" commitment per owner message to a lane coordinator.
           // Idempotent on sourceMsgId; skips agent-to-agent sends, slash commands, and empty text.
           // A store failure logs a warning and never blocks delivery.
@@ -462,7 +840,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
     }
     return sendJson(res, 404, { error: "not found" });
   } catch (err) {
-    return sendJson(res, err?.status && err.status >= 400 ? err.status : 500, { error: String(err?.message ?? err), ...(err?.spawnRefused && err.code ? { code: err.code } : {}) });
+    return sendJson(res, err?.status && err.status >= 400 ? err.status : 500, { error: String(err?.message ?? err), ...((err?.spawnRefused && err.code) || (err?.status === 409 && err.code === OWNER_RESEND_CONFLICT) ? { code: err.code } : {}) });
   }
 }
 

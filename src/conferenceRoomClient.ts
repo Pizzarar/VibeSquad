@@ -103,7 +103,10 @@ export type Round = {
   ts: string;
   seatStartedAt?: string;
   owner: string;
-  status: "running" | "done" | "stopped" | "interrupted";
+  status: "running" | "done" | "error" | "stopped" | "interrupted";
+  finalizerNotice?: string;
+  finalizationNotice?: string;
+  finalizerRetry?: boolean;
   interruptedLabel?: string;
   replies: Reply[];
   images?: RoomImage[];
@@ -515,6 +518,6 @@ export const conference = {
 
 /** Round status as the owner reads it. `interrupted` is its own state, never shown as a bare "Stopped". */
 export const ROUND_STATUS_LABELS: Record<Round["status"], string> = {
-  running: "Running", done: "Complete", stopped: "Stopped", interrupted: "Interrupted by restart",
+  running: "Running", done: "Complete", error: "No new Slate", stopped: "Stopped", interrupted: "Interrupted by restart",
 };
 export const MARK_INTERRUPTED_CONFIRM = "VibeSquad restarted during this round, so nobody is answering it. The answers so far are kept and you can ask again.";

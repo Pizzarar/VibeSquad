@@ -484,7 +484,7 @@ test("Part A: mid-round quota refusal through real runner marks provider capped 
     });
     const room2 = await roomSvc2.create({ title: "Last-seat", squad: "alpha", lineup: [claudeSeat, codexSeat] });
     const { room: done2, round: r2 } = await roomSvc2.round(room2.id, { message: "Finish" });
-    assert.equal(r2.status, "done", "round ends cleanly instead of hanging");
+    assert.equal(r2.status, "error", "round reports the finalizer quota refusal");
     assert.equal(r2.replies[0].status, "ok");
     assert.equal(r2.replies[1].status, "error");
     assert.equal(r2.replies[1].quotaExhausted, true);

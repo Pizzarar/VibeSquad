@@ -6,7 +6,7 @@ import test, { afterEach, beforeEach } from "node:test";
 import { createWork, isWorkWakeBlocked } from "../server/studio-scheduler.mjs";
 import { addWatch, cancelWatch } from "../server/watch-sets.mjs";
 import { startTokenWatcher } from "../server/token-watch.mjs";
-import { WRITE_HANDOFF_PROMPT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, getHandoffPacketPath, resetLeadHandoffState } from "../server/lead-handoff.mjs";
+import { createLeadHandoffCoordinator, WRITE_HANDOFF_PROMPT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, getHandoffPacketPath, resetLeadHandoffState } from "../server/lead-handoff.mjs";
 
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 
@@ -100,6 +100,82 @@ function makeRoot() {
 const lead = (id) => ({ id, title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
 const buddy = (id) => ({ id, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
 const worker = (id) => ({ id, title: "w", status: "idle", labels: { role: "worker", team: "t", lane: "l" } });
+
+for (const replay of [false, true]) {
+  test(`idea-3867 L1: post-compact grace rechecks without new usage${replay ? " after a manual timeline replay" : ""}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    const rootDir = makeRoot();
+    const r = makeRunner();
+    const a = { ...lead("rn-post-compact"), provider: "claude" };
+    let now = Date.now();
+    a.status = "running";
+    Object.assign(a.labels, {
+      "vs.compacted-at": new Date(now - 180_000).toISOString(),
+      "vs.compact-stage": "250000",
+      "vs.compact-outcome": "ok",
+    });
+    r.agents.set(a.id, a);
+    const realCoord = createLeadHandoffCoordinator({
+      rootDir,
+      now: () => now,
+      fetchAgents: () => r.fetchAgents(),
+      sendAgentPrompt: (id, text, opts) => r.sendAgentPrompt(id, text, { ...opts, serverPing: true }),
+      updateAgent: (id, patch) => r.updateAgent(id, patch),
+      createAgent: (opts) => r.createAgent(opts),
+    });
+    const stages = [];
+    const coordinator = {
+      evaluateLead: async (...args) => {
+        const res = await realCoord.evaluateLead(...args);
+        stages.push(res?.stage);
+        return res;
+      },
+    };
+    const w = startTokenWatcher({ runner: r, rootDir, now: () => now, coordinator });
+    t.after(w.stop);
+
+    r.usage(a.id, 250_000);
+    await flush();
+    assert.deepEqual(stages, ["compact-deferred"]);
+    assert.deepEqual(r.sent, []);
+    if (replay) {
+      r.emit({ kind: "timeline", type: "compacting", agentId: a.id, active: false });
+      r.emit({ kind: "timeline", type: "compacted", agentId: a.id, trigger: "manual" });
+    }
+
+    now += 119_999;
+    t.mock.timers.tick(119_999);
+    await flush();
+    assert.deepEqual(stages, ["compact-deferred"]);
+    now += 1;
+    t.mock.timers.tick(1);
+    await flush();
+    assert.deepEqual(stages, ["compact-deferred", "compact-pending"]);
+    assert.deepEqual(r.sent, []);
+  });
+}
+
+test("idea-3867 L1: a shorter compaction recheck replaces the pending timer", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const r = makeRunner();
+  const a = { ...lead("rn-shorter-recheck"), status: "running" };
+  r.agents.set(a.id, a);
+  const waiting = (recheckInMs) => ({ postCompactWaiting: true, recheckInMs });
+  const evaluateLead = t.mock.fn(async () => waiting(120_000));
+  evaluateLead.mock.mockImplementationOnce(async () => waiting(500), 1);
+  const w = startTokenWatcher({ runner: r, rootDir: makeRoot(), coordinator: { evaluateLead } });
+  t.after(w.stop);
+
+  r.emit({ kind: "agent", agent: a });
+  await flush();
+  r.emit({ kind: "agent", agent: a });
+  await flush();
+  t.mock.timers.tick(500);
+  await flush();
+  assert.equal(evaluateLead.mock.callCount(), 3);
+});
 
 test("idea-2880: a lead at the flag compacts first (one attempt, no nudge); a failed attempt falls through to one nudge (no owner needs-you, idea-2821), none again after restart", async () => {
   const rootDir = makeRoot();

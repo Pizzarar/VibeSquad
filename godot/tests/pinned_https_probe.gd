@@ -12,9 +12,10 @@ func _initialize() -> void:
 func _go() -> void:
 	var args := OS.get_cmdline_user_args()
 	var der := Token.pem_single_cert_der(FileAccess.get_file_as_string(args[0]))
-	var tls := Token.pinned_tls(der)
+	var u := Token.parse_url(args[1])
+	var tls := Token.pinned_tls(der, str(u.get("host", "")))
 	if tls == null:
-		print("PROBE result=-1 http=0 (CA did not load)")
+		print("PROBE result=-1 http=0 (CA did not load or host outside nameConstraints)")
 		quit(2)
 		return
 	var h := HTTPRequest.new()

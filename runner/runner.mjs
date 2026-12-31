@@ -24,10 +24,12 @@ import { applyEnvRedactShim, applyGitShim, GIT_READ_ONLY_ENV, isReviewProfile, i
 import { applyBrowserShim, BROWSER_SHIM_DIR, workerBrowserEnv } from './browser-env.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
-import { isOwnerInputRow } from '../server/input-provenance.mjs';
+import { isRetiredRole, loadTeamsRegistry, resolveLeadWinner } from '../server/identity.mjs';
+import { isOwnerInputRow, OWNER_RESEND_CONFLICT } from '../server/input-provenance.mjs';
 import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEAD_PIN_LABEL, isLeadHydrogen, leadLaunchGuard } from '../server/lead-model-guard.mjs';
 import { LEAD_MODEL_PICK_LABEL } from '../server/coordinator-profiles.mjs';
+import { RULES_HASH_LABEL } from '../server/rules-refresh.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { liveQuotaUsage } from '../server/limits-read.mjs';
@@ -45,8 +47,103 @@ const META_FIELDS = ['squad', 'team', 'lane', 'role', 'ord', 'profile', 'title',
 const INPUT_RECEIPT_TTL_MS = 10 * 60_000;
 const MAX_INPUT_RECEIPTS = 4096;
 
+const OWNER_COORDINATOR_ROLES = ['lead', 'overlord'];
+const RETIRED_LEAD_ROLES = ['former-lead', 'old-lead', 'retired', 'old'];
+const RETIRED_COORDINATOR_ROLES = [...RETIRED_LEAD_ROLES, 'former-overlord'];
+const scopeKey = value => String(value ?? '').trim().toLowerCase();
+function ownerLaneInTeam(team, lane, teams) {
+  if (!team || !lane) return lane;
+  const lanes = teams.find(row => scopeKey(row?.id) === team)?.lanes;
+  if (!Array.isArray(lanes) || lanes.some(row => scopeKey(row?.id) === lane)) return lane;
+  const matches = lanes.filter(row => Array.isArray(row?.aliases) && row.aliases.some(alias => scopeKey(alias) === lane));
+  return matches.length === 1 ? scopeKey(matches[0].id) : lane;
+}
+const resendConflict = () => Object.assign(
+  new Error('The message or current coordinator changed. Refresh One Chat and try again.'),
+  { status: 409, code: OWNER_RESEND_CONFLICT },
+);
+
 export function isClientMsgId(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 64 && !/[^\w-]/.test(value);
+}
+
+const COMPACT_GUARD_KEYS = new Set([
+  'requireIdle',
+  'requireCompactSupported',
+  'expectedSessionId',
+  'expectedRole',
+  'expectedTeam',
+  'expectedLane',
+  'expectedArchived',
+]);
+const COMPACT_OWNED_LABEL_KEYS = new Set([
+  'vs.compacted-at',
+  'vs.compact-attempt-id',
+  'vs.compact-attempt-at',
+  'vs.compact-count',
+  'vs.compact-stage',
+  'vs.compact-outcome',
+]);
+
+/**
+ * M2: strictly validate an explicitly supplied compactGuard before dispatch.
+ * Accepts string | null for expectedRole/expectedTeam/expectedLane (null or "" explicitly means expected absence).
+ * When requireCompactSupported === true, requires non-empty expectedSessionId and explicit expectedRole/expectedTeam/expectedLane/expectedArchived.
+ */
+export function validateCompactGuard(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'compactGuard must be a plain object' };
+  }
+  const keys = Object.keys(raw);
+  if (!keys.length) return { ok: false, error: 'compactGuard must not be empty' };
+  for (const k of keys) {
+    if (!COMPACT_GUARD_KEYS.has(k)) return { ok: false, error: `compactGuard has unknown field: ${k}` };
+  }
+  if (raw.requireIdle !== undefined && typeof raw.requireIdle !== 'boolean') {
+    return { ok: false, error: 'compactGuard.requireIdle must be a boolean' };
+  }
+  if (raw.requireCompactSupported !== undefined && typeof raw.requireCompactSupported !== 'boolean') {
+    return { ok: false, error: 'compactGuard.requireCompactSupported must be a boolean' };
+  }
+  if (raw.expectedSessionId !== undefined && (typeof raw.expectedSessionId !== 'string' || !raw.expectedSessionId.trim())) {
+    return { ok: false, error: 'compactGuard.expectedSessionId must be a non-empty string' };
+  }
+  for (const k of ['expectedRole', 'expectedTeam', 'expectedLane']) {
+    if (raw[k] !== undefined && raw[k] !== null && typeof raw[k] !== 'string') {
+      return { ok: false, error: `compactGuard.${k} must be a string or null` };
+    }
+  }
+  if (raw.expectedArchived !== undefined && typeof raw.expectedArchived !== 'boolean') {
+    return { ok: false, error: 'compactGuard.expectedArchived must be a boolean' };
+  }
+  const managed = raw.requireCompactSupported === true;
+  if (managed) {
+    if (typeof raw.expectedSessionId !== 'string' || !raw.expectedSessionId.trim()) {
+      return { ok: false, error: 'compactGuard requires non-empty expectedSessionId' };
+    }
+    if (!Object.hasOwn(raw, 'expectedRole') || raw.expectedRole === undefined) {
+      return { ok: false, error: 'compactGuard requires explicit expectedRole (string or null)' };
+    }
+    if (!Object.hasOwn(raw, 'expectedTeam') || raw.expectedTeam === undefined) {
+      return { ok: false, error: 'compactGuard requires explicit expectedTeam (string or null)' };
+    }
+    if (!Object.hasOwn(raw, 'expectedLane') || raw.expectedLane === undefined) {
+      return { ok: false, error: 'compactGuard requires explicit expectedLane (string or null)' };
+    }
+    if (typeof raw.expectedArchived !== 'boolean') {
+      return { ok: false, error: 'compactGuard requires boolean expectedArchived' };
+    }
+  }
+  const guard = {
+    ...(typeof raw.requireIdle === 'boolean' ? { requireIdle: raw.requireIdle } : {}),
+    ...(typeof raw.requireCompactSupported === 'boolean' ? { requireCompactSupported: raw.requireCompactSupported } : {}),
+    ...(typeof raw.expectedSessionId === 'string' && raw.expectedSessionId.trim() ? { expectedSessionId: raw.expectedSessionId.trim() } : {}),
+    ...(Object.hasOwn(raw, 'expectedRole') && raw.expectedRole !== undefined ? { expectedRole: raw.expectedRole === null ? null : raw.expectedRole } : {}),
+    ...(Object.hasOwn(raw, 'expectedTeam') && raw.expectedTeam !== undefined ? { expectedTeam: raw.expectedTeam === null ? null : raw.expectedTeam } : {}),
+    ...(Object.hasOwn(raw, 'expectedLane') && raw.expectedLane !== undefined ? { expectedLane: raw.expectedLane === null ? null : raw.expectedLane } : {}),
+    ...(typeof raw.expectedArchived === 'boolean' ? { expectedArchived: raw.expectedArchived } : {}),
+  };
+  return { ok: true, guard };
 }
 
 // Child/provider noise that is not turn progress: it must not refresh `lastEvent` or clear `quiet` (only assistant
@@ -265,7 +362,7 @@ const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // The owner's Needs-you hides a worker error that carries it, so no caller may spawn with it or patch it on (forged owner-hide).
 export const ERR_RELAYED_LABEL = 'vs.err-relayed';
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
-export const PROTECTED_LABEL_KEYS = [...MODE_KEYS, ...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'respawnOf', 'respawnedAs', 'vs.auto-archived', ERR_RELAYED_LABEL, 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS];
+export const PROTECTED_LABEL_KEYS = [...MODE_KEYS, ...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'respawnOf', 'respawnedAs', 'vs.auto-archived', ERR_RELAYED_LABEL, RULES_HASH_LABEL, 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -828,7 +925,7 @@ function projectUsage(u) {
 function foldRecord(id, st) {
   // Match agentCallerRecord even if a later config change replaced plan mode.
   const restricted = restrictedSpawnMeta(st.created.meta) || restrictedSpawnMeta(st.meta);
-  return { ...st.wake, ...(restricted ? { readOnlySpawn: true } : {}), id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
+  return { ...st.wake, ...(restricted ? { readOnlySpawn: true } : {}), id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === 'string' && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
 }
 
 // idea-1144: watch-open errors that are transient (inotify instance/watch budget exhausted): retried with a capped backoff.
@@ -1763,6 +1860,7 @@ export class Runner {
       }
       let turnEnded = false;
       let permResolved = false;
+      const activeCompactSeq = Number.isSafeInteger(entry.activeCompactInputSeq) ? entry.activeCompactInputSeq : null;
       if (type === 'status') {
         entry.status = data.status;
         if (data.status === 'idle' || data.status === 'running') entry.lastActive = Date.now();
@@ -1778,6 +1876,7 @@ export class Runner {
         if (data.status === 'idle') {
           entry.inflight = 0;
           entry.slashTurn = false; // idea-869: the slash-command turn (if it was one) is over
+          entry.activeCompactInputSeq = null;
           entry.turns++;
           entry.idleProgress = entry.progress;
           // A completed turn ends a plain cancel interrupt; keep review-timeout until a fresh turn starts, and keep process-killing stops.
@@ -1843,7 +1942,10 @@ export class Runner {
         if (canonical === CODEX_LIMITS_PROVIDER) this._pollCodex?.onTurnEnd();
       }
       if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
-      this.store.append(id, type === 'status' ? 'status' : type, data);
+      const stamped = activeCompactSeq !== null && (type === 'status' || type === 'compacting' || type === 'compacted' || type === 'usage' || type === 'turn_done' || type === 'error' || type === 'output')
+        ? { ...data, compactInputSeq: activeCompactSeq }
+        : data;
+      this.store.append(id, type === 'status' ? 'status' : type, stamped);
       // idea-230: _armPark's timer skips an agent with a pending permission and never re-arms; a permission that resolves while
       // the agent is idle (no turn left to end and re-arm) would leave it unparked forever, so re-arm when the last one clears.
       if (permResolved && !turnEnded && entry.inflight === 0 && entry.turns >= 1 && this._parkable(entry)) this._scheduleParkAfterTurn(id, entry);
@@ -1867,7 +1969,8 @@ export class Runner {
         }
       }
     }
-    const afterCompact = Boolean(resume && this._fold(id)?.usage?.compacted === true);
+    let afterCompact = false;
+    try { afterCompact = Boolean(resume && this._fold(id)?.usage?.compacted === true); } catch { /* unreadable log: resume without the compaction hint */ }
     const shouldResendRules = resume ? (typeof resendRules === 'boolean' ? resendRules : afterCompact) : undefined;
     const shouldResendPrimer = resume && resendPrimer === true ? true : undefined;
     try {
@@ -1876,6 +1979,7 @@ export class Runner {
         onExit: (info) => {
           this._clearSwapForSuccessor(id);
           if (entry.parked) return; // stopped on purpose; the log already says parked
+          this._failOwnerInputs(id);
           entry.status = 'exited';
           entry.inflight = 0;
           entry.criticalTools.clear();
@@ -1890,6 +1994,21 @@ export class Runner {
           const rateLimitParked = limit === 'transient-rate-limit' && !entry.cancelled && !archiving && !info?.regionBlocked && !info?.modelUnavailable &&
               this.adapters[provider].canPark && (entry.sessionId || entry.setupText);
           if (rateLimitParked) {
+            // H3: if a managed compaction turn was actively running when the child exited on rate limit,
+            // emit a tagged terminal failure for that active attempt even though the session parks.
+            // Queued managed jobs are NOT in entry.activeCompactInputSeq and are never conflated here.
+            if (Number.isSafeInteger(entry.activeCompactInputSeq)) {
+              const failedSeq = entry.activeCompactInputSeq;
+              entry.activeCompactInputSeq = null;
+              this.store.append(id, 'compacting', {
+                active: false,
+                result: 'failed',
+                trigger: 'manual',
+                reason: 'rate-limit-exit',
+                compactInputSeq: failedSeq,
+                ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+              });
+            }
             if (!entry.limit) this.store.append(id, 'error', { message: info.error });
             this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: systemPrompt ?? null,
               ...parkedRulesField(entry.handle),
@@ -1901,7 +2020,9 @@ export class Runner {
               ...info,
               ...(entry.stopCause ? { stoppedBy: entry.stopCause } : {}),
               ...(isNotableExit && entry.profile ? { profile: entry.profile } : {}),
+              ...(Number.isSafeInteger(entry.activeCompactInputSeq) ? { compactInputSeq: entry.activeCompactInputSeq } : {}),
             };
+            entry.activeCompactInputSeq = null;
             this.store.append(id, 'exit', exitEvent);
           }
           if (this.live.get(id) === entry) this.live.delete(id);
@@ -1930,9 +2051,18 @@ export class Runner {
   async _primer(id, maxChars = 8000) {
     const events = await this.store.readAsync(id);
     const dropped = droppedSteerSeqs(events);
+    const deliveredOwnerInputs = new Set(events.filter((e) => e.type === 'owner-input-delivery' && e.outcome === 'delivered').map((e) => e.input));
+    // M3: exclude dropped managed compaction input sequences from fresh session primers while preserving ordinary history.
+    for (const e of events) {
+      if (e?.type === 'compacting' && e.preDelivery === true && Number.isSafeInteger(e.compactInputSeq)) {
+        dropped.add(e.compactInputSeq);
+      } else if (e?.type === 'inputs-consumed' && Array.isArray(e.seqs) && (e.how === 'dropped' || e.how === 'dropped-recovery')) {
+        for (const s of e.seqs) if (Number.isSafeInteger(s)) dropped.add(s);
+      }
+    }
     const turns = [];
     for (const e of events) {
-      if (e.type === 'input' && typeof e.text === 'string') { if (!dropped.has(e.seq)) turns.push({ who: 'User', text: e.text }); }
+      if (e.type === 'input' && typeof e.text === 'string') { if (!dropped.has(e.seq) && (!e.ownerInput || deliveredOwnerInputs.has(e.seq))) turns.push({ who: 'User', text: e.text }); }
       else if (e.type === 'output' && typeof e.text === 'string') {
         if (turns.at(-1)?.who === 'Assistant') turns.at(-1).text += e.text; else turns.push({ who: 'Assistant', text: e.text });
       }
@@ -2271,6 +2401,7 @@ export class Runner {
   _failJob(job, err) {
     try {
       const id = job.id;
+      if (job.ownerInput !== undefined) this._settleOwnerInput(id, job.ownerInput, false);
       this.store.append(id, 'error', { message: err.message });
       this._consumed(job, 'failed'); // idea-869: a job that failed to start owes nothing after a restart (the status below says so for untagged inputs)
       // idea-1198: a send queued while the agent was live has no job.spec; a parked/lost agent is re-parked from its log all the same.
@@ -2688,11 +2819,40 @@ export class Runner {
     return { provider: c.provider, model: effModel(c, meta), cwd: c.cwd, meta, systemPrompt: this._createdPrompt(id) ?? undefined, resume: sessionId };
   }
 
+  // H2: single atomic durable event that both consumes the exact managed input seq in foldEvent and settles pre-delivery cancellation.
+  _dropManagedCompactPreDelivery(id, { seq, sessionId = null, reason = 'pre-delivery-drop' }) {
+    if (!Number.isSafeInteger(seq)) return false;
+    this.store.append(id, 'compacting', {
+      active: false,
+      result: 'cancelled',
+      trigger: 'manual',
+      preDelivery: true,
+      reason,
+      compactInputSeq: seq,
+      ...(sessionId ? { sessionId } : {}),
+    });
+    return true;
+  }
+
+  // H1 (idea-4285): transient server-managed /compact inputs never replay unguarded across a runner restart.
+  // Drop only `compactManaged: true` pending entries with a single atomic durable event while leaving ordinary queued work untouched.
+  _cancelManagedCompactsOnRecovery(id) {
+    if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return 0;
+    const f = this._fold(id);
+    const managed = (f?.pending ?? []).filter((p) => p.compactManaged === true && Number.isSafeInteger(p.seq));
+    if (!managed.length) return 0;
+    for (const p of managed) {
+      this._dropManagedCompactPreDelivery(id, { seq: p.seq, sessionId: p.compactSessionId, reason: 'runner-recovery' });
+    }
+    return managed.length;
+  }
+
   // An agent whose log ends in a `queued` status never got its turn: nothing was delivered after the queued events. The runner's
   // queue is in memory, so a runner restart drops the job while the log still says queued. Returns the spec to start it (fresh
   // or, when a session was recorded, resumed) and the inputs logged since the last real status, or null if it is not that case.
   _unstartedPlan(id) {
     if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return null; // a queued job already owns these inputs
+    this._cancelManagedCompactsOnRecovery(id);
     // From the fold (idea-307): lastState = the last status, or 'exited' after an exit; pending = the text inputs (not steer-only:
     // those never start a turn) after the last non-queued status (inputs before it were delivered).
     const f = this._fold(id);
@@ -2758,6 +2918,7 @@ export class Runner {
   // pending, where a later queued restart would replay it. Null: nothing owed, or a live process / queued job has them.
   _owedOwn(id) {
     if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return null;
+    this._cancelManagedCompactsOnRecovery(id);
     const f = this._fold(id);
     const own = (f?.pending ?? []).filter((p) => p.own === true && Number.isSafeInteger(p.seq));
     if (!own.length) return null;
@@ -2844,6 +3005,8 @@ export class Runner {
       try {
         // Before the generic age cutoff or a fresh slot can hide an expired wait.
         if (seats.has(id)) continue;
+        if (this.folds.get(id)?.ownerInputs.size) this._failOwnerInputs(id);
+        this._cancelManagedCompactsOnRecovery(id);
         if (this.folds.get(id)?.lastState === 'queued' && this._timeoutReview(id, Date.now())) continue;
         plan = this._unstartedPlan(id);
       } catch (err) { console.error('queue recovery failed', id, err); }
@@ -2987,6 +3150,7 @@ export class Runner {
     const e = this.live.get(id);
     const cont = e?.continueJob ?? null;
     if (!e || e.status !== 'starting' || (e.inflight > 0 && !cont)) return { action: 'not-wedged', status: this.status(id)?.status ?? null };
+    this._failOwnerInputs(id);
     e.parked = true; // onExit / late emits log nothing for this child
     clearTimeout(e.parkTimer);
     this._clearArchive(e);
@@ -3163,9 +3327,9 @@ export class Runner {
   }
 
   // Hands a prompt to a live agent: from now it holds a turn slot until its turn's idle.
-  _deliver(entry, text, images = []) {
+  _deliver(entry, text, images = [], ownerReceipt) {
     if (!entry?.handle) throw new Error('agent is not running');
-    if (entry.killOnStart) return;
+    if (entry.killOnStart) { ownerReceipt?.settle(false); return; }
     clearTimeout(entry.parkTimer);
     entry.parkTimer = null;
     // inflight counts OPEN TURNS (one per agent at a time), not prompts. A fresh turn takes its slot here — and marks
@@ -3175,13 +3339,17 @@ export class Runner {
       entry.inflight = 1;
       entry.limit = null;
       entry.cancelled = false;
-      if (!entry.sessionId) entry.setupText = text;
+      if (!entry.sessionId) entry.setupText = ownerReceipt ? undefined : text;
       entry.slashTurn = isSlashText(text); // idea-869: a slash-command turn takes no steer; later sends queue behind it (send)
       entry.lastEvent = Date.now();
       entry.quiet = false;
       this._turnStarted(entry);
     }
-    try { entry.handle.send(text, images.length ? { images } : undefined); } catch (err) {
+    try {
+      const sent = entry.handle.send(text, ownerReceipt ? { images, ownerReceipt } : images.length ? { images } : undefined);
+      if (sent === false && ownerReceipt) throw new Error('adapter refused owner input');
+    } catch (err) {
+      ownerReceipt?.settle(false);
       // The turn never opened: give back its slot and any over-cap owner/digest mark _noteOverCap took for it (marks are
       // only taken for a fresh turn, so this releases exactly that one; every deliver path comes through here).
       if (fresh) { entry.inflight = 0; entry.slashTurn = false; this._releaseOverCap(entry, 1); }
@@ -3287,6 +3455,17 @@ export class Runner {
   }
 
   send(id, text, opts = {}) {
+    const source = opts.resendOwnerInput;
+    if (source && (opts.owner !== true || opts.senderId || opts.serverPing || opts.steerOnly || opts.origin === 'bg-wake')) {
+      throw resendConflict();
+    }
+    // M1: validate explicitly supplied compactGuard BEFORE redirect or clientMsgId receipt reuse.
+    if (Object.hasOwn(opts, 'compactGuard') && opts.compactGuard !== undefined) {
+      if (opts.steerOnly === true) throw new Error('compactGuard cannot be combined with steerOnly');
+      const checked = validateCompactGuard(opts.compactGuard);
+      if (!checked.ok) throw new Error(checked.error);
+      opts = { ...opts, compactGuard: checked.guard };
+    }
     let targetId = id;
     let redirectedTo = null;
     if (opts.origin === 'bg-wake') {
@@ -3329,18 +3508,27 @@ export class Runner {
       }
     }
     const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
-    if (!isClientMsgId(clientMsgId)) return withRedirect(this._sendInput(targetId, text, opts));
+    const sendInput = () => {
+      if (!source) return this._sendInput(targetId, text, opts);
+      const sourceInput = this._fold(source.agentId)?.ownerInputs.get(source.seq);
+      if (sourceInput?.undelivered !== true || sourceInput.text !== (opts.ownerText ?? text) ||
+        !this._isCurrentOwnerCoordinator(targetId, sourceInput)) throw resendConflict();
+      const ack = this._sendInput(targetId, text, opts);
+      this.dismissOwnerInput(source.agentId, source.seq);
+      return ack;
+    };
+    if (!isClientMsgId(clientMsgId)) return withRedirect(sendInput());
 
     // An authenticated agent's IDs cannot collide with the owner's or another sender's.
     const receipts = this.#inputReceipts;
     const now = performance.now();
-    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId]);
+    const key = JSON.stringify([id, opts.senderId ?? null, clientMsgId, ...(source ? [source.agentId, source.seq] : [])]);
     const targetKey = redirectedTo ? JSON.stringify([targetId, opts.senderId ?? null, clientMsgId]) : key;
     const previous = receipts.get(key) ?? (targetKey !== key ? receipts.get(targetKey) : undefined);
     if (previous && previous.expiresAt > now) return withRedirect({ ...previous.ack });
 
     // Admission and receipt storage are synchronous, so concurrent HTTP retries see the completed receipt.
-    const ack = this._sendInput(targetId, text, opts);
+    const ack = sendInput();
     const expiresAt = performance.now() + INPUT_RECEIPT_TTL_MS;
     const storeReceipt = (k, v) => {
       receipts.delete(k); // A reused, expired key goes to the back of the eviction order.
@@ -3377,9 +3565,38 @@ export class Runner {
     if (opts.serverPing === true) provenance.serverPing = true;
     // Persist the validated retry key so clients reconcile by exact identity even across restarts/chip rewrites.
     if (isClientMsgId(opts.clientMsgId)) provenance.clientMsgId = opts.clientMsgId;
+    // M2: validate explicitly supplied compactGuard BEFORE steerOnly or admission; no silent drop.
+    if (Object.hasOwn(opts, 'compactGuard') && opts.compactGuard !== undefined) {
+      if (opts.steerOnly === true) throw new Error('compactGuard cannot be combined with steerOnly');
+      const checked = validateCompactGuard(opts.compactGuard);
+      if (!checked.ok) throw new Error(checked.error);
+      opts = { ...opts, compactGuard: checked.guard };
+      const deny = this._checkCompactGuard(id, checked.guard);
+      if (deny) return { queued: false, rejected: true, reason: deny.reason };
+    }
     if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, provenance);
     // Persist the receipt in the very same event as the accepted input.
     if (opts.pilotReceipt) provenance.pilotReceipt = opts.pilotReceipt;
+    const fold = opts.owner === true && !opts.senderId && !opts.serverPing ? this._fold(id) : null;
+    const { role, team, lane, labels } = identityOf(fold?.meta);
+    const retired = isRetiredMeta(fold?.meta);
+    const tracked = !!fold && (OWNER_COORDINATOR_ROLES.includes(role) || hasRole(fold.meta, RETIRED_COORDINATOR_ROLES));
+    if (tracked) provenance.ownerInput = { text: typeof opts.ownerText === 'string' ? opts.ownerText : text, team: scopeKey(team), lane: scopeKey(lane) };
+    if (typeof opts.displayText === 'string' && opts.displayText !== text) provenance.displayText = opts.displayText;
+    const recordUndelivered = () => {
+      if (opts.resendOwnerInput) throw resendConflict();
+      // Pilot recovery treats a persisted receipt as proof of admission.
+      delete provenance.pilotReceipt;
+      const input = this._appendInput(id, text, [], opts, provenance).seq;
+      this._settleOwnerInput(id, input, false);
+      return { queued: false, undelivered: true };
+    };
+    // Keep ordinary owner sends on the existing revive path for auto-archived lane holders.
+    // Explicit resend checks the live coordinator before reaching this point.
+    if (tracked && fold.archived && role === 'lead' && !retired && labels['vs.auto-archived'] === '1') {
+      throw new Error(`agent ${id} is not running`);
+    }
+    if (tracked && (fold.archived || retired)) return recordUndelivered();
     let live = this.live.get(id);
     if (live?.configStale && live.inflight === 0 && this._parkableNow(live)) { this.park(id); live = undefined; } // new model/mode/thinking: the next turn runs in a fresh process (one with background work keeps serving: never killed for a config change)
     // A lost agent (its process died in a runner restart) resumes in place on the next send, same id + session.
@@ -3389,15 +3606,19 @@ export class Runner {
     const mine = this.queue.filter((j) => j.id === id);
     const tail = mine.at(-1);
     const slash = isSlashText(text);
-    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash ? tail : null;
+    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash && !tracked && tail.ownerInput === undefined ? tail : null;
     let spec = null;
     let pending = null; // inputs queued before a runner restart that this send must carry along (they never ran)
     if (!live && !mine.length) {
       pending = this._unstartedPlan(id); // checked even when the agent has a session: those inputs are not in the session yet
+      if (pending?.supersededBy && tracked) return recordUndelivered();
       if (pending?.supersededBy) throw new Error(`agent ${id} is superseded by ${pending.supersededBy}; send to the successor`);
       spec = this._parkedSpec(id) ?? this._lostSpec(id) ?? pending?.spec ?? null;
     }
-    if (!live?.handle && !spec && !mine.length) throw new Error(`agent ${id} is not running`);
+    if (!live?.handle && !spec && !mine.length) {
+      if (tracked) return recordUndelivered();
+      throw new Error(`agent ${id} is not running`);
+    }
     const ctx = { live, mine, tail, slash, queued, spec, pending };
     // idea-3484b: a wake (no live process, nothing queued) runs under the worktree-run lock, its input logged before release.
     if (!live && !mine.length) return this._wakeLocked(id, spec.cwd, () => this._sendQueued(id, text, opts, provenance, ctx));
@@ -3421,9 +3642,12 @@ export class Runner {
       restartGate: Boolean(this._restartGate && Date.now() < this._restartGate.until),
       interrupted: canInterrupt,
     } : null;
-    const finish = () => {
+    const finish = (inputSeq) => {
       const pos = this.queuePosition(id);
-      return preDelivery ? { ...pos, ...this._deliveryMeta(preDelivery, pos) } : pos;
+      // M3: omit inputSeq on ordinary receipts to preserve the exact legacy response contract;
+      // attach it only for guarded server-managed compaction invocations.
+      const withSeq = opts.compactGuard && Number.isSafeInteger(inputSeq) ? { ...pos, inputSeq } : pos;
+      return preDelivery ? { ...withSeq, ...this._deliveryMeta(preDelivery, pos) } : withSeq;
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
     if (canInterrupt) this.cancel(id, "cancel", wakeRecord(provenance));
@@ -3446,7 +3670,7 @@ export class Runner {
         this._reinsertOwner(queued); // move it ahead of non-owner jobs of its family
         this._pump(); // as an owner job it may now start over the cap
       }
-      return finish();
+      return finish(seq);
     }
 
     if (spec?.drainNotice) this.store.append(id, 'drain-notice', { text: spec.drainNotice });
@@ -3459,12 +3683,16 @@ export class Runner {
     // running /compact takes no other text; a /compact is never steered into a running plain turn), must be a turn of its own.
     const groups = turnGroups([...lead, text]);
     const hasNotice = !!(spec?.retryText || spec?.drainNotice || bgStopNotice);
-    const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash));
+    const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash || opts.queueAfterTurn === true));
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
-    const own = behind || mineAt > 0;
-    const seq = this._appendInput(id, text, images, opts, provenance, own ? { ownTurn: true } : {}).seq;
-    if (Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own, ...mergeWakeFields(provenance) });
+    // H2: managed compaction inputs always own their turn so status transitions never silently consume them.
+    const own = behind || mineAt > 0 || Boolean(opts.compactGuard);
+    const compactInputExtra = opts.compactGuard
+      ? { compactManaged: true, ...(opts.compactGuard.expectedSessionId ? { compactSessionId: opts.compactGuard.expectedSessionId } : {}) }
+      : {};
+    const seq = this._appendInput(id, text, images, opts, provenance, { ...(own ? { ownTurn: true } : {}), ...compactInputExtra }).seq;
+    if (!provenance.ownerInput && Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own, ...mergeWakeFields(provenance) });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
       const job = {
@@ -3472,20 +3700,70 @@ export class Runner {
         run: () => this._deliverJob(job),
         ...(g.slash ? { slash: true } : {}),
         ...(ownTurn ? { ownTurn: true } : {}),
+        ...(provenance.ownerInput && i === mineAt ? { ownerInput: seq, ...(opts.resendOwnerInput ? { ownerResend: true } : {}) } : {}),
         ...this._turnJob(id, g, ownTurn),
         // A leading notice runs because of this send, even when a slash keeps its input owed.
         ...(i < mineAt && hasNotice && (i === 0 || !g.inputs?.length)
           ? { noticeOrigin: wakeRecord(provenance), ...wakeRecord(...(g.inputs ?? []), provenance) } : {}),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only
+        ...(opts.compactGuard && i === mineAt ? { compactGuard: opts.compactGuard, ...(Number.isSafeInteger(seq) ? { compactInputSeq: seq } : {}) } : {}), // H1/H2: re-verified on dequeue and stamps durable turn identity
       };
       return job;
     });
     const [first, ...rest] = jobs;
-    if (live?.inflight > 0 && !behind) first.run(); // steering a running turn: it already holds its slot
+    if (live?.inflight > 0 && !behind) {
+      try { first.run(); } catch (err) {
+        if (first.ownerInput === undefined) throw err;
+        this._settleOwnerInput(id, first.ownerInput, false);
+        this.store.append(id, 'error', { message: err.message });
+      }
+    } // steering a running turn: it already holds its slot
     else this._admit(first);
     for (const job of rest) this._admit(job); // queued behind `first` (same agent): each waits for the turn before it to end
-    return finish();
+    return finish(seq);
+  }
+
+  _compactGuardAuthorityOk(fold, guard) {
+    if (!fold) return false;
+    if (guard.expectedArchived !== undefined && Boolean(fold.archivedAt) !== Boolean(guard.expectedArchived)) return false;
+    const ident = identityOf(fold.meta);
+    const curLabels = projectedLabels(fold.meta);
+    const canonRole = (v) => {
+      const r = String(v ?? '').trim().toLowerCase();
+      return r === 'buddy' ? 'brainstorm' : r;
+    };
+    const curRole = canonRole(ident.role || curLabels.role);
+    const curTeam = String(ident.team || curLabels.team || curLabels.squad || '').trim();
+    const curLane = String(ident.lane || curLabels.lane || '').trim();
+    if (guard.expectedRole !== undefined) {
+      const expRole = canonRole(guard.expectedRole ?? '');
+      if (curRole !== expRole) return false;
+      if (expRole && isRetiredMeta(fold.meta)) return false;
+    }
+    if (guard.expectedTeam !== undefined && curTeam !== String(guard.expectedTeam ?? '').trim()) return false;
+    if (guard.expectedLane !== undefined && curLane !== String(guard.expectedLane ?? '').trim()) return false;
+    return true;
+  }
+
+  _checkCompactGuard(id, guard) {
+    if (!guard || typeof guard !== 'object') return null;
+    const live = this.live.get(id);
+    const fold = this._fold(id);
+    if (!this._compactGuardAuthorityOk(fold, guard)) return { reason: 'role-changed' };
+    const queued = this.queue.some((j) => j.id === id);
+    if (guard.requireIdle === true) {
+      const idle = Boolean(live?.handle) && live.inflight === 0 && !live.configStale && !queued && (live.status === 'idle' || live.status === 'ready');
+      if (!idle) return { reason: 'busy' };
+    }
+    const currentSid = live?.sessionId ?? fold?.sessionId ?? null;
+    if (typeof guard.expectedSessionId === 'string' && guard.expectedSessionId) {
+      if (!currentSid || currentSid !== guard.expectedSessionId) return { reason: 'session-changed' };
+    }
+    if (guard.requireCompactSupported === true) {
+      if (fold?.compactSupported !== true) return { reason: 'no-compact' };
+    }
+    return null;
   }
 
   // A steer-only send (idea-169: guard/nudge inputs): it joins the agent's OPEN turn or is dropped. It never starts, resumes,
@@ -3535,11 +3813,137 @@ export class Runner {
   // Starts (or resumes) the job's agent and delivers its text, marking an owner job that begins a fresh turn over the
   // family cap as an over-cap owner turn (tracked for the +OWNER_OVER_CAP budget).
   _deliverJob(job) {
+    const ownerReceipt = job.ownerInput === undefined ? undefined : {
+      pending: () => this._fold(job.id)?.ownerInputs.get(job.ownerInput)?.undelivered === false,
+      settle: (delivered) => this._settleOwnerInput(job.id, job.ownerInput, delivered),
+    };
+    if (ownerReceipt && !ownerReceipt.pending()) return;
+    if (ownerReceipt) {
+      const current = this._fold(job.id);
+      if (current.exit || current.archived || isRetiredMeta(current.meta) ||
+        (job.ownerResend && !this._isCurrentOwnerCoordinator(job.id, current.ownerInputs.get(job.ownerInput), { dispatching: true }))) {
+        ownerReceipt.settle(false);
+        return;
+      }
+    }
+    if (job.compactGuard) {
+      // H1 + H2: stale queued /compact must never cross a session replacement, dead process, withdrawn capability,
+      // or retired/reassigned role authority (even with an unchanged session).
+      const live = this.live.get(job.id);
+      const fold = this._fold(job.id);
+      const sidOk = !job.compactGuard.expectedSessionId || (live?.sessionId && live.sessionId === job.compactGuard.expectedSessionId);
+      const capOk = job.compactGuard.requireCompactSupported !== true || fold?.compactSupported === true;
+      const authOk = this._compactGuardAuthorityOk(fold, job.compactGuard);
+      if (!live?.handle || live.configStale || !sidOk || !capOk || !authOk) {
+        const dropReason = !authOk ? 'role-changed' : !sidOk ? 'session-changed' : !capOk ? 'no-compact' : 'pre-delivery-drop';
+        if (Number.isSafeInteger(job.compactInputSeq)) {
+          try {
+            this._dropManagedCompactPreDelivery(job.id, { seq: job.compactInputSeq, sessionId: job.compactGuard.expectedSessionId, reason: dropReason });
+          } catch { /* log gone */ }
+        } else {
+          this._consumed(job, 'dropped');
+          this.store.append(job.id, 'compacting', {
+            active: false,
+            result: 'cancelled',
+            trigger: 'manual',
+            preDelivery: true,
+            reason: dropReason,
+            ...(job.compactGuard.expectedSessionId ? { sessionId: job.compactGuard.expectedSessionId } : {}),
+          });
+        }
+        // Restore visible status when no queued job remains for this agent (ordinary queued jobs are pumped next untouched).
+        if (!this.queue.some((j) => j.id === job.id) && this._fold(job.id)?.lastStatus?.status === 'queued') {
+          if (live?.handle && !live.parked && live.status !== 'exited') {
+            this.store.append(job.id, 'status', { status: live.status === 'running' ? 'running' : 'idle' });
+          } else if (fold?.park) {
+            this.store.append(job.id, 'status', { status: 'parked' });
+          }
+        }
+        return;
+      }
+    }
     if (job.noticeOrigin?.wakeOrigins.length) this.store.append(job.id, 'resume-origin', job.noticeOrigin);
     const entry = this.live.get(job.id) ?? this._resume(job.id, job.spec, { yieldHolds: job.yieldHolds !== false, owner: job.owner === true });
     this._noteOverCap(job, entry);
     this._consumed(job); // idea-869: before the hand-off (a send that throws goes to _failJob, which drops them all the same)
-    this._deliver(entry, job.text, job.images ?? []);
+    if (entry && Number.isSafeInteger(job.compactInputSeq)) entry.activeCompactInputSeq = job.compactInputSeq;
+    try {
+      this._deliver(entry, job.text, job.images ?? [], ownerReceipt);
+    } catch (err) {
+      if (entry && Number.isSafeInteger(job.compactInputSeq) && entry.activeCompactInputSeq === job.compactInputSeq) {
+        entry.activeCompactInputSeq = null;
+      }
+      throw err;
+    }
+  }
+
+  _settleOwnerInput(id, input, delivered) {
+    if (this._fold(id)?.ownerInputs.get(input)?.undelivered !== false) return;
+    this.store.append(id, 'owner-input-delivery', { input, outcome: delivered ? 'delivered' : 'undelivered' });
+  }
+
+  _failOwnerInputs(id) {
+    const inputs = this._fold(id)?.ownerInputs;
+    if (!inputs?.size) return;
+    for (const [seq] of inputs) this._settleOwnerInput(id, seq, false);
+    this.queue = this.queue.filter((job) => job.id !== id || job.ownerInput === undefined);
+  }
+
+  _isCurrentOwnerCoordinator(id, input, { dispatching = false } = {}) {
+    if (!input.team || !input.lane) return false;
+    const teams = loadTeamsRegistry(undefined, { rewriteBom: false });
+    const inputLane = ownerLaneInTeam(input.team, input.lane, teams);
+    const candidates = [];
+    for (const other of this.store.ids()) {
+      let fold;
+      try { fold = this._foldScan(other); } catch { continue; }
+      if (!fold?.created || fold.exit || fold.archived || isRetiredMeta(fold.meta)) continue;
+      const { role, team, lane, labels } = identityOf(fold.meta);
+      const teamKey = scopeKey(team);
+      if (!OWNER_COORDINATOR_ROLES.includes(role) || teamKey !== input.team ||
+        ownerLaneInTeam(teamKey, scopeKey(lane), teams) !== inputLane ||
+        /^(1|true)$/i.test(String(labels.orphan ?? '').trim()) || /^\s*\(old\)/i.test(fold.meta?.title ?? '') ||
+        labels['handoff-successor']) continue;
+      // The pump removes this job from the queue just before calling _deliverJob.
+      const active = this.live.has(other) || fold.status === 'parked' ||
+        (dispatching && other === id) || this.queue.some(j => j.id === other);
+      const resumable = this._resumable(fold);
+      if ((!active && !resumable) || fold.status === 'error') continue;
+      candidates.push({
+        id: other, status: active ? fold.status : 'lost', resumable, labels: projectedLabels(fold.meta), title: fold.meta?.title,
+        createdAt: new Date(Number.isFinite(fold.created.ts) ? fold.created.ts : 0).toISOString(),
+      });
+    }
+    const { winner, conflict } = resolveLeadWinner(candidates);
+    return !conflict && winner?.id === id && !this._resolveRetiredLeadTarget(id).inSwap;
+  }
+
+  undeliveredOwnerInputs(team, lane) {
+    const rows = [];
+    const teams = loadTeamsRegistry(undefined, { rewriteBom: false });
+    const teamKey = scopeKey(team);
+    const wantLane = ownerLaneInTeam(teamKey, scopeKey(lane), teams);
+    // Boot folds all logs. A delivery write also folds the source before appending its outcome.
+    const ids = this._foldsWarm ? this.folds.keys() : this.store.ids();
+    for (const id of ids) {
+      if (this._foldsWarm && !this.folds.get(id)?.ownerInputs.size) continue;
+      let fold;
+      try { fold = this._foldScan(id); } catch { continue; }
+      for (const [seq, input] of fold?.ownerInputs ?? []) {
+        if (!input.undelivered || (team !== undefined && teamKey !== input.team)) continue;
+        const inputLane = ownerLaneInTeam(input.team, input.lane, teams);
+        if (lane === undefined || wantLane === inputLane) {
+          rows.push({ agentId: id, seq, text: input.text, team: input.team, lane: inputLane, ts: input.ts });
+        }
+      }
+    }
+    return rows.sort((a, b) => a.ts - b.ts);
+  }
+
+  dismissOwnerInput(id, input) {
+    if (this._fold(id)?.ownerInputs.get(input)?.undelivered !== true) return false;
+    this.store.append(id, 'owner-input-delivery', { input, outcome: 'dismissed' });
+    return true;
   }
 
   // An owner/digest job that begins a fresh turn over the family cap is tracked against its over-cap budget
@@ -3623,7 +4027,13 @@ export class Runner {
       const fix = leadLaunchGuard({ meta, model: clean.model });
       if (fix) { clean.model = fix.model; clean.thinkingOptionId = fix.effort; }
     }
-    const apply = () => this.store.append(id, 'meta', { patch: clean });
+    const apply = () => {
+      const event = this.store.append(id, 'meta', { patch: clean });
+      if (clean.role !== undefined || clean.labels?.role !== undefined) {
+        if (isRetiredMeta(this._fold(id)?.meta)) this._failOwnerInputs(id);
+      }
+      return event;
+    };
     return clean.model ? this._withBudget(id, clean.model, apply) : apply();
   }
 
@@ -3654,7 +4064,23 @@ export class Runner {
     for (const [k, allowed] of Object.entries(ifLabels)) {
       if (!allowed.map(String).includes(String(cur[k] ?? '').trim())) return { applied: false };
     }
-    this.store.append(id, 'meta', { patch: { labels: Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, String(v)])) } });
+    // H1: for managed compaction attempt stamps (non-empty vs.compact-attempt-id), atomically persist exact raw prior values
+    // ONLY for compact-owned keys on the durable meta event itself; preserve exact legacy CAS return shape { applied: true }.
+    const prevLabels = fold?.meta?.labels && typeof fold.meta.labels === 'object' ? fold.meta.labels : {};
+    const stampAttemptId = typeof labels['vs.compact-attempt-id'] === 'string' && labels['vs.compact-attempt-id'].trim()
+      ? labels['vs.compact-attempt-id'].trim()
+      : null;
+    const compactReplaced = stampAttemptId
+      ? Object.fromEntries(
+          Object.keys(labels)
+            .filter((k) => COMPACT_OWNED_LABEL_KEYS.has(k))
+            .map((k) => [k, prevLabels[k] === undefined || prevLabels[k] === null ? '' : String(prevLabels[k])])
+        )
+      : null;
+    this.store.append(id, 'meta', {
+      patch: { labels: Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, String(v)])) },
+      ...(compactReplaced ? { compactReplaced } : {}),
+    });
     return { applied: true };
   }
 
@@ -3684,9 +4110,10 @@ export class Runner {
     const isLead = String(f.meta?.role ?? f.meta?.labels?.role ?? f.created?.meta?.role ?? '').trim().toLowerCase() === 'lead';
     // idea-3109 r16 H2: a Lead goes to gemini-4-hydrogen-* only on an owner config change (ownerPin: admin caller, not the
     // server's profile-enforce), which records the pin; an agent (the Lead itself, its Buddy) is refused.
+    let leadPin;
     if (model !== undefined && isLeadHydrogen(model) && isLead) {
       if (!ownerPin) throw Object.assign(new Error(`a Lead runs ${model} only on an owner pin (the default Lead chain is Opus -> Sol -> Neon)`), { status: 403 });
-      this.store.append(id, 'meta', { patch: { labels: { [LEAD_PIN_LABEL]: String(model).split('/').pop() } }, source });
+      leadPin = String(model).split('/').pop();
     }
     const provider = f.created.provider;
     const e = this.live.get(id);
@@ -3743,6 +4170,7 @@ export class Runner {
         this.store.append(id, 'meta', { patch: { labels: { [LEAD_MODEL_PICK_LABEL]: pick } }, source });
       }
     }
+    if (leadPin !== undefined) patch.labels = { ...patch.labels, [LEAD_PIN_LABEL]: leadPin };
     this.store.append(id, 'meta', { patch, source });
     if (handle) {
       if (patch.thinkingOptionId !== undefined) e.effortPatchRevision = (e.effortPatchRevision ?? 0) + 1;
@@ -3774,13 +4202,30 @@ export class Runner {
         return { applied: false };
       }
     }
-    for (const j of this.queue) if (j.id === id) this._consumed(j, 'dropped'); // idea-869: never replayed after an unarchive + restart
+    const droppedManagedSeqs = new Set();
+    for (const j of this.queue) {
+      if (j.id !== id) continue;
+      if (j.compactGuard && Number.isSafeInteger(j.compactInputSeq)) {
+        // H2: single atomic durable event consumes the managed input and settles pre-delivery cancellation on archive.
+        try { this._dropManagedCompactPreDelivery(id, { seq: j.compactInputSeq, sessionId: j.compactGuard.expectedSessionId, reason: 'archived' }); } catch { /* log gone */ }
+        droppedManagedSeqs.add(j.compactInputSeq);
+      } else {
+        this._consumed(j, 'dropped'); // idea-869: never replayed after an unarchive + restart
+      }
+    }
     this.queue = this.queue.filter((j) => j.id !== id); // an archived agent's waiting prompts are dropped
     // idea-869: so are the inputs no job of this runner carries (owed `own` inputs a restart left behind a cut turn, a queued
-    // log's unstarted ones): one marker with no upTo empties the fold's pending, so an unarchive + send/resume never replays them.
+    // log's unstarted ones): drop any remaining managed compact entries via single durable event first, then clear ordinary pending.
     let left = [];
     try { left = this._fold(id)?.pending ?? []; } catch { /* unreadable log */ }
-    if (left.length) { try { this.store.append(id, 'inputs-consumed', { how: 'dropped' }); } catch { /* log gone */ } }
+    for (const p of left) {
+      if (p.compactManaged === true && Number.isSafeInteger(p.seq) && !droppedManagedSeqs.has(p.seq)) {
+        try { this._dropManagedCompactPreDelivery(id, { seq: p.seq, sessionId: p.compactSessionId, reason: 'archived' }); } catch { /* log gone */ }
+        droppedManagedSeqs.add(p.seq);
+      }
+    }
+    const leftOrdinary = left.filter((p) => !droppedManagedSeqs.has(p.seq));
+    if (leftOrdinary.length) { try { this.store.append(id, 'inputs-consumed', { how: 'dropped' }); } catch { /* log gone */ } }
     this._announceQueue();
     const e = this.live.get(id);
     if (e?.handle) {
@@ -3800,6 +4245,7 @@ export class Runner {
     if (autoArchived === true) {
       this.store.append(id, 'meta', { patch: { labels: { 'vs.auto-archived': '1' } } });
     }
+    this._failOwnerInputs(id);
     this.store.append(id, 'archive', origin);
     for (const a of new Set(Object.values(this.adapters))) a.cleanup?.(id); // drop per-agent prompt file; a resume rewrites it
     let seat = false;
@@ -4449,16 +4895,17 @@ function projectedLabels(meta) {
   return out;
 }
 
-// Same rule as server/identity.mjs isRetiredRole (former-*, old-lead, retired, old), applied to a log's folded meta (role + labels.role).
-function roleOf(meta) { return String(meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase(); }
+function roleOf(meta) { return scopeKey(meta?.role ?? meta?.labels?.role); }
 function roleFamily(meta) { return roleOf(meta).replace(/^former-/, ''); }
-function isRetiredMeta(meta) {
-  return [meta?.role, meta?.labels?.role].some((r) => { const v = String(r ?? '').trim().toLowerCase(); return v.startsWith('former-') || v === 'old-lead' || v === 'retired' || v === 'old'; });
+function hasRole(meta, roles) {
+  return [meta?.role, meta?.labels?.role].some(role => roles.includes(scopeKey(role)));
 }
-// A lead retired by a handoff (retirePredecessors / confirmTakeover relabel role to former-lead). old-lead / retired / old
-// are the older spellings server/identity.mjs normalizeRoleLabel also reads as former-lead; former-brainstorm etc. are not.
+function isRetiredMeta(meta) {
+  return hasRole(meta, RETIRED_COORDINATOR_ROLES) || [meta?.role, meta?.labels?.role].some(isRetiredRole);
+}
+// Agent redirects target retired leads, not Overlords or other former roles.
 function isRetiredLeadMeta(meta) {
-  return [meta?.role, meta?.labels?.role].some((r) => ['former-lead', 'old-lead', 'retired', 'old'].includes(String(r ?? '').trim().toLowerCase()));
+  return hasRole(meta, RETIRED_LEAD_ROLES);
 }
 
 const effModel = (created, meta) => meta?.model ?? created.model ?? undefined;
