@@ -7,11 +7,14 @@ signal requested(action: String, encounter: Dictionary)
 const ACTIONS := ["jump", "keep", "prefer", "protect", "flag"]
 const LIBRARIES := ["lighttable", "soundboard", "storybook", "dial-room"]
 
+var _scroll := ScrollContainer.new()
+var _body := VBoxContainer.new()
 var _list := ItemList.new()
 var _build := Label.new()
 var _library := ScrollContainer.new()
 var _links := VBoxContainer.new()
 var report_settings := VBoxContainer.new()
+var intent_slot := VBoxContainer.new()
 var _receipt := Label.new()
 var _rows: Array[Dictionary] = []
 var _marks := {}
@@ -21,14 +24,23 @@ var _version := ""
 
 func _init() -> void:
 	name = "Review"
+	# Scroll the review body when content overflows (e.g. 2x scale in a narrow viewport) while keeping Note/Apply pinned below.
+	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	add_child(_scroll)
+	_body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_scroll.add_child(_body)
 	_build.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	add_child(_build)
+	_body.add_child(_build)
+	_list.custom_minimum_size = Vector2(0, 96)
 	_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_list.add_theme_constant_override("v_separation", 8)
 	_list.item_selected.connect(_select)
-	add_child(_list)
+	_body.add_child(_list)
 	var actions := HFlowContainer.new()
-	add_child(actions)
+	_body.add_child(actions)
 	for i in ACTIONS.size():
 		var button := Button.new()
 		button.text = "%s %s" % ["Enter" if i == 0 else str(i), ACTIONS[i].capitalize()]
@@ -37,18 +49,21 @@ func _init() -> void:
 	var report_label := Label.new()
 	report_label.text = "Report and flag settings"
 	report_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	add_child(report_settings)
+	_body.add_child(report_settings)
 	report_settings.add_child(report_label)
 	_receipt.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_receipt.modulate = Color("8fd3c7")
-	add_child(_receipt)
+	_body.add_child(_receipt)
 	# Keep the list and its actions visible even when an encounter covers many library entries.
+	_library.custom_minimum_size = Vector2(0, 96)
 	_library.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_library.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_library.size_flags_stretch_ratio = 0.6
-	add_child(_library)
+	_body.add_child(_library)
 	_links.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_library.add_child(_links)
+	intent_slot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	add_child(intent_slot)
 
 
 func focus_list() -> void:

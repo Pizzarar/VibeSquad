@@ -203,6 +203,7 @@ func _initialize() -> void:
 	await _test_hotkeys()
 	await _test_sample_coins_label()
 	await _test_review()
+	await _test_review_library_2x()
 	await _test_click_point_and_old_adapter()
 	await _test_review_views()
 	await _test_review_jump_timeout()
@@ -2039,6 +2040,33 @@ func _test_review() -> void:
 	on._input(_key_event(KEY_TAB))
 	check(dock.tabs.current_tab == 1 and review._list.item_count == 3 and review._index == 1, "review: Tab opens saved encounter")
 	check(dock._intent_toggle.is_visible_in_tree() and dock._bucket_toggle.is_visible_in_tree(), "review: report settings are available beside the Flag action")
+	var saved_vp: Vector2 = root.get_visible_rect().size
+	var saved_scale: float = dock.ui_scale
+	for sc in [1.0, 2.0]:
+		dock.apply_scale(sc)
+		for vp_size in [Vector2(320, 720), Vector2(460, 720), Vector2(640, 720), Vector2(1280, 720)]:
+			dock.layout(vp_size)
+			await process_frame
+			dock.layout(vp_size)
+			await process_frame
+			var vp_rect := Rect2(Vector2.ZERO, vp_size)
+			check(vp_rect.encloses(dock.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.note.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.apply.get_global_rect()), "review: dock and Note/Apply fit inside %dx%d at %.0fx scale" % [int(vp_size.x), int(vp_size.y), sc])
+			dock.set_intent("note")
+			await process_frame
+			check(vp_rect.encloses(dock.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.note.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.apply.get_global_rect()), "review: active Note and Apply fit inside %dx%d at %.0fx scale" % [int(vp_size.x), int(vp_size.y), sc])
+			if sc == 1.0 and vp_size.x == 320.0:
+				check(vp_rect.encloses(dock._bucket_toggle.buttons["change"].get_global_rect()), "review: bucket fits inside 320px viewport at 1x scale")
+			if sc == 2.0 and vp_size.x == 320.0:
+				var bucket_btn: Button = dock._bucket_toggle.buttons["change"]
+				review._scroll.ensure_control_visible(bucket_btn)
+				await process_frame
+				check(review._scroll.get_global_rect().encloses(bucket_btn.get_global_rect()) and vp_rect.encloses(bucket_btn.get_global_rect()), "review: bucket is reachable by scrolling at 320px 2x scale")
+				check(vp_rect.encloses(dock._intent_toggle.note.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.apply.get_global_rect()), "review: Note/Apply stay pinned while body is scrolled at 320px 2x scale")
+				review._scroll.scroll_vertical = 0
+			dock.set_intent("apply")
+	dock.apply_scale(saved_scale)
+	dock.layout(saved_vp)
+	await process_frame
 	check(review._links.get_child_count() == 1 and review._links.get_child(0).text == "dial-room:coin-reward-step", "review: only library text shown")
 	on._input(_key_event(KEY_UP))
 	check(review._index == 0, "review: Up")
@@ -2119,6 +2147,44 @@ func _test_review() -> void:
 	for team in ["sample", "other"]:
 		DirAccess.remove_absolute(dir.path_join("state_%s.json" % team))
 	DirAccess.remove_absolute(dir)
+
+
+func _test_review_library_2x() -> void:
+	var dock: Control = Dock.new()
+	root.add_child(dock)
+	await process_frame
+	var review: Control = dock.review
+	var covers: Array = []
+	for i in 12:
+		covers.append("dial-room:entry-%d" % i)
+	var rows: Array[Dictionary] = [{"id": "many", "label": "Many library entries", "reach": {"scene": "res://sample/main.tscn"}, "covers": covers}]
+	review.populate(rows, "pv_lib", "encounter:many")
+	dock.tabs.current_tab = 1
+	dock.apply_scale(2.0)
+	for vp_size in [Vector2(1280, 720), Vector2(320, 720)]:
+		dock.layout(vp_size)
+		await process_frame
+		dock.layout(vp_size)
+		await process_frame
+		var vp_rect := Rect2(Vector2.ZERO, vp_size)
+		var tag := "%dx%d 2x" % [int(vp_size.x), int(vp_size.y)]
+		check(review._library.size.y > 0.0, "review library: height > 0 at " + tag)
+		review._scroll.ensure_control_visible(review._library)
+		await process_frame
+		var lib_rect: Rect2 = review._library.get_global_rect()
+		var scroll_rect: Rect2 = review._scroll.get_global_rect()
+		check(scroll_rect.encloses(lib_rect) and vp_rect.encloses(lib_rect), "review library: container reachable by scrolling at " + tag)
+		for idx in [0, review._links.get_child_count() - 1]:
+			var entry: Control = review._links.get_child(idx)
+			review._library.ensure_control_visible(entry)
+			await process_frame
+			var er: Rect2 = entry.get_global_rect()
+			check(lib_rect.encloses(er) and scroll_rect.encloses(er) and vp_rect.encloses(er), "review library: entry %d reachable at %s" % [idx, tag])
+		check(vp_rect.encloses(dock._intent_toggle.note.get_global_rect()) and vp_rect.encloses(dock._intent_toggle.apply.get_global_rect()), "review library: Note/Apply stay reachable at " + tag)
+		review._library.scroll_vertical = 0
+		review._scroll.scroll_vertical = 0
+	dock.queue_free()
+	await process_frame
 
 
 func _test_click_point_and_old_adapter() -> void:
