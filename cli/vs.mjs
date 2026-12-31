@@ -34,7 +34,7 @@ import {
 } from "../server/inbox.mjs";
 import { moveInboxCard } from "../server/inbox-move.mjs";
 import { validatePlanPath } from "../server/plan-log.mjs";
-import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYouFields } from "../server/needs-you-fields.mjs";
+import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYouFields, validateNeedsYouSlot } from "../server/needs-you-fields.mjs";
 
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
@@ -413,6 +413,8 @@ export function parseArgs(argv) {
     "args",
     "closes",
     "dupOf",
+    "slot",
+    "replaces",
     "stepTimeout",
     "hit",
     "reproJson",
@@ -501,6 +503,7 @@ export function parseArgs(argv) {
     const proposal = flags._[0] === "proposal";
     const pref = flags._[0] === "pref";
     const review = ["evidence", "version", "judgment", "review-waiver"].includes(flags._[0]);
+    const needsYouReplacement = flags._[0] === "log" && (key === "slot" || key === "replaces");
     if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
     const commandValue = (proposal && (PROPOSAL_FIELDS.has(key) || key === "sha"))
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
@@ -528,7 +531,7 @@ export function parseArgs(argv) {
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment" || (flags._[0] === "task" && key === "reason")) && value.startsWith("--"))) {
+      if (value === undefined || ((proposal || pref || review || needsYouReplacement || flags._[0] === "scheduler" || flags._[0] === "worktree" || flags._[0] === "commitment" || (flags._[0] === "task" && key === "reason")) && value.startsWith("--"))) {
         throw new Error(flags._[0] === "task" && key === "reason" ? '--reason needs a value (use --reason "" to clear)' : `--${rawKey} needs a value`);
       }
     }
@@ -747,6 +750,7 @@ Usage:
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
   vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id)
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
+    [--slot <key>] [--replaces <id>]   supersede open asks in the same Squad by slot key (1–64 characters from a-z, 0-9, ".", "_" and "-") or Decision Desk id, subject to --closes authorization
   vs log decision ["<why>"] --closes <decision-id|last> [--dup-of <decision-id>]   withdraw/close a Decision Desk card that is duplicate or obsolete (never counts as an owner answer/approval; last = your own newest open needs-you); the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner
   vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a 15-min caller-bound Review-pin authorization record (owner or Squad Overlord; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp
   vs log decision ["<note>"] --override-lanes <prefix*> --override-until <ISO|+Nh|+Nm> [--override-model <id>]   issue a standing lane-scoped Review-pin window (owner or Squad Overlord, max 12h; overrideAuthRef authorizes a provider/model pin only, never waives writer-family or Tier A checks): logs "review-override-auth lanes=<prefix*> until=<ISO UTC> [model=<id>][; <note>]" and prints the --override-auth-ref timestamp
@@ -993,6 +997,14 @@ async function commandLog(flags) {
   }
   const isMetricSubtype = rawType === "tokens-per-plan" || rawType === "restart-feedback" || rawType === "audit-delta";
   const type = isMetricSubtype ? "metric" : rawType;
+  if ((flags.slot !== undefined || flags.replaces !== undefined) && type !== "needs-you") {
+    throw new Error("--slot and --replaces apply to needs-you entries only");
+  }
+  const slot = validateNeedsYouSlot(flags.slot);
+  const replaces = flags.replaces?.trim();
+  if (flags.replaces !== undefined && !DECISION_ID_SHAPE.test(replaces)) {
+    throw new Error("--replaces needs a Decision Desk id (ny-… / nl-…)");
+  }
   const text = isMetricSubtype && !textRaw.startsWith(`${rawType}:`) ? `${rawType}: ${textRaw}` : textRaw;
 
   const trimmed = textRaw.trim();
@@ -1048,8 +1060,12 @@ async function commandLog(flags) {
     ...(needsYou ?? {}),
     ...(closes ? { closes } : {}),
     ...(dupOf ? { duplicateOf: dupOf } : {}),
+    slot,
+    replaces,
   });
-  process.stdout.write(JSON.stringify(entry) + "\n");
+  const { warnings: serverWarnings, ...logged } = entry ?? {};
+  for (const warning of serverWarnings ?? []) process.stderr.write(`warning: ${warning}\n`);
+  process.stdout.write(JSON.stringify(entry ? logged : entry) + "\n");
   // idea-2958: print the ref only when the server stamped the row with verified owner/Overlord authority; the Review-pin gate
   // refuses any other issuer, so a ref for an ordinary lead's record would only fail later.
   if ((overrideCallerAuth || overrideWindowAuth) && entry?.ts && !isOverrideAuthorityStamped(entry)) {

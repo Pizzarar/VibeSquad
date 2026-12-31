@@ -113,6 +113,9 @@ export type DecisionItem = {
   sourceRef?: string;
   asker?: { id: string; title: string; live: boolean };
   ask: string;
+  slot?: string;
+  /** The count includes the current card and its successfully superseded lineage. */
+  slotUpdate?: { previousText: string; count: number };
   decides?: string;
   lean?: string;
   alts?: string[];
@@ -2036,6 +2039,7 @@ export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAv
             <span className="boring-decision-age">{item.squadName ?? item.squad}{item.lane ? ` · ${item.lane.replace(/^@/, "")}` : ""}</span>
           </div>
           <div className="boring-decision-ask">{item.ask}</div>
+          <DecisionSlotUpdate item={item} />
           {rowType === "action" ? <OwnerActionCard views={views} slideConfirm={slideConfirm}
             item={item}
             onSweep={(r) => {
@@ -3095,6 +3099,24 @@ const proposalAskId = (r: WaitingRow) => `proposal:${r.teamId.toLowerCase()}:${r
 export function AskText({ text }: { text: string | null | undefined }) {
   const parts = (text ?? "").split(/`([^`\n]+)`/);
   return <>{parts.map((part, i) => i % 2 ? <code key={i} className="ask-code">{part}</code> : part)}</>;
+}
+
+/** The feed has already resolved the authorized replacement lineage for this card. */
+function DecisionSlotUpdate({ item }: { item: Pick<DecisionItem, "slotUpdate" | "ts"> }) {
+  const update = item.slotUpdate;
+  if (!update || typeof update.previousText !== "string" || !Number.isSafeInteger(update.count) || update.count < 2) return null;
+  const previousText = update.previousText.trim();
+  if (!previousText) return null;
+  const clock = item.ts > 0 ? etClock(item.ts) : "";
+  return (
+    <div className="boring-decision-slot-update" data-testid="decision-slot-update">
+      <span className="boring-decision-slot-previous" title={previousText}>Was: {previousText}</span>
+      <span className="boring-decision-slot-detail">
+        {` · updated ${update.count - 1}×`}
+        {clock && <> · <time dateTime={new Date(item.ts).toISOString()} title={etDateTime(item.ts)}>{clock}</time></>}
+      </span>
+    </div>
+  );
 }
 
 /** An agent that crashed longer ago than this is history: nobody is waiting on it. An unknown time counts as recent. */
@@ -4841,6 +4863,7 @@ export function BoringDecisionDesk({
                 )}
                 {item.ask}
               </div>
+              <DecisionSlotUpdate item={item} />
               <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
               {rowType === "action" ? (
                 canAnswer ? <OwnerActionCard views={views} item={item} slideConfirm={slideConfirm} onSweep={(result) => {
@@ -5274,6 +5297,7 @@ export function BoringDecisionDesk({
               {cardTypeLabel(item.cardType) && <span className="boring-decision-type-badge" data-testid="decision-type-badge">{cardTypeLabel(item.cardType)} </span>}
               <AskText text={item.ask} />
             </h2>
+            <DecisionSlotUpdate item={item} />
             <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
             {item.decides && (
               <p className="bdd-mock-decides">
@@ -6876,6 +6900,7 @@ export function BoringDecisionDesk({
                       )}
                       {item.ask}
                     </div>
+                    <DecisionSlotUpdate item={item} />
                     <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
                     {item.decides && (
                       <div className="boring-decision-decides">

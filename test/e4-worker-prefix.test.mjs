@@ -17,7 +17,7 @@ const render = (profile, crunch, studio, arm) => {
   return composeSpawnPromptParts(prefix, notes, "Unit brief", "Git snapshot").join("\n\n");
 };
 
-test("full prompt matrix matches the default prompts with idea-4382 guidance and idea-4403 lead wait guidance", (t) => {
+test("full prompt matrix matches the default prompts with idea-4382, idea-4403 and idea-4471 lead guidance", (t) => {
   const hash = createHash("sha256");
   let count = 0;
   for (const profile of DEFAULT_PACK_PROFILES) {
@@ -33,7 +33,7 @@ test("full prompt matrix matches the default prompts with idea-4382 guidance and
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "4bc47951a2cf94c2054889cf617ade5aae42363bbad577c3fe9a8ae3b9861c29"); // Previous hash: 2f46d019
+  assert.equal(hash.digest("hex"), "2c0cacbc1038765c037f58ca82aafc8033cf2cbe31cead0b13a579bdebb00566"); // Previous hash: 4bc47951
 });
 
 const eligible = {

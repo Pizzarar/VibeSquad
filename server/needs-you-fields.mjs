@@ -24,6 +24,14 @@ function checkStringField(name, raw) {
   return v;
 }
 
+export function validateNeedsYouSlot(raw) {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !/^[a-z0-9._-]{1,64}$/.test(raw)) {
+    throw new Error("--slot needs 1–64 characters from a-z, 0-9, '.', '_' or '-'");
+  }
+  return raw;
+}
+
 /**
  * Validate and normalize optional structured fields on a `needs-you` log entry.
  * Returns `null` when no structured fields were provided (free-text entries stay unchanged)

@@ -31,7 +31,8 @@ import { handleProvidersApi, reconcilePoolSpend } from "./providers-catalog.mjs"
 import { assertLegacyProfilesWritable, handleRolesApi, saveProviderBudget, saveProviderChain } from "./roles-api.mjs";
 import { peekStale, readBuildStamp, refreshStale } from "./stale-runtime.mjs";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { validateNeedsYouSlot } from "./needs-you-fields.mjs";
 import { findBuiltApk } from "./android-apk-paths.mjs";
 import { fetchGithubAndroidRelease } from "./android-release.mjs";
 import { realpathSync } from "node:fs";
@@ -117,11 +118,12 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
+import { addSlotPredecessor, claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, LOG_CLOSE_NOT_OPEN, logItemId, recordDecisionSupersession, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
 import { handlePushAct, handlePushPending } from "./push-actions.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
 import { handleConference } from "./conference-room.mjs";
+import { collectSupersededDecisions, resolveSupersededTarget } from "./decisions.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
 import { readRawBody, refuseBody } from "./request-body.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
@@ -1862,6 +1864,80 @@ async function handleBrainstormSummary(req, res, rootDir) {
   }
 }
 
+function logCloseFields(close, dupOf) {
+  return close?.closed ? { closes: [close.id], ...(dupOf ? { duplicateOf: dupOf } : {}) } : {};
+}
+
+const supersessionQueues = new Map();
+
+async function queueLogSupersession(input) {
+  const key = `${input.homeDir ?? ""}\0${String(input.teamId).toLowerCase()}`;
+  // Appends enter this queue in log order, so overlapping asks cannot compete to withdraw the same priors.
+  const prev = supersessionQueues.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(() => supersedeLogAsks(input));
+  supersessionQueues.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (supersessionQueues.get(key) === next) supersessionQueues.delete(key);
+  }
+}
+
+async function supersedeLogAsks({ entry, decisionId, replaces, caller, owner, teamId, homeDir, backend, teams, appendLog = appendVsLogEntry }) {
+  const slotPriors = new Map();
+  const warnings = [];
+  let slotUpdate;
+  if (entry.slot) {
+    try {
+      const selectedTeams = teams.filter((team) => sameId(team.id, teamId));
+      const items = await collectOpenDecisions({ teams, selectedTeams, agents: await backend.listAgents(), homeDir, maxItems: Infinity });
+      const current = items.findIndex((item) => item.id === decisionId);
+      if (current < 0) throw new Error("new ask is no longer open");
+      // Open items follow log order for equal timestamps. Stop at the new ask so a concurrent ask is never a prior.
+      for (const item of items.slice(0, current)) {
+        if (item.slot === entry.slot) slotPriors.set(item.id, item);
+      }
+    } catch {
+      warnings.push(`slot "${entry.slot}": could not find prior open asks`);
+    }
+  }
+  const priorIds = new Set(slotPriors.keys());
+  if (replaces) priorIds.add(replaces);
+  for (const id of priorIds) {
+    const release = claimDecision(id);
+    if (!release) {
+      warnings.push(`${id} stayed open: the card is being handled on the Decision Desk`);
+      continue;
+    }
+    try {
+      const close = await resolveLogClose({ caller, owner, type: "decision", closes: id, dupOf: decisionId, teamId, homeDir, backend, teams });
+      if (close.closed) {
+        await recordDecisionSupersession({
+          teamId,
+          homeDir,
+          closedId: close.id,
+          supersededBy: decisionId,
+          agent: entry.agent,
+          as: close.as,
+        });
+        appendLog({
+          teamId, laneId: entry.lane, agent: entry.agent, type: "decision", text: `duplicate of ${decisionId}`,
+          supersededBy: decisionId,
+          ...logCloseFields(close, decisionId),
+        }, { homeDir });
+        if (slotPriors.has(id)) slotUpdate = addSlotPredecessor(slotUpdate, slotPriors.get(id));
+      } else if (close.reason !== LOG_CLOSE_NOT_OPEN) {
+        warnings.push(`${id} stayed open: ${close.reason}`);
+      }
+    } catch {
+      warnings.push(`${id} stayed open: the server could not complete the duplicate withdrawal`);
+    } finally {
+      release();
+    }
+  }
+  return { warnings, slotUpdate };
+}
+
 async function handleVsLog(req, res, opts = {}, rootDir) {
   try {
     if (req.method === "GET") {
@@ -1887,13 +1963,20 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       const body = await readCleanBody(req);
       // X1c: a verified agent is attributed by the server (never the body), with the worker/digest/lead rules.
       const caller = agentCaller(req);
-      const teamId = (caller ? bindAgentTeam(caller, body.teamId || body.team, "vs-log") : body.teamId || body.team) || "vibesquad"; // idea-176
-      let laneId = body.laneId || body.lane || teamId;
+      const requestedTeam = (caller ? bindAgentTeam(caller, body.teamId || body.team, "vs-log") : body.teamId || body.team) || "vibesquad"; // idea-176
+      const laneId = body.laneId || body.lane || requestedTeam;
       if (body.reviewOverrideAsk === true) {
         return sendJson(res, 400, { ok: false, error: "Reviews never need the owner; fix and spawn the next Review instead of setting reviewOverrideAsk." });
       }
-      if (!TEAM_ID.test(String(teamId)) || !TEAM_ID.test(String(laneId))) return sendJson(res, 400, { ok: false, error: "bad team/lane" });
+      if (!TEAM_ID.test(String(requestedTeam)) || !TEAM_ID.test(String(laneId))) return sendJson(res, 400, { ok: false, error: "bad team/lane" });
       const type = body.type || "metric";
+      const slot = validateNeedsYouSlot(body.slot);
+      const replaces = typeof body.replaces === "string" ? body.replaces.trim() : "";
+      if (body.replaces !== undefined && !DECISION_ID_RE.test(replaces)) throw new Error("replaces must be a Decision Desk id");
+      const supersedes = Boolean(slot || replaces);
+      if (supersedes && type !== "needs-you") throw new Error("slot and replaces apply to needs-you entries only");
+      const teams = supersedes ? loadTeamsRegistry(rootDir) : undefined;
+      const teamId = teams?.find((team) => sameId(team.id, requestedTeam))?.id ?? requestedTeam;
       const hasCloses = body.closes != null && body.closes !== "";
       const rawDupOf = body.duplicateOf ?? body.dupOf;
       const dupOf = rawDupOf != null && rawDupOf !== "" ? validateDuplicateOf(rawDupOf, body.closes) : "";
@@ -1905,12 +1988,13 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       if (!text) return sendJson(res, 400, { ok: false, error: "empty text" });
       const isVerifiedOwner = caller === null && callerOf(req)?.kind === "owner";
       const ownerCloseAgent = () => {
-        const name = String(loadUserSettings().userName ?? "").trim();
+        const name = String(loadUserSettings(opts.homeDir).userName ?? "").trim();
         return name && !isRunnerId(name) ? name : "you";
       };
       const who = caller
         ? agentLogFields(caller, { type, refs: body.refs, closes: body.closes })
-        : { agent: (hasCloses && isVerifiedOwner) ? ownerCloseAgent() : (body.agent || body.agentId || loadUserSettings().userName), type, refs: body.refs };
+        : { agent: ((hasCloses || supersedes) && isVerifiedOwner) ? ownerCloseAgent() : (body.agent || body.agentId || loadUserSettings().userName), type, refs: body.refs };
+      if (supersedes && !caller && !isVerifiedOwner) throw forbidden("superseding asks requires a verified agent or owner");
       const reviewOverrideAuthority = await resolveReviewOverrideAuthority(caller, req, { type: who.type, teamId, backend: opts.backend, rootDir });
       // G2 / idea-1674: `closes` (decision only; verified agent or verified owner) is checked against the open items before anything is written.
       const close = hasCloses
@@ -1922,9 +2006,10 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
       // in-flight Desk answer. Taken after the last await before the append, so append runs with no interleaving.
       const releaseClose = close?.closed ? claimDecision(close.id) : () => {};
       if (!releaseClose) return sendJson(res, 409, { ok: false, error: `the owner is answering ${close.id} on the Decision Desk right now; nothing was logged, retry in a moment` });
+      const appendLog = opts.appendLog ?? appendVsLogEntry;
       let resEntry;
       try {
-        resEntry = appendVsLogEntry({
+        resEntry = appendLog({
           teamId,
           laneId,
           agent: who.agent,
@@ -1940,16 +2025,22 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
           alt: body.alt,
           kind: body.kind,
           action: body.action,
-          closes: close?.closed ? [close.id] : undefined,
-          duplicateOf: close?.closed && dupOf ? dupOf : undefined,
+          slot,
+          // Two identical asks logged in the same millisecond still need different Desk IDs.
+          askNonce: supersedes ? randomUUID() : undefined,
+          ...logCloseFields(close, dupOf),
           reviewOverrideAuthority,
-        });
+        }, { homeDir: opts.homeDir });
       } finally {
         releaseClose();
       }
       // G2: a needs-you answer names its Decision Desk id (so the asker can close it); a close says what it did.
       const decisionId = resEntry.entry?.type === "needs-you" ? logItemId(teamId, resEntry.entry) : undefined;
-      return sendJson(res, 200, { ok: true, entry: resEntry.entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}) }); // idea-242 L1: no host log path in the answer
+      const { warnings, slotUpdate } = supersedes && decisionId
+        ? await queueLogSupersession({ entry: resEntry.entry, decisionId, replaces, caller, owner: isVerifiedOwner, teamId, homeDir: opts.homeDir, backend: opts.backend ?? sharedRunnerBackend(), teams, appendLog })
+        : {};
+      const entry = slotUpdate ? { ...resEntry.entry, slotUpdate } : resEntry.entry;
+      return sendJson(res, 200, { ok: true, entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
     }
     res.statusCode = 405;
     res.end();
@@ -2014,7 +2105,27 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
     const agents = await backend.listAgents();
     const items = await collectOpenDecisions({ teams, agents, homeDir: opts.homeDir, maxItems: Infinity });
     const card = items.find((item) => item.id === cardId && item.source === "log" && item.action);
-    if (!card) return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
+    if (!card) {
+      const supersededMap = await collectSupersededDecisions({ teams, agents, homeDir: opts.homeDir });
+      const supTarget = resolveSupersededTarget(cardId, supersededMap);
+      if (supTarget) {
+        const targetOpen = items.some((item) => item.id === supTarget && item.source === "log" && Boolean(item.action));
+        const targetExistsOpen = targetOpen || items.some((item) => item.id === supTarget);
+        return sendJson(res, 409, {
+          ok: false,
+          code: "DECISION_SUPERSEDED",
+          superseded: true,
+          supersededBy: supTarget,
+          ...(targetOpen ? { currentReplacement: supTarget } : {}),
+          error: targetOpen
+            ? `decision ${cardId} was superseded by ${supTarget}; answer ${supTarget} instead`
+            : targetExistsOpen
+              ? `decision ${cardId} was superseded by ${supTarget} (which is not an open owner action card)`
+              : `decision ${cardId} was superseded by ${supTarget} (which is already closed)`,
+        });
+      }
+      return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
+    }
     if (card.actionFailed) {
       return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_FAILED", error: "Action failed. Dismiss this card and ask the lead to post a new one." });
     }

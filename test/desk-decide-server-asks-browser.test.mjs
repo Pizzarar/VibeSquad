@@ -215,6 +215,96 @@ async function maybeShot(page, name) {
   await page.screenshot({ path: join(SHOT_DIR, name), fullPage: false });
 }
 
+test("idea-4469 D3: Decide renders the server's slot lineage and all remaining open cards", { skip, timeout: 120_000 }, async (t) => {
+  const state = makeState();
+  state.chatAsks = [];
+  const postedAt = Date.UTC(2026, 11, 30, 18);
+  const pushes = [8, 15, 22, 25].map((tips, index, lineage) => ({
+    ...state.decisions[0], id: `push-${tips}`, ask: `Push ${tips} tips?`, lean: "Push", alts: [],
+    sourceRef: undefined, slot: "push-ask", ts: postedAt + index * 60_000,
+    slotUpdate: index ? { previousText: `Push ${lineage[index - 1]} tips?`, count: index + 1 } : undefined,
+  }));
+  // Model the server's straight same-slot chain. The feed omits closed cards, and count includes the current card.
+  state.decisions = [pushes[0]];
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const url = `${baseUrl}/?calm=1&team=alpha&view=decisions`;
+    const routeHandlers = makeRoutes(state);
+    const { page } = await openPage({
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+      initScript: rosterInit("v2"), routeHandlers, url,
+    });
+    const desk = page.getByTestId("boring-decision-desk");
+    const askCards = desk.locator('article[data-ask-id]');
+    const cardFor = (item) => desk.locator(`[data-ask-id="${item.id}"]`);
+    const refresh = desk.getByTestId("boring-decision-refresh");
+    await cardFor(pushes[0]).waitFor({ timeout: 10_000 });
+    assert.equal(await cardFor(pushes[0]).getByTestId("decision-slot-update").count(), 0);
+    for (const [index, item] of pushes.slice(1).entries()) {
+      state.decisions = [item];
+      await refresh.click();
+      const card = cardFor(item);
+      await card.waitFor();
+      const update = card.getByTestId("decision-slot-update");
+      assert.match(await update.textContent({ timeout: 2500 }), new RegExp(`updated ${index + 1}×`));
+      assert.equal(await askCards.count(), 1);
+      assert.equal(parseFirstInt(await desk.getByTestId("one-decide-count").innerText()), 1);
+      assert.equal(parseFirstInt(await page.getByTestId("shell-v2-decide-open").innerText()), 1);
+    }
+    const live = pushes.at(-1);
+    const update = cardFor(live).getByTestId("decision-slot-update");
+    assert.match(await update.textContent(), /Was: Push 22 tips\? · updated 3× · 1:03 PM ET/);
+    assert.equal(await update.locator("time").getAttribute("datetime"), new Date(live.ts).toISOString());
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await maybeShot(page, "decision-slot-1440.png");
+
+    const phone = await openPage({
+      contextOptions: { viewport: { width: 412, height: 844 }, isMobile: true, hasTouch: true },
+      initScript: rosterInit("v2"), routeHandlers, url: `${baseUrl}/?calm=1&team=alpha&focus=needs-you`,
+    });
+    const phoneUpdate = phone.page.getByTestId("decision-slot-update");
+    await phoneUpdate.waitFor();
+    await maybeShot(phone.page, "decision-slot-412.png");
+    const cdp = await phone.page.context().newCDPSession(phone.page);
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 20, left: 12, right: 12, bottom: 24 } });
+    await phone.page.setViewportSize({ width: 320, height: 700 });
+    live.slotUpdate = { ...live.slotUpdate, previousText: "A".repeat(300) };
+    await phone.page.reload();
+    await phoneUpdate.waitFor();
+    assert.ok(await phoneUpdate.evaluate(el => {
+      const bounds = el.getBoundingClientRect();
+      const time = el.querySelector("time").getBoundingClientRect();
+      return document.documentElement.scrollWidth <= innerWidth && bounds.left >= 12 && bounds.right <= innerWidth - 12 && time.right <= bounds.right;
+    }), "the slot line and timestamp fit within phone insets with long previous text");
+
+    const stillOpen = { ...pushes[0], id: "same-slot-open", ask: "Push the audio tips separately?" };
+    const independent = { ...pushes[0], id: "independent-open", ask: "Run the smoke check?", slot: undefined };
+    // The rebuilt backend can close an explicit --replaces without returning history.
+    const explicitReplacement = {
+      ...independent, id: "explicit-replacement", ask: "Run browser checks on both themes?",
+      ts: postedAt + 4 * 60_000,
+    };
+    state.decisions = [live, stillOpen, independent, explicitReplacement];
+    await refresh.click();
+    await cardFor(stillOpen).waitFor();
+    await cardFor(independent).waitFor();
+    await cardFor(explicitReplacement).waitFor();
+    const explicitUpdate = cardFor(explicitReplacement).getByTestId("decision-slot-update");
+    assert.equal(await explicitUpdate.count(), 0);
+    assert.equal(await askCards.count(), 4);
+    assert.equal(parseFirstInt(await desk.getByTestId("one-decide-count").innerText()), 4);
+    assert.equal(parseFirstInt(await page.getByTestId("shell-v2-decide-open").innerText()), 4);
+    assert.equal(await desk.getByTestId("decision-slot-update").count(), 1);
+
+    // Synthetic compatibility case: if a DTO supplies history without a slot, the client can still show it.
+    state.decisions = [live, stillOpen, independent, {
+      ...explicitReplacement, slotUpdate: { previousText: "Run browser checks in dark mode?", count: 2 },
+    }];
+    await refresh.click();
+    assert.match(await explicitUpdate.textContent(), /Was: Run browser checks in dark mode\? · updated 1× · 1:04 PM ET/);
+    assert.equal(await desk.getByTestId("decision-slot-update").count(), 2);
+  });
+});
+
 test("idea-3549/3561: Shell v2 direct Decide open shows all server chat asks with 0 transcript fetches, dedupes mirror, agrees on all badges, and answers to asking chat", { skip, timeout: 120_000 }, async (t) => {
   const state = makeState();
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
