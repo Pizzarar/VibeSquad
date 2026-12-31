@@ -848,12 +848,17 @@ test("coordinators act on reversible work discussed in live chat and reserve car
     assert.match(prompt, /Act on the owner's reversible live-chat requests and ideas right away/);
     assert.match(prompt, /Skip Decide, needs-you and Apply/);
     assert.match(prompt, /Use `vs:decision` and `vs log needs-you` only for hard gates/);
-    assert.match(prompt, /Use `scope-change` for scope changes, including irreversible or outward actions/);
-    assert.match(prompt, /`--gate secrets\|master-push\|delete\|money\|tierA-security\|scope-change`/);
+    assert.match(prompt, /`public-outward` = releases\/repos\/posts\/3rd-party\/ext msgs \(no private push\)/);
+    assert.match(prompt, /`--gate secrets\|delete\|money\|tierA-security\|irreversible\|public-outward`/);
     assert.doesNotMatch(prompt, /forks you hit on your own/);
     assert.match(prompt, /Define each option in one `--alt` line/);
     assert.doesNotMatch(prompt, /Once the owner has picked an option or approved the direction/);
   }
+  const hubPrompt = rolePack("lead", "", false, true);
+  assert.match(hubPrompt, /Private-repo master pushes \(idea-4599 D3 \/ idea-4603\): after independent review \+ passing full suite, proceed without an owner Decide card\. The push post carries tip \+ reviewer ids \+ suite result \+ a one-line revert command\. Public pushes\/releases, money, secrets, irreversible deletes, and Tier A independence stay hard gates\./);
+  assert.doesNotMatch(rolePack("lead", ""), /Private-repo master pushes \(idea-4599 D3 \/ idea-4603\)/);
+  const wf = readFileSync(join(resolve(import.meta.dirname, ".."), "docs", "WORKFLOWS.md"), "utf8");
+  assert.match(wf, /\| Private-repo master push \| .*After independent review \+ passing full suite.*tip \+ reviewer ids \+ suite result \+ a one-line revert command.*Public pushes\/releases, money, secrets, irreversible deletes, and Tier A independence stay hard gates/);
 });
 
 test("B1 bug-routing rule (R11, <=240 chars): same text in the shared prefix of all three sources, so every role gets it", () => {
@@ -881,7 +886,7 @@ test("R12 owner-principles rule: same text in the shared prefix of all three sou
 });
 
 test("R13 act-on-lean rule: same text in the shared prefix of all three sources, <=240 chars, after R12", () => {
-  const RULE = "- R13 (Act on your lean): Act on your lean and report after. Ask only at hard gates (secrets, master push, deletes, money, Tier A security review independence, and scope changes including irreversible or outward actions).";
+  const RULE = "- R13 (Act on your lean): Act on your lean and report after. Ask only at hard gates (secrets, irreversible deletes, money, Tier A security review independence, and irreversible or public-outward actions).";
   assert.ok(RULE.length <= 240);
   assert.ok(SHARED_NOTE_PREFIX.includes(RULE), "server SHARED_NOTE_PREFIX missing R13");
   assert.ok(SHARED_NOTE_PREFIX.indexOf("R12 (Owner principles)") < SHARED_NOTE_PREFIX.indexOf(RULE));

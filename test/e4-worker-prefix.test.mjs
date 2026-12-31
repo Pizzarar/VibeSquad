@@ -33,7 +33,7 @@ test("full prompt matrix matches the pinned default prompts", (t) => {
     }
   }
   t.diagnostic(`${count} full prompt variants`);
-  assert.equal(hash.digest("hex"), "b3abb3cb2c05ffe6aa049178abe96d538b56d5316675c74c366c41f3fec90260"); // Previous hash: 18122005
+  assert.equal(hash.digest("hex"), "7b70d0e8b8c6a8e0fc4913e347d0463636d11c70236cfa5c523cacb540795b27"); // Previous hash: b3abb3cb
 });
 
 const eligible = {
