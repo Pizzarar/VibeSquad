@@ -301,12 +301,13 @@ async function openStorybookPage(t, opts, body) {
     plain = false,
     width = 1920,
     height = 1040,
+    coldLink = false,
   } = opts;
   const consoleErrors = [];
   const pageErrors = [];
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
-      url: baseUrl + "/",
+      url: baseUrl + (coldLink ? "/?sb=vibesquad&focus=1" : "/"),
       contextOptions: { viewport: { width, height }, colorScheme: theme, reducedMotion: "reduce" },
       initScript: `
         localStorage.setItem("vs.vibePicked", "1");
@@ -334,8 +335,10 @@ async function openStorybookPage(t, opts, body) {
     page.on("console", m => {
       if (m.type() === "error" && !/favicon|404/i.test(m.text())) consoleErrors.push(m.text());
     });
-    await page.locator('[data-rail-project="vibesquad"]').click();
-    await page.locator("#station-tab-storybook").click();
+    if (!coldLink) {
+      await page.locator('[data-rail-project="vibesquad"]').click();
+      await page.locator("#station-tab-storybook").click();
+    }
     await body({ page, consoleErrors, pageErrors });
   });
 }
@@ -726,6 +729,142 @@ test("B10 Storybook story map: picking a scene shows the route there and what th
     await page.getByTestId("sb-mock-follow-next").click();
     assert.match(await text("sb-mock-follow-nav"), /Clerk: scene 2 of 2/);
     assert.equal(await page.getByTestId("sb-mock-follow-next").isDisabled(), true);
+    assert.deepEqual(pageErrors, []);
+  });
+});
+
+for (const width of [1920, 320]) {
+  test(`B10 Storybook story map: secondary break groups start closed at ${width}px and toggle independently`, { skip }, async t => {
+    await openStorybookPage(t, { width, height: 1080, coldLink: width === 320 }, async ({ page }) => {
+      const code = page.getByTestId("sb-break-group-code");
+      const other = page.getByTestId("sb-break-group-other");
+      await other.waitFor();
+      assert.equal(await code.getAttribute("open"), "");
+      assert.equal(await other.getAttribute("open"), null);
+
+      await other.locator("summary").click();
+      assert.equal(await other.getAttribute("open"), "");
+      await code.locator("summary").click();
+      assert.equal(await code.getAttribute("open"), null);
+      assert.equal(await other.getAttribute("open"), "");
+      await other.locator("summary").click();
+      assert.equal(await other.getAttribute("open"), null);
+    });
+  });
+}
+
+test("B10 Storybook story map: manually closed break group stays closed when preceding group empties", { skip }, async t => {
+  const fixableEntity = {
+    id: "step_fix",
+    kind: "quest_step",
+    display: "Harbor delivery",
+    aliases: [],
+    source: { path: "data/questlines.json", line: 1 },
+    links: [{ rel: "trader", kind: "trader", id: "broker" }],
+    production: "draft",
+    data: { trader: "broker", index: 1, title: "Harbor delivery", story: "Bring a bolt.", task: { type: "deliver", item_id: "lost_crate", qty: 1 } },
+  };
+  const realItem = {
+    id: "iron_bolt",
+    kind: "item",
+    display: "Iron Bolt",
+    aliases: [],
+    source: { path: "data/items.json", line: 1 },
+    links: [],
+    production: "draft",
+    data: { id: "iron_bolt", name: "Iron Bolt" },
+  };
+  const fixableFinding = {
+    check: "#1",
+    severity: "error",
+    entityRef: { kind: "quest_step", id: "step_fix" },
+    msg: 'quest_step step_fix: wants_item -> item "lost_crate" does not exist',
+    source: { path: "data/questlines.json", line: 1 },
+  };
+  const withThreeGroups = {
+    ...SCENE_SNAPSHOT,
+    sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    entities: [...SCENE_SNAPSHOT.entities, fixableEntity, realItem],
+    findings: [...SCENE_SNAPSHOT.findings, fixableFinding],
+  };
+  const withoutFixable = {
+    ...SCENE_SNAPSHOT,
+    sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    entities: [...SCENE_SNAPSHOT.entities, realItem],
+    findings: SCENE_SNAPSHOT.findings,
+  };
+  const onlyOther = {
+    ...SCENE_SNAPSHOT,
+    sha: "cccccccccccccccccccccccccccccccccccccccc",
+    entities: SCENE_SNAPSHOT.entities
+      .filter((e) => e.id !== "hidden_dock" && e.id !== "walkout")
+      .map((e) => (e.kind === "scene"
+        ? { ...e, data: { ...e.data, choices: (e.data.choices || []).filter((c) => c.to !== "hidden_dock" && c.to !== "walkout") } }
+        : e)),
+    findings: SCENE_SNAPSHOT.findings,
+  };
+
+  // Manual close survives promotion to first group AND reduction to a single group (<= 5 breaks).
+  await openStorybookPage(t, { snapshot: withThreeGroups, width: 1280, height: 800 }, async ({ page, pageErrors }) => {
+    let nextSnap = withoutFixable;
+    await page.route("**/api/storybook/*/refresh*", async (r) => r.fulfill({ json: nextSnap }));
+
+    const fixable = page.getByTestId("sb-break-group-fixable");
+    const code = page.getByTestId("sb-break-group-code");
+    const other = page.getByTestId("sb-break-group-other");
+    await fixable.waitFor();
+    // Initial defaults: only the first group is open, even when total breaks <= 5 (4 breaks here).
+    assert.equal(await fixable.getAttribute("open"), "");
+    assert.equal(await code.getAttribute("open"), null);
+    assert.equal(await other.getAttribute("open"), null);
+
+    // Manually open then close both secondary groups so both carry explicit closed choices.
+    await code.locator("summary").click();
+    assert.equal(await code.getAttribute("open"), "");
+    await code.locator("summary").click();
+    assert.equal(await code.getAttribute("open"), null);
+    await other.locator("summary").click();
+    assert.equal(await other.getAttribute("open"), "");
+    await other.locator("summary").click();
+    assert.equal(await other.getAttribute("open"), null);
+
+    // Preceding group empties -> code becomes first group, but MUST stay closed.
+    await page.getByTestId("sb-refresh").click();
+    await fixable.waitFor({ state: "detached" });
+    assert.equal(await code.getAttribute("open"), null, "manually closed code group must stay closed after becoming first");
+    assert.equal(await other.getAttribute("open"), null, "manually closed other group must stay closed");
+
+    // Code group also empties -> only other (1 break, <= 5) remains, but MUST stay closed as <details>.
+    nextSnap = onlyOther;
+    await page.getByTestId("sb-refresh").click();
+    await code.waitFor({ state: "detached" });
+    assert.equal(await other.getAttribute("open"), null, "manually closed last group must not unwrap inline");
+
+    // Keyboard Enter/Space on summary still toggles the controlled details cleanly.
+    const otherSummary = other.locator("summary");
+    await otherSummary.focus();
+    await page.keyboard.press("Enter");
+    assert.equal(await other.getAttribute("open"), "");
+    await page.keyboard.press("Space");
+    assert.equal(await other.getAttribute("open"), null);
+    assert.deepEqual(pageErrors, []);
+  });
+
+  // Without a manual choice, a promoted group still opens automatically as the new first group.
+  await openStorybookPage(t, { snapshot: withThreeGroups, width: 1280, height: 800 }, async ({ page, pageErrors }) => {
+    await page.route("**/api/storybook/*/refresh*", async (r) => r.fulfill({ json: withoutFixable }));
+
+    const fixable = page.getByTestId("sb-break-group-fixable");
+    const code = page.getByTestId("sb-break-group-code");
+    const other = page.getByTestId("sb-break-group-other");
+    await fixable.waitFor();
+    assert.equal(await code.getAttribute("open"), null);
+    assert.equal(await other.getAttribute("open"), null);
+
+    await page.getByTestId("sb-refresh").click();
+    await fixable.waitFor({ state: "detached" });
+    assert.equal(await code.getAttribute("open"), "", "untouched group opens when promoted to first");
+    assert.equal(await other.getAttribute("open"), null, "secondary group stays closed");
     assert.deepEqual(pageErrors, []);
   });
 });

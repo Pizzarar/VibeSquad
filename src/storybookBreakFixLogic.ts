@@ -441,10 +441,10 @@ export function buildBreakFixPayload(
   };
 }
 
-export type BreakGroup = {
+export type BreakGroup<T extends BreakLike = BreakLike> = {
   key: "fixable" | "code" | "other";
   label: string;
-  items: BreakLike[];
+  items: T[];
 };
 
 const PROBLEM_CHECK_SET = new Set(["#1", "#2", "#4", "#5", "#7", "#12", "#13", "#19"]);
@@ -456,8 +456,8 @@ export function isRealProblemBreak(b: Pick<BreakLike, "check" | "severity" | "en
   return PROBLEM_CHECK_SET.has(b.check);
 }
 
-/** Group breaks for the Story Map rail without dropping any item. */
-export function groupStoryBreaks<T extends BreakLike>(breaks: readonly T[]): { key: "fixable" | "code" | "other"; label: string; items: T[] }[] {
+/** Group breaks in rail priority order and assign their initial presentation. */
+export function groupStoryBreaks<T extends BreakLike>(breaks: readonly T[]): (BreakGroup<T> & { presentation: "inline" | "open" | "closed" })[] {
   const fixable: T[] = [];
   const code: T[] = [];
   const other: T[] = [];
@@ -466,11 +466,15 @@ export function groupStoryBreaks<T extends BreakLike>(breaks: readonly T[]): { k
     else if (isRealProblemBreak(b)) code.push(b);
     else other.push(b);
   }
-  const out: { key: "fixable" | "code" | "other"; label: string; items: T[] }[] = [];
-  if (fixable.length > 0) out.push({ key: "fixable", label: "Fixable here", items: fixable });
-  if (code.length > 0) out.push({ key: "code", label: "Needs code", items: code });
-  if (other.length > 0) out.push({ key: "other", label: "Other checks", items: other });
-  return out;
+  const groups: BreakGroup<T>[] = [];
+  if (fixable.length > 0) groups.push({ key: "fixable", label: "Fixable here", items: fixable });
+  if (code.length > 0) groups.push({ key: "code", label: "Needs code", items: code });
+  if (other.length > 0) groups.push({ key: "other", label: "Other checks", items: other });
+  const inline = groups.length === 1 && breaks.length <= 5;
+  return groups.map((group, index) => ({
+    ...group,
+    presentation: inline ? "inline" : index === 0 ? "open" : "closed",
+  }));
 }
 
 /** Stable identifier for matching a break before and after a save + re-check. */
