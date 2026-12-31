@@ -110,26 +110,34 @@ function sameRun(a, b) {
   return !!a && !!b && a.pid === b.pid && a.startedAt === b.startedAt;
 }
 
+function lockIdentityKey(holder) {
+  if (!holder) return null;
+  let fileStamp;
+  if (holder.ino > 0) {
+    fileStamp = ["ino", holder.dev, holder.ino];
+  } else if (holder.birthtimeMs > 0) {
+    fileStamp = ["birth", holder.birthtimeMs];
+  } else {
+    fileStamp = ["mtime", holder.mtimeMs];
+  }
+  return JSON.stringify([
+    holder.source,
+    holder.lockFile,
+    holder.pid,
+    holder.startedAt,
+    holder.agentId,
+    holder.rawAgentId,
+    holder.full,
+    holder.mirrorOf,
+    fileStamp,
+    holder.size,
+  ]);
+}
+
 function sameLockIdentity(a, b) {
   if (!a && !b) return true;
   if (!a || !b) return false;
-  if (!sameRun(a, b)) return false;
-  if (a.source !== b.source || a.lockFile !== b.lockFile) return false;
-  if (a.agentId !== b.agentId || a.rawAgentId !== b.rawAgentId) return false;
-  if (a.full !== b.full || a.mirrorOf !== b.mirrorOf) return false;
-  if (a.ino > 0 || b.ino > 0) {
-    if (a.dev !== b.dev || a.ino !== b.ino) return false;
-  } else if (a.birthtimeMs > 0 || b.birthtimeMs > 0) {
-    if (a.birthtimeMs !== b.birthtimeMs) return false;
-  } else if (a.mtimeMs !== b.mtimeMs) {
-    return false;
-  }
-  if (a.size !== null && b.size !== null && a.size !== b.size) return false;
-  return true;
-}
-
-function probeKeyForHolder(holder) {
-  return `${holder.source}|${holder.lockFile}|${holder.pid}|${holder.startedAt}|${holder.dev}|${holder.ino}|${holder.birthtimeMs}`;
+  return lockIdentityKey(a) === lockIdentityKey(b);
 }
 
 function pathLibFor(platform) {
@@ -496,7 +504,7 @@ export function createSuiteProgressReader(options = {}) {
 
   function inspectProcessCached(holder, currentTime) {
     if (!inspect || !holder || !isValidPid(holder.pid)) return null;
-    const key = probeKeyForHolder(holder);
+    const key = lockIdentityKey(holder);
     const hit = inspectCache.get(key);
     if (hit && currentTime - hit.at < inspectCacheTtlMs) return hit.value;
     let value = null;
@@ -519,7 +527,7 @@ export function createSuiteProgressReader(options = {}) {
     if (!effectiveInspectAsync || !holder || !isValidPid(holder.pid)) {
       return { proc: null, probeSkipped: false, awaited: false };
     }
-    const key = probeKeyForHolder(holder);
+    const key = lockIdentityKey(holder);
     const hit = inspectCache.get(key);
     if (hit && currentTime - hit.at < inspectCacheTtlMs) {
       return { proc: hit.value, probeSkipped: false, awaited: false };
