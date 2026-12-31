@@ -19,7 +19,7 @@ import {
   sharedRulesBlock,
 } from "../server/hooks/agent-duties.ts";
 
-function makeFakeRunner({ agents = [], failNextInput = 0, failMeta = false, notRunningOnce = false } = {}) {
+function makeFakeRunner({ agents = [], failNextInput = 0, failMeta = false, notRunningOnce = false, inputResponse = null } = {}) {
   const store = new Map(agents.map((a) => [a.id, structuredClone(a)]));
   const inputs = [];
   const metaUpdates = [];
@@ -33,6 +33,7 @@ function makeFakeRunner({ agents = [], failNextInput = 0, failMeta = false, notR
       const mAgent = url.match(/^\/agents\/([^/?]+)$/);
       const mInput = url.match(/^\/agents\/([^/?]+)\/input$/);
       const mMeta = url.match(/^\/agents\/([^/?]+)\/meta$/);
+      const mLabelsIf = url.match(/^\/agents\/([^/?]+)\/labels-if$/);
       const mUnarchive = url.match(/^\/agents\/([^/?]+)\/unarchive$/);
       if (method === "GET" && url.startsWith("/agents?")) {
         return { agents: [...store.values()].map((a) => structuredClone(a)) };
@@ -55,7 +56,8 @@ function makeFakeRunner({ agents = [], failNextInput = 0, failMeta = false, notR
         const a = store.get(id);
         if (!a) throw new Error(`agent ${id} is not running`);
         inputs.push({ id, ...structuredClone(body) });
-        return { ok: true, queued: false };
+        if (typeof inputResponse === "function") return inputResponse({ id, body });
+        return inputResponse ? structuredClone(inputResponse) : { ok: true, queued: false };
       }
       if (method === "POST" && mMeta) {
         const id = decodeURIComponent(mMeta[1]);
@@ -67,6 +69,20 @@ function makeFakeRunner({ agents = [], failNextInput = 0, failMeta = false, notR
         if (a.meta) a.meta.labels = nextLabels;
         metaUpdates.push({ id, patch: structuredClone(body) });
         return { ok: true };
+      }
+      if (method === "POST" && mLabelsIf) {
+        const id = decodeURIComponent(mLabelsIf[1]);
+        const a = store.get(id);
+        if (!a) throw new Error("not found");
+        const cur = a.meta?.labels ?? a.labels ?? {};
+        for (const [k, allowed] of Object.entries(body?.ifLabels ?? {})) {
+          if (!allowed.includes(String(cur[k] ?? "").trim())) return { applied: false };
+        }
+        const nextLabels = { ...cur, ...(body?.labels ?? {}) };
+        a.labels = nextLabels;
+        if (a.meta) a.meta.labels = nextLabels;
+        metaUpdates.push({ id, patch: structuredClone(body) });
+        return { applied: true };
       }
       if (method === "POST" && mUnarchive) {
         const id = decodeURIComponent(mUnarchive[1]);
@@ -368,4 +384,161 @@ test("RunnerBackend: auto-archived lead resumed on send gets one refresh note", 
   assert.equal(fake.inputs.length, 1);
   assert.equal(fake.inputs[0].text, `${formatRulesRefreshNote(rulesText)}\n\nwake up`);
   assert.equal(fake.store.get("rn-parked").labels[RULES_HASH_LABEL], hashRulesBlock(rulesText));
+});
+
+test("RunnerBackend M1: note delivered -> /compact (compacted event) -> next turn gets one note -> following turn gets none", async () => {
+  const rulesText = "Team rules v1: VS compacts in place at ~150k.";
+  const v1Hash = hashRulesBlock(rulesText);
+  const oldHash = hashRulesBlock("old");
+  const lead = makeAgent("rn-qa11-compact", {
+    role: "lead",
+    profile: "Lead - Claude",
+    title: "QA11",
+    labels: { [RULES_HASH_LABEL]: oldHash },
+  });
+  const fake = makeFakeRunner({ agents: [lead] });
+  const backend = new RunnerBackend({
+    client: fake.client,
+    buildPrefix: async () => "",
+    rulesRenderer: () => rulesText,
+  });
+
+  // 1. Initial refresh note delivered and stamped
+  await backend.sendAgentPrompt("rn-qa11-compact", "turn 1");
+  assert.equal(fake.inputs[0].text, `${formatRulesRefreshNote(rulesText)}\n\nturn 1`);
+  assert.equal(fake.store.get("rn-qa11-compact").labels[RULES_HASH_LABEL], v1Hash);
+
+  // 2. /compact runs (untouched) and runner emits compacted event -> clears vs.rules-hash
+  await backend.sendAgentPrompt("rn-qa11-compact", "/compact keep open units");
+  assert.equal(fake.inputs[1].text, "/compact keep open units");
+  await backend.handleLogEvent({ id: "rn-qa11-compact", event: { seq: 10, ts: 1, type: "compacted", before: 160000, after: 40000, trigger: "manual" } });
+  assert.equal(fake.store.get("rn-qa11-compact").labels[RULES_HASH_LABEL], "");
+
+  // 3. Next non-slash turn gets EXACTLY ONE note even though rules hash is unchanged
+  await backend.sendAgentPrompt("rn-qa11-compact", "[Post-compaction recall]");
+  assert.equal(fake.inputs[2].text, `${formatRulesRefreshNote(rulesText)}\n\n[Post-compaction recall]`);
+  assert.equal(fake.store.get("rn-qa11-compact").labels[RULES_HASH_LABEL], v1Hash);
+
+  // 4. Following turn gets NONE
+  await backend.sendAgentPrompt("rn-qa11-compact", "turn 4");
+  assert.equal(fake.inputs[3].text, "turn 4");
+
+  // 5. Second compaction re-invalidates -> one more note -> following turn none
+  await backend.handleLogEvent({ id: "rn-qa11-compact", event: { seq: 20, ts: 2, type: "compacted", before: 165000, after: 42000, trigger: "auto" } });
+  assert.equal(fake.store.get("rn-qa11-compact").labels[RULES_HASH_LABEL], "");
+  await backend.sendAgentPrompt("rn-qa11-compact", "turn 5");
+  assert.equal(fake.inputs[4].text, `${formatRulesRefreshNote(rulesText)}\n\nturn 5`);
+  await backend.sendAgentPrompt("rn-qa11-compact", "turn 6");
+  assert.equal(fake.inputs[5].text, "turn 6");
+});
+
+test("RunnerBackend M1: vs.compacted-at write invalidates vs.rules-hash; rollback does not; late events after refresh do not double-send", async () => {
+  const rulesText = "Team rules v1: current.";
+  const v1Hash = hashRulesBlock(rulesText);
+  const lead = makeAgent("rn-c-label", {
+    role: "lead",
+    profile: "Lead - Claude",
+    labels: { [RULES_HASH_LABEL]: v1Hash },
+  });
+  const fake = makeFakeRunner({ agents: [lead] });
+  const backend = new RunnerBackend({
+    client: fake.client,
+    buildPrefix: async () => "",
+    rulesRenderer: () => rulesText,
+  });
+
+  // Clearing vs.compacted-at (rollback) leaves vs.rules-hash intact
+  await backend.updateLabelsIf("rn-c-label", { labels: { "vs.compacted-at": "" }, ifLabels: { role: ["lead"] } });
+  assert.equal(fake.store.get("rn-c-label").labels[RULES_HASH_LABEL], v1Hash);
+
+  // Writing non-empty vs.compacted-at atomically clears vs.rules-hash
+  const wrote = await backend.updateLabelsIf("rn-c-label", {
+    labels: { "vs.compacted-at": "2026-12-31T08:00:00.000Z" },
+    ifLabels: { role: ["lead"] },
+  });
+  assert.equal(wrote.applied, true);
+  assert.equal(fake.store.get("rn-c-label").labels[RULES_HASH_LABEL], "");
+
+  await backend.sendAgentPrompt("rn-c-label", "after compact");
+  assert.equal(fake.inputs[0].text, `${formatRulesRefreshNote(rulesText)}\n\nafter compact`);
+  assert.equal(fake.store.get("rn-c-label").labels[RULES_HASH_LABEL], v1Hash);
+
+  await backend.sendAgentPrompt("rn-c-label", "following");
+  assert.equal(fake.inputs[1].text, "following");
+
+  // Race: emitTimeline sees compacted seq 30 -> early turn refreshes -> delayed handleLogEvent + vs.compacted-at write must not wipe v1Hash
+  backend.emitTimeline({ id: "rn-c-label", event: { seq: 30, ts: 3, type: "compacted" } });
+  await backend.sendAgentPrompt("rn-c-label", "early post-compact turn");
+  assert.equal(fake.inputs[2].text, `${formatRulesRefreshNote(rulesText)}\n\nearly post-compact turn`);
+  assert.equal(fake.store.get("rn-c-label").labels[RULES_HASH_LABEL], v1Hash);
+
+  await backend.handleLogEvent({ id: "rn-c-label", event: { seq: 30, ts: 3, type: "compacted" } });
+  await backend.updateLabelsIf("rn-c-label", {
+    labels: { "vs.compacted-at": "2026-12-31T08:05:00.000Z" },
+    ifLabels: { role: ["lead"] },
+  });
+  assert.equal(fake.store.get("rn-c-label").labels[RULES_HASH_LABEL], v1Hash);
+
+  await backend.sendAgentPrompt("rn-c-label", "no duplicate");
+  assert.equal(fake.inputs[3].text, "no duplicate");
+});
+
+test("RunnerBackend L1: does not stamp vs.rules-hash when runner reports undelivered, delivered:false, or redirectedTo", async () => {
+  const rulesText = "Team rules v1: current.";
+  const oldHash = hashRulesBlock("old");
+  const v1Hash = hashRulesBlock(rulesText);
+
+  // 1. undelivered: true
+  const leadUndel = makeAgent("rn-undel", { labels: { [RULES_HASH_LABEL]: oldHash } });
+  const fakeUndel = makeFakeRunner({
+    agents: [leadUndel],
+    inputResponse: { ok: true, queued: false, undelivered: true },
+  });
+  const backendUndel = new RunnerBackend({
+    client: fakeUndel.client,
+    buildPrefix: async () => "",
+    rulesRenderer: () => rulesText,
+  });
+  await backendUndel.sendAgentPrompt("rn-undel", "owner ping", { owner: true });
+  assert.equal(fakeUndel.store.get("rn-undel").labels[RULES_HASH_LABEL], oldHash);
+
+  // 2. delivered: false
+  const leadDrop = makeAgent("rn-drop", { labels: { [RULES_HASH_LABEL]: oldHash } });
+  const fakeDrop = makeFakeRunner({
+    agents: [leadDrop],
+    inputResponse: { ok: true, queued: false, delivered: false },
+  });
+  const backendDrop = new RunnerBackend({
+    client: fakeDrop.client,
+    buildPrefix: async () => "",
+    rulesRenderer: () => rulesText,
+  });
+  await backendDrop.sendAgentPrompt("rn-drop", "dropped");
+  assert.equal(fakeDrop.store.get("rn-drop").labels[RULES_HASH_LABEL], oldHash);
+
+  // 3. redirectedTo winner lead -> old archived lead is NOT stamped; live winner IS stamped
+  const oldLead = makeAgent("rn-old-lead", {
+    archivedAt: Date.parse("2026-12-20T00:00:00.000Z"),
+    labels: { "vs.auto-archived": "1", [RULES_HASH_LABEL]: oldHash },
+  });
+  const winnerLead = makeAgent("rn-new-lead", {
+    title: "Bug2",
+    labels: { [RULES_HASH_LABEL]: oldHash },
+  });
+  const fakeRedir = makeFakeRunner({
+    agents: [oldLead, winnerLead],
+    inputResponse: ({ id }) => {
+      if (id === "rn-old-lead") throw new Error("agent rn-old-lead is not running");
+      return { ok: true, queued: false };
+    },
+  });
+  const backendRedir = new RunnerBackend({
+    client: fakeRedir.client,
+    buildPrefix: async () => "",
+    rulesRenderer: () => rulesText,
+  });
+  const res = await backendRedir.sendAgentPrompt("rn-old-lead", "wake");
+  assert.equal(res.redirectedTo, "rn-new-lead");
+  assert.equal(fakeRedir.store.get("rn-old-lead").labels[RULES_HASH_LABEL], oldHash);
+  assert.equal(fakeRedir.store.get("rn-new-lead").labels[RULES_HASH_LABEL], v1Hash);
 });

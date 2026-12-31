@@ -38,6 +38,7 @@ import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { SEAT_OWNER_READ, SEAT_PROMPT_FIELD, hasSeatSecurity, isSeatTranscript, redactSeatTimeline, seatLabelsKnown } from "../../runner/seat-transcript.mjs";
 import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 import { makeServerPortResolver, retryOnConnRefused } from "../local-token.mjs";
+import { COMPACTED_AT } from "../compact-crossing.mjs";
 import { RULES_HASH_LABEL, hashRulesBlock, prependRulesRefreshNote, shouldRefreshRules, shouldRefreshRulesForRole } from "../rules-refresh.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -1803,7 +1804,9 @@ export class RunnerBackend {
     Object.defineProperty(this, "spawnViaServer", { value: spawnViaServer });
     Object.defineProperty(this, "rulesRenderer", { value: rulesRenderer });
     Object.defineProperty(this, "_rulesRefreshLocks", { value: new Map() }); // id -> Promise chain
-    Object.defineProperty(this, "_rulesHashFallback", { value: new Map() }); // id -> { prevHash, sentHash } when label write failed
+    Object.defineProperty(this, "_rulesHashFallback", { value: new Map() }); // id -> { prevHash, sentHash, compactSeq } when label write failed
+    Object.defineProperty(this, "_rulesCompactSeenSeq", { value: new Map() }); // id -> highest compacted event seq observed
+    Object.defineProperty(this, "_rulesCompactInvalidatedSeq", { value: new Map() }); // id -> highest compacted event seq cleared/refreshed
     const hooksOff = hooks === false || (hooks === undefined && buildPrefix !== injectedPrefix);
     Object.defineProperty(this, "hooksState", { value: { host: hooks && hooks !== true ? hooks : null, pending: null, off: hooksOff } });
     Object.defineProperty(this, "rc", { value: client });
@@ -2491,42 +2494,94 @@ export class RunnerBackend {
           }
         : body;
       const result = await postOrRevive(() => retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, bodyToSend, as)));
-      if (refresh.inject && result?.delivered !== false) {
+      // L1: only stamp vs.rules-hash when the runner accepted delivery to this agent (never on undelivered/dropped/redirected sends).
+      const delivered = result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && !result?.redirectedTo;
+      if (refresh.inject && delivered) {
+        if (refresh.compactSeq !== undefined) {
+          const prevInvalidated = this._rulesCompactInvalidatedSeq.get(id);
+          if (prevInvalidated === undefined || refresh.compactSeq > prevInvalidated) {
+            this._rulesCompactInvalidatedSeq.set(id, refresh.compactSeq);
+          }
+        }
         try {
           await this.updateAgent(id, { labels: { [RULES_HASH_LABEL]: refresh.hash } }, { caller: null });
           this._rulesHashFallback.delete(id);
         } catch (err) {
-          this._rulesHashFallback.set(id, { prevHash: refresh.prevHash, sentHash: refresh.hash });
+          this._rulesHashFallback.set(id, { prevHash: refresh.prevHash, sentHash: refresh.hash, compactSeq: refresh.compactSeq });
           console.warn(`[vibesquad] rules-hash update failed for ${id}: ${err?.message ?? err}`);
         }
       }
       return result;
     };
-    const lockKey = id;
     if (opts.steerOnly || opts.resendOwnerInput || !shouldRefreshRules({ labels: { role: "lead" } }, text, opts)) {
       return await postOrRevive(post);
     }
-    const prevLock = this._rulesRefreshLocks.get(lockKey) ?? Promise.resolve();
+    return await this._withRulesRefreshLock(id, sendWithRulesRefresh);
+  }
+
+  _rulesRefreshEnabled() {
+    return typeof this.rulesRenderer === "function" || !this.hooksState.off;
+  }
+
+  async _withRulesRefreshLock(id, fn) {
+    const prevLock = this._rulesRefreshLocks.get(id) ?? Promise.resolve();
     let releaseLock;
     const gate = new Promise((r) => { releaseLock = r; });
     const chain = prevLock.then(() => gate);
-    this._rulesRefreshLocks.set(lockKey, chain);
+    this._rulesRefreshLocks.set(id, chain);
     await prevLock;
     try {
-      return await sendWithRulesRefresh();
+      return await fn();
     } finally {
       releaseLock();
-      if (this._rulesRefreshLocks.get(lockKey) === chain) this._rulesRefreshLocks.delete(lockKey);
+      if (this._rulesRefreshLocks.get(id) === chain) this._rulesRefreshLocks.delete(id);
     }
   }
 
+  _noteCompactSeen(id, e) {
+    if (!id || e?.type !== "compacted" || !Number.isInteger(e.seq)) return;
+    const prevSeen = this._rulesCompactSeenSeq.get(id);
+    if (prevSeen === undefined || e.seq > prevSeen) this._rulesCompactSeenSeq.set(id, e.seq);
+  }
+
+  _withCompactionRulesInvalidation(id, labels) {
+    if (!this._rulesRefreshEnabled() || !labels || typeof labels !== "object") return labels;
+    if (!Object.prototype.hasOwnProperty.call(labels, COMPACTED_AT)) return labels;
+    const nextCompactedAt = String(labels[COMPACTED_AT] ?? "").trim();
+    if (!nextCompactedAt || Object.prototype.hasOwnProperty.call(labels, RULES_HASH_LABEL)) return labels;
+    const seenSeq = this._rulesCompactSeenSeq.get(id);
+    const invalidatedSeq = this._rulesCompactInvalidatedSeq.get(id);
+    if (seenSeq !== undefined && invalidatedSeq !== undefined && seenSeq <= invalidatedSeq) return labels;
+    return { ...labels, [RULES_HASH_LABEL]: "" };
+  }
+
+  async _invalidateRulesForCompaction(id, seq) {
+    if (!this._rulesRefreshEnabled()) return;
+    const known = this.live?.known?.get?.(id);
+    if (known && !shouldRefreshRulesForRole({ role: known.labels?.role ?? known.role, profile: known.labels?.profile ?? known.profile, labels: known.labels ?? {} })) {
+      return;
+    }
+    await this._withRulesRefreshLock(id, async () => {
+      const invalidated = this._rulesCompactInvalidatedSeq.get(id);
+      if (Number.isInteger(seq) && invalidated !== undefined && seq <= invalidated) return;
+      try {
+        await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/meta`, { labels: { [RULES_HASH_LABEL]: "" } });
+        this._rulesHashFallback.delete(id);
+        if (Number.isInteger(seq)) this._rulesCompactInvalidatedSeq.set(id, seq);
+      } catch (err) {
+        console.warn(`[vibesquad] rules-hash compaction clear failed for ${id}: ${err?.message ?? err}`);
+      }
+    });
+  }
+
   /**
-   * idea-3938: check whether `id`'s stamped `vs.rules-hash` differs from the current rendered shared-rules block.
+   * idea-3938: check whether `id`'s stamped `vs.rules-hash` differs from the current rendered shared-rules block
+   * or a compaction happened since the last refresh.
    * Fail open if the agent or renderer is unavailable; never injects into Review/Pre-check/slash/steer-only sends.
    */
   async _prepareRulesRefresh(id, text, opts = {}) {
     if (opts.steerOnly || opts.resendOwnerInput) return { inject: false, text };
-    if (typeof this.rulesRenderer !== "function" && this.hooksState.off) return { inject: false, text };
+    if (!this._rulesRefreshEnabled()) return { inject: false, text };
     let agent;
     try {
       agent = (await this.fetchAgent(id))?.agent;
@@ -2549,18 +2604,22 @@ export class RunnerBackend {
     if (!currentBlock.trim()) return { inject: false, text };
     const currentHash = hashRulesBlock(currentBlock);
     const stampedHash = String(agent.labels?.[RULES_HASH_LABEL] ?? "").trim();
-    if (stampedHash === currentHash) {
+    const compactSeq = this._rulesCompactSeenSeq.get(id);
+    const invalidatedSeq = this._rulesCompactInvalidatedSeq.get(id);
+    const compactPending = compactSeq !== undefined && (invalidatedSeq === undefined || compactSeq > invalidatedSeq);
+    if (!compactPending && stampedHash === currentHash) {
       this._rulesHashFallback.delete(id);
       return { inject: false, text };
     }
     const fb = this._rulesHashFallback.get(id);
-    if (fb && fb.prevHash === stampedHash && fb.sentHash === currentHash) {
+    if (fb && fb.prevHash === stampedHash && fb.sentHash === currentHash && fb.compactSeq === compactSeq) {
       return { inject: false, text };
     }
     return {
       inject: true,
       hash: currentHash,
       prevHash: stampedHash,
+      compactSeq,
       text: prependRulesRefreshNote(text, currentBlock),
     };
   }
@@ -2734,9 +2793,11 @@ export class RunnerBackend {
    * write. Resolves { applied }. A runner without the route answers 404 and nothing is written.
    */
   async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
+    const nextLabels = this._withCompactionRulesInvalidation(id, labels);
     const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, {
-      labels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}),
+      labels: nextLabels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}),
     });
+    if (nextLabels !== labels && r?.applied === true) this._rulesHashFallback.delete(id);
     return { applied: r?.applied === true };
   }
 
@@ -2755,12 +2816,21 @@ export class RunnerBackend {
       const hit = protectedMetaIn(patch);
       if (hit) throw new RunnerHttpError(403, `an agent may not set ${hit.join(", ")} (admin only)`);
     }
+    let invalidatedRules = false;
+    if (!opts.caller?.id && patch.labels) {
+      const nextLabels = this._withCompactionRulesInvalidation(id, patch.labels);
+      if (nextLabels !== patch.labels) {
+        patch.labels = nextLabels;
+        invalidatedRules = true;
+      }
+    }
     // role / lane changes (a Lead or Buddy retiring to former-*) change who is listed
     const mayMove = patch.role !== undefined || patch.lane !== undefined || patch.labels?.role !== undefined;
     // Callers often re-send the full label set with role/lane unchanged (a lead handoff re-points every open worker this
     // way): only a write that changes what Who's here reads pays for the full-roster re-read (unit-loop-stall: repoint 41s).
     const before = mayMove ? whosHereKey((await this.fetchAgent(id).catch(() => null))?.agent) : null;
     await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/meta`, patch, asCaller(opts));
+    if (invalidatedRules) this._rulesHashFallback.delete(id);
     if (mayMove) {
       const after = (await this.fetchAgent(id).catch(() => null))?.agent;
       if (before === null || before !== whosHereKey(after)) await this.refreshLaneWhosHere(after?.labels?.lane);
@@ -2873,6 +2943,9 @@ export class RunnerBackend {
   emitTimeline({ id, event: e }) {
     if (!id || !e || this.live.emitted.has(e)) return;
     this.live.emitted.add(e);
+    if (e.type === "compacted" && (!this.live.hwm || !Number.isInteger(e.seq) || e.seq > (this.live.hwm.get(id) ?? -1))) {
+      this._noteCompactSeen(id, e);
+    }
     const extra =
       e.type === "compacted"
         ? {
@@ -3248,7 +3321,11 @@ export class RunnerBackend {
     }
     this.emitTimeline({ id, event: e });
     if (ROSTER_MSG_CHANGING_EVENTS.has(e.type)) this.lastMessageCache.delete(id);
-    if (e.type === "compacted") logRunnerMetric(`compacted agent=${id} before=${e.before ?? "?"} after=${e.after ?? "?"}${e.trigger ? ` trigger=${e.trigger}` : ""}`); // once per event: the hwm gate above drops replays
+    if (e.type === "compacted") {
+      logRunnerMetric(`compacted agent=${id} before=${e.before ?? "?"} after=${e.after ?? "?"}${e.trigger ? ` trigger=${e.trigger}` : ""}`); // once per event: the hwm gate above drops replays
+      this._noteCompactSeen(id, e);
+      await this._invalidateRulesForCompaction(id, e.seq);
+    }
     const t0 = this.live.turn.get(id);
     const from = t0 && viewStatus(t0);
     // idea-3453: an unarchive (a follow-up reviving an auto-archived worker, sendInput's revive) re-opens the agent's stream.
