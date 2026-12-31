@@ -43,7 +43,7 @@ test("Squads Home is carried in the URL (?view=squads) so a reconnect restores i
 test("lead pack routes server restarts to the Overlord/@bug; only the Overlord pack restarts", async () => {
   const { HUB_LEAD_RULES, LEAD_FALLBACK_PACK } = await import("../server/hooks/agent-duties.ts");
   assert.doesNotMatch(LEAD_FALLBACK_PACK, /Restart the VibeSquad server/);
-  assert.match(LEAD_FALLBACK_PACK, /Hand server restarts, post-merge runtime syncs and cross-lane tree blockers/);
+  assert.match(LEAD_FALLBACK_PACK, /Hand restarts, post-merge syncs and cross-lane blockers/);
   assert.match(LEAD_FALLBACK_PACK, /vs inbox add --lane bug-chaser/);
   assert.match(HUB_LEAD_RULES, /restart the VibeSquad server only when a merged change needs it, log `vs log metric/);
   assert.match(HUB_LEAD_RULES, /As soon as a merge needs a restart, run `vs restart request <tip> --needs/);
