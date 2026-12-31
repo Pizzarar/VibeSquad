@@ -679,15 +679,24 @@ export function classifyItem(item, set, ctx) {
       const lockAt = timeOf(lock.startedAt);
       return { phase: "running", phaseSince: Number.isFinite(lockAt) ? iso(lockAt) : undefined, tracked, state: "waiting" };
     }
-    // idea-4325: a live FIFO ticket waiting behind an active suite holder is distinct from a missing dispatch and
-    // must not burn the stall budget. Legacy tickets omit `full`; explicit `full: false` (large targeted runs) do not match.
+    // idea-4325: a live FIFO ticket waiting behind an active suite holder is distinct from a missing dispatch,
+    // bounded by stallMs at the current position and 2 * stallMs from enqueue time so a live-but-stuck queue still pings.
+    // Only explicit `full: true` tickets count (pre-change tickets omit `full` for both full and targeted runs).
     const activeHolder = Boolean(lock && Number.isInteger(Number(lock.pid)) && Number(lock.pid) > 0 && ctx.alive(Number(lock.pid)));
     if (activeHolder) {
       const liveQueue = (Array.isArray(ctx.suite?.queue) ? ctx.suite.queue : []).filter(
         (e) => e && Number.isInteger(Number(e.pid)) && Number(e.pid) > 0 && ctx.alive(Number(e.pid)),
       );
-      const qIdx = liveQueue.findIndex((e) => (anyRun || String(e.agentId ?? "") === item.ref) && e.full !== false);
-      if (qIdx >= 0) return { phase: `queued (position ${qIdx + 1})`, state: "waiting" };
+      const qIdx = liveQueue.findIndex((e) => (anyRun || String(e.agentId ?? "") === item.ref) && e.full === true);
+      if (qIdx >= 0) {
+        const phase = `queued (position ${qIdx + 1})`;
+        const ps = since(phase);
+        const enqAt = timeOf(liveQueue[qIdx].at);
+        const enq = Number.isFinite(enqAt) && enqAt <= t ? enqAt : ps;
+        return t - ps > stallMs || t - enq > 2 * stallMs
+          ? { phase, phaseSince: iso(ps), state: "stalled", reason: "queue-stalled" }
+          : { phase, phaseSince: iso(ps), state: "waiting" };
+      }
     }
     const ps = since("queued");
     return t - ps > stallMs ? { phase: "queued", state: "stalled", reason: "not-started" } : { phase: "queued", state: "waiting" };
