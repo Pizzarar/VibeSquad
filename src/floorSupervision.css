@@ -1,0 +1,124 @@
+.floor-win[data-supervision-preview] .floor-head-right {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+}
+
+.floor-supervision {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  font-family: var(--fl-font-ui);
+}
+
+.floor-supervision-bands {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: start;
+  gap: 10px;
+}
+
+.floor-supervision-band,
+.floor-supervision-landed {
+  padding: 9px;
+  border: 1px solid var(--fl-line);
+  background: var(--fl-well);
+}
+
+.floor-supervision-band {
+  --floor-band-accent: var(--fl-word-cyan);
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  border-top: 2px solid var(--floor-band-accent);
+}
+
+.floor-supervision-band[data-state="frozen"] {
+  --floor-band-accent: var(--fl-word-amber);
+}
+
+.floor-supervision-band[data-state="coming"] {
+  --floor-band-accent: var(--fl-word-violet);
+}
+
+.floor-supervision-band h2 {
+  margin: 0;
+  color: var(--floor-band-accent);
+  font-size: var(--fl-fs-lg);
+  line-height: 1.25;
+}
+
+.floor-supervision-cards {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.floor-supervision-card {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--fl-line);
+  background: var(--fl-panel);
+}
+
+.floor-supervision-card p,
+.floor-supervision-title {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.floor-supervision-card p,
+.floor-supervision-empty {
+  color: var(--fl-muted);
+}
+
+.floor-supervision-card .floor-supervision-outcome {
+  color: var(--fl-text);
+}
+
+.floor-supervision-scope {
+  justify-self: start;
+  padding: 1px 5px;
+  border: 1px solid var(--fl-line);
+  color: var(--fl-text);
+  font-size: var(--fl-fs-xs);
+}
+
+.floor-supervision-empty {
+  margin: 0;
+}
+
+.floor-supervision .floor-btn {
+  justify-self: start;
+  font-family: inherit;
+}
+
+.floor-supervision-landed summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.floor-supervision-landed[open] summary {
+  margin-bottom: 8px;
+}
+
+.floor-supervision-landed summary:focus-visible {
+  outline: 2px solid var(--fl-focus);
+  outline-offset: 2px;
+}
+
+@container floor-win (max-width: 620px) {
+  .floor-supervision-bands {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .floor-supervision-landed summary {
+    min-height: 44px;
+    align-content: center;
+  }
+}
