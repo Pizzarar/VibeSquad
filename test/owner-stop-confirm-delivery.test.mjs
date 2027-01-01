@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Runner, OWNER_STOPPED_LABEL } from "../runner/runner.mjs";
+import { Runner, OWNER_STOPPED_LABEL, OWNER_ACTION_SEQ_LABEL } from "../runner/runner.mjs";
 import { createServer, writeDiscovery } from "../runner/server.mjs";
 import { RunnerClient } from "../server/backend/runner-client.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
@@ -43,10 +43,12 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function controllableAdapter({ autoFinishInitial = true, onSend } = {}) {
+function controllableAdapter({ autoFinishInitial = true, onSend, deferOwnerReceipt = false } = {}) {
   const sends = [];
   const cancels = [];
   const activeTurns = new Map();
+  const runs = new Map();
+  const pendingReceipts = [];
   const turnStartedWaiters = new Map();
 
   const notifyTurnStarted = (id) => {
@@ -67,7 +69,8 @@ function controllableAdapter({ autoFinishInitial = true, onSend } = {}) {
 
   const adapter = {
     canPark: true,
-    start({ id, emit, resume }) {
+    start({ id, emit, onExit, resume }) {
+      runs.set(id, { emit, onExit });
       emit("session", { sessionId: resume ?? `sess-${id}` });
       return {
         send(text, opts) {
@@ -75,7 +78,11 @@ function controllableAdapter({ autoFinishInitial = true, onSend } = {}) {
             const override = onSend({ id, text, opts });
             if (override === false) return false;
           }
-          sends.push({ id, text });
+          sends.push({ id, text, ownerReceipt: opts?.ownerReceipt });
+          if (opts?.ownerReceipt) {
+            if (deferOwnerReceipt) pendingReceipts.push({ id, text, receipt: opts.ownerReceipt });
+            else opts.ownerReceipt.settle(true);
+          }
           emit("status", { status: "running" });
           if (autoFinishInitial && text === "init") {
             emit("output", { text: "init-ok" });
@@ -99,7 +106,7 @@ function controllableAdapter({ autoFinishInitial = true, onSend } = {}) {
             emit("turn_done", { cancelled: true });
             emit("status", { status: "idle" });
           };
-          activeTurns.set(id, { text, finish, cancel });
+          activeTurns.set(id, { text, finish, cancel, ownerReceipt: opts?.ownerReceipt });
           notifyTurnStarted(id);
         },
         cancel() {
@@ -112,11 +119,11 @@ function controllableAdapter({ autoFinishInitial = true, onSend } = {}) {
       };
     },
   };
-  return { adapter, sends, cancels, activeTurns, waitForTurnStart };
+  return { adapter, sends, cancels, activeTurns, runs, pendingReceipts, waitForTurnStart };
 }
 
-async function bootEnv(t, { dir = tmp(), home = tmp(), turnCaps, autoFinishInitial = true, onSend, cleanup = true } = {}) {
-  const ctl = controllableAdapter({ autoFinishInitial, onSend });
+async function bootEnv(t, { dir = tmp(), home = tmp(), turnCaps, autoFinishInitial = true, onSend, deferOwnerReceipt = false, cleanup = true } = {}) {
+  const ctl = controllableAdapter({ autoFinishInitial, onSend, deferOwnerReceipt });
   const runner = new Runner({
     dir,
     adapters: { claude: ctl.adapter },
@@ -549,4 +556,269 @@ test("rn-2f620f2cf8e9: dispatch (:3979) discards pre-Stop automated wakes under 
   await waitForTurnStart(lead.id);
   assert.equal(activeTurns.get(lead.id)?.text, "post-resume-dispatch-ping");
   activeTurns.get(lead.id).finish();
+});
+
+test("H1 (rn-3264ca14e9ed): durable Stop and sequence stay intact across pending async owner send, async undelivered, and process exit, then clear on confirmed delivery", async (t) => {
+  const env = await bootEnv(t, { deferOwnerReceipt: true });
+  const { runner, backendA, backendB, activeTurns, runs, pendingReceipts } = env;
+
+  const lead = await backendA.createAgent({
+    config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+    initialPrompt: "init",
+    labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+    env: {},
+  });
+
+  // Stamp durable Stop.
+  await backendB.cancelAgent(lead.id, { owner: true });
+  const stopSnap = (await backendB.fetchAgent(lead.id)).agent;
+  const stopStamp = stopSnap.labels?.[OWNER_STOPPED_LABEL];
+  const stopSeq = Number(stopSnap.labels?.[OWNER_ACTION_SEQ_LABEL]);
+  assert.ok(stopStamp, "durable Stop must be stamped");
+  assert.ok(stopSeq >= 1, "durable Stop sequence must be stamped");
+
+  // 1) Ordered owner send dispatched to runner with unconfirmed async ownerReceipt.
+  const resume1 = runner.beginOwnerAction(lead.id, "resume");
+  assert.equal(resume1.seq, stopSeq + 1);
+  runner.send(lead.id, "async-fail-resume", { owner: true, ownerActionSeq: resume1.seq });
+  assert.equal(pendingReceipts.length, 1);
+  const receipt1 = pendingReceipts[0].receipt;
+  assert.equal(receipt1.pending(), true);
+
+  // While pending (before ownerReceipt.settle): durable Stop & sequence MUST stay intact and automated wakes MUST stay refused.
+  const whilePending = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(whilePending.labels?.[OWNER_STOPPED_LABEL], stopStamp, "durable Stop must stay set while ownerReceipt is pending");
+  assert.equal(Number(whilePending.labels?.[OWNER_ACTION_SEQ_LABEL]), stopSeq, "durable sequence must not advance while ownerReceipt is pending");
+  assert.throws(
+    () => runner.send(lead.id, "wake-while-async-pending", { serverPing: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+  assert.throws(
+    () => runner.send(lead.id, "bg-wake-while-async-pending", { origin: "bg-wake", yieldHolds: false }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+
+  // Async delivery fails (ownerReceipt.settle(false)) -> Stop & sequence stay intact, input is recorded undelivered.
+  receipt1.settle(false);
+  activeTurns.get(lead.id)?.finish();
+  const afterAsyncFail = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(afterAsyncFail.labels?.[OWNER_STOPPED_LABEL], stopStamp, "async undelivered must preserve durable Stop");
+  assert.equal(Number(afterAsyncFail.labels?.[OWNER_ACTION_SEQ_LABEL]), stopSeq, "async undelivered must preserve Stop sequence");
+  assert.ok(
+    runner.undeliveredOwnerInputs("vibesquad", "art").some((u) => u.agentId === lead.id && u.text === "async-fail-resume"),
+    "async failed owner input must be recorded undelivered",
+  );
+  // Late spurious settle(true) after settle(false) must be ignored.
+  receipt1.settle(true);
+  assert.equal((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL], stopStamp, "late settle(true) after settle(false) must not clear Stop");
+
+  // 2) Intentional resume confirmed via ownerReceipt.settle(true) clears durable Stop, advances sequence, and allows wakes.
+  const resume2 = runner.beginOwnerAction(lead.id, "resume");
+  runner.send(lead.id, "confirmed-intentional-resume", { owner: true, ownerActionSeq: resume2.seq });
+  assert.equal(pendingReceipts.length, 2);
+  const receipt2 = pendingReceipts[1].receipt;
+  assert.equal((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL], stopStamp, "Stop still set until receipt2 settles true");
+  receipt2.settle(true);
+
+  const afterConfirm = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(afterConfirm.labels?.[OWNER_STOPPED_LABEL] ?? "", "", "confirmed actual delivery must clear durable Stop");
+  assert.equal(Number(afterConfirm.labels?.[OWNER_ACTION_SEQ_LABEL]), resume2.seq, "confirmed actual delivery must advance durable sequence");
+  activeTurns.get(lead.id)?.finish();
+
+  // Subsequent automated wake now succeeds cleanly.
+  const wakeAck = await backendA.sendAgentPrompt(lead.id, "post-confirm-wake", { serverPing: true });
+  assert.notEqual(wakeAck?.ok, false);
+  activeTurns.get(lead.id)?.finish();
+
+  // 3) Re-stop lead, then process exits (e.g. provider limit before acceptance) while ownerReceipt is pending -> Stop & sequence stay intact.
+  await backendB.cancelAgent(lead.id, { owner: true });
+  const stop2Snap = (await backendB.fetchAgent(lead.id)).agent;
+  const stop2Stamp = stop2Snap.labels?.[OWNER_STOPPED_LABEL];
+  const stop2Seq = Number(stop2Snap.labels?.[OWNER_ACTION_SEQ_LABEL]);
+  assert.ok(stop2Stamp);
+  assert.ok(stop2Seq > resume2.seq);
+
+  const resume3 = runner.beginOwnerAction(lead.id, "resume");
+  runner.send(lead.id, "async-exit-before-confirm", { owner: true, ownerActionSeq: resume3.seq });
+  assert.equal(pendingReceipts.length, 3);
+  const receipt3 = pendingReceipts[2].receipt;
+  assert.equal(receipt3.pending(), true);
+  runs.get(lead.id).onExit({ code: 1, error: "You've hit your limit" });
+  const afterExit = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(afterExit.labels?.[OWNER_STOPPED_LABEL], stop2Stamp, "process exit before confirmation must preserve durable Stop");
+  assert.equal(Number(afterExit.labels?.[OWNER_ACTION_SEQ_LABEL]), stop2Seq, "process exit before confirmation must preserve Stop sequence");
+  assert.ok(
+    runner.undeliveredOwnerInputs("vibesquad", "art").some((u) => u.agentId === lead.id && u.text === "async-exit-before-confirm"),
+    "unconfirmed input on exit must be recorded undelivered",
+  );
+  assert.throws(
+    () => runner.send(lead.id, "wake-after-exit-fail", { serverPing: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+  // Late spurious settle(true) after _failOwnerInputs on exit must not clear Stop.
+  receipt3.settle(true);
+  assert.equal((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL], stop2Stamp);
+});
+
+test("H1 (rn-3264ca14e9ed): restart while async owner send is unconfirmed preserves durable Stop and sequence, then allows intentional resume", async (t) => {
+  const dir = tmp();
+  const home = tmp();
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  // Boot 1: stamp Stop, dispatch ordered owner send without confirming ownerReceipt, then crash/restart.
+  const env1 = await bootEnv(t, { dir, home, deferOwnerReceipt: true, cleanup: false });
+  const lead = await env1.backendA.createAgent({
+    config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+    initialPrompt: "init",
+    labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+    env: {},
+  });
+
+  await env1.backendB.cancelAgent(lead.id, { owner: true });
+  const stopSnap = (await env1.backendB.fetchAgent(lead.id)).agent;
+  const stopStamp = stopSnap.labels?.[OWNER_STOPPED_LABEL];
+  const stopSeq = Number(stopSnap.labels?.[OWNER_ACTION_SEQ_LABEL]);
+  assert.ok(stopStamp);
+  assert.ok(stopSeq >= 1);
+
+  const pendingOrder = env1.runner.beginOwnerAction(lead.id, "resume");
+  env1.runner.send(lead.id, "unconfirmed-before-restart", { owner: true, ownerActionSeq: pendingOrder.seq });
+  assert.equal(env1.pendingReceipts.length, 1);
+  assert.equal(env1.pendingReceipts[0].receipt.pending(), true);
+
+  // Crash / restart before ownerReceipt settles.
+  env1.close({ keepResumable: true });
+
+  // Boot 2: fresh runner recovers -> unconfirmed input settles undelivered, durable Stop & sequence stay intact.
+  const env2 = await bootEnv(t, { dir, home, deferOwnerReceipt: true, cleanup: false });
+  env2.runner.recoverQueued();
+
+  const afterBoot = (await env2.backendB.fetchAgent(lead.id)).agent;
+  assert.equal(afterBoot.labels?.[OWNER_STOPPED_LABEL], stopStamp, "durable Stop must survive restart during unconfirmed async delivery");
+  assert.equal(Number(afterBoot.labels?.[OWNER_ACTION_SEQ_LABEL]), stopSeq, "durable Stop sequence must survive restart during unconfirmed async delivery");
+  assert.ok(
+    env2.runner.undeliveredOwnerInputs("vibesquad", "art").some((u) => u.agentId === lead.id && u.text === "unconfirmed-before-restart"),
+    "unconfirmed input must be recovered as undelivered after restart",
+  );
+  assert.throws(
+    () => env2.runner.send(lead.id, "wake-after-restart", { serverPing: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+
+  // Intentional resume after restart clears Stop once confirmed.
+  const postBootResume = env2.runner.beginOwnerAction(lead.id, "resume");
+  assert.ok(postBootResume.seq > stopSeq);
+  env2.runner.send(lead.id, "resume-after-restart", { owner: true, ownerActionSeq: postBootResume.seq });
+  assert.equal(env2.pendingReceipts.length, 1);
+  env2.pendingReceipts[0].receipt.settle(true);
+  const resumedSnap = (await env2.backendB.fetchAgent(lead.id)).agent;
+  assert.equal(resumedSnap.labels?.[OWNER_STOPPED_LABEL] ?? "", "", "confirmed resume after restart must clear Stop");
+  assert.equal(Number(resumedSnap.labels?.[OWNER_ACTION_SEQ_LABEL]), postBootResume.seq);
+  env2.activeTurns.get(lead.id)?.finish();
+});
+
+test("H1 (rn-3264ca14e9ed): later Stop wins over late ownerReceipt.settle(true), and overlapping success ordering stays monotonic", async (t) => {
+  const env = await bootEnv(t, { deferOwnerReceipt: true });
+  const { runner, backendA, backendB, activeTurns, pendingReceipts } = env;
+
+  const lead = await backendA.createAgent({
+    config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+    initialPrompt: "init",
+    labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+    env: {},
+  });
+
+  // Subcase 1: Later Stop arrives while earlier owner send is pending -> late settle(true) MUST NOT clear later Stop or regress sequence.
+  await backendB.cancelAgent(lead.id, { owner: true });
+  const stop1Snap = (await backendB.fetchAgent(lead.id)).agent;
+  const stop1Seq = Number(stop1Snap.labels?.[OWNER_ACTION_SEQ_LABEL]);
+
+  const staleResume = runner.beginOwnerAction(lead.id, "resume");
+  runner.send(lead.id, "stale-pending-resume", { owner: true, ownerActionSeq: staleResume.seq });
+  const staleReceipt = pendingReceipts.at(-1).receipt;
+  assert.equal(staleReceipt.pending(), true);
+
+  // Later Stop arrives while staleResume is still pending.
+  const laterStop = runner.beginOwnerAction(lead.id, "stop");
+  assert.ok(laterStop.seq > staleResume.seq);
+  const laterStamp = "2027-01-01T10:15:00.000Z";
+  const stamped = runner.updateLabelsIf(lead.id, {
+    labels: { [OWNER_STOPPED_LABEL]: laterStamp },
+    ifLabels: { [OWNER_STOPPED_LABEL]: [stop1Snap.labels[OWNER_STOPPED_LABEL]] },
+    ownerAction: { kind: "stop", seq: laterStop.seq },
+  });
+  assert.equal(stamped.applied, true);
+  runner.cancel(lead.id, "cancel", {}, { owner: true, ownerActionSeq: laterStop.seq });
+
+  // Late confirmation of staleResume arrives AFTER later Stop -> MUST NOT clear later Stop or regress seq!
+  staleReceipt.settle(true);
+  const afterLateConfirm = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(afterLateConfirm.labels?.[OWNER_STOPPED_LABEL], laterStamp, "late settle(true) must never clear a later Stop");
+  assert.equal(Number(afterLateConfirm.labels?.[OWNER_ACTION_SEQ_LABEL]), laterStop.seq, "late settle(true) must never regress sequence");
+  assert.throws(
+    () => runner.send(lead.id, "wake-after-later-stop", { serverPing: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+
+  // Subcase 2: Out-of-order confirmations & failures: newer resume confirms first (clears Stop, sets seq=R2);
+  // older pending resume then fails or confirms late without restoring Stop or regressing sequence.
+  const r1 = runner.beginOwnerAction(lead.id, "resume");
+  const r2 = runner.beginOwnerAction(lead.id, "resume");
+  runner.send(lead.id, "overlap-resume-1", { owner: true, ownerActionSeq: r1.seq });
+  const r1Receipt = pendingReceipts.at(-1).receipt;
+  runner.send(lead.id, "overlap-resume-2", { owner: true, ownerActionSeq: r2.seq });
+  const r2Receipt = pendingReceipts.at(-1).receipt;
+
+  // Still stopped while both are pending.
+  assert.equal((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL], laterStamp);
+
+  // Newer r2 confirms first.
+  r2Receipt.settle(true);
+  let snap = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(snap.labels?.[OWNER_STOPPED_LABEL] ?? "", "", "confirmed newer resume clears Stop");
+  assert.equal(Number(snap.labels?.[OWNER_ACTION_SEQ_LABEL]), r2.seq);
+
+  // Older r1 fails asynchronously -> must NOT restore Stop or regress sequence.
+  r1Receipt.settle(false);
+  snap = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(snap.labels?.[OWNER_STOPPED_LABEL] ?? "", "", "older async failure must not restore Stop after newer confirmed resume");
+  assert.equal(Number(snap.labels?.[OWNER_ACTION_SEQ_LABEL]), r2.seq);
+  activeTurns.get(lead.id)?.finish();
+
+  // Subcase 3: Earlier in-flight Stop (seq=S) vs later pending resume (seq=R): Stop stamps while R is pending,
+  // then R confirms -> clears Stop and advances sequence; and late older R_old settle(true) never regresses seq.
+  const sInFlight = runner.beginOwnerAction(lead.id, "stop");
+  const rOlder = runner.beginOwnerAction(lead.id, "resume");
+  const rNewer = runner.beginOwnerAction(lead.id, "resume");
+
+  runner.send(lead.id, "ordered-r-older", { owner: true, ownerActionSeq: rOlder.seq });
+  const rOlderReceipt = pendingReceipts.at(-1).receipt;
+  runner.send(lead.id, "ordered-r-newer", { owner: true, ownerActionSeq: rNewer.seq });
+  const rNewerReceipt = pendingReceipts.at(-1).receipt;
+
+  // Earlier Stop lands while rOlder and rNewer are still unconfirmed -> NOT superseded yet!
+  const sStamp = "2027-01-01T10:16:00.000Z";
+  const sApplied = runner.updateLabelsIf(lead.id, {
+    labels: { [OWNER_STOPPED_LABEL]: sStamp },
+    ifLabels: { [OWNER_STOPPED_LABEL]: [""] },
+    ownerAction: { kind: "stop", seq: sInFlight.seq },
+  });
+  assert.equal(sApplied.applied, true, "earlier Stop must not be superseded by unconfirmed pending resume");
+  assert.equal((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL], sStamp);
+
+  // Newer resume confirms -> clears earlier Stop and advances durable seq to rNewer.seq.
+  rNewerReceipt.settle(true);
+  snap = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(snap.labels?.[OWNER_STOPPED_LABEL] ?? "", "", "confirmed later resume clears earlier Stop");
+  assert.equal(Number(snap.labels?.[OWNER_ACTION_SEQ_LABEL]), rNewer.seq);
+
+  // Older resume confirms late -> sequence stays monotonic at rNewer.seq!
+  rOlderReceipt.settle(true);
+  snap = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(snap.labels?.[OWNER_STOPPED_LABEL] ?? "", "");
+  assert.equal(Number(snap.labels?.[OWNER_ACTION_SEQ_LABEL]), rNewer.seq, "late older confirmation must not regress sequence");
+  activeTurns.get(lead.id)?.finish();
 });

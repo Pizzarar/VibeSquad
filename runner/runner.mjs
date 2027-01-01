@@ -4069,9 +4069,31 @@ export class Runner {
     }
   }
 
+  _confirmOrderedOwnerDelivery(id, orderedOwnerSeq) {
+    if (!Number.isSafeInteger(orderedOwnerSeq) || !this.store.exists(id)) return false;
+    const st = this._getOwnerOrder(id);
+    if (st.latestStopSeq > orderedOwnerSeq) return false;
+    if (orderedOwnerSeq > st.latestResumeSeq) st.latestResumeSeq = orderedOwnerSeq;
+    const cur = projectedLabels(this._fold(id)?.meta);
+    const prevStopped = String(cur[OWNER_STOPPED_LABEL] ?? '').trim();
+    const prevSeqRaw = String(cur[OWNER_ACTION_SEQ_LABEL] ?? '').trim();
+    const prevSeq = parseOwnerActionSeq(prevSeqRaw);
+    const nextSeq = Math.max(orderedOwnerSeq, prevSeq);
+    if (prevStopped) {
+      this.store.append(id, 'meta', {
+        patch: { labels: { [OWNER_STOPPED_LABEL]: '', [OWNER_ACTION_SEQ_LABEL]: String(nextSeq) } },
+      });
+      st.lastClear = { seq: orderedOwnerSeq, prev: prevStopped };
+    } else if (nextSeq > prevSeq) {
+      this.store.append(id, 'meta', {
+        patch: { labels: { [OWNER_ACTION_SEQ_LABEL]: String(nextSeq) } },
+      });
+    }
+    return true;
+  }
+
   _deliverWithOwnerConfirm(job, entry, text, images = [], ownerReceipt) {
     const orderedOwnerSeq = job.owner === true && Number.isSafeInteger(job.ownerActionSeq) ? job.ownerActionSeq : null;
-    let clearedStop = null;
     if (orderedOwnerSeq !== null && this.store.exists(job.id)) {
       const st = this._getOwnerOrder(job.id);
       if (st.latestStopSeq > orderedOwnerSeq) {
@@ -4079,56 +4101,36 @@ export class Runner {
         job.deliveryResult = 'dropped';
         return false;
       }
-      if (this._isOwnerStopped(job.id)) {
-        const cur = projectedLabels(this._fold(job.id)?.meta);
-        const prevStopped = String(cur[OWNER_STOPPED_LABEL] ?? '').trim();
-        if (prevStopped) {
-          const prevSeqRaw = String(cur[OWNER_ACTION_SEQ_LABEL] ?? '').trim();
-          const nextSeq = Math.max(orderedOwnerSeq, parseOwnerActionSeq(prevSeqRaw));
-          this.store.append(job.id, 'meta', {
-            patch: { labels: { [OWNER_STOPPED_LABEL]: '', [OWNER_ACTION_SEQ_LABEL]: String(nextSeq) } },
-          });
-          clearedStop = { prevStopped, prevSeqRaw };
-        }
-      }
     }
-    const restoreClearedStop = () => {
-      if (!clearedStop) return;
-      try {
-        const cur = projectedLabels(this._fold(job.id)?.meta);
-        if (!String(cur[OWNER_STOPPED_LABEL] ?? '').trim()) {
-          this.store.append(job.id, 'meta', {
-            patch: {
-              labels: {
-                [OWNER_STOPPED_LABEL]: clearedStop.prevStopped,
-                ...(clearedStop.prevSeqRaw ? { [OWNER_ACTION_SEQ_LABEL]: clearedStop.prevSeqRaw } : {}),
-              },
-            },
-          });
+    const trackedReceipt = ownerReceipt && orderedOwnerSeq !== null ? {
+      pending: () => ownerReceipt.pending(),
+      settle: (confirmed) => {
+        const wasPending = ownerReceipt.pending();
+        ownerReceipt.settle(confirmed);
+        if (confirmed === true && wasPending) {
+          this._confirmOrderedOwnerDelivery(job.id, orderedOwnerSeq);
         }
-      } catch { /* log gone */ }
-    };
+      },
+    } : ownerReceipt;
     let delivered;
     try {
-      delivered = this._deliver(entry, text, images, ownerReceipt);
+      delivered = this._deliver(entry, text, images, trackedReceipt);
     } catch (err) {
-      restoreClearedStop();
       job.deliveryResult = 'failed';
       throw err;
     }
     if (!delivered) {
-      restoreClearedStop();
-      ownerReceipt?.settle(false);
+      trackedReceipt?.settle(false);
+      job.deliveryResult = 'failed';
+      return false;
+    }
+    if (trackedReceipt && job.ownerInput !== undefined && this._fold(job.id)?.ownerInputs.get(job.ownerInput)?.undelivered === true) {
       job.deliveryResult = 'failed';
       return false;
     }
     job.deliveryResult = 'delivered';
-    if (orderedOwnerSeq !== null && this.store.exists(job.id)) {
-      const st = this._getOwnerOrder(job.id);
-      if (st.latestStopSeq <= orderedOwnerSeq) {
-        if (orderedOwnerSeq > st.latestResumeSeq) st.latestResumeSeq = orderedOwnerSeq;
-        if (clearedStop) st.lastClear = { seq: orderedOwnerSeq, prev: clearedStop.prevStopped };
-      }
+    if (!trackedReceipt && orderedOwnerSeq !== null) {
+      this._confirmOrderedOwnerDelivery(job.id, orderedOwnerSeq);
     }
     return true;
   }
