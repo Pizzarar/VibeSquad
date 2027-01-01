@@ -82,53 +82,58 @@ function baseRoutes(teamsHandler) {
   ];
 }
 
-test("idea-3574 (c): phone worker link while /api/teams is pending shows neutral loading state", { skip, timeout: 60_000 }, async (t) => {
+// withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522 / idea-4939 / idea-4947).
+test("idea-3574 (c): phone worker link while /api/teams is pending shows neutral loading state", { skip }, async (t) => {
   const holdTeams = Promise.withResolvers();
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const { page } = await openPage({
-      routeHandlers: baseRoutes(async (r) => {
-        await holdTeams.promise;
-        return r.fulfill({ json: TEAMS_REGISTRY });
-      }),
-      url: `${baseUrl}/?team=vibesquad&agent=rn-w1`,
-      contextOptions: { viewport: { width: 390, height: 844 } },
-      initScript: initScript(AGENTS),
-    });
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    try {
+      const { page } = await openPage({
+        routeHandlers: baseRoutes(async (r) => {
+          await holdTeams.promise;
+          return r.fulfill({ json: TEAMS_REGISTRY });
+        }),
+        url: `${baseUrl}/?team=vibesquad&agent=rn-w1`,
+        contextOptions: { viewport: { width: 390, height: 844 } },
+        initScript: initScript(AGENTS),
+      });
 
-    await page.getByTestId("phone-cockpit").waitFor({ timeout: 10_000 });
-    await page.waitForTimeout(800);
+      await page.getByTestId("phone-cockpit").waitFor({ timeout: 10_000 });
+      await page.waitForTimeout(800);
 
-    const loading = await page.evaluate(() => {
-      const dot = document.querySelector('[data-testid="phone-health-dot"]');
-      const workerHead = document.querySelector('[data-testid="phone-worker-head"]');
-      const squadPill = document.querySelector('[data-testid="phone-squad-pill"]');
-      const empty = document.querySelector('[data-testid="phone-empty"]');
-      return {
-        dotExists: !!dot,
-        dotIsOk: dot ? dot.classList.contains("ok") : false,
-        workerHeadText: workerHead?.textContent?.trim() ?? "",
-        squadPillText: squadPill?.textContent?.trim() ?? "",
-        emptyText: empty?.textContent?.trim() ?? "",
-        bodyText: document.body.innerText,
-      };
-    });
+      const loading = await page.evaluate(() => {
+        const dot = document.querySelector('[data-testid="phone-health-dot"]');
+        const workerHead = document.querySelector('[data-testid="phone-worker-head"]');
+        const squadPill = document.querySelector('[data-testid="phone-squad-pill"]');
+        const empty = document.querySelector('[data-testid="phone-empty"]');
+        return {
+          dotExists: !!dot,
+          dotIsOk: dot ? dot.classList.contains("ok") : false,
+          workerHeadText: workerHead?.textContent?.trim() ?? "",
+          squadPillText: squadPill?.textContent?.trim() ?? "",
+          emptyText: empty?.textContent?.trim() ?? "",
+          bodyText: document.body.innerText,
+        };
+      });
 
-    assert.equal(loading.dotExists, true, "health dot must remain visible while teams are loading");
-    assert.equal(loading.dotIsOk, false, `must not show green live dot while teams are loading (got dotExists=${loading.dotExists}, dotIsOk=${loading.dotIsOk})`);
-    assert.ok(!loading.workerHeadText.includes("rn-w1"), `must not show raw id rn-w1 as title while loading (got ${JSON.stringify(loading.workerHeadText)})`);
-    assert.ok(!loading.bodyText.includes("That worker isn't running anymore."), `must not claim worker is gone while loading (got ${JSON.stringify(loading.emptyText)})`);
-    assert.match(loading.emptyText, /Loading…/, `should show neutral loading message (got ${JSON.stringify(loading.emptyText)})`);
+      assert.equal(loading.dotExists, true, "health dot must remain visible while teams are loading");
+      assert.equal(loading.dotIsOk, false, `must not show green live dot while teams are loading (got dotExists=${loading.dotExists}, dotIsOk=${loading.dotIsOk})`);
+      assert.ok(!loading.workerHeadText.includes("rn-w1"), `must not show raw id rn-w1 as title while loading (got ${JSON.stringify(loading.workerHeadText)})`);
+      assert.ok(!loading.bodyText.includes("That worker isn't running anymore."), `must not claim worker is gone while loading (got ${JSON.stringify(loading.emptyText)})`);
+      assert.match(loading.emptyText, /Loading…/, `should show neutral loading message (got ${JSON.stringify(loading.emptyText)})`);
 
-    holdTeams.resolve();
-    await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
-    await page.locator(".drawer-shell").waitFor({ timeout: 10_000 });
-    assert.match(await page.getByTestId("phone-worker-head").innerText(), /Desk1 · Worker one/);
-    assert.equal(await page.getByTestId("phone-health-dot").evaluate((el) => el.classList.contains("ok")), true, "live dot appears once teams load");
+      holdTeams.resolve();
+      await page.getByTestId("phone-worker-head").waitFor({ timeout: 10_000 });
+      await page.locator(".drawer-shell").waitFor({ timeout: 10_000 });
+      assert.match(await page.getByTestId("phone-worker-head").innerText(), /Desk1 · Worker one/);
+      assert.equal(await page.getByTestId("phone-health-dot").evaluate((el) => el.classList.contains("ok")), true, "live dot appears once teams load");
+    } finally {
+      holdTeams.resolve();
+    }
   });
 });
 
-test("idea-3574 (c)/idea-3612: once teams load, a missing worker in a known project opens Overlord with finished note; when /api/teams fails, never claim gone", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("idea-3574 (c)/idea-3612: once teams load, a missing worker in a known project opens Overlord with finished note; when /api/teams fails, never claim gone", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     // Loaded & genuinely missing worker in a known project -> Overlord chat with finished note (idea-3612), no raw id, stale agent param cleared.
     const { page: p1 } = await openPage({
       routeHandlers: baseRoutes((r) => r.fulfill({ json: TEAMS_REGISTRY })),
@@ -181,8 +186,8 @@ test("idea-3574 (c)/idea-3612: once teams load, a missing worker in a known proj
   });
 });
 
-test("idea-3574 (e): phone Forward returns to worker chat with Back to Decide; Back/Forward/Back and Buddy/Overlord work", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("idea-3574 (e): phone Forward returns to worker chat with Back to Decide; Back/Forward/Back and Buddy/Overlord work", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: baseRoutes((r) => r.fulfill({ json: TEAMS_REGISTRY })),
       url: `${baseUrl}/?team=vibesquad`,
@@ -285,8 +290,8 @@ test("idea-3574 (e): phone Forward returns to worker chat with Back to Decide; B
 });
 
 for (const width of [390, 320]) {
-  test(`idea-3545 (4): phone header buttons are >=44px tall with no overflow at ${width}px wide`, { skip, timeout: 60_000 }, async (t) => {
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  test(`idea-3545 (4): phone header buttons are >=44px tall with no overflow at ${width}px wide`, { skip }, async (t) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
         routeHandlers: baseRoutes((r) => r.fulfill({ json: TEAMS_REGISTRY })),
         url: `${baseUrl}/?team=vibesquad&agent=rn-w1`,
@@ -343,8 +348,8 @@ for (const width of [390, 320]) {
   });
 }
 
-test("M1: failed /api/teams shows Retry (>=44px) on worker link and plain /, recovers via Retry and auto-refresh, and keeps loaded content on later refresh failure", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("M1: failed /api/teams shows Retry (>=44px) on worker link and plain /, recovers via Retry and auto-refresh, and keeps loaded content on later refresh failure", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     // 1. Worker link: fail first, tap Retry (44px+) after server recovers -> shows linked worker chat.
     let fail = true;
     let teamsHits = 0;
@@ -412,8 +417,8 @@ test("M1: failed /api/teams shows Retry (>=44px) on worker link and plain /, rec
   });
 });
 
-test("m3: worker gone opened from Decide points to Back to Decide and shows Worker not found", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("m3: worker gone opened from Decide points to Back to Decide and shows Worker not found", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     let agents = [...AGENTS];
     const { page } = await openPage({
       routeHandlers: baseRoutes((r) => r.fulfill({ json: TEAMS_REGISTRY })),
@@ -442,8 +447,8 @@ test("m3: worker gone opened from Decide points to Back to Decide and shows Work
   });
 });
 
-test("m2: popstate does not steal focus from the composer while typing", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("m2: popstate does not steal focus from the composer while typing", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       routeHandlers: baseRoutes((r) => r.fulfill({ json: TEAMS_REGISTRY })),
       url: `${baseUrl}/?team=vibesquad&agent=rn-w1`,
@@ -488,8 +493,8 @@ const openWorkerFromDecide = async (page) => {
   await page.waitForTimeout(200);
 };
 
-test("phone: switching squad with a worker chat open goes to that squad and stays there", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("phone: switching squad with a worker chat open goes to that squad and stays there", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openTwoTeams(openPage, baseUrl, "/?team=vibesquad");
     await openWorkerFromDecide(page);
     const before = await page.evaluate(() => history.length);
@@ -514,8 +519,8 @@ test("phone: switching squad with a worker chat open goes to that squad and stay
   });
 });
 
-test("phone: closing a worker chat takes its history entry with it, so the next Back is not dead", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("phone: closing a worker chat takes its history entry with it, so the next Back is not dead", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openTwoTeams(openPage, baseUrl, "/?team=vibesquad");
     await page.getByTestId("phone-cockpit").waitFor({ timeout: 10_000 });
     await page.waitForTimeout(300);
@@ -543,8 +548,8 @@ test("phone: closing a worker chat takes its history entry with it, so the next 
   });
 });
 
-test("idea-3661: Phone Decide shows load-error heading instead of 0 asks and 320px pill never truncates", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+test("idea-3661: Phone Decide shows load-error heading instead of 0 asks and 320px pill never truncates", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const skin of ["off", "final-mock"]) {
       const { page } = await openPage({
         routeHandlers: [
