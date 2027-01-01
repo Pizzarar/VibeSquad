@@ -1131,11 +1131,52 @@ export async function recordChatDelegationOutcome(scope, agentId, outcomeInput =
   }
 }
 
+function isSchedulerAgentSnapshot(agent) {
+  const labels = agent && typeof agent === "object" ? agent.labels : null;
+  if (!labels || typeof labels !== "object") return false;
+  const attempt = labels["vs.scheduler-attempt"];
+  return attempt !== false && Boolean(clean(attempt));
+}
+
+function classifySpecialistTeamOwner(team) {
+  const key = clean(team?.dispatchKey);
+  if (!key) return "unknown";
+  if (key.startsWith("work:") && key.length > 5) return "scheduler";
+  if (key.startsWith("chat:") && key.length > 5) return "chat";
+  return "unknown";
+}
+
+async function inspectTeamForBootReconcile(team, opts) {
+  const owner = classifySpecialistTeamOwner(team);
+  if (owner !== "chat") {
+    return { eligible: false, owner, snapshots: new Map() };
+  }
+  const snapshots = new Map();
+  if (typeof opts.getAgent === "function") {
+    for (const m of team.members) {
+      if (!m.agentId || snapshots.has(m.agentId)) continue;
+      try {
+        const agent = await opts.getAgent(m.agentId);
+        if (isSchedulerAgentSnapshot(agent)) {
+          return { eligible: false, owner: "mixed", snapshots };
+        }
+        snapshots.set(m.agentId, { ok: true, agent });
+      } catch {
+        // Cannot verify member ownership while runner lookup fails: fail closed so
+        // boot reconcile never closes or archives a potentially scheduler-owned/mixed team.
+        return { eligible: false, owner: "unknown", snapshots };
+      }
+    }
+  }
+  return { eligible: true, owner: "chat", snapshots };
+}
+
 /**
  * Restart & failure recovery for a One Chat scope:
  * 1. Replays pending durable recovery entries (chat-spawn, chat-outcome, close, archive, history-log).
- * 2. Reconciles any still-open specialist teams against current agent snapshots (e.g. a worker that
- *    finished, errored, or was archived while the server was restarting) and auto-closes completed teams.
+ * 2. Reconciles any still-open chat-owned specialist teams against current agent snapshots (e.g. a worker
+ *    that finished, errored, or was archived while the server was restarting) and auto-closes completed teams,
+ *    skipping scheduler-owned, mixed-ownership, and unknown-ownership teams.
  */
 export async function reconcileSpecialistTeams(scope, opts = {}) {
   const { teamId, laneId } = resolveScope(scope, opts);
@@ -1245,13 +1286,17 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
     }
   }
 
-  // 2. Reconcile open teams against authoritative completion reports and agent snapshots.
+  // 2. Reconcile open chat-owned teams against authoritative completion reports and agent snapshots.
   //    Never infer success ("done") from idle, closed, or archived status without an authoritative done report.
   //    Never settle active resumable failed/cancelled workers; settle only when non-done members are unattended/final
   //    (archived, abandoned, or missing after already reaching a terminal state).
+  //    Skip scheduler-owned ("work:..."), mixed-ownership, and unknown-ownership teams so boot reconcile
+  //    never closes or archives them ahead of the scheduler.
   if (typeof opts.getDoneReport === "function" || typeof opts.getAgent === "function") {
     const openTeams = listSpecialistTeams(scope, { open: true }, opts);
     for (const team of openTeams) {
+      const inspection = await inspectTeamForBootReconcile(team, opts);
+      if (!inspection.eligible) continue;
       for (const m of team.members) {
         if (!m.agentId || m.status === "done" || m.final === true) continue;
 
@@ -1281,16 +1326,9 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
           continue;
         }
 
-        let agent = null;
-        let agentLookupSucceeded = false;
-        if (typeof opts.getAgent === "function") {
-          try {
-            agent = await opts.getAgent(m.agentId);
-            agentLookupSucceeded = true;
-          } catch {
-            agentLookupSucceeded = false;
-          }
-        }
+        const cachedSnap = inspection.snapshots.get(m.agentId);
+        const agent = cachedSnap ? cachedSnap.agent : null;
+        const agentLookupSucceeded = Boolean(cachedSnap?.ok);
 
         if (report && report.status === "failed") {
           const st = agent ? lower(agent.status) : "";
