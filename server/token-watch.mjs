@@ -12,7 +12,8 @@ import { effectiveAgentRole, isRetiredAgent, isRetiredRole } from "./identity.mj
 import { sharedRunnerBackend } from "./backend/index.mjs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { resolveCappedProvidersPath } from "./provider-failover.mjs";
+import { resolveCappedProvidersPath, spawnFamily } from "./provider-failover.mjs";
+import { liveQuotaUsage } from "./limits-read.mjs";
 import { resolveTeamsFilePath } from "./teams-file.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import {
@@ -27,7 +28,9 @@ import {
   hasCappedRetryIntent,
   isAgentNotFoundError,
   isRunnerTransportError,
+  leadProviderCapped,
   leadUsedTokens,
+  loadLeadThresholds,
   loadTeamsConfig,
   parseCappedRetryState,
   resolveTeamAndLane,
@@ -134,10 +137,89 @@ export function startTokenWatcher({
   const buddyCrossing = createCrossingTracker({ lifeCap: Infinity });
 
   const isOwnerStopped = (a) => Boolean(String(a?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim());
+  const isMidTurn = (a) => {
+    const status = String(a?.status ?? "").trim().toLowerCase();
+    return status === "running" || status === "starting" || status === "initializing" || status === "queued";
+  };
   const hasPendingCappedRetry = (a) => Boolean(a && !isOwnerStopped(a) && (hasCappedRetryIntent(a.labels) || transportRetryLeads.has(a.id)));
   const isClosedQuotaLead = (a, quota = null) =>
     Boolean(a && !a.archivedAt && !isOwnerStopped(a) && a.status === "closed" && effectiveAgentRole({ labels: a.labels ?? {} }) === "lead" &&
       (Boolean(quota) || hasPendingCappedRetry(a)));
+
+  // H1 running side: an owner-stopped lead whose cancellation failed or whose turn is still in-flight
+  // must never run unmanaged past hard cap or quota. Cancel via the existing runner.cancelAgent path
+  // with the lead's wake record (no owner authority), preserving vs.owner-stopped with no successor spawn or wake.
+  async function readOwnerStoppedRunningLead(id, fallback) {
+    const fetched = await readFreshAgent(id);
+    if (fetched === undefined && id.startsWith("rn-")) return undefined;
+    const fresh = fetched ?? (id.startsWith("rn-") ? null : fallback);
+    const cached = live.get(id);
+    if (stopped || !fresh || !canAutomate(id, fresh) || fresh.archivedAt || isRetiredRole(fresh.labels?.role) ||
+        effectiveAgentRole(fresh) !== "lead" || !isOwnerStopped(fresh) || !isMidTurn(fresh) ||
+        (cached && !canAutomate(id, cached))) return null;
+    return fresh;
+  }
+
+  function isOwnerStoppedLeadOverQuota(fresh, quotaExhausted) {
+    if (quotaExhausted) {
+      if (typeof quotaExhausted === "object") {
+        const qAgentId = String(quotaExhausted.agentId ?? "").trim();
+        const leadPool = spawnFamily(fresh?.provider, fresh?.model);
+        const qPool = String(quotaExhausted.pool ?? "").trim() || spawnFamily(quotaExhausted.provider, quotaExhausted.model);
+        if ((!qAgentId || qAgentId === String(fresh.id).trim()) && (!leadPool || !qPool || qPool === leadPool)) {
+          return true;
+        }
+      } else {
+        return true;
+      }
+    }
+    const resolvedHome = (typeof baseHome === "function" ? baseHome() : baseHome) || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+    const capsPath = process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH || (baseHome ? join(resolvedHome, "capped-providers.json") : resolveCappedProvidersPath({}));
+    const realCapFile = !baseHome && !process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH && isForbiddenRealHome(capsPath);
+    let usageProviders = null;
+    try {
+      const liveQuota = liveQuotaUsage({ home: resolvedHome, now: now() });
+      if (Array.isArray(liveQuota)) usageProviders = liveQuota;
+    } catch { /* live quota optional */ }
+    const capOpts = {
+      now: now(),
+      ...(capsPath && !isForbiddenRealHome(capsPath) ? { cappedProvidersPath: capsPath } : {}),
+      ...(realCapFile ? { ignoreDiskCaps: true } : {}),
+      ...(usageProviders ? { usageProviders } : {}),
+    };
+    return leadProviderCapped(fresh, capOpts, profilesPath)?.capped === true;
+  }
+
+  async function enforceOwnerStoppedRunningLead(agent, { quotaExhausted = null } = {}) {
+    const fresh = await readOwnerStoppedRunningLead(agent.id, agent);
+    if (fresh === undefined) return { stage: "stopped", triggered: false, transportError: true };
+    if (!fresh) return null;
+    if (isAsleep(fresh)) return { stage: "stopped", triggered: false, asleep: true };
+    const { teamId, teamDef } = resolveTeamAndLane(fresh, rootDir);
+    const { hardCapTokens } = loadLeadThresholds(teamDef || teamId, rootDir);
+    const freshUsed = leadUsedTokens(fresh);
+    const rawUsed = freshUsed > 0 ? freshUsed : leadUsedTokens(agent);
+    const overHardCap = rawUsed >= hardCapTokens;
+    const overQuota = isOwnerStoppedLeadOverQuota(fresh, quotaExhausted);
+    if (!overHardCap && !overQuota) {
+      return { stage: "stopped", triggered: false, usedTokens: rawUsed };
+    }
+    const reason = overHardCap ? "hard-cap" : "quota";
+    if (typeof runner.cancelAgent !== "function") {
+      return { stage: "stopped", triggered: false, reason, usedTokens: rawUsed };
+    }
+    const wake = mergeWakeFields(snapshotWake(fresh.id, fresh));
+    try {
+      await withWakeOrigins(snapshotWake(fresh.id, fresh), () => runner.cancelAgent(fresh.id, wake));
+      return { stage: `stopped-${reason}-cancel`, triggered: true, cancelled: true, reason, usedTokens: rawUsed };
+    } catch (err) {
+      if (/is not running/i.test(String(err?.message ?? ""))) {
+        return { stage: "stopped", triggered: false, reason, usedTokens: rawUsed };
+      }
+      console.warn(`[vibesquad] owner-stopped running lead cancel ${fresh.id} (${reason}): ${err?.message ?? err}`);
+      return { stage: `stopped-${reason}-cancel`, triggered: false, cancelled: false, reason, usedTokens: rawUsed, error: err?.message ?? String(err) };
+    }
+  }
 
   // A handoff can message a successor or a worker. Recheck the initiating
   // Lead across coordinator awaits, independently of the destination.
@@ -443,6 +525,14 @@ export function startTokenWatcher({
       return { role: "skip" };
     }
     if (role === "lead") {
+      if (isOwnerStopped(agent)) {
+        transportRetryLeads.delete(agent.id);
+        clearCappedRetryTimer(agent.id);
+        clearCompactWaitTimer(agent.id);
+        clearClaimTimer(agent.id);
+        const stoppedResult = await enforceOwnerStoppedRunningLead(agent, { quotaExhausted });
+        return stoppedResult ? { role, result: stoppedResult } : { role: "skip" };
+      }
       // Includes hard-cap and claim timers, and orphaned predecessor retries.
       const fresh = await automationSnapshot(agent.id, agent, { allowClosed: allowClosedLeadQuota, quotaExit: Boolean(quotaExhausted) || transportRetryLeads.has(agent.id), distinguishTransient: true });
       if (fresh === undefined) {
@@ -454,6 +544,10 @@ export function startTokenWatcher({
       if (!fresh) {
         transportRetryLeads.delete(agent.id);
         clearCappedRetryTimer(agent.id);
+        if (isMidTurn(agent)) {
+          const stoppedResult = await enforceOwnerStoppedRunningLead(agent, { quotaExhausted });
+          if (stoppedResult) return { role, result: stoppedResult };
+        }
         return { role: "skip" };
       }
       if (fresh.status === "closed" && !quotaExhausted && !hasPendingCappedRetry(fresh)) {
@@ -561,7 +655,7 @@ export function startTokenWatcher({
     if (!fromId || fromId === succ.id || !canAutomate(succ.id, succ)) return;
     if (!removed && !succ.archivedAt && !isRetiredAgent(succ) && effectiveAgentRole(succ) === "lead") return;
     const pred = live.get(fromId);
-    if (!pred || pred.archivedAt || (effectiveAgentRole(pred) !== "lead" && !isClosedQuotaLead(pred)) || pred.labels?.[CAPPED_HANDOFF_LABEL] !== "1") return;
+    if (!pred || pred.archivedAt || isOwnerStopped(pred) || (effectiveAgentRole(pred) !== "lead" && !isClosedQuotaLead(pred)) || pred.labels?.[CAPPED_HANDOFF_LABEL] !== "1") return;
     if (busy.has(fromId)) { recheck.add(fromId); leadRecheck.add(fromId); return; }
     runEvaluate(pred, "agent");
   }
@@ -668,6 +762,13 @@ export function startTokenWatcher({
   }
   // idea-2910 r3 (H1): re-evaluate a capped lead whose stamp was claimed elsewhere once the claim window is up.
   const claimTimers = new Map();
+  function clearClaimTimer(id) {
+    const t = claimTimers.get(id);
+    if (t) {
+      clearTimeout(t);
+      claimTimers.delete(id);
+    }
+  }
   function armClaimTimer(id, ms) {
     if (claimTimers.has(id)) return;
     const t = setTimeout(() => {
@@ -1000,6 +1101,7 @@ export function startTokenWatcher({
       recordedBuddyAutoCompactSeq.delete(ev.agentId);
       if (typeof coord.clearLeadAutoCompactState === "function") coord.clearLeadAutoCompactState(ev.agentId);
       clearCompactWaitTimer(ev.agentId);
+      clearClaimTimer(ev.agentId);
       transportRetryLeads.delete(ev.agentId);
       clearCappedRetryTimer(ev.agentId);
       clearAsleepCappedRetry(ev.agentId);
@@ -1079,9 +1181,26 @@ export function startTokenWatcher({
       }
       reviveCappedPredecessor(agent, false);
       if (isOwnerStopped(agent)) {
+        clearCompactWaitTimer(agent.id);
+        clearClaimTimer(agent.id);
         cancelLeadCappedRetry(agent.id, agent, "capped retry clear (owner-stopped)").catch((e) =>
           console.warn(`[vibesquad] owner-stopped capped-retry ${agent.id}: ${e?.message ?? e}`),
         );
+        if (effectiveAgentRole(agent) !== "lead" || agent.archivedAt || isRetiredRole(agent.labels?.role) || !isMidTurn(agent)) {
+          continue;
+        }
+        if (busy.has(agent.id)) {
+          if (leadQuotaExit) {
+            pendingLeadQuota.set(agent.id, leadQuotaExit);
+            recheck.add(agent.id);
+            leadRecheck.add(agent.id);
+          } else if (!isOwnerStopped(previous) || leadUsedTokens(agent) > leadUsedTokens(previous)) {
+            recheck.add(agent.id);
+            leadRecheck.add(agent.id);
+          }
+          continue;
+        }
+        runEvaluate(live.get(agent.id) ?? agent, source, leadQuotaExit ? { quotaExhausted: leadQuotaExit } : undefined);
         continue;
       }
       const isLeadQuota = Boolean(leadQuotaExit && isLeadEventAgent(agent));
