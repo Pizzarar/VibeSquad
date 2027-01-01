@@ -4555,6 +4555,24 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     };
 
+    const isGenuineAgentAbsence = (err: unknown): boolean =>
+      isAgentNotFoundError(err) || (err as { code?: unknown } | null)?.code === "AGENT_NOT_FOUND";
+
+    /**
+     * Strict agent lookup that distinguishes genuine absence (404 / AGENT_NOT_FOUND / null response -> null)
+     * from runner/daemon lookup failures (re-thrown so callers fail closed and preserve unresolved state).
+     */
+    const snapStrict = async (paseo: Paseo, id: string): Promise<AgentSnap | null> => {
+      try {
+        const r = await paseo.agents.ref(id).refresh();
+        const a = r?.agent;
+        return a ? ({ ...a, labels: a.labels ?? {} } as AgentSnap) : null;
+      } catch (err) {
+        if (isGenuineAgentAbsence(err)) return null;
+        throw err;
+      }
+    };
+
     const labelsFor = async (paseo: Paseo, agent: { id: string; title: string | null; labels?: Labels }) => {
       const s = await snap(paseo, agent.id);
       if (s) return { snap: s, labels: s.labels ?? {}, fromPayload: false };
@@ -4832,8 +4850,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const getDoneReport = async (agentId: string, ctx?: { team?: any; member?: any }) => {
             const entry = doneIndex.get(agentId);
             if (!entry) return null;
+            let agentSnap: AgentSnap | null;
+            try {
+              agentSnap = await snapStrict(paseo, agentId);
+            } catch {
+              // Lookup failure: cannot verify live status or lastPromptAt (rework); fail closed.
+              return null;
+            }
             if (entry.silent === true) {
-              const valid = await validateSilentSpecialistDone(paseo, agentId, entry, scope, getAuthorSnap);
+              const valid = await validateSilentSpecialistDone(paseo, agentId, entry, scope, (id) => snapStrict(paseo, id), agentSnap);
               if (!valid) return null;
             }
             const failed = entryReportsFailure(entry);
@@ -4843,11 +4868,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               summary: String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300),
               ...(reportTs ? { ts: reportTs } : {}),
             };
-            const agentSnap = await getAuthorSnap(agentId);
-            const promptMs = parseStrictTimestampMs(agentSnap?.lastPromptAt ?? null);
-            const reportMs = reportTs ? parseStrictReportTsMs(reportTs) : NaN;
-            if (promptMs !== null && (!Number.isFinite(reportMs) || promptMs > reportMs)) {
-              return null;
+            if (agentSnap) {
+              const rawPrompt = agentSnap.lastPromptAt;
+              const hasRawPrompt = rawPrompt !== undefined && rawPrompt !== null && String(rawPrompt).trim() !== "";
+              const promptMs = parseStrictTimestampMs(rawPrompt ?? null);
+              const reportMs = reportTs ? parseStrictReportTsMs(reportTs) : NaN;
+              if (hasRawPrompt && promptMs === null) {
+                return null;
+              }
+              if (promptMs !== null && (!Number.isFinite(reportMs) || promptMs > reportMs)) {
+                return null;
+              }
             }
             if (!failed && ctx?.member && isFreshDoneReplay(ctx.member, report, agentSnap)) {
               doneReported.add(agentId);
@@ -4860,8 +4891,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               if (!entry || entryReportsFailure(entry)) {
                 return { archived: false, reason: "no-done-report" };
               }
+              // Strict lookup: propagate runner lookup errors so archive recovery stays pending/unresolved
+              // instead of converting a transient failure into null and archiving a reworked worker.
+              const agentSnap = await snapStrict(paseo, agentId);
               if (entry.silent === true) {
-                const valid = await validateSilentSpecialistDone(paseo, agentId, entry, scope, getAuthorSnap);
+                const valid = await validateSilentSpecialistDone(paseo, agentId, entry, scope, (id) => snapStrict(paseo, id), agentSnap);
                 if (!valid) return { archived: false, reason: "no-done-report" };
               }
               const reportTs = String(entry.completedAt ?? entry.ts ?? "").trim();
@@ -4869,11 +4903,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 status: "done" as const,
                 ...(reportTs ? { ts: reportTs } : {}),
               };
-              const agentSnap = await getAuthorSnap(agentId);
-              const promptMs = parseStrictTimestampMs(agentSnap?.lastPromptAt ?? null);
               const reportMs = reportTs ? parseStrictReportTsMs(reportTs) : NaN;
-              if (promptMs !== null && (!Number.isFinite(reportMs) || promptMs > reportMs)) {
-                return { archived: false, reason: "stale-done-report" };
+              if (agentSnap) {
+                const rawPrompt = agentSnap.lastPromptAt;
+                const hasRawPrompt = rawPrompt !== undefined && rawPrompt !== null && String(rawPrompt).trim() !== "";
+                const promptMs = parseStrictTimestampMs(rawPrompt ?? null);
+                if (hasRawPrompt && promptMs === null) {
+                  return { archived: false, reason: "stale-done-report" };
+                }
+                if (promptMs !== null && (!Number.isFinite(reportMs) || promptMs > reportMs)) {
+                  return { archived: false, reason: "stale-done-report" };
+                }
               }
               const team = ctx?.specialistTeamId
                 ? getSpecialistTeam(scope, ctx.specialistTeamId, { homeDir: baseDir() })
@@ -4899,7 +4939,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           };
           await reconcileSpecialistTeams(scope, {
             homeDir: baseDir(),
-            getAgent: (id: string) => snap(paseo, id),
+            getAgent: (id: string) => snapStrict(paseo, id),
             getDoneReport,
             archiveAgent: guardedArchive,
             appendLog: specialistLogAppend,
@@ -8088,7 +8128,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const team = (labels.specialistTeam ? getSpecialistTeam(spScope, labels.specialistTeam, { homeDir: baseDir() }) : null)
           ?? findOpenSpecialistTeamForAgent(spScope, id, { homeDir: baseDir() });
         if (!team || team.state === "closed") return;
-        if (!await isPureChatOwnedTeam(team, (peerId: string) => snap(paseoApi!, peerId), { id, snap: s })) return;
+        if (!await isPureChatOwnedTeam(team, (peerId: string) => snapStrict(paseoApi!, peerId), { id, snap: s })) return;
         const member = team.members.find((m: any) => m.agentId === id || m.memberId === id);
         if (!member || member.status === "done") return;
         const st = String(s.status ?? "").trim().toLowerCase();
