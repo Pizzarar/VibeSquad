@@ -28,7 +28,7 @@ stub("BoringAde", `export const boringStateGlyph = (s) => (s === "running" ? "ru
 stub("demo", "export const demoLog = () => [];");
 stub("demoFlag", "export const DEMO = true;");
 stub("panes", "export const openAgent = () => {};");
-stub("teams", "");
+stub("teams", "export const useTeams = () => 0; export const teamForAgent = () => ({ team: { controller: 'classic' }, laneId: 'bug-chaser' });");
 stub("Timeline", "export const findPinnedTodo = () => null;");
 stub("ui", "export const Ago = () => null; export const useLaneMembers = (lane) => globalThis.__members.filter((m) => (m.laneId ?? '').toLowerCase() === lane.toLowerCase()); export const useTeamMembers = (team) => globalThis.__members.filter((m) => (m.team?.id ?? '').toLowerCase() === team.toLowerCase());");
 stub("condenseReason", "export const condenseReason = (s) => s;");

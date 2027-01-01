@@ -1792,6 +1792,117 @@ test("versioned turns and snapshots keep explicit authority and reject an incomp
   } finally { await s.stop(); }
 });
 
+test("idea-4649: pre-deploy agents without wakeVersion resolve at read time without mutating folds and keep restricted/malformed agents refused", async () => {
+  const { toAgent, newFoldState, feedFoldLine, finishFold } = await import("../server/backend/runner-backend.mjs");
+  const { saveFold } = await import("../runner/fold-index.mjs");
+  const { mayWake, snapshotWake, resolveWakeSources } = await import("../server/wake-origin.mjs");
+  const dir = tmp();
+  const writeRaw = (id, events) => {
+    const file = path.join(dir, `${id}.jsonl`);
+    writeFileSync(file, events.map((e, i) => JSON.stringify({ seq: i + 1, ts: Date.now(), ...e })).join("\n") + "\n");
+    return file;
+  };
+  const files = {
+    ok: writeRaw("rn-legacy-ok", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" } },
+      { type: "status", status: "idle" },
+    ]),
+    exited: writeRaw("rn-legacy-exited", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" } },
+      { type: "exit", code: 0 },
+    ]),
+    plan: writeRaw("rn-legacy-plan", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "lead", permissionMode: "plan" } },
+      { type: "meta", patch: { permissionMode: "auto" } },
+      { type: "status", status: "idle" },
+    ]),
+    readonly: writeRaw("rn-legacy-readonly", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", readOnlySpawn: true } },
+      { type: "status", status: "idle" },
+    ]),
+    v2: writeRaw("rn-legacy-v2", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" }, wakeVersion: 2, wakeOrigins: [] },
+      { type: "status", status: "idle" },
+    ]),
+    v0: writeRaw("rn-legacy-v0", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" }, wakeVersion: 0 },
+      { type: "status", status: "idle" },
+    ]),
+    vNull: writeRaw("rn-legacy-vnull", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" }, wakeVersion: null },
+      { type: "status", status: "idle" },
+    ]),
+    originsOnly: writeRaw("rn-legacy-origins-only", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" }, wakeOrigins: [] },
+      { type: "status", status: "idle" },
+    ]),
+    originsNull: writeRaw("rn-legacy-origins-null", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" }, wakeOrigins: null },
+      { type: "status", status: "idle" },
+    ]),
+    versionOnly: writeRaw("rn-legacy-version-only", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" }, wakeVersion: 1 },
+      { type: "status", status: "idle" },
+    ]),
+    lateV0: writeRaw("rn-legacy-late-v0", [
+      { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" } },
+      { type: "status", status: "idle", wakeVersion: 0 },
+    ]),
+  };
+  const coldRosterSnap = (id, file) => {
+    const st = newFoldState();
+    for (const line of readFileSync(file, "utf8").trim().split("\n")) feedFoldLine(st, line);
+    return finishFold(id, st, dir, {}, null);
+  };
+  const runner = new Runner({ dir, adapters: { claude: fakeAdapter().adapter }, bgProbe: null });
+  try {
+    runner.recoverQueued();
+    for (const [id, file] of [["rn-legacy-ok", files.ok], ["rn-legacy-exited", files.exited]]) {
+      assert.equal(saveFold(runner._fold(id)).wake, undefined, `${id} fold state stays unmutated`);
+      const st = runner.status(id);
+      assert.equal(st.wakeVersion, 1);
+      assert.deepEqual(st.wakeOrigins, []);
+      const snap = toAgent(st);
+      assert.equal(mayWake(snapshotWake(id, snap)), true);
+      assert.deepEqual(await resolveWakeSources({ agent: id, refs: [id] }, () => snap), {});
+      assert.equal(mayWake(snapshotWake(id, coldRosterSnap(id, file))), true);
+    }
+    for (const [id, file] of [["rn-legacy-plan", files.plan], ["rn-legacy-readonly", files.readonly]]) {
+      assert.equal(saveFold(runner._fold(id)).wake, undefined, `${id} fold state stays unmutated`);
+      const snap = toAgent(runner.status(id));
+      assert.equal(snap.wakeVersion, 1);
+      assert.equal(snap.wakeOrigins[0]?.readOnlySpawn, true);
+      assert.equal(mayWake(snapshotWake(id, snap)), false, `${id} stays refused`);
+      assert.equal(mayWake(snapshotWake(id, coldRosterSnap(id, file))), false, `${id} cold roster stays refused`);
+    }
+    for (const [id, file] of [
+      ["rn-legacy-v2", files.v2],
+      ["rn-legacy-v0", files.v0],
+      ["rn-legacy-vnull", files.vNull],
+      ["rn-legacy-origins-only", files.originsOnly],
+      ["rn-legacy-origins-null", files.originsNull],
+      ["rn-legacy-version-only", files.versionOnly],
+      ["rn-legacy-late-v0", files.lateV0],
+    ]) {
+      const snap = toAgent(runner.status(id));
+      assert.equal(mayWake(snapshotWake(id, snap)), false, `${id} stays refused`);
+      assert.equal(mayWake(snapshotWake(id, coldRosterSnap(id, file))), false, `${id} cold roster stays refused`);
+    }
+    // Reviewer L3: mid-run re-fold preserves the legacy projection and restrictions.
+    for (const id of ["rn-legacy-ok", "rn-legacy-plan", "rn-legacy-v2", "rn-legacy-late-v0"]) {
+      runner.folds.delete(id);
+    }
+    assert.equal(mayWake(snapshotWake("rn-legacy-ok", toAgent(runner.status("rn-legacy-ok")))), true);
+    assert.equal(mayWake(snapshotWake("rn-legacy-plan", toAgent(runner.status("rn-legacy-plan")))), false);
+    assert.equal(mayWake(snapshotWake("rn-legacy-v2", toAgent(runner.status("rn-legacy-v2")))), false);
+    assert.equal(mayWake(snapshotWake("rn-legacy-late-v0", toAgent(runner.status("rn-legacy-late-v0")))), false);
+    // Appending a new lifecycle event to a restricted legacy agent still keeps it refused.
+    runner.store.append("rn-legacy-plan", "status", { status: "idle" });
+    assert.equal(mayWake(snapshotWake("rn-legacy-plan", toAgent(runner.status("rn-legacy-plan")))), false);
+    assert.equal(mayWake(snapshotWake("rn-legacy-plan", coldRosterSnap("rn-legacy-plan", files.plan))), false);
+  } finally { runner.shutdown(); }
+});
+
 const reviewWake = { wakeVersion: 1, wakeOrigins: [{ id: "rn-review", role: "worker", profile: "Review", readOnlySpawn: true }] };
 
 test("E3 queued Review timeout retains completed and pending origins", async t => {

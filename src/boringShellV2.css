@@ -46,7 +46,7 @@ html[data-vibe="boring"] .shell-v2-frame .shell-v2-classic { flex: none; }
    (.boring-app is overflow:hidden). They stay right-aligned and only grow to 40rem where that fits. */
 html[data-vibe="boring"] .shell-v2-revert { display: flex; flex: none; align-items: center; position: static; }
 html[data-vibe="boring"] .shell-v2-revert > .shell-v2-lift,
-html[data-vibe="boring"] .shell-v2-revert > .shell-v2-revert-note {
+html[data-vibe="boring"] :is(.shell-v2-revert, .desk-controller-flip-wrap) > .shell-v2-revert-note {
   inset-inline-start: auto;
   inset-inline-end: 8px;
   width: max-content;
@@ -252,7 +252,7 @@ html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
   html[data-vibe="boring"] .shell-v2-hold-error,
   html[data-vibe="boring"] .shell-v2-header .shell-v2-hold > :is(.shell-v2-lift, .shell-v2-hold-error),
   html[data-vibe="boring"] .shell-v2-revert > .shell-v2-lift,
-  html[data-vibe="boring"] .shell-v2-revert > .shell-v2-revert-note { inset-inline: 8px; width: auto; max-width: none; }
+  html[data-vibe="boring"] :is(.shell-v2-revert, .desk-controller-flip-wrap) > .shell-v2-revert-note { inset-inline: 8px; width: auto; max-width: none; }
 }
 
 /* U4 desktop workspace */

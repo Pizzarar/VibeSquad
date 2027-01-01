@@ -22,7 +22,7 @@ export function rightStackDecisions(items: readonly DecisionItem[], projectId: s
       || (lane === "usage" && /\d+% left, resets\s/i.test(text))) return false;
 
     return !systemAskers.has(item.askerId || item.asker?.id || "")
-      || lane === "security" || Boolean(item.structured && !item.inferred);
+      || lane === "security" || item.gate === "money" || Boolean(item.structured && !item.inferred);
   });
 }
 

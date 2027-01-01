@@ -1,5 +1,5 @@
-import { requireWake, wakeFields, withWakeOrigins } from "../wake-origin.mjs";
-import { foldWake, mergeWakeFields, wakeRecord } from "../../runner/wake-record.mjs";
+import { requireWake, wakeFields, withWakeOrigins, withoutWakeOrigins } from "../wake-origin.mjs";
+import { foldWake, mergeWakeFields, resolveFoldWake, wakeRecord } from "../../runner/wake-record.mjs";
 import { restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 // RunnerBackend: the AgentBackend seam over the VS agent runner's HTTP API (docs/PLAN_OWN_DAEMON.md Block 3).
 // squad/team/lane/role/ord/profile are first-class fields on the runner record; this class maps them (and the
@@ -14,7 +14,7 @@ import { getProfilesPath, loadProfiles, profileMcpExtras } from "../profiles.mjs
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { lookupRole } from "../role-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
-import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn, validateCompactGuard } from "../../runner/runner.mjs";
+import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, OWNER_STOPPED_LABEL, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn, validateCompactGuard } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { inputSender } from "../input-provenance.mjs";
@@ -34,7 +34,7 @@ import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole, isLiveAgent, isRetiredRole, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner } from "../identity.mjs";
 import { tokenFlagClearOps } from "../token-flag.mjs";
-import { markHoldNoticeClosed, noteLaneSpawnOutcome } from "../spawn-streak.mjs";
+import { HOLD_CLOSE_MAX_ATTEMPTS, claimPendingHoldCloses, markHoldNoticeClosed, noteLaneSpawnOutcome, releaseHoldNoticeClose } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
 import { boundHeadText, maskPemBlocks, redactSecrets } from "../../runner/redact-secrets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
@@ -512,8 +512,9 @@ export function finishFold(id, st, home, env, liveness) {
     st.sessionId !== "" &&
     !st.sessionId.startsWith("-");
   const { created, meta } = st;
+  const restricted = Boolean(created.readOnlySpawn || restrictedSpawnMeta(meta));
   return toAgent({
-    ...st.wake, readOnlySpawn: created.readOnlySpawn, id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === "string" && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === "boolean" ? { compactSupported: st.compactSupported } : {}),
+    ...resolveFoldWake(id, st, restricted), readOnlySpawn: restricted, id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === "string" && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === "boolean" ? { compactSupported: st.compactSupported } : {}),
     status: st.exited ? "exited" : status, createdAt: created.ts, updatedAt: st.hasLast ? st.lastTs : undefined, archivedAt: st.archivedAt,
     lastSeq: st.lastSeq,
     lastPromptAt: st.lastPromptTs ?? null, lastProgressAt: st.lastProgressTs ?? null,
@@ -1222,7 +1223,7 @@ export function reduceTurn(t, e) {
   if (e.type === "input") {
     if (!inTurn) {
       t.errSinceInput = false;
-      t.errorStatus = t.errorSubtype = t.errorDetail = undefined;
+      t.errorStatus = t.errorSubtype = t.errorDetail = t.errorDetailBilling = undefined;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
       t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin;
     }
@@ -1240,6 +1241,7 @@ export function reduceTurn(t, e) {
       t.errorStatus = rawStatus !== undefined && rawStatus !== null && rawStatus !== "" && Number.isFinite(Number(rawStatus)) ? Number(rawStatus) : undefined;
       t.errorSubtype = typeof e.subtype === "string" && e.subtype ? e.subtype : undefined;
       t.errorDetail = typeof e.detail === "string" && e.detail ? e.detail : undefined;
+      t.errorDetailBilling = e.detailBilling === true ? true : undefined;
       t.errSinceInput = true;
     }
     return null;
@@ -1262,7 +1264,7 @@ export function reduceTurn(t, e) {
     // turn_started/turn_ended. A turn the restart cut is abandoned here, not reported completed (no digest, no takeover).
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
-    if (e.status !== "starting") { delete t.inputOrigin; t.awaiting = false; t.errored = false; t.error = undefined; t.errorStatus = t.errorSubtype = t.errorDetail = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
+    if (e.status !== "starting") { delete t.inputOrigin; t.awaiting = false; t.errored = false; t.error = undefined; t.errorStatus = t.errorSubtype = t.errorDetail = t.errorDetailBilling = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
     return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
@@ -1283,7 +1285,7 @@ export function reduceTurn(t, e) {
       t.inputOrigin = eventOrigin(t.inputOrigin, t.cancelOrigin, queued, e);
       t.errored = false; // next turn began
       t.error = undefined;
-      t.errorStatus = t.errorSubtype = t.errorDetail = undefined;
+      t.errorStatus = t.errorSubtype = t.errorDetail = t.errorDetailBilling = undefined;
       t.failedTurn = undefined;
       t.cancelled = false; t.cancelNote = undefined; delete t.cancelOrigin;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
@@ -1295,6 +1297,7 @@ export function reduceTurn(t, e) {
         ...(t.errorStatus !== undefined ? { status: t.errorStatus } : {}),
         ...(t.errorSubtype ? { subtype: t.errorSubtype } : {}),
         ...(t.errorDetail ? { detail: t.errorDetail } : {}),
+        ...(t.errorDetailBilling ? { detailBilling: true } : {}),
       };
       const outcome = t.errored ? { kind: "failed", error: { message: String(t.error ?? "turn failed"), ...errMeta } } : t.cancelled ? { kind: "cancelled", ...(t.cancelNote ? { reason: t.cancelNote } : {}) } : { kind: "completed" };
       t.cancelNote = undefined;
@@ -1652,7 +1655,12 @@ export function spawnOutcomeOf(agent, lifecycle, { at = Date.now() } = {}) {
   const errObj = lifecycle.outcome?.error;
   const error = String(errObj?.message ?? "");
   const billing = kind === "failed"
-    ? isBillingError(error, { status: errObj?.status ?? errObj?.statusCode, subtype: errObj?.subtype, detail: errObj?.detail })
+    ? isBillingError(error, {
+      status: errObj?.status ?? errObj?.statusCode,
+      subtype: errObj?.subtype,
+      detail: errObj?.detail,
+      detailBilling: errObj?.detailBilling,
+    })
     : undefined;
   return {
     team: String(agent.labels?.team ?? ""),
@@ -2656,10 +2664,33 @@ export class RunnerBackend {
       }
       return result;
     };
-    if (opts.steerOnly || opts.resendOwnerInput || !shouldRefreshRules({ labels: { role: "lead" } }, text, opts)) {
-      return await postOrRevive(post);
+    let prevOwnerStopped = "";
+    if (opts.owner === true && !opts.steerOnly) {
+      const cached = this.live?.known?.get?.(id);
+      prevOwnerStopped = String(cached?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+      if (!prevOwnerStopped && (!cached || this._ownerStoppedIds?.has(id))) {
+        const fetched = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
+        prevOwnerStopped = String(fetched?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+      }
     }
-    return await this._withRulesRefreshLock(id, sendWithRulesRefresh);
+    const clearOwnerStoppedIfDelivered = async (result) => {
+      if (!prevOwnerStopped) return result;
+      const delivered = result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && !result?.redirectedTo;
+      if (!delivered) return result;
+      const cleared = await this.updateLabelsIf(id, {
+        labels: { [OWNER_STOPPED_LABEL]: "" },
+        ifLabels: { [OWNER_STOPPED_LABEL]: [prevOwnerStopped] },
+      }).catch((e) => {
+        console.warn(`[vibesquad] clear owner-stopped ${id}: ${e?.message ?? e}`);
+        return null;
+      });
+      if (cleared?.applied) this._ownerStoppedIds?.delete(id);
+      return result;
+    };
+    if (opts.steerOnly || opts.resendOwnerInput || !shouldRefreshRules({ labels: { role: "lead" } }, text, opts)) {
+      return await clearOwnerStoppedIfDelivered(await postOrRevive(post));
+    }
+    return await clearOwnerStoppedIfDelivered(await this._withRulesRefreshLock(id, sendWithRulesRefresh));
   }
 
   _rulesRefreshEnabled() {
@@ -2893,19 +2924,97 @@ export class RunnerBackend {
   }
 
   async cancelAgent(id, opts = {}) {
-    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
-    await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, asCaller(opts));
+    const caller = opts.caller !== undefined ? opts.caller : (this.selfAgentCaller?.() ?? null);
+    if (!caller) requireWake(opts);
+    const agent = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
+    const retryAt = String(agent?.labels?.["handoff-capped-retry-at"] ?? "").trim();
+    const isOwnerStop = opts.owner === true || caller?.kind === "owner";
+    const ownerOrAdmin = !caller || caller.kind === "owner" || caller.kind === "admin";
+    const isLead = Boolean(agent && !agent.archivedAt && effectiveAgentRole({ labels: agent.labels ?? {} }) === "lead");
+    let ownerStopRecorded = false;
+    // M1 / L1 / L3: for an explicit owner Stop on a non-archived lead, durably record vs.owner-stopped
+    // (and atomically clear any pending capped-retry intent) BEFORE cancelling the turn so there is no
+    // race window where the lead goes idle or mid-spawn automation proceeds before the stop marker lands.
+    // Agent callers never enter this branch and always hit the runner's scoped cancel check first.
+    if (isOwnerStop && isLead) {
+      const prevStopped = String(agent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+      const patch = {
+        [OWNER_STOPPED_LABEL]: new Date().toISOString(),
+        ...(retryAt ? {
+          "handoff-capped-retry-at": "",
+          "handoff-capped-retry-count": "",
+          "handoff-capped-retry-next": "",
+        } : {}),
+      };
+      const ifLabels = {
+        [OWNER_STOPPED_LABEL]: [prevStopped],
+        ...(retryAt ? {
+          "handoff-capped-retry-at": [retryAt],
+          "handoff-capped-retry-count": [String(agent?.labels?.["handoff-capped-retry-count"] ?? "").trim()],
+          "handoff-capped-retry-next": [String(agent?.labels?.["handoff-capped-retry-next"] ?? "").trim()],
+        } : {}),
+      };
+      const applied = await this.updateLabelsIf(id, { labels: patch, ifLabels }).catch((e) => {
+        console.warn(`[vibesquad] cancel lead stop/retry update ${id}: ${e?.message ?? e}`);
+        return null;
+      });
+      if (applied?.applied) {
+        (this._ownerStoppedIds ??= new Set()).add(id);
+        ownerStopRecorded = true;
+      } else {
+        const latest = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
+        if (String(latest?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) {
+          (this._ownerStoppedIds ??= new Set()).add(id);
+          ownerStopRecorded = true;
+        }
+      }
+    }
+    let cancelErr = null;
+    try {
+      await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, { ...mergeWakeFields(opts), caller });
+    } catch (err) {
+      cancelErr = err;
+    }
+    const notRunning = Boolean(cancelErr && /is not running/i.test(String(cancelErr.message ?? "")));
+    if (notRunning && ownerStopRecorded) return;
+    if (!ownerStopRecorded && retryAt) {
+      // L1: explicit stop of an agent with pending durable capped-retry intent cancels the intent across restarts.
+      // Only clear when the runner accepted the cancel, OR when the lead simply wasn't running (closed/error
+      // waiting on retry) and an owner/admin initiated the stop (never bypass runner-side agent scope checks).
+      if (!cancelErr || (notRunning && ownerOrAdmin)) {
+        const clearPatch = {
+          "handoff-capped-retry-at": "",
+          "handoff-capped-retry-count": "",
+          "handoff-capped-retry-next": "",
+        };
+        const cleared = await this.updateLabelsIf(id, {
+          labels: clearPatch,
+          ifLabels: {
+            "handoff-capped-retry-at": [retryAt],
+            "handoff-capped-retry-count": [String(agent?.labels?.["handoff-capped-retry-count"] ?? "").trim()],
+            "handoff-capped-retry-next": [String(agent?.labels?.["handoff-capped-retry-next"] ?? "").trim()],
+          },
+        }).catch((e) => {
+          console.warn(`[vibesquad] cancel capped-retry clear ${id}: ${e?.message ?? e}`);
+          return null;
+        });
+        if (notRunning && cleared?.applied) return;
+      }
+    }
+    if (cancelErr) throw cancelErr;
   }
 
   /** idea-230: kill an idle agent's held background shells (runner POST stop-background); { stopped: [{pid,name,cmd}] }. */
   async stopBackground(id, opts = {}) {
-    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
-    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/stop-background`, {}, asCaller(opts));
+    const caller = opts.caller !== undefined ? opts.caller : (this.selfAgentCaller?.() ?? null);
+    if (!caller) requireWake(opts);
+    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/stop-background`, {}, { ...mergeWakeFields(opts), caller });
     return { stopped: Array.isArray(r?.stopped) ? r.stopped : [] };
   }
 
   async archiveAgent(id, opts = {}) {
-    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
+    const caller = opts.caller !== undefined ? opts.caller : (this.selfAgentCaller?.() ?? null);
+    if (!caller) requireWake(opts);
     const agent = (await this.fetchAgent(id).catch(() => null))?.agent;
     const lane = agent?.labels?.lane;
     const hasGuard = opts.ifTurns !== undefined || opts.ifLastSeq !== undefined || opts.autoArchived !== undefined;
@@ -2916,7 +3025,7 @@ export class RunnerBackend {
           ...(opts.autoArchived !== undefined ? { autoArchived: opts.autoArchived } : {}),
         }
       : {};
-    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, body, asCaller(opts));
+    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, body, { ...mergeWakeFields(opts), caller });
     if (r?.applied === false) return { archivedAt: null, applied: false };
     // Older runners ignore `autoArchived` and omit `applied`; keep the marker best-effort so auto-archived workers stay revivable.
     if (opts.autoArchived === true && r?.applied === undefined) {
@@ -2977,7 +3086,12 @@ export class RunnerBackend {
         await this.assertWorkerNotSuperseded(toAgent(target), opts.authorizeRevive);
       }
       if (!opts[pairedInputRevive]) requireWake(opts);
-      return this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts));
+      return this.rc.request(
+        "POST",
+        `/agents/${encodeURIComponent(id)}/unarchive`,
+        {},
+        { ...mergeWakeFields(opts), caller },
+      );
     });
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
     return { archivedAt: null };
@@ -3055,7 +3169,24 @@ export class RunnerBackend {
   async refreshAgent(id, opts = {}) {
     requireWake(opts);
     const agent = (await this.fetchAgent(id)).agent;
-    if (agent.status !== "closed" || agent.archivedAt) return agent;
+    const isOwnerResume = opts.owner === true || opts.caller?.kind === "owner";
+    const prevStopped = String(agent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+    if (agent.status !== "closed" || agent.archivedAt) {
+      if (isOwnerResume && prevStopped && !agent.archivedAt) {
+        const cleared = await this.updateLabelsIf(id, {
+          labels: { [OWNER_STOPPED_LABEL]: "" },
+          ifLabels: { [OWNER_STOPPED_LABEL]: [prevStopped] },
+        }).catch((e) => {
+          console.warn(`[vibesquad] resume clear owner-stopped ${id}: ${e?.message ?? e}`);
+          return null;
+        });
+        if (cleared?.applied) {
+          this._ownerStoppedIds?.delete(id);
+          return (await this.fetchAgent(id)).agent;
+        }
+      }
+      return agent;
+    }
     try {
       await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, {}, asCaller(opts)), this.busyRetryMs); // idea-3484b
     } catch (err) {
@@ -3064,6 +3195,16 @@ export class RunnerBackend {
       if (isWorktreeCleanupBusy(err)) throw Object.assign(new RunnerHttpError(503, WORKTREE_CLEANUP_BUSY), { code: "WORKTREE_CLEANUP_BUSY" });
       if (err?.status === 409) return agent; // not resumable (exited, no session): the caller replaces it
       throw err; // runner down / agent cap / IPC failure: surface it, don't replace a resumable Buddy
+    }
+    if (isOwnerResume && prevStopped) {
+      const cleared = await this.updateLabelsIf(id, {
+        labels: { [OWNER_STOPPED_LABEL]: "" },
+        ifLabels: { [OWNER_STOPPED_LABEL]: [prevStopped] },
+      }).catch((e) => {
+        console.warn(`[vibesquad] resume clear owner-stopped ${id}: ${e?.message ?? e}`);
+        return null;
+      });
+      if (cleared?.applied) this._ownerStoppedIds?.delete(id);
     }
     return (await this.fetchAgent(id)).agent;
   }
@@ -3095,7 +3236,7 @@ export class RunnerBackend {
   subscribeEvents(listener) {
     this.listeners.add(listener);
     if (!this.live.stream) {
-      this.live.stream = this.rc.stream({
+      this.live.stream = withoutWakeOrigins(() => this.rc.stream({
         onOpen: () => {
           clearTimeout(this.live.retry.timer); // a fresh open seeds at once and restarts the backoff
           this.live.retry.n = 0;
@@ -3107,7 +3248,7 @@ export class RunnerBackend {
           this.emitTimeline(m);
           this.enqueue((gen) => this.handleLogEvent(m, gen));
         },
-      });
+      }));
     }
     // The first roster a listener sees comes through the same chain as live events, so a slow listAgents() can never
     // land after a newer agent event. Runner unreachable = "disconnected", never an empty roster (clients keep their agents).
@@ -3678,37 +3819,60 @@ export class RunnerBackend {
   }
 
   /**
-   * idea-820 + idea-4638: fold one worker spawn outcome into the lane streak store, and when a hold clears with a
-   * stored money needs-you notice, close that Decision Desk card through the existing decision `--closes` log format
-   * under the card's own asker (mayCloseItem allows who === item.askerId). Never throws.
+   * idea-820 + idea-4638 + idea-4642 + idea-4643: fold one worker spawn outcome into the lane streak store, and when a
+   * completed outcome sees pending money needs-you notices to close, claim them atomically (prevents concurrent
+   * double-closes, bounds retries) and close each Decision Desk card. Non-agent askers close as "vibesquad-server",
+   * never the owner. Never throws.
    */
   async _noteSpawnOutcome(spawnOutcome) {
     try {
       const fileOpts = this.spawnStreakFile ? { file: this.spawnStreakFile } : undefined;
       const out = await noteLaneSpawnOutcome(spawnOutcome, fileOpts);
-      const pending = Array.isArray(out?.rec?.pendingCloses) ? out.rec.pendingCloses : (Array.isArray(out?.clearedNotices) ? out.clearedNotices : []);
-      if (!pending.length) return;
+      if (spawnOutcome.outcome !== "completed") return;
+      if (!Array.isArray(out?.rec?.pendingCloses) || !out.rec.pendingCloses.length) return;
       const homeDir = this.homeDir ?? (typeof this.rc?.home === "string" && this.rc.home ? path.dirname(this.rc.home) : undefined);
       if (!homeDir || isForbiddenRealHome(homeDir)) return;
       let appendLog = this.appendLog;
       if (!appendLog) {
         ({ appendVsLogEntry: appendLog } = await import("../brainstorm.mjs"));
       }
-      for (const n of pending) {
+      const claimed = await claimPendingHoldCloses({ team: spawnOutcome.team, lane: spawnOutcome.lane }, fileOpts);
+      if (!claimed.length) return;
+      for (const n of claimed) {
         if (!n?.decisionId || !n?.agent) continue;
         try {
           const laneId = n.lane || spawnOutcome.lane;
           const teamId = n.team || spawnOutcome.team;
+          const closeAgent = /^rn-/.test(String(n.agent)) ? n.agent : "vibesquad-server";
           appendLog({
             teamId,
             laneId,
-            agent: n.agent,
+            agent: closeAgent,
             type: "decision",
             text: `Spawn hold cleared for lane ${laneId}: worker ${spawnOutcome.agentId} completed a turn.`,
             closes: [n.decisionId],
           }, { homeDir });
           await markHoldNoticeClosed({ team: spawnOutcome.team, lane: spawnOutcome.lane, decisionId: n.decisionId }, fileOpts);
-        } catch { /* kept in pendingCloses so the next completed outcome retries */ }
+        } catch (err) {
+          const errText = String(err?.message ?? err).replace(/\s+/g, " ").slice(0, 160);
+          const exhausted = (Number(n.attempts) || 0) >= HOLD_CLOSE_MAX_ATTEMPTS;
+          await releaseHoldNoticeClose({ team: spawnOutcome.team, lane: spawnOutcome.lane, decisionId: n.decisionId, error: errText, ...(exhausted ? { prune: true } : {}) }, fileOpts);
+          if (exhausted) {
+            const laneId = n.lane || spawnOutcome.lane;
+            const teamId = n.team || spawnOutcome.team;
+            const blockerText = `Spawn hold close gave up for ${n.decisionId} on lane ${laneId} after ${HOLD_CLOSE_MAX_ATTEMPTS} attempts (last error: ${errText || "unknown"}). Close the Decision Desk card manually.`;
+            console.warn(`[vibesquad] ${blockerText}`);
+            try {
+              appendLog({
+                teamId,
+                laneId,
+                agent: "vibesquad-server",
+                type: "blocker",
+                text: blockerText,
+              }, { homeDir });
+            } catch { /* log itself may be unwritable; console.warn already fired */ }
+          }
+        }
       }
     } catch { /* best effort: never break handleLogEvent */ }
   }

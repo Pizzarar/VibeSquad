@@ -59,6 +59,14 @@ import {
 } from "../identity.mjs";
 import { assertTeamCanStart } from "../teams-file.mjs";
 import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
+import {
+  findOpenSpecialistTeamForAgent,
+  getSpecialistTeam,
+  isOneChatSpecialistScope,
+  recordChatDelegationOutcome,
+  recordChatDelegationSpawn,
+  reconcileSpecialistTeams,
+} from "../specialist-teams.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { linesFromEndSync, tailLinesSync } from "../log-tail.mjs";
@@ -186,7 +194,7 @@ import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextF
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, BLOCKED_ENV_TAG, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewEnvStopReason, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
-import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins, withExactWakeOrigins, resolveWakeSources, runnerWakeRefs, snapshotWake } from "../wake-origin.mjs";
+import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins, withExactWakeOrigins, resolveWakeSources, runnerWakeRefs, snapshotWake, formatWakeOrigin } from "../wake-origin.mjs";
 import { findCompletedTurnAssistant } from "../backend/runner-backend.mjs";
 import {
   buildFindingEvidenceV1,
@@ -799,6 +807,7 @@ export const ROLE_PACKS = {
 
 interface TeamDef {
   id: string;
+  controller?: string;
   direction?: {
     polishStopped?: boolean;
     releaseFreeze?: { commit: string; release?: string; items?: string[] };
@@ -807,7 +816,7 @@ interface TeamDef {
   vibeMode?: boolean;
   studioEnabled?: boolean;
   gameProject?: boolean;
-  lanes?: { id: string; name?: string; code?: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
+  lanes?: { id: string; name?: string; code?: string; hub?: boolean; aliases?: string[]; crunch?: boolean; controller?: string }[];
   paths?: string[];
 }
 
@@ -3979,6 +3988,8 @@ export interface Deps {
   doneSweepIntervalMs?: number;
   /** Run one done-worker sweep shortly after server start (when startWatcher is true; default true). */
   doneSweepOnStart?: boolean;
+  /** Reconcile One Chat specialist teams on boot when setPaseo binds (default true). */
+  reconcileSpecialistsOnStart?: boolean;
   /** Delay before the one-shot startup done-worker sweep (default 15s). */
   doneSweepBootDelayMs?: number;
   /** @mod registry R3: model drift check (registry rows vs live lists). 0/unset disables; injected in tests. */
@@ -4558,6 +4569,129 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return resolveByCwd(cwd, currentTeams());
     };
 
+    const specialistScopeFor = (labels: Labels, cwd?: string): { teamId: string; laneId: string } | null => {
+      const where = teamOf(labels, cwd);
+      if (!where?.team) return null;
+      const teams = currentTeams();
+      const teamId = teamIdOf(where.team, teams);
+      const laneId = where.lane || teamId;
+      if (!isOneChatSpecialistScope(teamId, laneId, { teams })) return null;
+      return { teamId, laneId };
+    };
+
+    const specialistLogAppend = (entry: any) => {
+      const teamId = teamIdOf(entry.team, currentTeams());
+      const type = entry.type === "done" ? "done" : "metric";
+      appendLog(teamId, {
+        agent: "plugin",
+        lane: entry.lane || teamId,
+        type,
+        text: entry.text,
+        refs: Array.isArray(entry.refs) ? entry.refs : [],
+        // Mark specialist-team close history [done] lines silent so noteEntry never emits duplicate
+        // noteWorkerDone / closeFinishedWorker / lead-wake events on the team summary line.
+        ...(type === "done" ? { silent: true } : {}),
+      });
+    };
+
+    const specialistInflight = new Set<Promise<unknown>>();
+    const trackSpecialistWork = <T>(p: Promise<T>): Promise<T> => {
+      specialistInflight.add(p);
+      void p.finally(() => specialistInflight.delete(p));
+      return p;
+    };
+
+    const recordSpecialistReportOutcome = async (
+      paseo: Paseo,
+      agentId: string,
+      outcome: { status: "done" | "failed"; summary: string },
+    ) => {
+      const s = await snap(paseo, agentId).catch(() => null);
+      if (!s) return;
+      const labels = s.labels ?? {};
+      if (isDigestAgent(labels) || effectiveAgentRole({ labels }) !== "worker") return;
+      if (String(labels["vs.scheduler-attempt"] ?? "").trim()) return;
+      const spScope = specialistScopeFor(labels, s.cwd);
+      if (!spScope) return;
+      await recordChatDelegationOutcome(
+        spScope,
+        agentId,
+        outcome,
+        {
+          homeDir: baseDir(),
+          specialistTeamId: labels.specialistTeam,
+          // Separate team record closure from archiving: only reuse guarded closeFinishedWorker
+          // (all guards + compare-and-swap) on authoritative non-failing done reports.
+          archiveWorkers: outcome.status === "done",
+          archiveAgent: outcome.status === "done"
+            ? (id: string) => closeFinishedWorker(paseo, id, { rethrowArchiveError: true })
+            : undefined,
+          appendLog: specialistLogAppend,
+        },
+      );
+    };
+
+    const reconcileAllOneChatSpecialists = async (paseo: Paseo) => {
+      if (!paseo || lifetime.signal.aborted) return;
+      const teams = currentTeams();
+      for (const t of teams) {
+        const scopes: Array<{ teamId: string; laneId: string }> = [];
+        const lanes = Array.isArray(t?.lanes) ? t.lanes : [];
+        if (t?.controller === "one-chat" && lanes.length === 0) {
+          scopes.push({ teamId: t.id, laneId: t.id });
+        } else {
+          for (const l of lanes) {
+            if (isOneChatSpecialistScope(t.id, l.id, { teams })) {
+              scopes.push({ teamId: t.id, laneId: l.id });
+            }
+          }
+        }
+        if (!scopes.length) continue;
+        const teamId = teamIdOf(t.id, teams);
+        const authorSnaps = new Map<string, Promise<AgentSnap | null>>();
+        const getAuthorSnap = (id: string) => {
+          let p = authorSnaps.get(id);
+          if (!p) {
+            p = snap(paseo, id).catch(() => null);
+            authorSnaps.set(id, p);
+          }
+          return p;
+        };
+        const authorKind = (id: string, entry?: LogEntry) => classifyDoneAuthorWithLookup(id, getAuthorSnap, entry);
+        const doneIndex = await indexDoneEntries(teamId, authorKind).catch(() => new Map<string, LogEntry>());
+        const getDoneReport = async (agentId: string) => {
+          const entry = doneIndex.get(agentId);
+          if (!entry || entry.silent === true) return null;
+          const failed = entryReportsFailure(entry);
+          if (!failed) doneReported.add(agentId);
+          return {
+            status: failed ? ("failed" as const) : ("done" as const),
+            summary: String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300),
+          };
+        };
+        const guardedArchive = async (agentId: string) => {
+          if (!doneReported.has(agentId)) {
+            const entry = doneIndex.get(agentId);
+            if (!entry || entry.silent === true || entryReportsFailure(entry)) {
+              return { archived: false, reason: "no-done-report" };
+            }
+            doneReported.add(agentId);
+          }
+          return await closeFinishedWorker(paseo, agentId, { rethrowArchiveError: true });
+        };
+        for (const scope of scopes) {
+          await reconcileSpecialistTeams(scope, {
+            homeDir: baseDir(),
+            getAgent: (id: string) => snap(paseo, id),
+            getDoneReport,
+            archiveAgent: guardedArchive,
+            appendLog: specialistLogAppend,
+          }).catch((e: unknown) => log(`specialist-team reconcile failed (${scope.teamId}/${scope.laneId}): ${e}`));
+        }
+      }
+    };
+    let specialistsReconciledOnBoot = false;
+
     const recentBeforeMismatches = new Map<string, number>();
     const beforeConfiguredSpawns = new Map<string, number>();
     /** Spawns before(agent.create) failed over to another provider: key (agent id or title::cwd) -> the profile the agent now runs. */
@@ -5003,24 +5137,96 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     };
     /**
+     * Authoritative writer-family resolution for Review upstream/quota fallback (mirrors beforeAgentCreate).
+     * Fails closed (returns null) when lineage is unknown, invalid, or cannot be verified on Tier A.
+     */
+    const resolveReviewFallbackWriter = async (
+      fromProfile: string,
+      stakes: string,
+      roles: ReturnType<typeof liveRoles>,
+      ctx: { labels?: Labels; cwd?: string; agents?: () => Promise<any[]> },
+    ): Promise<{ families: string[]; stakes: string; writersUnresolved: boolean } | null> => {
+      const labels = ctx.labels ?? {};
+      const cwd = String(ctx.cwd ?? "").trim();
+      const loadAgents = ctx.agents ?? (async () => []);
+      const uxReview = roleNameHit(fromProfile, roles)?.key === "ux-review";
+      let risk: Awaited<ReturnType<typeof inspectReview>> | null = null;
+      try {
+        risk = await inspectReview(cwd, { ...labels, stakes }, "", { elevateOnPaths: !uxReview });
+      } catch {
+        return null;
+      }
+      const effectiveStakes = risk?.stakes || stakes;
+      const stamped = parseWriterFamilies(labels[WRITER_FAMILY_LABEL] || "");
+      const writerLabels = stamped.length ? { ...labels, [WRITER_FAMILY_LABEL]: [...new Set(stamped)].join("+") } : labels;
+      let promise: { families: string[]; branch: string; tip: string; loadPromiseContext?: () => Promise<Record<string, any> | null> } | null = null;
+      if (risk?.elevated && risk.tip) {
+        try {
+          const agents = await loadAgents();
+          const evidence = await promiseWriterEvidence(cwd, writerLabels, risk, agents);
+          promise = { families: evidence.families, branch: risk.branch, tip: risk.tip, loadPromiseContext: evidence.loadPromiseContext };
+        } catch {
+          return null;
+        }
+      }
+      let got: Awaited<ReturnType<typeof resolveWriterFamilies>>;
+      try {
+        got = await resolveWriterFamilies({
+          labels: writerLabels,
+          cwd,
+          agents: loadAgents,
+          promise,
+          runWorktrees: (list: any[]) => loadRunWorktrees(cwd, list),
+          namesBranch: (run: any, names: string[], opts?: { times?: number[] }) => runLogNamesBranch(run?.id, names, opts),
+          rangeWriters: (explainedTip: string) => loadRangeWriterFamilies(cwd, writerLabels, risk?.tip, defaultGit, explainedTip),
+          evidence: ({ branch, base, runs }: { branch: string; base: string; runs: any[] }) =>
+            loadWriterEvidence({ cwd, branch, base, runs }),
+          perFamily: true,
+        });
+      } catch {
+        return null;
+      }
+      const invalidWriter: string[] = [];
+      for (const t of [...invalidWriterTokens(labels), ...((got as any).invalid ?? [])]) {
+        if (!invalidWriter.includes(t)) invalidWriter.push(t);
+      }
+      if (invalidWriter.length || !got.families.length) return null;
+      const writersUnresolved = normalizeStakes(effectiveStakes).startsWith("tierA")
+        ? got.unresolved === true
+        : (got as any).crossUnresolved === true;
+      return { families: got.families, stakes: effectiveStakes, writersUnresolved };
+    };
+    /**
      * idea-504: the profile a worker that died upstream on `failedProvider` is re-spawned on. A P5c role-name profile
      * ("Implement", "Work Order": R2 M2) routes through roleSpawnProfile with the failed family, capped and over-quota families
      * as caps (the legacy failover returns null for role names); an old/stored profile name uses the idea-218 failover order.
+     * For Review roles, resolves authoritative writer families first and fails closed on unknown/ineligible lineage.
      * null when nothing off the failed family is available.
      */
-    const alternateWorkerProfile = (fromProfile: string, failedProvider: string, stakes: string, kind = ""): StoredProfile | null => {
+    const alternateWorkerProfile = async (
+      fromProfile: string,
+      failedProvider: string,
+      stakes: string,
+      kind = "",
+      ctx: { labels?: Labels; cwd?: string; agents?: () => Promise<any[]> } = {},
+    ): Promise<StoredProfile | null> => {
       const stored = loadStoredProfiles();
       const roles = liveRoles(stored);
       const failedFam = normalizeProviderFamily(failedProvider);
+      const reviewSpawn = isReviewRole(fromProfile) || isReviewRole(fromProfile, { roles });
+      const reviewWriter = reviewSpawn ? await resolveReviewFallbackWriter(fromProfile, stakes, roles, ctx) : null;
+      if (reviewSpawn && !reviewWriter) return null;
+      const effectiveStakes = reviewWriter?.stakes || stakes;
       const found = roleNameHit(fromProfile, roles);
       if (found) {
         const exhausted = (id: string) => ({ id, status: "exhausted", usedPct: 100 });
         const quota = quotaList();
         const usage: any[] = [...(failedFam ? [exhausted(failedFam)] : []), ...Object.keys(readCappedProviderMap()).map(exhausted), ...quota];
-        const softOpts = { stakes: stakes || undefined, kind: kind || undefined, role: found.key };
+        const softOpts = { stakes: effectiveStakes || undefined, kind: kind || undefined, role: found.key };
         const route = roleSpawnProfile(fromProfile, {
-          stakes: stakes || undefined,
+          stakes: effectiveStakes || undefined,
           kind: kind || undefined,
+          ...(reviewWriter ? { writerFamilies: reviewWriter.families, writersUnresolved: reviewWriter.writersUnresolved } : {}),
           ...quotaSnapshot(usage, failedFam ? [failedFam] : [], softOpts), slots,
           usageList: usage,
           roles,
@@ -5028,12 +5234,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const p = (route?.profile ?? null) as StoredProfile | null;
         // R10: spawn family (agy-claude runs on the antigravity-cli runner, a separate quota from Gemini).
         const fam = spawnFamily(p?.provider, p?.model);
-        // An exhausted chain has no alternate for an automatic retry.
-        if (route?.route?.capped) return null;
+        // An exhausted chain or review writer wait has no alternate for an automatic retry.
+        if (route?.route?.capped || (route as any)?.reviewWaits) return null;
+        if (reviewWriter && p?.provider && reviewWriter.families.includes(reviewFamilyOf(p.provider, p.model))) return null;
         return p?.provider && fam && fam !== failedFam ? p : null;
       }
       const own = [...stored, ...(DEFAULT_PACK_PROFILES as StoredProfile[])].find((p) => p?.name?.toLowerCase() === fromProfile.toLowerCase());
-      return alternateProfileFor(fromProfile, [failedProvider], own ? digestCanExecute(own) : true, { stakes, kind });
+      const writerExcluded = reviewWriter ? reviewWriter.families.flatMap(routeFamiliesOf) : [];
+      const alt = alternateProfileFor(fromProfile, [failedProvider, ...writerExcluded], own ? digestCanExecute(own) : true, { stakes: effectiveStakes, kind });
+      if (alt && reviewWriter && reviewWriter.families.includes(reviewFamilyOf(alt.provider, alt.model))) return null;
+      return alt;
     };
 
     // ---- Hook 1: before agent.create ---------------------------------------
@@ -7646,7 +7856,48 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const releaseDispatch = async ({ agentId, failed }: { agentId: string; failed?: boolean }) => {
       await slots.finish(agentId, Boolean(failed)).catch(e => log(`dispatch release failed: ${e}`));
     };
-    stops.push(server.on("agent.archived" as any, releaseDispatch));
+    const handleArchivedSpecialist = async ({ agent, agentId, failed }: { agent?: any; agentId?: string; failed?: boolean }) => {
+      const id = String(agentId || agent?.id || "").trim();
+      if (id) await releaseDispatch({ agentId: id, failed });
+      if (!id || !paseoApi) return;
+      await trackSpecialistWork((async () => {
+        const s = agent?.labels ? (agent as AgentSnap) : await snap(paseoApi, id).catch(() => null);
+        if (!s) return;
+        const labels = s.labels ?? {};
+        if (isDigestAgent(labels) || effectiveAgentRole({ labels }) !== "worker") return;
+        if (String(labels["vs.scheduler-attempt"] ?? "").trim()) return;
+        const spScope = specialistScopeFor(labels, s.cwd);
+        if (!spScope) return;
+        const team = (labels.specialistTeam ? getSpecialistTeam(spScope, labels.specialistTeam, { homeDir: baseDir() }) : null)
+          ?? findOpenSpecialistTeamForAgent(spScope, id, { homeDir: baseDir() });
+        if (!team || team.state === "closed") return;
+        const member = team.members.find((m: any) => m.agentId === id || m.memberId === id);
+        if (!member || member.status === "done") return;
+        const st = String(s.status ?? "").trim().toLowerCase();
+        const archivedStatus = member.status === "failed" || st === "error" || st === "failed" ? "failed" : "cancelled";
+        await recordChatDelegationOutcome(
+          spScope,
+          id,
+          {
+            status: archivedStatus,
+            summary: archivedStatus === "failed"
+              ? String(member.summary || (s as any).lastError || "worker archived after failure")
+              : "worker archived without done report",
+            final: true,
+          },
+          {
+            homeDir: baseDir(),
+            specialistTeamId: team.id,
+            archiveWorkers: archivedStatus !== "failed",
+            archiveAgent: archivedStatus !== "failed"
+              ? (otherId: string) => closeFinishedWorker(paseoApi!, otherId, { rethrowArchiveError: true })
+              : undefined,
+            appendLog: specialistLogAppend,
+          },
+        );
+      })().catch((e: unknown) => log(`specialist-team archive settle failed for ${id}: ${e}`)));
+    };
+    stops.push(server.on("agent.archived" as any, handleArchivedSpecialist));
     stops.push(server.on("agent.closed" as any, releaseDispatch));
 
     // ---- agent.created: auto-label, antigravity everyone-layer, first dispatch
@@ -7838,6 +8089,39 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           st.mark("set-labels");
 
           const finalRole = labels.role || want.role || "";
+          const mergedLabels: Labels = { ...labels, ...want };
+          if (
+            finalRole === "worker"
+            && agent?.id
+            && !isDigestAgent(mergedLabels)
+            && !isSeatTranscript({ labels: mergedLabels })
+            && !String(mergedLabels["vs.scheduler-attempt"] ?? "").trim()
+          ) {
+            const spScope = specialistScopeFor(mergedLabels, agentCwd);
+            const fromLead = Boolean(parent && effectiveAgentRole(parent) === "lead")
+              || Boolean(String(mergedLabels.specialistTeam ?? "").trim())
+              || Boolean(String(mergedLabels.respawnOf ?? "").trim());
+            if (spScope && fromLead) {
+              const spRec = await recordChatDelegationSpawn(
+                spScope,
+                {
+                  agentId: agent.id,
+                  profile: String(mergedLabels.profile || (me as any)?.profile || agent?.profile || "Worker"),
+                  title: String(agent.title ?? me?.title ?? mergedLabels.job ?? agent.id),
+                  labels: mergedLabels,
+                },
+                {
+                  homeDir: baseDir(),
+                  appendLog: specialistLogAppend,
+                },
+              );
+              if (spRec?.team?.id && mergedLabels.specialistTeam !== spRec.team.id) {
+                await deps.setLabels(agent.id, { ...mergedLabels, specialistTeam: spRec.team.id }).catch((e) =>
+                  log(`specialistTeam label failed for ${agent.id}: ${e}`),
+                );
+              }
+            }
+          }
           const finalTopic = finalRole === "brainstorm" ? brainstormTopicOf({ ...labels, ...want }) : "";
           // An explicit lane label beats cwd for retirement: if the label lane was
           // overridden from cwd, the plugin is guessing, so never retire anyone on a guess.
@@ -8007,6 +8291,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               // idea-3140 Q1: a worker whose failed turn is NOT being retried reaches its live lane lead (the owner's Needs-you skips it).
               if (!retrying && !isDigestAgent(labels) && effectiveAgentRole({ labels }) === "worker") {
                 await relayWorkerFailure(paseo, agent, labels, String(error?.message ?? ""), turnId).catch((e) => log(`worker-failure relay failed: ${e}`));
+                if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+                  const spScope = specialistScopeFor(labels, agent.cwd);
+                  if (spScope) {
+                    await recordChatDelegationOutcome(
+                      spScope,
+                      agent.id,
+                      { status: "failed", summary: String(error?.message ?? "worker turn failed") },
+                      {
+                        homeDir: baseDir(),
+                        specialistTeamId: labels.specialistTeam,
+                        appendLog: specialistLogAppend,
+                      },
+                    );
+                  }
+                }
               }
               return;
             }
@@ -8016,6 +8315,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const { labels } = seen;
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
+              }
+              if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "worker" && !String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+                const spScope = specialistScopeFor(labels, agent.cwd);
+                if (spScope) {
+                  await recordChatDelegationOutcome(
+                    spScope,
+                    agent.id,
+                    { status: "cancelled", summary: `worker turn ${outcome.kind}` },
+                    {
+                      homeDir: baseDir(),
+                      specialistTeamId: labels.specialistTeam,
+                      appendLog: specialistLogAppend,
+                    },
+                  );
+                }
               }
               return;
             }
@@ -8131,17 +8445,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         originalPrompt = plan.prompt;
       }
       // At most once per task, across restarts: a replacement already carrying respawnOf=<dead> ends it.
+      let allAgents: any[] = [];
       try {
         // R2 M1: archived agents too: a replacement that already finished and was archived still counts.
         const { entries: all } = await paseo.agents.list({ filter: { includeArchived: true } });
-        const prior = (all ?? []).map((e: any) => e?.agent ?? e).find((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
+        allAgents = (all ?? []).map((e: any) => e?.agent ?? e);
+        const prior = allAgents.find((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
         if (prior) return skip(`already-respawned(${prior.id})`);
       } catch {
         return skip("list-failed"); // can't prove there is no replacement: never risk a second one
       }
       const fromProfile = String(labels.profile ?? "").trim();
       if (!fromProfile) return skip("no-profile");
-      const alt = alternateWorkerProfile(fromProfile, fromFam === "?" ? fromProvider : fromFam, String(labels.stakes ?? ""), String(labels.kind ?? ""));
+      const alt = await alternateWorkerProfile(fromProfile, fromFam === "?" ? fromProvider : fromFam, String(labels.stakes ?? ""), String(labels.kind ?? ""), {
+        labels,
+        cwd: spawnCwd || cwd,
+        agents: async () => allAgents,
+      });
       if (!alt?.provider) return skip("no-alternate");
       // R2 H1: the claim, synchronously before the create (no await since the A4 check).
       if (retries.has(deadId) || digestRetryPending.has(deadId)) return skip("a4-retry-scheduled");
@@ -8241,6 +8561,28 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       );
       stops.push(server.on("agent.abandoned" as any, async ({ agentId }: { agentId: string }) => {
         await slots.finish(agentId, true).catch(e => log(`dispatch release failed: ${e}`));
+        if (paseoApi && agentId) {
+          await trackSpecialistWork((async () => {
+            const s = await snap(paseoApi!, agentId).catch(() => null);
+            const labels = s?.labels ?? {};
+            if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+              const spScope = specialistScopeFor(labels, s?.cwd);
+              if (spScope) {
+                await recordChatDelegationOutcome(
+                  spScope,
+                  agentId,
+                  { status: "failed", summary: "worker abandoned", final: true },
+                  {
+                    homeDir: baseDir(),
+                    specialistTeamId: labels.specialistTeam,
+                    archiveWorkers: false,
+                    appendLog: specialistLogAppend,
+                  },
+                );
+              }
+            }
+          })().catch((e: unknown) => log(`specialist-team abandoned settle failed for ${agentId}: ${e}`)));
+        }
       }));
     } catch {
       // A host (the Paseo daemon) may restrict on() event names: runner agents only.
@@ -8622,16 +8964,41 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     /** B11a: the owner's own lines (`you` / legacy user) are the only wakes that reach an asleep Squad's lead. */
     const isOwnerWake = (e: LogEntry): boolean => e.type === "you" || e.type === LEGACY_USER_TYPE;
 
+    const wakeRefusalLogged = new Map<string, number>();
+    const WAKE_REFUSAL_LOG_TTL_MS = 60_000;
+    function logWakeRefused(agentId: string, reason: string, origin: string) {
+      const id = String(agentId || "unknown").slice(0, 80);
+      const r = String(reason || "refused").slice(0, 80);
+      const o = String(origin || "none").slice(0, 120);
+      const key = `${id}\n${r}\n${o}`;
+      const now = Date.now();
+      const prev = wakeRefusalLogged.get(key) ?? 0;
+      if (now - prev < WAKE_REFUSAL_LOG_TTL_MS) return;
+      wakeRefusalLogged.set(key, now);
+      if (wakeRefusalLogged.size > 500) {
+        for (const [k, at] of wakeRefusalLogged) if (now - at >= WAKE_REFUSAL_LOG_TTL_MS) wakeRefusalLogged.delete(k);
+        if (wakeRefusalLogged.size > 500) wakeRefusalLogged.delete(wakeRefusalLogged.keys().next().value!);
+      }
+      log(`wake refused: agent=${id} reason=${r} origin=${o}`);
+    }
+
     /** Queue a wakeup for the current lead in (team, lane) after the debounce window. */
     async function authorizeEntry(paseo: Paseo, entry: LogEntry) {
-      const origin = await resolveWakeSources(entry, (id: string) => snap(paseo, id));
+      const origin = await resolveWakeSources(
+        entry,
+        (id: string) => snap(paseo, id),
+        (info: { agentId: string; reason: string; origin: string }) => logWakeRefused(info.agentId, info.reason, info.origin),
+      );
       if (!origin) return false;
       Object.assign(entry, origin);
       return true;
     }
 
     function queueWake(team: string, entry: LogEntry) {
-      if (!mayWake(entry)) return;
+      if (!mayWake(entry)) {
+        logWakeRefused(String(entry.agent ?? ""), "origin-denied", formatWakeOrigin(entry));
+        return;
+      }
       Object.assign(entry, wakeFields(entry));
       wakeQueue.push({ team, entry });
       scheduleWake();
@@ -8847,45 +9214,49 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
-    async function archiveDeliveredWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean; requireDoneMark?: boolean; batch?: ArchiveBatchCtx } = {}) {
-      if (opts.requireDoneMark && !doneReported.has(agentId)) return;
-      if (archivingWorkers.has(agentId)) return;
+    async function archiveDeliveredWorker(
+      paseo: Paseo,
+      agentId: string,
+      opts: { turnEnded?: boolean; requireDoneMark?: boolean; batch?: ArchiveBatchCtx; rethrowArchiveError?: boolean } = {},
+    ): Promise<{ archived: boolean; reason?: string }> {
+      if (opts.requireDoneMark && !doneReported.has(agentId)) return { archived: false, reason: "no-done-mark" };
+      if (archivingWorkers.has(agentId)) return { archived: false, reason: "in-flight" };
       archivingWorkers.add(agentId);
       try {
         const s = await snap(paseo, agentId);
         if (!s || s.archivedAt || !mayWake(snapshotWake(agentId, s))) {
           doneReported.delete(agentId);
-          return;
+          return { archived: false, reason: s?.archivedAt ? "already-archived" : "missing-or-unwakable" };
         }
         const labels = s.labels ?? {};
         if (isDigestAgent(labels) || String(labels.role ?? "").trim().toLowerCase() !== "worker") {
           doneReported.delete(agentId);
-          return;
+          return { archived: false, reason: "not-worker" };
         }
         const status = String((s as any).status ?? "").toLowerCase();
-        if (ACTIVE_STATUSES.has(status) || s.bgHeld === true) return;
-        if (status === "error") return; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
-        if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return;
+        if (ACTIVE_STATUSES.has(status) || s.bgHeld === true) return { archived: false, reason: "active" };
+        if (status === "error") return { archived: false, reason: "error-status" }; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
+        if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return { archived: false, reason: "needs-attention" };
         if (isDuetDirector(s.labels)) {
           const painter = await liveDuetPainter(paseo, s, opts.batch);
           if (painter !== null) {
             doneReported.delete(agentId);
             log(`worker auto-close skipped: ${agentId} is the Art Director of live Painter ${painter || "(roster unreadable)"}`);
-            return;
+            return { archived: false, reason: "duet-partner" };
           }
         }
-        if (await workerHasOpenAsk(paseo, s, Date.now(), opts.batch)) return;
-        if (await checkWorkerDirty(s.cwd, opts.batch)) return;
+        if (await workerHasOpenAsk(paseo, s, Date.now(), opts.batch)) return { archived: false, reason: "open-ask" };
+        if (await checkWorkerDirty(s.cwd, opts.batch)) return { archived: false, reason: "dirty" };
         // Re-read right before archiving (awaits above can outlast a fast follow-up send).
         const fresh = await snap(paseo, agentId);
         if (!fresh || fresh.archivedAt || !mayWake(snapshotWake(agentId, fresh))) {
           doneReported.delete(agentId);
-          return;
+          return { archived: false, reason: fresh?.archivedAt ? "already-archived" : "missing-or-unwakable" };
         }
         const freshStatus = String((fresh as any).status ?? "").toLowerCase();
-        if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return;
-        if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return;
-        if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns || fresh.lastSeq !== s.lastSeq) return;
+        if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return { archived: false, reason: "active-or-error" };
+        if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return { archived: false, reason: "needs-attention" };
+        if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns || fresh.lastSeq !== s.lastSeq) return { archived: false, reason: "follow-up" };
         const hasTurns = Number.isSafeInteger(fresh.turns) && (fresh.turns as number) >= 0;
         const hasLastSeq = Number.isSafeInteger(fresh.lastSeq) && (fresh.lastSeq as number) >= 0;
         let archived = false;
@@ -8898,28 +9269,32 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             });
             if (res?.applied === false) {
               log(`worker auto-close skipped (stale snapshot): ${agentId}`);
-              return;
+              return { archived: false, reason: "cas-stale" };
             }
             doneReported.delete(agentId);
             archived = true;
           } catch (e) {
             log(`worker auto-close failed for ${agentId}: ${e}`);
-            return;
+            if (opts.rethrowArchiveError) throw e;
+            return { archived: false, reason: "archive-error" };
           }
         } else {
-          doneReported.delete(agentId);
           try {
             await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" });
           } catch (e) {
             log(`auto-archive marker failed for ${agentId}: ${e}`);
-            return;
+            if (opts.rethrowArchiveError) throw e;
+            return { archived: false, reason: "label-error" };
           }
           try {
             await deps.archiveAgent(agentId);
+            doneReported.delete(agentId);
             archived = true;
           } catch (e) {
             log(`worker auto-close failed for ${agentId}: ${e}`);
             await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
+            if (opts.rethrowArchiveError) throw e;
+            return { archived: false, reason: "archive-error" };
           }
         }
         if (archived) {
@@ -8929,12 +9304,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (!opts.turnEnded) inflightDigests.delete(agentId);
           log(`worker auto-closed after done report: ${agentId}`);
         }
+        return { archived };
       } finally {
         archivingWorkers.delete(agentId);
       }
     }
 
-    async function closeFinishedWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean } = {}) {
+    async function closeFinishedWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean; rethrowArchiveError?: boolean } = {}) {
       return archiveDeliveredWorker(paseo, agentId, { ...opts, requireDoneMark: true });
     }
 
@@ -8970,24 +9346,139 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
+    type DoneAuthorKind = "digest" | "manager" | "system" | "other";
+    const SYSTEM_DONE_AUTHORS = new Set(["plugin", "scheduler", "server", "vibesquad-server"]);
+    const VERDICT_RE = new RegExp(`^\\s*(?:UNVERIFIED\\b.*?:\\s*)?${VERDICT_PREFIX_SRC}(?:PASS|FAIL|NO-VERDICT)\\b`);
+    const DONE_AUTHOR_CACHE_TTL_MS = 60_000;
+    const DONE_AUTHOR_CACHE_MAX = 500;
+    const doneAuthorKindCache = new Map<string, { kind: DoneAuthorKind; at: number }>();
+
+    function cacheDoneAuthorKind(id: string, kind: DoneAuthorKind, now = Date.now()) {
+      if (doneAuthorKindCache.size >= DONE_AUTHOR_CACHE_MAX) {
+        const oldest = doneAuthorKindCache.keys().next().value;
+        if (oldest !== undefined) doneAuthorKindCache.delete(oldest);
+      }
+      doneAuthorKindCache.set(id, { kind, at: now });
+    }
+
+    async function classifyDoneAuthorWithLookup(
+      id: string,
+      lookup: (agentId: string) => Promise<AgentSnap | null>,
+      entry?: LogEntry,
+    ): Promise<DoneAuthorKind> {
+      const cleanId = String(id ?? "").trim();
+      const lowerId = cleanId.toLowerCase();
+      if (!cleanId || SYSTEM_DONE_AUTHORS.has(lowerId)) return "system";
+      // Owner ("you") done lines carrying a verdict credit their refs (live and restart parity).
+      if (lowerId === "you") return "other";
+      const s = await lookup(cleanId).catch(() => null);
+      if (s) {
+        const labels = s.labels ?? {};
+        if (isDigestAgent(labels)) return "digest";
+        const role = String(labels.role ?? "").trim().toLowerCase();
+        return ["lead", "brainstorm", "overlord"].includes(role) || isRetiredRole(role) ? "manager" : "other";
+      }
+      const origins = Array.isArray((entry as any)?.wakeOrigins) ? (entry as any).wakeOrigins : [];
+      for (const origin of origins) {
+        if (String(origin?.id ?? "").trim() !== cleanId) continue;
+        const role = String(origin?.role ?? "").trim().toLowerCase();
+        if (["lead", "brainstorm", "overlord"].includes(role) || isRetiredRole(role)) return "manager";
+      }
+      return "other";
+    }
+
+    function doneRefsCredited(kind: DoneAuthorKind, entry: LogEntry): boolean {
+      if (kind === "digest") return true;
+      if (kind === "manager" || kind === "system") return false;
+      return VERDICT_RE.test(String(entry.text ?? ""));
+    }
+
     function entryReportsFailure(entry: LogEntry): boolean {
       if (entryVerdict(entry)?.verdict === "PASS") return false;
       return reportsFailure(entry.text);
     }
 
     function noteWorkerDone(entry: LogEntry, epochs?: Map<string, number>) {
-      // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
-      if (entryReportsFailure(entry)) return;
-      // The subject of a final report: the author (worker's own `report`) and its refs (the digest agent files PASS/FAIL verdicts
-      // against the worker). Non-agent refs and non-worker roles fall out in closeFinishedWorker.
-      const ids = new Set([entry.agent, ...(entry.refs ?? [])].map((x) => String(x ?? "").trim()).filter((x) => x && x !== "plugin" && x !== "you"));
-      for (const id of ids) {
-        if (epochs && epochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
-        doneReported.add(id);
-        later(() => {
-          if (paseoApi) void closeFinishedWorker(paseoApi, id).catch((e: unknown) => log(`worker auto-close failed for ${id}: ${e}`));
-        }, WORKER_CLOSE_GRACE_MS);
+      // Live/restart parity with indexDoneEntries:
+      // - The author itself is always eligible (non-worker roles fall out in closeFinishedWorker / recordSpecialistReportOutcome).
+      // - Referenced ids (`refs`) are credited ONLY when the author is a digest agent, or a non-manager ("other", including
+      //   owner "you") whose text starts with a verdict prefix. A lead/Buddy/Overlord (or retired manager / system author) `done`
+      //   line that merely refs a worker must never close an active worker or mask a FAIL.
+      const author = String(entry.agent ?? "").trim();
+      const authorLower = author.toLowerCase();
+      const ownIds = author && authorLower !== "you" && !SYSTEM_DONE_AUTHORS.has(authorLower) ? [author] : [];
+      const extraRefs = [...new Set(
+        (entry.refs ?? [])
+          .map((x) => String(x ?? "").trim())
+          .filter((x) => x && x !== author && x.toLowerCase() !== "you" && !SYSTEM_DONE_AUTHORS.has(x.toLowerCase())),
+      )];
+      const summary = String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+      const isFail = entryReportsFailure(entry);
+
+      const applyIds = (ids: string[], checkEpochs?: Map<string, number>) => {
+        // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
+        if (isFail) {
+          for (const id of ids) {
+            if (checkEpochs && checkEpochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
+            doneReported.delete(id);
+            if (paseoApi) {
+              void trackSpecialistWork(
+                recordSpecialistReportOutcome(paseoApi, id, { status: "failed", summary: summary || "worker reported failure" })
+                  .catch((e: unknown) => log(`specialist-team fail report failed for ${id}: ${e}`)),
+              );
+            }
+          }
+          return;
+        }
+        for (const id of ids) {
+          if (checkEpochs && checkEpochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
+          doneReported.add(id);
+          if (paseoApi) {
+            void trackSpecialistWork(
+              recordSpecialistReportOutcome(paseoApi, id, { status: "done", summary: summary || `${id} completed` })
+                .catch((e: unknown) => log(`specialist-team done report failed for ${id}: ${e}`)),
+            );
+          }
+          later(() => {
+            if (paseoApi) void closeFinishedWorker(paseoApi, id).catch((e: unknown) => log(`worker auto-close failed for ${id}: ${e}`));
+          }, WORKER_CLOSE_GRACE_MS);
+        }
+      };
+
+      if (ownIds.length) applyIds(ownIds, epochs);
+      if (!extraRefs.length) return;
+      if (!author || SYSTEM_DONE_AUTHORS.has(authorLower)) return;
+      if (authorLower === "you") {
+        if (doneRefsCredited("other", entry)) applyIds(extraRefs, epochs);
+        return;
       }
+      const now = Date.now();
+      const cached = doneAuthorKindCache.get(author);
+      if (cached && now - cached.at < DONE_AUTHOR_CACHE_TTL_MS) {
+        if (doneRefsCredited(cached.kind, entry)) applyIds(extraRefs, epochs);
+        return;
+      }
+      const api = paseoApi;
+      if (!api) return; // fail closed without a roster to verify author kind
+      const refEpochs = epochs ?? new Map(extraRefs.map((id) => [id, turnEpoch.get(id) ?? 0] as const));
+      void trackSpecialistWork(
+        (async () => {
+          let sawSnap = false;
+          const kind = await classifyDoneAuthorWithLookup(
+            author,
+            async (id) => {
+              const s = await snap(api, id);
+              if (s) sawSnap = true;
+              return s;
+            },
+            entry,
+          );
+          if (lifetime.signal.aborted) return;
+          if (sawSnap || kind === "manager") cacheDoneAuthorKind(author, kind);
+          if (!doneRefsCredited(kind, entry)) return;
+          applyIds(extraRefs, refEpochs);
+        })().catch((e: unknown) => log(`noteWorkerDone author check failed for ${author}: ${e}`)),
+      );
     }
 
     /**
@@ -9076,8 +9567,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // Only snapshot lookups yield. Later lines (including plain ones) must
     // stay behind any outstanding lookup for watch and relay deduplication.
     function acceptLine(team: string, entry: LogEntry): boolean {
-      if (!WAKE_TYPES.has(entry.type) || !mayWake(entry) ||
-          (entry.refs != null && !Array.isArray(entry.refs))) return true;
+      if (!WAKE_TYPES.has(entry.type)) return true;
+      if (!mayWake(entry)) {
+        logWakeRefused(String(entry.agent ?? ""), "origin-denied", formatWakeOrigin(entry));
+        return true;
+      }
+      if (entry.refs != null && !Array.isArray(entry.refs)) {
+        logWakeRefused(String(entry.agent ?? ""), "invalid-refs", formatWakeOrigin(entry));
+        return true;
+      }
       const lookup = runnerWakeRefs(entry).length > 0;
       const api = paseoApi;
       if (lookup && !api) return false;
@@ -10520,14 +11018,13 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
     /** The newest done entry attributed to a worker. */
     type DoneIndex = Map<string, LogEntry>;
     /** A verdict-shaped text: "PASS: …", "FAIL: …", "UNVERIFIED (digest failed): FAIL …", "NO-VERDICT: …", plus a `VERDICT:` prefix or bold markers. */
-    const VERDICT_RE = new RegExp(`^\\s*(?:UNVERIFIED\\b.*?:\\s*)?${VERDICT_PREFIX_SRC}(?:PASS|FAIL|NO-VERDICT)\\b`);
     /**
      * One pass over a team log: per worker, the NEWEST `done` entry that belongs to it. Workers cannot `vs log`, so the report
      * is normally the digest's `{agent: digest, refs: [worker]}`. An entry belongs to worker W when its author is W, or when it
      * refs W and the author is a digest agent, or the author is not a lead/Buddy/Overlord and the text is a PASS/FAIL verdict.
      * A lead's or Buddy's decision that merely refs W never counts. `authorKind` resolves an author id (memoized per sweep).
      */
-    async function indexDoneEntries(team: string, authorKind: (id: string) => Promise<"digest" | "manager" | "other">): Promise<DoneIndex> {
+    async function indexDoneEntries(team: string, authorKind: (id: string, entry?: LogEntry) => Promise<DoneAuthorKind>): Promise<DoneIndex> {
       const idx: DoneIndex = new Map();
       let text = "";
       try {
@@ -10550,11 +11047,11 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
           continue; // skip malformed
         }
         if (e.type !== "done") continue;
-        if (e.agent) credit(e.agent, e);
-        const refs = (e.refs ?? []).filter((r) => r && r !== e.agent);
+        if (e.agent && !SYSTEM_DONE_AUTHORS.has(String(e.agent).trim().toLowerCase())) credit(e.agent, e);
+        const refs = (e.refs ?? []).filter((r) => r && r !== e.agent && !SYSTEM_DONE_AUTHORS.has(String(r).trim().toLowerCase()));
         if (!refs.length) continue;
-        const kind = await authorKind(e.agent);
-        if (kind === "manager" || (kind === "other" && !VERDICT_RE.test(String(e.text ?? "")))) continue;
+        const kind = await authorKind(e.agent, e);
+        if (!doneRefsCredited(kind, e)) continue;
         for (const ref of refs) credit(ref, e);
       }
       return idx;
@@ -10642,21 +11139,16 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
         const teams = currentTeams();
         const grace = deps.doneArchiveGraceMs ?? 30 * 60_000;
         const logIndex = new Map<string, DoneIndex>(); // once per team per sweep
-        const kinds = new Map<string, Promise<"digest" | "manager" | "other">>(); // author id -> kind, once per sweep
-        const authorKind = (id: string) => {
-          let k = kinds.get(id);
-          if (!k) {
-            k = (async () => {
-              const fromList = roster.get(id);
-              const labels = (fromList ?? (await snap(paseo, id)))?.labels ?? {};
-              if (isDigestAgent(labels)) return "digest" as const;
-              const role = String(labels.role ?? "").trim().toLowerCase();
-              return ["lead", "brainstorm", "overlord"].includes(role) || isRetiredRole(role) ? ("manager" as const) : ("other" as const);
-            })().catch(() => "other" as const);
-            kinds.set(id, k);
+        const authorSnaps = new Map<string, Promise<AgentSnap | null>>(); // author id -> snapshot, once per sweep
+        const getAuthorSnap = (id: string) => {
+          let p = authorSnaps.get(id);
+          if (!p) {
+            p = (async () => roster.get(id) ?? (await snap(paseo, id)))().catch(() => null);
+            authorSnaps.set(id, p);
           }
-          return k;
+          return p;
         };
+        const authorKind = (id: string, entry?: LogEntry) => classifyDoneAuthorWithLookup(id, getAuthorSnap, entry);
         const branchState = new Map<string, Promise<{ unit: string; merged: boolean; error?: boolean }>>(); // once per cwd per sweep
         const getBranchState = (cwd: string | undefined): Promise<{ unit: string; merged: boolean; error?: boolean }> => {
           const key = cwd ?? "";
@@ -11651,12 +12143,26 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
       }
     }
 
+    (dispose as any).reconcileSpecialistTeams = () => (paseoApi ? trackSpecialistWork(reconcileAllOneChatSpecialists(paseoApi)) : Promise.resolve());
+    (dispose as any).flushSpecialists = async () => {
+      for (let i = 0; i < 10; i++) {
+        if (logTail) await logTail.catch(() => {});
+        if (specialistInflight.size) await Promise.allSettled([...specialistInflight]);
+        if (!logTail && !specialistInflight.size) break;
+      }
+    };
     (dispose as any).setPaseo = (p: Paseo) => {
       bindPaseo(p);
       if (!handoverPending) {
         handoverPending = handOverLegacyPendingContextResumes(p)
           .catch((err) => log(`context-resume-pending.json handover failed: ${err?.message ?? err}`))
           .finally(() => { handoverPending = null; });
+      }
+      if (!specialistsReconciledOnBoot && deps.reconcileSpecialistsOnStart !== false) {
+        specialistsReconciledOnBoot = true;
+        void trackSpecialistWork(
+          reconcileAllOneChatSpecialists(p).catch((err) => log(`startup specialist-team reconcile failed: ${err}`)),
+        );
       }
       if (deps.startWatcher && deps.doneSweepOnStart !== false) {
         later(() => {

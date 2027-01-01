@@ -1913,6 +1913,10 @@ export function linuxMakeDev(major, minor) {
   );
 }
 
+// Linux kernel task_struct->flags bit (include/linux/sched.h): set irreversibly in do_exit() before
+// exit_mm() clears task->mm (which makes /proc/<pid>/{fd,maps} return EACCES while state is still R).
+const PROC_PF_EXITING = 0x00000004;
+
 /**
  * Read `/proc/<pid>/stat`, distinguishing a vanished process (`gone: true` on ENOENT/ESRCH)
  * from an unreadable or malformed stat file (`gone: false`) on a live process.
@@ -1930,21 +1934,26 @@ function readProcStatDetailed(pid, { procRoot = "/proc", readFile = readFileSync
   const close = raw.lastIndexOf(")");
   if (close === -1) return { ok: false, gone: false, code: "EINVAL" };
   const fields = raw.slice(close + 2).trim().split(/\s+/);
-  // Fields after "<pid> (<comm>) ": 0=state, 1=ppid, 2=pgrp, ..., 19=starttime
+  // Fields after "<pid> (<comm>) ": 0=state, 1=ppid, 2=pgrp, ..., 6=flags, ..., 19=starttime
   if (fields.length < 20) return { ok: false, gone: false, code: "EINVAL" };
   const state = fields[0];
   const ppid = Number(fields[1]);
   const pgrp = Number(fields[2]);
+  const flags = Number(fields[6]);
   const starttime = fields[19];
-  if (!Number.isInteger(ppid) || !Number.isInteger(pgrp) || !/^\d+$/.test(starttime)) {
+  if (!Number.isInteger(ppid) || !Number.isInteger(pgrp) || !Number.isInteger(flags) || flags < 0 || !/^\d+$/.test(starttime)) {
     return { ok: false, gone: false, code: "EINVAL" };
   }
-  return { ok: true, stat: { state, ppid, pgrp, starttime } };
+  return { ok: true, stat: { state, ppid, pgrp, flags, starttime } };
+}
+
+function isExitingOrDeadStat(stat) {
+  return stat.state === "Z" || stat.state === "X" || stat.state === "x" || (stat.flags & PROC_PF_EXITING) !== 0;
 }
 
 function isPidLiveNonZombie(pid, opts) {
   const stRes = readProcStatDetailed(pid, opts);
-  if (stRes.ok) return stRes.stat.state !== "Z";
+  if (stRes.ok) return !isExitingOrDeadStat(stRes.stat);
   return !stRes.gone;
 }
 

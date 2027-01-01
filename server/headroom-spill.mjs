@@ -113,7 +113,7 @@ export function spillRefusal(role, exclusions, reason = "all-capped", { nextRese
 // Candidates are already scoped to the requested role, tier and independent
 // families. Keep chain order without pressure. On spill, a missing reading
 // gets a bounded probe after measured headroom, never a fictitious margin.
-export function rankSpill(candidates, { role, useScores = true, useOwnerChain = useScores, slots, modality, force = false, now = Date.now(), lookup, unknownSet, exclusions = {} } = {}) {
+export function rankSpill(candidates, { role, useScores = true, useOwnerChain = useScores, customOrder = false, slots, modality, force = false, now = Date.now(), lookup, unknownSet, exclusions = {} } = {}) {
   const eligible = [];
   let pressure = force;
   for (const c of candidates) {
@@ -151,16 +151,17 @@ export function rankSpill(candidates, { role, useScores = true, useOwnerChain = 
   }
   // A healthy source stays first even if an unrelated tail pool is capped.
   if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || eligible[0]?.fallbackWeekly || !eligible[0]?.known)) {
-    // Legacy pins and stored overrides retain margin-based spill.
-    const rankedRole = useScores ? role : undefined;
+    // Legacy pins retain margin-based spill; explicit customOrder preserves its
+    // saved chain order within the winning quota bucket.
+    const rankedRole = !customOrder && useScores ? role : undefined;
     const spilled = force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || eligible[0]?.fallbackWeekly;
-    const ownerRole = useOwnerChain && (useScores || spilled) ? role : undefined;
+    const ownerRole = !customOrder && useOwnerChain && (useScores || spilled) ? role : undefined;
     // A flat plan with no price must not demote a legacy preference.
     const unpriced = new Set();
     for (const e of eligible) {
       e.cost = spillCost(e.row ?? { id: e.candidate.model }, now, lookup);
       if (!Number.isFinite(e.cost)) unpriced.add(e.margin);
-      e.lateProbe = e.late && !e.known && !e.row?.roleScores?.[rankedRole]
+      e.lateProbe = !customOrder && e.late && !e.known && !e.row?.roleScores?.[rankedRole]
         && !OWNER_ROLE_CHAINS[ownerRole]?.includes(e.candidate.pool);
     }
     eligible.sort((a, b) =>
@@ -171,10 +172,10 @@ export function rankSpill(candidates, { role, useScores = true, useOwnerChain = 
       || ((a.tier !== "cheap" || b.tier !== "cheap") && ownerRoleRank(ownerRole, a.candidate.pool) - ownerRoleRank(ownerRole, b.candidate.pool))
       || Number(b.known) - Number(a.known)
       || Number(a.unread) - Number(b.unread)
-      || Number(a.last && !OWNER_ROLE_CHAINS[role]?.includes(a.candidate.pool)) - Number(b.last && !OWNER_ROLE_CHAINS[role]?.includes(b.candidate.pool))
-      || Number(useScores && b.tier === "cheap" && b.preferred) - Number(useScores && a.tier === "cheap" && a.preferred)
+      || Number(!customOrder && a.last && !OWNER_ROLE_CHAINS[role]?.includes(a.candidate.pool)) - Number(!customOrder && b.last && !OWNER_ROLE_CHAINS[role]?.includes(b.candidate.pool))
+      || Number(!customOrder && useScores && b.tier === "cheap" && b.preferred) - Number(!customOrder && useScores && a.tier === "cheap" && a.preferred)
       || Number(!!prefersMidRole(b, rankedRole)) - Number(!!prefersMidRole(a, rankedRole))
-      || compareRoleRank(a, b, rankedRole, a.known && !unpriced.has(a.margin)));
+      || (customOrder ? 0 : compareRoleRank(a, b, rankedRole, a.known && !unpriced.has(a.margin))));
   }
   const pick = eligible[0]?.candidate;
   return { pick, source: candidates[0]?.pool, exclusions, chosen: pick?.pool, model: pick?.model };

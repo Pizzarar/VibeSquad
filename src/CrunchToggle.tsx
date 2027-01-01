@@ -66,7 +66,7 @@ export function CrunchToggle({ teamId, variant, showSquad = false }: { teamId: s
   const overCount = crunchOverrideCount(team);
   const over = crunchOverrideSuffix(overCount);
   const overPart = over ? ` ${over}` : "";
-  const plain = skinOn && variant === "boring";
+  const plain = (skinOn && variant === "boring") || team.controller === "one-chat";
   const name = plain ? "Crunch mode" : CRUNCH_LABEL;
   const copy = plain
     ? "Agents go with their best choice until there is a build to try. They still stop for deletes, releases, money and anything sent outside."

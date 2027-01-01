@@ -73,6 +73,7 @@ import { loadRunnerSettings, onUsageRefresh, readLimits, readUsageLedger, startU
 import { runVsAsync } from "./restart-request.mjs";
 import { startTokenWatcher } from "./token-watch.mjs";
 import { startIdleLaneKick } from "./idle-lane-kick.mjs";
+import { startOneChatContinuity } from "./one-chat-continuity.mjs";
 import { startTempScratchTtl } from "./disk-dedupe.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 import { compileCacheAfterBacklog, startWorktreeAutoSweep } from "./worktree-autosweep.mjs";
@@ -1020,6 +1021,7 @@ if (isMain) {
     const autosweepHolder = { trigger: null }; // idea-3134: the disk alarm kicks the existing worktree/scratch autosweep
     if (process.env.VS_DISK_ALARM !== "0") { try { const da = startDiskAlarm({ rootDir, autosweep: () => autosweepHolder.trigger?.({ forceScratch: true, backlog: true }) }); server.once("close", () => da.stop()); } catch (err) { console.warn("disk alarm not started:", err?.message ?? err); } }
     if (process.env.VS_IDLE_KICK !== "0") { try { const ik = startIdleLaneKick({ runner: sharedRunnerBackend(), rootDir }); server.once("close", () => ik.stop()); } catch (err) { console.warn("idle lane kick not started:", err?.message ?? err); } }
+    if (process.env.VS_ONE_CHAT_CONTINUITY !== "0") { try { const oc = startOneChatContinuity({ runner: sharedRunnerBackend(), rootDir }); server.once("close", () => oc.stop()); } catch (err) { console.warn("one-chat continuity not started:", err?.message ?? err); } }
     // B1 (PLAN_DISK_LIFECYCLE_1121): slow-tick TTL on VS's own "vs-<name>-XXXXXX" Temp scratch dirs; never under a test runner.
     if (process.env.VS_TEMP_TTL !== "0" && !underTestRunner()) {
       try {

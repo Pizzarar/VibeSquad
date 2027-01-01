@@ -380,33 +380,102 @@ export async function saveTeamDirection(teamId: string, direction: TeamDirection
   if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Could not save direction.");
 }
 
+const effectiveControllerOf = (team: TeamDef | undefined, lane: LaneDef | undefined): "classic" | "one-chat" =>
+  lane?.controller ?? team?.controller ?? "classic";
+
+function adoptServerRegistry(data: {
+  teams: TeamDef[];
+  revision: string;
+  folders?: unknown;
+  leadFlagTokens?: unknown;
+  leadAutoHandoffTokens?: unknown;
+  leadHardCapTokens?: unknown;
+  leadTurnHandoff?: unknown;
+}): void {
+  saveSeq++;
+  const nextFile: { teams: TeamDef[]; [k: string]: unknown } = {
+    ...registryFile,
+    teams: data.teams,
+    revision: data.revision,
+  };
+  if (Array.isArray(data.folders)) nextFile.folders = data.folders;
+  if (typeof data.leadFlagTokens === "number") nextFile.leadFlagTokens = data.leadFlagTokens;
+  if (typeof data.leadAutoHandoffTokens === "number") nextFile.leadAutoHandoffTokens = data.leadAutoHandoffTokens;
+  if (typeof data.leadHardCapTokens === "number") nextFile.leadHardCapTokens = data.leadHardCapTokens;
+  if (typeof data.leadTurnHandoff === "number") nextFile.leadTurnHandoff = data.leadTurnHandoff;
+  registryFile = nextFile;
+  teamsRevision = data.revision;
+  teamsSettled = true;
+  teamsError = false;
+  teamsReadFromServer = true;
+  if (settleRetry) { clearTimeout(settleRetry); settleRetry = null; }
+  applyLocal(data.teams);
+}
+
 /** Flip the project default or pin a lane to the opposite of its current effective controller. */
 export async function saveController(teamId: string, laneId: string | undefined, controller: "classic" | "one-chat"): Promise<void> {
   if (snapshotTeams().revision === "unknown") await refreshTeams();
-  const { teams, revision } = snapshotTeams();
+  let { teams, revision } = snapshotTeams();
   if (revision === "unknown") throw new Error("Project settings are unavailable. Try again.");
-  const team = teams.find(team => team.id === teamId);
-  const lane = laneId === undefined ? undefined : team?.lanes?.find(lane => lane.id === laneId);
+  const findTarget = (list: TeamDef[]) => {
+    const team = list.find(t => t.id === teamId);
+    const lane = laneId === undefined ? undefined : team?.lanes?.find(l => l.id === laneId);
+    return { team, lane };
+  };
+  let { team, lane } = findTarget(teams);
   if (!team || (laneId !== undefined && !lane)) throw new Error("Project or lane settings are unavailable.");
-  const current = lane?.controller ?? team.controller ?? "classic";
-  if (current === controller) return;
+  const starting = effectiveControllerOf(team, lane);
+  if (starting === controller) return;
 
-  const body = lane ? { op: "setLaneController", teamId, laneId, controller, revision }
-    : { op: "setProjectController", teamId, controller, revision };
-  const res = await fetch("/api/teams", {
-    method: "PATCH",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (res.ok || res.status === 409) {
-    saveSeq++;
-    await refreshTeams();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const body = lane ? { op: "setLaneController", teamId, laneId, controller, revision }
+      : { op: "setProjectController", teamId, controller, revision };
+    const res = await fetch("/api/teams", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok) {
+      if (Array.isArray(data?.teams) && typeof data?.revision === "string") {
+        adoptServerRegistry(data);
+      } else {
+        saveSeq++;
+        await refreshTeams();
+      }
+      const refreshed = findTarget(getTeams());
+      const actual = lane ? refreshed.lane?.controller : (refreshed.team?.controller ?? "classic");
+      if (actual !== controller) throw new Error("Controller saved. Waiting for the latest project settings.");
+      return;
+    }
+    if (res.status === 409) {
+      if (Array.isArray(data?.teams) && typeof data?.revision === "string") {
+        adoptServerRegistry(data);
+      } else {
+        saveSeq++;
+        await refreshTeams();
+      }
+      // Retry once on a stale-revision conflict when a competing write touched unrelated fields.
+      if (attempt === 0 && !data?.code && Array.isArray(data?.teams) && typeof data?.revision === "string" && data.revision !== revision) {
+        const fresh = findTarget(data.teams);
+        if (fresh.team && (laneId === undefined || fresh.lane)) {
+          const freshCurrent = effectiveControllerOf(fresh.team, fresh.lane);
+          if (freshCurrent === controller) return;
+          if (freshCurrent === starting) {
+            team = fresh.team;
+            lane = fresh.lane;
+            revision = data.revision;
+            continue;
+          }
+        }
+      }
+      if (typeof data?.code === "string" && typeof data?.error === "string" && data.error.trim()) {
+        throw new Error(data.error.trim());
+      }
+      throw new Error("Project settings changed. Check the latest settings and try again.");
+    }
+    throw new Error((typeof data?.error === "string" && data.error.trim()) || "Could not change the controller.");
   }
-  if (res.status === 409) throw new Error("Project settings changed. Check the latest settings and try again.");
-  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Could not change the controller.");
-  const refreshed = getTeams().find(team => team.id === teamId);
-  const actual = lane ? refreshed?.lanes?.find(l => l.id === laneId)?.controller : refreshed?.controller;
-  if (actual !== controller) throw new Error("Controller saved. Waiting for the latest project settings.");
 }
 
 /** Pull the registry from the server; the file wins over the localStorage cache. Returns true if TEAMS changed. */

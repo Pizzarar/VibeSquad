@@ -8,7 +8,7 @@ import { boringStateGlyph, boringWorkerIsLive } from "./BoringAde";
 import { demoLog, type FeedEntry } from "./demo";
 import { DEMO } from "./demoFlag";
 import { openAgent } from "./panes";
-import type { Member } from "./teams";
+import { teamForAgent, useTeams, type Member } from "./teams";
 import { findPinnedTodo, type Entry } from "./Timeline";
 import { Ago, useLaneMembers, useTeamMembers } from "./ui";
 import { condenseReason } from "./condenseReason";
@@ -58,6 +58,8 @@ export function useContextPanel(): [boolean, () => void] {
 const TAB_FOR_DOCK: Partial<Record<string, ContextTab>> = { Changes: "Changes", Files: "Files", Terminal: "Terminal" };
 
 function WorkersTab({ agent, teamId, laneId, docked }: { agent?: PaseoAgent; teamId: string; laneId: string; docked?: boolean }) {
+  useTeams();
+  const oneChatProject = laneId === "_overlord" || (laneId !== "_bugs" && !!agent && teamForAgent(agent).team.controller === "one-chat");
   const laneMembers = useLaneMembers(laneId);
   const teamMembers = useTeamMembers(teamId);
   const now = useNowTick();
@@ -87,7 +89,8 @@ function WorkersTab({ agent, teamId, laneId, docked }: { agent?: PaseoAgent; tea
     return (
       <div className="boring-ctx-list" data-testid="boring-ctx-workers">
         <div className="boring-ctx-empty" data-testid="boring-ctx-workers-empty">{docked ? "No workers running here right now. The Timeline shows who is on each feature."
-          : openIsLiveWorker ? "No other live workers in this lane." : "No live workers in this lane."}</div>
+          : oneChatProject ? (openIsLiveWorker ? "No other live workers in this project." : "No live workers in this project.")
+            : openIsLiveWorker ? "No other live workers in this lane." : "No live workers in this lane."}</div>
         {idleToggle}
         {idleList}
       </div>

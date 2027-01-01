@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync, watch as fsWatch } from "node:fs";
+import { OWNER_STOPPED_LABEL } from "../runner/runner.mjs";
 import { mergeWakeFields } from "../runner/wake-record.mjs";
 import { restrictedSpawnMeta } from "./spawn-caller.mjs";
 import { mayWake, withoutWakeOrigins, snapshotWake, withWakeOrigins, withExactWakeOrigins } from "./wake-origin.mjs";
@@ -6,18 +8,28 @@ import { mayWake, withoutWakeOrigins, snapshotWake, withWakeOrigins, withExactWa
 // with 250k/300k successor handoff, and Buddy compact-first at 150k with automatic restart at 250k (no lead wrap-up nudge
 // or Buddy 80k warning), from the runner's usage-bearing "agent" upserts. Idempotent through labels across restarts/replays.
 import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
-import { effectiveAgentRole, isRetiredAgent } from "./identity.mjs";
+import { effectiveAgentRole, isRetiredAgent, isRetiredRole } from "./identity.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { resolveCappedProvidersPath } from "./provider-failover.mjs";
+import { resolveTeamsFilePath } from "./teams-file.mjs";
+import { isForbiddenRealHome } from "./test-guard.mjs";
 import {
   CAPPED_HANDOFF_LABEL,
+  CAPPED_RETRY_AT_LABEL,
+  CAPPED_RETRY_COUNT_LABEL,
+  CAPPED_RETRY_MS,
+  CAPPED_RETRY_NEXT_LABEL,
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
   createLeadHandoffCoordinator,
+  hasCappedRetryIntent,
   isAgentNotFoundError,
+  isRunnerTransportError,
   leadUsedTokens,
   loadTeamsConfig,
+  parseCappedRetryState,
   resolveTeamAndLane,
 } from "./lead-handoff.mjs";
 import { listWatches } from "./watch-sets.mjs";
@@ -63,6 +75,12 @@ export function startTokenWatcher({
   compactor,
   compactCrossing,
   hardCapCompactWaitMs,
+  cappedRetryMs,
+  cappedRetryMaxAttempts,
+  cappedRetrySlowMs,
+  sleepWakeCheckMs,
+  capSignalDebounceMs = 200,
+  watchCapSignals = true,
   cooldownRetryMs = BUDDY_RESTART_DEDUPE_COOLDOWN_MS,
   restartRetryMs = 5_000,
   now = () => Date.now(),
@@ -115,20 +133,35 @@ export function startTokenWatcher({
   const runCompact = (agent, opts) => compact.run(agent, opts);
   const buddyCrossing = createCrossingTracker({ lifeCap: Infinity });
 
+  const isOwnerStopped = (a) => Boolean(String(a?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim());
+  const hasPendingCappedRetry = (a) => Boolean(a && !isOwnerStopped(a) && (hasCappedRetryIntent(a.labels) || transportRetryLeads.has(a.id)));
+  const isClosedQuotaLead = (a, quota = null) =>
+    Boolean(a && !a.archivedAt && !isOwnerStopped(a) && a.status === "closed" && effectiveAgentRole({ labels: a.labels ?? {} }) === "lead" &&
+      (Boolean(quota) || hasPendingCappedRetry(a)));
+
   // A handoff can message a successor or a worker. Recheck the initiating
   // Lead across coordinator awaits, independently of the destination.
   const leadSource = new AsyncLocalStorage();
-  async function automationSnapshot(id, fallback) {
-    const fresh = await readFreshAgent(id) ?? (id.startsWith("rn-") ? null : fallback);
+  async function automationSnapshot(id, fallback, { allowClosed = false, quotaExit = false, distinguishTransient = false } = {}) {
+    const fetched = await readFreshAgent(id);
+    if (distinguishTransient && fetched === undefined && id.startsWith("rn-")) return undefined;
+    const fresh = fetched ?? (id.startsWith("rn-") ? null : fallback);
     const cached = live.get(id);
-    if (stopped || !canAutomate(id, fresh) || fresh.archivedAt || fresh.status === "closed" ||
-        (cached && !canAutomate(id, cached))) return null;
+    if (stopped || !canAutomate(id, fresh) || fresh.archivedAt || isOwnerStopped(fresh) || (!allowClosed && fresh.status === "closed") ||
+        (allowClosed && (isRetiredRole(fresh.labels?.role) || (fresh.status === "closed" && !quotaExit && !hasPendingCappedRetry(fresh)))) ||
+        (cached && (!canAutomate(id, cached) || isOwnerStopped(cached)))) return null;
     return fresh;
   }
 
   async function leadAction(run) {
-    const source = leadSource.getStore();
-    const fresh = source && await automationSnapshot(source.id, source);
+    const store = leadSource.getStore();
+    const source = store?.agent ?? store;
+    const allowClosed = Boolean(store?.allowClosed);
+    const quotaExit = Boolean(store?.quotaExit);
+    const fresh = source && await automationSnapshot(source.id, source, { allowClosed, quotaExit, distinguishTransient: true });
+    if (fresh === undefined) {
+      throw Object.assign(new Error("runner unreachable while verifying lead automation source"), { code: "ECONNRESET" });
+    }
     if (!fresh) throw new Error("Lead automation source no longer authorized");
     return withWakeOrigins(snapshotWake(source.id, fresh), run);
   }
@@ -156,6 +189,9 @@ export function startTokenWatcher({
       compactStep: (agent, opts) => leadAction(() => runCompact(agent, opts)),
       compactCrossing,
       ...(hardCapCompactWaitMs !== undefined ? { hardCapCompactWaitMs } : {}),
+      ...(cappedRetryMs !== undefined ? { cappedRetryMs } : {}),
+      ...(cappedRetryMaxAttempts !== undefined ? { cappedRetryMaxAttempts } : {}),
+      ...(cappedRetrySlowMs !== undefined ? { cappedRetrySlowMs } : {}),
       getWorkerTurn: async (id) => (await runner.fetchAgent(id))?.agent,
       listAgents: async () => [...live.values()],
       // idea-2910 r3 (M1): `live` is a cache of upserts; successor lookups (capped stamp, adoption) also read the runner's roster.
@@ -356,29 +392,101 @@ export function startTokenWatcher({
     const { recheck: isRecheck = false, planRetry = false } = opts;
     if (planRetry && !isRecheck) {
       const id = agent.id;
-      agent = await readFreshAgent(id);
+      const prev = agent;
+      const fresh = await readFreshAgent(id);
       if (stopped || !live.has(id)) return { role: "skip" };
+      if (fresh === undefined && prev && hasPendingCappedRetry(prev) && !prev.archivedAt && !isRetiredRole(prev.labels?.role)) {
+        // M2: transient runner read failure must not authorize a spawn on stale data,
+        // nor drop bounded recheck while durable recovery intent is active.
+        if (isAsleep(prev)) {
+          asleepCappedRetry.add(id);
+          syncWakeWatchers();
+        } else if (canAutomate(id, prev)) {
+          armCappedRetryTimer(id, cappedRetryFallbackMs);
+        }
+        return { role: "skip", transportError: true };
+      }
+      agent = fresh;
     }
     return withExactWakeOrigins(snapshotWake(agent?.id, agent), () => evaluateSnapshot(agent, opts));
   }
 
-  async function evaluateSnapshot(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false } = {}) {
-    if (!agent?.id || agent.archivedAt || agent.status === "closed") return { role: "skip" };
-    // B11a: an asleep Squad gets no automated nudge, handoff, compaction or Buddy restart (nothing is killed); the next usage
-    // event after a wake evaluates it as usual.
-    if (isAsleep(agent)) return { role: "skip", asleep: true };
-    const role = effectiveAgentRole(agent);
+  async function evaluateSnapshot(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false, quotaExhausted = null, capSignal = false } = {}) {
+    if (!agent?.id || agent.archivedAt) {
+      if (agent?.id) {
+        clearCappedRetryTimer(agent.id);
+        clearAsleepCappedRetry(agent.id);
+      }
+      return { role: "skip" };
+    }
+    const allowClosedLeadQuota = isClosedQuotaLead(agent, quotaExhausted);
+    if (agent.status === "closed" && !allowClosedLeadQuota) {
+      clearCappedRetryTimer(agent.id);
+      clearAsleepCappedRetry(agent.id);
+      return { role: "skip" };
+    }
+    const role = allowClosedLeadQuota ? "lead" : effectiveAgentRole(agent);
+    // B11a / L2: an asleep Squad gets no automated nudge, handoff, compaction or Buddy restart (nothing is killed).
+    // A lead with durable capped-retry intent is tracked so waking the Squad re-arms recovery without waiting for restart.
+    if (isAsleep(agent)) {
+      clearCappedRetryTimer(agent.id);
+      if (role === "lead" && hasPendingCappedRetry(agent) && !agent.archivedAt && !isRetiredRole(agent.labels?.role)) {
+        asleepCappedRetry.add(agent.id);
+        syncWakeWatchers();
+      }
+      return { role: "skip", asleep: true };
+    }
+    clearAsleepCappedRetry(agent.id);
     // The worker guard records metrics only, including for Review workers.
-    if ((role === "lead" || role === "brainstorm") && !canAutomate(agent.id, agent)) return { role: "skip" };
+    if ((role === "lead" || role === "brainstorm") && !canAutomate(agent.id, agent)) {
+      clearCappedRetryTimer(agent.id);
+      return { role: "skip" };
+    }
     if (role === "lead") {
       // Includes hard-cap and claim timers, and orphaned predecessor retries.
-      const fresh = await automationSnapshot(agent.id, agent);
-      if (!fresh) return { role: "skip" };
-      const result = await leadSource.run(agent, () =>
-        withWakeOrigins(snapshotWake(agent.id, fresh), () => coord.evaluateLead(agent)));
+      const fresh = await automationSnapshot(agent.id, agent, { allowClosed: allowClosedLeadQuota, quotaExit: Boolean(quotaExhausted) || transportRetryLeads.has(agent.id), distinguishTransient: true });
+      if (fresh === undefined) {
+        if ((hasPendingCappedRetry(agent) || quotaExhausted) && !agent.archivedAt && !isRetiredRole(agent.labels?.role) && canAutomate(agent.id, agent)) {
+          armCappedRetryTimer(agent.id, cappedRetryFallbackMs);
+        }
+        return { role: "skip", transportError: true };
+      }
+      if (!fresh) {
+        transportRetryLeads.delete(agent.id);
+        clearCappedRetryTimer(agent.id);
+        return { role: "skip" };
+      }
+      if (fresh.status === "closed" && !quotaExhausted && !hasPendingCappedRetry(fresh)) {
+        transportRetryLeads.delete(agent.id);
+        clearCappedRetryTimer(agent.id);
+        return { role: "skip" };
+      }
+      const retryingTransportQuota = !quotaExhausted && transportRetryLeads.has(agent.id);
+      const wakeFromCapSignal = capSignal === true || (source === "roster" && hasCappedRetryIntent(fresh.labels));
+      const evalOpts = (quotaExhausted || retryingTransportQuota || wakeFromCapSignal)
+        ? {
+            ...(quotaExhausted ? { quotaExit: true, quotaExhausted } : retryingTransportQuota ? { quotaExit: true } : {}),
+            ...(wakeFromCapSignal ? { capSignal: true } : {}),
+          }
+        : undefined;
+      const result = await leadSource.run({ agent: fresh, allowClosed: allowClosedLeadQuota, quotaExit: Boolean(quotaExhausted) || retryingTransportQuota }, () =>
+        withWakeOrigins(snapshotWake(agent.id, fresh), () => coord.evaluateLead(agent, evalOpts)));
+      if (result?.retryLabels) {
+        const cur = live.get(agent.id);
+        if (cur) live.set(agent.id, { ...cur, labels: { ...(cur.labels ?? {}), ...result.retryLabels } });
+      }
       // idea-2910 r3 (H1): a capped stamp claimed elsewhere (another process, or this one before a restart) is kept while its spawn
       // may still create. A capped lead sends no upserts of its own, so it is re-checked once that claim window is up.
       if (result?.claimPending && Number.isFinite(result.recheckInMs)) armClaimTimer(agent.id, result.recheckInMs);
+      if (result?.cappedRetryPending && Number.isFinite(result.recheckInMs)) {
+        const latest = live.get(agent.id) ?? fresh;
+        if (result.transportError && !hasCappedRetryIntent(latest?.labels)) transportRetryLeads.add(agent.id);
+        else transportRetryLeads.delete(agent.id);
+        armCappedRetryTimer(agent.id, result.recheckInMs);
+      } else {
+        transportRetryLeads.delete(agent.id);
+        clearCappedRetryTimer(agent.id);
+      }
       // Re-check after an active compaction wait or the grace period for a fresh usage reading.
       const waitKind = result?.hardCapWaiting ? "hard-cap" : result?.postCompactWaiting ? "post-compact" : null;
       if (waitKind && Number.isFinite(result.recheckInMs)) armCompactWaitTimer(agent.id, waitKind, result.recheckInMs);
@@ -395,6 +503,8 @@ export function startTokenWatcher({
   // r16: runner read inside evaluateBuddy decides; live is only for busy state and presence.
   const recheck = new Set();
   const leadRecheck = new Set(); // idea-2910 r2: leads to re-run once their busy evaluation ends (lost capped successor)
+  const pendingLeadQuota = new Map(); // agentId -> quotaExhausted payload queued while an earlier evaluation is in flight
+  const pendingLeadCapSignal = new Set(); // agentId queued for cap-signal recheck while an earlier evaluation is in flight
   function runEvaluate(agent, source, opts) {
     if (stopped) return;
     busy.add(agent.id);
@@ -409,14 +519,33 @@ export function startTokenWatcher({
         if (out.role === "lead") leadRecheck.add(agent.id);
         planRetry = true;
       })
-      .catch((e) => console.warn(`[vibesquad] token watch ${agent.id}: ${e?.message ?? e}`))
+      .catch((e) => {
+        console.warn(`[vibesquad] token watch ${agent.id}: ${e?.message ?? e}`);
+        if (!stopped && isRunnerTransportError(e)) {
+          const cur = live.get(agent.id) ?? agent;
+          if (cur && hasCappedRetryIntent(cur.labels) && !cur.archivedAt && !isRetiredRole(cur.labels?.role)) {
+            if (isAsleep(cur)) {
+              asleepCappedRetry.add(agent.id);
+              syncWakeWatchers();
+            } else if (canAutomate(agent.id, cur)) {
+              armCappedRetryTimer(agent.id, cappedRetryFallbackMs);
+            }
+          }
+        }
+      })
       .finally(() => {
         busy.delete(agent.id);
         if (stopped) return;
         const retry = leadRecheck.delete(agent.id);
         const cur = recheck.delete(agent.id) ? live.get(agent.id) : null;
-        if (!cur) return;
-        if (retry) { runEvaluate(cur, "agent", { planRetry }); return; }
+        if (!cur) { pendingLeadQuota.delete(agent.id); pendingLeadCapSignal.delete(agent.id); return; }
+        if (retry) {
+          const queuedQuota = pendingLeadQuota.get(agent.id);
+          pendingLeadQuota.delete(agent.id);
+          const queuedCapSignal = pendingLeadCapSignal.delete(agent.id);
+          runEvaluate(cur, "agent", { planRetry, ...(queuedQuota ? { quotaExhausted: queuedQuota } : {}), ...(queuedCapSignal ? { capSignal: true } : {}) });
+          return;
+        }
         if (isLiveBuddy(cur) && !restarted.has(cur.id) && !cooldownTimers.has(cur.id) && !retryTimers.has(cur.id)) {
           // Only a newer Buddy upsert may stand in for a failed plan refresh.
           runEvaluate(cur, "agent", { planRetry, recheck: !planRetry || cur !== agent, afterCompactBelowCap: compactedBelowCap });
@@ -432,7 +561,7 @@ export function startTokenWatcher({
     if (!fromId || fromId === succ.id || !canAutomate(succ.id, succ)) return;
     if (!removed && !succ.archivedAt && !isRetiredAgent(succ) && effectiveAgentRole(succ) === "lead") return;
     const pred = live.get(fromId);
-    if (!pred || pred.archivedAt || effectiveAgentRole(pred) !== "lead" || pred.labels?.[CAPPED_HANDOFF_LABEL] !== "1") return;
+    if (!pred || pred.archivedAt || (effectiveAgentRole(pred) !== "lead" && !isClosedQuotaLead(pred)) || pred.labels?.[CAPPED_HANDOFF_LABEL] !== "1") return;
     if (busy.has(fromId)) { recheck.add(fromId); leadRecheck.add(fromId); return; }
     runEvaluate(pred, "agent");
   }
@@ -550,6 +679,246 @@ export function startTokenWatcher({
     t.unref?.();
     claimTimers.set(id, t);
   }
+  // M1 / idea-4689: automatic re-evaluation after all-capped refusal, driven by existing cap reset signals
+  // (nextResetAt timers + capped-providers.json / limits.jsonl changes) with bounded low-frequency fallback.
+  const cappedRetryFallbackMs = Number.isFinite(cappedRetryMs) && cappedRetryMs > 0 ? cappedRetryMs : CAPPED_RETRY_MS;
+  const wakeCheckIntervalMs = Number.isFinite(sleepWakeCheckMs) && sleepWakeCheckMs > 0 ? sleepWakeCheckMs : cappedRetryFallbackMs;
+  const cappedRetryTimers = new Map(); // id -> { timer, dueAt }
+  const transportRetryLeads = new Set(); // id of leads whose verified quota exit hit a transport error before retry labels could be written
+  const capSignalWatchers = new Map(); // dir -> fs.FSWatcher
+  let capSignalDebounceTimer = null;
+  // L2: leads whose durable capped-retry recovery was paused by Squad sleep; re-armed when the Squad wakes.
+  const asleepCappedRetry = new Set();
+  const wakeWatchers = new Map(); // dir -> fs.FSWatcher
+  let wakeDebounceTimer = null;
+  let wakeCheckTimer = null;
+  function closeWakeWatchers() {
+    if (wakeDebounceTimer) {
+      clearTimeout(wakeDebounceTimer);
+      wakeDebounceTimer = null;
+    }
+    if (wakeCheckTimer) {
+      clearTimeout(wakeCheckTimer);
+      wakeCheckTimer = null;
+    }
+    for (const w of wakeWatchers.values()) {
+      try { w.close(); } catch { /* best effort */ }
+    }
+    wakeWatchers.clear();
+  }
+  function clearAsleepCappedRetry(id) {
+    if (asleepCappedRetry.delete(id) && asleepCappedRetry.size === 0) closeWakeWatchers();
+  }
+  function checkAsleepCappedRetries() {
+    if (stopped || asleepCappedRetry.size === 0) {
+      closeWakeWatchers();
+      return;
+    }
+    for (const id of [...asleepCappedRetry]) {
+      const a = live.get(id);
+      if (!a || a.archivedAt || isRetiredRole(a.labels?.role) || !hasCappedRetryIntent(a.labels)) {
+        asleepCappedRetry.delete(id);
+        continue;
+      }
+      if (!isAsleep(a)) {
+        asleepCappedRetry.delete(id);
+        if (busy.has(id)) {
+          recheck.add(id);
+          leadRecheck.add(id);
+          pendingLeadCapSignal.add(id);
+        } else {
+          runEvaluate(a, "agent", { planRetry: typeof runner.fetchAgent === "function", capSignal: true });
+        }
+      }
+    }
+    if (asleepCappedRetry.size === 0) closeWakeWatchers();
+    else armWakeCheckTimer();
+  }
+  function scheduleWakeRecheck() {
+    if (stopped || asleepCappedRetry.size === 0 || wakeDebounceTimer) return;
+    const delay = Math.max(10, Number.isFinite(capSignalDebounceMs) ? capSignalDebounceMs : 200);
+    wakeDebounceTimer = setTimeout(() => {
+      wakeDebounceTimer = null;
+      checkAsleepCappedRetries();
+    }, delay);
+    wakeDebounceTimer.unref?.();
+  }
+  function armWakeCheckTimer() {
+    if (stopped || asleepCappedRetry.size === 0 || wakeCheckTimer) return;
+    const delay = Math.max(10, Math.ceil(wakeCheckIntervalMs));
+    wakeCheckTimer = setTimeout(() => {
+      wakeCheckTimer = null;
+      checkAsleepCappedRetries();
+    }, delay);
+    wakeCheckTimer.unref?.();
+  }
+  function syncWakeWatchers() {
+    if (stopped || asleepCappedRetry.size === 0) {
+      closeWakeWatchers();
+      return;
+    }
+    armWakeCheckTimer();
+    if (!watchCapSignals) return;
+    const resolvedHome = (typeof baseHome === "function" ? baseHome() : baseHome) || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+    const targets = [];
+    try {
+      const teamsPath = resolveTeamsFilePath(rootDir);
+      if (teamsPath && !isForbiddenRealHome(teamsPath)) {
+        targets.push({ dir: dirname(teamsPath), files: new Set([basename(teamsPath)]) });
+      }
+    } catch { /* teams path optional */ }
+    const schedDir = join(resolvedHome, "studio-scheduler");
+    if (!isForbiddenRealHome(schedDir)) {
+      targets.push({ dir: schedDir, files: new Set(["state.json"]) });
+    }
+    for (const { dir, files } of targets) {
+      if (wakeWatchers.has(dir) || !existsSync(dir)) continue;
+      try {
+        const watcher = fsWatch(dir, (_ev, filename) => {
+          if (stopped || asleepCappedRetry.size === 0) return;
+          if (!filename || files.has(String(filename))) scheduleWakeRecheck();
+        });
+        watcher.on?.("error", () => {
+          try { watcher.close(); } catch { /* best effort */ }
+          wakeWatchers.delete(dir);
+        });
+        watcher.unref?.();
+        wakeWatchers.set(dir, watcher);
+      } catch { /* fs.watch unavailable; bounded timer remains active */ }
+    }
+  }
+  // L1 / L4: explicit lead stop (cancel) or completed turn cancels durable capped-retry intent across restarts.
+  async function cancelLeadCappedRetry(id, agent, what = "capped retry clear (cancelled)") {
+    transportRetryLeads.delete(id);
+    clearCappedRetryTimer(id);
+    clearAsleepCappedRetry(id);
+    pendingLeadQuota.delete(id);
+    pendingLeadCapSignal.delete(id);
+    if (typeof coord.clearCappedRetryState === "function") coord.clearCappedRetryState(id);
+    const target = agent ?? live.get(id);
+    const retryState = parseCappedRetryState(target?.labels);
+    if (!retryState) return false;
+    const clearPatch = {
+      [CAPPED_RETRY_AT_LABEL]: "",
+      [CAPPED_RETRY_COUNT_LABEL]: "",
+      [CAPPED_RETRY_NEXT_LABEL]: "",
+    };
+    const cur = live.get(id);
+    if (cur) live.set(id, { ...cur, labels: { ...(cur.labels ?? {}), ...clearPatch } });
+    if (typeof runner.updateLabelsIf === "function") {
+      const res = await runner.updateLabelsIf(id, {
+        labels: clearPatch,
+        ifLabels: {
+          [CAPPED_RETRY_AT_LABEL]: [retryState.at],
+          [CAPPED_RETRY_COUNT_LABEL]: [String(target.labels?.[CAPPED_RETRY_COUNT_LABEL] ?? "").trim()],
+          [CAPPED_RETRY_NEXT_LABEL]: [String(target.labels?.[CAPPED_RETRY_NEXT_LABEL] ?? "").trim()],
+        },
+      }).catch((e) => {
+        console.warn(`[vibesquad] ${what} ${id}: ${e?.message ?? e}`);
+        return null;
+      });
+      return Boolean(res?.applied);
+    }
+    if (typeof runner.updateAgent === "function") {
+      await runner.updateAgent(id, { labels: clearPatch }).catch((e) => {
+        console.warn(`[vibesquad] ${what} ${id}: ${e?.message ?? e}`);
+      });
+      return true;
+    }
+    return false;
+  }
+  function closeCapSignalWatchers() {
+    if (capSignalDebounceTimer) {
+      clearTimeout(capSignalDebounceTimer);
+      capSignalDebounceTimer = null;
+    }
+    for (const w of capSignalWatchers.values()) {
+      try { w.close(); } catch { /* best effort */ }
+    }
+    capSignalWatchers.clear();
+  }
+  function scheduleCapSignalRecheck() {
+    if (stopped || cappedRetryTimers.size === 0 || capSignalDebounceTimer) return;
+    const delay = Math.max(10, Number.isFinite(capSignalDebounceMs) ? capSignalDebounceMs : 200);
+    capSignalDebounceTimer = setTimeout(() => {
+      capSignalDebounceTimer = null;
+      if (stopped || cappedRetryTimers.size === 0) return;
+      for (const id of [...cappedRetryTimers.keys()]) {
+        const a = live.get(id);
+        if (!a || a.archivedAt) { clearCappedRetryTimer(id); continue; }
+        if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); pendingLeadCapSignal.add(id); }
+        else runEvaluate(a, "agent", { planRetry: typeof runner.fetchAgent === "function", capSignal: true });
+      }
+    }, delay);
+    capSignalDebounceTimer.unref?.();
+  }
+  function syncCapSignalWatchers() {
+    if (!watchCapSignals || stopped || cappedRetryTimers.size === 0) {
+      closeCapSignalWatchers();
+      return;
+    }
+    const resolvedHome = (typeof baseHome === "function" ? baseHome() : baseHome) || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+    const capsPath = process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH || (baseHome ? join(resolvedHome, "capped-providers.json") : resolveCappedProvidersPath({}));
+    const targets = [];
+    if (capsPath && !isForbiddenRealHome(capsPath)) {
+      targets.push({ dir: dirname(capsPath), files: new Set([basename(capsPath)]) });
+    }
+    const limitsDir = join(resolvedHome, "runner");
+    if (!isForbiddenRealHome(limitsDir)) {
+      targets.push({ dir: limitsDir, files: new Set(["limits.jsonl", "limits-checked.json"]) });
+    }
+    for (const { dir, files } of targets) {
+      if (capSignalWatchers.has(dir) || !existsSync(dir)) continue;
+      try {
+        const watcher = fsWatch(dir, (_ev, filename) => {
+          if (stopped || cappedRetryTimers.size === 0) return;
+          if (!filename || files.has(String(filename))) scheduleCapSignalRecheck();
+        });
+        watcher.on?.("error", () => {
+          try { watcher.close(); } catch { /* best effort */ }
+          capSignalWatchers.delete(dir);
+        });
+        watcher.unref?.();
+        capSignalWatchers.set(dir, watcher);
+      } catch { /* fs.watch unavailable; timer fallback remains active */ }
+    }
+  }
+  function clearCappedRetryTimer(id) {
+    const pending = cappedRetryTimers.get(id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      cappedRetryTimers.delete(id);
+    }
+    if (cappedRetryTimers.size === 0) closeCapSignalWatchers();
+  }
+  function armCappedRetryTimer(id, ms) {
+    if (stopped) return;
+    const delay = Math.max(10, Math.ceil(ms));
+    const dueAt = now() + delay;
+    const pending = cappedRetryTimers.get(id);
+    if (pending && pending.dueAt <= dueAt) {
+      syncCapSignalWatchers();
+      return;
+    }
+    if (pending) {
+      clearTimeout(pending.timer);
+      cappedRetryTimers.delete(id);
+    }
+    const timer = setTimeout(() => {
+      cappedRetryTimers.delete(id);
+      if (stopped) { closeCapSignalWatchers(); return; }
+      const a = live.get(id);
+      if (!a || a.archivedAt) {
+        if (cappedRetryTimers.size === 0) closeCapSignalWatchers();
+        return;
+      }
+      if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); }
+      else runEvaluate(a, "agent", { planRetry: typeof runner.fetchAgent === "function" });
+    }, delay);
+    timer.unref?.();
+    cappedRetryTimers.set(id, { timer, dueAt });
+    syncCapSignalWatchers();
+  }
   // Retry a Buddy whose auto-restart was skipped for lane cooldown once the remaining cooldown elapses.
   const cooldownTimers = new Map();
   function clearCooldownTimer(id) {
@@ -594,27 +963,45 @@ export function startTokenWatcher({
   }
 
   const stop = runner.subscribeEvents((ev) => {
+    const leadQuotaExit =
+      ev.kind === "turn_ended" && ev.outcome?.kind === "failed"
+        ? (ev.outcome.error?.quotaExhausted || (ev.outcome.error?.quota === true ? true : null))
+        : null;
+    const isLeadEventAgent = (a) => effectiveAgentRole(a) === "lead" || isClosedQuotaLead(a, leadQuotaExit);
     const agents =
       ev.kind === "roster"
         ? ev.agents ?? []
         : ev.kind === "agent" && ev.agent
           ? [ev.agent]
-          : ev.kind === "turn_ended" && ev.agent?.id && (restartWaiting.has(ev.agent.id) || effectiveAgentRole(ev.agent) === "lead")
+          : ev.kind === "turn_ended" && ev.agent?.id && (restartWaiting.has(ev.agent.id) || isLeadEventAgent(ev.agent))
             ? [ev.agent]
-            : ev.kind === "turn_ended" && ev.agentId && effectiveAgentRole(live.get(ev.agentId)) === "lead"
+            : ev.kind === "turn_ended" && ev.agentId && isLeadEventAgent(live.get(ev.agentId))
               ? [live.get(ev.agentId)]
             : [];
     if (ev.kind === "remove") {
       const gone = live.get(ev.agentId);
       live.delete(ev.agentId);
       restartWaiting.delete(ev.agentId);
+      pendingLeadQuota.delete(ev.agentId);
+      pendingLeadCapSignal.delete(ev.agentId);
       autoCompactPending.delete(ev.agentId);
       recordedBuddyAutoCompactSeq.delete(ev.agentId);
       if (typeof coord.clearLeadAutoCompactState === "function") coord.clearLeadAutoCompactState(ev.agentId);
       clearCompactWaitTimer(ev.agentId);
+      transportRetryLeads.delete(ev.agentId);
+      clearCappedRetryTimer(ev.agentId);
+      clearAsleepCappedRetry(ev.agentId);
       clearCooldownTimer(ev.agentId);
       clearRetryTimer(ev.agentId);
       if (gone && mayWake(ev)) reviveCappedPredecessor(gone, true);
+    }
+    if ((ev.kind === "cancel" || (ev.kind === "timeline" && ev.type === "cancel")) && ev.agentId) {
+      const row = live.get(ev.agentId) ?? ev.agent;
+      if (row && (effectiveAgentRole(row) === "lead" || hasCappedRetryIntent(row.labels))) {
+        cancelLeadCappedRetry(ev.agentId, row, "capped retry clear (cancelled)").catch((e) =>
+          console.warn(`[vibesquad] cancel capped-retry ${ev.agentId}: ${e?.message ?? e}`),
+        );
+      }
     }
     if (ev.kind === "timeline" && ["input", "compacting", "compacted"].includes(ev.type)) {
       const row = live.get(ev.agentId);
@@ -679,8 +1066,42 @@ export function startTokenWatcher({
         clearRetryTimer(agent.id);
       }
       reviveCappedPredecessor(agent, false);
+      if (isOwnerStopped(agent)) {
+        cancelLeadCappedRetry(agent.id, agent, "capped retry clear (owner-stopped)").catch((e) =>
+          console.warn(`[vibesquad] owner-stopped capped-retry ${agent.id}: ${e?.message ?? e}`),
+        );
+        continue;
+      }
+      const isLeadQuota = Boolean(leadQuotaExit && isLeadEventAgent(agent));
+      let cancelledLeadRetry = false;
+      if (ev.kind === "turn_ended" && !isLeadQuota) {
+        pendingLeadQuota.delete(agent.id);
+        if (ev.outcome?.kind === "cancelled") {
+          cancelledLeadRetry = hasCappedRetryIntent(agent.labels);
+          cancelLeadCappedRetry(agent.id, agent, "capped retry clear (cancelled)").catch((e) =>
+            console.warn(`[vibesquad] cancel capped-retry ${agent.id}: ${e?.message ?? e}`),
+          );
+        } else if (ev.outcome?.kind === "completed") {
+          cancelLeadCappedRetry(agent.id, agent, "capped retry clear (turn completed)").catch((e) =>
+            console.warn(`[vibesquad] completed capped-retry ${agent.id}: ${e?.message ?? e}`),
+          );
+        }
+      }
+      if (cancelledLeadRetry) continue;
+      if (agent.archivedAt || isRetiredRole(agent.labels?.role) ||
+          (agent.status === "closed" && !isLeadQuota && !hasPendingCappedRetry(agent))) {
+        transportRetryLeads.delete(agent.id);
+        clearCappedRetryTimer(agent.id);
+        clearAsleepCappedRetry(agent.id);
+      }
       if (busy.has(agent.id)) {
         if (source === "roster") workers.observeWorker(agent); // still baseline a worker whose upsert is mid-evaluation (sync, never sends)
+        // A quota-exhausted turn_ended often lands right behind its agent upsert while that evaluation is still in flight.
+        if (isLeadQuota) {
+          pendingLeadQuota.set(agent.id, leadQuotaExit);
+          recheck.add(agent.id);
+          leadRecheck.add(agent.id);
+        }
         // An idle edge or token jump can arrive while the previous snapshot
         // is being evaluated. Replay the latest once, ignoring label-only echoes.
         if (effectiveAgentRole(agent) === "lead" && isIdleForCompact(agent) &&
@@ -698,15 +1119,24 @@ export function startTokenWatcher({
         }
         continue; // one evaluation per agent at a time; the next usage event re-checks
       }
-      runEvaluate(agent, source);
+      const latestAgent = live.get(agent.id) ?? agent;
+      runEvaluate(latestAgent, source, isLeadQuota ? { quotaExhausted: leadQuotaExit } : undefined);
     }
   });
   const stopAll = () => {
     stopped = true;
     recheck.clear();
     leadRecheck.clear();
+    pendingLeadQuota.clear();
+    pendingLeadCapSignal.clear();
+    transportRetryLeads.clear();
+    asleepCappedRetry.clear();
+    closeCapSignalWatchers();
+    closeWakeWatchers();
     for (const t of claimTimers.values()) clearTimeout(t);
     claimTimers.clear();
+    for (const { timer } of cappedRetryTimers.values()) clearTimeout(timer);
+    cappedRetryTimers.clear();
     for (const { timer } of compactWaitTimers.values()) clearTimeout(timer);
     compactWaitTimers.clear();
     for (const t of cooldownTimers.values()) clearTimeout(t);

@@ -349,3 +349,45 @@ test("idea-4638 L3: billing spawn hold logs money needs-you (no blocker wake) an
     h.stop();
   }
 }));
+
+test("idea-4649: refused wake logs one concise line per unique refusal (agent, reason, origin)", withSandbox(async (sb) => {
+  const lead = makeLead("rn-log-lead", sb.repo, "bug-chaser");
+  // Missing wakeVersion/wakeOrigins simulates a stripped/unverified runner snapshot.
+  const unstamped = {
+    id: "rn-unstamped-worker",
+    title: "Worker",
+    cwd: sb.repo,
+    status: "idle",
+    labels: { team: "vibesquad", lane: "bug-chaser", role: "worker" },
+  };
+  const h = makeHarness(sb, new Map([[lead.id, lead], [unstamped.id, unstamped]]));
+  const lines = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (...args) => lines.push(args.join(" "));
+  console.error = (...args) => lines.push(args.join(" "));
+  try {
+    h.scanLogs(true);
+    const entry = {
+      lane: "bug-chaser",
+      type: "blocker",
+      agent: unstamped.id,
+      text: "blocked",
+      refs: [unstamped.id],
+    };
+    appendTeamLog(sb.home, "vibesquad", entry);
+    appendTeamLog(sb.home, "vibesquad", entry);
+    h.scanLogs(false);
+    await wait(80);
+    assert.equal(h.sent.length, 0, "unstamped snapshot must still refuse wake");
+    const wakeLines = lines.filter((l) => l.includes("wake refused:"));
+    assert.equal(wakeLines.length, 1, `expected deduped single log line, got: ${JSON.stringify(wakeLines)}`);
+    assert.match(wakeLines[0], /agent=rn-unstamped-worker/);
+    assert.match(wakeLines[0], /reason=missing-wake-version/);
+    assert.match(wakeLines[0], /origin=none/);
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+    h.stop();
+  }
+}));

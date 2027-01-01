@@ -741,7 +741,7 @@ export function ShellV2StationStrip({ project, owner, direction, directionReques
             if (event.currentTarget.open) mockBar.onMoreOpen?.();
           }}
           onKeyDown={event => {
-            if (event.key !== "Escape" || !event.currentTarget.open) return;
+            if (event.key !== "Escape" || event.defaultPrevented || !event.currentTarget.open) return;
             event.preventDefault();
             event.stopPropagation();
             event.currentTarget.open = false;

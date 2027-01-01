@@ -17,6 +17,18 @@ export function wakeRecord(...sources) {
   return { wakeVersion: 1, wakeOrigins: [], ...mergeWakeFields(...sources) };
 }
 
+/**
+ * Read-time wake projection for a fold state. Never mutates `st`, so cold,
+ * warm, resumed and re-folded reads agree. Only logs with no wake field at
+ * all receive the legacy default; restricted spawns always stay restricted.
+ */
+export function resolveFoldWake(id, st, restricted = false) {
+  if (st?.wake) return st.wake;
+  const created = st?.created;
+  if (!created || Object.hasOwn(created, "wakeVersion") || Object.hasOwn(created, "wakeOrigins")) return undefined;
+  return restricted ? wakeRecord({ wakeOrigins: [{ id, readOnlySpawn: true }] }) : wakeRecord();
+}
+
 const lifecycle = new Set(["created", "input", "inputs-consumed", "status", "cancel", "archive", "exit", "turn_done", "bg-stopped", "unarchive", "resume-origin"]);
 
 // A queued ownTurn belongs to its delivery marker, never to the turn in
@@ -29,7 +41,7 @@ export function foldWake(st, e) {
   const input = e.type === "input" || e.type === "inputs-consumed";
   const prior = input && st.wakeClosed && !e.resume ? null : st.wake;
   const row = st.wake?.wakeVersion && !e.wakeVersion ? { ...e, wakeVersion: 1 } : e;
-  if (row.wakeVersion || row.wakeOrigins || prior) {
+  if (Object.hasOwn(row, "wakeVersion") || Object.hasOwn(row, "wakeOrigins") || prior) {
     st.wake = row.wakeVersion ? wakeRecord(prior, row) : mergeWakeFields(prior, row);
   } else delete st.wake;
   if (input || e.status === "running") st.wakeClosed = false;

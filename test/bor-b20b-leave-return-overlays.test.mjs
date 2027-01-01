@@ -157,7 +157,7 @@ for (const theme of ["dark", "light"]) {
           await page.keyboard.press("Escape");
           await project(main.name);
           await page.getByTestId("boring-lane-row-ui-bois").locator(".boring-project-lane-head .boring-lane-cell").click();
-          for (const id of ["boring-direction-chip", "boring-global-search-btn", "boring-shortcuts-btn", "boring-split-toggle", "boring-details-toggle", "crunch-toggle", "lane-controller-flip-btn"]) {
+          for (const id of ["boring-direction-chip", "boring-global-search-btn", "boring-shortcuts-btn", "boring-split-toggle", "boring-details-toggle", "crunch-toggle", "project-controller-flip-btn"]) {
             await header.getByTestId(id).waitFor();
           }
           assert.equal(await page.locator("html").getAttribute("data-theme"), theme);

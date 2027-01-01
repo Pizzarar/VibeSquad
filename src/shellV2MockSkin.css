@@ -1162,9 +1162,27 @@ html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2
   color: var(--st-err, var(--hot-pink));
   font-weight: 600;
 }
-html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-flip > span {
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-flip {
+  padding-bottom: 4px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--line);
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-flip > :is(span, .desk-controller-flip) {
   display: grid;
   gap: 2px;
+  position: static;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-flip .desk-controller-overrides {
+  padding: 0 8px 2px;
+}
+html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-more-flip :is(.shell-v2-lift, .shell-v2-revert-note) {
+  position: static;
+  inset: auto;
+  width: auto;
+  max-width: 100%;
+  box-sizing: border-box;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 html[data-vibe="boring"][data-skin="final-mock"] .shell-v2-mock-topbar .shell-v2-mock-more-actions .shell-v2-mock-more-flip button.boring-switch-pill {
   width: 100%;

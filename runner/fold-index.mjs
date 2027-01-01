@@ -229,6 +229,7 @@ export function loadFold(o) {
   if (!pairs(o.perms) || !pairs(o.tools)) throw new Error('bad fold maps');
   const st = newFold();
   if (o.created.wakeVersion && !o.wake?.wakeVersion) throw new Error('bad wake fold');
+  if ((Object.hasOwn(o.created, 'wakeVersion') || Object.hasOwn(o.created, 'wakeOrigins')) && !o.wake) throw new Error('bad wake fold');
   if (o.wake) st.wake = o.wake.wakeVersion ? wakeRecord(o.wake) : mergeWakeFields(o.wake);
   if (o.wakeClosed !== undefined) st.wakeClosed = o.wakeClosed;
   st.created = o.created;

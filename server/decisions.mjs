@@ -111,13 +111,27 @@ function isSuccessfulRestartDoneEntry(e, { ownerNames = [], agentIds = new Set()
 const CLOSER_ROLES = new Set(["lead", "brainstorm", "former-lead", "former-brainstorm"]);
 const sameText = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
 /**
- * G2 derive-time check: may the agent that wrote a `closes` entry close `item`? Its asker always; else only an agent whose
- * own record (from the runner, never entry text) is a lead or Buddy (current or former) of the item's Squad and lane. An
- * unknown agent (no record) closes nothing but its own asks.
+ * G2 derive-time check: may the agent that wrote a `closes` entry close `item`? Its asker always (except the trusted
+ * server author `vibesquad-server`, which may only close same-Squad SPAWN HOLD `gate: "money"` cards asked by
+ * `vibesquad-server` or the owner name); else only an agent whose own record (from the runner, never entry text) is a
+ * lead or Buddy (current or former) of the item's Squad and lane. An unknown agent (no record) closes nothing but its
+ * own asks.
  */
 const BUTTON_ONLY_REF_RE = /^(?:remote-gui|remote-launch|review-waiver|sweep-apply|worktree-sweep-apply|catch-up-shared-main|shared-main-catchup|proposal-authorize|pairing|pair|device|mintedby):/i;
 const SENSITIVE_REF_RE = /^(?:secret|secrets|credential|credentials|token|api[-_]?key|private[-_]?key|signing[-_]?key|keystore|password|env|push|master[-_]?push|git[-_]?push|delete|remove|drop|destroy|purge|billing|money|payment|spend|charge|invoice|stripe|paypal|refund|purchase):/i;
 const BUTTON_ONLY_CARD_TYPES = new Set(["owner-confirm"]);
+const SPAWN_HOLD_MONEY_RE = /^SPAWN HOLD lane \S+:/;
+
+function isSpawnHoldMoneyCard(item, { byId, ownerNames = [], squad = "" } = {}) {
+  if (!item || typeof item !== "object") return false;
+  if (!squad || !sameText(squad, item.squad)) return false;
+  if (normalizeNeedsYouGate(item.gate, { allowLegacy: true }) !== "money") return false;
+  const text = String(item.rawText ?? item.text ?? item.ask ?? "").trim();
+  if (!SPAWN_HOLD_MONEY_RE.test(text)) return false;
+  const asker = String(item.askerId ?? "");
+  if (asker === "vibesquad-server") return true;
+  return ownerNames.length > 0 && isStrictOwnerName(asker, { ownerNames, agentIds: new Set(byId?.keys?.() ?? []) });
+}
 
 /**
  * Hard security invariant (w2-chat-answer-names-card): button-only approval cards
@@ -138,12 +152,18 @@ export function isButtonOnlyDecision(item, rawEntry = null) {
   return refs.some((r) => typeof r === "string" && BUTTON_ONLY_REF_RE.test(r));
 }
 
-export function mayCloseItem(agentId, item, { byId, teams = [], ownerNames = [] } = {}) {
+export function mayCloseItem(agentId, item, { byId, teams = [], ownerNames = [], squad = "" } = {}) {
   const who = String(agentId ?? "");
   if (!who) return false;
   // Verified owner withdrawals (type: "decision", never "you") may retire any card, including duplicates of button-only approvals.
   if (ownerNames.length && isStrictOwnerName(who, { ownerNames, agentIds: new Set(byId?.keys?.() ?? []) })) return true;
   if (isButtonOnlyDecision(item)) return false;
+  // Server-authored automatic closes may only close same-Squad SPAWN HOLD money cards asked by vibesquad-server or the owner name.
+  // Checked before askerId equality so vibesquad-server can never close non-spawn-hold, non-money, or cross-Squad cards.
+  // No HTTP caller can write agent "vibesquad-server" with `closes` (agentLogFields forces caller.id; ownerCloseAgent forces the owner).
+  if (who === "vibesquad-server") {
+    return !byId?.has(who) && isSpawnHoldMoneyCard(item, { byId, ownerNames, squad });
+  }
   if (who === String(item?.askerId ?? "")) return true;
   const rec = byId?.get(who);
   if (!rec) return false;
@@ -328,7 +348,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       });
     }
     squadInfo.set(squad.toLowerCase(), { closed, laneYou, closers, name: sq.name || squad, owners: sq.owners, supersessions: sq.supersessions });
-    const squadCloseCtx = { ...closeCtx, supersessions: sq.supersessions };
+    const squadCloseCtx = { ...closeCtx, supersessions: sq.supersessions, squad };
     for (const c of candidates) logAskText.add(`${c.askerId}\u0000${c.rawText.toLowerCase()}`);
     // A retired lead drops out of the live label roster. Replay its transferred label
     // with the original id so owner answers and explicit closes still apply.
@@ -377,7 +397,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     if (info.owners?.[id] || info.closed.has(id) || closedIds.has(id)) continue;
     const raised = tsOf(ny.at);
     const ts = Number.isFinite(raised) ? raised : tsOf(a.updatedAt) || now;
-    if (agentCloseOf({ id, squad: who.teamId, lane: who.laneId, askerId: a.id, ts }, info.closers, { ...closeCtx, supersessions: info.supersessions })) continue;
+    if (agentCloseOf({ id, squad: who.teamId, lane: who.laneId, askerId: a.id, ts }, info.closers, { ...closeCtx, supersessions: info.supersessions, squad: who.teamId })) continue;
     if ((info.laneYou.get(String(who.laneId).toLowerCase()) ?? 0) > ts) continue;
     if (logAskText.has(`${a.id}\u0000${ny.reason.toLowerCase()}`)) continue; // the same ask is a log item (open or closed)
     items.push({ id, source: "label", squad: who.teamId, lane: who.laneId, askerId: a.id, ask: ny.reason, decides: "", lean: "", alts: [], kind: "", structured: false, rawText: ny.reason, ts });
@@ -577,12 +597,14 @@ function slimNeedsYouEntry(e) {
   }
   const buttonOnlyRefs = Array.isArray(e.refs) ? e.refs.map(String).filter((r) => BUTTON_ONLY_REF_RE.test(r)) : [];
   const cardType = typeof e.cardType === "string" && BUTTON_ONLY_CARD_TYPES.has(e.cardType.trim()) ? e.cardType.trim() : undefined;
+  const gate = normalizeNeedsYouGate(e.gate, { allowLegacy: true });
   return {
     type: e.type,
     agent: String(e.agent ?? ""),
     lane: String(e.lane ?? ""),
     ts: e.ts,
     text: String(e.text ?? ""),
+    ...(gate ? { gate } : {}),
     ...(action ? { kind: "action", action } : {}),
     ...(cardType ? { cardType } : {}),
     ...(typeof e.slot === "string" && e.slot ? { slot: e.slot } : {}),

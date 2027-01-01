@@ -7,7 +7,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
-import { findAuditLane, readTeamsConfig } from "./identity.mjs";
+import { findOpenSpecialistTeamForAgent } from "./specialist-teams.mjs";
+import {
+  extractManagedWorktreeRepoName,
+  findAuditLane,
+  findLaneInRegistry,
+  isDigestAgent,
+  isHubLane,
+  isLiveAgent,
+  isRetiredAgent,
+  isRetiredRole,
+  pathHasSegments,
+  readTeamsConfig,
+  resolveAgentIdentity,
+  resolveWorktreeRootPath,
+} from "./identity.mjs";
+import { loadRegistry, resolveLane, resolveTeam } from "./registry-resolve.mjs";
+import { effectiveLaneController, projectControllerOf } from "./teams-file.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL, ROLE_TABLE } from "./role-route.mjs";
 import crypto from "node:crypto";
@@ -155,6 +171,308 @@ const isValidSchedulesDoc = (data) =>
   Array.isArray(data.schedules) &&
   (data.deletedSeeds === undefined || Array.isArray(data.deletedSeeds));
 
+const isLegacyPersistentRole = (role) =>
+  role === "lead" || role === "brainstorm" || role === "buddy" || isRetiredRole(role);
+
+function findHubLane(team) {
+  const lanes = Array.isArray(team?.lanes) ? team.lanes : [];
+  return lanes.find((l) => l?.hub === true) ?? lanes.find((l) => isHubLane(team, l)) ?? null;
+}
+
+function extractAgentLabels(agent) {
+  return agent?.labels ?? agent?.config?.labels ?? agent?.meta?.labels ?? {};
+}
+
+function matchTeamByCwd(cwd, teams) {
+  if (!cwd || !Array.isArray(teams) || !teams.length) return null;
+  const candidates = [cwd];
+  const wtRoot = resolveWorktreeRootPath(cwd);
+  if (wtRoot) candidates.push(wtRoot);
+  const repoName = extractManagedWorktreeRepoName(cwd);
+  if (repoName) candidates.push(repoName);
+
+  for (const raw of candidates) {
+    const norm = String(raw ?? "").replace(/\\/g, "/").toLowerCase();
+    if (!norm) continue;
+    const matched = new Set();
+    for (const team of teams) {
+      if (!team?.id) continue;
+      let hit = false;
+      for (const lane of team.lanes ?? []) {
+        for (const pat of Array.isArray(lane?.paths) ? lane.paths : []) {
+          const p = String(pat ?? "").replace(/\\/g, "/").toLowerCase();
+          if (p && pathHasSegments(norm, p)) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) break;
+      }
+      if (!hit) {
+        for (const pat of Array.isArray(team.paths) ? team.paths : []) {
+          const p = String(pat ?? "").replace(/\\/g, "/").toLowerCase();
+          if (p && pathHasSegments(norm, p)) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (hit) matched.add(team);
+    }
+    if (matched.size === 1) return [...matched][0];
+    if (matched.size > 1) return null;
+  }
+  return null;
+}
+
+function resolveScheduleAgentIdentity(resolved, cur, reg) {
+  const agent = resolved?.agent ?? null;
+  const labels = resolved?.labels ?? extractAgentLabels(agent);
+  const rawTeam = String(labels.team ?? "").trim();
+  const rawLane = String(labels.lane ?? labels.lead ?? "").trim();
+  const rawRole = String(labels.role ?? "").trim().toLowerCase();
+
+  if (reg.faulted) {
+    return {
+      team: rawTeam || (cur?.team ? String(cur.team).trim() : "") || null,
+      lane: rawLane || (cur?.lane ? String(cur.lane).trim() : "") || null,
+      role: rawRole || null,
+    };
+  }
+
+  if (!agent) {
+    return {
+      team: (cur?.team ? String(cur.team).trim() : "") || null,
+      lane: (cur?.lane ? String(cur.lane).trim() : "") || null,
+      role: rawRole || null,
+    };
+  }
+
+  const cwd = String(agent.cwd ?? agent.config?.cwd ?? "").trim();
+  const cwdTeam = !rawTeam ? matchTeamByCwd(cwd, reg.teams) : null;
+  const curTeam = String(cur?.team ?? "").trim();
+  let inferredTeam = cwdTeam?.id || curTeam || "";
+
+  if (!rawTeam && !inferredTeam && rawLane) {
+    const laneTeams = reg.teams.filter((t) => Boolean(findLaneInRegistry(rawLane, [t], t.id)));
+    if (laneTeams.length > 1) {
+      return {
+        team: null,
+        lane: rawLane,
+        role: rawRole || null,
+      };
+    }
+    if (laneTeams.length === 1) inferredTeam = laneTeams[0].id;
+  }
+
+  const normalizedAgent = agent.labels ? agent : { ...agent, labels };
+  const idn = resolveAgentIdentity(normalizedAgent, {
+    teams: reg.teams,
+    ...(rawTeam ? {} : inferredTeam ? { team: inferredTeam } : {}),
+    ...(resolved?.parentsById?.size ? { agentsById: resolved.parentsById } : {}),
+  });
+
+  if (idn && !idn.isOrphan && !idn.teamMismatch) {
+    return {
+      team: idn.teamId || null,
+      lane: idn.laneId || null,
+      role: rawRole || (idn.role ? String(idn.role).trim().toLowerCase() : null) || null,
+    };
+  }
+
+  const fallbackTeam = rawTeam || inferredTeam || "";
+  const canonicalTeam = fallbackTeam ? resolveTeam(reg, fallbackTeam) : null;
+  const team = (canonicalTeam?.kind === "found" ? canonicalTeam.team.id : fallbackTeam) || null;
+  const lane = rawLane || (!rawTeam && !cwdTeam && cur?.lane ? String(cur.lane).trim() : "") || null;
+  const role = rawRole || (idn?.role ? String(idn.role).trim().toLowerCase() : null) || null;
+  return { team, lane, role };
+}
+
+function isDemonstrablyLiveTemporarySpecialist(target, team, laneId, homeDir) {
+  if (!homeDir || !team?.id) return false;
+  const agent = target?.agent ?? null;
+  if (!agent) return false;
+  const labels = target.labels ?? extractAgentLabels(agent);
+  const normalizedAgent = agent.labels ? agent : { ...agent, labels };
+  if (isRetiredAgent(normalizedAgent)) return false;
+  if (agent.status === "closed" || agent.archivedAt || agent.archived || agent.lost) return false;
+
+  const agentId = String(target.agentId ?? agent.id ?? "").trim();
+  if (!agentId) return false;
+
+  const labeledTeamId = String(labels.specialistTeam ?? "").trim();
+  const hubLane = findHubLane(team);
+  const candidateLaneIds = [];
+  const addLane = (id) => {
+    const cleanId = String(id ?? "").trim();
+    if (!cleanId) return;
+    if (!candidateLaneIds.some((x) => x.toLowerCase() === cleanId.toLowerCase())) candidateLaneIds.push(cleanId);
+  };
+  if (laneId) addLane(laneId);
+  if (hubLane?.id) addLane(hubLane.id);
+  addLane(team.id);
+
+  for (const candLaneId of candidateLaneIds) {
+    let openTeam = null;
+    try {
+      openTeam = findOpenSpecialistTeamForAgent({ teamId: team.id, laneId: candLaneId }, agentId, { homeDir });
+    } catch {
+      continue;
+    }
+    if (!openTeam || openTeam.state !== "open") continue;
+    if (String(openTeam.teamId ?? "").toLowerCase() !== team.id.toLowerCase()) continue;
+    if (labeledTeamId && openTeam.id !== labeledTeamId) continue;
+    const member = Array.isArray(openTeam.members) ? openTeam.members.find((m) => m?.agentId === agentId) : null;
+    if (member && member.status === "running" && !member.archivedAt) return true;
+  }
+  return false;
+}
+
+/**
+ * Determine whether an `agent`-type schedule target belongs to an unambiguous Classic scope where
+ * same-scope successor routing (RunnerBackend revive-redirect) should be preserved.
+ *
+ * Fails closed (`false` -> `skipRedirect: true`) for `self` heartbeats, One Chat scopes, faulted
+ * registries, unknown/mismatched teams or lanes, and unlabelled agents in multi-lane projects.
+ */
+export function canRouteClassicSuccessor(target, teamsCfg) {
+  if (!target || target.type !== "agent") return false;
+  if (!target.agent) return false;
+  const labels = target.labels ?? extractAgentLabels(target.agent);
+  const role = String(target.role ?? labels.role ?? "").trim().toLowerCase();
+  if (isRetiredRole(role)) return false;
+
+  const reg = loadRegistry(teamsCfg);
+  if (reg.faulted) return false;
+
+  const teamId = String(target.team ?? "").trim();
+  const laneId = String(target.lane ?? "").trim();
+  if (!teamId) return false;
+
+  const teamHit = resolveTeam(reg, teamId);
+  if (teamHit.kind !== "found") return false;
+  const team = teamHit.team;
+
+  const rawTeam = String(labels.team ?? "").trim();
+  if (rawTeam) {
+    const rawTeamHit = resolveTeam(reg, rawTeam);
+    if (rawTeamHit.kind !== "found" || rawTeamHit.team.id !== team.id) return false;
+  }
+
+  if (laneId) {
+    const laneHit = resolveLane(reg, team.id, laneId);
+    if (laneHit.kind !== "found") return false;
+    return effectiveLaneController(laneHit.team, laneHit.lane) === "classic";
+  }
+
+  // Project-only Classic scope (zero manual lanes): allow only when the team has no lanes so an
+  // unlabelled agent in a multi-lane team can never risk an empty-lane redirect across lanes.
+  if (projectControllerOf(team.id, reg) !== "classic") return false;
+  const lanes = Array.isArray(team.lanes) ? team.lanes : [];
+  return lanes.length === 0;
+}
+
+/**
+ * Determine whether an automatic (`trigger === "schedule"`) wake for an existing `agent` or `self`
+ * target points at a legacy persistent seat or former role under One Chat.
+ *
+ * Returns `null` when allowed, or `{ reason, team, lane, role, message }` when suppressed.
+ * Preserves actual live project leads (hub lane or project-only One Chat scope), live lane leads in
+ * explicit lane-only One Chat overrides within a Classic project, demonstrably live temporary
+ * specialists in open specialist teams, digest agents, workers, explicit Classic overrides, and
+ * Classic/faulted registries. Under project-wide One Chat, non-hub persistent seats stay retired.
+ */
+export function classifyLegacyOneChatScheduleWake(target, teamsCfg, opts = {}) {
+  if (!target || (target.type !== "agent" && target.type !== "self")) return null;
+  const labels = target.labels ?? extractAgentLabels(target.agent);
+  if (isDigestAgent(labels)) return null;
+  const role = String(target.role ?? labels.role ?? "").trim().toLowerCase();
+  if (!isLegacyPersistentRole(role)) return null;
+
+  const reg = loadRegistry(teamsCfg);
+  if (reg.faulted) return null;
+
+  const teamId = String(target.team ?? "").trim();
+  const laneId = String(target.lane ?? "").trim();
+  if (!teamId) return null;
+
+  const teamHit = resolveTeam(reg, teamId);
+  if (teamHit.kind !== "found") return null;
+  const team = teamHit.team;
+  const projectController = projectControllerOf(team.id, reg);
+  const normalizedAgent = target.agent && !target.agent.labels ? { ...target.agent, labels } : target.agent;
+  const hasSpecialistLabel = Boolean(String(labels.specialistTeam ?? "").trim() || String(labels.specialistRole ?? "").trim());
+  const isLiveLead = role === "lead" && !hasSpecialistLabel && isLiveAgent(normalizedAgent);
+  const homeDir = opts?.homeDir ?? null;
+
+  if (laneId) {
+    const laneHit = resolveLane(reg, team.id, laneId);
+    if (laneHit.kind === "found") {
+      if (effectiveLaneController(laneHit.team, laneHit.lane) !== "one-chat") return null;
+      if (isDemonstrablyLiveTemporarySpecialist(target, laneHit.team, laneHit.lane.id, homeDir)) return null;
+      if (isHubLane(laneHit.team, laneHit.lane)) {
+        if (isLiveLead) return null;
+        return {
+          reason: "legacy-one-chat-hub-seat",
+          team: laneHit.team.id,
+          lane: laneHit.lane.id,
+          role,
+          message: `suppressed stale legacy ${role} wake in hub ${laneHit.team.id}/${laneHit.lane.id} (one-chat active)`,
+        };
+      }
+      // Explicit lane-only One Chat in a Classic project preserves that lane's live One Chat feature
+      // lead (matching one-chat-continuity.mjs). Under project-wide One Chat, non-hub persistent
+      // seats are retired and never resurrected (only demonstrably live temporary specialists above fire).
+      if (projectController !== "one-chat" && isLiveLead) return null;
+      return {
+        reason: "legacy-one-chat-non-hub-seat",
+        team: laneHit.team.id,
+        lane: laneHit.lane.id,
+        role,
+        message: `suppressed stale legacy ${role} wake in ${laneHit.team.id}/${laneHit.lane.id} (one-chat active)`,
+      };
+    }
+    // Unregistered / removed legacy lane under project-level One Chat: preserve only the live project lead
+    // or a demonstrably live temporary specialist in an open specialist team.
+    if (projectController !== "one-chat") return null;
+    if (isDemonstrablyLiveTemporarySpecialist(target, team, laneId, homeDir)) return null;
+    const hasExplicitHub = (team.lanes ?? []).some((l) => l?.hub === true);
+    const isProjectHubScope = !hasExplicitHub && laneId.toLowerCase() === team.id.toLowerCase();
+    if (isProjectHubScope) {
+      if (isLiveLead) return null;
+      return {
+        reason: "legacy-one-chat-hub-seat",
+        team: team.id,
+        lane: laneId,
+        role,
+        message: `suppressed stale legacy ${role} wake in hub ${team.id}/${laneId} (one-chat active)`,
+      };
+    }
+    return {
+      reason: "legacy-one-chat-non-hub-seat",
+      team: team.id,
+      lane: laneId,
+      role,
+      message: `suppressed stale legacy ${role} wake in ${team.id}/${laneId} (one-chat active)`,
+    };
+  }
+
+  // Project-only / no-lane seat under project-level One Chat: preserve only the live project lead
+  // or a demonstrably live temporary specialist, unless an explicit hub lane has a Classic override.
+  if (projectController !== "one-chat") return null;
+  const hubLane = findHubLane(team);
+  if (hubLane && effectiveLaneController(team, hubLane) !== "one-chat") return null;
+  if (isLiveLead) return null;
+  if (isDemonstrablyLiveTemporarySpecialist(target, team, null, homeDir)) return null;
+  return {
+    reason: "legacy-one-chat-hub-seat",
+    team: team.id,
+    lane: null,
+    role,
+    message: `suppressed stale legacy ${role} wake in project ${team.id} (one-chat active)`,
+  };
+}
+
 export const AUDIT_PROMPT = "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.";
 /** Audits make judgment calls and report their findings. Keep them on the mid-tier Implement chain. */
 export function auditSpawnConfig(providerOptions) {
@@ -219,7 +537,34 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     try {
       fs.mkdirSync(logDir, { recursive: true });
       const f = path.join(logDir, `${id}.jsonl`);
-      fs.appendFileSync(f, `${JSON.stringify({ ts: new Date(now()).toISOString(), ...entry })}\n`, "utf8");
+      const ts = new Date(now()).toISOString();
+      // Coalesce consecutive identical legacy-one-chat skip entries in place so repeated cadences stay
+      // bounded and never evict pre-switch run history when the log is trimmed.
+      if (entry?.skipped === "legacy-one-chat" && fs.existsSync(f)) {
+        const lines = fs.readFileSync(f, "utf8").split("\n").filter(Boolean);
+        if (lines.length > 0) {
+          try {
+            const last = JSON.parse(lines[lines.length - 1]);
+            if (
+              last?.skipped === "legacy-one-chat" &&
+              last?.reason === entry.reason &&
+              last?.agentId === entry.agentId &&
+              last?.team === entry.team &&
+              last?.lane === entry.lane &&
+              last?.role === entry.role
+            ) {
+              lines[lines.length - 1] = JSON.stringify({
+                ...last,
+                lastSkippedAt: ts,
+                skipCount: (Number(last.skipCount) || 1) + 1,
+              });
+              fs.writeFileSync(f, `${lines.join("\n")}\n`, "utf8");
+              return;
+            }
+          } catch {}
+        }
+      }
+      fs.appendFileSync(f, `${JSON.stringify({ ts, ...entry })}\n`, "utf8");
       const lines = fs.readFileSync(f, "utf8").split("\n").filter(Boolean);
       if (lines.length > MAX_LOG_LINES * 2) fs.writeFileSync(f, `${lines.slice(-MAX_LOG_LINES).join("\n")}\n`, "utf8");
     } catch {}
@@ -238,7 +583,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     }
   };
 
-  async function execute(s, trigger) {
+  async function execute(s, trigger, { allowClassicRedirect = false } = {}) {
     if (!backend) throw new Error("no agent backend configured");
     const tg = s.target;
     if (tg.type === "new-agent") {
@@ -267,25 +612,85 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       return { agentId: agent?.id ?? null, message: `${trigger}: started agent ${agent?.id ?? "?"}` };
     }
     // Existing-agent schedules deliver server-initiated scheduled prompts. The seeded system audit creates a new agent above.
-    await backend.sendAgentPrompt(tg.agentId, s.prompt, { serverPing: true });
+    // Preserve same-scope Classic successor routing when validated; block redirects for self heartbeats,
+    // One Chat scopes, and any unvalidated/ambiguous/faulted scope.
+    const delivered = await backend.sendAgentPrompt(tg.agentId, s.prompt, {
+      serverPing: true,
+      ...(allowClassicRedirect ? {} : { skipRedirect: true }),
+    });
+    const redirectedTo = allowClassicRedirect && delivered && typeof delivered === "object" ? delivered.redirectedTo : null;
+    if (redirectedTo && redirectedTo !== tg.agentId) {
+      return {
+        agentId: redirectedTo,
+        redirectedFrom: tg.agentId,
+        message: `${trigger}: sent prompt to ${redirectedTo} (redirected from ${tg.agentId})`,
+      };
+    }
     return { agentId: tg.agentId, message: `${trigger}: sent prompt to ${tg.agentId}` };
   }
 
-  /** B11a: the Squad a schedule wakes: its own `team`, else the target cwd's identity, else the target agent's labels. */
-  async function targetTeam(s) {
-    if (s.team) return String(s.team);
+  /** Resolve target agent metadata (for `agent`/`self`) or cwd identity (for `new-agent`) once per automatic wake. */
+  async function resolveTarget(s) {
     const tg = s.target ?? {};
     if (tg.type === "new-agent") {
-      try { return (await resolveIdentity?.(tg.config?.cwd))?.team ?? null; } catch { return null; }
+      let where = null;
+      try { where = (await resolveIdentity?.(tg.config?.cwd)) ?? null; } catch {}
+      return {
+        type: "new-agent",
+        agent: null,
+        labels: {},
+        team: s.team ? String(s.team) : (where?.team ? String(where.team) : null),
+        lane: s.lane ? String(s.lane) : (where?.lane ? String(where.lane) : null),
+        role: "worker",
+      };
     }
-    if (tg.agentId && typeof backend?.fetchAgent === "function") {
-      try {
-        const r = await backend.fetchAgent(tg.agentId);
-        const a = r?.agent ?? r;
-        return a?.labels?.team ?? a?.config?.labels?.team ?? null;
-      } catch {}
+    const fetchOne = async (agentId) => {
+      if (!agentId) return null;
+      let found = null;
+      if (typeof backend?.fetchAgent === "function") {
+        try {
+          const r = await backend.fetchAgent(agentId);
+          found = r?.agent ?? r ?? null;
+        } catch {}
+      }
+      if (!found && typeof backend?.getAgent === "function") {
+        try {
+          const r = await backend.getAgent(agentId);
+          found = r?.agent ?? r ?? null;
+        } catch {}
+      }
+      if (!found && typeof backend?.listAgents === "function") {
+        try {
+          const list = await backend.listAgents({ filter: { includeArchived: true } });
+          if (Array.isArray(list)) found = list.find((a) => a?.id === agentId) ?? null;
+        } catch {}
+      }
+      return found;
+    };
+    const agent = await fetchOne(tg.agentId);
+    const labels = extractAgentLabels(agent);
+    const parentsById = new Map();
+    if (agent && !labels.team && !labels.lane && !labels.lead) {
+      let curAgent = agent;
+      for (let depth = 0; depth < 4; depth += 1) {
+        const curLabels = extractAgentLabels(curAgent);
+        const parentId = String(curLabels["vs.parent"] ?? curAgent?.parentAgentId ?? "").trim();
+        if (!parentId || parentId === tg.agentId || parentsById.has(parentId)) break;
+        const parent = await fetchOne(parentId);
+        if (!parent) break;
+        parentsById.set(parentId, parent);
+        const pLabels = extractAgentLabels(parent);
+        if (pLabels.team || pLabels.lane || pLabels.lead) break;
+        curAgent = parent;
+      }
     }
-    return null;
+    return {
+      type: tg.type,
+      agentId: tg.agentId,
+      agent,
+      labels,
+      parentsById,
+    };
   }
 
   /** Fire a schedule. cadence=true advances runCount/nextRunAt; run-once leaves them alone. */
@@ -296,28 +701,97 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     }
     running.add(id);
     try {
-      const s = getRaw(load(), id);
-      // B11a: a timer fire for an asleep Squad is skipped (not counted as a run) and the cadence moves on. Manual run-once and
-      // run-on-create are the owner's own action and still go through.
+      let s = getRaw(load(), id);
+      let allowClassicRedirect = false;
+      // B11a & One Chat retirement: automatic timer fires check live holds/asleep state and stale
+      // legacy persistent-seat suppression after resolving the target, re-reading both the schedule
+      // and registry so races while resolving (delete, pause, expire, controller switch) never slip
+      // through. Manual run-once and run-on-create are the owner's own actions and still go through.
       if (trigger === "schedule") {
-        const team = await targetTeam(s);
-        if (team && isWorkWakeBlocked({ project: team, lane: s.lane }, { homeDir: home, teamsConfig: teamsConfig() })) {
-          const fresh = load();
-          const cur = fresh.find((x) => x.id === id);
-          if (cur) {
-            log(id, { ok: true, trigger, skipped: "asleep", message: `${trigger}: skipped: Squad ${team} asleep` });
-            const t = now();
-            if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
-            finishIfDone(cur, t); // past expiresAt while asleep: finish, don't stay active skipping forever
-            save(fresh);
-          }
+        const resolved = await resolveTarget(s);
+        const t = now();
+        const fresh = load();
+        const cur = fresh.find((x) => x.id === id);
+        if (!cur) return { skipped: "deleted" };
+        if (cur.status !== "active") return { skipped: cur.status };
+        if (cur.expiresAt && Date.parse(cur.expiresAt) <= t) {
+          finishIfDone(cur, t);
+          save(fresh);
+          return { skipped: "expired" };
+        }
+
+        const cfg = teamsConfig();
+        const reg = loadRegistry(cfg);
+        let team = resolved.team ?? (cur.team ? String(cur.team) : null);
+        let lane = resolved.lane ?? (cur.lane ? String(cur.lane) : null);
+        let role = resolved.role ?? null;
+        if (resolved.type === "agent" || resolved.type === "self") {
+          const idInfo = resolveScheduleAgentIdentity(resolved, cur, reg);
+          team = idInfo.team;
+          lane = idInfo.lane;
+          role = idInfo.role;
+        }
+
+        if (team && isWorkWakeBlocked({ project: team, lane: lane ?? undefined }, { homeDir: home, teamsConfig: cfg })) {
+          log(id, { ok: true, trigger, skipped: "asleep", message: `${trigger}: skipped: Squad ${team} asleep` });
+          if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+          finishIfDone(cur, t); // past expiresAt while asleep: finish, don't stay active skipping forever
+          save(fresh);
           return { skipped: "asleep" };
         }
+
+        const targetInfo = {
+          type: cur.target?.type,
+          agentId: cur.target?.agentId,
+          agent: resolved.agent,
+          labels: resolved.labels,
+          team,
+          lane,
+          role,
+        };
+        const legacySkip = classifyLegacyOneChatScheduleWake(targetInfo, cfg, { homeDir: home });
+        if (legacySkip) {
+          log(id, {
+            ok: true,
+            trigger,
+            skipped: "legacy-one-chat",
+            reason: legacySkip.reason,
+            agentId: cur.target?.agentId,
+            team: legacySkip.team,
+            lane: legacySkip.lane,
+            role: legacySkip.role,
+            message: `${trigger}: skipped: ${legacySkip.message}`,
+          });
+          if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+          finishIfDone(cur, t);
+          save(fresh);
+          return { skipped: "legacy-one-chat", reason: legacySkip.reason };
+        }
+
+        allowClassicRedirect = canRouteClassicSuccessor(targetInfo, cfg);
+        s = cur;
+      } else if (s.target?.type === "agent") {
+        const resolved = await resolveTarget(s);
+        const cfg = teamsConfig();
+        const reg = loadRegistry(cfg);
+        const idInfo = resolveScheduleAgentIdentity(resolved, s, reg);
+        allowClassicRedirect = canRouteClassicSuccessor(
+          {
+            type: s.target.type,
+            agentId: s.target.agentId,
+            agent: resolved.agent,
+            labels: resolved.labels,
+            team: idInfo.team,
+            lane: idInfo.lane,
+            role: idInfo.role,
+          },
+          cfg,
+        );
       }
       let result;
       let entry;
       try {
-        result = await execute(s, trigger);
+        result = await execute(s, trigger, { allowClassicRedirect });
         entry = { ok: true, trigger, ...result };
       } catch (e) {
         result = { error: String(e?.message ?? e) };
