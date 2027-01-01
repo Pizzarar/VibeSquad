@@ -35,7 +35,18 @@ test("timeline preserves server ping provenance on owner-priority inputs", () =>
 
 test("Council guest cards stay in the thread when their adjacent row is folded", async () => {
   const timeline = await readFile(new URL("../src/Timeline.tsx", import.meta.url), "utf8");
-  assert.match(timeline, /shown\.flatMap\(\(e, i\) => \[\s*\.\.\.\(guestSlots\.before\[i\] \?\? \[\]\)\.map.*CouncilGuestCard.*\n(?:\s*\.\.\.\(receiptSlots\.before\[i\] \?\? \[\]\)\.map.*\n)?\s*\.\.\.\(agentTrafficRows\.has\(i\) \? \[\] : \[renderShownRow\(e, i\)\]\)/);
+  assert.match(
+    timeline,
+    /shown\.flatMap\(\(e, i\) => \[\r?\n\s*\.\.\.\(guestSlots\.before\[i\] \?\? \[\]\)\.map\(\([^)]*\) => <CouncilGuestCard\b[^\n]*\),\r?\n\s*\.\.\.\(receiptSlots\.before\[i\] \?\? \[\]\)\.map\(\([^)]*\) => <ReceiptLine\b[^\n]*\),\r?\n\s*\.\.\.\(fyiSlots\.before\[i\] \?\? \[\]\)\.map\(\([^)]*\) => <ChatFyiLine\b[^\n]*\),\r?\n\s*\.\.\.\(agentTrafficRows\.has\(i\) \? \[\] : \[renderShownRow\(e, i\)\]\),\r?\n\s*\]\)/,
+  );
+  assert.match(
+    timeline,
+    /\{agentTrafficOpen && agentTraffic\.map\(i => renderShownRow\(shown\[i\], i\)\)\}/,
+  );
+  assert.match(
+    timeline,
+    /\{guestSlots\.tail\.map\(\([^)]*\) => <CouncilGuestCard\b[^\n]*\)\}\r?\n\s*\{receiptSlots\.tail\.map\(\([^)]*\) => <ReceiptLine\b[^\n]*\)\}\r?\n\s*\{fyiSlots\.tail\.map\(\([^)]*\) => <ChatFyiLine\b[^\n]*\)\}/,
+  );
 });
 
 test("compact Overlord chat folds inputs by sender and structured runtime markers", {
