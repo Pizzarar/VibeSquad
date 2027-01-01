@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Floor supervision preview</title>
+    <script>
+      const preview = new URL("/", location.href);
+      preview.search = location.search;
+      preview.searchParams.set("agent", "station:timeline");
+      preview.searchParams.set("floor-supervision", "");
+      location.replace(preview);
+    </script>
+  </head>
+  <body>
+    <a href="/?agent=station%3Atimeline&amp;floor-supervision">Open Floor supervision</a>
+  </body>
+</html>

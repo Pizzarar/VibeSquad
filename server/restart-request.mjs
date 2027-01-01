@@ -2201,7 +2201,7 @@ export function createRestartRequestLoop({
 
   const logArgs = (req, text) => ["log", "restart-feedback", fitLog(text, FEEDBACK_MAX), ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])];
 
-  /** Abort a request after a non-transient sync refusal, emitting sync-refused, needs-you, and lead/requester notices. */
+  /** Abort a request after a non-transient sync refusal, emitting sync-refused, blocker (idea-4630), and lead/requester notices. */
   async function abortOnSyncRefusal(req, s, preStamp, asleep, leads) {
     try {
       const pre = readRestartRequest(home);
@@ -2239,8 +2239,8 @@ export function createRestartRequestLoop({
     if (!lr?.ok) log(`restart-request ${req.id}: sync log failed: ${lr?.error}`);
     if (!isNoticeValid(req.id, { state: "aborted" })) return false;
     const ny = notUpdatedNeedsYouText(req, failed.note);
-    const nr = await runVs(["log", "needs-you", ny, ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-    if (!nr?.ok) log(`restart-request ${req.id}: needs-you log failed: ${nr?.error}`);
+    const nr = await runVs(["log", "blocker", ny, ...(req.team && req.lane ? ["--team", req.team, "--lane", req.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+    if (!nr?.ok) log(`restart-request ${req.id}: blocker log failed: ${nr?.error}`);
     const closeSent = new Set();
     for (const whoRaw of syncRequesters) {
       const who = String(whoRaw ?? "");
@@ -2397,8 +2397,8 @@ export function createRestartRequestLoop({
                 const { req: abortedReq, abortReason, ny, closeActions } = outcome;
                 log(`restart-request ${abortedReq.id}: ${abortReason}`);
                 if (isNoticeValid(abortedReq.id, { state: "aborted" })) {
-                  const nr = await runVs(["log", "needs-you", ny, ...(abortedReq.team && abortedReq.lane ? ["--team", abortedReq.team, "--lane", abortedReq.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-                  if (!nr?.ok) log(`restart-request ${abortedReq.id}: needs-you log failed: ${nr?.error}`);
+                  const nr = await runVs(["log", "blocker", ny, ...(abortedReq.team && abortedReq.lane ? ["--team", abortedReq.team, "--lane", abortedReq.lane] : [])]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+                  if (!nr?.ok) log(`restart-request ${abortedReq.id}: blocker log failed: ${nr?.error}`);
                 }
                 const closeSent = new Set();
                 for (const ca of closeActions) {

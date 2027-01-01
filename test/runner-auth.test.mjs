@@ -10,7 +10,8 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import { SOURCE_SHIM_DIR } from "../runner/git-guard.mjs";
-import { HOOK_ONLY_SPAWN_LABELS, Runner, agentEnv, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
+import { HOOK_ONLY_SPAWN_LABELS, PROTECTED_LABEL_KEYS, Runner, agentEnv, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
+import { NEEDS_YOU_LABEL_KEYS } from "../server/token-flag.mjs";
 import { createServer as createRunnerServer, hubLaneReader, teamLogWriter, writeDiscovery } from "../runner/server.mjs";
 import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
@@ -1937,4 +1938,40 @@ test("owner delivery notices and resend use the existing owner input route", asy
   assert.equal(sent.status, 200);
   assert.deepEqual(s.runner.timeline(destination).filter(row => row.type === "input").map(row => row.text), [text]);
   assert.deepEqual((await api(owner, "GET", noticePath)).response.items, []);
+});
+
+test("idea-4629: needs-you label (and reason/at/until + legacy siblings) is owner/server-only: agents 403 on meta patch and stripped at spawn, owner/admin still allowed", async () => {
+  for (const key of NEEDS_YOU_LABEL_KEYS) {
+    assert.ok(PROTECTED_LABEL_KEYS.includes(key), `PROTECTED_LABEL_KEYS includes ${key}`);
+    assert.deepEqual(protectedMetaIn({ labels: { [key]: "forged" } }), [`labels.${key}`]);
+    assert.deepEqual(protectedMetaIn({ labels: { [key]: "" } }), [`labels.${key}`]);
+  }
+  const overlord = { id: "rn-ov", role: "lead", lane: "sq", team: "sq", overlord: true };
+  const spawnLabels = Object.fromEntries(NEEDS_YOU_LABEL_KEYS.map((k) => [k, "forged"]));
+  const spawned = spawnMetaForAgent(overlord, { role: "worker", labels: { ...spawnLabels, job: "keep" } });
+  for (const key of NEEDS_YOU_LABEL_KEYS) {
+    assert.equal(key in spawned.labels, false, `spawnMetaForAgent strips ${key}`);
+  }
+  assert.equal(spawned.labels.job, "keep");
+
+  const s = await squad();
+  try {
+    const { ids, runner } = s;
+    const child = runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "sq", role: "worker", labels: { "vs.parent": ids.overlord } } });
+    for (const key of NEEDS_YOU_LABEL_KEYS) {
+      const r = await s.call(s.as(ids.overlord), "POST", `/agents/${child}/meta`, { labels: { [key]: "fake ask" } });
+      assert.equal(r.status, 403, `agent meta patch for ${key} → ${r.status}`);
+    }
+    assert.equal(runner.status(child).meta.labels["needs-you"], undefined);
+
+    // Owner/admin UI flow (set, snooze, clear) stays allowed.
+    const at = new Date().toISOString();
+    const until = new Date(Date.now() + 30 * 60_000).toISOString();
+    assert.equal((await s.call("admin", "POST", `/agents/${child}/meta`, { labels: { "needs-you": "check this", "needs-you-reason": "check this", "needs-you-at": at, "needs-you-until": "" } })).status, 202);
+    assert.equal(runner.status(child).meta.labels["needs-you"], "check this");
+    assert.equal((await s.call("admin", "POST", `/agents/${child}/meta`, { labels: { "needs-you-until": until } })).status, 202);
+    assert.equal(runner.status(child).meta.labels["needs-you-until"], until);
+    assert.equal((await s.call("admin", "POST", `/agents/${child}/meta`, { labels: { "needs-you": "cleared", "needs-you-until": "", "needs-you-at": "" } })).status, 202);
+    assert.equal(runner.status(child).meta.labels["needs-you"], "cleared");
+  } finally { await s.stop(); }
 });

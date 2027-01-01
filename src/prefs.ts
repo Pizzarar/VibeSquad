@@ -42,6 +42,7 @@ export type Prefs = {
   "notify.needsYou": boolean;
   "notify.finished": boolean;
   "notify.errored": boolean;
+  "notify.usageAlert": boolean;
   "notify.push": boolean;
   "newAgent.profile": string;
   "newAgent.folder": string;
@@ -96,6 +97,7 @@ export const PREF_DEFAULTS: Prefs = {
   "notify.needsYou": true,
   "notify.finished": true, // the server already pushed "finished"; the toggle now gates push too, so on keeps that
   "notify.errored": true,
+  "notify.usageAlert": true,
   "notify.push": false,
   "newAgent.profile": "",
   "newAgent.folder": "",
@@ -165,6 +167,7 @@ export const PREF_DEFS: PrefDef[] = [
   { key: "notify.needsYou", section: "notifications", label: "Alert on needs-you", kind: "bool" },
   { key: "notify.finished", section: "notifications", label: "Alert when an agent finishes", kind: "bool" },
   { key: "notify.errored", section: "notifications", label: "Alert when an agent errors", kind: "bool" },
+  { key: "notify.usageAlert", section: "notifications", label: "Alert on quota & usage limits", hint: "Push notifications for subscription quota and burn alerts.", kind: "bool" },
   { key: "notify.push", section: "notifications", label: "Push notifications (lock screen / desktop)", kind: "bool", readonly: true, legacy: { key: "vs.push.enabled", read: bool01, write: (v) => (v ? "1" : "0") } },
   { key: "newAgent.profile", section: "newAgent", label: "Default role", hint: "Preselected in New Agent. Empty = built-in default.", keywords: ["profile"], kind: "text" },
   { key: "newAgent.folder", section: "newAgent", label: "Default folder", hint: "Prefills the New Agent folder. Empty = the team's first folder.", kind: "text" },
@@ -592,8 +595,8 @@ export function reapplyDefaultProfile(current: string, pref: string, resolve: (n
 }
 
 /** The per-event toggles as the server stores them (~/.vibesquad/settings.json pushEvents). */
-export function pushEventsFromPrefs(p: Pick<Prefs, "notify.permission" | "notify.needsYou" | "notify.finished" | "notify.errored">) {
-  return { permission: p["notify.permission"], needsYou: p["notify.needsYou"], finished: p["notify.finished"], errored: p["notify.errored"] };
+export function pushEventsFromPrefs(p: Pick<Prefs, "notify.permission" | "notify.needsYou" | "notify.finished" | "notify.errored" | "notify.usageAlert">) {
+  return { permission: p["notify.permission"], needsYou: p["notify.needsYou"], finished: p["notify.finished"], errored: p["notify.errored"], usageAlert: p["notify.usageAlert"] };
 }
 
 /** Alert tone → the pref that gates it. */

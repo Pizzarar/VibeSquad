@@ -620,6 +620,8 @@ test(
       const revWatch = {
         ...rev1,
         id: "rn-rev-watch",
+        wakeVersion: 1,
+        wakeOrigins: [],
       };
       const lead = {
         id: "rn-lead-usage",
@@ -627,6 +629,8 @@ test(
         role: "lead",
         cwd: git.repoDir,
         status: "idle",
+        wakeVersion: 1,
+        wakeOrigins: [],
         labels: { team: "vibesquad", lane: "usage", role: "lead" },
       };
       agents.set(revWatch.id, revWatch);

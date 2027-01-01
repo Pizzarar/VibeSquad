@@ -485,9 +485,9 @@ function refuseNoStudioSlot({ active, blocked, team, lane, kind, config, workId 
       otherCount = part.other;
     }
     if (blocked.state === "held") {
-      hint = `ask the owner to resume (vs scheduler unhold ${blocked.project} --work-id ${blocked.workId}) or close (vs scheduler work close ${blocked.workId} --reason superseded)`;
+      hint = `ask the Overlord/scheduler to resume (vs scheduler unhold ${blocked.project} --work-id ${blocked.workId}) or close (vs scheduler work close ${blocked.workId} --reason superseded)`;
     } else if (blocked.state === "blocked") {
-      hint = `ask the owner to unblock (vs scheduler work unblock ${blocked.workId}) or close (vs scheduler work close ${blocked.workId} --reason superseded)`;
+      hint = `ask the Overlord/scheduler to unblock (vs scheduler work unblock ${blocked.workId}) or close (vs scheduler work close ${blocked.workId} --reason superseded)`;
     } else if (isClosedWork(blocked)) {
       hint = `work ${blocked.workId} is ${blocked.state}; start a fresh work row or omit the closed workId`;
     } else {
@@ -500,24 +500,24 @@ function refuseNoStudioSlot({ active, blocked, team, lane, kind, config, workId 
     otherCount = part.other;
     const ids = holders.map(h => h.workId).join(", ");
     if (holders.length > 1) {
-      hint = `ask the owner to free one of ${ids} via vs scheduler hold / vs scheduler work close --reason superseded; inspect with vs scheduler slots`;
+      hint = `ask the Overlord/scheduler to free one of ${ids} via vs scheduler hold / vs scheduler work close --reason superseded; inspect with vs scheduler slots`;
     } else if (holders.length === 1) {
-      hint = `free slot by finishing, or ask the owner to hold (vs scheduler hold ${holders[0].project} --work-id ${holders[0].workId}) or close superseded work (vs scheduler work close ${holders[0].workId} --reason superseded); inspect with vs scheduler slots`;
+      hint = `free slot by finishing, or ask the Overlord/scheduler to hold (vs scheduler hold ${holders[0].project} --work-id ${holders[0].workId}) or close superseded work (vs scheduler work close ${holders[0].workId} --reason superseded); inspect with vs scheduler slots`;
     } else if (otherCount > 0) {
-      hint = `wait for a slot to free or ask the owner to adjust caps; inspect with vs scheduler slots`;
+      hint = `wait for a slot to free or ask the Overlord/scheduler to adjust caps; inspect with vs scheduler slots`;
     } else {
-      hint = `capacity ${poolKind} is 0; ask the owner to raise caps or inspect with vs scheduler slots`;
+      hint = `capacity ${poolKind} is 0; ask the Overlord/scheduler to raise caps or inspect with vs scheduler slots`;
     }
   } else if (blocked) {
     holders = [workHolder(blocked)];
-    hint = `ask the owner to run vs scheduler allocate to grant a slot (or inspect with vs scheduler slots)`;
+    hint = `ask the Overlord/scheduler to run vs scheduler allocate to grant a slot (or inspect with vs scheduler slots)`;
   } else {
     const part = partition(projectHolders.length ? projectHolders : sameKind);
     holders = part.own.map(workHolder);
     otherCount = part.other;
     hint = workId
-      ? `work ${workId} is not active; ask the owner to run vs scheduler allocate or inspect with vs scheduler slots`
-      : `no active allocated work row for ${team}/${lane}; ask the owner to run vs scheduler allocate or inspect with vs scheduler slots`;
+      ? `work ${workId} is not active; ask the Overlord/scheduler to run vs scheduler allocate or inspect with vs scheduler slots`
+      : `no active allocated work row for ${team}/${lane}; ask the Overlord/scheduler to run vs scheduler allocate or inspect with vs scheduler slots`;
   }
   const parts = [];
   if (holders.length) parts.push(`held by ${holders.map(h => `${h.workId} (${h.title}, ${h.state})`).join(", ")}`);

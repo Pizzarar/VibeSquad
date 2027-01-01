@@ -30,7 +30,7 @@ import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { UI_PHASE_LABEL, isUiPhaseLabel } from "../provider-registry.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, armProvider, decideArm, readArmCaps } from "../exp6-arm.mjs";
 import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx.mjs";
-import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
+import { claimHoldNotice, holdText, laneSpawnHold, recordHoldNotice, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { quietHoursRefusal } from "../quiet-hours.mjs";
 import { OVERRIDE_REASON, OVERRIDE_AUTH_REF, PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
 import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, writerStampOf } from "../review-writer.mjs";
@@ -42,6 +42,7 @@ import { MAX_ART_SPRITES, renderArtGallery } from "../art-gallery.mjs";
 import { resolveCanonicalFeature } from "../feature-aliases.mjs";
 import { checkTimelinePromisePartLabel } from "../timeline-promises.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields, validateNeedsYouSlot } from "../needs-you-fields.mjs";
+import { NEEDS_YOU_LABEL_KEYS } from "../token-flag.mjs";
 
 export const MAX_LAST_MESSAGE = 2000;
 /** G2: status/wait return a compact lastMessage by default (a lead polling 26x paid ~20k tokens); `full: true` returns the whole message up to a hard 64KB cap (idea-466 M1). */
@@ -519,20 +520,39 @@ async function spawnWorker(ctx, args = {}) {
 
 // idea-820 (dups 660/825): a lane whose last FAIL_STREAK_MAX worker spawns failed at start is held (server/spawn-streak.mjs,
 // recorded by runner-backend handleLogEvent). A worker spawn into a held lane is refused; the first refused caller of each hold
-// writes the one needs-you line (claimHoldNotice), later ones only get the error. Lead/Buddy spawns never reach this (exempt).
+// writes one notice (claimHoldNotice): owner needs-you with gate "money" when the hold was classified as a billing/credit/payment
+// failure at failure time (idea-4630 M1, idea-4638), otherwise a non-owner blocker to wake the lane's lead. Later callers only get
+// the error. Lead/Buddy spawns never reach this (exempt).
 async function refuseOnLaneHold(ctx, { team, lane }) {
   const file = spawnStreakPath(ctx.env ?? process.env);
   const hold = laneSpawnHold({ team, lane }, { file });
   if (!hold) return;
   const text = holdText(lane, hold);
-  // Only a caller the vs-log route lets write needs-you (lead, Buddy, owner shell; agentLogFields) may claim the one notice:
-  // a worker's 403 would spend the claim and leave the hold silent.
+  // Only a caller that may write lane-level hold notices (lead, Buddy, owner shell) may claim the one notice:
+  // workers must not spend the claim before a lead/Buddy/owner refusal records it.
+  // Use the classification stored on the hold record at failure time (never re-match the truncated lastError text).
   const callerRole = clean(ctx.identity.role).toLowerCase();
   const canNotify = !callerAgentId(ctx) || callerRole === LEAD_ROLE || callerRole === "brainstorm";
+  const isBillingHold = hold.billing === true;
+  const notice = isBillingHold ? { type: "needs-you", text, gate: "money" } : { type: "blocker", text };
   if (canNotify && (await claimHoldNotice({ team, lane }, { file }))) {
     // The owner's shell has no lane of its own: log against the held lane. (An agent's entry is attributed by the server.)
-    try { await ctx.writeLog({ type: "needs-you", text, ...(callerAgentId(ctx) ? {} : { team, lane }) }); }
+    let saved;
+    try { saved = await ctx.writeLog({ ...notice, ...(callerAgentId(ctx) ? {} : { team, lane }) }); }
     catch { await releaseHoldNotice({ team, lane }, { file }); } // L1: an unsent notice must not burn the hold's one claim; the refusal below still carries the reason
+    if (isBillingHold && saved && typeof saved === "object") {
+      try {
+        const teamId = clean(saved.team) || team;
+        const laneId = clean(saved.lane) || lane;
+        const agent = clean(saved.agent) || callerAgentId(ctx) || "you";
+        let decisionId = typeof saved.decisionId === "string" ? saved.decisionId.trim() : "";
+        if (!decisionId && saved.ts && saved.agent && saved.text) {
+          const { logItemId } = await import("../decisions.mjs");
+          decisionId = logItemId(teamId, saved);
+        }
+        if (decisionId) await recordHoldNotice({ team, lane, decisionId, agent, teamId, laneId }, { file });
+      } catch { /* best effort: the needs-you was already logged */ }
+    }
   }
   throw new Error(text);
 }
@@ -645,8 +665,8 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const requestedRole = clean(labels.role).toLowerCase();
   const requestedTeam = clean(labels.team);
   const requestedLane = clean(labels.lane);
-  // Identity-affecting labels (everything effectiveAgentRole / resolveAgentIdentity read) are never caller-supplied.
-  for (const k of ["role", "digestFor", "lead", "orphan", "topic", "ord", "schedule", "scheduleName", "vs.err-relayed"]) delete labels[k]; // idea-629: schedule marks are the server's
+  // Identity-affecting labels (everything effectiveAgentRole / resolveAgentIdentity read) and owner/server-only needs-you labels (idea-4629) are never caller-supplied.
+  for (const k of ["role", "digestFor", "lead", "orphan", "topic", "ord", "schedule", "scheduleName", "vs.err-relayed", ...NEEDS_YOU_LABEL_KEYS]) delete labels[k]; // idea-629: schedule marks are the server's
   // Handoff and restart bookkeeping are written only by the lead-handoff / Buddy-restart / owner flows; a caller-supplied one could forge a takeover or adopt another agent's open Decide questions.
   for (const k of Object.keys(labels)) if (/^(vs\.handoff|handoff-|vs\.restarted-|vs\.restart-)/i.test(k)) delete labels[k];
   // A Buddy or hub lead may start a lane's lead. Any failed condition is an error, never a downgrade.

@@ -11,13 +11,16 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  BALANCE_CAP_TTL_MS, BALANCE_CONFIRM_WINDOW_MS, BALANCE_FIRST_TTL_MS, BINARY_CAP_TTL_MS, PROVIDER_ERROR_MAX_CHARS, SPAWN_FAIL_WINDOW_MS, UPSTREAM_CAP_TTL_MS,
-  capProviderOnUpstreamExit, noteBalanceStrike, providerFaultOf, spawnOutcomeOf,
+  BALANCE_CAP_TTL_MS, BALANCE_CONFIRM_WINDOW_MS, BALANCE_ERROR_RE, BALANCE_FIRST_TTL_MS, BINARY_CAP_TTL_MS, PROVIDER_ERROR_MAX_CHARS, SPAWN_FAIL_WINDOW_MS, UPSTREAM_CAP_TTL_MS,
+  RunnerBackend, capProviderOnUpstreamExit, noteBalanceStrike, providerFaultOf, reduceTurn, spawnOutcomeOf,
 } from "../server/backend/runner-backend.mjs";
+import { openDecisions } from "../server/decisions.mjs";
+import { appendVsLogEntry } from "../server/brainstorm.mjs";
+import { PAYMENT_REQUIRED, isBillingError } from "../runner/provider-limit.mjs";
 import { normalizeProviderFamily, readCappedProviders, setProviderCapped } from "../server/provider-failover.mjs";
 import {
   FAIL_STREAK_COOLDOWN_MAX_MS, FAIL_STREAK_COOLDOWN_MS, FAIL_STREAK_MAX,
-  claimHoldNotice, holdText, laneSpawnHold, noteLaneSpawnOutcome, releaseHoldNotice, spawnStreakPath, stepLaneStreak,
+  claimHoldNotice, holdText, laneSpawnHold, markHoldNoticeClosed, noteLaneSpawnOutcome, recordHoldNotice, releaseHoldNotice, spawnStreakPath, stepLaneStreak,
 } from "../server/spawn-streak.mjs";
 import { spawnErrorMessage } from "../runner/spawn.mjs";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
@@ -277,7 +280,14 @@ test("spawnOutcomeOf: only a fresh worker's turn_ended in a lane feeds the strea
   const now = Date.now();
   const worker = (over = {}) => ({ id: "rn-w", createdAt: new Date(now - MIN).toISOString(), labels: { role: "worker", lane: "feat", team: "mx" }, ...over });
   const ended = (kind, message) => ({ kind: "turn_ended", outcome: kind === "failed" ? { kind, error: { message } } : { kind } });
-  assert.deepEqual(spawnOutcomeOf(worker(), ended("failed", BALANCE), { at: now }), { team: "mx", lane: "feat", agentId: "rn-w", outcome: "failed", error: BALANCE, bornAt: now - MIN });
+  assert.deepEqual(spawnOutcomeOf(worker(), ended("failed", BALANCE), { at: now }), { team: "mx", lane: "feat", agentId: "rn-w", outcome: "failed", error: BALANCE, billing: true, bornAt: now - MIN });
+  assert.equal(spawnOutcomeOf(worker(), ended("failed", "claude binary not found"), { at: now }).billing, false);
+  assert.equal(spawnOutcomeOf(worker(), ended("failed", "request timed out after 402 ms"), { at: now }).billing, false);
+  assert.equal(spawnOutcomeOf(worker(), ended("failed", "Insufficient credits. Add more at https://openrouter.ai/settings/credits"), { at: now }).billing, true);
+  assert.equal(spawnOutcomeOf(worker(), { kind: "turn_ended", outcome: { kind: "failed", error: { message: "API request failed", status: 402 } } }, { at: now }).billing, true);
+  assert.equal(spawnOutcomeOf(worker(), { kind: "turn_ended", outcome: { kind: "failed", error: { message: "Insufficient credits", subtype: "error_max_turns" } } }, { at: now }).billing, false);
+  const longBilling = `${"x".repeat(200)} Insufficient credits remaining`;
+  assert.equal(spawnOutcomeOf(worker(), ended("failed", longBilling), { at: now }).billing, true);
   assert.equal(spawnOutcomeOf(worker(), ended("completed"), { at: now }).outcome, "completed");
   assert.equal(spawnOutcomeOf(worker(), ended("cancelled"), { at: now }), null);
   assert.equal(spawnOutcomeOf(worker(), { kind: "turn_started" }, { at: now }), null);
@@ -325,13 +335,13 @@ function spawnCtx(home, identity) {
 const spawn = (ctx, args) => callTool(ctx, "spawn_worker", { title: "t", prompt: "go", profile: "Implement", labels: { ab: "pin" }, ...args });
 const callError = async (p) => { try { const r = await p; return r?.isError ? String(r.content?.[0]?.text ?? JSON.stringify(r)) : null; } catch (e) { return String(e?.message ?? e); } };
 
-async function holdLane(home, lane = "feat") {
+async function holdLane(home, lane = "feat", error = BALANCE) {
   const file = spawnStreakPath({ VIBESQUAD_HOME: home });
-  for (let i = 1; i <= 3; i++) await noteLaneSpawnOutcome({ team: "mx", lane, agentId: `rn-dead${i}`, outcome: "failed", error: BALANCE }, { file });
+  for (let i = 1; i <= 3; i++) await noteLaneSpawnOutcome({ team: "mx", lane, agentId: `rn-dead${i}`, outcome: "failed", error }, { file });
   assert.ok(laneSpawnHold({ team: "mx", lane }, { file }));
 }
 
-test("spawn_worker into a held lane is refused, and only the first refusal logs a needs-you", async () => {
+test("spawn_worker into a billing-held lane is refused, and only the first refusal logs a money needs-you (no blocker)", async () => {
   const home = spawnHome();
   await holdLane(home);
   const { ctx, creates, logs } = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
@@ -340,9 +350,26 @@ test("spawn_worker into a held lane is refused, and only the first refusal logs 
   assert.match(e1 ?? "", /SPAWN HOLD lane feat: last 3 worker spawns failed at start \(rn-dead1, rn-dead2, rn-dead3; last: Internal error: Insufficient Balance\)/);
   assert.match(e2 ?? "", /SPAWN HOLD lane feat/);
   assert.equal(creates.length, 0);
-  const needs = logs.filter((l) => l.type === "needs-you");
-  assert.equal(needs.length, 1);
-  assert.match(needs[0].text, /^SPAWN HOLD lane feat: .* spawn_worker refused until \d{1,2}:\d{2} [AP]M E[SD]T/);
+  assert.equal(logs.filter((l) => l.type === "blocker").length, 0);
+  const needsYou = logs.filter((l) => l.type === "needs-you");
+  assert.equal(needsYou.length, 1);
+  assert.equal(needsYou[0].gate, "money");
+  assert.match(needsYou[0].text, /^SPAWN HOLD lane feat: .* spawn_worker refused until \d{1,2}:\d{2} [AP]M E[SD]T/);
+});
+
+test("spawn_worker into a non-billing held lane logs one blocker and no needs-you", async () => {
+  const home = spawnHome();
+  await holdLane(home, "feat", "claude binary not found at /usr/bin/claude");
+  const { ctx, creates, logs } = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
+  const e1 = await callError(spawn(ctx));
+  const e2 = await callError(spawn(ctx));
+  assert.match(e1 ?? "", /SPAWN HOLD lane feat: last 3 worker spawns failed at start \(rn-dead1, rn-dead2, rn-dead3; last: claude binary not found at \/usr\/bin\/claude\)/);
+  assert.match(e2 ?? "", /SPAWN HOLD lane feat/);
+  assert.equal(creates.length, 0);
+  assert.equal(logs.filter((l) => l.type === "needs-you").length, 0);
+  const blockers = logs.filter((l) => l.type === "blocker");
+  assert.equal(blockers.length, 1);
+  assert.match(blockers[0].text, /^SPAWN HOLD lane feat: .* spawn_worker refused until \d{1,2}:\d{2} [AP]M E[SD]T/);
 });
 
 test("a held lane does not block other lanes, lead spawns, or spawns after a success clears it", async () => {
@@ -356,13 +383,14 @@ test("a held lane does not block other lanes, lead spawns, or spawns after a suc
   assert.equal(await callError(spawn(bud.ctx, { profile: "lead", labels: { role: "lead" } })), null);
   assert.equal(bud.creates[0]?.labels.role, "lead");
   assert.equal(bud.logs.filter((l) => l.type === "needs-you").length, 0);
+  assert.equal(bud.logs.filter((l) => l.type === "blocker").length, 0);
   await noteLaneSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-fine", outcome: "completed" }, { file: spawnStreakPath({ VIBESQUAD_HOME: home }) });
   const lead = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
   assert.equal(await callError(spawn(lead.ctx)), null);
   assert.equal(lead.creates.length, 1);
 });
 
-test("a worker caller refused by a hold does not spend the one needs-you (it may not log needs-you); the lead's refusal logs it", async () => {
+test("a worker caller refused by a hold does not spend the one notice; the lead's refusal logs it", async () => {
   const home = spawnHome();
   await holdLane(home);
   const w = spawnCtx(home, { agentId: "rn-wk1", team: "mx", lane: "feat", role: "worker", profile: "Implement" });
@@ -370,7 +398,10 @@ test("a worker caller refused by a hold does not spend the one needs-you (it may
   assert.equal(w.logs.length, 0);
   const lead = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
   assert.match((await callError(spawn(lead.ctx))) ?? "", /SPAWN HOLD/);
-  assert.equal(lead.logs.filter((l) => l.type === "needs-you").length, 1);
+  assert.equal(lead.logs.filter((l) => l.type === "blocker").length, 0);
+  const needsYou = lead.logs.filter((l) => l.type === "needs-you");
+  assert.equal(needsYou.length, 1);
+  assert.equal(needsYou[0].gate, "money");
 });
 
 // ---- the cwd-gone diagnosis ----
@@ -398,7 +429,184 @@ test("review L1: a needs-you write that fails gives the claim back, so the next 
   assert.equal(laneSpawnHold({ team: "mx", lane: "feat" }, { file }).notified, false);
   const b = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
   assert.match((await callError(spawn(b.ctx))) ?? "", /SPAWN HOLD/);
-  assert.equal(b.logs.filter((l) => l.type === "needs-you").length, 1);
+  assert.equal(b.logs.filter((l) => l.type === "blocker").length, 0);
+  const needsYou = b.logs.filter((l) => l.type === "needs-you");
+  assert.equal(needsYou.length, 1);
+  assert.equal(needsYou[0].gate, "money");
   assert.equal(laneSpawnHold({ team: "mx", lane: "feat" }, { file }).notified, true);
   assert.equal(await releaseHoldNotice({ team: "mx", lane: "other" }, { file }), false); // no hold there: no-op
+});
+
+// ---- idea-4638: billing hold classification (L1/L2) & closing money needs-you on clear (L3) ----
+
+test("idea-4638 L1: BALANCE_ERROR_RE matches OpenRouter 'insufficient credits' without broad matches", () => {
+  for (const msg of [
+    "Insufficient credits",
+    "API Error: insufficient credits. This account never purchased credits.",
+    "INSUFFICIENT_CREDITS",
+    "insufficient credits remaining",
+  ]) {
+    assert.ok(BALANCE_ERROR_RE.test(msg), `expected match: ${msg}`);
+    assert.equal(isBillingError(msg), true, msg);
+    assert.equal(providerFaultOf({ type: "error", message: msg })?.kind, "balance", msg);
+  }
+  for (const msg of ["insufficient credit score", "credit card declined", "insufficient disk space", "insufficient permissions"]) {
+    assert.equal(BALANCE_ERROR_RE.test(msg), false, `unexpected match: ${msg}`);
+    assert.equal(isBillingError(msg), false, msg);
+  }
+});
+
+test("idea-4638 L2: PAYMENT_REQUIRED requires HTTP/status 402 context and ignores durations like 'after 402 ms'", () => {
+  for (const msg of [
+    "402",
+    "402 Payment Required",
+    "HTTP 402",
+    "HTTP/1.1 402",
+    "status: 402",
+    "status code 402",
+    'API Error: 402 {"error":{"message":"Payment Required"}}',
+    "opencode exited (code 1) after: 402",
+    "opencode exited (code 1) after: 402 Payment Required",
+  ]) {
+    assert.ok(PAYMENT_REQUIRED.test(msg), `expected match: ${msg}`);
+    assert.equal(isBillingError(msg), true, msg);
+  }
+  for (const msg of [
+    "request timed out after 402 ms",
+    "retrying after 402 seconds",
+    "exited after: 402 ms",
+    "exit code 402",
+    "failed on line 402",
+    "402 ms timeout",
+    "got 402 results",
+  ]) {
+    assert.equal(PAYMENT_REQUIRED.test(msg), false, `unexpected match: ${msg}`);
+    assert.equal(isBillingError(msg), false, msg);
+  }
+  assert.equal(isBillingError("API error", { status: 402 }), true);
+  assert.equal(isBillingError("API error", { status: 500 }), false);
+});
+
+test("idea-4638 L2: hold billing flag is classified from full error once and ignores later in-flight error or truncation", async () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  const longBilling = `${"prefix ".repeat(30)}Insufficient credits on OpenRouter`;
+  assert.ok(longBilling.slice(0, 160).toLowerCase().includes("insufficient credits") === false, "phrase must sit past 160-char truncation");
+  for (let i = 1; i <= 3; i++) {
+    await noteLaneSpawnOutcome({ team: "mx", lane: "feat", agentId: `rn-long${i}`, outcome: "failed", error: longBilling }, { file });
+  }
+  // An in-flight worker failing later with a non-billing error must not flip the live hold off billing.
+  await noteLaneSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-late", outcome: "failed", error: "request timed out after 402 ms" }, { file });
+  const hold = laneSpawnHold({ team: "mx", lane: "feat" }, { file });
+  assert.equal(hold.billing, true);
+  assert.ok(!hold.lastError.toLowerCase().includes("insufficient credits"));
+  const lead = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
+  assert.match((await callError(spawn(lead.ctx))) ?? "", /SPAWN HOLD/);
+  assert.equal(lead.logs.filter((l) => l.type === "blocker").length, 0);
+  const ny = lead.logs.filter((l) => l.type === "needs-you");
+  assert.equal(ny.length, 1);
+  assert.equal(ny[0].gate, "money");
+});
+
+test("idea-4638 L2: 'after 402 ms' hold logs a blocker, not a money needs-you", async () => {
+  const home = spawnHome();
+  await holdLane(home, "feat", "request timed out after 402 ms");
+  const lead = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
+  assert.match((await callError(spawn(lead.ctx))) ?? "", /SPAWN HOLD/);
+  assert.equal(lead.logs.filter((l) => l.type === "needs-you").length, 0);
+  assert.equal(lead.logs.filter((l) => l.type === "blocker").length, 1);
+});
+
+test("idea-4638 L2: reduceTurn preserves numeric HTTP status and subtype on failed turn_ended error", () => {
+  const t = { status: "running", errored: false };
+  reduceTurn(t, { type: "error", message: "API failure", statusCode: 402, seq: 1 });
+  const ev = reduceTurn(t, { type: "status", status: "idle", seq: 2 });
+  assert.equal(ev.outcome.error.status, 402);
+  const t2 = { status: "running", errored: false };
+  reduceTurn(t2, { type: "error", message: "Insufficient credits", subtype: "error_max_turns", seq: 3 });
+  const ev2 = reduceTurn(t2, { type: "status", status: "idle", seq: 4 });
+  assert.equal(ev2.outcome.error.subtype, "error_max_turns");
+  const outcome = spawnOutcomeOf({ id: "rn-w", createdAt: new Date().toISOString(), labels: { role: "worker", lane: "feat", team: "mx" } }, ev2);
+  assert.equal(outcome.billing, false);
+});
+
+test("idea-4638 L3: clearing a billing hold closes its money needs-you card via the existing decision closes path", async () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  await holdLane(home, "feat", "Insufficient credits on OpenRouter");
+  const lead = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
+  const loggedEntries = [];
+  lead.ctx.writeLog = async (entry) => {
+    const res = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "rn-lead1", ...entry }, { homeDir: home });
+    loggedEntries.push(res.entry);
+    return res.entry;
+  };
+  assert.match((await callError(spawn(lead.ctx))) ?? "", /SPAWN HOLD/);
+  assert.equal(loggedEntries.length, 1);
+  assert.equal(loggedEntries[0].type, "needs-you");
+  assert.equal(loggedEntries[0].gate, "money");
+
+  // Confirm card is OPEN on the Decision Desk before hold clears.
+  const openBefore = openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: loggedEntries }], agents: [], teams: TEAMS });
+  assert.equal(openBefore.length, 1);
+  const cardId = openBefore[0].id;
+
+  // First clear fails to append: pendingCloses keeps it so the next outcome retries.
+  const rb = new RunnerBackend({ client: { home: path.join(home, "runner") }, hooks: false, buildPrefix: async () => "" });
+  rb.spawnStreakFile = file;
+  rb.homeDir = home;
+  let failOnce = true;
+  rb.appendLog = (entry, opts) => {
+    if (failOnce) { failOnce = false; throw new Error("transient disk error"); }
+    const res = appendVsLogEntry(entry, opts);
+    loggedEntries.push(res.entry);
+    return res;
+  };
+  await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-ok1", outcome: "completed" });
+  assert.equal(openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: loggedEntries }], agents: [], teams: TEAMS }).length, 1, "failed close keeps card open and pending");
+
+  // Retry succeeds and closes the card under its own asker.
+  await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-ok2", outcome: "completed" });
+  const closeEntry = loggedEntries.find((e) => e.type === "decision");
+  assert.ok(closeEntry, "closing decision entry written");
+  assert.deepEqual(closeEntry.closes, [cardId]);
+  assert.equal(closeEntry.withdrawn, true);
+  assert.equal(closeEntry.agent, "rn-lead1");
+  const openAfter = openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: loggedEntries }], agents: [], teams: TEAMS });
+  assert.equal(openAfter.length, 0, "money needs-you card must be closed after hold clears");
+  // pendingCloses is cleared after successful write.
+  const doc = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(doc.lanes["mx:feat"].pendingCloses, undefined);
+});
+
+test("idea-4638 M1: legacy hold record without billing fields falls back to last error text match", () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  const now = Date.now();
+  writeFileSync(file, JSON.stringify({
+    lanes: {
+      "mx:legacy-billing": {
+        trips: 1,
+        heldUntil: now + FAIL_STREAK_COOLDOWN_MS,
+        fails: [
+          { id: "rn-1", at: now - 2, error: "boom 1" },
+          { id: "rn-2", at: now - 1, error: "boom 2" },
+          { id: "rn-3", at: now, error: "Insufficient Balance" },
+        ],
+      },
+      "mx:legacy-other": {
+        trips: 1,
+        heldUntil: now + FAIL_STREAK_COOLDOWN_MS,
+        fails: [{ id: "rn-4", at: now, error: "claude binary not found" }],
+      },
+      "mx:explicit-false": {
+        trips: 1,
+        heldUntil: now + FAIL_STREAK_COOLDOWN_MS,
+        fails: [{ id: "rn-5", at: now, error: "Insufficient Balance", billing: false }],
+      },
+    },
+  }));
+  assert.equal(laneSpawnHold({ team: "mx", lane: "legacy-billing", now }, { file })?.billing, true);
+  assert.equal(laneSpawnHold({ team: "mx", lane: "legacy-other", now }, { file })?.billing, false);
+  assert.equal(laneSpawnHold({ team: "mx", lane: "explicit-false", now }, { file })?.billing, false);
 });

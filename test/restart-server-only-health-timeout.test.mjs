@@ -434,7 +434,7 @@ test("(d) coordinator defers 1..4 (and never past deadline), then aborts without
 });
 
 // (e) Abort notice reaches requester AND Hub via the existing notice path; drain is released.
-test("(e) abort notice reaches requester and Hub (needs-you + restart-feedback), and drain is released", async () => {
+test("(e) abort notice reaches requester and Hub (blocker + restart-feedback), and drain is released", async () => {
   const w = createCoordWorld({ deadlineMin: 15, healthFn: timeoutHealth });
   for (let i = 0; i < MAX_HEALTH_TIMEOUT_DEFERS; i++) {
     await w.loop.tick();
@@ -445,10 +445,11 @@ test("(e) abort notice reaches requester and Hub (needs-you + restart-feedback),
   assert.equal(req.state, "aborted");
   assert.ok(req.notifiedAt, "abort must set notifiedAt via finishRequest");
 
-  const needsYou = w.vsCalls.filter((c) => c[0] === "log" && c[1] === "needs-you");
-  assert.equal(needsYou.length, 1, "Hub/owner must receive one needs-you log entry");
-  assert.match(needsYou[0][2], /runner \/health timeout/i);
-  assert.match(needsYou[0][2], /not promoted to full/i);
+  assert.equal(w.vsCalls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 0, "must not log owner needs-you");
+  const blockers = w.vsCalls.filter((c) => c[0] === "log" && c[1] === "blocker");
+  assert.equal(blockers.length, 1, "Hub must receive one blocker log entry");
+  assert.match(blockers[0][2], /runner \/health timeout/i);
+  assert.match(blockers[0][2], /not promoted to full/i);
 
   const feedback = w.vsCalls.filter((c) => c[0] === "log" && c[1] === "restart-feedback");
   assert.equal(feedback.length, 1, "restart-feedback must record the abort");
@@ -463,7 +464,8 @@ test("(e) abort notice reaches requester and Hub (needs-you + restart-feedback),
 
   // Re-ticking must not re-send notices
   await w.loop.tick();
-  assert.equal(w.vsCalls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 1);
+  assert.equal(w.vsCalls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 0);
+  assert.equal(w.vsCalls.filter((c) => c[0] === "log" && c[1] === "blocker").length, 1);
   assert.equal(w.vsCalls.filter((c) => c[0] === "send" && c[1] === "rn-lead").length, 1);
 });
 
@@ -702,7 +704,8 @@ test("(l) L1: watched requester gets no direct notice (one via watch); unwatched
   const rw = await ww.loop.tick();
   assert.equal(rw.state, "aborted");
   assert.equal(ww.vsCalls.filter((c) => c[0] === "send" && c[1] === "rn-lead").length, 0, "watched requester must not get a duplicate direct send");
-  assert.equal(ww.vsCalls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 1, "Hub still gets one needs-you log");
+  assert.equal(ww.vsCalls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 0, "must not log owner needs-you");
+  assert.equal(ww.vsCalls.filter((c) => c[0] === "log" && c[1] === "blocker").length, 1, "Hub still gets one blocker log");
   assert.equal(ww.vsCalls.filter((c) => c[0] === "log" && c[1] === "restart-feedback").length, 1, "restart-feedback still logged");
 
   // Unwatched requester
@@ -714,7 +717,8 @@ test("(l) L1: watched requester gets no direct notice (one via watch); unwatched
   assert.equal(directSends.length, 1, "unwatched requester must get exactly one direct notice");
   assert.match(directSends[0][2], /not promoted to full/i);
   assert.ok(directSends[0].includes("--server-ping"));
-  assert.equal(wu.vsCalls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 1, "Hub still gets one needs-you log");
+  assert.equal(wu.vsCalls.filter((c) => c[0] === "log" && c[1] === "needs-you").length, 0, "must not log owner needs-you");
+  assert.equal(wu.vsCalls.filter((c) => c[0] === "log" && c[1] === "blocker").length, 1, "Hub still gets one blocker log");
   assert.equal(wu.vsCalls.filter((c) => c[0] === "log" && c[1] === "restart-feedback").length, 1, "restart-feedback still logged");
 });
 

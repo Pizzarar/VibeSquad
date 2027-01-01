@@ -237,7 +237,8 @@ test("two all-capped creates yield no dispatch and one owner notice", async () =
     const request = { config: { cwd: dir }, labels: { team, lane: team, profile: "Implement", role: "worker" } };
     for (let i = 0; i < 2; i++) await assert.rejects(create({ request }), { code: "NO_ELIGIBLE_POOL", spawnRefused: true });
     const lines = readFileSync(join(vsHome, "teams", team, "log.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
-    assert.equal(lines.filter(l => l.type === "needs-you").length, 1);
+    assert.equal(lines.filter(l => l.type === "needs-you").length, 0);
+    assert.equal(lines.filter(l => l.type === "blocker").length, 1);
   } finally { stop(); }
 });
 

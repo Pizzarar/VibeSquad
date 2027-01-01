@@ -4,7 +4,22 @@ const RATE = /\b429\b|\btoo many requests\b|\brate[ _-]?limit(?:ed|ing|s)?\b|\br
 const WINDOW = /\bresets?\s+(?:in|after|at|on|\d)|\b(?:daily|weekly|monthly|5[- ]?hour)\b|\bupgrade (?:to|your)\b/i;
 const EXHAUSTED = /\b(?:RESOURCE_EXHAUSTED|TerminalQuotaError|insufficient_quota)\b|\bquota (?:reached|exhausted|exceeded)|\bexhausted your capacity|\bresource has been exhausted/i;
 const PLAN = /\b(?:plan|subscription|usage)[ _-]limit[ _-](?:reached|exceeded)|\b(?:hit|reached|exceeded) your (?:current )?(?:plan limit|quota|usage limit)/i;
-export const PAYMENT_REQUIRED = /(?:^\s*|\b(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error|after)\W{1,6})402\b|\b402\W{0,3}payment required/i;
+export const PAYMENT_REQUIRED = /(?:^\s*|\b(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error)\W{1,6}|\bafter:\s*)402\b(?!\s*(?:ms|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hrs|hour|hours|bytes?|kb|mb|gb|chars?|lines?|tokens?|retries|attempts)\b)|\b402\W{0,3}payment required/i;
+// DeepSeek: "Internal error: Insufficient Balance" (an `error` event, the agent stays parked); OpenAI/Anthropic/OpenRouter wordings alike.
+// A bare "payment required" is any HTTP-402 discussion; only the status line form ("402 Payment Required") counts.
+// opencode-go G1 r2: the Go 403 "OpenCode Go subscription required." is an entitlement error (no timed cap fits), so it reads as a balance fault.
+export const BALANCE_ERROR_RE = /insufficient[ _](account[ _])?balance|insufficient_quota|\binsufficient[ _]credits\b|credit balance is too low|exceeded your current quota|\b402\W{0,3}payment required|\bopencode go subscription required\b/i;
+
+/**
+ * Classify a failure as a billing/credit/payment fault from its full message and optional HTTP status / subtype.
+ * HTTP 402 always counts; otherwise Claude task-side `error_*` subtypes never count (their message is turn prose).
+ */
+export function isBillingError(message, { status, subtype } = {}) {
+  if (status === 402 || status === "402") return true;
+  if (typeof subtype === "string" && /^error_/i.test(subtype)) return false;
+  const msg = String(message ?? "");
+  return BALANCE_ERROR_RE.test(msg) || PAYMENT_REQUIRED.test(msg);
+}
 
 export function providerLimitKind(message) {
   const msg = String(message ?? '');
