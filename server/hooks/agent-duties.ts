@@ -3986,6 +3986,8 @@ export interface Deps {
   doneSweepIntervalMs?: number;
   /** Run one done-worker sweep shortly after server start (when startWatcher is true; default true). */
   doneSweepOnStart?: boolean;
+  /** Reconcile One Chat specialist teams on boot when setPaseo binds (default true). */
+  reconcileSpecialistsOnStart?: boolean;
   /** Delay before the one-shot startup done-worker sweep (default 15s). */
   doneSweepBootDelayMs?: number;
   /** @mod registry R3: model drift check (registry rows vs live lists). 0/unset disables; injected in tests. */
@@ -4577,23 +4579,58 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     const specialistLogAppend = (entry: any) => {
       const teamId = teamIdOf(entry.team, currentTeams());
+      const type = entry.type === "specialist-team-opened" ? "metric" : entry.type;
       appendLog(teamId, {
         agent: "plugin",
         lane: entry.lane || teamId,
-        type: entry.type === "specialist-team-opened" ? "metric" : entry.type,
+        type,
         text: entry.text,
         refs: Array.isArray(entry.refs) ? entry.refs : [],
+        // Mark specialist-team close history [done] lines silent so noteEntry never emits duplicate
+        // noteWorkerDone / closeFinishedWorker / lead-wake events on the team summary line.
+        ...(type === "done" ? { silent: true } : {}),
       });
     };
 
-    const specialistArchiveAgent = async (paseo: Paseo, agentId: string) => {
-      const fresh = await snap(paseo, agentId).catch(() => null);
-      if (fresh?.archivedAt) return;
-      await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch(() => {});
-      await deps.archiveAgent(agentId);
+    const specialistInflight = new Set<Promise<unknown>>();
+    const trackSpecialistWork = <T>(p: Promise<T>): Promise<T> => {
+      specialistInflight.add(p);
+      void p.finally(() => specialistInflight.delete(p));
+      return p;
+    };
+
+    const recordSpecialistReportOutcome = async (
+      paseo: Paseo,
+      agentId: string,
+      outcome: { status: "done" | "failed"; summary: string },
+    ) => {
+      const s = await snap(paseo, agentId).catch(() => null);
+      if (!s) return;
+      const labels = s.labels ?? {};
+      if (isDigestAgent(labels) || effectiveAgentRole({ labels }) !== "worker") return;
+      if (String(labels["vs.scheduler-attempt"] ?? "").trim()) return;
+      const spScope = specialistScopeFor(labels, s.cwd);
+      if (!spScope) return;
+      await recordChatDelegationOutcome(
+        spScope,
+        agentId,
+        outcome,
+        {
+          homeDir: baseDir(),
+          specialistTeamId: labels.specialistTeam,
+          // Separate team record closure from archiving: only reuse guarded closeFinishedWorker
+          // (all guards + compare-and-swap) on authoritative non-failing done reports.
+          archiveWorkers: outcome.status === "done",
+          archiveAgent: outcome.status === "done"
+            ? (id: string) => closeFinishedWorker(paseo, id, { rethrowArchiveError: true })
+            : undefined,
+          appendLog: specialistLogAppend,
+        },
+      );
     };
 
     const reconcileAllOneChatSpecialists = async (paseo: Paseo) => {
+      if (!paseo || lifetime.signal.aborted) return;
       const teams = currentTeams();
       for (const t of teams) {
         const scopes: Array<{ teamId: string; laneId: string }> = [];
@@ -4606,15 +4643,51 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               scopes.push({ teamId: t.id, laneId: l.id });
             }
           }
-          if (t?.controller === "one-chat" && !scopes.some((s) => s.laneId.toLowerCase() === t.id.toLowerCase())) {
-            scopes.push({ teamId: t.id, laneId: t.id });
-          }
         }
+        if (!scopes.length) continue;
+        const teamId = teamIdOf(t.id, teams);
+        const authorKinds = new Map<string, Promise<"digest" | "manager" | "other">>();
+        const authorKind = (id: string) => {
+          let k = authorKinds.get(id);
+          if (!k) {
+            k = (async () => {
+              const s = await snap(paseo, id).catch(() => null);
+              const labels = s?.labels ?? {};
+              if (isDigestAgent(labels)) return "digest" as const;
+              const role = String(labels.role ?? "").trim().toLowerCase();
+              return ["lead", "brainstorm", "overlord"].includes(role) || isRetiredRole(role) ? ("manager" as const) : ("other" as const);
+            })().catch(() => "other" as const);
+            authorKinds.set(id, k);
+          }
+          return k;
+        };
+        const doneIndex = await indexDoneEntries(teamId, authorKind).catch(() => new Map<string, LogEntry>());
+        const getDoneReport = async (agentId: string) => {
+          const entry = doneIndex.get(agentId);
+          if (!entry || entry.silent === true) return null;
+          const failed = entryReportsFailure(entry);
+          if (!failed) doneReported.add(agentId);
+          return {
+            status: failed ? ("failed" as const) : ("done" as const),
+            summary: String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300),
+          };
+        };
+        const guardedArchive = async (agentId: string) => {
+          if (!doneReported.has(agentId)) {
+            const entry = doneIndex.get(agentId);
+            if (!entry || entry.silent === true || entryReportsFailure(entry)) {
+              return { archived: false, reason: "no-done-report" };
+            }
+            doneReported.add(agentId);
+          }
+          return await closeFinishedWorker(paseo, agentId, { rethrowArchiveError: true });
+        };
         for (const scope of scopes) {
           await reconcileSpecialistTeams(scope, {
             homeDir: baseDir(),
             getAgent: (id: string) => snap(paseo, id),
-            archiveAgent: (id: string) => specialistArchiveAgent(paseo, id),
+            getDoneReport,
+            archiveAgent: guardedArchive,
             appendLog: specialistLogAppend,
           }).catch((e: unknown) => log(`specialist-team reconcile failed (${scope.teamId}/${scope.laneId}): ${e}`));
         }
@@ -7903,10 +7976,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
           const finalRole = labels.role || want.role || "";
           const mergedLabels: Labels = { ...labels, ...want };
-          if (!specialistsReconciledOnBoot) {
-            specialistsReconciledOnBoot = true;
-            void reconcileAllOneChatSpecialists(paseo);
-          }
           if (
             finalRole === "worker"
             && agent?.id
@@ -8172,27 +8241,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (role === "worker") {
               try {
                 await spawnDigest(paseo, agent, turnId, labels, me);
-                if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
-                  const spScope = specialistScopeFor(labels, agent.cwd ?? me?.cwd);
-                  if (spScope) {
-                    const lastText = await lastAssistantText(paseo, agent.id, false, false, true).catch(() => "");
-                    const failedReport = Boolean(lastText && reportsFailure(lastText));
-                    await recordChatDelegationOutcome(
-                      spScope,
-                      agent.id,
-                      {
-                        status: failedReport ? "failed" : "done",
-                        summary: (lastText || `${agent.title || agent.id} completed`).replace(/\s+/g, " ").trim().slice(0, 300),
-                      },
-                      {
-                        homeDir: baseDir(),
-                        specialistTeamId: labels.specialistTeam,
-                        archiveAgent: (id: string) => specialistArchiveAgent(paseo, id),
-                        appendLog: specialistLogAppend,
-                      },
-                    );
-                  }
-                }
               } finally {
                 await closeFinishedWorker(paseo, agent.id, { turnEnded: true });
               }
@@ -9018,45 +9066,49 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
-    async function archiveDeliveredWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean; requireDoneMark?: boolean; batch?: ArchiveBatchCtx } = {}) {
-      if (opts.requireDoneMark && !doneReported.has(agentId)) return;
-      if (archivingWorkers.has(agentId)) return;
+    async function archiveDeliveredWorker(
+      paseo: Paseo,
+      agentId: string,
+      opts: { turnEnded?: boolean; requireDoneMark?: boolean; batch?: ArchiveBatchCtx; rethrowArchiveError?: boolean } = {},
+    ): Promise<{ archived: boolean; reason?: string }> {
+      if (opts.requireDoneMark && !doneReported.has(agentId)) return { archived: false, reason: "no-done-mark" };
+      if (archivingWorkers.has(agentId)) return { archived: false, reason: "in-flight" };
       archivingWorkers.add(agentId);
       try {
         const s = await snap(paseo, agentId);
         if (!s || s.archivedAt || !mayWake(snapshotWake(agentId, s))) {
           doneReported.delete(agentId);
-          return;
+          return { archived: false, reason: s?.archivedAt ? "already-archived" : "missing-or-unwakable" };
         }
         const labels = s.labels ?? {};
         if (isDigestAgent(labels) || String(labels.role ?? "").trim().toLowerCase() !== "worker") {
           doneReported.delete(agentId);
-          return;
+          return { archived: false, reason: "not-worker" };
         }
         const status = String((s as any).status ?? "").toLowerCase();
-        if (ACTIVE_STATUSES.has(status) || s.bgHeld === true) return;
-        if (status === "error") return; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
-        if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return;
+        if (ACTIVE_STATUSES.has(status) || s.bgHeld === true) return { archived: false, reason: "active" };
+        if (status === "error") return { archived: false, reason: "error-status" }; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
+        if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return { archived: false, reason: "needs-attention" };
         if (isDuetDirector(s.labels)) {
           const painter = await liveDuetPainter(paseo, s, opts.batch);
           if (painter !== null) {
             doneReported.delete(agentId);
             log(`worker auto-close skipped: ${agentId} is the Art Director of live Painter ${painter || "(roster unreadable)"}`);
-            return;
+            return { archived: false, reason: "duet-partner" };
           }
         }
-        if (await workerHasOpenAsk(paseo, s, Date.now(), opts.batch)) return;
-        if (await checkWorkerDirty(s.cwd, opts.batch)) return;
+        if (await workerHasOpenAsk(paseo, s, Date.now(), opts.batch)) return { archived: false, reason: "open-ask" };
+        if (await checkWorkerDirty(s.cwd, opts.batch)) return { archived: false, reason: "dirty" };
         // Re-read right before archiving (awaits above can outlast a fast follow-up send).
         const fresh = await snap(paseo, agentId);
         if (!fresh || fresh.archivedAt || !mayWake(snapshotWake(agentId, fresh))) {
           doneReported.delete(agentId);
-          return;
+          return { archived: false, reason: fresh?.archivedAt ? "already-archived" : "missing-or-unwakable" };
         }
         const freshStatus = String((fresh as any).status ?? "").toLowerCase();
-        if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return;
-        if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return;
-        if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns || fresh.lastSeq !== s.lastSeq) return;
+        if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return { archived: false, reason: "active-or-error" };
+        if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return { archived: false, reason: "needs-attention" };
+        if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns || fresh.lastSeq !== s.lastSeq) return { archived: false, reason: "follow-up" };
         const hasTurns = Number.isSafeInteger(fresh.turns) && (fresh.turns as number) >= 0;
         const hasLastSeq = Number.isSafeInteger(fresh.lastSeq) && (fresh.lastSeq as number) >= 0;
         let archived = false;
@@ -9069,28 +9121,32 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             });
             if (res?.applied === false) {
               log(`worker auto-close skipped (stale snapshot): ${agentId}`);
-              return;
+              return { archived: false, reason: "cas-stale" };
             }
             doneReported.delete(agentId);
             archived = true;
           } catch (e) {
             log(`worker auto-close failed for ${agentId}: ${e}`);
-            return;
+            if (opts.rethrowArchiveError) throw e;
+            return { archived: false, reason: "archive-error" };
           }
         } else {
-          doneReported.delete(agentId);
           try {
             await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" });
           } catch (e) {
             log(`auto-archive marker failed for ${agentId}: ${e}`);
-            return;
+            if (opts.rethrowArchiveError) throw e;
+            return { archived: false, reason: "label-error" };
           }
           try {
             await deps.archiveAgent(agentId);
+            doneReported.delete(agentId);
             archived = true;
           } catch (e) {
             log(`worker auto-close failed for ${agentId}: ${e}`);
             await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
+            if (opts.rethrowArchiveError) throw e;
+            return { archived: false, reason: "archive-error" };
           }
         }
         if (archived) {
@@ -9100,12 +9156,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (!opts.turnEnded) inflightDigests.delete(agentId);
           log(`worker auto-closed after done report: ${agentId}`);
         }
+        return { archived };
       } finally {
         archivingWorkers.delete(agentId);
       }
     }
 
-    async function closeFinishedWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean } = {}) {
+    async function closeFinishedWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean; rethrowArchiveError?: boolean } = {}) {
       return archiveDeliveredWorker(paseo, agentId, { ...opts, requireDoneMark: true });
     }
 
@@ -9147,14 +9204,32 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     function noteWorkerDone(entry: LogEntry, epochs?: Map<string, number>) {
-      // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
-      if (entryReportsFailure(entry)) return;
       // The subject of a final report: the author (worker's own `report`) and its refs (the digest agent files PASS/FAIL verdicts
-      // against the worker). Non-agent refs and non-worker roles fall out in closeFinishedWorker.
+      // against the worker). Non-agent refs and non-worker roles fall out in closeFinishedWorker / recordSpecialistReportOutcome.
       const ids = new Set([entry.agent, ...(entry.refs ?? [])].map((x) => String(x ?? "").trim()).filter((x) => x && x !== "plugin" && x !== "you"));
+      const summary = String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+      // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
+      if (entryReportsFailure(entry)) {
+        for (const id of ids) {
+          if (epochs && epochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
+          if (paseoApi) {
+            void trackSpecialistWork(
+              recordSpecialistReportOutcome(paseoApi, id, { status: "failed", summary: summary || "worker reported failure" })
+                .catch((e: unknown) => log(`specialist-team fail report failed for ${id}: ${e}`)),
+            );
+          }
+        }
+        return;
+      }
       for (const id of ids) {
         if (epochs && epochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
         doneReported.add(id);
+        if (paseoApi) {
+          void trackSpecialistWork(
+            recordSpecialistReportOutcome(paseoApi, id, { status: "done", summary: summary || `${id} completed` })
+              .catch((e: unknown) => log(`specialist-team done report failed for ${id}: ${e}`)),
+          );
+        }
         later(() => {
           if (paseoApi) void closeFinishedWorker(paseoApi, id).catch((e: unknown) => log(`worker auto-close failed for ${id}: ${e}`));
         }, WORKER_CLOSE_GRACE_MS);
@@ -11822,12 +11897,26 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
       }
     }
 
+    (dispose as any).reconcileSpecialistTeams = () => (paseoApi ? trackSpecialistWork(reconcileAllOneChatSpecialists(paseoApi)) : Promise.resolve());
+    (dispose as any).flushSpecialists = async () => {
+      for (let i = 0; i < 10; i++) {
+        if (logTail) await logTail.catch(() => {});
+        if (specialistInflight.size) await Promise.allSettled([...specialistInflight]);
+        if (!logTail && !specialistInflight.size) break;
+      }
+    };
     (dispose as any).setPaseo = (p: Paseo) => {
       bindPaseo(p);
       if (!handoverPending) {
         handoverPending = handOverLegacyPendingContextResumes(p)
           .catch((err) => log(`context-resume-pending.json handover failed: ${err?.message ?? err}`))
           .finally(() => { handoverPending = null; });
+      }
+      if (!specialistsReconciledOnBoot && deps.reconcileSpecialistsOnStart !== false) {
+        specialistsReconciledOnBoot = true;
+        void trackSpecialistWork(
+          reconcileAllOneChatSpecialists(p).catch((err) => log(`startup specialist-team reconcile failed: ${err}`)),
+        );
       }
       if (deps.startWatcher && deps.doneSweepOnStart !== false) {
         later(() => {

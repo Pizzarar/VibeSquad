@@ -3,10 +3,10 @@
 // wires directly to server/specialist-teams.mjs:
 // - zero manual lanes in teams.json (project-only One Chat scope, lane omitted on work creation)
 // - two concurrent specialist teams from one project conversation
-// - independent auto-closure with worker archiving and durable VS log history
+// - independent auto-closure with durable VS log history (team record closure separated from archive; no raw backend.archiveAgent fallback)
 // - preserved unrelated pending/held work and commitments
 // - review failure -> rework -> simulated server restart mid-wait -> resume -> closure
-// - terminal dispatch failure -> failed specialist team closure with archived worker
+// - terminal dispatch failure (NO_UNIT_COMMIT) & retireWork(needs-owner) -> failed specialist team closure while RETAINING failed writers live
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -21,6 +21,7 @@ import { addCommitment, holdCommitment, listCommitments } from "../server/commit
 import { authorizeProposalBuild, upsertProposal } from "../server/proposals.mjs";
 import { listSpecialistTeams, specialistTeamsStorePath } from "../server/specialist-teams.mjs";
 import { checkStudioSpawnGate } from "../server/studio-allocator.mjs";
+import { isOneChatWorkScope, retireWork } from "../server/studio-scheduler.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { makeNo4180Fetch } from "./fixtures/no-4180-fetch.mjs";
 
@@ -273,7 +274,7 @@ test("real One Chat HTTP scheduler entrypoint drives two concurrent specialist t
   assert.equal(closedAfterA[0].id, teamAId);
   assert.equal(closedAfterA[0].outcome, "completed");
   assert.equal(closedAfterA[0].members.length, 2, "Team A had Implement + Review");
-  assert.ok(closedAfterA[0].members.every((m) => m.status === "done" && m.archivedAt));
+  assert.ok(closedAfterA[0].members.every((m) => m.status === "done" && m.archivedAt === null), "team closure separated from direct raw archive");
 
   assert.equal(openAfterRestartInterrupt.length, 1, "Team B stays open across restart interruption");
   const teamBId = openAfterRestartInterrupt[0].id;
@@ -282,9 +283,8 @@ test("real One Chat HTTP scheduler entrypoint drives two concurrent specialist t
   assert.equal(openAfterRestartInterrupt[0].members[1].status, "failed", "failed review recorded in Team B history");
   assert.equal(openAfterRestartInterrupt[0].members[3].status, "running", "pending review preserved across restart");
 
-  // Only Team A's 2 workers were archived so far; Team B's workers remain unarchived while Team B is open.
-  const teamAAgentIds = closedAfterA[0].members.map((m) => m.agentId).sort();
-  assert.deepEqual([...archived].sort(), teamAAgentIds);
+  // Scheduler never calls raw backend.archiveAgent directly (archiving belongs to guarded archiveDeliveredWorker).
+  assert.deepEqual(archived, [], "scheduler did not invoke raw backend.archiveAgent");
 
   // 7. Shut down server #1 and boot a FRESH server #2 (real restart) to resume Team B!
   await srv1.close();
@@ -296,7 +296,7 @@ test("real One Chat HTTP scheduler entrypoint drives two concurrent specialist t
   assert.equal(resB2.json.ok, true);
   assert.equal(spawnLog.length, spawnCountBeforeRestart, "resumed pending Review agent after restart with zero duplicate spawns");
 
-  // Both Team A and Team B are now closed; zero open teams remain; all 6 workers archived.
+  // Both Team A and Team B are now closed; zero open teams remain; scheduler never bypassed guarded archive.
   assert.equal(listSpecialistTeams({ teamId: PROJECT }, { open: true }, { homeDir }).length, 0);
   const closedBoth = listSpecialistTeams({ teamId: PROJECT }, { open: false }, { homeDir });
   assert.equal(closedBoth.length, 2);
@@ -305,9 +305,10 @@ test("real One Chat HTTP scheduler entrypoint drives two concurrent specialist t
   assert.equal(teamBFinal.outcome, "completed");
   assert.ok(teamBFinal.closedAt);
   assert.equal(teamBFinal.members.length, 4);
-  assert.ok(teamBFinal.members.every((m) => m.archivedAt), "all Team B workers archived on closure");
+  assert.deepEqual(archived, [], "scheduler never calls raw backend.archiveAgent on completion");
 
-  // 8. Close completed work A/B cleanly, then prove terminal dispatch failure (NO_UNIT_COMMIT) closes its specialist team as failed.
+  // 8. Close completed work A/B cleanly, then prove terminal dispatch failure (NO_UNIT_COMMIT) closes its specialist team
+  //    as failed while RETAINING the failed writer live for owner inspection (M2 / idea-3141).
   assert.equal((await srv2.post(`/work/${wA.json.work.workId}/close`, { reason: "delivered" })).status, 200);
   assert.equal((await srv2.post(`/work/${wB.json.work.workId}/close`, { reason: "delivered" })).status, 200);
 
@@ -326,7 +327,9 @@ test("real One Chat HTTP scheduler entrypoint drives two concurrent specialist t
   assert.equal(teamFail.outcome, "failed");
   assert.equal(teamFail.closeReason, "NO_UNIT_COMMIT");
   assert.equal(teamFail.members[0].status, "failed");
-  assert.ok(teamFail.members[0].archivedAt, "failed team worker archived on terminal failure closure");
+  assert.equal(teamFail.members[0].archivedAt, null, "failed NO_UNIT_COMMIT writer is retained live (not archived)");
+  assert.equal(agents.get(teamFail.members[0].agentId)?.archivedAt, null, "failed writer agent remains unarchived");
+  assert.deepEqual(archived, [], "backend.archiveAgent was never invoked for failed writer");
 
   // 9. Verify durable invariants:
   //    a) Zero manual lanes: teams.json byte-identical to initial empty-lanes registry.
@@ -353,4 +356,82 @@ test("real One Chat HTTP scheduler entrypoint drives two concurrent specialist t
   const heldAfter = listCommitments({ teamId: PROJECT, laneId: PROJECT }, { status: "held" }, { rootDir: homeDir });
   assert.equal(heldAfter.length, 1);
   assert.equal(heldAfter[0].id, heldCmt.id);
+});
+
+test("M2/L1 regression: retireWork(needs-owner) retains failed/dirty writers live and isOneChatWorkScope limits synthetic scope to zero lanes", async (t) => {
+  const sandbox = mkdtempSync(join(tmpdir(), "vs-specialist-m2-l1-"));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+  // L1: synthetic project-only scope (lane === project) only allowed when lanes.length === 0.
+  const cfgWithLanes = { teams: [{ id: "demo", controller: "one-chat", lanes: [{ id: "main" }] }] };
+  const cfgZeroLanes = { teams: [{ id: "demo", controller: "one-chat", lanes: [] }] };
+  assert.equal(isOneChatWorkScope("demo", "demo", cfgWithLanes), false, "team with manual lanes rejects synthetic project-id scope");
+  assert.equal(isOneChatWorkScope("demo", "main", cfgWithLanes), true, "registered lane under one-chat team is valid");
+  assert.equal(isOneChatWorkScope("demo", "demo", cfgZeroLanes), true, "zero-lane one-chat team accepts project-id scope");
+
+  // M2: retireWork(needs-owner) closes specialist team record as failed without archiving writers (even if guardedArchiveAgent or backend.archiveAgent is supplied).
+  const homeDir = join(sandbox, "home");
+  mkdirSync(homeDir, { recursive: true });
+  const repoDir = join(sandbox, "repo");
+  const wtDirty = join(sandbox, "wt-dirty");
+  runGit(sandbox, "init", "-q", "-b", "feature", repoDir);
+  writeFileSync(join(repoDir, ".git/info/exclude"), "/docs/lanes/\n");
+  runGit(repoDir, "commit", "-qm", "base", "--allow-empty");
+  const baseSha = runGit(repoDir, "rev-parse", "HEAD");
+  runGit(repoDir, "worktree", "add", "-q", "-b", "unit-dirty", wtDirty, "feature");
+  writeFileSync(join(homeDir, "teams.json"), JSON.stringify({ teams: [{ id: PROJECT, controller: "one-chat", paths: [repoDir], lanes: [] }] }, null, 2) + "\n");
+
+  upsertProposal(PROJECT, PROJECT, {
+    id: "dirty-unit",
+    title: "Dirty Unit",
+    promise: {
+      kind: "deliver",
+      direction: "Leaves dirty checkout",
+      accountableLead: "lead",
+      acceptanceScene: "Verified",
+      completionCondition: "Passes tests",
+      spendingLimit: { maxTokens: 10 },
+    },
+  }, OWNER, repoDir);
+  authorizeProposalBuild(PROJECT, PROJECT, { proposalId: "dirty-unit", revision: 1, targetSha: baseSha }, OWNER, repoDir);
+
+  const archived = [];
+  const agents = new Map();
+  const spawnWorker = async ({ profile, labels, cwd }) => {
+    const id = "rn-dirty-1";
+    // Writer leaves an uncommitted dirty file!
+    writeFileSync(join(cwd, "uncommitted.txt"), "wip\n");
+    agents.set(id, { id, status: "running", archivedAt: null, labels: { ...labels, profile, role: "worker" }, provider: "codex", model: "gpt-5.4" });
+    return { id };
+  };
+  const backend = {
+    hookHost: async () => true,
+    listAgents: async () => [...agents.values()],
+    archiveAgent: async (id) => { archived.push(id); },
+    waitForFinish: async (id) => {
+      const a = agents.get(id);
+      a.status = "idle";
+      return { status: "idle", agent: { ...a } };
+    },
+    fetchAgentTimeline: async () => ({ entries: [] }),
+  };
+
+  const srv = await startDisposableServer(t, { rootDir: repoDir, homeDir, backend, spawnWorker });
+  const w = await srv.post("/work", { project: PROJECT, kind: "deliver", promiseRef: "proposal:dirty-unit", nextAction: "Fix dirty unit" });
+  assert.equal((await srv.post("/allocate", {})).status, 200);
+  const resDirty = await srv.post(`/work/${w.json.work.workId}/dispatch`, { cwd: wtDirty, targetBranch: "feature", retryCap: 0 });
+  assert.equal(resDirty.status, 409);
+  assert.equal(resDirty.json.code, "DIRTY_CHECKOUT");
+  assert.deepEqual(archived, [], "DIRTY_CHECKOUT retains failed writer live");
+
+  // Also test retireWork(needs-owner) explicitly with a guardedArchiveAgent spy.
+  let guardedCalled = 0;
+  await retireWork(w.json.work.workId, { outcome: "needs-owner", reason: "DIRTY_CHECKOUT: owner inspection needed" }, {
+    homeDir,
+    rootDir: repoDir,
+    backend,
+    guardedArchiveAgent: async () => { guardedCalled += 1; return { archived: true }; },
+  });
+  assert.equal(guardedCalled, 0, "retireWork(needs-owner) closes record without archiving writers");
+  assert.deepEqual(archived, [], "retireWork(needs-owner) never calls backend.archiveAgent");
 });

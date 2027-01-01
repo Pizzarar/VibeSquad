@@ -33,11 +33,12 @@ export function isOneChatSpecialistScope(teamId, laneId, teamsConfig) {
   const teamHit = resolveTeam(reg, tId);
   if (teamHit.kind !== "found" || teamHit.team.controller !== "one-chat") return false;
   const lanes = Array.isArray(teamHit.team.lanes) ? teamHit.team.lanes : [];
+  // Synthetic project-only scope (omitted laneId or laneId === team.id) is only valid for teams with zero manual lanes.
   if (lanes.length === 0) return !lId || lId === lower(teamHit.team.id);
-  if (!lId) return true;
+  if (!lId) return false;
   const laneHit = resolveLane(reg, tId, lId);
   if (laneHit.kind === "found") return effectiveLaneController(laneHit.team, laneHit.lane) === "one-chat";
-  return lId === lower(teamHit.team.id);
+  return false;
 }
 
 const SCOPE_PART_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -204,20 +205,30 @@ function buildCloseSummary(team, outcome, reason) {
 }
 
 async function archiveTeamWorkers(team, opts = {}) {
+  if (opts.archiveWorkers === false) return { archived: [], skipped: [], errors: [] };
   const archiveAgent = typeof opts.archiveAgent === "function" ? opts.archiveAgent : null;
   const archived = [];
+  const skipped = [];
   const errors = [];
-  if (!archiveAgent) return { archived, errors };
+  if (!archiveAgent) return { archived, skipped, errors };
   for (const m of team.members) {
     if (!m.agentId || m.archivedAt) continue;
+    if (opts.onlyDoneMembers && m.status !== "done") {
+      skipped.push(m.agentId);
+      continue;
+    }
     try {
-      await archiveAgent(m.agentId, { specialistTeamId: team.id, teamId: team.teamId, laneId: team.laneId, autoArchived: true });
-      archived.push(m.agentId);
+      const res = await archiveAgent(m.agentId, { specialistTeamId: team.id, teamId: team.teamId, laneId: team.laneId, autoArchived: true });
+      if (res === false || (res && typeof res === "object" && res.archived === false)) {
+        skipped.push(m.agentId);
+      } else {
+        archived.push(m.agentId);
+      }
     } catch (err) {
       errors.push({ agentId: m.agentId, error: String(err?.message ?? err) });
     }
   }
-  return { archived, errors };
+  return { archived, skipped, errors };
 }
 
 async function emitHistoryLog(opts, entry) {
@@ -539,7 +550,7 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
   let archivedAgents = [];
   let archiveErrors = [];
   if (shouldAutoClose) {
-    const arch = await archiveTeamWorkers(snapshot, opts);
+    const arch = await archiveTeamWorkers(snapshot, { ...opts, onlyDoneMembers: true });
     archivedAgents = arch.archived;
     archiveErrors = arch.errors;
     if (archivedAgents.length || archiveErrors.length) {
@@ -650,7 +661,14 @@ export async function closeSpecialistTeam(scope, teamRecordId, closeInput = {}, 
     return { team: snapshot, closed: false, archivedAgents: [], archiveErrors: [] };
   }
 
-  const arch = await archiveTeamWorkers(snapshot, opts);
+  // Separate team record closure from worker archiving: failed closures retain workers for inspection
+  // unless archiveWorkers: true is explicitly requested; callers may also pass archiveWorkers: false.
+  const archiveWorkers = opts.archiveWorkers !== undefined
+    ? opts.archiveWorkers
+    : closeInput.archiveWorkers !== undefined
+      ? closeInput.archiveWorkers
+      : outcome !== "failed";
+  const arch = await archiveTeamWorkers(snapshot, { ...opts, archiveWorkers });
   if (arch.archived.length || arch.errors.length) {
     const archivedSet = new Set(arch.archived);
     await withFileLock(file, () => {
@@ -1072,14 +1090,16 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
         await closeSpecialistTeam(scope, item.specialistTeamId, item.payload?.closeInput ?? { outcome: "cancelled" }, opts);
         ok = true;
       } else if (item.op === "archive" && item.agentId && typeof opts.archiveAgent === "function") {
-        await opts.archiveAgent(item.agentId, {
+        const res = await opts.archiveAgent(item.agentId, {
           specialistTeamId: item.specialistTeamId,
           teamId,
           laneId,
           autoArchived: true,
           recovery: true,
         });
-        if (item.specialistTeamId) {
+        const guardedSkip = res === false || (res && typeof res === "object" && res.archived === false);
+        const alreadyArchived = Boolean(res && typeof res === "object" && res.reason === "already-archived");
+        if ((!guardedSkip || alreadyArchived) && item.specialistTeamId) {
           await withFileLock(storeFile, () => {
             const store = readStoreRaw(storeFile, teamId, laneId);
             const team = store.teams.find((t) => t.id === item.specialistTeamId);
@@ -1095,7 +1115,7 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
             writeStoreAtomic(storeFile, store);
           });
         }
-        ok = true;
+        if (!guardedSkip || alreadyArchived) ok = true;
       } else if (item.op === "history-log" && typeof opts.appendLog === "function" && item.payload?.text) {
         await opts.appendLog({
           ts,
@@ -1146,12 +1166,41 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
     }
   }
 
-  // 2. Reconcile open teams against live/archived agent snapshots if getAgent is provided.
-  if (typeof opts.getAgent === "function") {
+  // 2. Reconcile open teams against authoritative completion reports and agent snapshots.
+  //    Never infer success ("done") from idle, closed, or archived status without an authoritative done report.
+  if (typeof opts.getDoneReport === "function" || typeof opts.getAgent === "function") {
     const openTeams = listSpecialistTeams(scope, { open: true }, opts);
     for (const team of openTeams) {
       for (const m of team.members) {
         if (!m.agentId || m.status !== "running") continue;
+
+        let report = null;
+        if (typeof opts.getDoneReport === "function") {
+          try {
+            report = await opts.getDoneReport(m.agentId, { teamId, laneId, team, member: m });
+          } catch {
+            report = null;
+          }
+        }
+        if (report && (report.status === "done" || report.status === "failed")) {
+          const res = await recordChatDelegationOutcome(
+            scope,
+            m.agentId,
+            {
+              status: report.status,
+              summary: clean(report.summary || (report.status === "failed" ? "worker reported failure" : "reconciled completed worker")),
+              ...(report.sha ? { sha: report.sha } : {}),
+              ...(report.verdict ? { verdict: report.verdict } : {}),
+            },
+            { ...opts, specialistTeamId: team.id },
+          );
+          if (res?.team) {
+            reconciled.push({ teamId: team.id, agentId: m.agentId, status: report.status, autoClosed: Boolean(res.autoClosed) });
+          }
+          continue;
+        }
+
+        if (typeof opts.getAgent !== "function") continue;
         let agent = null;
         try {
           agent = await opts.getAgent(m.agentId);
@@ -1161,24 +1210,24 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
         if (!agent) continue;
         const st = lower(agent.status);
         const archived = Boolean(agent.archivedAt);
-        const completed = archived || st === "idle" || (st === "closed" && agent.resumable !== true);
         const failed = st === "error" || st === "failed";
         if (failed) {
           const res = await recordChatDelegationOutcome(
             scope,
             m.agentId,
             { status: "failed", summary: clean(agent.lastError || "agent failed before restart") },
-            { ...opts, specialistTeamId: team.id },
+            { ...opts, specialistTeamId: team.id, archiveWorkers: false },
           );
           if (res?.team) reconciled.push({ teamId: team.id, agentId: m.agentId, status: "failed", autoClosed: Boolean(res.autoClosed) });
-        } else if (completed) {
+        } else if (archived) {
+          // An archived worker without an authoritative done report cannot be marked "done" (success).
           const res = await recordChatDelegationOutcome(
             scope,
             m.agentId,
-            { status: "done", summary: clean(agent.lastSummary || (archived ? "reconciled archived worker" : "reconciled completed worker")) },
-            { ...opts, specialistTeamId: team.id },
+            { status: "cancelled", summary: "reconciled archived worker without done report" },
+            { ...opts, specialistTeamId: team.id, archiveWorkers: false },
           );
-          if (res?.team) reconciled.push({ teamId: team.id, agentId: m.agentId, status: "done", autoClosed: Boolean(res.autoClosed) });
+          if (res?.team) reconciled.push({ teamId: team.id, agentId: m.agentId, status: "cancelled", autoClosed: Boolean(res.autoClosed) });
         }
       }
     }

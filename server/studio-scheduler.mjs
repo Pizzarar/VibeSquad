@@ -46,7 +46,8 @@ export function isOneChatWorkScope(teamId, laneId, cfg) {
   if (reg.faulted) return false;
   const hit = resolveTeam(reg, teamId);
   if (hit.kind !== "found" || hit.team.controller !== "one-chat") return false;
-  return same(laneId, hit.team.id) && resolveLane(reg, hit.team.id, laneId).kind === "missing";
+  const lanes = Array.isArray(hit.team.lanes) ? hit.team.lanes : [];
+  return lanes.length === 0 && same(laneId, hit.team.id);
 }
 const hex = () => randomBytes(3).toString("hex");
 export const createWorkId = () => `wrk_${Date.now().toString(36)}_${hex()}`;
@@ -1869,7 +1870,13 @@ export async function retireWork(workId, { outcome, verificationSha = null, reas
   });
   if (closingTeam) {
     const spOutcome = outcome === "merged" ? "completed" : outcome === "needs-owner" ? "failed" : "cancelled";
-    await closeSpecialistTeamSafe(closingTeam.scope, closingTeam.id, { outcome: spOutcome, reason: reason || `work-${outcome}` }, opts);
+    await closeSpecialistTeamSafe(
+      closingTeam.scope,
+      closingTeam.id,
+      { outcome: spOutcome, reason: reason || `work-${outcome}` },
+      opts,
+      { archiveWorkers: spOutcome === "completed" },
+    );
   }
   return res;
 }
@@ -1958,7 +1965,7 @@ export async function closeWork(workId, { reason = "superseded", idempotencyKey 
     return w;
   });
   if (closingTeam) {
-    await closeSpecialistTeamSafe(closingTeam.scope, closingTeam.id, { outcome: "cancelled", reason: cleanReason }, opts);
+    await closeSpecialistTeamSafe(closingTeam.scope, closingTeam.id, { outcome: "cancelled", reason: cleanReason }, opts, { archiveWorkers: false });
   }
   return closed;
 }
@@ -2402,13 +2409,13 @@ const specialistDispatchKey = (workId, d) => `work:${workId}:${d?.attempts?.[0]?
 async function specialistLifecycleOpts(opts) {
   const rawAppendLog = opts.appendLog ?? (await import("./brainstorm.mjs")).appendVsLogEntry;
   const homeDir = home(opts);
-  const backend = opts.backend;
+  // Never fall back to raw backend.archiveAgent: worker archiving belongs exclusively to the guarded
+  // archiveDeliveredWorker / closeFinishedWorker path (or an explicitly injected guarded archiver).
+  const guardedArchive = typeof opts.guardedArchiveAgent === "function" ? opts.guardedArchiveAgent : undefined;
   return {
     homeDir,
     ...(opts.now !== undefined ? { now: opts.now } : {}),
-    archiveAgent: typeof backend?.archiveAgent === "function"
-      ? (agentId) => backend.archiveAgent(agentId)
-      : undefined,
+    ...(guardedArchive ? { archiveAgent: guardedArchive } : {}),
     appendLog: async (entry) => {
       try {
         await rawAppendLog(
@@ -2446,12 +2453,12 @@ function resolveSpecialistTeamId(scope, d, workId, spOpts) {
   return hit?.id ?? null;
 }
 
-async function closeSpecialistTeamSafe(scope, teamRecordId, closeInput, opts) {
+async function closeSpecialistTeamSafe(scope, teamRecordId, closeInput, opts, extra = {}) {
   if (!teamRecordId) return null;
   let spOpts;
   try {
     spOpts = await specialistLifecycleOpts(opts);
-    return await closeSpecialistTeam(scope, teamRecordId, closeInput, spOpts);
+    return await closeSpecialistTeam(scope, teamRecordId, closeInput, { ...spOpts, ...extra });
   } catch (err) {
     await recordSpecialistSyncFailure(
       scope,
@@ -2497,7 +2504,7 @@ export async function resetDispatch(workId, attempt, opts) {
     return { workId, attempt };
   });
   if (closingTeam) {
-    await closeSpecialistTeamSafe(closingTeam.scope, closingTeam.id, { outcome: "cancelled", reason: "dispatch-reset" }, opts);
+    await closeSpecialistTeamSafe(closingTeam.scope, closingTeam.id, { outcome: "cancelled", reason: "dispatch-reset" }, opts, { archiveWorkers: false });
   }
   return res;
 }
@@ -2646,7 +2653,12 @@ export async function dispatchUnit(workId, input, opts) {
                 );
               } catch {}
             }
-            await closeSpecialistTeam(scope, spTeamId, { outcome: "failed", reason: needsOwnerReason || error.code || "dispatch-failed" }, spOpts);
+            await closeSpecialistTeam(
+              scope,
+              spTeamId,
+              { outcome: "failed", reason: needsOwnerReason || error.code || "dispatch-failed" },
+              { ...spOpts, archiveWorkers: false },
+            );
           }
         } catch (spErr) {
           const scope = specialistScopeOf(work);
@@ -2893,7 +2905,7 @@ export async function dispatchUnit(workId, input, opts) {
             { ...spOpts, autoClose: false },
           );
           if (hitRetryCap) {
-            await closeSpecialistTeam(scope, spTeamId, { outcome: "failed", reason: "RETRY_CAP" }, spOpts);
+            await closeSpecialistTeam(scope, spTeamId, { outcome: "failed", reason: "RETRY_CAP" }, { ...spOpts, archiveWorkers: false });
           }
         }
       }
