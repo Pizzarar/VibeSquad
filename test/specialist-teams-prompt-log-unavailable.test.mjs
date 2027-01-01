@@ -99,7 +99,7 @@ function setupSandbox(t) {
   };
   agents.set(leadRec.id, leadRec);
 
-  const makePaseo = (refreshOverride) => ({
+  const makePaseo = (refreshOverride, onSend) => ({
     agents: {
       list: async ({ filter } = {}) => ({
         entries: [...agents.values()]
@@ -117,7 +117,10 @@ function setupSandbox(t) {
           const a = agents.get(id);
           return a ? { agent: { ...a, labels: { ...(a.labels ?? {}) } } } : null;
         },
-        send: async () => ({ delivered: true }),
+        send: async (msg) => {
+          if (onSend) await onSend(id, msg);
+          return { delivered: true };
+        },
         timeline: {
           refetch: async () => ({ entries: timelines.get(id) ?? [] }),
         },
@@ -125,9 +128,9 @@ function setupSandbox(t) {
     },
   });
 
-  const makeHooks = (extraDeps = {}, { refreshOverride } = {}) => {
+  const makeHooks = (extraDeps = {}, { refreshOverride, onSend } = {}) => {
     const onHandlers = new Map();
-    const paseo = makePaseo(refreshOverride);
+    const paseo = makePaseo(refreshOverride, onSend);
     const archivedIds = [];
     const emit = async (event, payload) => {
       for (const fn of onHandlers.get(event) ?? []) {
@@ -255,6 +258,8 @@ test("rn-04785d96ee6a M1 (live): promptLogUnavailable defers stale live [done] &
   assert.equal(afterRecovery?.outcome, "completed");
   assert.equal(afterRecovery?.members[0]?.status, "done");
   assert.ok(hooks.archivedIds.includes(w1), "recovered worker archived after T3 completion");
+  assert.deepEqual(hooks.archivedIds, [w1], "recovered worker archived exactly once after T3 completion");
+  assert.ok(afterRecovery?.members[0]?.archivedAt, "member.archivedAt recorded after T3 completion");
 });
 
 test("rn-04785d96ee6a M1 (live legitimate recovery): deferred live completion succeeds once prompt log becomes readable", async (t) => {
@@ -310,6 +315,8 @@ test("rn-04785d96ee6a M1 (live legitimate recovery): deferred live completion su
   assert.equal(settled?.outcome, "completed");
   assert.equal(settled?.members[0]?.status, "done");
   assert.ok(hooks.archivedIds.includes(w1), "legitimate worker archived on recovery");
+  assert.deepEqual(hooks.archivedIds, [w1], "legitimate worker archived exactly once on recovery");
+  assert.ok(settled?.members[0]?.archivedAt, "member.archivedAt recorded on recovery");
 });
 
 test("rn-04785d96ee6a M1 (silent sweep): promptLogUnavailable defers silent completion & sweep archive, then distinguishes stale vs legitimate on recovery", async (t) => {
@@ -468,4 +475,175 @@ test("rn-04785d96ee6a M1 (archive guard): two missing timestamps with promptLogU
 
   assert.ok(hooks.archivedIds.includes(wTwoMissing), "wTwoMissing archives once prompt log recovers");
   assert.ok(hooks.archivedIds.includes(wSecondMissing), "wSecondMissing archives once prompt log recovers");
+  assert.equal(hooks.archivedIds.filter((id) => id === wTwoMissing).length, 1, "wTwoMissing archived exactly once");
+  assert.equal(hooks.archivedIds.filter((id) => id === wSecondMissing).length, 1, "wSecondMissing archived exactly once");
+});
+
+test("concurrent auto-close vs reconcile: serializes per-agent archive, recovers after stale in-flight snap, and archives exactly once", async (t) => {
+  const { homeDir, wtClean, logFile, agents, makeHooks } = setupSandbox(t);
+  const scope = { teamId: PROJECT, laneId: PROJECT };
+  const T0 = "2027-01-01T04:00:00.000Z";
+  const T1 = "2027-01-01T04:02:00.000Z";
+  const T2 = "2027-01-01T04:05:00.000Z";
+
+  // Case A: an in-flight archiveDeliveredWorker (paused inside archiveAgent) overlaps with reconcileSpecialistTeams.
+  // reconcileSpecialistTeams must wait for the in-flight archive to finish, record member.archivedAt, and archive exactly once.
+  const wOverlap = "rn-m1race-ovlp01";
+  const spOverlap = await recordChatDelegationSpawn(
+    scope,
+    { agentId: wOverlap, profile: "Implement", title: "Overlap Race" },
+    { homeDir, now: () => Date.parse(T0) },
+  );
+  agents.set(wOverlap, {
+    id: wOverlap,
+    title: "Overlap Race",
+    status: "idle",
+    cwd: wtClean,
+    archivedAt: null,
+    createdAt: T0,
+    updatedAt: T1,
+    lastPromptAt: T0,
+    turns: 1,
+    lastSeq: 5,
+    wakeVersion: 1,
+    wakeOrigins: [],
+    labels: { role: "worker", team: PROJECT, lane: PROJECT, profile: "Implement", specialistTeam: spOverlap.team.id },
+  });
+
+  let releaseArchive;
+  let notifyArchiveEntered;
+  const archiveEnteredP = new Promise((resolve) => { notifyArchiveEntered = resolve; });
+  const archiveGate = new Promise((resolve) => { releaseArchive = resolve; });
+
+  const hooksA = makeHooks({
+    archiveAgent: async (id) => {
+      if (id === wOverlap) {
+        notifyArchiveEntered();
+        await archiveGate;
+      }
+      hooksA.archivedIds.push(id);
+      const a = agents.get(id);
+      if (a) {
+        a.archivedAt = new Date().toISOString();
+        a.status = "closed";
+      }
+      await hooksA.emit("agent.archived", { agentId: id, agent: a });
+    },
+  });
+  hooksA.scanLogs(true);
+  appendFileSync(
+    logFile,
+    JSON.stringify({ ts: T1, agent: wOverlap, lane: PROJECT, type: "done", text: "PASS: overlap done", refs: [wOverlap] }) + "\n",
+    "utf8",
+  );
+  hooksA.scanLogs(false);
+  // Wait deterministically until the live archive attempt enters archiveAgent (no sleep).
+  await archiveEnteredP;
+  let reconcileDone = false;
+  const reconcileP = hooksA.reconcileSpecialistTeams().then(() => { reconcileDone = true; });
+  // Yield a microtask turn: reconcile must stay pending while archiveAgent is still in flight.
+  await Promise.resolve();
+  assert.equal(reconcileDone, false, "reconcile must wait for in-flight archive to finish");
+  releaseArchive();
+  await Promise.all([reconcileP, hooksA.flushSpecialists()]);
+
+  const settledA = getSpecialistTeam(scope, spOverlap.team.id, { homeDir });
+  assert.equal(settledA?.state, "closed");
+  assert.equal(settledA?.outcome, "completed");
+  assert.ok(settledA?.members[0]?.archivedAt, "member.archivedAt set after serialized archive");
+  assert.deepEqual(hooksA.archivedIds, [wOverlap], "overlapping live + reconcile archives wOverlap exactly once");
+
+  // Case B: stale in-flight auto-close sees promptLogUnavailable: true (paused in refresh), then prompt log recovers
+  // before reconcile runs -> reconcile must wait for the stale attempt to exit and then archive once on fresh snapshot.
+  const wRecover = "rn-m1race-recv01";
+  const spRecover = await recordChatDelegationSpawn(
+    scope,
+    { agentId: wRecover, profile: "Implement", title: "Stale Inflight Recovery" },
+    { homeDir, now: () => Date.parse(T0) },
+  );
+  agents.set(wRecover, {
+    id: wRecover,
+    title: "Stale Inflight Recovery",
+    status: "idle",
+    cwd: wtClean,
+    archivedAt: null,
+    createdAt: T0,
+    updatedAt: T1,
+    promptLogUnavailable: true,
+    turns: 1,
+    lastSeq: 5,
+    wakeVersion: 1,
+    wakeOrigins: [],
+    labels: { role: "worker", team: PROJECT, lane: PROJECT, profile: "Implement", specialistTeam: spRecover.team.id },
+  });
+
+  // Also test Case C: classic worker whose stale T1 done wake delivers AFTER rework lastPromptAt = T2 > T1 must not archive.
+  const wStaleWake = "rn-m1race-stlwk1";
+  agents.set(wStaleWake, {
+    id: wStaleWake,
+    title: "Stale Wake Worker",
+    status: "idle",
+    cwd: wtClean,
+    archivedAt: null,
+    createdAt: T0,
+    updatedAt: T2,
+    lastPromptAt: T2,
+    turns: 2,
+    lastSeq: 7,
+    wakeVersion: 1,
+    wakeOrigins: [],
+    labels: { role: "worker", team: PROJECT, lane: PROJECT },
+  });
+
+  let holdNextRecoverSnap = false;
+  let notifyStaleSnapEntered;
+  const staleSnapEnteredP = new Promise((resolve) => { notifyStaleSnapEntered = resolve; });
+  let releaseStaleSnap;
+  const staleSnapGate = new Promise((resolve) => { releaseStaleSnap = resolve; });
+
+  const hooksB = makeHooks({}, {
+    onSend: async () => {
+      // Armed right as the lead wake delivers, immediately before finalizeDeliveredPlain calls archiveDeliveredWorker.
+      holdNextRecoverSnap = true;
+    },
+    refreshOverride: async (id) => {
+      if (id === wRecover && holdNextRecoverSnap) {
+        holdNextRecoverSnap = false;
+        notifyStaleSnapEntered();
+        await staleSnapGate;
+        const base = agents.get(id);
+        const { lastPromptAt: _omit, ...rest } = base;
+        return { agent: { ...rest, promptLogUnavailable: true, labels: { ...base.labels } } };
+      }
+      return undefined;
+    },
+  });
+  hooksB.scanLogs(true);
+  appendFileSync(
+    logFile,
+    JSON.stringify({ ts: T1, agent: wRecover, lane: PROJECT, type: "done", text: "PASS: recover done", refs: [wRecover] }) + "\n" +
+    JSON.stringify({ ts: T1, agent: wStaleWake, lane: PROJECT, type: "done", text: "PASS: stale T1 done", refs: [wStaleWake] }) + "\n",
+    "utf8",
+  );
+  hooksB.scanLogs(false);
+  await hooksB.flushSpecialists();
+  assert.deepEqual(hooksB.archivedIds, [], "neither wRecover (unavailable) nor wStaleWake (reworked) archived");
+
+  // Wait deterministically for finalizeDeliveredPlain to enter archiveDeliveredWorker for wRecover
+  // on a stale promptLogUnavailable snapshot, then recover prompt log and invoke reconcile concurrently.
+  await staleSnapEnteredP;
+  delete agents.get(wRecover).promptLogUnavailable;
+  agents.get(wRecover).lastPromptAt = T0;
+  let reconcileBDone = false;
+  const recP = hooksB.reconcileSpecialistTeams().then(() => { reconcileBDone = true; });
+  await Promise.resolve();
+  assert.equal(reconcileBDone, false, "reconcile must wait for in-flight stale archive attempt to finish");
+  releaseStaleSnap();
+  await recP;
+
+  const settledB = getSpecialistTeam(scope, spRecover.team.id, { homeDir });
+  assert.equal(settledB?.state, "closed");
+  assert.equal(settledB?.outcome, "completed");
+  assert.ok(settledB?.members[0]?.archivedAt, "recovered member.archivedAt set");
+  assert.deepEqual(hooksB.archivedIds, [wRecover], "wRecover archived exactly once and wStaleWake stayed unarchived");
 });

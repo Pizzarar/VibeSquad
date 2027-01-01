@@ -9424,7 +9424,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       dirtyCache: Map<string, Promise<boolean>>;
     };
 
-    const archivingWorkers = new Set<string>();
+    const archivingWorkers = new Map<string, Promise<{ archived: boolean; reason?: string }>>();
 
     function batchRoster(paseo: Paseo, batch?: ArchiveBatchCtx): Promise<AgentSnap[]> {
       if (batch) {
@@ -9538,102 +9538,134 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
+    function isUnsettledSpecialistMember(agentId: string, s: AgentSnap): boolean {
+      const labels = s.labels ?? {};
+      if (String(labels["vs.scheduler-attempt"] ?? "").trim()) return false;
+      const spScope = specialistScopeFor(labels, s.cwd);
+      if (!spScope) return false;
+      const team = (labels.specialistTeam ? getSpecialistTeam(spScope, labels.specialistTeam, { homeDir: baseDir() }) : null)
+        ?? findOpenSpecialistTeamForAgent(spScope, agentId, { homeDir: baseDir() });
+      if (!team || team.state !== "open") return false;
+      const member = team.members.find((m: any) => m.agentId === agentId || m.memberId === agentId);
+      return Boolean(member && member.status !== "done");
+    }
+
     async function archiveDeliveredWorker(
       paseo: Paseo,
       agentId: string,
-      opts: { turnEnded?: boolean; requireDoneMark?: boolean; batch?: ArchiveBatchCtx; rethrowArchiveError?: boolean } = {},
+      opts: { turnEnded?: boolean; requireDoneMark?: boolean; batch?: ArchiveBatchCtx; rethrowArchiveError?: boolean; reportMs?: number } = {},
     ): Promise<{ archived: boolean; reason?: string }> {
       if (opts.requireDoneMark && !doneReported.has(agentId)) return { archived: false, reason: "no-done-mark" };
-      if (archivingWorkers.has(agentId)) return { archived: false, reason: "in-flight" };
-      archivingWorkers.add(agentId);
-      try {
-        const s = await snap(paseo, agentId);
-        if (!s || s.archivedAt || !mayWake(snapshotWake(agentId, s))) {
-          doneReported.delete(agentId);
-          return { archived: false, reason: s?.archivedAt ? "already-archived" : "missing-or-unwakable" };
-        }
-        const labels = s.labels ?? {};
-        if (isDigestAgent(labels) || String(labels.role ?? "").trim().toLowerCase() !== "worker") {
-          doneReported.delete(agentId);
-          return { archived: false, reason: "not-worker" };
-        }
-        const status = String((s as any).status ?? "").toLowerCase();
-        if (ACTIVE_STATUSES.has(status) || s.bgHeld === true) return { archived: false, reason: "active" };
-        if (status === "error") return { archived: false, reason: "error-status" }; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
-        if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return { archived: false, reason: "needs-attention" };
-        if (isPromptEvidenceUnavailable(s)) return { archived: false, reason: "prompt-log-unavailable" };
-        if (isDuetDirector(s.labels)) {
-          const painter = await liveDuetPainter(paseo, s, opts.batch);
-          if (painter !== null) {
-            doneReported.delete(agentId);
-            log(`worker auto-close skipped: ${agentId} is the Art Director of live Painter ${painter || "(roster unreadable)"}`);
-            return { archived: false, reason: "duet-partner" };
-          }
-        }
-        if (await workerHasOpenAsk(paseo, s, Date.now(), opts.batch)) return { archived: false, reason: "open-ask" };
-        if (await checkWorkerDirty(s.cwd, opts.batch)) return { archived: false, reason: "dirty" };
-        // Re-read right before archiving (awaits above can outlast a fast follow-up send).
-        const fresh = await snap(paseo, agentId);
-        if (!fresh || fresh.archivedAt || !mayWake(snapshotWake(agentId, fresh))) {
-          doneReported.delete(agentId);
-          return { archived: false, reason: fresh?.archivedAt ? "already-archived" : "missing-or-unwakable" };
-        }
-        const freshStatus = String((fresh as any).status ?? "").toLowerCase();
-        if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return { archived: false, reason: "active-or-error" };
-        if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return { archived: false, reason: "needs-attention" };
-        if (isPromptEvidenceUnavailable(fresh)) return { archived: false, reason: "prompt-log-unavailable" };
-        if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns || fresh.lastSeq !== s.lastSeq) return { archived: false, reason: "follow-up" };
-        const hasTurns = Number.isSafeInteger(fresh.turns) && (fresh.turns as number) >= 0;
-        const hasLastSeq = Number.isSafeInteger(fresh.lastSeq) && (fresh.lastSeq as number) >= 0;
-        let archived = false;
-        if (deps.archiveAgentIf && (hasTurns || hasLastSeq)) {
-          try {
-            const res = await deps.archiveAgentIf(agentId, {
-              ...(hasTurns ? { ifTurns: fresh.turns } : {}),
-              ...(hasLastSeq ? { ifLastSeq: fresh.lastSeq } : {}),
-              autoArchived: true,
-            });
-            if (res?.applied === false) {
-              log(`worker auto-close skipped (stale snapshot): ${agentId}`);
-              return { archived: false, reason: "cas-stale" };
-            }
-            doneReported.delete(agentId);
-            archived = true;
-          } catch (e) {
-            log(`worker auto-close failed for ${agentId}: ${e}`);
-            if (opts.rethrowArchiveError) throw e;
-            return { archived: false, reason: "archive-error" };
-          }
-        } else {
-          try {
-            await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" });
-          } catch (e) {
-            log(`auto-archive marker failed for ${agentId}: ${e}`);
-            if (opts.rethrowArchiveError) throw e;
-            return { archived: false, reason: "label-error" };
-          }
-          try {
-            await deps.archiveAgent(agentId);
-            doneReported.delete(agentId);
-            archived = true;
-          } catch (e) {
-            log(`worker auto-close failed for ${agentId}: ${e}`);
-            await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
-            if (opts.rethrowArchiveError) throw e;
-            return { archived: false, reason: "archive-error" };
-          }
-        }
-        if (archived) {
-          const prev = digested.get(agentId);
-          if (prev !== undefined) digested.set(agentId, `0:${prev.replace(/^\d+:/, "")}`);
-          turnEpoch.delete(agentId);
-          if (!opts.turnEnded) inflightDigests.delete(agentId);
-          log(`worker auto-closed after done report: ${agentId}`);
-        }
-        return { archived };
-      } finally {
-        archivingWorkers.delete(agentId);
+      while (true) {
+        const inflight = archivingWorkers.get(agentId);
+        if (!inflight) break;
+        const prev = await inflight.catch(() => ({ archived: false, reason: "archive-error" }));
+        if (prev.archived) return { archived: true };
+        if (opts.requireDoneMark && !doneReported.has(agentId)) return { archived: false, reason: "no-done-mark" };
       }
+      let settled = false;
+      let run!: Promise<{ archived: boolean; reason?: string }>;
+      run = (async (): Promise<{ archived: boolean; reason?: string }> => {
+        try {
+          const s = await snap(paseo, agentId);
+          if (!s || s.archivedAt || !mayWake(snapshotWake(agentId, s))) {
+            doneReported.delete(agentId);
+            return { archived: false, reason: s?.archivedAt ? "already-archived" : "missing-or-unwakable" };
+          }
+          const labels = s.labels ?? {};
+          if (isDigestAgent(labels) || String(labels.role ?? "").trim().toLowerCase() !== "worker") {
+            doneReported.delete(agentId);
+            return { archived: false, reason: "not-worker" };
+          }
+          const status = String((s as any).status ?? "").toLowerCase();
+          if (ACTIVE_STATUSES.has(status) || s.bgHeld === true) return { archived: false, reason: "active" };
+          if (status === "error") return { archived: false, reason: "error-status" }; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
+          if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return { archived: false, reason: "needs-attention" };
+          if (isPromptEvidenceUnavailable(s)) return { archived: false, reason: "prompt-log-unavailable" };
+          if (opts.reportMs !== undefined && isReportStaleOrUnverifiedAgainstPrompt(s, opts.reportMs)) {
+            return { archived: false, reason: "stale-done-report" };
+          }
+          if (isUnsettledSpecialistMember(agentId, s)) return { archived: false, reason: "specialist-open" };
+          if (isDuetDirector(s.labels)) {
+            const painter = await liveDuetPainter(paseo, s, opts.batch);
+            if (painter !== null) {
+              doneReported.delete(agentId);
+              log(`worker auto-close skipped: ${agentId} is the Art Director of live Painter ${painter || "(roster unreadable)"}`);
+              return { archived: false, reason: "duet-partner" };
+            }
+          }
+          if (await workerHasOpenAsk(paseo, s, Date.now(), opts.batch)) return { archived: false, reason: "open-ask" };
+          if (await checkWorkerDirty(s.cwd, opts.batch)) return { archived: false, reason: "dirty" };
+          // Re-read right before archiving (awaits above can outlast a fast follow-up send).
+          const fresh = await snap(paseo, agentId);
+          if (!fresh || fresh.archivedAt || !mayWake(snapshotWake(agentId, fresh))) {
+            doneReported.delete(agentId);
+            return { archived: false, reason: fresh?.archivedAt ? "already-archived" : "missing-or-unwakable" };
+          }
+          const freshStatus = String((fresh as any).status ?? "").toLowerCase();
+          if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return { archived: false, reason: "active-or-error" };
+          if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return { archived: false, reason: "needs-attention" };
+          if (isPromptEvidenceUnavailable(fresh)) return { archived: false, reason: "prompt-log-unavailable" };
+          if (opts.reportMs !== undefined && isReportStaleOrUnverifiedAgainstPrompt(fresh, opts.reportMs)) {
+            return { archived: false, reason: "stale-done-report" };
+          }
+          if (isUnsettledSpecialistMember(agentId, fresh)) return { archived: false, reason: "specialist-open" };
+          if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns || fresh.lastSeq !== s.lastSeq) return { archived: false, reason: "follow-up" };
+          const hasTurns = Number.isSafeInteger(fresh.turns) && (fresh.turns as number) >= 0;
+          const hasLastSeq = Number.isSafeInteger(fresh.lastSeq) && (fresh.lastSeq as number) >= 0;
+          let archived = false;
+          if (deps.archiveAgentIf && (hasTurns || hasLastSeq)) {
+            try {
+              const res = await deps.archiveAgentIf(agentId, {
+                ...(hasTurns ? { ifTurns: fresh.turns } : {}),
+                ...(hasLastSeq ? { ifLastSeq: fresh.lastSeq } : {}),
+                autoArchived: true,
+              });
+              if (res?.applied === false) {
+                log(`worker auto-close skipped (stale snapshot): ${agentId}`);
+                return { archived: false, reason: "cas-stale" };
+              }
+              doneReported.delete(agentId);
+              archived = true;
+            } catch (e) {
+              log(`worker auto-close failed for ${agentId}: ${e}`);
+              if (opts.rethrowArchiveError) throw e;
+              return { archived: false, reason: "archive-error" };
+            }
+          } else {
+            try {
+              await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" });
+            } catch (e) {
+              log(`auto-archive marker failed for ${agentId}: ${e}`);
+              if (opts.rethrowArchiveError) throw e;
+              return { archived: false, reason: "label-error" };
+            }
+            try {
+              await deps.archiveAgent(agentId);
+              doneReported.delete(agentId);
+              archived = true;
+            } catch (e) {
+              log(`worker auto-close failed for ${agentId}: ${e}`);
+              await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
+              if (opts.rethrowArchiveError) throw e;
+              return { archived: false, reason: "archive-error" };
+            }
+          }
+          if (archived) {
+            const prev = digested.get(agentId);
+            if (prev !== undefined) digested.set(agentId, `0:${prev.replace(/^\d+:/, "")}`);
+            turnEpoch.delete(agentId);
+            if (!opts.turnEnded) inflightDigests.delete(agentId);
+            log(`worker auto-closed after done report: ${agentId}`);
+          }
+          return { archived };
+        } finally {
+          settled = true;
+          if (archivingWorkers.get(agentId) === run) archivingWorkers.delete(agentId);
+        }
+      })();
+      if (!settled) archivingWorkers.set(agentId, run);
+      return await run;
     }
 
     async function closeFinishedWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean; rethrowArchiveError?: boolean } = {}) {
@@ -10848,17 +10880,21 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
     ) {
       for (const f of wakeFinals) markFinalForwarded(leadId, f.worker, f.hash);
       // idea-3141: auto-archive clean idle workers whose [done] digest was just delivered to their lane lead (no new timers/polling).
-      const deliveredWorkers = new Set<string>();
+      const deliveredWorkers = new Map<string, number>();
       for (const e of plainEntries) {
         if (e.type !== "done" || entryReportsFailure(e)) continue;
         const a = String(e.agent ?? "").trim();
         if (!a || a === "plugin" || a === "you" || a === "vibesquad-server") continue;
         if (!Array.isArray(e.refs) || e.refs.length !== 1 || String(e.refs[0] ?? "").trim() !== a) continue;
-        deliveredWorkers.add(a);
+        const ts = parseStrictReportTsMs(e.completedAt ?? e.ts);
+        const prev = deliveredWorkers.get(a);
+        if (prev === undefined || (Number.isFinite(ts) && (!Number.isFinite(prev) || ts > prev))) {
+          deliveredWorkers.set(a, ts);
+        }
       }
       if (deliveredWorkers.size) {
         const batch: ArchiveBatchCtx = { openAskCache: new Map(), dirtyCache: new Map() };
-        await Promise.allSettled([...deliveredWorkers].map((wid) => archiveDeliveredWorker(paseo, wid, { batch })));
+        await Promise.allSettled([...deliveredWorkers.entries()].map(([wid, reportMs]) => archiveDeliveredWorker(paseo, wid, { batch, reportMs })));
       }
     }
 
