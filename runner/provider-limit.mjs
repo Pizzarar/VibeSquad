@@ -17,6 +17,7 @@ const API_ERROR_PREFIX_RE = /^API Error:\s*/i;
 const ERROR_PREFIX_RE = /^Error:\s*/i;
 const LEADING_HTTP_STATUS_RE = /^(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?(\d{3})\b\s*/i;
 const LEADING_STATUS_CODE_RE = /^(\d{3})\s+/;
+const DURATION_OR_UNIT_PREFIX_RE = /^(?:ms|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hrs|hour|hours|bytes?|kb|mb|gb|chars?|lines?|tokens?|retries|attempts)\b/i;
 const DETAIL_402_RE = /^(?:(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error)\W{1,6})?402\b(?!\s*(?:ms|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hrs|hour|hours|bytes?|kb|mb|gb|chars?|lines?|tokens?|retries|attempts)\b)(?:\W{0,3}payment required)?(?:[.!?](?:\s|$)|\s*$)/i;
 const CREDIT_WALL_PHRASE_RE = /^(?:(?:your\s+)?credit balance is too low(?:\s+to\s+access\s+the\s+(?:anthropic\s+)?api)?|insufficient[ _](?:account[ _])?balance|insufficient_quota|insufficient[ _]credits|(?:you(?:\s+have)?\s+)?exceeded your current quota|opencode go subscription required)(?:\s*[.!?,:;](?:\s+(?:please|add|visit|go to|upgrade|contact|check|see|this account)\b[^\r\n]*)?|\s*[·—–-]\s*(?:please|add|visit|go to|upgrade)\b[^\r\n]*|\s*)$/i;
 const CREDIT_WALL_API_RE = CREDIT_WALL_PHRASE_RE;
@@ -40,30 +41,37 @@ function isBillingDetailEntry(entry) {
   let s = entry.trim();
   if (!s) return false;
 
+  if (ERROR_PREFIX_RE.test(s)) {
+    s = s.replace(ERROR_PREFIX_RE, '').trim();
+    if (!s) return false;
+  }
+
   if (API_ERROR_PREFIX_RE.test(s)) {
     const rest = s.replace(API_ERROR_PREFIX_RE, '').trim();
     if (!rest) return false;
     if (DETAIL_402_RE.test(rest)) return true;
     const statusMatch = LEADING_HTTP_STATUS_RE.exec(rest);
     const body = statusMatch ? rest.slice(statusMatch[0].length).trim() : rest;
-    const jsonMsg = jsonErrorMessage(body);
-    if (jsonMsg !== null) {
-      return statusMatch?.[1] === '402' || CREDIT_WALL_API_RE.test(jsonMsg);
+    if (statusMatch?.[1] === '402' && !DURATION_OR_UNIT_PREFIX_RE.test(body)) {
+      return true;
     }
+    const jsonMsg = jsonErrorMessage(body);
+    if (jsonMsg !== null) return CREDIT_WALL_API_RE.test(jsonMsg);
     return CREDIT_WALL_API_RE.test(body);
-  }
-
-  if (ERROR_PREFIX_RE.test(s)) {
-    s = s.replace(ERROR_PREFIX_RE, '').trim();
-    if (!s) return false;
   }
 
   const statusJsonMatch = LEADING_STATUS_CODE_RE.exec(s);
   if (statusJsonMatch) {
+    const is402 = statusJsonMatch[1] === '402';
     const body = s.slice(statusJsonMatch[0].length).trim();
-    const jsonMsg = jsonErrorMessage(body, { requireTypeError: true });
+    const opts = { requireTypeError: !is402 };
+    let jsonMsg = jsonErrorMessage(body, opts);
+    if (jsonMsg === null && is402) {
+      const firstLine = body.split(/\r?\n/, 1)[0].trim();
+      if (firstLine !== body) jsonMsg = jsonErrorMessage(firstLine, opts);
+    }
     if (jsonMsg !== null) {
-      return statusJsonMatch[1] === '402' || CREDIT_WALL_API_RE.test(jsonMsg);
+      return is402 || CREDIT_WALL_API_RE.test(jsonMsg);
     }
   }
 
