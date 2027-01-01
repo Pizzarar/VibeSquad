@@ -62,6 +62,7 @@ import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import {
   findOpenSpecialistTeamForAgent,
   getSpecialistTeam,
+  isFreshDoneReplay,
   isOneChatSpecialistScope,
   recordChatDelegationOutcome,
   recordChatDelegationSpawn,
@@ -4604,7 +4605,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const recordSpecialistReportOutcome = async (
       paseo: Paseo,
       agentId: string,
-      outcome: { status: "done" | "failed"; summary: string },
+      outcome: { status: "done" | "failed"; summary: string; ts?: string },
     ) => {
       const s = await snap(paseo, agentId).catch(() => null);
       if (!s) return;
@@ -4613,7 +4614,25 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (String(labels["vs.scheduler-attempt"] ?? "").trim()) return;
       const spScope = specialistScopeFor(labels, s.cwd);
       if (!spScope) return;
-      await recordChatDelegationOutcome(
+      const hasTs = outcome.ts !== undefined && outcome.ts !== null && String(outcome.ts).trim() !== "";
+      const reportMs = hasTs ? parseStrictReportTsMs(outcome.ts) : NaN;
+      if (hasTs && !Number.isFinite(reportMs)) {
+        if (outcome.status === "done") doneReported.delete(agentId);
+        return;
+      }
+      if (outcome.status === "done") {
+        const st = String(s.status ?? "").trim().toLowerCase();
+        if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") {
+          doneReported.delete(agentId);
+          return;
+        }
+        const promptMs = Date.parse(s.lastPromptAt ?? "");
+        if (Number.isFinite(promptMs) && Number.isFinite(reportMs) && promptMs > reportMs) {
+          doneReported.delete(agentId);
+          return;
+        }
+      }
+      const res = await recordChatDelegationOutcome(
         spScope,
         agentId,
         outcome,
@@ -4629,6 +4648,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           appendLog: specialistLogAppend,
         },
       );
+      if (outcome.status === "done" && res && "stale" in res && res.stale) {
+        doneReported.delete(agentId);
+      }
     };
 
     const STRICT_REPORT_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i;
@@ -4713,25 +4735,25 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const failed = entryReportsFailure(entry);
       const startedMs = member.startedAt ? parseStrictReportTsMs(member.startedAt) : NaN;
       if (member.startedAt && (!Number.isFinite(startedMs) || valid.reportMs < startedMs)) return;
+      if (member.status !== "running") {
+        const completedMs = parseStrictReportTsMs(member.completedAt);
+        if (!Number.isFinite(completedMs)) return;
+        const baselineMs = Number.isFinite(startedMs) ? Math.max(completedMs, startedMs) : completedMs;
+        if (!(valid.reportMs > baselineMs)) return;
+      }
       if (!failed) {
         const st = String(valid.agent.status ?? "").trim().toLowerCase();
         if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") return;
-        if (member.status !== "running") {
-          const completedMs = parseStrictReportTsMs(member.completedAt);
-          if (!Number.isFinite(completedMs)) return;
-          const baselineMs = Number.isFinite(startedMs) ? Math.max(completedMs, startedMs) : completedMs;
-          if (!(valid.reportMs > baselineMs)) return;
-        }
-        doneReported.add(workerId);
       }
       const summary = String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
-      await trackSpecialistWork(
+      const res = await trackSpecialistWork(
         recordChatDelegationOutcome(
           spScope,
           workerId,
           {
             status: failed ? "failed" : "done",
             summary: summary || (failed ? "worker reported failure" : `${workerId} completed`),
+            ts: valid.reportTs,
           },
           {
             homeDir: baseDir(),
@@ -4742,6 +4764,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           },
         ),
       );
+      const rejected = !res || ("stale" in res && res.stale) || ("error" in res && Boolean(res.error)) || ("skipped" in res && res.skipped);
+      if (!rejected) {
+        if (failed) doneReported.delete(workerId);
+        else doneReported.add(workerId);
+      }
     };
 
     const reconcileAllOneChatSpecialists = async (paseo: Paseo) => {
@@ -4773,7 +4800,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const authorKind = (id: string, entry?: LogEntry) => classifyDoneAuthorWithLookup(id, getAuthorSnap, entry);
         const doneIndex = await indexDoneEntries(teamId, authorKind).catch(() => new Map<string, LogEntry>());
         for (const scope of scopes) {
-          const getDoneReport = async (agentId: string) => {
+          const getDoneReport = async (agentId: string, ctx?: { team?: any; member?: any }) => {
             const entry = doneIndex.get(agentId);
             if (!entry) return null;
             if (entry.silent === true) {
@@ -4781,15 +4808,24 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               if (!valid) return null;
             }
             const failed = entryReportsFailure(entry);
-            if (!failed) doneReported.add(agentId);
             const reportTs = String(entry.completedAt ?? entry.ts ?? "").trim();
-            return {
+            const report = {
               status: failed ? ("failed" as const) : ("done" as const),
               summary: String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300),
               ...(reportTs ? { ts: reportTs } : {}),
             };
+            if (!failed) {
+              const agentSnap = await getAuthorSnap(agentId);
+              const promptMs = Date.parse(agentSnap?.lastPromptAt ?? "");
+              const reportMs = reportTs ? parseStrictReportTsMs(reportTs) : NaN;
+              const promptNewer = Number.isFinite(promptMs) && Number.isFinite(reportMs) && promptMs > reportMs;
+              if (!promptNewer && ctx?.member && isFreshDoneReplay(ctx.member, report, agentSnap)) {
+                doneReported.add(agentId);
+              }
+            }
+            return report;
           };
-          const guardedArchive = async (agentId: string) => {
+          const guardedArchive = async (agentId: string, ctx?: { specialistTeamId?: string }) => {
             if (!doneReported.has(agentId)) {
               const entry = doneIndex.get(agentId);
               if (!entry || entryReportsFailure(entry)) {
@@ -4798,6 +4834,35 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               if (entry.silent === true) {
                 const valid = await validateSilentSpecialistDone(paseo, agentId, entry, scope, getAuthorSnap);
                 if (!valid) return { archived: false, reason: "no-done-report" };
+              }
+              const reportTs = String(entry.completedAt ?? entry.ts ?? "").trim();
+              const report = {
+                status: "done" as const,
+                ...(reportTs ? { ts: reportTs } : {}),
+              };
+              const agentSnap = await getAuthorSnap(agentId);
+              const promptMs = Date.parse(agentSnap?.lastPromptAt ?? "");
+              const reportMs = reportTs ? parseStrictReportTsMs(reportTs) : NaN;
+              if (Number.isFinite(promptMs) && Number.isFinite(reportMs) && promptMs > reportMs) {
+                return { archived: false, reason: "stale-done-report" };
+              }
+              const team = ctx?.specialistTeamId
+                ? getSpecialistTeam(scope, ctx.specialistTeamId, { homeDir: baseDir() })
+                : findOpenSpecialistTeamForAgent(scope, agentId, { homeDir: baseDir() });
+              const member = team?.members?.find((m: any) => m.agentId === agentId || m.memberId === agentId);
+              if (member) {
+                if (member.status === "done") {
+                  const st = String(agentSnap?.status ?? "").trim().toLowerCase();
+                  if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") {
+                    return { archived: false, reason: "stale-done-report" };
+                  }
+                  const startedMs = member.startedAt ? parseStrictReportTsMs(member.startedAt) : NaN;
+                  if (member.startedAt && Number.isFinite(reportMs) && (!Number.isFinite(startedMs) || reportMs < startedMs)) {
+                    return { archived: false, reason: "stale-done-report" };
+                  }
+                } else if (!isFreshDoneReplay(member, report, agentSnap)) {
+                  return { archived: false, reason: "stale-done-report" };
+                }
               }
               doneReported.add(agentId);
             }
@@ -8414,6 +8479,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const retrying = await handleFailure(paseo, agent, error ?? {});
               // idea-3140 Q1: a worker whose failed turn is NOT being retried reaches its live lane lead (the owner's Needs-you skips it).
               if (!retrying && !isDigestAgent(labels) && effectiveAgentRole({ labels }) === "worker") {
+                doneReported.delete(agent.id);
                 await relayWorkerFailure(paseo, agent, labels, String(error?.message ?? ""), turnId).catch((e) => log(`worker-failure relay failed: ${e}`));
                 if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
                   const spScope = specialistScopeFor(labels, agent.cwd);
@@ -8440,19 +8506,22 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
               }
-              if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "worker" && !String(labels["vs.scheduler-attempt"] ?? "").trim()) {
-                const spScope = specialistScopeFor(labels, agent.cwd);
-                if (spScope) {
-                  await recordChatDelegationOutcome(
-                    spScope,
-                    agent.id,
-                    { status: "cancelled", summary: `worker turn ${outcome.kind}` },
-                    {
-                      homeDir: baseDir(),
-                      specialistTeamId: labels.specialistTeam,
-                      appendLog: specialistLogAppend,
-                    },
-                  );
+              if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "worker") {
+                doneReported.delete(agent.id);
+                if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+                  const spScope = specialistScopeFor(labels, agent.cwd);
+                  if (spScope) {
+                    await recordChatDelegationOutcome(
+                      spScope,
+                      agent.id,
+                      { status: "cancelled", summary: `worker turn ${outcome.kind}` },
+                      {
+                        homeDir: baseDir(),
+                        specialistTeamId: labels.specialistTeam,
+                        appendLog: specialistLogAppend,
+                      },
+                    );
+                  }
                 }
               }
               return;
@@ -9538,6 +9607,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       )];
       const summary = String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
       const isFail = entryReportsFailure(entry);
+      const reportTs = String(entry.completedAt ?? entry.ts ?? "").trim();
 
       const applyIds = (ids: string[], checkEpochs?: Map<string, number>) => {
         // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
@@ -9547,7 +9617,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             doneReported.delete(id);
             if (paseoApi) {
               void trackSpecialistWork(
-                recordSpecialistReportOutcome(paseoApi, id, { status: "failed", summary: summary || "worker reported failure" })
+                recordSpecialistReportOutcome(paseoApi, id, {
+                  status: "failed",
+                  summary: summary || "worker reported failure",
+                  ...(reportTs ? { ts: reportTs } : {}),
+                })
                   .catch((e: unknown) => log(`specialist-team fail report failed for ${id}: ${e}`)),
               );
             }
@@ -9559,7 +9633,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           doneReported.add(id);
           if (paseoApi) {
             void trackSpecialistWork(
-              recordSpecialistReportOutcome(paseoApi, id, { status: "done", summary: summary || `${id} completed` })
+              recordSpecialistReportOutcome(paseoApi, id, {
+                status: "done",
+                summary: summary || `${id} completed`,
+                ...(reportTs ? { ts: reportTs } : {}),
+              })
                 .catch((e: unknown) => log(`specialist-team done report failed for ${id}: ${e}`)),
             );
           }
