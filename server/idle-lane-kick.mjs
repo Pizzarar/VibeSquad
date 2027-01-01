@@ -322,6 +322,30 @@ export async function laneHasOpenNeedsYou(options) {
   return Boolean(await laneNeedsYouScope(options));
 }
 
+/**
+ * Open needs-you entries for a lane (tail of lane log, last 7d, plus live agent ownerNeedsYouOf labels).
+ * Returns `{ logEntries: [{ id, ts, text }], labelEntries: [{ agentId, role, workId, reason, ts }] }`.
+ */
+export async function openLaneNeedsYou({ teamId, laneId, baseHome, agents = [], nowMs = Date.now() }) {
+  const text = await tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`));
+  const { pending, ownerReply } = openLogQuestions(text, teamId, nowMs);
+  const labelEntries = [];
+  for (const a of agents) {
+    const label = ownerNeedsYouOf(a, nowMs);
+    if (!label) continue;
+    const ts = Date.parse(label.at) || Infinity;
+    if (ownerReply > ts) continue;
+    labelEntries.push({
+      agentId: a.id,
+      role: effectiveAgentRole(a),
+      workId: a.labels?.["vs.work-id"] ?? null,
+      reason: String(label.reason ?? ""),
+      ts,
+    });
+  }
+  return { logEntries: pending, labelEntries };
+}
+
 async function laneNeedsYouScope({ teamId, laneId, baseHome, agents = [], nowMs = Date.now(), units = [] }) {
   if (agents.some((a) => ownerNeedsYouOf(a, nowMs))) return "lane";
   const text = await tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`));
@@ -1011,7 +1035,7 @@ function requestEndedByResult(req, results, reqStartMs, nowMs) {
   });
 }
 
-function readRestartDrainState(home, nowMs, recordCache) {
+export function readRestartDrainState(home, nowMs, recordCache) {
   const results = listRestartRecords(home, { max: 32, cache: recordCache }).map(({ file, rec }) => ({ ...rec, file }));
   let req = null;
   try { req = readRestartRequest(home); } catch { req = null; }
