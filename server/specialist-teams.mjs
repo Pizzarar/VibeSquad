@@ -638,8 +638,14 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
   const verdict = outcomeInput.verdict === undefined || outcomeInput.verdict === null ? undefined : clean(outcomeInput.verdict).slice(0, 80);
   const refs = outcomeInput.refs === undefined ? undefined : normalizeStringList(outcomeInput.refs, { field: "refs" });
 
+  const inputTs = extractReportTimestamp(outcomeInput);
+  if (inputTs.state === "ambiguous") {
+    fail("invalid or conflicting outcome timestamp");
+  }
+
   const file = specialistTeamsStorePath(scope, opts);
   const ts = nowIso(opts);
+  const outcomeTs = inputTs.state === "valid" ? new Date(inputTs.ms).toISOString() : ts;
   let shouldAutoClose = false;
   let alreadyClosed = false;
   let snapshot = null;
@@ -664,14 +670,12 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
     if (refs !== undefined) member.refs = refs;
     if (status === "done") {
       if ("final" in member) delete member.final;
-      member.completedAt = ts;
     } else if (outcomeInput.final === true) {
       member.final = true;
-      if (!member.completedAt) member.completedAt = ts;
     } else {
       if ("final" in member) delete member.final;
-      if (!member.completedAt) member.completedAt = ts;
     }
+    member.completedAt = outcomeTs;
     team.updatedAt = ts;
 
     if (opts.autoClose !== false) {
@@ -1222,10 +1226,18 @@ export async function recordChatDelegationOutcome(scope, agentId, outcomeInput =
     if (team.state === "closed") return { team, autoClosed: false, alreadyClosed: true };
     const member = findMember(team, id);
     if (!member) return { skipped: true, reason: "member-not-found", team };
+    const outcomeTs = extractReportTimestamp(outcomeInput);
+    if (outcomeTs.state === "ambiguous") {
+      fail("invalid or conflicting outcome timestamp");
+    }
+    const existingCompletedMs = parseStrictTimestampMs(member.completedAt);
+    const hasStrictlyNewerTs = outcomeTs.state === "valid"
+      && existingCompletedMs !== null
+      && outcomeTs.ms > existingCompletedMs;
     const wantFinal = outcomeInput.final === true;
     const sameStatus = member.status === outcomeInput.status && member.status !== "running";
     const sameFinal = Boolean(member.final) === wantFinal;
-    if (sameStatus && sameFinal && !(opts.settleTerminal !== false && terminalTeamOutcome(team))) {
+    if (sameStatus && sameFinal && !hasStrictlyNewerTs && !(opts.settleTerminal !== false && terminalTeamOutcome(team))) {
       return { team, autoClosed: false, idempotent: true };
     }
     return await recordSpecialistMemberOutcome(scope, team.id, id, outcomeInput, {
@@ -1419,6 +1431,7 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
         const targetMember = targetTeam && targetTeam.state === "open"
           ? findMember(targetTeam, item.payload.agentId)
           : null;
+        let replayOutcomeInput = outcomeInput;
         if (targetMember) {
           const hasOwnTs = outcomeInput && typeof outcomeInput === "object"
             && ["ts", "reportedAt", "completedAt", "timestamp"].some(
@@ -1429,13 +1442,21 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
             : { ...(outcomeInput && typeof outcomeInput === "object" ? outcomeInput : {}), ts: item.payload.ts ?? item.firstFailedAt };
           if (!isFreshOutcomeReplay(targetMember, replayReport)) {
             ok = true;
+          } else {
+            const replayTs = extractReportTimestamp(replayReport);
+            if (!hasOwnTs && replayTs.state === "valid") {
+              replayOutcomeInput = {
+                ...(outcomeInput && typeof outcomeInput === "object" ? outcomeInput : {}),
+                ts: new Date(replayTs.ms).toISOString(),
+              };
+            }
           }
         }
         if (!ok) {
           const res = await recordChatDelegationOutcome(
             scope,
             item.payload.agentId,
-            outcomeInput,
+            replayOutcomeInput,
             { ...opts, specialistTeamId: targetTeamId },
           );
           if (!res.error) ok = true;
@@ -1548,6 +1569,7 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
         const agentLookupSucceeded = Boolean(cachedSnap?.ok);
 
         if (report && report.status === "done" && isFreshDoneReplay(m, report, agent)) {
+          const reportTs = extractReportTimestamp(report);
           const res = await recordChatDelegationOutcome(
             scope,
             m.agentId,
@@ -1556,6 +1578,7 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
               summary: clean(report.summary || "reconciled completed worker"),
               ...(report.sha ? { sha: report.sha } : {}),
               ...(report.verdict ? { verdict: report.verdict } : {}),
+              ...(reportTs.state === "valid" ? { ts: new Date(reportTs.ms).toISOString() } : {}),
             },
             { ...opts, specialistTeamId: team.id },
           );
@@ -1565,7 +1588,8 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
           continue;
         }
 
-        if (report && report.status === "failed") {
+        if (report && report.status === "failed" && isFreshOutcomeReplay(m, report)) {
+          const reportTs = extractReportTimestamp(report);
           const st = agent ? lower(agent.status) : "";
           const unattendedFinal = agentLookupSucceeded && (!agent || Boolean(agent.archivedAt) || st === "abandoned");
           const res = await recordChatDelegationOutcome(
@@ -1577,6 +1601,7 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
               ...(report.sha ? { sha: report.sha } : {}),
               ...(report.verdict ? { verdict: report.verdict } : {}),
               ...(unattendedFinal ? { final: true } : {}),
+              ...(reportTs.state === "valid" ? { ts: new Date(reportTs.ms).toISOString() } : {}),
             },
             { ...opts, specialistTeamId: team.id },
           );
