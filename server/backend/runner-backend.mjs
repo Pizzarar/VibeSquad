@@ -2894,7 +2894,42 @@ export class RunnerBackend {
 
   async cancelAgent(id, opts = {}) {
     if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
-    await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, asCaller(opts));
+    const agent = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
+    const retryAt = String(agent?.labels?.["handoff-capped-retry-at"] ?? "").trim();
+    let cancelErr = null;
+    try {
+      await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, asCaller(opts));
+    } catch (err) {
+      cancelErr = err;
+    }
+    if (retryAt) {
+      // L1: explicit stop of a lead with pending durable capped-retry intent cancels the intent across restarts.
+      // Only clear when the runner accepted the cancel, OR when the lead simply wasn't running (closed/error
+      // waiting on retry) and an owner/admin initiated the stop (never bypass runner-side agent scope checks).
+      const caller = "caller" in opts ? opts.caller : this.selfAgentCaller?.();
+      const notRunning = Boolean(cancelErr && /is not running/i.test(String(cancelErr.message ?? "")));
+      const ownerOrAdmin = !caller || caller.kind === "owner" || caller.kind === "admin";
+      if (!cancelErr || (notRunning && ownerOrAdmin)) {
+        const clearPatch = {
+          "handoff-capped-retry-at": "",
+          "handoff-capped-retry-count": "",
+          "handoff-capped-retry-next": "",
+        };
+        const cleared = await this.updateLabelsIf(id, {
+          labels: clearPatch,
+          ifLabels: {
+            "handoff-capped-retry-at": [retryAt],
+            "handoff-capped-retry-count": [String(agent?.labels?.["handoff-capped-retry-count"] ?? "").trim()],
+            "handoff-capped-retry-next": [String(agent?.labels?.["handoff-capped-retry-next"] ?? "").trim()],
+          },
+        }).catch((e) => {
+          console.warn(`[vibesquad] cancel capped-retry clear ${id}: ${e?.message ?? e}`);
+          return null;
+        });
+        if (notRunning && cleared?.applied) return;
+      }
+    }
+    if (cancelErr) throw cancelErr;
   }
 
   /** idea-230: kill an idle agent's held background shells (runner POST stop-background); { stopped: [{pid,name,cmd}] }. */

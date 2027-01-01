@@ -24,8 +24,11 @@ import {
   LEAD_FLAG_DEFAULT,
   LEAD_HARD_CAP_DEFAULT,
   createLeadHandoffCoordinator,
+  isAllCappedSpawnError,
+  isRunnerTransportError,
   resetLeadHandoffState,
 } from "../server/lead-handoff.mjs";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { startTokenWatcher } from "../server/token-watch.mjs";
 import { quotaBoundaryState } from "../server/provider-failover.mjs";
@@ -1001,4 +1004,377 @@ test("idea-4689 fake-clock: cancellation after 24h in slow fallback (archived, r
       }
     });
   }
+});
+
+test("idea-4692 L3: isAllCappedSpawnError distinguishes quota all-capped from non-quota spawn refusals", async (t) => {
+  assert.equal(isAllCappedSpawnError(Object.assign(new Error("No eligible pool for lead"), { code: "NO_ELIGIBLE_POOL", spawnRefused: true, reason: "all-capped" })), true);
+  assert.equal(isAllCappedSpawnError(Object.assign(new Error("No eligible pool for lead"), { code: "NO_ELIGIBLE_POOL", spawnRefused: true })), true);
+  assert.equal(isAllCappedSpawnError(new Error("all lead providers capped")), true);
+
+  const nonQuotaRefusals = [
+    Object.assign(new Error("TEAM_ASLEEP: team is sleeping"), { code: "TEAM_ASLEEP", status: 409, spawnRefused: true }),
+    Object.assign(new Error("quiet hours active"), { code: "QUIET_HOURS", status: 409, spawnRefused: true }),
+    Object.assign(new Error("provider budget refused"), { code: "PROVIDER_BUDGET_REFUSED", status: 403, spawnRefused: true }),
+    Object.assign(new Error("provider disabled"), { code: "PROVIDER_DISABLED", status: 403, spawnRefused: true }),
+    Object.assign(new Error("model disabled"), { code: "MODEL_DISABLED", status: 403, spawnRefused: true }),
+    Object.assign(new Error("region blocked"), { code: "NO_ELIGIBLE_POOL", reason: "region-blocked", spawnRefused: true }),
+    Object.assign(new Error("model unavailable"), { code: "NO_ELIGIBLE_POOL", reason: "model-unavailable", spawnRefused: true }),
+    new Error("no enabled Lead provider is available"),
+  ];
+  for (const err of nonQuotaRefusals) {
+    assert.equal(isAllCappedSpawnError(err), false, `must not classify ${err.code || err.message} as all-capped`);
+    assert.equal(isRunnerTransportError(err), false, `must not classify ${err.code || err.message} as transport error`);
+  }
+
+  // Coordinator must NOT persist durable capped-retry intent or arm cappedRetryPending on non-quota refusals.
+  for (const refusal of nonQuotaRefusals.slice(0, 4)) {
+    const h = makeHarness(t, {
+      oneChat: true,
+      extraDeps: {
+        cappedProviders: ["claude"],
+        createAgent: async () => { throw refusal; },
+      },
+    });
+    const coordinator = h.makeCoordinator();
+    const lead = h.addLead(`rn-lead-l3-${refusal.code}`, { status: "closed" });
+    const res = await coordinator.evaluateLead(lead, {
+      usedTokens: EARLY_TOKENS,
+      quotaExit: true,
+      quotaExhausted: quotaBoundaryState(lead),
+    });
+    assert.equal(res.stage, "capped-refused", `${refusal.code} returns capped-refused`);
+    assert.equal(res.cappedRetryPending, undefined, `${refusal.code} must not arm cappedRetryPending`);
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL] ?? "", "", `${refusal.code} must not write durable retry intent`);
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_HANDOFF_LABEL] ?? "", "", `${refusal.code} un-stamps handoff-capped`);
+  }
+});
+
+test("idea-4692 M2: runner transport failures preserve bounded recheck without duplicate successors (including partial create and concurrent watchers)", async (t) => {
+  await t.test("ECONNRESET on createAgent + un-stamp preserves bounded recheck and recovers once", async (st) => {
+    st.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2027-01-01T18:00:00.000Z") });
+    const h = makeHarness(st, { oneChat: true });
+    writeFileSync(h.capsPath, makeCapsFile(["claude"], Date.now()), "utf8");
+    const lead = h.addLead("rn-lead-m2-econnreset", { status: "closed" });
+    const baseRunner = makeMockRunner(h);
+    let runnerDown = true;
+    const econnreset = () => Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+
+    const runner = {
+      ...baseRunner,
+      async fetchAgent(id) {
+        if (runnerDown && h.agents.get(id)?.labels?.[CAPPED_HANDOFF_LABEL] === "1") throw econnreset();
+        return baseRunner.fetchAgent(id);
+      },
+      async updateLabelsIf(id, op) {
+        // First stamp succeeds, then runner drops on createAgent + un-stamp.
+        if (runnerDown && op.labels?.[CAPPED_HANDOFF_LABEL] === "") throw econnreset();
+        return baseRunner.updateLabelsIf(id, op);
+      },
+      async createAgent(p) {
+        if (runnerDown) throw econnreset();
+        return baseRunner.createAgent(p);
+      },
+    };
+
+    const w = startTokenWatcher({
+      runner,
+      rootDir: h.dir,
+      baseHome: h.vsHome,
+      profilesPath: h.profilesPath,
+      readEvents: () => [],
+    });
+    st.after(() => w.stop());
+
+    baseRunner.emit({
+      kind: "turn_ended",
+      agentId: lead.id,
+      agent: lead,
+      outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(lead) } },
+    });
+    await waitUntil(() => h.agents.get(lead.id)?.labels?.[CAPPED_HANDOFF_LABEL] === "1");
+    await flush();
+    assert.equal(h.created.length, 0);
+
+    // Advance one retry interval while runner is still down -> fetchAgent throws ECONNRESET, timer must stay armed.
+    st.mock.timers.tick(CAPPED_RETRY_MS + 1_000);
+    await flush();
+    assert.equal(h.created.length, 0);
+
+    // Runner comes back -> next bounded recheck clears orphaned stamp and spawns exactly one successor.
+    runnerDown = false;
+    st.mock.timers.tick(CAPPED_RETRY_MS + 1_000);
+    await waitUntil(() => h.created.length >= 1);
+    assert.equal(h.created.length, 1, "recovered once after runner transport outage");
+    assert.equal(h.agents.get(h.created[0].id).provider, "codex");
+
+    // Further ticks never spawn duplicates.
+    st.mock.timers.tick(CAPPED_RETRY_MS * 3);
+    await flush();
+    assert.equal(h.created.length, 1);
+  });
+
+  await t.test("ECONNRESET after runner already created successor deduplicates without creating a second successor", async (st) => {
+    st.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2027-01-01T19:00:00.000Z") });
+    const h = makeHarness(st, { oneChat: true });
+    writeFileSync(h.capsPath, makeCapsFile(["claude"], Date.now()), "utf8");
+    const lead = h.addLead("rn-lead-m2-partial", { status: "closed" });
+    const baseRunner = makeMockRunner(h);
+    let droppedOnce = false;
+
+    const runner = {
+      ...baseRunner,
+      async createAgent(p) {
+        const created = await baseRunner.createAgent(p);
+        if (!droppedOnce) {
+          droppedOnce = true;
+          throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+        }
+        return created;
+      },
+    };
+
+    const w1 = startTokenWatcher({ runner, rootDir: h.dir, baseHome: h.vsHome, profilesPath: h.profilesPath, readEvents: () => [] });
+    const w2 = startTokenWatcher({ runner, rootDir: h.dir, baseHome: h.vsHome, profilesPath: h.profilesPath, readEvents: () => [] });
+    st.after(() => { w1.stop(); w2.stop(); });
+
+    baseRunner.emit({
+      kind: "turn_ended",
+      agentId: lead.id,
+      agent: lead,
+      outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(lead) } },
+    });
+    await waitUntil(() => h.created.length >= 1 && h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_COUNT_LABEL] === "1");
+    assert.equal(h.created.length, 1, "initial createAgent persisted one successor before socket drop");
+
+    // Next bounded recheck sees the existing successor, clears durable retry intent, and spawns ZERO duplicates.
+    st.mock.timers.tick(CAPPED_RETRY_MS + 1_000);
+    await waitUntil(() => h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
+    assert.equal(h.created.length, 1, "no duplicate successor after transport drop");
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "");
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_NEXT_LABEL], "");
+  });
+});
+
+test("idea-4692 L1: explicit owner stop cancels durable retry intent across restarts (distinct from watcher.stop)", async (t) => {
+  await t.test("explicit turn_ended cancelled after 24h cancels durable intent even across restart", async (st) => {
+    st.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2027-01-01T20:00:00.000Z") });
+    const h = makeHarness(st, { oneChat: true });
+    writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED, Date.now()), "utf8");
+    const lead = h.addLead("rn-lead-l1-cancel-restart", { status: "error" });
+    const runner1 = makeMockRunner(h);
+
+    const w1 = startTokenWatcher({
+      runner: runner1,
+      rootDir: h.dir,
+      baseHome: h.vsHome,
+      profilesPath: h.profilesPath,
+      readEvents: () => [],
+      cappedRetryMaxAttempts: 3,
+    });
+
+    runner1.emit({
+      kind: "turn_ended",
+      agentId: lead.id,
+      agent: lead,
+      outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(lead) } },
+    });
+    await waitUntil(() => h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_COUNT_LABEL] === "1");
+
+    // Advance 24h into slow fallback.
+    for (let i = 0; i < 24 * 2; i++) {
+      st.mock.timers.tick(30 * 60 * 1000);
+      await flush();
+    }
+    assert.ok(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "durable retry intent active after 24h");
+
+    // Explicit owner stop of the lead (NOT watcher.stop!).
+    runner1.emit({
+      kind: "turn_ended",
+      agentId: lead.id,
+      agent: { ...h.agents.get(lead.id), status: "closed" },
+      outcome: { kind: "cancelled" },
+    });
+    await waitUntil(() => h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "", "durable retry-at cleared on explicit stop");
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "", "durable retry-count cleared on explicit stop");
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_NEXT_LABEL], "", "durable retry-next cleared on explicit stop");
+
+    // Now simulate server restart + routes becoming eligible -> stopped lead must NEVER revive.
+    w1.stop();
+    resetLeadHandoffState();
+    writeFileSync(h.capsPath, makeCapsFile([], Date.now()), "utf8");
+    const runner2 = makeMockRunner(h);
+    const w2 = startTokenWatcher({ runner: runner2, rootDir: h.dir, baseHome: h.vsHome, profilesPath: h.profilesPath, readEvents: () => [] });
+    st.after(() => w2.stop());
+    runner2.emit({ kind: "roster", agents: [h.agents.get(lead.id)] });
+    st.mock.timers.tick(CAPPED_RETRY_SLOW_MS + 5_000);
+    await flush();
+    assert.equal(h.created.length, 0, "explicitly stopped lead must never revive across restart");
+  });
+
+  await t.test("RunnerBackend.cancelAgent clears durable retry intent for owner stop on closed lead, preserves 403 for unauthorized agent", async () => {
+    const stored = {
+      id: "rn-lead-l1-backend",
+      status: "closed",
+      labels: {
+        role: "lead",
+        team: "vibesquad",
+        lane: "vibesquad",
+        [CAPPED_RETRY_AT_LABEL]: "2027-01-01T20:00:00.000Z",
+        [CAPPED_RETRY_COUNT_LABEL]: "4",
+        [CAPPED_RETRY_NEXT_LABEL]: "2027-01-01T20:10:00.000Z",
+      },
+    };
+    const backend = Object.create(RunnerBackend.prototype);
+    backend.fetchAgent = async () => ({ agent: { ...stored, labels: { ...stored.labels } } });
+    backend.updateLabelsIf = async (_id, { labels, ifLabels }) => {
+      for (const [k, allowed] of Object.entries(ifLabels)) {
+        if (!allowed.includes(String(stored.labels[k] ?? "").trim())) return { applied: false };
+      }
+      stored.labels = { ...stored.labels, ...labels };
+      return { applied: true };
+    };
+    backend.rc = {
+      async request(_method, _path, _body, headers) {
+        if (headers?.caller?.kind === "agent") {
+          throw Object.assign(new Error("forbidden"), { status: 403 });
+        }
+        throw new Error("agent rn-lead-l1-backend is not running");
+      },
+    };
+
+    // Unauthorized agent caller must be rejected and MUST NOT clear durable retry intent.
+    await assert.rejects(
+      () => backend.cancelAgent(stored.id, { caller: { kind: "agent", id: "rn-other" } }),
+      /forbidden/,
+    );
+    assert.equal(stored.labels[CAPPED_RETRY_AT_LABEL], "2027-01-01T20:00:00.000Z");
+
+    // Explicit owner stop on closed lead clears durable retry intent cleanly.
+    await backend.cancelAgent(stored.id, { caller: { kind: "owner" } });
+    assert.equal(stored.labels[CAPPED_RETRY_AT_LABEL], "");
+    assert.equal(stored.labels[CAPPED_RETRY_COUNT_LABEL], "");
+    assert.equal(stored.labels[CAPPED_RETRY_NEXT_LABEL], "");
+  });
+});
+
+test("idea-4692 L2: asleep Squad pauses capped retry without spawning and re-arms automatically on wake (24h + concurrency)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2027-01-01T21:00:00.000Z") });
+  const h = makeHarness(t, { oneChat: true });
+  writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED, Date.now()), "utf8");
+  const lead = h.addLead("rn-lead-l2-sleep-wake", { status: "closed" });
+  let asleep = false;
+  const runner1 = makeMockRunner(h);
+  const runner2 = makeMockRunner(h);
+
+  const w1 = startTokenWatcher({
+    runner: runner1,
+    rootDir: h.dir,
+    baseHome: h.vsHome,
+    profilesPath: h.profilesPath,
+    readEvents: () => [],
+    isAsleep: () => asleep,
+    watchCapSignals: false,
+  });
+  const w2 = startTokenWatcher({
+    runner: runner2,
+    rootDir: h.dir,
+    baseHome: h.vsHome,
+    profilesPath: h.profilesPath,
+    readEvents: () => [],
+    isAsleep: () => asleep,
+    watchCapSignals: false,
+  });
+  t.after(() => { w1.stop(); w2.stop(); });
+
+  runner1.emit({
+    kind: "turn_ended",
+    agentId: lead.id,
+    agent: lead,
+    outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(lead) } },
+  });
+  runner2.emit({ kind: "roster", agents: [h.agents.get(lead.id)] });
+  await waitUntil(() => h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_COUNT_LABEL] === "1");
+  assert.equal(h.created.length, 0);
+
+  // Squad goes to Sleep, then all providers become eligible while asleep, and 24h passes -> ZERO spawns while asleep.
+  asleep = true;
+  writeFileSync(h.capsPath, makeCapsFile([], Date.now()), "utf8");
+  for (let i = 0; i < 24; i++) {
+    t.mock.timers.tick(60 * 60 * 1000);
+    await flush();
+  }
+  assert.equal(h.created.length, 0, "no spawns while Squad is asleep for 24h");
+  assert.ok(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "durable retry intent preserved across sleep");
+
+  // Squad wakes up (closed lead sends NO events, NO server restart!) -> bounded wake check re-arms and recovers once.
+  asleep = false;
+  t.mock.timers.tick(CAPPED_RETRY_MS + 1_000);
+  await waitUntil(() => h.created.length >= 1 && h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
+  assert.equal(h.created.length, 1, "exactly one successor spawned on wake across concurrent watchers");
+  assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "");
+  assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_NEXT_LABEL], "");
+});
+
+test("idea-4692 L4: resumed lead clears stale retry intent promptly during cooldown and runs normal handoff checks in the same evaluation", async (t) => {
+  const startMs = Date.parse("2027-01-01T22:00:00.000Z");
+  let clock = startMs;
+  const h = makeHarness(t, {
+    oneChat: true,
+    extraDeps: {
+      now: () => clock,
+      cappedProviders: [],
+      usageProviders: () => [],
+    },
+  });
+  const coordinator = h.makeCoordinator();
+  const lead = h.addLead("rn-lead-l4-resumed", {
+    status: "idle",
+    labels: {
+      [CAPPED_RETRY_AT_LABEL]: new Date(startMs).toISOString(),
+      [CAPPED_RETRY_COUNT_LABEL]: "3",
+      [CAPPED_RETRY_NEXT_LABEL]: new Date(startMs + CAPPED_RETRY_MS).toISOString(),
+    },
+  });
+
+  // Still inside cooldown (only 5s elapsed of 10m), lead has resumed (status=idle) and is at flagTokens:
+  // must clear retry intent IMMEDIATELY and run compaction in the SAME evaluation (no cooldown wait, no skipped cycle).
+  clock += 5_000;
+  const res = await coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 5_000 });
+  assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "", "retry-at cleared immediately on resumed lead");
+  assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "", "retry-count cleared immediately on resumed lead");
+  assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_NEXT_LABEL], "", "retry-next cleared immediately on resumed lead");
+  assert.equal(res.cappedRetryPending, undefined, "must not remain in capped-retry cooldown");
+  assert.equal(h.compactCalls.length, 1, "normal compaction ran in the SAME evaluation without skipping a cycle");
+
+  // Also test resumed lead at >= hardCapTokens during cooldown -> Stage 4 hard-300 runs immediately in the SAME evaluation.
+  const leadHard = h.addLead("rn-lead-l4-resumed-hard", {
+    status: "running",
+    labels: {
+      [CAPPED_RETRY_AT_LABEL]: new Date(startMs).toISOString(),
+      [CAPPED_RETRY_COUNT_LABEL]: "2",
+      [CAPPED_RETRY_NEXT_LABEL]: new Date(startMs + CAPPED_RETRY_MS).toISOString(),
+    },
+  });
+  const resHard = await coordinator.evaluateLead(leadHard, { usedTokens: LEAD_HARD_CAP_DEFAULT + 10_000 });
+  assert.equal(h.agents.get(leadHard.id).labels[CAPPED_RETRY_AT_LABEL], "", "retry-at cleared immediately at hardCap");
+  assert.equal(resHard.stage, "hard-300", "normal hard-300 handoff ran in the SAME evaluation");
+  assert.equal(resHard.triggered, true);
+  assert.equal(h.created.length, 1);
+
+  // And via token-watch: turn_ended completed clears durable retry intent promptly.
+  const runner = makeMockRunner(h);
+  const leadDone = h.addLead("rn-lead-l4-completed", {
+    status: "idle",
+    labels: {
+      [CAPPED_RETRY_AT_LABEL]: new Date(startMs).toISOString(),
+      [CAPPED_RETRY_COUNT_LABEL]: "2",
+      [CAPPED_RETRY_NEXT_LABEL]: new Date(startMs + CAPPED_RETRY_MS).toISOString(),
+    },
+  });
+  const w = startTokenWatcher({ runner, rootDir: h.dir, baseHome: h.vsHome, profilesPath: h.profilesPath, readEvents: () => [] });
+  t.after(() => w.stop());
+  runner.emit({ kind: "turn_ended", agentId: leadDone.id, agent: leadDone, outcome: { kind: "completed" } });
+  await waitUntil(() => h.agents.get(leadDone.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
+  assert.equal(h.agents.get(leadDone.id).labels[CAPPED_RETRY_AT_LABEL], "", "turn completed cleared durable retry intent");
 });
