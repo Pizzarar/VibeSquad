@@ -362,10 +362,12 @@ const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
 // idea-3140 Q1 (rn-34151678335c H2): the VS server's "this worker failure reached its live lead" stamp (agent-duties relayWorkerFailure).
 // The owner's Needs-you hides a worker error that carries it, so no caller may spawn with it or patch it on (forged owner-hide).
 export const ERR_RELAYED_LABEL = 'vs.err-relayed';
+// Explicit owner Stop marker on a lead: durable across retries and restarts, cleared only by explicit owner resume.
+export const OWNER_STOPPED_LABEL = 'vs.owner-stopped';
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
 // idea-4629: needs-you (and its reason/at/until + legacy siblings) is an owner/server-only Decide flag;
 // the owner UI (src/paseo.ts) writes as owner/admin, while agents are blocked from patching or spawn-stamping it.
-export const PROTECTED_LABEL_KEYS = [...MODE_KEYS, ...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'respawnOf', 'respawnedAs', 'vs.auto-archived', ERR_RELAYED_LABEL, RULES_HASH_LABEL, 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS, ...NEEDS_YOU_LABEL_KEYS];
+export const PROTECTED_LABEL_KEYS = [...MODE_KEYS, ...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'respawnOf', 'respawnedAs', 'vs.auto-archived', ERR_RELAYED_LABEL, OWNER_STOPPED_LABEL, RULES_HASH_LABEL, 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS, ...NEEDS_YOU_LABEL_KEYS];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -379,7 +381,7 @@ const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-
 const isRestartKey = (k) => /^(?:vs\.restarted-|vs\.restart-)/i.test(k);
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k) || isRestartKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
-const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'respawnOf', 'respawnedAs', 'vs.auto-archived', ERR_RELAYED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName', LEAD_MODEL_PICK_LABEL, ...NEEDS_YOU_LABEL_KEYS]);
+const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'respawnOf', 'respawnedAs', 'vs.auto-archived', ERR_RELAYED_LABEL, OWNER_STOPPED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName', LEAD_MODEL_PICK_LABEL, ...NEEDS_YOU_LABEL_KEYS]);
 
 export function secretEquals(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;

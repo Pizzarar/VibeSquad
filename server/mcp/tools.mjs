@@ -1246,7 +1246,9 @@ async function cancelTool(ctx, args = {}) {
     const r = await ctx.withBackend({ id }, (b) => b.stopBackground(id));
     return { id, stoppedBackground: r?.stopped ?? [], ...(r?.spared ? { spared: r.spared, held: r.held } : {}) };
   }
-  await ctx.withBackend({ id }, (b) => b.cancelAgent(id));
+  const sender = callerAgentId(ctx);
+  const cancelOpts = !sender && (await hasOwnerProof(ctx)) ? { owner: true } : undefined;
+  await ctx.withBackend({ id }, (b) => b.cancelAgent(id, cancelOpts));
   return { id, cancelled: true };
 }
 

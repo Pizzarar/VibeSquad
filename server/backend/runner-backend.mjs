@@ -14,7 +14,7 @@ import { getProfilesPath, loadProfiles, profileMcpExtras } from "../profiles.mjs
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { lookupRole } from "../role-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
-import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn, validateCompactGuard } from "../../runner/runner.mjs";
+import { ERR_RELAYED_LABEL, HOOK_ONLY_SPAWN_LABELS, OWNER_STOPPED_LABEL, REVIEW_STAMPS, agentMay, isClientMsgId, protectedMetaIn, validateCompactGuard } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { inputSender } from "../input-provenance.mjs";
@@ -2664,10 +2664,33 @@ export class RunnerBackend {
       }
       return result;
     };
-    if (opts.steerOnly || opts.resendOwnerInput || !shouldRefreshRules({ labels: { role: "lead" } }, text, opts)) {
-      return await postOrRevive(post);
+    let prevOwnerStopped = "";
+    if (opts.owner === true && !opts.steerOnly) {
+      const cached = this.live?.known?.get?.(id);
+      prevOwnerStopped = String(cached?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+      if (!prevOwnerStopped && (!cached || this._ownerStoppedIds?.has(id))) {
+        const fetched = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
+        prevOwnerStopped = String(fetched?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+      }
     }
-    return await this._withRulesRefreshLock(id, sendWithRulesRefresh);
+    const clearOwnerStoppedIfDelivered = async (result) => {
+      if (!prevOwnerStopped) return result;
+      const delivered = result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && !result?.redirectedTo;
+      if (!delivered) return result;
+      const cleared = await this.updateLabelsIf(id, {
+        labels: { [OWNER_STOPPED_LABEL]: "" },
+        ifLabels: { [OWNER_STOPPED_LABEL]: [prevOwnerStopped] },
+      }).catch((e) => {
+        console.warn(`[vibesquad] clear owner-stopped ${id}: ${e?.message ?? e}`);
+        return null;
+      });
+      if (cleared?.applied) this._ownerStoppedIds?.delete(id);
+      return result;
+    };
+    if (opts.steerOnly || opts.resendOwnerInput || !shouldRefreshRules({ labels: { role: "lead" } }, text, opts)) {
+      return await clearOwnerStoppedIfDelivered(await postOrRevive(post));
+    }
+    return await clearOwnerStoppedIfDelivered(await this._withRulesRefreshLock(id, sendWithRulesRefresh));
   }
 
   _rulesRefreshEnabled() {
@@ -2905,18 +2928,59 @@ export class RunnerBackend {
     if (!caller) requireWake(opts);
     const agent = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
     const retryAt = String(agent?.labels?.["handoff-capped-retry-at"] ?? "").trim();
+    const isOwnerStop = opts.owner === true || caller?.kind === "owner";
+    const ownerOrAdmin = !caller || caller.kind === "owner" || caller.kind === "admin";
+    const isLead = Boolean(agent && !agent.archivedAt && effectiveAgentRole({ labels: agent.labels ?? {} }) === "lead");
+    let ownerStopRecorded = false;
+    // M1 / L1 / L3: for an explicit owner Stop on a non-archived lead, durably record vs.owner-stopped
+    // (and atomically clear any pending capped-retry intent) BEFORE cancelling the turn so there is no
+    // race window where the lead goes idle or mid-spawn automation proceeds before the stop marker lands.
+    // Agent callers never enter this branch and always hit the runner's scoped cancel check first.
+    if (isOwnerStop && isLead) {
+      const prevStopped = String(agent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+      const patch = {
+        [OWNER_STOPPED_LABEL]: new Date().toISOString(),
+        ...(retryAt ? {
+          "handoff-capped-retry-at": "",
+          "handoff-capped-retry-count": "",
+          "handoff-capped-retry-next": "",
+        } : {}),
+      };
+      const ifLabels = {
+        [OWNER_STOPPED_LABEL]: [prevStopped],
+        ...(retryAt ? {
+          "handoff-capped-retry-at": [retryAt],
+          "handoff-capped-retry-count": [String(agent?.labels?.["handoff-capped-retry-count"] ?? "").trim()],
+          "handoff-capped-retry-next": [String(agent?.labels?.["handoff-capped-retry-next"] ?? "").trim()],
+        } : {}),
+      };
+      const applied = await this.updateLabelsIf(id, { labels: patch, ifLabels }).catch((e) => {
+        console.warn(`[vibesquad] cancel lead stop/retry update ${id}: ${e?.message ?? e}`);
+        return null;
+      });
+      if (applied?.applied) {
+        (this._ownerStoppedIds ??= new Set()).add(id);
+        ownerStopRecorded = true;
+      } else {
+        const latest = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
+        if (String(latest?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) {
+          (this._ownerStoppedIds ??= new Set()).add(id);
+          ownerStopRecorded = true;
+        }
+      }
+    }
     let cancelErr = null;
     try {
       await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, { ...mergeWakeFields(opts), caller });
     } catch (err) {
       cancelErr = err;
     }
-    if (retryAt) {
-      // L1: explicit stop of a lead with pending durable capped-retry intent cancels the intent across restarts.
+    const notRunning = Boolean(cancelErr && /is not running/i.test(String(cancelErr.message ?? "")));
+    if (notRunning && ownerStopRecorded) return;
+    if (!ownerStopRecorded && retryAt) {
+      // L1: explicit stop of an agent with pending durable capped-retry intent cancels the intent across restarts.
       // Only clear when the runner accepted the cancel, OR when the lead simply wasn't running (closed/error
       // waiting on retry) and an owner/admin initiated the stop (never bypass runner-side agent scope checks).
-      const notRunning = Boolean(cancelErr && /is not running/i.test(String(cancelErr.message ?? "")));
-      const ownerOrAdmin = !caller || caller.kind === "owner" || caller.kind === "admin";
       if (!cancelErr || (notRunning && ownerOrAdmin)) {
         const clearPatch = {
           "handoff-capped-retry-at": "",
@@ -3105,7 +3169,24 @@ export class RunnerBackend {
   async refreshAgent(id, opts = {}) {
     requireWake(opts);
     const agent = (await this.fetchAgent(id)).agent;
-    if (agent.status !== "closed" || agent.archivedAt) return agent;
+    const isOwnerResume = opts.owner === true || opts.caller?.kind === "owner";
+    const prevStopped = String(agent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+    if (agent.status !== "closed" || agent.archivedAt) {
+      if (isOwnerResume && prevStopped && !agent.archivedAt) {
+        const cleared = await this.updateLabelsIf(id, {
+          labels: { [OWNER_STOPPED_LABEL]: "" },
+          ifLabels: { [OWNER_STOPPED_LABEL]: [prevStopped] },
+        }).catch((e) => {
+          console.warn(`[vibesquad] resume clear owner-stopped ${id}: ${e?.message ?? e}`);
+          return null;
+        });
+        if (cleared?.applied) {
+          this._ownerStoppedIds?.delete(id);
+          return (await this.fetchAgent(id)).agent;
+        }
+      }
+      return agent;
+    }
     try {
       await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, {}, asCaller(opts)), this.busyRetryMs); // idea-3484b
     } catch (err) {
@@ -3114,6 +3195,16 @@ export class RunnerBackend {
       if (isWorktreeCleanupBusy(err)) throw Object.assign(new RunnerHttpError(503, WORKTREE_CLEANUP_BUSY), { code: "WORKTREE_CLEANUP_BUSY" });
       if (err?.status === 409) return agent; // not resumable (exited, no session): the caller replaces it
       throw err; // runner down / agent cap / IPC failure: surface it, don't replace a resumable Buddy
+    }
+    if (isOwnerResume && prevStopped) {
+      const cleared = await this.updateLabelsIf(id, {
+        labels: { [OWNER_STOPPED_LABEL]: "" },
+        ifLabels: { [OWNER_STOPPED_LABEL]: [prevStopped] },
+      }).catch((e) => {
+        console.warn(`[vibesquad] resume clear owner-stopped ${id}: ${e?.message ?? e}`);
+        return null;
+      });
+      if (cleared?.applied) this._ownerStoppedIds?.delete(id);
     }
     return (await this.fetchAgent(id)).agent;
   }

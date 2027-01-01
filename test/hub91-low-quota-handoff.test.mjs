@@ -28,6 +28,7 @@ import {
   isRunnerTransportError,
   resetLeadHandoffState,
 } from "../server/lead-handoff.mjs";
+import { OWNER_STOPPED_LABEL } from "../runner/runner.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { startTokenWatcher } from "../server/token-watch.mjs";
@@ -1377,4 +1378,146 @@ test("idea-4692 L4: resumed lead clears stale retry intent promptly during coold
   runner.emit({ kind: "turn_ended", agentId: leadDone.id, agent: leadDone, outcome: { kind: "completed" } });
   await waitUntil(() => h.agents.get(leadDone.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
   assert.equal(h.agents.get(leadDone.id).labels[CAPPED_RETRY_AT_LABEL], "", "turn completed cleared durable retry intent");
+});
+
+test("rn-610e29c3485f L1 + L3: owner Stop cancels in-memory transportRetryLeads on closed lead and aborts mid-spawn quota-exit handoff, preserving normal quota fallback after resume", async (t) => {
+  // Part A (L1): retry state lives ONLY in memory (transport error before retry labels were written).
+  await t.test("L1: owner Stop on closed lead with in-memory transportRetryLeads stamps vs.owner-stopped and prevents revival", async (st) => {
+    st.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2027-01-01T23:00:00.000Z") });
+    const h = makeHarness(st, { oneChat: true });
+    writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED, Date.now()), "utf8");
+    const lead = h.addLead("rn-lead-l1-mem-only", { status: "closed" });
+
+    let failTransport = true;
+    const runner = makeMockRunner(h);
+    const origUpdateAgent = runner.updateAgent.bind(runner);
+    const origUpdateLabelsIf = runner.updateLabelsIf.bind(runner);
+    runner.updateAgent = async (id, patch) => {
+      if (failTransport) throw Object.assign(new Error("runner ECONNRESET"), { code: "ECONNRESET" });
+      return origUpdateAgent(id, patch);
+    };
+    runner.updateLabelsIf = async (id, op) => {
+      if (failTransport) throw Object.assign(new Error("runner ECONNRESET"), { code: "ECONNRESET" });
+      return origUpdateLabelsIf(id, op);
+    };
+
+    const w = startTokenWatcher({
+      runner,
+      rootDir: h.dir,
+      baseHome: h.vsHome,
+      profilesPath: h.profilesPath,
+      readEvents: () => [],
+      watchCapSignals: false,
+    });
+    st.after(() => w.stop());
+
+    // Quota exit hits transport error before retry labels can be written -> state is ONLY in memory (transportRetryLeads).
+    const qe = quotaBoundaryState(lead);
+    runner.emit({
+      kind: "turn_ended",
+      agentId: lead.id,
+      agent: lead,
+      outcome: { kind: "failed", error: { message: "limit hit", quota: true, quotaExhausted: qe } },
+    });
+    await flush();
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], undefined, "no retry label written due to transport error");
+    assert.equal(h.created.length, 0);
+
+    // Runner recovers; owner clicks Stop on the closed lead via RunnerBackend.cancelAgent.
+    failTransport = false;
+    const backend = Object.create(RunnerBackend.prototype);
+    backend.fetchAgent = (id) => runner.fetchAgent(id);
+    backend.updateLabelsIf = async (id, op) => {
+      const res = await runner.updateLabelsIf(id, op);
+      if (res?.applied) runner.emit({ kind: "agent", agent: h.agents.get(id) });
+      return res;
+    };
+    backend.rc = {
+      async request(_method, _path, _body, headers) {
+        if (headers?.caller?.kind === "agent") throw Object.assign(new Error("forbidden"), { status: 403 });
+        throw new Error(`agent ${lead.id} is not running`);
+      },
+    };
+
+    // Unauthorized agent still gets 403 and cannot stamp vs.owner-stopped.
+    await assert.rejects(() => backend.cancelAgent(lead.id, { caller: { kind: "agent", id: "rn-worker" } }), /forbidden/);
+    assert.equal(h.agents.get(lead.id).labels[OWNER_STOPPED_LABEL], undefined);
+
+    // Owner Stop succeeds cleanly without throwing 'is not running' and stamps vs.owner-stopped.
+    await backend.cancelAgent(lead.id, { caller: { kind: "owner" } });
+    assert.ok(h.agents.get(lead.id).labels[OWNER_STOPPED_LABEL], "vs.owner-stopped stamped durably");
+    await flush();
+
+    // Clear provider caps and advance clock past retry window -> in-memory retry was cleared, 0 successors spawned!
+    writeFileSync(h.capsPath, makeCapsFile([], Date.now()), "utf8");
+    st.mock.timers.tick(CAPPED_RETRY_MS + 5_000);
+    await flush();
+    assert.equal(h.created.length, 0, "owner-stopped lead with in-memory retry must never revive");
+  });
+
+  // Part B (L3): owner Stop lands mid-spawn while quota-exit evaluation is already in-flight.
+  await t.test("L3: owner Stop landing mid-spawn aborts in-flight quota-exit handoff in leadAction; quota fallback still works after explicit resume", async (st) => {
+    const h = makeHarness(st, { oneChat: true });
+    writeFileSync(h.capsPath, makeCapsFile(["claude"], Date.now()), "utf8");
+    const lead = h.addLead("rn-lead-l3-mid-spawn", { status: "closed" });
+
+    let releaseStamp;
+    const stampGate = new Promise((r) => { releaseStamp = r; });
+    let stampReached;
+    const stampReachedP = new Promise((r) => { stampReached = r; });
+    let gateArmed = true;
+
+    const runner = makeMockRunner(h);
+    const origUpdateLabelsIf = runner.updateLabelsIf.bind(runner);
+    runner.updateLabelsIf = async (id, op) => {
+      const res = await origUpdateLabelsIf(id, op);
+      if (gateArmed && op?.labels?.[CAPPED_HANDOFF_LABEL] === "1") {
+        gateArmed = false;
+        stampReached();
+        await stampGate;
+      }
+      return res;
+    };
+
+    const w = startTokenWatcher({
+      runner,
+      rootDir: h.dir,
+      baseHome: h.vsHome,
+      profilesPath: h.profilesPath,
+      readEvents: () => [],
+      watchCapSignals: false,
+    });
+    st.after(() => w.stop());
+
+    // Start quota-exit evaluation (quotaExit: true is now in-flight in leadSource).
+    const qe = quotaBoundaryState(lead);
+    runner.emit({
+      kind: "turn_ended",
+      agentId: lead.id,
+      agent: lead,
+      outcome: { kind: "failed", error: { message: "limit hit", quota: true, quotaExhausted: qe } },
+    });
+    await stampReachedP;
+
+    // Owner clicks Stop mid-spawn (before createAgent runs) -> stamps vs.owner-stopped on the runner record.
+    h.agents.get(lead.id).labels[OWNER_STOPPED_LABEL] = new Date().toISOString();
+    releaseStamp();
+    await flush();
+
+    assert.equal(h.created.length, 0, "mid-spawn owner Stop aborts successor creation in leadAction");
+
+    // Explicit owner resume clears vs.owner-stopped -> subsequent quota exit hands off normally!
+    h.agents.get(lead.id).labels[OWNER_STOPPED_LABEL] = "";
+    h.agents.get(lead.id).labels[CAPPED_HANDOFF_LABEL] = "";
+    h.agents.get(lead.id).labels[CAPPED_HANDOFF_AT_LABEL] = "";
+    runner.emit({ kind: "agent", agent: h.agents.get(lead.id) });
+    runner.emit({
+      kind: "turn_ended",
+      agentId: lead.id,
+      agent: h.agents.get(lead.id),
+      outcome: { kind: "failed", error: { message: "limit hit", quota: true, quotaExhausted: qe } },
+    });
+    await waitUntil(() => h.created.length >= 1);
+    assert.equal(h.created.length, 1, "quota fallback works normally after explicit owner resume");
+  });
 });
