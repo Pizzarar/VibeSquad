@@ -26,9 +26,10 @@ import {
   recordSpecialistMemberOutcome,
   recordSpecialistSyncFailure,
   SPECIALIST_TEAM_ERROR_CODES,
+  specialistTeamsRecoveryPath,
   specialistTeamsStorePath,
 } from "../server/specialist-teams.mjs";
-import { createWork, dispatchUnit, resetDispatch } from "../server/studio-scheduler.mjs";
+import { closeWork, createWork, dispatchUnit, resetDispatch, retireWork } from "../server/studio-scheduler.mjs";
 
 const PROJECT = "sched-m34-history";
 const OWNER = { kind: "owner", id: "owner" };
@@ -1071,12 +1072,14 @@ test("rn-3264ca14e9ed M3: resetDispatch preserves verified legacy attempt identi
   );
 
   const rec = await reconcileSpecialistTeams(scope, { homeDir, now: () => Date.parse("2027-01-01T11:10:00.000Z") });
-  assert.equal(rec.recovered.length, 3);
+  assert.equal(rec.recovered.length, 4, "3 legacy entries + persisted reset close recovered");
   assert.equal(rec.stillPending.length, 0);
 
   const teams = listSpecialistTeams(scope, {}, { homeDir });
   assert.equal(teams.length, 1);
   assert.equal(teams[0].dispatchKey, `work:${workId}:r1`);
+  assert.equal(teams[0].state, "closed", "reset dispatch team must not remain open as an orphan");
+  assert.equal(teams[0].outcome, "cancelled");
   assert.equal(teams[0].members.find((m) => m.memberId === "r1")?.profile, "Implement");
   assert.equal(teams[0].members.find((m) => m.memberId === "r2")?.status, "failed");
   assert.equal(teams[0].members.find((m) => m.memberId === "r2")?.verdict, "FAIL 1/0/0");
@@ -1767,4 +1770,662 @@ test("rn-04785d96ee6a M4: unreadable scheduler intent state (parse error, EISDIR
   );
   assert.equal(closed.team.state, "closed");
   assert.equal(closed.team.outcome, "completed");
+});
+
+test("rn-e82ee6c60028 M1: syncSchedulerSpawn adds missing member when dispatchSpecialistTeam returns created:false and never marks synced on add failure", async (t) => {
+  const { homeDir, scope, repoDir, wtDir, baseSha, proposalId, branch } = setupSchedulerRepo(t, {
+    proposalId: "unit-m1-race",
+    branch: "unit-m1-race",
+  });
+  let clockMs = Date.parse("2027-01-01T17:00:00.000Z");
+  const now = () => {
+    clockMs += 1000;
+    return clockMs;
+  };
+  const opts = { homeDir, rootDir: repoDir, now };
+  const work = await createWork(
+    {
+      project: PROJECT,
+      lane: PROJECT,
+      kind: "deliver",
+      state: "active",
+      title: "M1 created:false race",
+      promiseRef: `proposal:${proposalId}`,
+      nextAction: "M1 created:false race",
+    },
+    opts,
+  );
+
+  writeFileSync(join(wtDir, "m1.txt"), "m1\n", "utf8");
+  runGit(wtDir, "add", "m1.txt");
+  runGit(wtDir, "commit", "-qm", "m1 impl");
+  const featureTip = runGit(wtDir, "rev-parse", "HEAD");
+  const dispatchKey = `work:${work.workId}:s1`;
+
+  // Pre-populate state.json: s1 is done (no team in specialist-teams store yet, specialistTeamId=null),
+  // s2 is a resumed Review attempt with specialistSpawnSync pending.
+  const statePath = join(homeDir, "studio-scheduler", "state.json");
+  const st = JSON.parse(readFileSync(statePath, "utf8"));
+  st.work[work.workId].writerProvenance = [
+    { agentId: "rn-m1-impl", model: "claude-sonnet-4-6", family: "anthropic", branch, sha: featureTip },
+  ];
+  st.work[work.workId].dispatch = {
+    cwd: wtDir,
+    targetBranch: "feature",
+    revision: 1,
+    targetSha: baseSha,
+    retryCap: 1,
+    stakes: "normal",
+    nextAction: "M1 created:false race",
+    branch,
+    base: baseSha,
+    priorRetries: 0,
+    attempts: [
+      {
+        id: "s1",
+        profile: "Implement",
+        tip: featureTip,
+        ts: new Date(now()).toISOString(),
+        runId: null,
+        agentId: "rn-m1-impl",
+        outcome: "written",
+        family: "anthropic",
+        model: "claude-sonnet-4-6",
+      },
+      {
+        id: "s2",
+        profile: "Review",
+        tip: featureTip,
+        ts: new Date(now()).toISOString(),
+        runId: null,
+        agentId: "rn-m1-rev",
+        reviewBase: baseSha,
+        specialistSpawnSync: {
+          status: "pending",
+          dedupeKey: `scheduler-spawn:${dispatchKey}:s2`,
+          workId: work.workId,
+          stepId: "s2",
+          agentId: "rn-m1-rev",
+          specialistTeamId: null,
+          dispatchKey,
+          name: `${PROJECT}/${branch}`,
+          goal: "M1 created:false race",
+          commitmentIds: [`proposal:${proposalId}`],
+          member: { memberId: "s2", role: "review", profile: "Review", title: `Review · ${branch}`, agentId: "rn-m1-rev" },
+          ts: new Date(now()).toISOString(),
+        },
+      },
+    ],
+  };
+  writeFileSync(statePath, JSON.stringify(st, null, 2) + "\n", "utf8");
+
+  // Hold the specialist-teams store lock briefly so resolveSpecialistTeamId sees no team (returns null),
+  // then dispatchSpecialistTeam waits on the lock while a concurrent writer creates the team with ONLY s1.
+  // When the lock releases, dispatchSpecialistTeam returns { team, created: false } without s2!
+  const storePath = specialistTeamsStorePath(scope, { homeDir });
+  const lockPath = `${storePath}.lock`;
+  mkdirSync(join(storePath, ".."), { recursive: true });
+  writeFileSync(lockPath, "race-holder", { flag: "wx" });
+  const releaseTimer = setTimeout(() => {
+    const teamRecord = {
+      id: "spt_race_s1",
+      teamId: PROJECT,
+      laneId: PROJECT,
+      name: `${PROJECT}/${branch}`,
+      goal: "M1 created:false race",
+      dispatchKey,
+      commitmentIds: [`proposal:${proposalId}`],
+      state: "open",
+      outcome: null,
+      closeReason: null,
+      summary: "",
+      members: [
+        {
+          memberId: "s1",
+          role: "implement",
+          profile: "Implement",
+          title: `Implement · ${branch}`,
+          agentId: "rn-m1-impl",
+          priorFailedMemberIds: [],
+          status: "done",
+          summary: "",
+          sha: featureTip,
+          refs: [],
+          verdict: null,
+          startedAt: new Date(clockMs).toISOString(),
+          completedAt: new Date(clockMs).toISOString(),
+          archivedAt: null,
+        },
+      ],
+      createdAt: new Date(clockMs).toISOString(),
+      updatedAt: new Date(clockMs).toISOString(),
+      closedAt: null,
+    };
+    writeFileSync(
+      storePath,
+      JSON.stringify({ schemaVersion: 1, teamId: PROJECT, laneId: PROJECT, teams: [teamRecord] }, null, 2) + "\n",
+      "utf8",
+    );
+    rmSync(lockPath, { force: true });
+  }, 60);
+  t.after(() => {
+    clearTimeout(releaseTimer);
+    rmSync(lockPath, { force: true });
+  });
+
+  let memberPresentDuringWait = false;
+  let spawnSyncStatusDuringWait = null;
+  const receipt = await dispatchUnit(
+    work.workId,
+    { cwd: wtDir, targetBranch: "feature", retryCap: 1, stakes: "normal" },
+    {
+      ...opts,
+      spawnWorker: async () => {
+        throw new Error("should not spawn new worker");
+      },
+      backend: {
+        waitForFinish: async (agentId) => {
+          assert.equal(agentId, "rn-m1-rev");
+          const teamNow = getSpecialistTeam(scope, "spt_race_s1", { homeDir });
+          memberPresentDuringWait = Boolean(teamNow?.members.some((m) => m.memberId === "s2" && m.agentId === "rn-m1-rev"));
+          const stNow = JSON.parse(readFileSync(statePath, "utf8"));
+          spawnSyncStatusDuringWait = stNow.work[work.workId].dispatch.attempts[1].specialistSpawnSync?.status ?? null;
+          return {
+            status: "idle",
+            agent: {
+              id: "rn-m1-rev",
+              provider: "openai",
+              model: "gpt-5.4",
+              labels: {
+                "vs.scheduler-attempt": "s2",
+                "vs.work-id": work.workId,
+                profile: "Review",
+                branch,
+                "vs.review-base": baseSha,
+                "vs.review-tip": featureTip,
+              },
+            },
+          };
+        },
+        fetchAgentTimeline: async () => ({
+          entries: [{ item: { type: "assistant_message", text: `PASS 0/0/0 ${baseSha}..${featureTip}\nVerified.` } }],
+        }),
+      },
+    },
+  );
+
+  assert.equal(receipt.ok, true);
+  assert.equal(memberPresentDuringWait, true, "s2 must be added via addSpecialistMember when dispatchSpecialistTeam returns created:false");
+  assert.equal(spawnSyncStatusDuringWait, "synced");
+
+  const finalTeam = getSpecialistTeam(scope, "spt_race_s1", { homeDir });
+  assert.equal(finalTeam?.state, "closed");
+  assert.equal(finalTeam?.outcome, "completed");
+  assert.equal(finalTeam?.members.find((m) => m.memberId === "s2")?.status, "done");
+  assert.equal(listSpecialistSyncFailures(scope, { pending: true }, { homeDir }).length, 0);
+});
+
+test("rn-e82ee6c60028 M1: replaySchedulerSpawn adds missing member when concurrent writer creates team before dispatchSpecialistTeam", async (t) => {
+  const { homeDir, scope } = makeSandbox(t, "vs-sched-m1-replay-race-");
+  const T1 = "2027-01-01T17:10:00.000Z";
+  const T2 = "2027-01-01T17:11:00.000Z";
+  const workId = "wk-m1-replay-race";
+  const dispatchKey = `work:${workId}:s1`;
+
+  await recordSpecialistSyncFailure(
+    scope,
+    {
+      op: "scheduler-spawn",
+      dedupeKey: `scheduler-spawn:${dispatchKey}:s2`,
+      agentId: "rn-m1-rep-2",
+      error: "initial spawn failed",
+      payload: {
+        workId,
+        stepId: "s2",
+        agentId: "rn-m1-rep-2",
+        dispatchKey,
+        name: `${PROJECT}/m1-rep`,
+        goal: "Replay race",
+        commitmentIds: [],
+        member: { memberId: "s2", role: "review", profile: "Review", title: "Rev 2", agentId: "rn-m1-rep-2" },
+        ts: T2,
+      },
+    },
+    { homeDir, now: () => Date.parse(T2) },
+  );
+
+  // Hold lock so resolveSchedulerReplayTeam sees not-found, then concurrent writer creates team with s1 only.
+  const storePath = specialistTeamsStorePath(scope, { homeDir });
+  const lockPath = `${storePath}.lock`;
+  mkdirSync(join(storePath, ".."), { recursive: true });
+  writeFileSync(lockPath, "race-holder", { flag: "wx" });
+  const releaseTimer = setTimeout(() => {
+    const teamRecord = {
+      id: "spt_rep_race_s1",
+      teamId: PROJECT,
+      laneId: PROJECT,
+      name: `${PROJECT}/m1-rep`,
+      goal: "Replay race",
+      dispatchKey,
+      commitmentIds: [],
+      state: "open",
+      outcome: null,
+      closeReason: null,
+      summary: "",
+      members: [
+        {
+          memberId: "s1",
+          role: "implement",
+          profile: "Implement",
+          title: "Impl 1",
+          agentId: "rn-m1-rep-1",
+          priorFailedMemberIds: [],
+          status: "done",
+          summary: "",
+          sha: null,
+          refs: [],
+          verdict: null,
+          startedAt: T1,
+          completedAt: T1,
+          archivedAt: null,
+        },
+      ],
+      createdAt: T1,
+      updatedAt: T1,
+      closedAt: null,
+    };
+    writeFileSync(
+      storePath,
+      JSON.stringify({ schemaVersion: 1, teamId: PROJECT, laneId: PROJECT, teams: [teamRecord] }, null, 2) + "\n",
+      "utf8",
+    );
+    rmSync(lockPath, { force: true });
+  }, 60);
+  t.after(() => {
+    clearTimeout(releaseTimer);
+    rmSync(lockPath, { force: true });
+  });
+
+  const rec = await reconcileSpecialistTeams(scope, { homeDir, now: () => Date.parse("2027-01-01T17:12:00.000Z") });
+  assert.equal(rec.recovered.length, 1);
+  assert.equal(rec.stillPending.length, 0);
+
+  const team = getSpecialistTeam(scope, "spt_rep_race_s1", { homeDir });
+  assert.equal(team?.members.length, 2);
+  assert.ok(team?.members.some((m) => m.memberId === "s2" && m.agentId === "rn-m1-rep-2"), "s2 must be added on created:false replay");
+});
+
+test("rn-e82ee6c60028 M2: resetDispatch, retireWork, and closeWork during unresolved spawn-sync never drop close or leave orphan open teams", async (t) => {
+  const { homeDir, scope, root } = makeSandbox(t, "vs-sched-m2-close-orphan-");
+  const T1 = "2027-01-01T18:00:00.000Z";
+  const T2 = "2027-01-01T18:01:00.000Z";
+  const T3 = "2027-01-01T18:02:00.000Z";
+  const T4 = "2027-01-01T18:05:00.000Z";
+  const tipSha = "dddddddddddddddddddddddddddddddddddddddd";
+
+  const wkReset = "wk-m2-reset";
+  const keyReset = `work:${wkReset}:r1`;
+  const wkRetire = "wk-m2-retire";
+  const keyRetire = `work:${wkRetire}:t1`;
+  const wkClose = "wk-m2-close";
+  const keyClose = `work:${wkClose}:c1`;
+
+  writeSchedulerState(homeDir, {
+    version: 1,
+    events: [],
+    pending: {},
+    ops: {},
+    work: {
+      [wkReset]: {
+        workId: wkReset,
+        project: PROJECT,
+        lane: PROJECT,
+        kind: "deliver",
+        state: "active",
+        nextAction: "Reset with unresolved spawn and earlier FAIL",
+        checkpoints: [],
+        writerProvenance: [],
+        dispatch: {
+          branch: "m2-reset",
+          revision: 1,
+          targetSha: tipSha,
+          retryCap: 2,
+          stakes: "normal",
+          nextAction: "Reset with unresolved spawn and earlier FAIL",
+          attempts: [
+            {
+              id: "r1",
+              profile: "Implement",
+              agentId: "rn-r1",
+              outcome: "written",
+              tip: tipSha,
+              ts: T1,
+              specialistSpawnSync: {
+                status: "pending",
+                dedupeKey: `scheduler-spawn:${keyReset}:r1`,
+                workId: wkReset,
+                stepId: "r1",
+                agentId: "rn-r1",
+                specialistTeamId: null,
+                dispatchKey: keyReset,
+                name: `${PROJECT}/m2-reset`,
+                goal: "Reset with unresolved spawn and earlier FAIL",
+                commitmentIds: [],
+                member: { memberId: "r1", role: "implement", profile: "Implement", title: "Impl R1", agentId: "rn-r1" },
+                ts: T1,
+              },
+            },
+            {
+              id: "r2",
+              profile: "Review",
+              agentId: "rn-r2",
+              outcome: "failed",
+              tip: tipSha,
+              ts: T2,
+              review: { line: "FAIL 1/0/0" },
+              specialistSpawnSync: {
+                status: "pending",
+                dedupeKey: `scheduler-spawn:${keyReset}:r2`,
+                workId: wkReset,
+                stepId: "r2",
+                agentId: "rn-r2",
+                specialistTeamId: null,
+                dispatchKey: keyReset,
+                name: `${PROJECT}/m2-reset`,
+                goal: "Reset with unresolved spawn and earlier FAIL",
+                commitmentIds: [],
+                member: { memberId: "r2", role: "review", profile: "Review", title: "Rev R2", agentId: "rn-r2" },
+                ts: T2,
+              },
+              specialistSync: {
+                status: "pending",
+                dedupeKey: `scheduler-outcome:${keyReset}:r2`,
+                workId: wkReset,
+                stepId: "r2",
+                agentId: "rn-r2",
+                specialistTeamId: null,
+                dispatchKey: keyReset,
+                outcome: "failed",
+                outcomeInput: { status: "failed", sha: tipSha, verdict: "FAIL 1/0/0", summary: "Rev R2 failed", ts: T2 },
+                autoClose: false,
+                closeInput: null,
+                ts: T2,
+              },
+            },
+          ],
+        },
+      },
+      [wkRetire]: {
+        workId: wkRetire,
+        project: PROJECT,
+        lane: PROJECT,
+        kind: "deliver",
+        state: "active",
+        nextAction: "Retire with unresolved spawn",
+        checkpoints: [],
+        writerProvenance: [],
+        dispatch: {
+          branch: "m2-retire",
+          revision: 1,
+          targetSha: tipSha,
+          retryCap: 1,
+          stakes: "normal",
+          nextAction: "Retire with unresolved spawn",
+          attempts: [
+            {
+              id: "t1",
+              profile: "Implement",
+              agentId: "rn-t1",
+              outcome: "written",
+              tip: tipSha,
+              ts: T1,
+              specialistSpawnSync: {
+                status: "pending",
+                dedupeKey: `scheduler-spawn:${keyRetire}:t1`,
+                workId: wkRetire,
+                stepId: "t1",
+                agentId: "rn-t1",
+                specialistTeamId: null,
+                dispatchKey: keyRetire,
+                name: `${PROJECT}/m2-retire`,
+                goal: "Retire with unresolved spawn",
+                commitmentIds: [],
+                member: { memberId: "t1", role: "implement", profile: "Implement", title: "Impl T1", agentId: "rn-t1" },
+                ts: T1,
+              },
+            },
+          ],
+        },
+      },
+      [wkClose]: {
+        workId: wkClose,
+        project: PROJECT,
+        lane: PROJECT,
+        kind: "deliver",
+        state: "active",
+        nextAction: "CloseWork with unresolved spawn",
+        checkpoints: [],
+        writerProvenance: [],
+        dispatch: {
+          branch: "m2-close",
+          revision: 1,
+          targetSha: tipSha,
+          retryCap: 1,
+          stakes: "normal",
+          nextAction: "CloseWork with unresolved spawn",
+          attempts: [
+            {
+              id: "c1",
+              profile: "Implement",
+              agentId: "rn-c1",
+              outcome: "written",
+              tip: tipSha,
+              ts: T1,
+              specialistSpawnSync: {
+                status: "pending",
+                dedupeKey: `scheduler-spawn:${keyClose}:c1`,
+                workId: wkClose,
+                stepId: "c1",
+                agentId: "rn-c1",
+                specialistTeamId: null,
+                dispatchKey: keyClose,
+                name: `${PROJECT}/m2-close`,
+                goal: "CloseWork with unresolved spawn",
+                commitmentIds: [],
+                member: { memberId: "c1", role: "implement", profile: "Implement", title: "Impl C1", agentId: "rn-c1" },
+                ts: T1,
+              },
+            },
+          ],
+        },
+      },
+    },
+  });
+
+  // Corrupt the specialist-teams store so flush & list fail during resetDispatch, retireWork, and closeWork.
+  const storePath = specialistTeamsStorePath(scope, { homeDir });
+  mkdirSync(join(storePath, ".."), { recursive: true });
+  writeFileSync(storePath, "{corrupt-store-during-close", "utf8");
+
+  const schedOpts = {
+    homeDir,
+    rootDir: root,
+    now: () => Date.parse(T3),
+    backend: { listAgents: async () => [] },
+  };
+  await resetDispatch(wkReset, "r2", schedOpts);
+  await retireWork(wkRetire, { outcome: "needs-owner", reason: "DIRTY_CHECKOUT" }, schedOpts);
+  await closeWork(wkClose, { reason: "superseded" }, schedOpts);
+
+  // Pending close rows keyed by dispatchKey must be recorded in recovery journal (no silent drop).
+  const pendingBeforeHeal = listSpecialistSyncFailures(scope, { pending: true }, { homeDir });
+  for (const key of [keyReset, keyRetire, keyClose]) {
+    assert.ok(
+      pendingBeforeHeal.some((f) => f.op === "close" && f.payload?.dispatchKey === key),
+      `expected pending close keyed by dispatchKey ${key}`,
+    );
+  }
+
+  // Heal the store and run reconcileSpecialistTeams.
+  rmSync(storePath, { force: true });
+  const archived = [];
+  const rec1 = await reconcileSpecialistTeams(scope, {
+    homeDir,
+    now: () => Date.parse(T4),
+    archiveAgent: async (id) => {
+      archived.push(id);
+      return { archived: true };
+    },
+  });
+  assert.equal(rec1.schedulerIntentError, null);
+  assert.equal(rec1.stillPending.length, 0);
+  assert.equal(listSpecialistSyncFailures(scope, { pending: true }, { homeDir }).length, 0);
+
+  const teams = listSpecialistTeams(scope, {}, { homeDir });
+  assert.equal(teams.length, 3);
+  assert.equal(teams.filter((tm) => tm.state === "open").length, 0, "no orphan open teams may remain");
+
+  const tmReset = teams.find((tm) => tm.dispatchKey === keyReset);
+  assert.equal(tmReset?.state, "closed");
+  assert.equal(tmReset?.outcome, "cancelled");
+  assert.equal(tmReset?.closeReason, "dispatch-reset");
+  assert.equal(tmReset?.members.find((m) => m.memberId === "r2")?.status, "failed", "earlier FAIL preserved across reset replay");
+  assert.equal(tmReset?.members.find((m) => m.memberId === "r2")?.verdict, "FAIL 1/0/0");
+
+  const tmRetire = teams.find((tm) => tm.dispatchKey === keyRetire);
+  assert.equal(tmRetire?.state, "closed");
+  assert.equal(tmRetire?.outcome, "failed");
+  assert.equal(tmRetire?.closeReason, "DIRTY_CHECKOUT");
+
+  const tmClose = teams.find((tm) => tm.dispatchKey === keyClose);
+  assert.equal(tmClose?.state, "closed");
+  assert.equal(tmClose?.outcome, "cancelled");
+  assert.equal(tmClose?.closeReason, "superseded");
+  assert.deepEqual(archived, [], "reset/needs-owner/closeWork must not archive workers");
+
+  // Repeat reconcile is idempotent.
+  const rec2 = await reconcileSpecialistTeams(scope, { homeDir, now: () => Date.parse("2027-01-01T18:06:00.000Z") });
+  assert.equal(rec2.recovered.length, 0);
+  assert.equal(rec2.stillPending.length, 0);
+  assert.deepEqual(listSpecialistTeams(scope, {}, { homeDir }), teams);
+});
+
+test("rn-e82ee6c60028 M2: crash after resetDispatch/closeWork before recovery journal write still closes replayed team via persisted specialistCloseSync", async (t) => {
+  const { homeDir, scope, root } = makeSandbox(t, "vs-sched-m2-close-crash-");
+  const T1 = "2027-01-01T18:20:00.000Z";
+  const T2 = "2027-01-01T18:21:00.000Z";
+  const T3 = "2027-01-01T18:25:00.000Z";
+  const tipSha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+  const wkCrash = "wk-m2-crash-close";
+  const keyCrash = `work:${wkCrash}:x1`;
+  const wkClean = "wk-m2-no-team";
+
+  writeSchedulerState(homeDir, {
+    version: 1,
+    events: [],
+    pending: {},
+    ops: {},
+    work: {
+      [wkCrash]: {
+        workId: wkCrash,
+        project: PROJECT,
+        lane: PROJECT,
+        kind: "deliver",
+        state: "active",
+        nextAction: "Crash before recovery write",
+        checkpoints: [],
+        writerProvenance: [],
+        dispatch: {
+          branch: "m2-crash",
+          revision: 1,
+          targetSha: tipSha,
+          retryCap: 1,
+          stakes: "normal",
+          nextAction: "Crash before recovery write",
+          attempts: [
+            {
+              id: "x1",
+              profile: "Implement",
+              agentId: "rn-x1",
+              outcome: "written",
+              tip: tipSha,
+              ts: T1,
+              specialistSpawnSync: {
+                status: "pending",
+                dedupeKey: `scheduler-spawn:${keyCrash}:x1`,
+                workId: wkCrash,
+                stepId: "x1",
+                agentId: "rn-x1",
+                specialistTeamId: null,
+                dispatchKey: keyCrash,
+                name: `${PROJECT}/m2-crash`,
+                goal: "Crash before recovery write",
+                commitmentIds: [],
+                member: { memberId: "x1", role: "implement", profile: "Implement", title: "Impl X1", agentId: "rn-x1" },
+                ts: T1,
+              },
+            },
+          ],
+        },
+      },
+      [wkClean]: {
+        workId: wkClean,
+        project: PROJECT,
+        lane: PROJECT,
+        kind: "deliver",
+        state: "active",
+        nextAction: "Work without any specialist team or pending spawn",
+        checkpoints: [],
+        writerProvenance: [],
+        dispatch: {
+          branch: "m2-clean",
+          revision: 1,
+          targetSha: tipSha,
+          retryCap: 1,
+          stakes: "normal",
+          nextAction: "Work without any specialist team or pending spawn",
+          attempts: [{ id: "n1", profile: "Implement", agentId: "rn-n1", outcome: "written", tip: tipSha, ts: T1 }],
+        },
+      },
+    },
+  });
+
+  const storePath = specialistTeamsStorePath(scope, { homeDir });
+  mkdirSync(join(storePath, ".."), { recursive: true });
+  writeFileSync(storePath, "{corrupt", "utf8");
+
+  const schedOpts = {
+    homeDir,
+    rootDir: root,
+    now: () => Date.parse(T2),
+    backend: { listAgents: async () => [] },
+  };
+  await resetDispatch(wkCrash, "x1", schedOpts);
+
+  // Wipe both the corrupt store AND the recovery journal to simulate a crash right after mutate()
+  // before closeSpecialistTeamSafe wrote a recovery row.
+  rmSync(storePath, { force: true });
+  rmSync(specialistTeamsRecoveryPath(scope, { homeDir }), { force: true });
+
+  // Also verify closing a work item with no team and no pending spawn leaves no spurious pending failure.
+  await closeWork(wkClean, { reason: "superseded" }, schedOpts);
+  assert.equal(listSpecialistSyncFailures(scope, { pending: true }, { homeDir }).length, 0);
+
+  const rec1 = await reconcileSpecialistTeams(scope, { homeDir, now: () => Date.parse(T3) });
+  assert.equal(rec1.schedulerIntentError, null);
+  assert.equal(rec1.stillPending.length, 0);
+  assert.equal(rec1.recovered.length, 2, "spawn intent + close intent both recovered from state.json");
+
+  const teams = listSpecialistTeams(scope, {}, { homeDir });
+  assert.equal(teams.length, 1);
+  assert.equal(teams[0].dispatchKey, keyCrash);
+  assert.equal(teams[0].state, "closed");
+  assert.equal(teams[0].outcome, "cancelled");
+  assert.equal(teams[0].closeReason, "dispatch-reset");
+
+  // Repeat reconcile is idempotent.
+  const rec2 = await reconcileSpecialistTeams(scope, { homeDir, now: () => Date.parse("2027-01-01T18:26:00.000Z") });
+  assert.equal(rec2.recovered.length, 0);
+  assert.equal(rec2.stillPending.length, 0);
 });

@@ -1759,9 +1759,27 @@ function isPendingSchedulerFailOutcome(item) {
   return rawOutcome === "failed" || rawOutcome === "unparseable";
 }
 
-function isSchedulerSyncIntentAlreadySettled(scope, item, opts) {
+function isSchedulerSyncIntentAlreadySettled(scope, item, opts, extra = {}) {
   const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
   const resolved = resolveSchedulerReplayTeam(scope, item.specialistTeamId, payload.dispatchKey, opts);
+  if (item.op === "close") {
+    if (resolved.status === "found") {
+      return resolved.team.state === "closed";
+    }
+    if (resolved.status === "not-found") {
+      if (extra.hasPendingDispatchIntents) return false;
+      const closeTarget = {
+        specialistTeamId: item.specialistTeamId,
+        dispatchKey: payload.dispatchKey,
+        workId: payload.workId || parseWorkIdFromDispatchKey(payload.dispatchKey),
+      };
+      const hasPendingRecovery = listSpecialistSyncFailures(scope, { pending: true }, opts).some(
+        (f) => (f.op === "scheduler-spawn" || f.op === "scheduler-outcome") && schedulerFailureMatchesTarget(f, closeTarget),
+      );
+      return !hasPendingRecovery;
+    }
+    return true;
+  }
   if (resolved.status !== "found") return false;
   const team = resolved.team;
   if (item.op === "scheduler-spawn") {
@@ -1782,6 +1800,7 @@ function isSchedulerSyncIntentAlreadySettled(scope, item, opts) {
 
 function listPersistedSchedulerSyncIntents(scope, target = null, opts = {}) {
   const { teamId, laneId, rootDir } = resolveScope(scope, opts);
+  const includeClose = opts.includeClose === true;
   const stateRes = readPersistedSchedulerState(rootDir);
   if (stateRes.status === "missing") {
     return { ok: true, items: [], status: "missing" };
@@ -1797,16 +1816,17 @@ function listPersistedSchedulerSyncIntents(scope, target = null, opts = {}) {
     const workLane = lower(work.lane) || workProject;
     if (!workProject || workProject !== teamId || workLane !== laneId) continue;
     const dispatches = [];
-    if (work.dispatch && typeof work.dispatch === "object") dispatches.push(work.dispatch);
+    if (work.dispatch && typeof work.dispatch === "object") dispatches.push({ d: work.dispatch, fromHistory: false });
     if (Array.isArray(work.dispatchHistory)) {
       for (const h of work.dispatchHistory) {
-        if (h && typeof h === "object") dispatches.push(h);
+        if (h && typeof h === "object") dispatches.push({ d: h, fromHistory: true });
       }
     }
-    for (const d of dispatches) {
+    for (const { d, fromHistory } of dispatches) {
       const attempts = Array.isArray(d.attempts) ? d.attempts : [];
       const firstAttemptId = clean(attempts[0]?.id);
       const fallbackKey = clean(d.dispatchKey) || (firstAttemptId ? `work:${workId}:${firstAttemptId}` : "");
+      let hasPendingDispatchIntents = false;
       for (const attempt of attempts) {
         const spawnIntent = attempt?.specialistSpawnSync;
         if (spawnIntent && typeof spawnIntent === "object" && spawnIntent.status === "pending") {
@@ -1852,6 +1872,7 @@ function listPersistedSchedulerSyncIntents(scope, target = null, opts = {}) {
             },
           };
           if ((!target || schedulerFailureMatchesTarget(spawnItem, target)) && !isSchedulerSyncIntentAlreadySettled(scope, spawnItem, opts)) {
+            hasPendingDispatchIntents = true;
             out.push(spawnItem);
           }
         }
@@ -1892,7 +1913,75 @@ function listPersistedSchedulerSyncIntents(scope, target = null, opts = {}) {
         };
         if (target && !schedulerFailureMatchesTarget(item, target)) continue;
         if (isSchedulerSyncIntentAlreadySettled(scope, item, opts)) continue;
+        hasPendingDispatchIntents = true;
         out.push(item);
+      }
+
+      if (includeClose) {
+        const explicitClose = d.specialistCloseSync && typeof d.specialistCloseSync === "object" && d.specialistCloseSync.status === "pending"
+          ? d.specialistCloseSync
+          : null;
+        let closeSpec = null;
+        if (explicitClose) {
+          closeSpec = {
+            dispatchKey: clean(explicitClose.dispatchKey) || fallbackKey || null,
+            specialistTeamId: clean(explicitClose.specialistTeamId || d.specialistTeamId) || null,
+            dedupeKey: clean(explicitClose.dedupeKey) || null,
+            closeInput: explicitClose.closeInput && typeof explicitClose.closeInput === "object"
+              ? explicitClose.closeInput
+              : { outcome: "cancelled", reason: "dispatch-closed" },
+            archiveWorkers: explicitClose.archiveWorkers,
+            ts: explicitClose.ts ?? null,
+          };
+        } else if (fromHistory && d.resetAt) {
+          closeSpec = {
+            dispatchKey: fallbackKey || null,
+            specialistTeamId: clean(d.specialistTeamId) || null,
+            dedupeKey: null,
+            closeInput: { outcome: "cancelled", reason: "dispatch-reset" },
+            archiveWorkers: false,
+            ts: d.resetAt ?? null,
+          };
+        } else if (!fromHistory && (work.state === "done" || work.state === "parked") && work.retired && typeof work.retired === "object") {
+          const retOutcome = clean(work.retired.outcome);
+          const spOutcome = retOutcome === "merged" ? "completed" : retOutcome === "needs-owner" ? "failed" : "cancelled";
+          closeSpec = {
+            dispatchKey: fallbackKey || null,
+            specialistTeamId: clean(d.specialistTeamId) || null,
+            dedupeKey: null,
+            closeInput: { outcome: spOutcome, reason: clean(work.retired.reason) || (retOutcome ? `work-${retOutcome}` : "work-closed") },
+            archiveWorkers: spOutcome === "completed",
+            ts: work.retired.ts ?? work.closedAt ?? work.parkedAt ?? null,
+          };
+        }
+        if (closeSpec && (closeSpec.specialistTeamId || closeSpec.dispatchKey)) {
+          const closeDedupeKey = closeSpec.dedupeKey
+            || `scheduler-close:${closeSpec.dispatchKey || closeSpec.specialistTeamId}`;
+          const closeItem = {
+            id: `intent:${closeDedupeKey}`,
+            op: "close",
+            dedupeKey: closeDedupeKey,
+            specialistTeamId: closeSpec.specialistTeamId,
+            agentId: null,
+            status: "pending",
+            firstFailedAt: closeSpec.ts,
+            lastFailedAt: closeSpec.ts,
+            attempts: 0,
+            error: "persisted scheduler close intent pending",
+            fromSchedulerState: true,
+            payload: {
+              workId,
+              specialistTeamId: closeSpec.specialistTeamId,
+              dispatchKey: closeSpec.dispatchKey,
+              closeInput: closeSpec.closeInput,
+              ...(closeSpec.archiveWorkers !== undefined ? { archiveWorkers: closeSpec.archiveWorkers } : {}),
+              ts: closeSpec.ts,
+            },
+          };
+          if (!isSchedulerSyncIntentAlreadySettled(scope, closeItem, opts, { hasPendingDispatchIntents })) {
+            out.push(closeItem);
+          }
+        }
       }
     }
   }
@@ -2246,7 +2335,7 @@ async function replaySchedulerSpawn(scope, item, opts) {
   if (!finalName) {
     return { ok: false, error: new Error("scheduler-spawn missing team name for initial team creation") };
   }
-  await dispatchSpecialistTeam(
+  const opened = await dispatchSpecialistTeam(
     scope,
     {
       name: finalName,
@@ -2257,6 +2346,28 @@ async function replaySchedulerSpawn(scope, item, opts) {
     },
     replayOpts,
   );
+  if (!opened.created) {
+    const team = opened.team;
+    const existingMember = team.members.find((m) => m.memberId === memberId || (agentId && m.agentId === agentId));
+    if (existingMember) {
+      if (existingMember.memberId !== memberId || (existingMember.agentId && existingMember.agentId !== agentId)) {
+        return { ok: false, error: new Error(`scheduler-spawn member identity conflict on team "${team.id}"`) };
+      }
+      return { ok: true };
+    }
+    if (team.state === "closed") {
+      const closedMs = parseStrictTimestampMs(team.closedAt);
+      const isPostClosureLate = spawnTsMs !== null && closedMs !== null && spawnTsMs > closedMs;
+      if (!isPostClosureLate) {
+        return {
+          ok: false,
+          error: new Error(`scheduler-spawn earlier member "${memberId}" missing from closed team "${team.id}"`),
+        };
+      }
+      return { ok: true, staleTerminal: true };
+    }
+    await addSpecialistMember(scope, team.id, memberSpec, replayOpts);
+  }
   return { ok: true };
 }
 
@@ -2525,7 +2636,7 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
   // 1. Replay pending durable sync failures (plus any persisted scheduler sync intents).
   const pendingFromRecovery = listSpecialistSyncFailures(scope, { pending: true }, opts);
   const seenDedupe = new Set(pendingFromRecovery.map((item) => clean(item.dedupeKey)).filter(Boolean));
-  const intentsRes = listPersistedSchedulerSyncIntents(scope, null, opts);
+  const intentsRes = listPersistedSchedulerSyncIntents(scope, null, { ...opts, includeClose: true });
   const schedulerIntentError = intentsRes.ok
     ? null
     : { code: intentsRes.code, error: intentsRes.error };
@@ -2634,12 +2745,50 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
             }
           }
         }
-      } else if (item.op === "close" && item.specialistTeamId) {
-        const closeOpts = item.payload?.archiveWorkers !== undefined
-          ? { ...opts, archiveWorkers: item.payload.archiveWorkers }
+      } else if (item.op === "close") {
+        const closePayload = item.payload && typeof item.payload === "object" ? item.payload : {};
+        const explicitTeamId = clean(item.specialistTeamId || closePayload.specialistTeamId) || null;
+        const closeDispatchKey = clean(closePayload.dispatchKey) || null;
+        const closeOpts = closePayload.archiveWorkers !== undefined
+          ? { ...opts, archiveWorkers: closePayload.archiveWorkers }
           : opts;
-        await closeSpecialistTeam(scope, item.specialistTeamId, item.payload?.closeInput ?? { outcome: "cancelled" }, closeOpts);
-        ok = true;
+        if (explicitTeamId) {
+          await closeSpecialistTeam(scope, explicitTeamId, closePayload.closeInput ?? { outcome: "cancelled" }, closeOpts);
+          ok = true;
+        } else if (closeDispatchKey) {
+          const resolved = resolveSchedulerReplayTeam(scope, null, closeDispatchKey, opts);
+          if (resolved.status === "found") {
+            await closeSpecialistTeam(scope, resolved.team.id, closePayload.closeInput ?? { outcome: "cancelled" }, closeOpts);
+            ok = true;
+          } else if (resolved.status === "not-found") {
+            const closeTarget = {
+              dispatchKey: closeDispatchKey,
+              workId: clean(closePayload.workId) || parseWorkIdFromDispatchKey(closeDispatchKey),
+            };
+            const hasPendingRecoverySpawn = listSpecialistSyncFailures(scope, { pending: true }, opts).some(
+              (f) => f.id !== item.id
+                && (f.op === "scheduler-spawn" || f.op === "scheduler-outcome")
+                && schedulerFailureMatchesTarget(f, closeTarget),
+            );
+            const stateIntents = listPersistedSchedulerSyncIntents(scope, closeTarget, opts);
+            const hasPendingStateSpawn = !stateIntents.ok || stateIntents.items.some(
+              (f) => f.op === "scheduler-spawn" || f.op === "scheduler-outcome",
+            );
+            if (hasPendingRecoverySpawn || hasPendingStateSpawn) {
+              lastErr = new Error(
+                !stateIntents.ok
+                  ? `cannot settle close for "${closeDispatchKey}": ${stateIntents.error}`
+                  : `scheduler team not found yet for dispatchKey "${closeDispatchKey}"`,
+              );
+            } else {
+              ok = true;
+            }
+          } else {
+            lastErr = new Error(resolved.reason || `invalid close dispatchKey "${closeDispatchKey}"`);
+          }
+        } else {
+          lastErr = new Error("close recovery entry missing specialistTeamId and dispatchKey");
+        }
       } else if (item.op === "archive" && item.agentId && typeof opts.archiveAgent === "function") {
         const res = await opts.archiveAgent(item.agentId, {
           specialistTeamId: item.specialistTeamId,
