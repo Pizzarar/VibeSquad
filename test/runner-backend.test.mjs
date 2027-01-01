@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, statSync, 
 import os from 'node:os';
 import path from 'node:path';
 import { Runner } from '../runner/runner.mjs';
+import { WORKTREE_CLEANUP_BUSY } from '../runner/lock.mjs';
 import { createServer, writeDiscovery } from '../runner/server.mjs';
 import { killTree } from '../runner/spawn.mjs';
 import { RunnerClient } from '../server/backend/runner-client.mjs';
@@ -718,15 +719,76 @@ test('K0: a compacted log event writes a `compacted agent=… before=… after=�
   assert.equal(log.filter((e) => e.type === 'metric' && e.text.startsWith('compacted ')).length, 1);
 });
 
+for (const scenario of ['restrict on GET', 'restrict on GET retry', 'revoke after busy POST', 'allowed POST retry']) {
+  test(`holder revive rechecks authority: ${scenario}`, async () => {
+    const caller = { id: 'rn-sender', token: TOKEN };
+    const labels = { role: 'lead', team: 'sq', lane: 'bug', 'vs.auto-archived': '1' };
+    const target = { id: 'rn-holder', status: 'closed', archivedAt: Date.now(), meta: { labels } };
+    const busy = () => Object.assign(new Error(WORKTREE_CLEANUP_BUSY), { status: 409 });
+    let listed = false, restricted = false, revoked = false;
+    let reads = 0, posts = 0;
+    const client = {
+      async verifyAgent() {
+        return revoked ? null : { id: caller.id, team: 'sq', role: 'lead', permissionMode: restricted ? 'plan' : 'default' };
+      },
+      async request(method, url) {
+        if (method === 'GET' && url === '/agents/rn-holder') {
+          // The holder lock reads the roster before unarchive starts its own GETs.
+          if (listed) {
+            reads++;
+            if (scenario === 'restrict on GET retry' && reads === 1) throw busy();
+            if (scenario.startsWith('restrict')) restricted = true;
+          }
+          return target;
+        }
+        if (method === 'GET' && /^\/agents(?:\?|$)/.test(url)) {
+          listed = true;
+          return { agents: [target] };
+        }
+        if (method === 'POST' && url === '/agents/rn-holder/input') {
+          if (target.archivedAt) throw new Error('agent is not running');
+          return { ok: true };
+        }
+        if (method === 'POST' && url === '/agents/rn-holder/unarchive') {
+          posts++;
+          if (posts === 1 && scenario.includes('POST')) {
+            revoked = scenario === 'revoke after busy POST';
+            throw busy();
+          }
+          target.archivedAt = null;
+          return { ok: true };
+        }
+        if (method === 'PATCH' && url === '/agents/rn-holder') return { agent: target };
+        throw new Error(`unexpected ${method} ${url}`);
+      },
+    };
+    const backend = new RunnerBackend({ client, buildPrefix: async () => '' });
+    const send = () => backend.sendAgentPrompt(target.id, 'hello', { caller });
+    if (scenario === 'allowed POST retry') {
+      assert.deepEqual(await send(), { ok: true });
+      assert.equal(posts, 2);
+      assert.equal(target.archivedAt, null);
+    } else {
+      await assert.rejects(send, { status: 403 });
+      assert.equal(posts, revoked ? 1 : 0);
+      assert.equal(reads, scenario === 'restrict on GET' ? 1 : 2);
+      assert.ok(target.archivedAt);
+    }
+  });
+}
+
 test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarked archive closed, wakes auto-archived without successor', async () => {
   const agents = new Map([
     ['rn-sup-1', { id: 'rn-sup-1', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', 'vs.auto-archived': '1', respawnedAs: 'rn-succ-99' } }],
     ['rn-sup-2', { id: 'rn-sup-2', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', respawnedAs: 'rn-succ-100' } }],
+    ['rn-succ-99', { id: 'rn-succ-99', status: 'running', labels: { role: 'worker' } }],
     ['rn-sup-race', { id: 'rn-sup-race', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', 'vs.auto-archived': '1' } }],
-    ['rn-succ-race', { id: 'rn-succ-race', status: 'running', labels: { role: 'worker', respawnOf: 'rn-sup-race' } }],
+    ['rn-succ-race', { id: 'rn-succ-race', status: 'running', labels: { role: 'worker', respawnOf: ' rn-sup-race ' } }],
     ['rn-window', { id: 'rn-window', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker' } }],
     ['rn-fallback', { id: 'rn-fallback', archivedAt: '2026-12-26T00:00:00Z', status: 'closed', labels: { role: 'worker', 'vs.auto-archived': '1' } }],
   ]);
+  agents.set('rn-succ-100', { id: 'rn-succ-100', status: 'running', labels: { role: 'worker' } });
+  for (const a of agents.values()) a.labels.team = 'sq';
   const toRec = (a) => ({
     ...a,
     archivedAt: a.archivedAt ? Date.parse(a.archivedAt) : null,
@@ -735,9 +797,19 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
     meta: { labels: a.labels },
   });
   const unarchived = [];
+  const rosterError = new Error('roster unavailable');
+  let rosterFails = false;
+  let restrictAfterScan = false;
+  let restricted = false;
   const rc = {
+    async verifyAgent({ id, token }) {
+      if (id !== 'rn-sender' || token !== 'test') return null;
+      return { id, team: 'sq', role: 'worker', profile: restricted ? 'Review' : 'Implement' };
+    },
     async request(method, reqPath, body) {
       if (method === 'GET' && reqPath.startsWith('/agents') && !reqPath.startsWith('/agents/')) {
+        if (rosterFails) throw rosterError;
+        if (restrictAfterScan) restricted = true;
         return { agents: [...agents.values()].map(toRec) };
       }
       const mGet = reqPath.match(/^\/agents\/([^/?]+)$/);
@@ -771,21 +843,142 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   assert.equal(isAutoArchivedWorker(agents.get('rn-sup-1')), false, 'superseded worker is not auto-archived worker');
 
   await assert.rejects(
-    () => backend.sendAgentPrompt('rn-sup-1', 'hello'),
+    () => backend.sendAgentPrompt('rn-sup-1', 'hello', { senderId: 'rn-sender' }),
     (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-99' && /rn-succ-99/.test(err.message),
   );
   await assert.rejects(
-    () => backend.sendAgentPrompt('rn-sup-2', 'hello'),
+    () => backend.sendAgentPrompt('rn-sup-2', 'hello', { caller: { id: 'rn-sender', token: 'test' } }),
     (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-100' && /rn-succ-100/.test(err.message),
   );
+  const origin = { id: 'rn-sender', role: 'lead' };
+  const list = backend.listAgents.bind(backend);
+  backend.listAgents = async opts => {
+    const roster = await list(opts);
+    origin.readOnlySpawn = true;
+    return roster;
+  };
+  try {
+    for (const target of ['rn-sup-2', 'rn-sup-race', 'rn-fallback']) {
+      origin.readOnlySpawn = false;
+      await assert.rejects(backend.sendAgentPrompt(target, 'hello', { wakeOrigins: [origin] }),
+        err => err.status === 403 && !err.successorId && !err.message.includes('rn-succ'));
+      assert.equal(origin.readOnlySpawn, true, 'rechecked origin after the successor scan');
+    }
+    assert.deepEqual(unarchived, []);
+  } finally {
+    backend.listAgents = list;
+  }
+  restrictAfterScan = true;
   await assert.rejects(
-    () => backend.sendAgentPrompt('rn-sup-race', 'hello'),
+    () => backend.sendAgentPrompt('rn-sup-2', 'hello', { caller: { id: 'rn-sender', token: 'test' } }),
+    (err) => err.status === 403 && !err.successorId && !err.message.includes('rn-succ-100'),
+  );
+  assert.ok(restricted, 'rechecked caller after the successor scan');
+  await assert.rejects(
+    () => backend.sendAgentPrompt('rn-sup-race', 'hello', { skipRedirect: true }),
     (err) => err?.code === 'WORKER_SUPERSEDED' && err?.successorId === 'rn-succ-race' && /rn-succ-race/.test(err.message),
   );
+  assert.deepEqual(await backend.sendAgentPrompt('rn-sup-1', 'hello'), {
+    ok: true, delivered: 'hello', redirectedTo: 'rn-succ-99',
+  });
+  assert.deepEqual(await backend.sendAgentPrompt('rn-sup-race', 'hello'), {
+    ok: true, delivered: 'hello', redirectedTo: 'rn-succ-race',
+  });
   await assert.rejects(() => backend.sendAgentPrompt('rn-window', 'hello'), /not running/);
   assert.deepEqual(unarchived, [], 'none of the superseded or unmarked workers may be unarchived');
+
+  agents.set('rn-chain', { ...agents.get('rn-sup-1'), id: 'rn-chain',
+    labels: { team: 'sq', role: 'worker', respawnedAs: 'rn-sup-1' } });
+  await assert.rejects(() => backend.sendAgentPrompt('rn-chain', 'one hop only'),
+    { code: 'WORKER_SUPERSEDED', successorId: 'rn-succ-99' });
+
+  rosterFails = true;
+  await assert.rejects(() => backend.unarchiveAgent('rn-fallback'),
+    (err) => err.cause === rosterError && /could not check for a successor/.test(err.message));
+  await assert.rejects(
+    () => backend.sendAgentPrompt('rn-fallback', 'try while roster is unavailable'),
+    (err) => /cannot revive rn-fallback: could not check for a successor/.test(err.message) && err.cause === rosterError,
+  );
+  assert.deepEqual(unarchived, [], 'a failed successor scan must leave the worker archived');
+  rosterFails = false;
 
   const res = await backend.sendAgentPrompt('rn-fallback', 'still reachable');
   assert.equal(res.ok, true);
   assert.deepEqual(unarchived, ['rn-fallback']);
+
+  for (const [id, successorId] of [['rn-sup-1', 'rn-succ-99'], ['rn-sup-race', 'rn-succ-race']]) {
+    await assert.rejects(() => backend.unarchiveAgent(id), { code: 'WORKER_SUPERSEDED', successorId });
+    assert.ok(agents.get(id).archivedAt, 'direct unarchive leaves the superseded worker archived');
+  }
+  assert.deepEqual(unarchived, ['rn-fallback'], 'no unarchive request was sent for a superseded worker');
+
+  await backend.unarchiveAgent('rn-sup-1', { force: true });
+  assert.equal(agents.get('rn-sup-1').archivedAt, null);
+  assert.deepEqual(unarchived, ['rn-fallback', 'rn-sup-1']);
+
+  const self = { id: 'rn-self', archivedAt: '2026-12-26T00:00:00Z', status: 'closed',
+    labels: { role: 'worker', 'vs.auto-archived': '1', respawnedAs: ' rn-self ' } };
+  agents.set(self.id, self);
+  assert.equal(isAutoArchivedWorker(self), true);
+  assert.equal((await backend.sendAgentPrompt(self.id, 'self reference')).ok, true);
+  assert.equal(self.archivedAt, null);
+
+  // Legacy forged edges must neither divert a send nor block direct unarchive.
+  for (const [name, role, other, forward] of [
+    ['foreign', 'worker', { team: 'other' }],
+    ['lead', 'lead', { team: 'other' }],
+    ['buddy', 'brainstorm', { team: 'other' }],
+    ['overlord', 'worker', { team: 'other', role: 'lead' }, true],
+    ['foreign-forward', 'worker', { team: 'other' }, true],
+    ['lane', 'worker', { lane: 'elsewhere' }],
+    ['seat', 'worker', { mockSeat: '1' }, true],
+    ['nonworker', 'worker', { role: 'lead' }],
+    ['unscoped', 'worker', { team: '' }],
+    ['absent', 'worker', {}, true],
+    ['holder', 'lead', {}, true],
+  ]) {
+    const id = 'rn-' + name;
+    const next = id + '-successor';
+    const labels = { role, team: 'sq', lane: name, 'vs.auto-archived': '1', ...(forward && { respawnedAs: next }) };
+    if (name === 'unscoped') labels.team = '';
+    const target = { id, labels, status: 'closed', archivedAt: '2026-12-26T00:00:00Z' };
+    agents.set(id, target);
+    if (name !== 'absent') agents.set(next, { id: next, status: 'running', labels: { team: 'sq', lane: name, role: 'worker', ...other,
+      ...(!forward && { respawnOf: id }) } });
+    if (name === 'foreign') {
+      await backend.unarchiveAgent(id);
+      target.archivedAt = '2026-12-26T00:00:00Z';
+      target.status = 'closed';
+    }
+    const result = await backend.sendAgentPrompt(id, name, forward ? { serverPing: true } : { owner: true });
+    assert.deepEqual(result, { ok: true, delivered: name }, name);
+    assert.equal(target.archivedAt, null, name);
+  }
+});
+
+test('roster cache version changes with each wake fold dependency', async () => {
+  const wake = await import('../runner/wake-record.mjs');
+  const { ROSTER_FOLD } = await import('../server/backend/runner-backend.mjs');
+  const baseline = ROSTER_FOLD.version;
+  for (const name of ['foldWake', 'mergeWakeFields', 'wakeRecord']) {
+    const fresh = await import('../server/backend/runner-backend.mjs?version-test=' + name);
+    // Simulate a change in the function source seen by the lazy version hash.
+    const fn = wake[name];
+    fn.toString = () => Function.prototype.toString.call(fn) + '\n';
+    try {
+      assert.notEqual(fresh.ROSTER_FOLD.version, baseline, name);
+    } finally {
+      delete fn.toString;
+    }
+  }
+});
+
+test('r11 queued ownTurn input leaves the current timeline origin clean', () => {
+  const events = [];
+  const backend = { live: { emitted: new WeakSet() }, emitEvent: e => events.push(e) };
+  const wakeOrigins = [{ id: 'rn-review', role: 'worker', profile: 'Review' }];
+  for (const ownTurn of [true, false]) {
+    RunnerBackend.prototype.emitTimeline.call(backend, { id: 'rn-lead', event: { type: 'input', ownTurn, wakeOrigins } });
+  }
+  assert.deepEqual(events.map(e => e.wakeOrigins), [undefined, wakeOrigins]);
 });

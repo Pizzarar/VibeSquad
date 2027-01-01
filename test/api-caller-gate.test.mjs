@@ -23,6 +23,7 @@ const HOME = tmp("vs-gate-home-");
 const ROOT = tmp("vs-gate-root-");
 process.env.VIBESQUAD_HOME = HOME;
 process.env.VIBESQUAD_PROFILES_PATH = path.join(HOME, "profiles.json");
+writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ profiles: [{ name: "Implement", roleKey: "implement" }] }));
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 delete process.env.VS_AGENT_ID;
 delete process.env.PASEO_AGENT_ID;
@@ -34,7 +35,7 @@ const { RunnerClient, agentCallerFromEnv, authHeadersFor } = await import("../se
 const { RunnerBackend } = await import("../server/backend/runner-backend.mjs");
 const { localTokenHeaders } = await import("../server/local-token.mjs");
 const { getLocalToken, callerFromRequest } = await import("../server/auth.mjs");
-const { writeInboxCards } = await import("../server/inbox.mjs");
+const { writeInboxCards, readInboxCards } = await import("../server/inbox.mjs");
 const { authorizeBuddyRestartRequest } = await import("../server/brainstorm.mjs");
 const { createVibesquadMiddleware, AGENT_WRITE_ALLOWLIST } = await import("../server/vibesquad-api.mjs");
 
@@ -73,7 +74,7 @@ function fakeAdapter() {
 
 // One runner + one VS server for the whole file (the squad is static; each test uses its own cards / log lines).
 const runnerHome = path.join(HOME, "runner");
-const runner = new Runner({ dir: path.join(runnerHome, "agents"), adapters: { claude: fakeAdapter() }, parkGraceMs: 60_000, bgProbe: null });
+const runner = new Runner({ dir: path.join(runnerHome, "agents"), adapters: { claude: fakeAdapter(), codex: fakeAdapter() }, parkGraceMs: 60_000, bgProbe: null });
 const mk = (meta) => runner.create({ provider: "claude", cwd: ROOT, meta });
 const ids = {
   overlord: mk({ team: "sq", lane: "sq", role: "lead", labels: {} }),
@@ -83,7 +84,7 @@ const ids = {
   uiLead: mk({ team: "sq", lane: "ui", role: "lead", labels: {} }),
   othLead: mk({ team: "oth", lane: "oth-main", role: "lead", labels: {} }),
 };
-ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
+ids.worker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
 ids.digest = mk({ team: "sq", lane: "art", role: "worker", profile: "Pre-check - Flash", labels: { digestFor: ids.worker } });
 const runnerSrv = createRunnerServer(runner, { token: ADMIN, hash: "h" });
 // Same process as the spawned stand-in `vs` and sync fs: a loop stall past node's 5s keep-alive makes the server reap a socket the client pool
@@ -178,6 +179,8 @@ test("X1c: default-deny: agent headers → POST /restart-runner 403, POST /termi
 });
 
 test("X1c: a wrong or missing agent token is 403 on every route, with or without the owner header; the runner's /verify-agent is the only source", async () => {
+  const partial = { "x-vs-agent-token": runner.tokensById.get(ids.lead) };
+  assert.equal((await call("header", "POST", "/__vibesquad/vs-log", logBody({ type: "decision" }), partial)).status, 403);
   const wrong = { headers: { ...agentHeaders(ids.lead, "nope"), "x-vibesquad-token": OWNER_TOKEN } };
   assert.equal((await call(wrong, "GET", "/__vibesquad/runner/agents")).status, 403);
   assert.equal((await call(wrong, "POST", "/__vibesquad/vs-log", logBody())).status, 403);
@@ -278,12 +281,16 @@ test("X1c: /inbox/triage: worker delete 403; Squad lead archive 200; other-Squad
   const ok = await call(ids.lead, "POST", "/__vibesquad/inbox/triage", { action: "archive", cardId: "idea-1" });
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
   assert.equal(ok.body.card.status, "archived");
+  const cards = readInboxCards();
+  assert.equal(cards.find(c => c.id === "idea-1").wakeOrigins[0].id, ids.lead);
+  assert.equal(cards.find(c => c.id === "idea-2").wakeOrigins, undefined);
   assert.equal((await call(ids.buddy, "POST", "/__vibesquad/inbox/triage", { action: "archive", cardId: "idea-2" })).status, 200);
   assert.equal((await call(ids.othLead, "POST", "/__vibesquad/inbox/triage", { action: "archive", cardId: "idea-9" })).status, 200, "own Squad");
   seedCards();
   assert.equal((await call(ids.overlord, "POST", "/__vibesquad/inbox/triage", { action: "archive", cardId: "idea-1" })).status, 200, "the Overlord is a lead of the Squad");
   const add = await call(ids.worker, "POST", "/__vibesquad/inbox", { text: "a worker idea", laneId: "art", teamId: "sq" });
   assert.equal(add.status, 200, JSON.stringify(add.body));
+  assert.ok(readInboxCards().some(c => c.wakeOrigins?.[0].id === ids.worker));
   // Owner: as today, including delete.
   assert.equal((await call("header", "POST", "/__vibesquad/inbox/triage", { action: "delete", cardId: "idea-2" })).status, 200);
 });
@@ -350,6 +357,9 @@ test("X1c: /brainstorm-summary: worker 403; that lane's Buddy 200; its lead 200;
   const b = await post(ids.buddy);
   assert.equal(b.status, 200, JSON.stringify(b.body));
   assert.equal(b.body.laneId, "art");
+  const { briefOriginPath } = await import("../server/brief-origin.mjs");
+  const stamp = briefOriginPath(path.join(ROOT, b.body.path), "brief", HOME);
+  assert.equal(JSON.parse(readFileSync(stamp, "utf8")).wakeOrigins[0].id, ids.buddy);
   assert.equal((await post(ids.lead)).status, 200);
   assert.equal((await post(ids.overlord)).status, 200);
   assert.equal((await post(ids.overlord, { lane: "oth-main", teamId: "oth" })).status, 403, "the Overlord stays inside its Squad");
@@ -408,7 +418,7 @@ test("idea-3861: the HTTP confirm routes share action normalization and refusal 
 
 test("idea-3870: POST /__vibesquad/lead-handoff refuses non-manual or missing triggers from verified agent callers with 403 and refuses usedTokens", async () => {
   const sameLanePeerLead = mk({ team: "sq", lane: "art", role: "lead", labels: { ord: "2" } });
-  const beforeAgents = new Set(runner.list().map((a) => a.id));
+  const beforeAgents = new Set(runner.list());
   // Exact exploit: verified lead sends trigger:"auto" + usedTokens:310000 against itself, same-lane lead, and other-lane lead.
   for (const targetId of [ids.lead, sameLanePeerLead, ids.uiLead, ids.othLead]) {
     const r = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "auto", agentId: targetId, usedTokens: 310_000 });
@@ -427,16 +437,12 @@ test("idea-3870: POST /__vibesquad/lead-handoff refuses non-manual or missing tr
     assert.equal(r.status, 403, `body=${JSON.stringify(body)}: ${JSON.stringify(r.body)}`);
   }
   // No successor was spawned and no target lead was retired or stamped.
-  assert.deepEqual(runner.list().map((a) => a.id).filter((id) => !beforeAgents.has(id)), []);
+  assert.deepEqual(runner.list().filter((id) => !beforeAgents.has(id)), []);
   for (const targetId of [ids.lead, sameLanePeerLead, ids.uiLead, ids.othLead]) {
     const meta = runner.status(targetId)?.meta;
     assert.equal(meta?.labels?.role ?? meta?.role, "lead", `${targetId} must remain lead`);
     assert.equal(meta?.labels?.["handoff-hard-300"], undefined, `${targetId} must not be stamped`);
   }
-  // usedTokens sent alongside trigger:"self" by a lead is refused with 403 (idea-3852 stricter rule).
-  const selfWithTokens = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "self", agentId: ids.lead, usedTokens: 310_000 });
-  assert.equal(selfWithTokens.status, 403, JSON.stringify(selfWithTokens.body));
-  assert.match(String(selfWithTokens.body?.error ?? ""), /usedTokens/);
 });
 
 test("idea-3852: HTTP /__vibesquad/lead-handoff refuses server-only triggers and usedTokens from authenticated agent callers, and sanitizeBody strips internal DI keys", async () => {
@@ -466,12 +472,6 @@ test("idea-3852: HTTP /__vibesquad/lead-handoff refuses server-only triggers and
   const rTokSelf = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: "self", reason: "wedged", agentId: ids.lead, usedTokens: 300_001 });
   assert.equal(rTokSelf.status, 403, JSON.stringify(rTokSelf.body));
   assert.match(String(rTokSelf.body.error), /usedTokens/);
-  const rTokBuddy = await call(ids.buddy, "POST", "/__vibesquad/lead-handoff", { trigger: "buddy", agentId: ids.lead, usedTokens: 250_000 });
-  assert.equal(rTokBuddy.status, 403, JSON.stringify(rTokBuddy.body));
-  assert.match(String(rTokBuddy.body.error), /usedTokens/);
-  const rTokOverlord = await call(ids.overlord, "POST", "/__vibesquad/lead-handoff", { trigger: "overlord", agentId: ids.lead, usedTokens: 250_000 });
-  assert.equal(rTokOverlord.status, 403, JSON.stringify(rTokOverlord.body));
-  assert.match(String(rTokOverlord.body.error), /usedTokens/);
   const rBadAction = await call(ids.worker, "POST", "/__vibesquad/lead-handoff", { action: "bogus", agentId: ids.lead });
   assert.equal(rBadAction.status, 400, JSON.stringify(rBadAction.body));
   const rNonStringTrigger = await call(ids.lead, "POST", "/__vibesquad/lead-handoff", { trigger: ["self"], agentId: ids.lead });
@@ -566,7 +566,7 @@ test("idea-629: a schedule-spawned worker (protected schedule label, runner-veri
     return existsSync(f) ? readFileSync(f, "utf8").split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l)) : [];
   };
   // The VS server's schedule spawn is an admin create (server/schedules.mjs execute): no caller, labels.schedule set.
-  const sched = mk({ team: "sq", lane: "art", role: "worker", labels: { schedule: "sch-abc123", scheduleName: "nightly" } });
+  const sched = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { schedule: "sch-abc123", scheduleName: "nightly" } });
   assert.equal(runner.verifyAgent(sched, runner.tokensById.get(sched))?.schedule, "sch-abc123", "verify-agent carries the schedule id");
   assert.equal(runner.verifyAgent(ids.worker, runner.tokensById.get(ids.worker))?.schedule, null, "a plain worker has none");
 
@@ -600,4 +600,132 @@ test("idea-629: a schedule-spawned worker (protected schedule label, runner-veri
   assert.equal(patch.status, 403, JSON.stringify(patch.body));
   assert.equal(runner.status(ids.worker).meta.labels.schedule, undefined);
   assert.equal(["n629-plain", "n629-dig", "n629-forged", "n629-dec", "n629-you"].some((t) => logLines("sq", "art").some((l) => l.text === t)), false, "no refused entry was written");
+});
+
+test("runner proxy preserves owner plan mode on agent meta writes", async () => {
+  const id = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.uiLead } });
+  const path = "/__vibesquad/runner/agents/" + id;
+  assert.equal((await call("header", "POST", path + "/config", { modeId: "plan" })).status, 200);
+  for (const actor of [ids.lead, ids.overlord, ids.uiLead]) {
+    for (const patch of [{ permissionMode: "auto" }, { labels: { readOnlyWorker: false } }]) {
+      const result = await call(actor, "POST", path + "/meta", patch);
+      assert.equal(result.status, 403, result.text);
+      assert.equal(runner.agentCallerRecord(id).readOnlySpawn, true);
+    }
+  }
+});
+
+test("both log endpoints bind workers to their verified lane and preserve coordinator routing", async () => {
+  const review = mk({ team: "sq", lane: "art", role: "worker", profile: "Review" });
+  const unassigned = mk({ team: "sq", role: "worker", profile: "Review" });
+  for (const route of ["/__vibesquad/vs-log", "/__vibesquad/log"]) {
+    const post = (actor, fields) => call(actor, "POST", route, logBody({ lane: "ui", ...fields }));
+    const cases = [[review, "metric", "art"], [ids.worker, "metric", "art"], [ids.lead, "metric", "ui"], ["header", "metric", "ui"]];
+    if (route.endsWith("vs-log")) cases.push([ids.worker, "blocker", "art"], [ids.worker, "done", "art"], [ids.digest, "done", "art"]);
+    for (const [actor, type, lane] of cases) {
+      const result = await post(actor, { type, laneId: "ui" });
+      assert.equal(result.status, 200, result.text);
+      assert.equal((result.body.entry ?? result.body).lane, lane, route + " " + type);
+    }
+    assert.equal((await post(unassigned, {})).status, 403);
+  }
+});
+
+test("idea-3873: the handoff trigger allowlist is immutable", async () => {
+  const { AGENT_HANDOFF_TRIGGERS } = await import("../server/vibesquad-api.mjs");
+  assert.deepEqual(AGENT_HANDOFF_TRIGGERS, ["self", "buddy", "overlord"]);
+  assert.throws(() => AGENT_HANDOFF_TRIGGERS.push("auto"), TypeError);
+  assert.throws(() => { AGENT_HANDOFF_TRIGGERS[0] = "auto"; }, TypeError);
+});
+
+test("idea-3873: owner handoff rejects an explicit non-string trigger", async () => {
+  for (const trigger of [null, 0, false, ["self"], {}]) {
+    const r = await call("header", "POST", "/__vibesquad/lead-handoff", { trigger, agentId: "rn-missing" });
+    assert.equal(r.status, 400, r.text);
+    assert.match(r.body.error, /trigger must be a string/, r.text);
+  }
+});
+
+test("idea-3873: Buddy and Overlord can hand off a lead through HTTP without a token override", async () => {
+  const freshLead = mk({ team: "sq", lane: "fresh", role: "lead", labels: {} });
+  const route = "/__vibesquad/lead-handoff";
+  for (const [caller, body, lane] of [
+    [ids.freshBuddy, { trigger: "buddy", agentId: freshLead }, "fresh"],
+    [ids.overlord, { trigger: "overlord", agentId: ids.uiLead, force: true, steer: "Continue the UI plan" }, "ui"],
+  ]) {
+    const refused = await call(caller, "POST", route, { ...body, usedTokens: 310_000 });
+    assert.equal(refused.status, 403, refused.text);
+    assert.match(refused.body.error, /usedTokens/);
+
+    const result = await call(caller, "POST", route, { ...body, httpWaitMs: null });
+    assert.equal(result.status, 200, result.text);
+    assert.equal(result.body.triggered, true, result.text);
+    assert.equal(result.body.trigger, body.trigger, result.text);
+    assert.equal(result.body.oldLeadId, body.agentId, result.text);
+    assert.ok(runner.status(result.body.successorId), result.text);
+    assert.equal(result.body.successor.labels.role, "lead", result.text);
+    assert.equal(result.body.successor.labels.lane, lane, result.text);
+  }
+});
+
+test("only unrestricted coordinators may route wake logs across lanes", async () => {
+  const restricted = ["lead", "brainstorm", "worker"].map((role, i) =>
+    mk({ team: "sq", lane: "art", role, profile: "Implement", labels: { modeId: ["plan", "ask", "read-only"][i] } }));
+  for (const route of ["/__vibesquad/vs-log", "/__vibesquad/log"]) {
+    const post = (actor, type, lane) => call(actor, "POST", route, logBody({ type, lane, laneId: lane, text: "r4-" + actor + type }));
+    for (const actor of restricted) {
+      for (const lane of ["art", "ui"]) {
+        for (const type of ["decision", "needs-you", ...(route.endsWith("vs-log") ? ["done", "blocker"] : [])]) {
+          assert.equal((await post(actor, type, lane)).status, 403, route + type);
+        }
+      }
+      const metric = await post(actor, "metric", "ui");
+      assert.equal((metric.body.entry ?? metric.body).lane, "art");
+    }
+    for (const actor of [ids.lead, ids.buddy, ids.overlord]) {
+      const r = await post(actor, "decision", "ui");
+      assert.equal(r.status, 200, r.text);
+      assert.equal((r.body.entry ?? r.body).lane, "ui");
+      assert.equal((r.body.entry ?? r.body).wakeOrigins[0].id, actor);
+    }
+  }
+});
+
+test("restricted callers cannot create idle-kick work through cards or briefs", async () => {
+  const review = mk({ team: "sq", lane: "art", role: "worker", profile: "Review" });
+  const lead = mk({ team: "sq", lane: "art", role: "lead", labels: { modeId: "plan" } });
+  const buddy = mk({ team: "sq", lane: "art", role: "brainstorm", labels: { modeId: "ask" } });
+  const hub = mk({ team: "sq", lane: "sq", role: "lead", labels: { modeId: "read-only" } });
+  const work = { teamId: "sq", laneId: "ui", content: "## In flight\n- Z1 open: test" };
+  const results = [];
+  for (const [actor, route, body, method] of [
+    [review, "inbox", { ...work, ideas: ["new work"] }],
+    [lead, "inbox/triage", { action: "update", cardId: "idea-1", patch: { status: "accepted", laneId: "ui" } }],
+    [lead, "inbox/move", work],
+    [hub, "brainstorm-summary", work],
+    [buddy, "brainstorm-summary", { ...work, laneId: "art" }, "PUT"],
+  ]) results.push((await call(actor, method ?? "POST", "/__vibesquad/" + route, body)).status);
+  assert.deepEqual(results, [403, 403, 403, 403, 403]);
+});
+
+test("restricted leads cannot trip another worker's watch by cancel or archive", async () => {
+  const results = [];
+  for (const lane of ["art", "sq"]) {
+    const actor = mk({ team: "sq", lane, role: "lead", labels: { modeId: "plan" } });
+    const target = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement" });
+    for (const action of ["cancel", "archive"]) {
+      results.push((await call(actor, "POST", "/__vibesquad/runner/agents/" + target + "/" + action, {})).status);
+    }
+  }
+  assert.deepEqual(results, [403, 403, 403, 403]);
+});
+
+test("restricted coordinators cannot release workers through promise reconciliation", async () => {
+  for (const modeId of ["plan", "ask", "read-only"]) {
+    const caller = mk({ team: "sq", lane: "sq", role: "lead", labels: { modeId } });
+    for (const path of ["/__vibesquad/proposals", "/api/commitments", "/api/commitments/try"]) {
+      const r = await call(caller, "POST", path, { teamId: "sq", lane: "ui", action: path.endsWith("proposals") ? "set-promise" : "propose_for_master" });
+      assert.equal(r.status, 403, path);
+    }
+  }
 });

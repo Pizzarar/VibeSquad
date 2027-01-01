@@ -25,7 +25,7 @@ async function run(t, role, opts = {}) {
   const original = { role, team: "t", squad: "t", lane: "l", "vs.needs-you": "owner question", custom: "keep", "handoff-nudged": "1" };
   if (tokenFlag) Object.assign(original, { "needs-you": SOFT_FLAG_REASON, "needs-you-at": "stamp" });
   const agent = {
-    id, provider, status: "idle", labels: original, lastUsage: { contextWindowUsedTokens: tokens },
+    id, provider, status: "idle", wakeVersion: 1, wakeOrigins: [], labels: original, lastUsage: { contextWindowUsedTokens: tokens },
     ...(compactSupported !== undefined ? { compactSupported } : {}),
   };
   const live = structuredClone(agent);
@@ -129,11 +129,11 @@ async function run(t, role, opts = {}) {
     emit({ kind: "agent", agent });
     await setImmediate();
     await setImmediate();
-  } else if (role === "lead") result = await watcher.coordinator.evaluateLead(agent);
+  } else if (role === "lead") result = (await watcher.evaluate(agent)).result;
   else await watcher.evaluate(agent);
   if (expectCompact) assert.ok(seen.length, "must reach compact step");
   else assert.equal(seen.length, 0, "must not reach compact step");
-  const idle = () => role === "lead" ? watcher.coordinator.evaluateLead(structuredClone(live)) : watcher.evaluate(structuredClone(live));
+  const idle = () => role === "lead" ? watcher.evaluate(structuredClone(live)).then((r) => r.result) : watcher.evaluate(structuredClone(live));
   return { reads, calls, writes, plain, crossings, seen, results, expected, before, labels: live.labels, result, idle };
 }
 
@@ -289,7 +289,11 @@ for (const role of ["brainstorm", "lead"]) {
       const r = await run(t, role, { outcome: "skipped", reason: "dropped-pre-delivery", ownership, change });
       unchanged(r);
       // A lost attempt leaves the newer stage armed, so the fresh read suppresses dispatch.
-      assert.deepEqual(r.reads, [change[COMPACT_ATTEMPT_ID_LABEL] ?? ""]);
+      const idAfter = change[COMPACT_ATTEMPT_ID_LABEL] ?? "";
+      const expectedReads = role === "lead"
+        ? (ownership === "lost" ? [undefined, undefined, idAfter, idAfter] : [undefined, undefined, "", "", ""])
+        : (ownership === "lost" ? [undefined, idAfter] : [undefined, "", ""]);
+      assert.deepEqual(r.reads, expectedReads);
       assert.equal(r.results.length, ownership === "lost" ? 1 : 2);
       for (const res of r.results) {
         assert.deepEqual(res, { outcome: "skipped", reason: "dropped-pre-delivery", labelOwnership: ownership });

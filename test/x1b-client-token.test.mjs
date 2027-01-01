@@ -57,7 +57,7 @@ const ids = {
   lead: mk({ team: "sq", lane: "art", role: "lead", labels: {} }),
   buddy: mk({ team: "sq", lane: "art", role: "brainstorm", labels: {} }),
 };
-ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
+ids.worker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
 ids.digest = mk({ team: "sq", lane: "art", role: "worker", profile: "Pre-check - Flash", labels: { digestFor: ids.worker } });
 const runnerSrv = createRunnerServer(runner, { token: ADMIN, hash: "h" });
 const runnerPort = await listen(runnerSrv);

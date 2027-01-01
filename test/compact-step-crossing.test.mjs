@@ -151,8 +151,8 @@ function setup(mode = "ok", { compactor, timeoutMs = budget(2000), oneChat = fal
   return { r, w, compactor: c, restarts, laneLog, compactLogs: () => compactLogCount };
 }
 
-const buddy = (id, extra = {}) => ({ id, provider: "claude", title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", ...extra } });
-const lead = (id, extra = {}) => ({ id, provider: "claude", title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1", ...extra } });
+const buddy = (id, extra = {}) => ({ wakeVersion: 1, wakeOrigins: [], id, provider: "claude", title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", ...extra } });
+const lead = (id, extra = {}) => ({ wakeVersion: 1, wakeOrigins: [], id, provider: "claude", title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1", ...extra } });
 const compacts = (r) => r.sent.filter((s) => s.text.startsWith("/compact"));
 const texts = (r) => r.sent.map((s) => (s.text.startsWith("/compact") ? "/compact" : s.text === WRITE_HANDOFF_PROMPT ? "packet" : s.text));
 /** Emit a usage upsert and wait on an observed condition (preferred) or a short flush tick for no-op checks. */
@@ -963,7 +963,17 @@ test("N1: one-chat lead still hands off on 300k hard cap, dead lead, and capped 
     const id = `rn-dead-${state.status}`;
     const agent = { ...lead(id), ...state, lastUsage: { contextWindowUsedTokens: AUTO } };
     r.agents.set(id, agent);
-    const result = await w.coordinator.evaluateLead(agent);
+    const result = state.status === "closed"
+      ? await createLeadHandoffCoordinator({
+          rootDir: process.env.VIBESQUAD_ROOT,
+          baseHome: process.env.VIBESQUAD_HOME,
+          sharedSlots: true,
+          setLabels: (aId, labels, name) => r.updateAgent(aId, { ...(name ? { name } : {}), labels }),
+          sendMessage: (aId, text, opts) => r.sendAgentPrompt(aId, text, { ...opts, serverPing: true }),
+          createAgent: (p) => r.createAgent({ config: p.config, initialPrompt: p.initialPrompt || p.prompt, labels: p.labels, ...(p.env ? { env: p.env } : {}) }),
+          listAgents: async () => [...r.agents.values()],
+        }).evaluateLead(agent)
+      : (await w.evaluate(agent)).result;
     assert.equal(compacts(r).length, 0);
     assert.equal(result.triggered, true, state.status);
     assert.equal(r.created[0].labels["vs.handoff-trigger"], "auto-250");

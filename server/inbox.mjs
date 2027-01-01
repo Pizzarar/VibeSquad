@@ -1,3 +1,5 @@
+import { mergeWakeFields } from "../runner/wake-record.mjs";
+import { requireWake, resolveWakeSources, wakeFields, withWakeOrigins } from "./wake-origin.mjs";
 import { existsSync, mkdirSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
@@ -127,8 +129,16 @@ const cardsMutation = (file, mutate) => (data) => {
     throw unreadableInboxError(file);
   }
   const cards = Array.isArray(data) ? data : data.cards;
+  // Stamp only changed cards under the existing mutation lock. This also
+  // covers moves, replies and future writers that can release a held card.
+  const origin = wakeFields();
+  const before = origin.wakeOrigins && new Map(cards.map(c => [c.id, JSON.stringify(c)]));
   const out = mutate(cards);
-  return out === undefined ? cards : out;
+  const result = out === undefined ? cards : out;
+  if (before) for (const card of result) {
+    if (before.get(card.id) !== JSON.stringify(card)) Object.assign(card, mergeWakeFields(card, origin));
+  }
+  return result;
 };
 
 const wrapDamagedInboxWrite = (file, err) => {
@@ -937,6 +947,20 @@ function triageInboxCardsWith(update, body, rootDir, opts = {}) {
         }
       }
 
+      Object.assign(target, mergeWakeFields(target, ...sources));
+      // A card has one metadata slot per review type. Keep every reviewer
+      // as a source even when that slot was already occupied.
+      const refs = new Set(target.refs ?? []);
+      for (const src of sources) {
+        for (const ref of src.refs ?? []) refs.add(ref);
+        for (const key of ["reviewMediums", "claudeCross", "crossLine"]) {
+          if (!src[key]) continue;
+          target[key] ??= src[key];
+          if (src[key].reviewerId) refs.add(src[key].reviewerId);
+        }
+      }
+      if (refs.size) target.refs = [...refs];
+
       const bullets = [...toBulletLines(target.text)];
       const mergedFrom = new Set([...(Array.isArray(target.mergedFromIds) ? target.mergedFromIds : [])]);
       for (const src of sources) {
@@ -1306,7 +1330,9 @@ export async function sendInboxCard(body = {}, rootDir = REPO_ROOT) {
       }
       deliveredTo = target.id;
       deliveredTitle = target.title || "";
-      const sent = await backend.sendAgentPrompt(target.id, buildDeliveryText(card, { toOverlord }), { serverPing: true });
+      const origin = await resolveWakeSources(card, async id => (await backend.fetchAgent(id))?.agent);
+      requireWake(origin ?? { wakeOrigins: [null] });
+      const sent = await withWakeOrigins(origin, () => backend.sendAgentPrompt(target.id, buildDeliveryText(card, { toOverlord }), { serverPing: true }));
       if (sent?.redirectedTo && sent.redirectedTo !== target.id) {
         deliveredTo = sent.redirectedTo;
         const winner = allAgents.map((item) => item?.agent ?? item).find((a) => a?.id === deliveredTo);

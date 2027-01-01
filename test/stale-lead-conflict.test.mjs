@@ -520,7 +520,7 @@ test("vs lead retire [--lane <code>]: retires stale and lost leads in usage, per
     const agents = new Map([
       // Hub Overlord + worker + cross-squad Overlord
       ["rn-overlord", { id: "rn-overlord", title: "Overlord", status: "idle", cwd: dir, labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "9" } }],
-      ["rn-worker", { id: "rn-worker", title: "Bug9 · worker", status: "running", cwd: dir, labels: { team: "vibesquad", lane: "usage", role: "worker" } }],
+      ["rn-worker", { id: "rn-worker", title: "Bug9 · worker", status: "running", cwd: dir, labels: { team: "vibesquad", lane: "usage", role: "worker", profile: "Implement" } }],
       ["rn-other-overlord", { id: "rn-other-overlord", title: "Overlord", status: "idle", cwd: dir, labels: { team: "other-squad", lane: "other-hub", role: "lead", ord: "1" } }],
       // usage snapshot
       ["rn-d992e1291fac", { id: "rn-d992e1291fac", title: "Usage Lead", status: "closed", resumable: true, lost: true, cwd: dir, labels: { team: "vibesquad", lane: "usage", role: "lead", ord: "1" } }],

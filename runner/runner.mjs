@@ -1,3 +1,6 @@
+import { mergeWakeFields, stampWakeEvent, wakeRecord } from "./wake-record.mjs";
+import { agentWakeFields, mayWake } from "../server/wake-origin.mjs";
+import { painterDirectorKey, profileKey, restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
@@ -187,7 +190,7 @@ export function turnGroups(items) {
     if (!joins) { last = { text, slash }; out.push(last); }
     else last.text = `${last.text}\n\n${text}`;
     if (resume === true) last.resume = true;
-    if (Number.isSafeInteger(seq)) (last.inputs ??= []).push({ seq, own: own === true });
+    if (Number.isSafeInteger(seq)) (last.inputs ??= []).push({ seq, own: own === true, ...mergeWakeFields(item) });
   }
   return out;
 }
@@ -308,8 +311,6 @@ const DIGEST_PROFILE = 'Pre-check - Flash'; // server/hooks/agent-duties.ts DIGE
 const DIGEST_SPAWN_LABELS = ['digestFor', 'digestTurn'];
 // @Dra M3b fix2 M1: mock seat markers, set only by the VS server's seat spawn (spawnMetaForAgent refuses them).
 const SEAT_SPAWN_LABELS = [TEXT_ONLY_LABEL, SEAT_LABEL];
-/** A profile name compared case-, space- and punctuation-free ("pre-check  -  FLASH" === "Pre-check - Flash"). */
-const profileKey = (name) => String(name ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 // Legacy aliases resolved before the check (server/profile-aliases.mjs, the one alias table), so "Fast" is the digest profile
 // and "Buddy" / "RiffBot" / "Brainstorm - Opus" are Brainstorm profiles in any case or spacing.
 const ALIAS_BY_KEY = new Map(Object.entries(LEGACY_PROFILE_ALIASES).map(([alias, target]) => [profileKey(alias), target]));
@@ -336,7 +337,8 @@ export function adminOnlyProfile(name) {
 }
 // Meta an agent caller may never set, on `meta.*` or `meta.labels.*` (every key server/identity.mjs, lead-handoff.mjs and
 // agent-duties.ts read for privilege: role, lane, team, ord, parent, digest, orphan, retirement markers).
-export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'ord', 'profile'];
+const MODE_KEYS = ['permissionMode', 'acpMode', 'modeId', 'readOnlyWorker', 'readOnlySpawn'];
+export const PROTECTED_META_KEYS = [...MODE_KEYS, 'model', 'role', 'lane', 'team', 'squad', 'ord', 'profile'];
 // idea-629: `schedule` / `scheduleName` mark a schedule-spawned agent (server/schedules.mjs execute); only the VS server sets them.
 // idea-1046: digestTurn (agent-duties.ts DIGEST_TURN_LABEL) is a digest marker like digestFor, so a meta patch may not set it either.
 // idea-1205: vs.route (the spawn hook's route, server/hooks/agent-duties.ts ROUTE_LABEL) is read by server/verdict.mjs
@@ -363,7 +365,7 @@ export const ERR_RELAYED_LABEL = 'vs.err-relayed';
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
 // idea-4629: needs-you (and its reason/at/until + legacy siblings) is an owner/server-only Decide flag;
 // the owner UI (src/paseo.ts) writes as owner/admin, while agents are blocked from patching or spawn-stamping it.
-export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', ERR_RELAYED_LABEL, RULES_HASH_LABEL, 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS, ...NEEDS_YOU_LABEL_KEYS];
+export const PROTECTED_LABEL_KEYS = [...MODE_KEYS, ...REVIEW_STAMPS, ...SHADOW_LABELS, TEXT_ONLY_LABEL, SEAT_LABEL, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'respawnOf', 'respawnedAs', 'vs.auto-archived', ERR_RELAYED_LABEL, RULES_HASH_LABEL, 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease', 'vs.override-team', 'vs.override-lane', 'vs.attested-model', 'vs.attested-effort', 'vs.attested-tier-a', LEAD_PIN_LABEL, ...LEAD_ROUTING_LABELS, ...NEEDS_YOU_LABEL_KEYS];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -377,7 +379,7 @@ const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-
 const isRestartKey = (k) => /^(?:vs\.restarted-|vs\.restart-)/i.test(k);
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k) || isRestartKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
-const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'vs.auto-archived', ERR_RELAYED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName', LEAD_MODEL_PICK_LABEL, ...NEEDS_YOU_LABEL_KEYS]);
+const STRIPPED_SPAWN_LABELS = new Set(['ord', 'digestFor', 'digestTurn', 'respawnOf', 'respawnedAs', 'vs.auto-archived', ERR_RELAYED_LABEL, 'vs.parent', 'paseo.parent-agent-id', 'lead', 'orphan', 'schedule', 'scheduleName', LEAD_MODEL_PICK_LABEL, ...NEEDS_YOU_LABEL_KEYS]);
 
 export function secretEquals(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
@@ -485,6 +487,19 @@ export function identityOf(meta = {}) {
   return { role, lane: pick('lane'), team: pick('team'), profile: pick('profile'), labels };
 }
 
+// Share wake authorization evidence with the hook's tokenless turn_started snapshot.
+// The runner additionally checks immutable creation metadata at delivery.
+export function callerSpawnFields(meta, provider, createdMeta = null) {
+  const { role, profile, labels } = identityOf(meta);
+  return {
+    profile,
+    ...(painterDirectorKey(profile) ? { duetJob: labels.job } : {}),
+    ...(labels["vs.route"] ? { spawnRoute: labels["vs.route"] } : {}),
+    ...(role !== "lead" && PROVIDERS[adapterProvider(provider)]?.readOnlyWorker ? { readOnlyWorker: true } : {}),
+    ...(restrictedSpawnMeta(createdMeta) || restrictedSpawnMeta(meta) ? { readOnlySpawn: true } : {}),
+  };
+}
+
 /**
  * idea-629: the schedule id of a schedule-spawned agent, or null. Trusted because `schedule` is a protected label: an agent
  * spawn has it stripped (STRIPPED_SPAWN_LABELS) and an agent meta patch setting it is a 403 (protectedMetaIn), so only the
@@ -514,9 +529,15 @@ export function protectedMetaIn(patch = {}) {
  */
 export function agentMay(caller, action, target) {
   if (!caller || !target?.meta) return false;
+  // Sending to a lost or parked session implicitly resumes it.
+  const wakes = action === 'input' && (target.archivedAt || target.exit || ['parked', 'lost', 'exited', 'closed'].includes(target.status));
   const t = identityOf(target.meta);
+  if (wakes && verifiedReadOnlySpawnCaller(caller, { ...t, job: t.labels.job })) return false;
+  if ((action === 'resume' || action === 'unarchive') && verifiedReadOnlySpawnCaller(caller)) return false;
   const sameSquad = !!caller.team && t.team === caller.team;
   const self = target.id === caller.id;
+  // Stopping another session can trip its owner’s watch even without direct input.
+  if (!self && ["archive", "cancel", "stop-background"].includes(action) && verifiedReadOnlySpawnCaller(caller)) return false;
   const child = String(t.labels['vs.parent'] ?? '') === caller.id;
   const laneWorker = sameSquad && t.role === 'worker' && !!caller.lane && t.lane === caller.lane;
   const squadWorker = sameSquad && t.role === 'worker';
@@ -571,6 +592,7 @@ export function crossSquadInput(caller, target) {
  */
 export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => false } = {}) {
   const forbid = (m) => { const e = new Error(m); e.status = 403; return e; };
+  if (verifiedReadOnlySpawnCaller(caller)) throw forbid(READ_ONLY_SPAWN_ERROR);
   const want = identityOf(meta);
   const labels = { ...(meta.labels ?? {}) };
   for (const k of Object.keys(labels)) if (STRIPPED_SPAWN_LABELS.has(k) || isHandoffKey(k) || isRestartKey(k)) delete labels[k];
@@ -904,7 +926,9 @@ function projectUsage(u) {
 
 // The status record of a fold state (no liveness: status() adds that).
 function foldRecord(id, st) {
-  return { id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === 'string' && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
+  // Match agentCallerRecord even if a later config change replaced plan mode.
+  const restricted = restrictedSpawnMeta(st.created.meta) || restrictedSpawnMeta(st.meta);
+  return { ...st.wake, ...(restricted ? { readOnlySpawn: true } : {}), id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === 'string' && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
 }
 
 // idea-1144: watch-open errors that are transient (inotify instance/watch budget exhausted): retried with a capped backoff.
@@ -960,7 +984,10 @@ export class Runner {
     // (nothing in the product does that; a seat is one turn then archived) would append unscrubbed text. The log already on
     // disk stays scrubbed, and the live-read stubs (runner/server.mjs, server/runner-api.mjs) key off the labels, not this set.
     this._sealedSeats = new Set();
-    this.store.transform = (id, ev) => (this._sealedSeats.has(id) ? redactSeatEvent(ev) : ev);
+    this.store.transform = (id, ev) => {
+      const row = this._sealedSeats.has(id) ? redactSeatEvent(ev) : ev;
+      return stampWakeEvent(id, row, key => this._fold(key));
+    };
     this.hubLane = hubLane;
     this.folds = new Map(); // id -> log-derived status (no liveness), valid while the log file's size + mtime are unchanged
     // Roster scans (statusAll*, laneHasLiveLead) skip the per-log stat for ids in _foldClean (idea-233: ~4133 stats a pass).
@@ -1418,7 +1445,7 @@ export class Runner {
     return res;
   }
 
-  create({ provider, model, cwd, prompt, systemPrompt, meta = {}, serverPing, senderId }) {
+  create({ provider, model, cwd, prompt, systemPrompt, meta = {}, serverPing, senderId, ...source }) {
     if (!this.adapters[provider]) throw new Error(`unknown provider "${provider}"`);
     requireTextOnlySupport(this.adapters[provider], provider, meta);
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
@@ -1462,13 +1489,13 @@ export class Runner {
         cwd = path.resolve(cwd);
         this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
         createdWrite = true;
-        this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
+        this.store.append(id, 'created', { ...wakeRecord(source), provider, model: model ?? null, cwd, meta: cleanMeta, ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
       });
     } catch (err) {
       throw createdWrite ? postCreateFailure(err) : err;
     }
     try {
-      return this._createAfterRecord(id, { provider, model, cwd, prompt, systemPrompt, meta, serverPing, senderId, swapIfIdle, swapPredId });
+      return this._createAfterRecord(id, { ...wakeRecord(source), provider, model, cwd, prompt, systemPrompt, meta, serverPing, senderId, swapIfIdle, swapPredId });
     } catch (err) {
       throw postCreateFailure(err);
     }
@@ -1476,14 +1503,15 @@ export class Runner {
 
   // Solid867 M1: everything after the `created` record. A failure here answers 500 (postCreateFailure), never the 4xx a
   // pre-record refusal gets, so the VS server keeps the dispatch's waiver and slot reserved for the agent that may exist.
-  _createAfterRecord(id, { provider, model, cwd, prompt, systemPrompt, meta, serverPing, senderId, swapIfIdle, swapPredId }) {
+  _createAfterRecord(id, { provider, model, cwd, prompt, systemPrompt, meta, serverPing, senderId, swapIfIdle, swapPredId, ...source }) {
     if (swapIfIdle && swapPredId) (this._swapInFlight ??= new Map()).set(swapPredId, { successorId: id, startedAt: this._now() });
     const createProvenance = typeof senderId === 'string' && senderId ? { senderId } : {};
+    Object.assign(createProvenance, wakeRecord(source));
     if (serverPing === true) createProvenance.serverPing = true;
     if (prompt) this._appendInput(id, prompt, [], {}, createProvenance);
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
     const job = {
-      id, family: providerFamily(provider), needsTurn: !!prompt, kind: 'create', text: prompt, images: [], digest: isDigestMeta(meta), ...(isSlashText(prompt) ? { slash: true } : {}),
+      ...wakeRecord(source), id, family: providerFamily(provider), needsTurn: !!prompt, kind: 'create', text: prompt, images: [], digest: isDigestMeta(meta), ...(isSlashText(prompt) ? { slash: true } : {}),
       run: () => {
         const cur = this._fold(id)?.meta ?? meta; // a config change while this create sat queued must apply
         const launchModel = cur.model ?? model;
@@ -1555,6 +1583,7 @@ export class Runner {
     try { s = this.status(id); } catch { return null; }
     if (!s || s.status === 'exited' || s.exit || s.archivedAt) return null;
     const meta = s.meta ?? {};
+    const createdMeta = this.folds?.get(id)?.created?.meta; // status() populated the fold.
     if (isRetiredMeta(meta)) return null;
     const { role, lane, team, profile, labels } = identityOf(meta);
     const orphan = String(labels.orphan ?? '').trim().toLowerCase();
@@ -1563,7 +1592,8 @@ export class Runner {
     const digest = isDigestProfileLabel(profile) && !!digestFor;
     const overlord = role === 'lead' && !!lane && !!team && this.hubLane(team) === lane;
     const schedule = scheduleOf(meta); // idea-629: a schedule-spawned agent (trusted label, see scheduleOf)
-    return { id, role, lane, team, profile, digest, digestFor, status: s.status, overlord, schedule };
+    return { id, role, lane, team, digest, digestFor, status: s.status, overlord, schedule,
+      ...callerSpawnFields(meta, s.provider, createdMeta) };
   }
 
   // A lead that still counts for the lane: created, not exited, not archived, not retired, role lead, same team + lane.
@@ -1593,6 +1623,7 @@ export class Runner {
    * { allowed: true } when all preconditions hold, or { allowed: false, reason } when blocked.
    */
   canArchiveDirectPredecessor(caller, targetId) {
+    if (verifiedReadOnlySpawnCaller(caller)) return null;
     if (!caller || caller.role !== 'lead' || !caller.team || !caller.lane) return null;
     if (!targetId || targetId === caller.id) return null;
     let callerSt = null;
@@ -2225,7 +2256,7 @@ export class Runner {
       if (f.lastState !== 'queued' || this.live.get(id)?.inflight) return false;
       // All queued inputs are stale (a new input advances lastActivityTs).
       // Consume even own-turn groups, then use the normal recoverable failure.
-      this.store.append(id, 'inputs-consumed', { how: 'failed' });
+      this.store.append(id, 'inputs-consumed', { how: 'failed', ...wakeRecord(f.wake, ...(f.pending ?? [])) });
       this.queue = this.queue.filter((job) => job.id !== id);
       this._failJob({ id }, new Error(message));
     }
@@ -2544,7 +2575,7 @@ export class Runner {
         try { predTitle = this.status(id)?.meta?.title ?? null; } catch { /* best effort */ }
         this.store.append(id, 'bg-wake', { work, relayedTo: resolved.targetId });
         try {
-          this.send(resolved.targetId, bgWakeRelayText(id, work, predTitle), { origin: 'bg-wake' });
+          this.send(resolved.targetId, bgWakeRelayText(id, work, predTitle), { origin: 'bg-wake', backgroundFrom: id });
         } catch (err) {
           try { this.store.append(id, 'error', { message: `bg-wake relay to ${resolved.targetId}: ${err.message}` }); } catch { /* log gone */ }
         }
@@ -2856,7 +2887,7 @@ export class Runner {
   // a restart while both sit queued must not run an owed input (or a /compact) before the interrupted turn is continued.
   _pendingTexts(id, plan) {
     const inputs = this._fold(id)?.pending;
-    const items = Array.isArray(inputs) ? inputs.map((e) => ({ text: e.text, seq: e.seq, own: e.own === true, ...(e.resume === true ? { resume: true } : {}) })) : [];
+    const items = Array.isArray(inputs) ? inputs.map((e) => ({ ...mergeWakeFields(e), text: e.text, seq: e.seq, own: e.own === true, ...(e.resume === true ? { resume: true } : {}) })) : [];
     if (!items.length || items.map((e) => e.text).join('\n\n') !== plan.text) return [plan.text];
     return [...items.filter((e) => e.resume), ...items.filter((e) => !e.resume)];
   }
@@ -2868,16 +2899,17 @@ export class Runner {
   // are tagged now with one `inputs-held` line, so the turn before them does not read as their delivery.
   _turnJob(id, g, ownTurn) {
     const inputs = g.inputs ?? [];
-    if (!inputs.length || !(ownTurn || inputs.some((i) => i.own))) return {};
+    const origin = wakeRecord(...inputs);
+    if (!inputs.length || !(ownTurn || inputs.some((i) => i.own))) return origin;
     const untagged = ownTurn ? inputs.filter((i) => !i.own).map((i) => i.seq) : [];
     if (untagged.length) this.store.append(id, 'inputs-held', { seqs: untagged });
-    return { upTo: Math.max(...inputs.map((i) => i.seq)) };
+    return { ...origin, upTo: Math.max(...inputs.map((i) => i.seq)) };
   }
 
   // idea-869: logs that the job's inputs left the queue (delivered, failed or dropped), for the fold's pending (_turnJob).
   _consumed(job, how) {
     if (job.upTo === undefined) return;
-    try { this.store.append(job.id, 'inputs-consumed', { upTo: job.upTo, ...(how ? { how } : {}) }); } catch { /* log gone */ }
+    try { this.store.append(job.id, 'inputs-consumed', { ...wakeRecord(job), upTo: job.upTo, ...(how ? { how } : {}) }); } catch { /* log gone */ }
   }
 
   // idea-869: the inputs still owed to turns of their own (the fold's pending tagged `own`) that no job carries: the previous
@@ -2896,7 +2928,7 @@ export class Runner {
     const meta = f.meta ?? {};
     const stale = this.queueMaxAgeMs > 0 && Date.now() - (f.lastStatus?.ts ?? 0) > this.queueMaxAgeMs;
     return {
-      items: own.map((p) => ({ text: p.text, seq: p.seq, own: true })),
+      items: own.map((p) => ({ ...mergeWakeFields(p), text: p.text, seq: p.seq, own: true })),
       upTo: Math.max(...own.map((p) => p.seq)),
       owner: own.some((p) => isOwnerInputRow({ ...p, type: 'input' })),
       deliverable: !f.exit && !f.archived && !stale && !isRetiredMeta(meta) && !this._successorOf(id, meta),
@@ -3026,21 +3058,22 @@ export class Runner {
   // A queued job for it (recoverQueued's, a continue, a send) already brings it back: a second resume adds nothing.
   // A turn the previous runner cut continues (idea-126). Otherwise, for an adapter with lazyResume (claude, idea-122), there is
   // nothing to start: it is marked parked and the next send resumes the session.
-  resume(id) {
-    return this._withBudget(id, undefined, () => this._resumeAgent(id));
+  resume(id, origin = {}) {
+    return this._withBudget(id, undefined, () => this._resumeAgent(id, origin));
   }
 
-  _resumeAgent(id) {
+  _resumeAgent(id, origin = {}) {
     if (this.live.has(id) || this.queue.some((j) => j.id === id)) return true;
     // idea-3186 Race 2 (H3): refuse resume only for a lead caught mid-swap, not every retired lead.
     if (this._resolveRetiredLeadTarget(id).inSwap) return false;
     const parked = this._parkedSpec(id);
     const spec = parked ?? this._lostSpec(id);
     if (!spec) return false;
-    return this._wakeLocked(id, spec.cwd, () => this._resumeSpec(id, parked, spec)); // idea-3484b: never into a tree mid-sweep
+    return this._wakeLocked(id, spec.cwd, () => this._resumeSpec(id, parked, spec, origin)); // idea-3484b: never into a tree mid-sweep
   }
 
-  _resumeSpec(id, parked, spec) {
+  _resumeSpec(id, parked, spec, origin) {
+    if (origin?.wakeOrigins?.length) this.store.append(id, 'resume-origin', wakeRecord(origin));
     // idea-869: inputs owed to turns of their own that waited behind the turn the restart cut (_owedOwn), read before anything
     // below is logged. A fresh queued log is recoverQueued's/the next send's (_unstartedPlan carries all its inputs).
     const owed = this._unstartedPlan(id) ? null : this._owedOwn(id);
@@ -3071,7 +3104,7 @@ export class Runner {
   // handshake re-delivers the same text (a send coalesced into it included) instead of dropping it.
   _continueJob(id, spec, text, owner = false) {
     const job = {
-      id, spec, family: providerFamily(spec.provider), needsTurn: true, kind: 'send', owner, text, images: [],
+      ...wakeRecord(this._fold(id)?.wake), id, spec, family: providerFamily(spec.provider), needsTurn: true, kind: 'send', owner, text, images: [],
       run: () => { this._deliverJob(job); const e = this.live.get(id); if (e) e.continueJob = job; },
     };
     return job;
@@ -3224,7 +3257,7 @@ export class Runner {
   // leaving the native children orphaned. Only pids that probe saw under this agent are touched (never a remembered pid,
   // which Windows may have reused). The hold is dropped without the idea-112 wake (stopped on purpose, not finished) and
   // the agent goes through the normal after-turn park. Throws 404 (unknown), 409 (not live, mid-turn, no probe).
-  async stopBackground(id, { by = null } = {}) {
+  async stopBackground(id, { by = null, ...source } = {}) {
     const fail = (status, message) => Object.assign(new Error(message), { status });
     const entry = this.live.get(id);
     if (!entry) throw fail(this.store.exists(id) ? 409 : 404, this.store.exists(id) ? `agent ${id} is not live (no process tree)` : 'no such agent');
@@ -3244,7 +3277,7 @@ export class Runner {
     entry.heldWork = null; // no "your work finished" wake for work that was stopped
     entry.work = []; // just killed: not held (the after-turn park still probes fresh; a tree still dying re-holds, and the reality check drops it once dead)
     if (list.length) {
-      try { this.store.append(id, 'bg-stopped', { work: list, ...(by ? { by } : {}) }); } catch { /* log gone */ }
+      try { this.store.append(id, 'bg-stopped', { ...wakeRecord(source), work: list, ...(by ? { by } : {}) }); } catch { /* log gone */ }
       entry.bgStopNotice = bgStopNoticeText(list); // idea-230: if it stays live, its next send carries the notice (parked: folded from the log)
     }
     if (this._parkable(entry)) this._scheduleParkAfterTurn(id, entry);
@@ -3467,6 +3500,16 @@ export class Runner {
       }
     }
     const { clientMsgId } = opts;
+    // Scope follows the final destination, including guarded sends on behalf of an agent.
+    if (opts.verifiedCaller) {
+      const target = this.status(targetId);
+      if (!agentMay(opts.verifiedCaller, "input", target)) {
+        throw Object.assign(new Error(`${opts.verifiedCaller.id} may not input ${targetId}`), { status: 403 });
+      }
+      if (opts.activeTurnBehavior === "interrupt" && !agentMay(opts.verifiedCaller, "cancel", target)) {
+        opts = { ...opts, activeTurnBehavior: "steer" };
+      }
+    }
     const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
     const sendInput = () => {
       if (!source) return this._sendInput(targetId, text, opts);
@@ -3502,6 +3545,26 @@ export class Runner {
 
   _sendInput(id, text, opts) {
     const provenance = typeof opts.senderId === 'string' && opts.senderId ? { senderId: opts.senderId } : opts.origin === 'bg-wake' ? { origin: 'bg-wake' } : {}; // origin: a runtime wake (idea-112), never a caller's
+    // Internal continuations inherit the source turn. Fresh RPC inputs carry
+    // an explicit wake record, including an empty one for owner/server work.
+    const background = opts.origin === 'bg-wake';
+    const sourceId = background ? opts.backgroundFrom ?? id : id;
+    const source = background || (opts.wakeVersion == null && !opts.verifiedCaller)
+      ? this._fold(sourceId) : null;
+    let inherited = source?.wake;
+    if (background && sourceId !== id) {
+      if (!source?.created) throw Object.assign(new Error(READ_ONLY_SPAWN_ERROR), { status: 403 });
+      if (restrictedSpawnMeta(source.created.meta) || restrictedSpawnMeta(source.meta)) {
+        inherited = wakeRecord(inherited, agentWakeFields({ id: sourceId, readOnlySpawn: true }));
+      }
+      // A restricted relay can steer a live successor, never revive one.
+      const target = this.status(id);
+      if (!mayWake(inherited, opts) && (!this.live.has(id) || target?.archivedAt || target?.exit ||
+          !['running', 'idle'].includes(target?.status))) {
+        throw Object.assign(new Error(READ_ONLY_SPAWN_ERROR), { status: 403 });
+      }
+    }
+    Object.assign(provenance, wakeRecord(inherited, opts, opts.verifiedCaller && agentWakeFields(opts.verifiedCaller)));
     if (opts.serverPing === true) provenance.serverPing = true;
     // Persist the validated retry key so clients reconcile by exact identity even across restarts/chip rewrites.
     if (isClientMsgId(opts.clientMsgId)) provenance.clientMsgId = opts.clientMsgId;
@@ -3590,7 +3653,7 @@ export class Runner {
       return preDelivery ? { ...withSeq, ...this._deliveryMeta(preDelivery, pos) } : withSeq;
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
-    if (canInterrupt) this.cancel(id);
+    if (canInterrupt) this.cancel(id, "cancel", wakeRecord(provenance));
     const isServerPing = provenance.serverPing === true;
     const owner = !isServerPing && opts.owner === true;
     const family = live?.family ?? tail?.family ?? providerFamily(spec.provider);
@@ -3602,6 +3665,7 @@ export class Runner {
       const seq = this._appendInput(id, text, images, opts, provenance, tracked ? { ownTurn: true } : {}).seq;
       if (tracked && Number.isSafeInteger(seq)) queued.upTo = seq;
       queued.text = queued.text ? `${queued.text}\n\n${text}` : text;
+      Object.assign(queued, wakeRecord(queued, provenance));
       queued.needsTurn = true; // a create without a prompt now has one
       queued.images = [...(queued.images ?? []), ...images];
       if (owner && !queued.owner) {
@@ -3621,6 +3685,7 @@ export class Runner {
     // A job behind another job of this agent, or sent while its agent's turn is open and either side is a slash command (a
     // running /compact takes no other text; a /compact is never steered into a running plain turn), must be a turn of its own.
     const groups = turnGroups([...lead, text]);
+    const hasNotice = !!(spec?.retryText || spec?.drainNotice || bgStopNotice);
     const behind = mine.length > 0 || (live?.inflight > 0 && (live.slashTurn === true || slash || opts.queueAfterTurn === true));
     const mineAt = groups.length - 1; // the group this text lands in
     // An input that waits for a turn of its own is tagged (the fold keeps it owed through the turn before it: _turnJob).
@@ -3630,7 +3695,7 @@ export class Runner {
       ? { compactManaged: true, ...(opts.compactGuard.expectedSessionId ? { compactSessionId: opts.compactGuard.expectedSessionId } : {}) }
       : {};
     const seq = this._appendInput(id, text, images, opts, provenance, { ...(own ? { ownTurn: true } : {}), ...compactInputExtra }).seq;
-    if (!provenance.ownerInput && Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own });
+    if (!provenance.ownerInput && Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own, ...mergeWakeFields(provenance) });
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
       const job = {
@@ -3640,6 +3705,9 @@ export class Runner {
         ...(ownTurn ? { ownTurn: true } : {}),
         ...(provenance.ownerInput && i === mineAt ? { ownerInput: seq, ...(opts.resendOwnerInput ? { ownerResend: true } : {}) } : {}),
         ...this._turnJob(id, g, ownTurn),
+        // A leading notice runs because of this send, even when a slash keeps its input owed.
+        ...(i < mineAt && hasNotice && (i === 0 || !g.inputs?.length)
+          ? { noticeOrigin: wakeRecord(provenance), ...wakeRecord(...(g.inputs ?? []), provenance) } : {}),
         ...(i === 0 && opts.origin === 'bg-wake' && live?.handle ? { inPlace: true } : {}), // a runtime wake into its held live process (_admit)
         ...(opts.yieldHolds === false ? { yieldHolds: false } : {}), // internal (_forcePark's notice; the HTTP layer never passes it): makes room from idle agents only
         ...(opts.compactGuard && i === mineAt ? { compactGuard: opts.compactGuard, ...(Number.isSafeInteger(seq) ? { compactInputSeq: seq } : {}) } : {}), // H1/H2: re-verified on dequeue and stamps durable turn identity
@@ -3797,6 +3865,7 @@ export class Runner {
         return;
       }
     }
+    if (job.noticeOrigin?.wakeOrigins.length) this.store.append(job.id, 'resume-origin', job.noticeOrigin);
     const entry = this.live.get(job.id) ?? this._resume(job.id, job.spec, { yieldHolds: job.yieldHolds !== false, owner: job.owner === true });
     this._noteOverCap(job, entry);
     this._consumed(job); // idea-869: before the hand-off (a send that throws goes to _failJob, which drops them all the same)
@@ -3908,12 +3977,12 @@ export class Runner {
   // Live tail of every log append: fn(id, event). Returns the unsubscribe.
   subscribe(fn) { return this.store.onAppend(fn); }
 
-  cancel(id, reason = 'cancel') {
+  cancel(id, reason = 'cancel', origin = {}) {
     const entry = this.live.get(id);
     if (!entry?.handle) throw new Error(`agent ${id} is not running`);
     entry.cancelled = true;
     if (!entry.stopKilling && (!entry.stopCause || entry.stopCause === 'cancel')) entry.stopCause = reason;
-    this.store.append(id, 'cancel', reason && reason !== 'cancel' ? { reason } : {});
+    this.store.append(id, 'cancel', { ...origin, ...(reason && reason !== 'cancel' ? { reason } : {}) });
     entry.handle.cancel();
   }
 
@@ -4121,7 +4190,7 @@ export class Runner {
   // inflight count before touching queues, live handles, labels, or log. Returns `{ applied: false }` if state moved or a
   // prompt/turn is active/queued (or if already archived); otherwise marks `vs.auto-archived=1` (when `autoArchived: true`),
   // archives, and returns `{ applied: true }`.
-  archive(id, { ifTurns, ifLastSeq, autoArchived } = {}) {
+  archive(id, { ifTurns, ifLastSeq, autoArchived } = {}, origin = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const guarded = ifTurns !== undefined || ifLastSeq !== undefined;
     if (ifTurns !== undefined && !(Number.isSafeInteger(ifTurns) && ifTurns >= 0)) throw new Error('ifTurns must be a non-negative integer');
@@ -4168,7 +4237,7 @@ export class Runner {
         e.archiveWhenIdle = true;
         e.stopCause = 'archive';
         e.stopKilling = true;
-        try { this.cancel(id, 'archive'); } catch { /* already ending */ }
+        try { this.cancel(id, 'archive', origin); } catch { /* already ending */ }
         e.archiveTimer = setTimeout(() => { if (this.live.get(id) === e) this._stopKeepingSession(id, e, 'archive'); this._pump(); }, this.archiveKillMs); // hung or ignoring cancel
         e.archiveTimer.unref?.();
       }
@@ -4180,7 +4249,7 @@ export class Runner {
       this.store.append(id, 'meta', { patch: { labels: { 'vs.auto-archived': '1' } } });
     }
     this._failOwnerInputs(id);
-    this.store.append(id, 'archive', {});
+    this.store.append(id, 'archive', origin);
     for (const a of new Set(Object.values(this.adapters))) a.cleanup?.(id); // drop per-agent prompt file; a resume rewrites it
     let seat = false;
     try { seat = isSeatTranscript(this._fold(id)?.meta); } catch { /* unreadable log: nothing to scrub */ }
@@ -4208,7 +4277,7 @@ export class Runner {
   }
 
   // Undoes archive (an agent archived by mistake): the log keeps the archive event, `unarchive` supersedes it. Never resumes anything.
-  unarchive(id) {
+  unarchive(id, origin = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     this._registerWorktreeRun(() => {
       const cwd = this._fold(id)?.created?.cwd;
@@ -4226,7 +4295,7 @@ export class Runner {
       const live = this.live.get(id);
       this._clearArchive(live);
       if (live && live.stopCause === 'archive' && !live.killSent) { live.stopCause = null; live.stopKilling = false; }
-      this.store.append(id, 'unarchive', {});
+      this.store.append(id, 'unarchive', wakeRecord(origin));
       if (wasAutoArchived) (this._revivedRetired ??= new Set()).add(id);
     });
   }

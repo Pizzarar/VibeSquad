@@ -152,6 +152,26 @@ test('a parked Director is resumed by its Painter\'s send across park cycles and
     await backend.sendAgentPrompt(director.id, 'lead nudge', { senderId: lead.id, caller: { id: lead.id, token: runner.tokensById.get(lead.id) } });
     await backend.waitForFinish(director.id, 2000);
     assert.equal((await backend.getAgentTimeline(director.id)).at(-1).item.text, 'echo:lead nudge');
+
+    runner.park(director.id);
+    await backend.archiveAgent(director.id);
+    const outsider = await spawn('Other lead', 'Lead - Opus', { team: 'other', role: 'lead' });
+    for (const respawnedAs of ['', painter.id]) {
+      await backend.updateAgent(director.id, { labels: { respawnedAs } });
+      for (const caller of [asPainter.caller, { id: outsider.id, token: runner.tokensById.get(outsider.id) }]) {
+        await assert.rejects(() => backend.unarchiveAgent(director.id, { caller }), {
+          status: 403, message: `${caller.id} may not unarchive ${director.id}`,
+        });
+      }
+      for (const id of [director.id, 'rn-missing']) {
+        await assert.rejects(() => backend.unarchiveAgent(id, { caller: { id: painter.id, token: 'invalid' } }),
+          (err) => err.status === 403 && /agent token invalid/.test(err.message) && !err.successorId);
+      }
+    }
+    await assert.rejects(() => backend.unarchiveAgent('rn-missing', asPainter), { status: 404 });
+    await assert.rejects(() => backend.unarchiveAgent(director.id, {
+      caller: { id: lead.id, token: runner.tokensById.get(lead.id) },
+    }), { code: 'WORKER_SUPERSEDED', successorId: painter.id });
   } finally {
     runner.shutdown();
     server.close(); server.closeAllConnections?.();

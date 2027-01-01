@@ -251,6 +251,7 @@ test("laneOpenWork: parked cards (with or without parkedAt) and archived/handed-
 
 for (const [name, cards, expectKick, expectText] of [
   ["a parked card without parkedAt or parkUntil does not nudge", [{ id: "n1", title: "new", teamId: "vs", laneId: "bug", status: "parked" }], false, null],
+  ["r8 unstamped review card with missing source stays quiet", [{ id: "r8", title: "review", reviewMediums: { reviewerId: "rn-gone" }, teamId: "vs", laneId: "bug", status: "accepted" }], false, null],
   ["an explicitly parked card (parkedAt) does not", [{ id: "p1", title: "parked", teamId: "vs", laneId: "bug", status: "parked", parkedAt: "2026-11-21T08:00:00.000Z" }], false, null],
   ["an archived card does not", [{ id: "a1", title: "archived", teamId: "vs", laneId: "bug", status: "archived" }], false, null],
   ["an accepted card nudges", [{ id: "c1", title: "accepted", teamId: "vs", laneId: "bug", status: "accepted" }], true, /c1 accepted/],
@@ -762,6 +763,43 @@ test("runningLaneWorkers (idea-2871): a whitespace-only team or lane label count
   assert.equal(runningLaneWorkers([mk({ team: "   ", lane: "solid" })], target, blankTeam, "solid").length, 0);
   assert.equal(runningLaneWorkers([mk({ team: "t", lane: "   " })], target, "t", safeSegment("   ")).length, 0);
   assert.equal(runningLaneWorkers([mk({ team: "t", lane: "solid" })], target, "t", "solid").length, 1);
+});
+
+test("idle kick checks persisted work origins before choosing a card, plan or unit", async () => {
+  const { agentWakeFields } = await import("../server/wake-origin.mjs");
+  for (const actor of [null, { id: "r", role: "worker", profile: "Review" }, { id: "b", role: "brainstorm", modeId: "ask" }]) {
+    const denied = agentWakeFields(actor);
+    const s = setup({ deps: { openWork: () => [
+      { text: "idea-1", ...denied }, { text: "plan block Z1", ...denied }, { text: "unit", unit: denied },
+      { text: "allowed", ...agentWakeFields({ id: "lead", role: "lead" }) },
+    ] } });
+    await s.kick.tick();
+    s.advance(11 * MIN);
+    await s.kick.tick();
+    assert.deepEqual(s.sent, [{ id: "L", text: kickText("allowed") }]);
+  }
+});
+
+test("idle work reload checks card and exact brief revision independently", async () => {
+  const { briefOriginPath } = await import("../server/brief-origin.mjs");
+  const { agentWakeFields } = await import("../server/wake-origin.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  const file = path.join(home, "docs", "brainstorm", "bug.md");
+  const text = "- Z1 open\n";
+  const stamp = briefOriginPath(file, text, home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(stamp), { recursive: true });
+  fs.writeFileSync(file, text);
+  fs.writeFileSync(stamp, JSON.stringify(agentWakeFields({ id: "buddy", role: "brainstorm", modeId: "ask" })));
+  fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify([
+    { id: "idea-1", title: "unknown", teamId: "vs", laneId: "bug", ...agentWakeFields(null) },
+    { id: "idea-2", title: "restricted", teamId: "vs", laneId: "bug", status: "accepted",
+      ...agentWakeFields({ id: "r", role: "worker", profile: "Review" }) },
+  ]));
+  const read = () => laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: home, baseHome: home });
+  assert.deepEqual(await read(), []);
+  fs.writeFileSync(file, "- Z2 open\n");
+  assert.deepEqual(await read(), ["plan block Z2"]);
 });
 
 test("openSpecBlocks (idea-4525): ignores narrative rule bullets and accepts state fields and block headings", () => {

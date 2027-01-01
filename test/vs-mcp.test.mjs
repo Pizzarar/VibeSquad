@@ -154,7 +154,7 @@ function fakeCtx({ identity = { agentId: 'rn-caller', team: 'efi', lane: 'own', 
     exp14: false, // EXP14 ctx arm (result.ctx + worker-ctx-arm metric) is covered in exp14-ctx.test.mjs
     verifyAgent: async ({ id, token }) => {
       if (id !== claimed.agentId || token !== claimed.token) throw Object.assign(new Error('agent token invalid'), { status: 403 });
-      return { id, role: claimed.role, lane: claimed.lane, team: claimed.team };
+      return { id, role: claimed.role, profile: claimed.role === "worker" ? "Implement" : claimed.profile, lane: claimed.lane, team: claimed.team };
     },
     loadProfiles: async () => profiles,
     resolveProfile: async (name) => {
@@ -295,7 +295,7 @@ test('spawn_worker: cross-lane Lead alias uses the canonical target lane', async
 test('spawn_worker: lead request is an error (no downgrade) unless Buddy + own lane + Lead profile + no live lead', async () => {
   for (const role of ['worker', 'lead', '']) {
     const { ctx, runnerBackend } = leadCtx({ role });
-    await assert.rejects(askLead(ctx), /only a brainstorm/, role);
+    await assert.rejects(askLead(ctx), role ? /only a brainstorm/ : /unrecognized callers/, role);
     assert.equal(runnerBackend.calls.length, 0);
   }
   const live = leadCtx({ agents: [leadAgent('rn-live')] });

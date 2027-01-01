@@ -1378,7 +1378,7 @@ test("idea-3947 r13: saved note alone decides; owner records every claude-* mode
     );
     assert.equal(bu.labels[LEAD_MODEL_PICK_LABEL], undefined, "Buddy direct spawn drops note");
     const wk = spawnMetaForAgent(
-      { id: "rn-worker", role: "worker", team: "vibesquad", lane: "art" },
+      { id: "rn-worker", role: "worker", profile: "Implement", team: "vibesquad", lane: "art" },
       { role: "worker", lane: "art", labels: { [LEAD_MODEL_PICK_LABEL]: O55 } },
     );
     assert.equal(wk.labels[LEAD_MODEL_PICK_LABEL], undefined, "worker direct spawn drops note");

@@ -605,7 +605,7 @@ test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, c
     });
     try {
       await tw.evaluate({
-        id: buddyId,
+        wakeVersion: 1, wakeOrigins: [], id: buddyId,
         provider: "claude",
         status: "idle",
         cwd,
@@ -614,8 +614,8 @@ test("idea-3070: server-internal send sites (schedules, inbox, idle-lane-kick, c
       }, { source: "test" });
 
       // 6. server/lead-handoff.mjs (coordinator evaluateLead -> sendMessage wraps with serverPing: true)
-      await tw.coordinator.evaluateLead({
-        id: leadId,
+      await tw.evaluate({
+        wakeVersion: 1, wakeOrigins: [], id: leadId,
         provider: "claude",
         status: "idle",
         cwd,

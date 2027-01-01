@@ -1,3 +1,4 @@
+import { wakeRecord } from "./wake-record.mjs";
 // Runner entry point + local API. Loopback HTTP/JSON: any VS process (or curl) can talk to it,
 // it survives VS restarts, and needs no framing code.
 //   node runner/server.mjs [--port 0] [--dir <agent log dir>] [--home <runner home>]
@@ -23,6 +24,7 @@ import { OWNER_RESEND_CONFLICT } from '../server/input-provenance.mjs';
 import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { RUNNER_ENTRY, readDiskFilesBatch, runnerImportClosure } from '../server/runner-closure.mjs';
+import { agentWakeFields } from "../server/wake-origin.mjs";
 import { isForbiddenRealHome } from '../server/test-guard.mjs';
 import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent, validateCompactGuard } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
@@ -178,7 +180,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
   const resolveCaller = (req) => {
     const h = (k) => { const v = req.headers[k]; return Array.isArray(v) ? v[0] : v; };
     const agentId = String(h('x-vs-agent-id') ?? '').trim();
-    if (agentId) {
+    if (agentId || h('x-vs-agent-token') != null) {
       const v = runner.verifyAgent(agentId, String(h('x-vs-agent-token') ?? ''));
       return v ? { kind: 'agent', ...v } : { deny: 403, error: 'agent token invalid (x-vs-agent-id does not match x-vs-agent-token, or the agent is gone/retired)' };
     }
@@ -205,6 +207,16 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       const caller = resolveCaller(req);
       if (caller.deny) return json(res, caller.deny, { error: caller.error });
       const isAgent = caller.kind === 'agent';
+      let forwarded;
+      // Never deserialize agent-controlled provenance. Only the VS server
+      // (admin bearer) may forward additional origins across this boundary.
+      if (req.headers['x-vs-wake'] != null && (!isAgent || (token && tokenMatches(req.headers.authorization, token)))) {
+        try {
+          forwarded = JSON.parse(Buffer.from(req.headers['x-vs-wake'], 'base64url').toString());
+          if (forwarded?.wakeVersion !== 1 || !Array.isArray(forwarded.wakeOrigins)) throw new Error();
+        } catch { return forbid(res, 'invalid wake origin'); }
+      }
+      const origin = wakeRecord(forwarded, isAgent && agentWakeFields(caller));
       const declared = Number(req.headers['content-length'] ?? 0);
       const isInput = req.method === 'POST' && /^\/agents\/[^/]+\/input$/.test(req.url.split('?')[0]);
       if (declared > (isInput ? maxInputBytes : maxBodyBytes)) { res.setHeader('connection', 'close'); return json(res, 413, { error: 'request body too large' }); }
@@ -378,7 +390,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           if (pool) await checkBudget(pool, runner.budgetHome, model);
           // idea-3186 Race 4: if the coordinator/client disconnected while awaiting budget, do not commit an orphan create.
           if (res.destroyed || res.writableEnded || req.socket?.destroyed) return;
-          const nid = runner.create(b);
+          const nid = runner.create({ ...b, ...origin });
           let position;
           // Solid867 M1: the agent exists now; a failure past this point is a 5xx, never the catch's default 400 (read as "not created").
           try { position = runner.queuePosition(nid); } catch (err) { return json(res, 500, { error: err?.message || String(err) }); }
@@ -477,7 +489,8 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (resend !== undefined && (typeof resend?.agentId !== 'string' || !/^rn-[A-Za-z0-9_-]{1,64}$/.test(resend.agentId) || !Number.isSafeInteger(resend.seq))) {
           return json(res, 400, { error: 'Invalid owner message reference' });
         }
-        const send = pilotReceipt => runner.send(id, b.text, { images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
+        const send = pilotReceipt => runner.send(id, b.text, { ...origin, images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
+          ...(auditCaller ? { verifiedCaller: auditCaller } : {}),
           ...(!isAgent && typeof b.displayText === 'string' ? { displayText: b.displayText } : {}),
           ...(pilotReceipt ? { pilotReceipt } : {}), ...(b.steerOnly === true ? { steerOnly: true } : {}),
           ...(compactGuard ? { compactGuard } : {}),
@@ -501,7 +514,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (xsquad) {
           // Audit: every cross-Squad input lands in the sender's team log. Never fails the delivered send.
           const to = auditTarget.meta?.team ?? auditTarget.meta?.labels?.team;
-          try { teamLog({ team: auditCaller.team, lane: auditCaller.lane, agent: auditCaller.id, type: 'decision', text: `xsquad input ${auditCaller.id} (${auditCaller.team}) -> ${id} (${to})`, refs: [auditCaller.id, id] }); } catch (err) { console.error('xsquad audit log failed', err); }
+          try { teamLog({ ...agentWakeFields(auditCaller), team: auditCaller.team, lane: auditCaller.lane, agent: auditCaller.id, type: 'decision', text: `xsquad input ${auditCaller.id} (${auditCaller.team}) -> ${id} (${to})`, refs: [auditCaller.id, id] }); } catch (err) { console.error('xsquad audit log failed', err); }
         }
         return json(res, 202, { ok: true, ...pos, ...(senderId ? { senderId } : {}) });
       }
@@ -512,7 +525,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         }
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
         if (!scoped(res, caller, 'resume', id)) return;
-        if (!await runner.resume(id)) return json(res, 409, { error: 'agent cannot be resumed' });
+        if (!await runner.resume(id, origin)) return json(res, 409, { error: 'agent cannot be resumed' });
         return json(res, 202, { ok: true });
       }
       if (parts[2] === 'unwedge' && req.method === 'POST') {
@@ -527,13 +540,13 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
         if (!scoped(res, caller, 'stop-background', id)) return;
         try {
-          const r = await runner.stopBackground(id, { by: isAgent ? caller.id : 'admin' });
+          const r = await runner.stopBackground(id, { ...origin, by: isAgent ? caller.id : 'admin' });
           return json(res, 200, { ok: true, stopped: r.stopped, ...(r.spared ? { spared: r.spared, held: r.held } : {}) });
         } catch (err) { return json(res, err.status ?? 500, { error: String(err.message ?? err) }); }
       }
       if (parts[2] === 'cancel' && req.method === 'POST') {
         if (!scoped(res, caller, 'cancel', id)) return;
-        runner.cancel(id);
+        runner.cancel(id, "cancel", origin);
         return json(res, 202, { ok: true });
       }
       if (parts[2] === 'meta' && req.method === 'POST') {
@@ -556,6 +569,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       if (parts[2] === 'config' && req.method === 'POST') {
         const b = await readBody(req);
         if (!scoped(res, caller, 'config', id)) return;
+        if (isAgent && b?.modeId !== undefined) return forbid(res, 'only the owner may change mode');
         // The effective model is also the branch writer's provenance.
         if (isAgent && caller.role === 'worker' && b?.model !== undefined) {
           return forbid(res, 'a worker may not rewrite the recorded model');
@@ -583,12 +597,12 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (b?.ifTurns !== undefined) opts.ifTurns = b.ifTurns;
         if (b?.ifLastSeq !== undefined) opts.ifLastSeq = b.ifLastSeq;
         if (b?.autoArchived !== undefined) opts.autoArchived = b.autoArchived;
-        const r = runner.archive(id, opts);
+        const r = runner.archive(id, opts, origin);
         return json(res, 202, { ok: true, ...(r?.applied !== undefined ? { applied: r.applied } : {}) });
       }
       if (parts[2] === 'unarchive' && req.method === 'POST') {
         if (!scoped(res, caller, 'unarchive', id)) return;
-        await runner.unarchive(id);
+        await runner.unarchive(id, origin);
         return json(res, 202, { ok: true });
       }
       return json(res, 404, { error: 'not found' });
@@ -645,13 +659,13 @@ export function hubLaneReader(vsHome, env = process.env) {
 // one JSON line in <vsHome>/logs/<team>--<lane>.jsonl and <vsHome>/teams/<team>/log.jsonl.
 export function teamLogWriter(vsHome) {
   const seg = (v) => String(v ?? '').trim().replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'vibesquad';
-  return ({ team, lane, agent, type = 'metric', text, refs = [] }) => {
+  return ({ team, lane, agent, type = 'metric', text, refs = [], wakeOrigins }) => {
     const t = seg(team);
     const l = seg(lane || team);
     const laneFile = path.join(vsHome, 'logs', `${t}--${l}.jsonl`);
     const teamFile = path.join(vsHome, 'teams', t, 'log.jsonl');
     if (isForbiddenRealHome(laneFile) || isForbiddenRealHome(teamFile)) return;
-    const line = JSON.stringify({ ts: new Date().toISOString(), agent: String(agent || 'runner'), lane: l, type, text: String(text ?? '').trim(), refs: refs.map(String) }) + '\n';
+    const line = JSON.stringify({ wakeOrigins, ts: new Date().toISOString(), agent: String(agent || 'runner'), lane: l, type, text: String(text ?? '').trim(), refs: refs.map(String) }) + '\n';
     mkdirSync(path.dirname(laneFile), { recursive: true });
     appendFileSync(laneFile, line, 'utf8');
     mkdirSync(path.dirname(teamFile), { recursive: true });

@@ -169,7 +169,7 @@ export function createLeadHandoffCoordinator(deps?: Record<string, any>): {
     confirmedTakeovers: Set<string>;
   };
 };
-export const AGENT_HANDOFF_TRIGGERS: Readonly<Set<string>>;
+export const AGENT_HANDOFF_TRIGGERS: readonly string[];
 export function performLeadHandoffHttp(
   body?: Record<string, any>,
   rootDir?: string,

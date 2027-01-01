@@ -4454,7 +4454,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
 }
 
 /** Allowlist of handoff triggers an agent caller may invoke on /__vibesquad/lead-handoff (idea-3852, idea-3870). */
-export const AGENT_HANDOFF_TRIGGERS = Object.freeze(new Set(["self", "buddy", "overlord"]));
+export const AGENT_HANDOFF_TRIGGERS = Object.freeze(["self", "buddy", "overlord"]);
 
 function handoffRefusalText(value) {
   return typeof value === "string" ? value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").slice(0, 64) : "";
@@ -4463,7 +4463,7 @@ function handoffRefusalText(value) {
 /** opts: DI-only test/in-process hooks (agentsForTest, baseHome, readCompactOutcome; never read from an HTTP body; X1c, idea-3852, idea-3870). */
 export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { agentsForTest, baseHome, readCompactOutcome } = {}) {
   const forbid = (why) => Object.assign(new Error(`lead-handoff: forbidden: ${why}`), { status: 403 });
-  if (body.trigger !== undefined && body.trigger !== null && typeof body.trigger !== "string") {
+  if (body.trigger !== undefined && typeof body.trigger !== "string") {
     throw Object.assign(new Error("lead-handoff: trigger must be a string"), { status: 400 });
   }
   if (body.action !== undefined && body.action !== null && typeof body.action !== "string") {
@@ -4494,7 +4494,7 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       console.warn(`[vibesquad] lead-handoff: refused confirm caller=${callerId} target=${target}`);
       throw forbid(`only the successor (${target}) or the owner confirms its takeover, not ${callerId}`);
     }
-    if (!isConfirm && !isRetire && !AGENT_HANDOFF_TRIGGERS.has(rawTrigger)) {
+    if (!isConfirm && !isRetire && !AGENT_HANDOFF_TRIGGERS.includes(rawTrigger)) {
       const triggerText = handoffRefusalText(rawTrigger);
       console.warn(`[vibesquad] lead-handoff: refused agent caller=${callerId} trigger="${triggerText}"`);
       throw forbid(`agent callers may only use trigger self, buddy or overlord (got ${triggerText ? `"${triggerText}"` : "missing trigger"})`);
@@ -4776,7 +4776,7 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
 
     // idea-359: an explicit successor profile (default: inherit the old lead's). Validated here, before any spawn, so a bad
     // name is a clear 400 and never a silent inherit; the auto (token-threshold) triggers never take one.
-    const isManualTrigger = trigger === "self" || trigger === "buddy" || trigger === "overlord";
+    const isManualTrigger = AGENT_HANDOFF_TRIGGERS.includes(trigger);
     const requestedProfile = typeof body.profile === "string" ? body.profile.trim() : "";
     if (body.profile !== undefined && body.profile !== null && typeof body.profile !== "string") {
       throw Object.assign(new Error("lead-handoff: profile must be a string"), { status: 400 });

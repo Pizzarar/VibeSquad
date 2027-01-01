@@ -313,7 +313,7 @@ function harness(
   return {
     stop,
     archivedIds,
-    scanLogs: (stop as any).scanLogs as (baseline?: boolean) => void,
+    scanLogs: (stop as any).scanLogs as (baseline?: boolean) => Promise<void> | null | undefined,
     sweepStaleDigests: (stop as any).sweepStaleDigests as (now?: number) => Promise<string[]>,
     sweepDoneWorkers: (stop as any).sweepDoneWorkers as (now?: number) => Promise<string[]>,
     sweepDoneWorkersReport: (stop as any).sweepDoneWorkersReport as (o?: { apply?: boolean; now?: number }) => Promise<any>,
@@ -3375,6 +3375,8 @@ test(
       assert.equal(r2?.redirected, true);
       assert.equal(r2?.targetAgentId, "live-lead");
       // Two auto-archived role=lead agents in dup -> send to loser redirects to winner.
+      await assert.rejects(h.beforeSend({ agentId: "dup-old", senderAgentId: "worker", prompt: "question" }), { status: 403 });
+      agents.get("worker").labels.profile = "Implement";
       const r3 = await h.beforeSend({ agentId: "dup-old", senderAgentId: "worker", prompt: "question" });
       assert.equal(r3?.redirected, true);
       assert.equal(r3?.targetAgentId, "dup-win");
@@ -5325,6 +5327,11 @@ test(
     });
     try {
       await h.onTurnEnded(agents.get("lead-1"));
+      // A persisted agent origin still applies after watcher reload and debounce.
+      writeFileSync(logFile, JSON.stringify({
+        ts: finishedAt, agent: "w-silent", lane: "vibesquad", type: "done", text: "blocked",
+        refs: ["w-silent"], wakeOrigins: [{ id: "review", role: "worker", profile: "Review" }],
+      }) + "\n", { flag: "a" });
       // 1. Append a silent [done] entry while startWatcher is live: must neither wake lead nor trigger auto-close.
       writeFileSync(
         logFile,
@@ -5828,3 +5835,62 @@ test(
     }
   }),
 );
+
+for (const scenario of ["before bind", "mixed chunk", "immediate turn end"]) {
+  test(`r11 log scan: ${scenario}`, withEnv(async ({ vsHome, briefRoot }) => {
+    const worker = { id: "rn-report", title: "W", cwd: CWD, status: "idle", provider: "claude",
+      wakeVersion: 1, wakeOrigins: [], labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } };
+    const h = harness(new Map([[worker.id, worker], ["rn-source", { ...worker, id: "rn-source" }]]), { briefRoot, watchSets: {} });
+    try {
+      const plugin = h.stop as any;
+      const seen: string[] = [];
+      plugin.watchSets.onLogEntry = (_team: string, entry: any) => { seen.push(entry.text); return []; };
+      const dir = join(vsHome, "teams", "vibesquad");
+      mkdirSync(dir, { recursive: true });
+      const line = (text: string, refs: any = [], type = "decision") =>
+        JSON.stringify({ ts: new Date().toISOString(), lane: "vibesquad", agent: "plugin", refs, type, text }) + "\r\n";
+      const ref = h.paseo.agents.ref;
+      h.paseo.agents.ref = id => {
+        const r = ref(id);
+        return { ...r, async refresh() {
+          if (id === "rn-source" && scenario === "immediate turn end") await new Promise(resolve => setTimeout(resolve, 40));
+          else await new Promise<void>(resolve => setImmediate(resolve));
+          return r.refresh();
+        } };
+      };
+      if (scenario !== "before bind") plugin.setPaseo(h.paseo);
+      writeFileSync(join(dir, "log.jsonl"), line("first 🪲") + line("PASS", ["rn-source", worker.id], "done") +
+        line("missing", ["rn-unknown"]) + line("invalid", {}) + line("last"));
+      h.scanLogs(false);
+      if (scenario === "before bind") {
+        h.scanLogs(false);
+        assert.deepEqual(seen, ["first 🪲"]);
+        plugin.setPaseo(h.paseo);
+      }
+      if (scenario === "immediate turn end") {
+        await h.onTurnEnded(worker);
+        assert.deepEqual(h.archivedIds, [worker.id]);
+      }
+      await h.scanLogs(false);
+      assert.deepEqual(seen, ["first 🪲", "PASS", "last"]);
+    } finally { h.stop?.(); }
+  }));
+}
+
+test("r11 redirect preserves readOnlySpawn after a mode change", withEnv(async ({ briefRoot }) => {
+  const agents = new Map<string, any>(["sender", "old", "new"].map((id, ord) => [id, {
+    id, title: id, cwd: briefRoot, status: "idle", modeId: "auto",
+    ...(ord ? { archivedAt: new Date().toISOString() } : { readOnlySpawn: true }),
+    labels: { team: "vibesquad", lane: "dup", role: ord ? "lead" : "worker", ord: String(ord),
+      ...(ord ? { "vs.auto-archived": "1" } : { profile: "Implement" }) },
+  }]));
+  const h = harness(agents, { briefRoot });
+  try {
+    (h.stop as any).setPaseo(h.paseo);
+    const send = () => h.beforeSend({ agentId: "old", senderAgentId: "sender", prompt: "question" });
+    await assert.rejects(send(), { status: 403 });
+    assert.equal(h.sent.length, 0);
+    agents.get("sender").readOnlySpawn = false;
+    assert.equal((await send())?.targetAgentId, "new");
+  } finally { h.stop?.(); }
+}));

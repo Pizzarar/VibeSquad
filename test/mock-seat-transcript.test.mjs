@@ -43,7 +43,7 @@ async function setup() {
   const runner = new Runner({ dir: path.join(tmp(), "agents"), adapters: { claude: textOnlyAdapter() }, parkGraceMs: 60_000, bgProbe: null });
   const mk = (meta) => runner.create({ provider: "claude", cwd: process.cwd(), meta });
   const lead = mk({ team: "sq", lane: "art", role: "lead", labels: {} });
-  const worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": lead } });
+  const worker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": lead } });
   const seat = mk({ role: "worker", profile: "Implement", labels: { ...SEAT_LABELS } });
   const plain = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": lead } });
   for (const id of [seat, plain]) runner.send(id, `PROMPT ${SECRET_IN}`);
@@ -192,7 +192,7 @@ test("H1 unit: redactors keep structure, drop content, are idempotent", () => {
 test("M1: agent callers cannot spawn with the seat markers; the owner-internal path (no caller) and normal spawns still work", () => {
   const callers = [
     { id: "rn-l", role: "lead", team: "sq", lane: "art" },
-    { id: "rn-w", role: "worker", team: "sq", lane: "art" },
+    { id: "rn-w", role: "worker", profile: "Implement", team: "sq", lane: "art" },
     { id: "rn-o", role: "lead", team: "sq", lane: "sq" },
   ];
   const attempts = [
@@ -238,7 +238,7 @@ test("M1 runner HTTP: an agent POST /agents or /meta with the seat markers is 40
   assert.equal(agentOnly.status, 403, agentOnly.text);
   const clr = await post(ids.lead, `/agents/${ids.seat}/meta`, { labels: { "vs.tools": "all", mockSeat: "0" } });
   assert.equal(clr.status, 403, clr.text);
-  assert.throws(() => spawnMetaForAgent({ id: ids.worker, role: "worker", team: "sq", lane: "art" }, { labels: { "vs.tools": "none" } }), { status: 403 });
+  assert.throws(() => spawnMetaForAgent({ id: ids.worker, role: "worker", profile: "Implement", team: "sq", lane: "art" }, { labels: { "vs.tools": "none" } }), { status: 403 });
   assert.equal(runner.status(ids.seat).meta?.labels?.mockSeat ?? runner.status(ids.seat).labels?.mockSeat, "1");
 });
 
