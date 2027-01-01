@@ -59,7 +59,7 @@ import { isForbiddenRealHome } from "./test-guard.mjs";
 import { canCompact } from "./compact-step.mjs";
 import { PROVIDERS, capBlocksModel, isLeadUpgradeProvider, leadDefaultProvider, leadRequestOnlyModel } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
-import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
+import { laneControllerOf, projectControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { loadRegistry } from "./registry-resolve.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "./exp-lead-boot.mjs";
@@ -1650,13 +1650,27 @@ export async function sendPilotChat(agent, list, text, send, { rootDir = REPO_RO
   });
 }
 
+function isActiveOneChatReplyScope(scope, teams) {
+  if (!scope || !usesContextChips(scope.teamId, scope.laneId, { teams })) return false;
+  if (projectControllerOf(scope.teamId, { teams }) !== "one-chat") return true;
+  const team = (Array.isArray(teams) ? teams : []).find(
+    (t) => t?.id && String(t.id).toLowerCase() === String(scope.teamId).toLowerCase(),
+  );
+  if (!team) return false;
+  const lane = (team.lanes ?? []).find(
+    (l) => l?.id && String(l.id).toLowerCase() === String(scope.laneId).toLowerCase(),
+  );
+  return Boolean(lane && isHubLane(team, lane));
+}
+
 export async function resumePilotLead(agent, roster, refresh, send, { rootDir = REPO_ROOT, baseHome } = {}) {
   if (agent.labels?.role !== "lead") return;
   const scope = pilotLaneScope(agent, rootDir);
-  if (!scope) return;
+  if (!scope || !isActiveOneChatReplyScope(scope, loadTeamsRegistry(rootDir))) return;
   return withReplyLane({ ...scope, baseHome }, async lane => {
     const fresh = await refresh(agent.id);
-    if (fresh?.id !== agent.id || !liveReplyLead(fresh, scope, loadTeamsRegistry(rootDir))) return;
+    const freshTeams = loadTeamsRegistry(rootDir);
+    if (fresh?.id !== agent.id || !liveReplyLead(fresh, scope, freshTeams) || !isActiveOneChatReplyScope(scope, freshTeams)) return;
     if (String(fresh?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) return;
     if (!lane.targetFor(agent.id).block) return;
     const chips = pilotLaneChipsFor(fresh, roster, { rootDir, baseHome });
