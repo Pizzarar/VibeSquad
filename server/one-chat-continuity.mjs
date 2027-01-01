@@ -2,6 +2,7 @@
 // Keeps One Chat lanes moving across parallel jobs, queued independent/follow-on work,
 // lead handoffs, and server/runner restarts without waiting for the owner — while strictly
 // preserving holds, studio caps, spend caps, dependencies, promise auth, restart drains, and hard gates.
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -25,7 +26,7 @@ import {
   resumePilotLead,
   safeSegment,
 } from "./lead-handoff.mjs";
-import { liveReplyLead } from "./owner-replies.mjs";
+import { liveReplyLead, readReplyReceipt } from "./owner-replies.mjs";
 import { quietHoursRefusal } from "./quiet-hours.mjs";
 import { ownerGone } from "./restart-records.mjs";
 import { allocateSlots, studioConfigWithEnv } from "./studio-allocator.mjs";
@@ -234,6 +235,21 @@ export function selectLiveLead(laneLeadAgents, allAgents) {
 function normProgressField(val) {
   if (val == null || val === "") return "";
   return String(val).replace(/\s+/g, " ").trim();
+}
+
+function restartReplyFingerprint(lead, receipt, target) {
+  if (!lead?.id || !target?.block) return null;
+  const blockHash = createHash("sha256").update(target.block).digest("hex").slice(0, 16);
+  const status = String(lead.status ?? "").trim().toLowerCase();
+  return JSON.stringify([
+    lead.id,
+    status,
+    receipt?.gen ?? "",
+    blockHash,
+    receipt?.reply?.seq ?? null,
+    target.adopted ?? "",
+    target.ack ?? null,
+  ]);
 }
 
 function workProgressFingerprint(w) {
@@ -558,6 +574,7 @@ export function createOneChatContinuity({
           lastAt: clamp(rec.lastAt),
           nextRetryAt: Math.min(rec.nextRetryAt, startedAt + sendFailMaxMs),
           lastError: typeof rec.lastError === "string" ? rec.lastError : "",
+          ...(typeof rec.fingerprint === "string" ? { fingerprint: rec.fingerprint } : {}),
         });
       }
       savedJson = serializeState();
@@ -586,7 +603,7 @@ export function createOneChatContinuity({
     return nowMs < rec.nextRetryAt;
   }
 
-  function recordSendFailure(failKey, nowMs, errText) {
+  function recordSendFailure(failKey, nowMs, errText, { fingerprint } = {}) {
     const prev = sendFailures.get(failKey);
     const count = (prev?.count ?? 0) + 1;
     const delayMs = Math.min(sendFailBaseMs * (2 ** Math.max(0, count - 1)), sendFailMaxMs);
@@ -596,6 +613,7 @@ export function createOneChatContinuity({
       lastAt: nowMs,
       nextRetryAt: nowMs + delayMs,
       lastError: String(errText ?? "").slice(0, 200),
+      ...(typeof fingerprint === "string" ? { fingerprint } : {}),
     };
     sendFailures.set(failKey, next);
     return { ...next, delayMs };
@@ -834,7 +852,7 @@ export function createOneChatContinuity({
     }
     if (allAgents.length > 0) {
       for (const fk of [...sendFailures.keys()]) {
-        const targetKey = fk.replace(/^(?:wake|escalate):/, "");
+        const targetKey = fk.replace(/^(?:wake|escalate|restart-reply):/, "");
         if (targets.has(targetKey)) continue;
         const [tKey, lKey] = targetKey.split("/");
         const team = teamById.get(tKey);
@@ -914,23 +932,76 @@ export function createOneChatContinuity({
       });
       if (initialGates.laneBlocked) continue;
 
-      try {
-        const resumed = await resumePilotLead(
-          lead,
-          allAgents,
-          async (id) => {
-            if (checkDrained(id, teamId, homeDir, now())) return null;
-            return (await freshAgent(id)) ?? lead;
-          },
-          (msg, sendOpts) => send(lead.id, msg, { ...sendOpts, serverPing: true }),
-          { rootDir, baseHome },
-        );
-        if (resumed?.ok) {
-          results.push({ teamId, laneId, leadId: lead.id, action: "restart-reply" });
-          continue;
+      const restartFailKey = `restart-reply:${k}`;
+      const restartReceipt = readReplyReceipt({ teamId, laneId, baseHome });
+      const restartTarget = restartReceipt?.targets?.find((t) => t?.id === lead.id) ?? null;
+      const restartHasPending = Boolean(restartTarget?.block || restartReceipt?.pending);
+      const restartFp = restartReplyFingerprint(lead, restartReceipt, restartTarget);
+      const prevRestartFail = sendFailures.get(restartFailKey);
+      if (prevRestartFail) {
+        if (!restartHasPending || (prevRestartFail.fingerprint && prevRestartFail.fingerprint !== restartFp)) {
+          sendFailures.delete(restartFailKey);
         }
-      } catch (err) {
-        console.warn(`[vibesquad] one-chat-continuity: resumePilotLead failed for ${teamId}/${laneId}: ${err?.message ?? err}`);
+      }
+
+      if (!isSendBackedOff(restartFailKey, t0)) {
+        let restartSendCalled = false;
+        let restartSendResult = null;
+        try {
+          const resumed = await resumePilotLead(
+            lead,
+            allAgents,
+            async (id) => {
+              if (checkDrained(id, teamId, homeDir, now())) return null;
+              return (await freshAgent(id)) ?? lead;
+            },
+            async (msg, sendOpts) => {
+              restartSendCalled = true;
+              restartSendResult = await send(lead.id, msg, { ...sendOpts, serverPing: true });
+              return restartSendResult;
+            },
+            { rootDir, baseHome },
+          );
+          if (resumed?.ok) {
+            sendFailures.delete(restartFailKey);
+            results.push({ teamId, laneId, leadId: lead.id, action: "restart-reply" });
+            continue;
+          }
+          if (resumed && resumed.ok === false) {
+            const redirectedTo = restartSendResult?.redirectedTo;
+            const reason = redirectedTo ? "redirected" : "not-delivered";
+            const errDetail = redirectedTo
+              ? `redirectedTo:${redirectedTo}`
+              : (restartSendResult?.delivered === false ? "delivered:false" : "not-accepted");
+            const failInfo = recordSendFailure(restartFailKey, now(), errDetail, { fingerprint: restartFp });
+            console.warn(
+              `[vibesquad] one-chat-continuity: resumePilotLead ${reason} for ${teamId}/${laneId} (${lead.id}, attempt ${failInfo.count}, retry in ${Math.round(failInfo.delayMs / 1000)}s): ${errDetail}`,
+            );
+            try {
+              await log({
+                teamId,
+                laneId,
+                type: "metric",
+                text: `one-chat-restart-reply-failed lead=${lead.id} reason=${reason} failCount=${failInfo.count} retryIn=${Math.round(failInfo.delayMs / 1000)}s`,
+              });
+            } catch {}
+          }
+        } catch (err) {
+          const reason = restartSendCalled ? "send-error" : "resume-error";
+          const errDetail = err?.message ?? String(err);
+          const failInfo = recordSendFailure(restartFailKey, now(), errDetail, { fingerprint: restartFp });
+          console.warn(
+            `[vibesquad] one-chat-continuity: resumePilotLead failed for ${teamId}/${laneId} (${lead.id}, attempt ${failInfo.count}, retry in ${Math.round(failInfo.delayMs / 1000)}s): ${errDetail}`,
+          );
+          try {
+            await log({
+              teamId,
+              laneId,
+              type: "metric",
+              text: `one-chat-restart-reply-failed lead=${lead.id} reason=${reason} failCount=${failInfo.count} retryIn=${Math.round(failInfo.delayMs / 1000)}s`,
+            });
+          } catch {}
+        }
       }
 
       // 2) Promote eligible queued work through studio-allocator ONLY when a queued item can actually fit
