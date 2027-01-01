@@ -1,6 +1,7 @@
 import './setup/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { BALANCE_ERROR_RE, PAYMENT_REQUIRED, isBillingError, providerLimitKind } from '../runner/provider-limit.mjs';
 import { providerFaultOf, capProviderOnUpstreamExit } from '../server/backend/runner-backend.mjs';
 import { quotaBoundaryState } from '../server/provider-failover.mjs';
 
@@ -48,4 +49,24 @@ test('W4: quota boundary separates the charged pool from writer lineage and fail
   assert.equal(q.family, 'claude');
   assert.equal(q.resetAt, null);
   assert.equal(quotaBoundaryState({ provider: 'opencode', model: 'opencode-go/unknown' }).taskBoundaryFallbackEligible, false);
+});
+
+test('idea-4638: PAYMENT_REQUIRED ignores duration phrases like "after 402 ms" and BALANCE_ERROR_RE matches "insufficient credits"', () => {
+  for (const msg of ['timeout after 402 ms', 'retrying after 402 seconds', 'after: 402 ms', 'exit code 402']) {
+    assert.equal(PAYMENT_REQUIRED.test(msg), false, msg);
+    assert.equal(providerLimitKind(msg), null, msg);
+    assert.equal(isBillingError(msg), false, msg);
+  }
+  for (const msg of ['HTTP 402', 'HTTP/1.1 402', 'status: 402', 'opencode exited (code 1) after: 402']) {
+    assert.equal(PAYMENT_REQUIRED.test(msg), true, msg);
+    assert.equal(providerLimitKind(msg), 'confirmed-quota-exhausted', msg);
+    assert.equal(isBillingError(msg), true, msg);
+  }
+  assert.equal(BALANCE_ERROR_RE.test('Insufficient credits. Please add credits.'), true);
+  assert.equal(BALANCE_ERROR_RE.test('insufficient credit score'), false);
+  // Real HTTP 402 always counts as billing even with a task-side error_* subtype.
+  assert.equal(isBillingError('API failure', { status: 402, subtype: 'error_during_execution' }), true);
+  assert.equal(isBillingError('API failure', { status: '402', subtype: 'error_max_turns' }), true);
+  assert.equal(isBillingError('Insufficient credits', { status: 500, subtype: 'error_max_turns' }), false);
+  assert.equal(isBillingError('Insufficient credits', { subtype: 'error_max_turns' }), false);
 });

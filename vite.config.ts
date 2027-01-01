@@ -118,6 +118,13 @@ export default defineConfig(({ mode }) => {
   if (isRemoteBuild) process.env.VITE_VS_REMOTE = "1";
   const trySandboxEntry = join(rootDir, "try-sandbox.html");
   const hasTrySandbox = isRemoteBuild && existsSync(trySandboxEntry);
+  const floorPreviewEntry = join(rootDir, "floor-supervision-preview.html");
+  const hasFloorPreview = !isRemoteBuild && existsSync(floorPreviewEntry);
+  const buildInput: Record<string, string> | undefined = hasTrySandbox
+    ? { index: join(rootDir, "index.html"), "try-sandbox": trySandboxEntry }
+    : hasFloorPreview
+      ? { index: join(rootDir, "index.html"), "floor-supervision-preview": floorPreviewEntry }
+      : undefined;
 
   return {
     base: isRemoteBuild ? process.env.VITE_BASE_PATH || "./" : "/",
@@ -133,16 +140,7 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: isRemoteBuild ? "dist-remote" : "dist",
       emptyOutDir: true,
-      ...(hasTrySandbox
-        ? {
-            rollupOptions: {
-              input: {
-                index: join(rootDir, "index.html"),
-                "try-sandbox": trySandboxEntry,
-              },
-            },
-          }
-        : {}),
+      ...(buildInput ? { rollupOptions: { input: buildInput } } : {}),
     },
     server: {
       port: 5180,

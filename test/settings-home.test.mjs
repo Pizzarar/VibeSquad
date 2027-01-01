@@ -33,6 +33,7 @@ test("defaults: every pref has a default that passes its own validation", () => 
   assert.equal(P.getPref("app.restoreLastView"), true);
   assert.equal(P.getPref("chat.timestampFormat"), "relative");
   assert.equal(P.getPref("notify.finished"), true, "push already sent finished; default keeps it");
+  assert.equal(P.getPref("notify.usageAlert"), true, "usage-alert pushes default on");
 });
 
 test("set persists to vs.prefs.v1 and survives a reload", () => {
@@ -415,6 +416,11 @@ test("push filter (server): per-event toggles persist in settings.json and gate 
     assert.equal(pushKindEnabled("finished", ev), true, "unset = send");
     assert.equal(pushKindEnabled("error", { errored: false }), false);
     assert.equal(pushKindEnabled("error", undefined), true);
+    assert.equal(pushKindEnabled("usage-alert", undefined), true, "usage-alert defaults on");
+    assert.equal(pushKindEnabled("usage-alert", { usageAlert: false }), false, "usage-alert honors usageAlert=false");
+    assert.equal(pushKindEnabled("usage-alert", { usageAlert: true }), true);
+    US.saveUserSettings({ pushEvents: { ...ev, usageAlert: false } }, home);
+    assert.deepEqual(US.loadUserSettings(home).pushEvents, { permission: true, needsYou: false, usageAlert: false });
     assert.equal(pushKindEnabled("something-new", { permission: false }), true, "unknown kind = send");
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -426,7 +432,8 @@ test("push filter (server): per-event toggles persist in settings.json and gate 
 });
 
 test("push filter (client): toggles sync through /__vibesquad/settings; copy no longer says push ignores them", () => {
-  assert.deepEqual(P.pushEventsFromPrefs({ "notify.permission": true, "notify.needsYou": false, "notify.finished": true, "notify.errored": false }), { permission: true, needsYou: false, finished: true, errored: false });
+  assert.deepEqual(P.pushEventsFromPrefs({ "notify.permission": true, "notify.needsYou": false, "notify.finished": true, "notify.errored": false, "notify.usageAlert": true }), { permission: true, needsYou: false, finished: true, errored: false, usageAlert: true });
+  assert.deepEqual(P.pushEventsFromPrefs({ "notify.permission": true, "notify.needsYou": false, "notify.finished": true, "notify.errored": false, "notify.usageAlert": false }), { permission: true, needsYou: false, finished: true, errored: false, usageAlert: false });
   const n = src("notifications.tsx");
   assert.match(n, /\(opts\?\.fetchFn \?\? fetch\)\("\/__vibesquad\/settings", \{ method: "POST"[^)]*JSON\.stringify\(\{ pushEvents \}\)/);
   assert.match(n, /subscribePrefs\(syncPushEvents\)/);

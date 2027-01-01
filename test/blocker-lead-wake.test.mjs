@@ -3,13 +3,16 @@
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { poolIds } from "../server/headroom-spill.mjs";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { createRestartRequest, createRestartRequestLoop } from "../server/restart-request.mjs";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { appendVsLogEntry } from "../server/brainstorm.mjs";
+import { openDecisions } from "../server/decisions.mjs";
 import { noteLaneSpawnOutcome, spawnStreakPath } from "../server/spawn-streak.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
 import { USER_PROFILES } from "./helpers/route-golden.mjs";
@@ -286,6 +289,62 @@ test("L3: model-drift blocker routes to hub lane vibesquad and wakes the Overlor
     const wake = await until(() => h.sent.find((s) => s.to === ove.id), 4000, "model-drift Overlord wake");
     assert.match(wake.text, /lane vibesquad: \[blocker\] Model drift: opencode lists zzz\/new-drift-model/);
     assert.equal(wake.opts?.serverPing, true);
+  } finally {
+    h.stop();
+  }
+}));
+
+test("idea-4638 L3: billing spawn hold logs money needs-you (no blocker wake) and closes it when a worker completes", withSandbox(async (sb) => {
+  const lead = makeLead("rn-bug-lead", sb.repo, "bug-chaser");
+  const h = makeHarness(sb, new Map([[lead.id, lead]]));
+  try {
+    h.scanLogs(true);
+    const file = spawnStreakPath({ VIBESQUAD_HOME: sb.home });
+    for (let i = 1; i <= 3; i++) {
+      await noteLaneSpawnOutcome({
+        team: "vibesquad",
+        lane: "bug-chaser",
+        agentId: `rn-dead${i}`,
+        outcome: "failed",
+        error: "Insufficient credits. This account never purchased credits.",
+      }, { file });
+    }
+    const backend = {
+      createAgent: async () => assert.fail("held lane must refuse worker spawn"),
+      sendAgentPrompt: async () => {},
+      fetchAgents: async () => ({ entries: [] }),
+    };
+    const ctx = createContext({
+      env: { VIBESQUAD_HOME: sb.home, VS_EXP6_END: "2999-01-01T00:00:00Z" },
+      ...verifiedIdentity({ agentId: lead.id, team: "vibesquad", lane: "bug-chaser", role: "lead" }, { backend, teams: sb.teams }),
+      cwd: sb.repo,
+      teams: sb.teams,
+      loadProfiles: async () => USER_PROFILES,
+      withBackend: async (_t, fn) => fn(backend),
+      findLiveLeads: async () => [],
+      writeLog: async (entry) => {
+        const res = appendVsLogEntry({ teamId: "vibesquad", laneId: "bug-chaser", agent: lead.id, ...entry }, { homeDir: sb.home });
+        return res.entry;
+      },
+    });
+    await assert.rejects(() => callTool(ctx, "spawn_worker", { title: "w", prompt: "go", profile: "Implement", labels: { ab: "pin" } }), /SPAWN HOLD lane bug-chaser/);
+    h.scanLogs(false);
+    await wait(80);
+    assert.equal(h.sent.filter((s) => s.to === lead.id).length, 0, "money needs-you must not emit a blocker lead wake");
+
+    const logFile = path.join(sb.home, "teams", "vibesquad", "log.jsonl");
+    const readEntries = () => readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const before = openDecisions({ squads: [{ id: "vibesquad", name: "VibeSquad", entries: readEntries() }], agents: [lead], teams: sb.teams });
+    assert.equal(before.length, 1);
+    assert.equal(before[0].gate, "money");
+
+    const rb = new RunnerBackend({ client: { home: path.join(sb.home, "runner") }, hooks: false, buildPrefix: async () => "" });
+    rb.spawnStreakFile = file;
+    rb.homeDir = sb.home;
+    await rb._noteSpawnOutcome({ team: "vibesquad", lane: "bug-chaser", agentId: "rn-ok", outcome: "completed" });
+
+    const after = openDecisions({ squads: [{ id: "vibesquad", name: "VibeSquad", entries: readEntries() }], agents: [lead], teams: sb.teams });
+    assert.equal(after.length, 0, "money needs-you must close once the hold clears");
   } finally {
     h.stop();
   }

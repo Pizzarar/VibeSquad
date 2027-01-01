@@ -398,7 +398,7 @@ export async function sendTestPush(overrides = {}) {
   return broadcastWebPush(payload);
 }
 
-const PUSH_KIND_PREF = { permission: "permission", "needs-you": "needsYou", [LEGACY_NEEDS_LABEL]: "needsYou", finished: "finished", error: "errored" };
+const PUSH_KIND_PREF = { permission: "permission", "needs-you": "needsYou", [LEGACY_NEEDS_LABEL]: "needsYou", finished: "finished", error: "errored", "usage-alert": "usageAlert" };
 
 /** Settings › Notifications per-event toggles: false skips that kind. Missing/unknown = send. */
 export function pushKindEnabled(kind, pushEvents = loadUserSettings().pushEvents) {

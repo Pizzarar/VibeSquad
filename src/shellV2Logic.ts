@@ -2,6 +2,7 @@ import { UNASSIGNED_TEAM_ID } from "./identity.ts";
 import { isAndroidUserAgent, isPhoneShell } from "./phoneShell.ts";
 import { readSkin, readSkinChoice } from "./skin.ts";
 import type { WaitingRow } from "./proposalsWaiting";
+import { parseTaskCompletion, taskCommit, type TaskCompletion } from "../server/task-completion.mjs";
 
 // Shell v2 (PLAN_DESK_SHELL_V2 U3): pure logic for the frame toggle, plain mode, the spend pill,
 // the Promise track and one-tap Hold. The shell is a frame over the same data and routes: nothing
@@ -138,6 +139,8 @@ export type LaneUnitCodeState = "found" | "missing" | "unknown";
 /** Optional read model: next open units per lane, keyed "<project>/<lane>" (docs/lanes/<lane>/TASKS.json), capped server-side. */
 export type SchedulerLaneNextUnit = {
   id: string; goal: string; status: string; dependsOn?: string[];
+  commit?: string;
+  completion?: TaskCompletion;
   /** The feature this unit is a piece of, and the branch it is built on, as recorded in TASKS.json. */
   feature?: string; branch?: string;
   /** Server-verified code lookup for a `done` unit (never set when unverified). */
@@ -274,9 +277,13 @@ function parseLaneUnits(raw: unknown): Record<string, SchedulerLaneNextUnit[]> {
         const feature = str(u.feature)?.trim(), branch = str(u.branch)?.trim();
         const codeState = u.codeState === "found" || u.codeState === "missing" || u.codeState === "unknown" ? u.codeState : undefined;
         const inRunningVersion = parseRunningFlag(u.inRunningVersion);
+        const status = typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo";
+        const completion = status === "done" ? parseTaskCompletion(u.completion) : undefined;
+        const commit = completion ? taskCommit(u.commit) : undefined;
         return {
-          id: u.id, goal: u.goal, status: typeof u.status === "string" && u.status.trim() ? u.status.trim().toLowerCase() : "todo",
+          id: u.id, goal: u.goal, status,
           ...(dependsOn.length ? { dependsOn } : {}), ...(feature ? { feature } : {}), ...(branch ? { branch } : {}),
+          ...(commit ? { commit } : {}), ...(completion ? { completion } : {}),
           ...(codeState ? { codeState } : {}), ...(inRunningVersion !== undefined ? { inRunningVersion } : {}),
         };
       }) : [];
