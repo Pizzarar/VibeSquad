@@ -31,10 +31,10 @@ const fence = (summary, action = "Do it", alt = "Hold it") =>
 const badgeText = (page) =>
   page.getByTestId("shell-v2-decide-open").evaluate((el) => el.querySelector(".shell-v2-decide-count")?.textContent?.trim() ?? "0");
 
-async function openAndJump(t, { agent, allAgents, summary, timestamp = "2026-12-22T20:10:00.000Z" }, body) {
+async function openAndJump(t, { agent, allAgents, summary, timestamp = "2026-12-22T20:10:00.000Z", session = null }, body) {
   const entries = [{ item: { type: "assistant_message", text: fence(summary) }, timestamp, seqStart: 1 }];
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const { page } = await openPage({
+  const runWith = async ({ openPage, baseUrl }) => {
+    const { context, page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: `
         localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked", "1");
@@ -69,18 +69,28 @@ async function openAndJump(t, { agent, allAgents, summary, timestamp = "2026-12-
       url: `${baseUrl}/?calm=1&agent=${encodeURIComponent(agent.id)}`,
     });
 
-    await page.getByTestId("shell-v2-frame").waitFor();
-    const chatCard = page.getByTestId("decision-card-inline").filter({ hasText: summary });
-    await chatCard.waitFor({ timeout: 10_000 });
-    const askId = await chatCard.getAttribute("data-ask-id");
-    assert.ok(askId, "chat jump row carries ask id");
+    try {
+      await page.getByTestId("shell-v2-frame").waitFor();
+      const chatCard = page.getByTestId("decision-card-inline").filter({ hasText: summary });
+      await chatCard.waitFor({ timeout: 10_000 });
+      const askId = await chatCard.getAttribute("data-ask-id");
+      assert.ok(askId, "chat jump row carries ask id");
 
-    await chatCard.getByTestId(`decision-jump-${askId}`).click();
-    await page.getByTestId("boring-decision-desk").waitFor();
-    await page.locator(`[data-ask-id="${askId}"][data-targeted="true"]`).waitFor({ timeout: 10_000 });
-    await page.waitForTimeout(250);
-    await body(page, askId);
-  });
+      await chatCard.getByTestId(`decision-jump-${askId}`).click();
+      await page.getByTestId("boring-decision-desk").waitFor();
+      await page.locator(`[data-ask-id="${askId}"][data-targeted="true"]`).waitFor({ timeout: 10_000 });
+      await page.waitForTimeout(250);
+      await body(page, askId);
+    } finally {
+      await context.close();
+    }
+  };
+  if (session) {
+    await runWith(session);
+    return;
+  }
+  // withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522 / idea-4688).
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, runWith);
 }
 
 const overlord = { id: "rn-overlord-jc", title: "Overlord", status: "idle", provider: "codex", cwd: "/workspace/project", labels: { team: "vibesquad", lane: "hub", role: "lead" } };
@@ -88,17 +98,19 @@ const worker = { id: "rn-worker-jc", title: "Worker Bee", status: "idle", provid
 const buddy = { id: "rn-buddy-jc", title: "Buddy", status: "idle", provider: "codex", cwd: "/workspace/project", labels: { team: "vibesquad", lane: "desk", role: "brainstorm" } };
 const unscopedWorker = { id: "rn-orphan-jc", title: "Orphan Worker", status: "idle", provider: "codex", cwd: "/workspace/elsewhere", labels: { role: "worker" } };
 
-test("idea-3561: jumped worker and Buddy chat asks match One Decide count and header badge", { skip, timeout: 120_000 }, async (t) => {
-  for (const [label, agent] of [["worker", worker], ["Buddy", buddy]]) {
-    await openAndJump(t, { agent, allAgents: [overlord, worker, buddy], summary: `Ship ${label} ask?` }, async (page) => {
-      assert.equal(await page.locator('[data-testid^="decide-chat-ask-"]').count(), 1, `${label}: 1 card on Decide`);
-      assert.equal((await page.getByTestId("one-decide-count").innerText()).trim(), "1 ask needs you", `${label}: page count is 1`);
-      assert.equal(await badgeText(page), "1", `${label}: header badge is 1`);
-    });
-  }
+test("idea-3561: jumped worker and Buddy chat asks match One Decide count and header badge", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async (session) => {
+    for (const [label, agent] of [["worker", worker], ["Buddy", buddy]]) {
+      await openAndJump(t, { agent, allAgents: [overlord, worker, buddy], summary: `Ship ${label} ask?`, session }, async (page) => {
+        assert.equal(await page.locator('[data-testid^="decide-chat-ask-"]').count(), 1, `${label}: 1 card on Decide`);
+        assert.equal((await page.getByTestId("one-decide-count").innerText()).trim(), "1 ask needs you", `${label}: page count is 1`);
+        assert.equal(await badgeText(page), "1", `${label}: header badge is 1`);
+      });
+    }
+  });
 });
 
-test("idea-3561: jumped unscoped worker chat ask (no project id) is also counted by header badge", { skip, timeout: 120_000 }, async (t) => {
+test("idea-3561: jumped unscoped worker chat ask (no project id) is also counted by header badge", { skip }, async (t) => {
   await openAndJump(t, { agent: unscopedWorker, allAgents: [overlord, unscopedWorker], summary: "Ship unscoped ask?" }, async (page) => {
     assert.equal(await page.locator('[data-testid^="decide-chat-ask-"]').count(), 1, "1 card on Decide");
     assert.equal((await page.getByTestId("one-decide-count").innerText()).trim(), "1 ask needs you", "page count is 1");
