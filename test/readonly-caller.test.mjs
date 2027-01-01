@@ -371,7 +371,7 @@ test("admin send, spawn, unarchive and resume check agent authority after async 
   }
   await backend.sendAgentPrompt(id, "owner", { owner: true });
   assert.deepEqual(requests, [
-    ...Array(4).fill([`/agents/${id}`, `/agents/${id}/input`]).flat(),
+    ...Array(4).fill([`/agents/${id}`, `/agents/${id}`, `/agents/${id}/input`]).flat(),
     `/agents/${id}`,
     `/agents/${id}`,
     `/agents/${id}/input`,
