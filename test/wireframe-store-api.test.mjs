@@ -16,11 +16,36 @@ writeFileSync(join(home, "teams.json"), JSON.stringify({ teams: [{ id: "game", n
 
 const { createVibesquadMiddleware, isGatedRead } = await import("../server/vibesquad-api.mjs");
 const { getLocalToken } = await import("../server/auth.mjs");
+const { OVERSIZE_DRAIN_BYTES } = await import("../server/request-body.mjs");
 const owner = { "x-vibesquad-token": getLocalToken() };
 const agent = { "x-vs-agent-id": "lead1", "x-vs-agent-token": "token-lead1" };
 const verifyAgent = async ({ id, token }) => (token === "token-" + id ? { id, team: "game", role: "lead" } : null);
 const api = createVibesquadMiddleware(home, { verifyAgent, homeDir: home });
-const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+const runawayStats = new Map();
+const server = createServer((req, res) => {
+  if (req.url === "/__vibesquad/wireframes/chunked-runaway") {
+    const stats = { pushedBytes: 0, maxChunk: 0, destroyed: false, socketDestroyed: false, ended: false };
+    stats.done = new Promise((resolve) => {
+      const origPush = req.push.bind(req);
+      req.push = (chunk, encoding) => {
+        if (chunk !== null && chunk !== undefined) {
+          const len = Buffer.byteLength(chunk, encoding);
+          stats.pushedBytes += len;
+          if (len > stats.maxChunk) stats.maxChunk = len;
+        }
+        return origPush(chunk, encoding);
+      };
+      req.once("close", () => {
+        stats.destroyed = req.destroyed;
+        stats.socketDestroyed = Boolean(req.socket?.destroyed);
+        stats.ended = req.readableEnded;
+        resolve();
+      });
+    });
+    runawayStats.set(req.url, stats);
+  }
+  api(req, res, () => res.writeHead(404).end());
+});
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const base = "http://127.0.0.1:" + server.address().port + "/__vibesquad/wireframes";
@@ -223,11 +248,18 @@ test("L1: over-limit chunked PUT returns 413 and uses bounded discard on runaway
   });
   assert.equal(chunkedStatus.status, 413);
 
-  // 2) Runaway chunked stream (> 2 MiB) is cut off by bounded discard rather than drained forever
+  // 2) Runaway chunked stream (> discard budget) is cut off by bounded discard rather than drained forever.
+  //    On Linux loopback (tcp_wmem max 4 MiB, tcp_rmem max 32 MiB), the client can buffer ~4 MiB before the
+  //    server's TCP RST arrives, so prove the bound deterministically from the server side while also pumping
+  //    well past the 4 MiB socket buffer so a real cutoff is observed on the client.
+  const wireframeBodyLimit = 320 * 1024;
+  const discardBudget = wireframeBodyLimit + Math.max(wireframeBodyLimit, OVERSIZE_DRAIN_BYTES);
+  const maxSend = 16 * 1024 * 1024;
   const runaway = await new Promise((resolve, reject) => {
     let statusCode = null;
     let resetOrClosed = false;
     let written = 0;
+    let settled = false;
     const req = httpRequest({
       host: "127.0.0.1",
       port,
@@ -238,7 +270,11 @@ test("L1: over-limit chunked PUT returns 413 and uses bounded discard on runaway
       statusCode = res.statusCode;
       res.resume();
     });
-    const finish = () => resolve({ statusCode, resetOrClosed, written });
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve({ statusCode, resetOrClosed, written });
+    };
     req.on("error", (e) => {
       if (["ECONNRESET", "EPIPE", "ERR_STREAM_DESTROYED"].includes(e.code)) {
         resetOrClosed = true;
@@ -251,14 +287,26 @@ test("L1: over-limit chunked PUT returns 413 and uses bounded discard on runaway
     const buf = Buffer.alloc(64 * 1024, 0x61);
     const pump = () => {
       if (resetOrClosed || req.destroyed) return;
-      if (written >= 4 * 1024 * 1024) { req.end(); return; }
+      if (written >= maxSend) { req.end(); return; }
       written += buf.length;
       if (req.write(buf)) setImmediate(pump);
       else req.once("drain", pump);
     };
     pump();
   });
+  const serverRunaway = runawayStats.get("/__vibesquad/wireframes/chunked-runaway");
+  assert.ok(serverRunaway, "expected server stats for chunked-runaway");
+  await serverRunaway.done;
   assert.equal(runaway.statusCode, 413);
   assert.equal(runaway.resetOrClosed, true);
-  assert.ok(runaway.written < 4 * 1024 * 1024, `expected bounded discard to cut off stream early, wrote ${runaway.written}`);
+  assert.ok(runaway.written < maxSend, `expected bounded discard to cut off stream before ${maxSend} bytes, wrote ${runaway.written}`);
+  assert.equal(serverRunaway.destroyed, true, "expected server to destroy runaway request");
+  assert.equal(serverRunaway.socketDestroyed, true, "expected server to destroy runaway socket");
+  assert.equal(serverRunaway.ended, false, "expected runaway request not to be drained to EOF");
+  assert.ok(serverRunaway.pushedBytes > wireframeBodyLimit, `expected server to read past body cap (${wireframeBodyLimit}), read ${serverRunaway.pushedBytes}`);
+  const maxChunkSlack = Math.min(serverRunaway.maxChunk, 128 * 1024);
+  assert.ok(
+    serverRunaway.pushedBytes <= discardBudget + maxChunkSlack,
+    `expected server to stop at discard budget (${discardBudget} + ${maxChunkSlack}), read ${serverRunaway.pushedBytes} (maxChunk=${serverRunaway.maxChunk})`,
+  );
 });

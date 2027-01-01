@@ -185,7 +185,9 @@ async function buildWireframeBundle() {
   }
 }
 
-test("mounted WireframeBody: items 1-5 (unlinked mocks, hidden views, screen A->B->A, pin & missing link, pick captured screen)", { timeout: 60_000 }, async (t) => {
+// withBrowserSession starts workTimeoutMs after bundle build and browser-slot acquisition so neither consumes the test budget (idea-4522 / idea-4688).
+// workTimeoutMs: 90_000 keeps launch headroom (DEFAULT_LAUNCH_TIMEOUT_MS is 45_000) under parallel load.
+test("mounted WireframeBody: items 1-5 (unlinked mocks, hidden views, screen A->B->A, pin & missing link, pick captured screen)", async (t) => {
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
   const skip = browserSkipReason({ pw, exe });
@@ -202,7 +204,7 @@ test("mounted WireframeBody: items 1-5 (unlinked mocks, hidden views, screen A->
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   t.after(() => new Promise((r) => srv.close(r)));
   const testUrl = `http://127.0.0.1:${srv.address().port}/`;
-  await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, ensure: null, serve: null }, async ({ openPage }) => {
+  await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, workTimeoutMs: 90_000, ensure: null, serve: null }, async ({ openPage }) => {
     const { page } = await openPage({ url: testUrl, routes: null });
     await page.addScriptTag({ content: code });
 
@@ -277,7 +279,8 @@ test("mounted WireframeBody: items 1-5 (unlinked mocks, hidden views, screen A->
 
     // Open a second unlinked mock_b: still no links written, nothing overwritten
     await page.evaluate(() => globalThis.__mountBody({ project: "p1", artifactId: "mock_b" }));
-    await page.waitForTimeout(50);
+    await page.locator('[data-testid="wireframe-unified"][data-artifact="mock_b"]').waitFor();
+    await page.locator('[data-slot="unlinked:mock_b"] [data-testid="mock-pane"]').waitFor();
     const linksAfterB = await page.evaluate(() => globalThis.__loadMockLinks("p1"));
     assert.deepEqual(linksAfterB, {}, "opening two unlinked mocks must not write or overwrite any link");
 
@@ -329,7 +332,7 @@ test("mounted WireframeBody: items 1-5 (unlinked mocks, hidden views, screen A->
     await page.getByTestId("wf-view-boxes").click();
     await page.locator('[data-testid="wireframe-unified"][data-view="boxes"]').waitFor();
     await page.locator('[data-grid-slot="settings"] .wf-bar button.primary').click();
-    await page.waitForTimeout(50);
+    await page.locator('[data-grid-slot="settings"] .wf-bar button.primary', { hasText: "Unpin" }).waitFor();
     assert.equal(
       await page.locator('[data-testid="wireframe-unified"]').getAttribute("data-view"),
       "boxes",
