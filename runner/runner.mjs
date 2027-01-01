@@ -183,12 +183,20 @@ export const isSlashText = (text) => typeof text === 'string' && SLASH_RE.test(t
 export function turnGroups(items) {
   const out = [];
   for (const item of items) {
-    const { text, seq, own, resume } = typeof item === 'string' ? { text: item } : item;
+    const { text, seq, own, resume, serverPing, bgWake } = typeof item === 'string' ? { text: item } : item;
     const slash = isSlashText(text);
     let last = out.at(-1);
-    const joins = last && !slash && !last.slash && !(resume === true && last.inputs?.length) && !(own === true && last.resume);
-    if (!joins) { last = { text, slash }; out.push(last); }
-    else last.text = `${last.text}\n\n${text}`;
+    const joins = last
+      && !slash
+      && !last.slash
+      && !(resume === true && last.inputs?.length)
+      && !(own === true && last.resume)
+      && Boolean(last.serverPing) === Boolean(serverPing === true)
+      && Boolean(last.bgWake) === Boolean(bgWake === true);
+    if (!joins) {
+      last = { text, slash, ...(serverPing === true ? { serverPing: true } : {}), ...(bgWake === true ? { bgWake: true } : {}) };
+      out.push(last);
+    } else last.text = `${last.text}\n\n${text}`;
     if (resume === true) last.resume = true;
     if (Number.isSafeInteger(seq)) (last.inputs ??= []).push({ seq, own: own === true, ...mergeWakeFields(item) });
   }
@@ -2197,8 +2205,9 @@ export class Runner {
     this.store.append(id, 'park-forced', { heldMs, work, reason });
     entry.heldWork = null;
     const wakeGen = this._bgWakeGen.get(id) ?? 0;
+    const stopped = this._isOwnerStopped(id);
     this.park(id);
-    setImmediate(() => this._forcedWake(id, work, heldMs, reason, null, wakeGen));
+    if (!stopped) setImmediate(() => this._forcedWake(id, work, heldMs, reason, null, wakeGen));
   }
 
   _clearBgWake(id) {
@@ -2206,17 +2215,39 @@ export class Runner {
     if (t) { clearTimeout(t); this._bgWakeTimers.delete(id); }
   }
 
+  // idea-4781: durable owner Stop invalidates pending/retrying forced-park wakes and clears stale heldWork
+  // so pre-Stop background work never triggers an automated wake (even across a later resume), while keeping
+  // heldSince/heldNow intact so running background processes are not killed prematurely and retain results.
+  _suppressPendingBgWakes(id) {
+    this._clearBgWake(id);
+    this._bgWakeGen.set(id, (this._bgWakeGen.get(id) ?? 0) + 1);
+    const entry = this.live.get(id);
+    if (entry && entry.heldWork) {
+      entry.heldWork = null;
+      if (entry.heldSince === null && entry.inflight === 0 && entry.status === 'idle' && this._parkable(entry)) {
+        this._scheduleParkAfterTurn(id, entry);
+      }
+    }
+  }
+
   // idea-3525 (Bug176 M2): the forced park's wake. A send refused 409 WORKTREE_CLEANUP_BUSY (the sweep holds the worktree-run
   // lock; nothing was written) is retried every 250ms for bgWakeRetryMs, as the server retries its own wakes. A swept tree
   // (410), an exhausted retry or any other refusal logs why the notice was not delivered, never drops it silently.
   _forcedWake(id, work, heldMs, reason, deadline, wakeGen = this._bgWakeGen.get(id) ?? 0) {
-    if (this._shutDown || this.live.has(id) || this.queue.some((j) => j.id === id) || (this._bgWakeGen.get(id) ?? 0) !== wakeGen || this._fold(id)?.archived) return; // a send, restart, or archive superseded this wake
+    if (this._shutDown || this.live.has(id) || this.queue.some((j) => j.id === id) || (this._bgWakeGen.get(id) ?? 0) !== wakeGen || this._fold(id)?.archived || this._isOwnerStopped(id)) {
+      this._clearBgWake(id);
+      return; // a send, restart, archive, or durable owner Stop superseded this wake
+    }
     if (deadline === null) {
       this.store.append(id, 'bg-wake', { work, forced: reason });
       deadline = performance.now() + this.bgWakeRetryMs;
     }
     const fail = (message, extra = {}) => { try { this.store.append(id, 'error', { message: `bg-wake: ${message}`, ...extra }); } catch { /* log gone */ } };
     try { this.send(id, bgForcedText(work, heldMs, reason), { origin: 'bg-wake', yieldHolds: false }); } catch (err) {
+      if (err?.code === 'OWNER_STOPPED' || err?.ownerStopped === true) {
+        this._clearBgWake(id);
+        return;
+      }
       if (err?.status === 409 && (err.message === WORKTREE_CLEANUP_BUSY || err.inSwap)) {
         const remaining = deadline - performance.now();
         if (remaining > 0) {
@@ -2593,13 +2624,20 @@ export class Runner {
     // successor instead of only logging RETIRED_BG_WAKE and dropping it. Degrade safely if no live successor exists.
     if (resolved.retired) {
       if (resolved.targetId) {
+        if (this._isOwnerStopped(resolved.targetId)) {
+          if (this.live.get(id) === entry && this._parkable(entry)) this.park(id);
+          this._pump();
+          return;
+        }
         let predTitle = null;
         try { predTitle = this.status(id)?.meta?.title ?? null; } catch { /* best effort */ }
         this.store.append(id, 'bg-wake', { work, relayedTo: resolved.targetId });
         try {
           this.send(resolved.targetId, bgWakeRelayText(id, work, predTitle), { origin: 'bg-wake', backgroundFrom: id });
         } catch (err) {
-          try { this.store.append(id, 'error', { message: `bg-wake relay to ${resolved.targetId}: ${err.message}` }); } catch { /* log gone */ }
+          if (err?.code !== 'OWNER_STOPPED' && err?.ownerStopped !== true) {
+            try { this.store.append(id, 'error', { message: `bg-wake relay to ${resolved.targetId}: ${err.message}` }); } catch { /* log gone */ }
+          }
         }
       } else {
         try { this.store.append(id, 'error', { message: `bg-wake: retired lead ${id} has no live successor; dropping background completion` }); } catch { /* log gone */ }
@@ -2608,9 +2646,16 @@ export class Runner {
       this._pump();
       return;
     }
+    if (this._isOwnerStopped(id)) {
+      if (this.live.get(id) === entry && this._parkable(entry)) this.park(id);
+      this._pump();
+      return;
+    }
     this.store.append(id, 'bg-wake', { work });
     try { this.send(id, bgWakeText(work), { origin: 'bg-wake' }); this._pump(); } catch (err) { // pump: a wake queued behind a turn cap leaves this agent idle-parkable, so a job waiting for room may now fit
-      try { this.store.append(id, 'error', { message: `bg-wake: ${err.message}` }); } catch { /* log gone */ }
+      if (err?.code !== 'OWNER_STOPPED' && err?.ownerStopped !== true) {
+        try { this.store.append(id, 'error', { message: `bg-wake: ${err.message}` }); } catch { /* log gone */ }
+      }
       if (this.live.get(id) === entry && this._parkable(entry)) { this.park(id); this._pump(); }
     }
   }
@@ -2909,7 +2954,17 @@ export class Runner {
   // a restart while both sit queued must not run an owed input (or a /compact) before the interrupted turn is continued.
   _pendingTexts(id, plan) {
     const inputs = this._fold(id)?.pending;
-    const items = Array.isArray(inputs) ? inputs.map((e) => ({ ...mergeWakeFields(e), text: e.text, seq: e.seq, own: e.own === true, ...(e.resume === true ? { resume: true } : {}) })) : [];
+    const items = Array.isArray(inputs)
+      ? inputs.map((e) => ({
+          ...mergeWakeFields(e),
+          text: e.text,
+          seq: e.seq,
+          own: e.own === true,
+          ...(e.resume === true ? { resume: true } : {}),
+          ...(e.serverPing === true ? { serverPing: true } : {}),
+          ...(e.origin === 'bg-wake' ? { bgWake: true } : {}),
+        }))
+      : [];
     if (!items.length || items.map((e) => e.text).join('\n\n') !== plan.text) return [plan.text];
     return [...items.filter((e) => e.resume), ...items.filter((e) => !e.resume)];
   }
@@ -2950,7 +3005,14 @@ export class Runner {
     const meta = f.meta ?? {};
     const stale = this.queueMaxAgeMs > 0 && Date.now() - (f.lastStatus?.ts ?? 0) > this.queueMaxAgeMs;
     return {
-      items: own.map((p) => ({ ...mergeWakeFields(p), text: p.text, seq: p.seq, own: true })),
+      items: own.map((p) => ({
+        ...mergeWakeFields(p),
+        text: p.text,
+        seq: p.seq,
+        own: true,
+        ...(p.serverPing === true ? { serverPing: true } : {}),
+        ...(p.origin === 'bg-wake' ? { bgWake: true } : {}),
+      })),
       upTo: Math.max(...own.map((p) => p.seq)),
       owner: own.some((p) => isOwnerInputRow({ ...p, type: 'input' })),
       deliverable: !f.exit && !f.archived && !stale && !isRetiredMeta(meta) && !this._successorOf(id, meta),
@@ -2968,7 +3030,7 @@ export class Runner {
       const ownTurn = behind || i > 0;
       const job = {
         id, spec, family: providerFamily(spec.provider), needsTurn: true, kind: 'send', owner: owed.owner, digest: this._isDigest(id, spec), text: g.text, images: [],
-        run: () => this._deliverJob(job), ...(g.slash ? { slash: true } : {}), ...(ownTurn ? { ownTurn: true } : {}), ...this._turnJob(id, g, ownTurn),
+        run: () => this._deliverJob(job), ...(g.slash ? { slash: true } : {}), ...(ownTurn ? { ownTurn: true } : {}), ...(g.serverPing ? { serverPing: true } : {}), ...(g.bgWake ? { bgWake: true } : {}), ...this._turnJob(id, g, ownTurn),
       };
       this._admit(job);
     });
@@ -3048,7 +3110,7 @@ export class Runner {
       // idea-869: one job per turn group, in input order (a queued /compact stays its own turn after the restart too).
       // A cut turn's continue (g.resume, first: _pendingTexts) keeps _continueJob's unwedge retry, as resume() queued it.
       turnGroups(this._pendingTexts(id, plan)).forEach((g, i) => {
-        const job = { id, spec: plan.spec, family: providerFamily(plan.spec.provider), needsTurn: true, kind: 'send', owner: plan.owner, digest: isDigestMeta(plan.spec.meta), text: g.text, images: [], run: () => { this._deliverJob(job); const e = g.resume ? this.live.get(id) : null; if (e) e.continueJob = job; }, ...(g.slash ? { slash: true } : {}), ...(i > 0 ? { ownTurn: true } : {}), ...this._turnJob(id, g, i > 0) };
+        const job = { id, spec: plan.spec, family: providerFamily(plan.spec.provider), needsTurn: true, kind: 'send', owner: plan.owner, digest: isDigestMeta(plan.spec.meta), text: g.text, images: [], run: () => { this._deliverJob(job); const e = g.resume ? this.live.get(id) : null; if (e) e.continueJob = job; }, ...(g.slash ? { slash: true } : {}), ...(i > 0 ? { ownTurn: true } : {}), ...(g.serverPing ? { serverPing: true } : {}), ...(g.bgWake ? { bgWake: true } : {}), ...this._turnJob(id, g, i > 0) };
         job.reviewCheckAt = plan.ts + REVIEW_TIMEOUT_MS;
         this._admit(job);
       });
@@ -3554,9 +3616,9 @@ export class Runner {
         opts = { ...opts, activeTurnBehavior: "steer" };
       }
     }
-    // rn-0cb7ae916d6a H1: enforce durable vs.owner-stopped for automated wakes at runner admission
-    // BEFORE clientMsgId receipt reuse, steerOnly, or queueing.
-    if (opts.serverPing === true && this._isOwnerStopped(targetId)) {
+    // rn-0cb7ae916d6a H1 + idea-4781: enforce durable vs.owner-stopped for automated wakes (serverPing & bg-wake)
+    // at runner admission BEFORE clientMsgId receipt reuse, steerOnly, or queueing.
+    if ((opts.serverPing === true || opts.origin === 'bg-wake') && this._isOwnerStopped(targetId)) {
       throw Object.assign(
         new Error(`cannot wake ${targetId}: lead is explicitly stopped by owner (${OWNER_STOPPED_LABEL})`),
         { status: 409, code: 'OWNER_STOPPED', ownerStopped: true },
@@ -3692,7 +3754,7 @@ export class Runner {
     const mine = this.queue.filter((j) => j.id === id);
     const tail = mine.at(-1);
     const slash = isSlashText(text);
-    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash && !tracked && tail.ownerInput === undefined && Boolean(tail.serverPing) === Boolean(opts.serverPing === true) ? tail : null;
+    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash && !tracked && tail.ownerInput === undefined && Boolean(tail.serverPing) === Boolean(opts.serverPing === true) && Boolean(tail.bgWake) === Boolean(opts.origin === 'bg-wake') ? tail : null;
     let spec = null;
     let pending = null; // inputs queued before a runner restart that this send must carry along (they never ran)
     if (!live && !mine.length) {
@@ -3738,7 +3800,8 @@ export class Runner {
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
     if (canInterrupt) this.cancel(id, "cancel", wakeRecord(provenance), { dropQueuedOwner: false });
     const isServerPing = provenance.serverPing === true;
-    const owner = !isServerPing && opts.owner === true;
+    const isBgWake = provenance.origin === 'bg-wake';
+    const owner = !isServerPing && !isBgWake && opts.owner === true;
     const family = live?.family ?? tail?.family ?? providerFamily(spec.provider);
 
     // Texts join in order with a blank line, images append, and the owner flag is the OR (an owner line makes the merged job owner).
@@ -3790,7 +3853,8 @@ export class Runner {
         run: () => this._deliverJob(job),
         ...(g.slash ? { slash: true } : {}),
         ...(ownTurn ? { ownTurn: true } : {}),
-        ...(isServerPing ? { serverPing: true } : {}),
+        ...((i === mineAt ? isServerPing : g.serverPing === true) ? { serverPing: true } : {}),
+        ...((i === mineAt ? isBgWake : g.bgWake === true) ? { bgWake: true } : {}),
         ...(Number.isSafeInteger(seq) && i === mineAt ? { inputSeq: seq } : {}),
         ...(owner && Number.isSafeInteger(opts.ownerActionSeq) && i === mineAt ? { ownerActionSeq: opts.ownerActionSeq } : {}),
         ...(provenance.ownerInput && i === mineAt ? { ownerInput: seq, ...(opts.resendOwnerInput ? { ownerResend: true } : {}) } : {}),
@@ -3868,8 +3932,9 @@ export class Runner {
   // H3: single write rule for input rows — a row is either serverPing or owner, never both.
   _appendInput(id, text, images, opts, provenance, extra = {}) {
     const isServerPing = provenance.serverPing === true;
-    const isOwner = !isServerPing && opts.owner === true;
-    const ownerField = isOwner ? { owner: true } : !isServerPing && opts.owner === false ? { owner: false } : {};
+    const isBgWake = provenance.origin === 'bg-wake';
+    const isOwner = !isServerPing && !isBgWake && opts.owner === true;
+    const ownerField = isOwner ? { owner: true } : !isServerPing && !isBgWake && opts.owner === false ? { owner: false } : {};
     return this.store.append(id, 'input', {
       text,
       ...(images.length ? { images: images.length } : {}),
@@ -3911,7 +3976,7 @@ export class Runner {
       settle: (delivered) => this._settleOwnerInput(job.id, job.ownerInput, delivered),
     };
     if (ownerReceipt && !ownerReceipt.pending()) return;
-    if (job.serverPing === true && this._isOwnerStopped(job.id)) {
+    if ((job.serverPing === true || job.bgWake === true) && this._isOwnerStopped(job.id)) {
       if (job.upTo !== undefined) this._consumed(job, 'dropped');
       else if (Number.isSafeInteger(job.inputSeq)) {
         try { this.store.append(job.id, 'inputs-consumed', { upTo: job.inputSeq, seqs: [job.inputSeq], how: 'dropped', ...wakeRecord(job) }); } catch { /* log gone */ }
@@ -4163,9 +4228,11 @@ export class Runner {
         if (opts.ownerActionSeq > st.latestStopSeq) st.latestStopSeq = opts.ownerActionSeq;
       }
     }
+    const isOwnerStopCancel = opts.owner === true || opts.ownerActionSeq !== undefined || this._isOwnerStopped(id);
+    if (isOwnerStopCancel) this._suppressPendingBgWakes(id);
     let droppedQueued = 0;
     if (opts.dropQueuedOwner !== false) {
-      const dropQueuedAutoWakes = opts.owner === true || opts.ownerActionSeq !== undefined || this._isOwnerStopped(id);
+      const dropQueuedAutoWakes = isOwnerStopCancel;
       const keep = [];
       for (const job of this.queue) {
         const isTargetOwnerSend = job.id === id
@@ -4175,7 +4242,7 @@ export class Runner {
         const isTargetAutoWake = dropQueuedAutoWakes
           && job.id === id
           && job.kind === 'send'
-          && job.serverPing === true;
+          && (job.serverPing === true || job.bgWake === true);
         if (!isTargetOwnerSend && !isTargetAutoWake) {
           keep.push(job);
           continue;
@@ -4347,6 +4414,9 @@ export class Runner {
       patch: { labels: nextPatchLabels },
       ...(compactReplaced ? { compactReplaced } : {}),
     });
+    if (Object.hasOwn(labels, OWNER_STOPPED_LABEL) && String(labels[OWNER_STOPPED_LABEL] ?? '').trim() !== '') {
+      this._suppressPendingBgWakes(id);
+    }
     return { applied: true, ...(ownerAction ? { seq: ownerAction.seq, ...ownerMeta() } : {}) };
   }
 
