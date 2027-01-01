@@ -12,11 +12,11 @@ export const BALANCE_ERROR_RE = /insufficient[ _](account[ _])?balance|insuffici
 
 /**
  * Classify a failure as a billing/credit/payment fault from its full message and optional HTTP status / subtype.
- * Claude task-side `error_*` subtypes never count (their message is turn prose).
+ * HTTP 402 always counts; otherwise Claude task-side `error_*` subtypes never count (their message is turn prose).
  */
 export function isBillingError(message, { status, subtype } = {}) {
-  if (typeof subtype === "string" && /^error_/i.test(subtype)) return false;
   if (status === 402 || status === "402") return true;
+  if (typeof subtype === "string" && /^error_/i.test(subtype)) return false;
   const msg = String(message ?? "");
   return BALANCE_ERROR_RE.test(msg) || PAYMENT_REQUIRED.test(msg);
 }

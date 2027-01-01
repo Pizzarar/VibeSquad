@@ -64,4 +64,9 @@ test('idea-4638: PAYMENT_REQUIRED ignores duration phrases like "after 402 ms" a
   }
   assert.equal(BALANCE_ERROR_RE.test('Insufficient credits. Please add credits.'), true);
   assert.equal(BALANCE_ERROR_RE.test('insufficient credit score'), false);
+  // Real HTTP 402 always counts as billing even with a task-side error_* subtype.
+  assert.equal(isBillingError('API failure', { status: 402, subtype: 'error_during_execution' }), true);
+  assert.equal(isBillingError('API failure', { status: '402', subtype: 'error_max_turns' }), true);
+  assert.equal(isBillingError('Insufficient credits', { status: 500, subtype: 'error_max_turns' }), false);
+  assert.equal(isBillingError('Insufficient credits', { subtype: 'error_max_turns' }), false);
 });

@@ -578,3 +578,35 @@ test("idea-4638 L3: clearing a billing hold closes its money needs-you card via 
   const doc = JSON.parse(readFileSync(file, "utf8"));
   assert.equal(doc.lanes["mx:feat"].pendingCloses, undefined);
 });
+
+test("idea-4638 M1: legacy hold record without billing fields falls back to last error text match", () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  const now = Date.now();
+  writeFileSync(file, JSON.stringify({
+    lanes: {
+      "mx:legacy-billing": {
+        trips: 1,
+        heldUntil: now + FAIL_STREAK_COOLDOWN_MS,
+        fails: [
+          { id: "rn-1", at: now - 2, error: "boom 1" },
+          { id: "rn-2", at: now - 1, error: "boom 2" },
+          { id: "rn-3", at: now, error: "Insufficient Balance" },
+        ],
+      },
+      "mx:legacy-other": {
+        trips: 1,
+        heldUntil: now + FAIL_STREAK_COOLDOWN_MS,
+        fails: [{ id: "rn-4", at: now, error: "claude binary not found" }],
+      },
+      "mx:explicit-false": {
+        trips: 1,
+        heldUntil: now + FAIL_STREAK_COOLDOWN_MS,
+        fails: [{ id: "rn-5", at: now, error: "Insufficient Balance", billing: false }],
+      },
+    },
+  }));
+  assert.equal(laneSpawnHold({ team: "mx", lane: "legacy-billing", now }, { file })?.billing, true);
+  assert.equal(laneSpawnHold({ team: "mx", lane: "legacy-other", now }, { file })?.billing, false);
+  assert.equal(laneSpawnHold({ team: "mx", lane: "explicit-false", now }, { file })?.billing, false);
+});

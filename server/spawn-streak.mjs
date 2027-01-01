@@ -124,8 +124,14 @@ export function laneSpawnHold({ team, lane, now = Date.now() }, { file = spawnSt
   }
   if (!rec || !(now < Number(rec.heldUntil))) return null;
   const fails = Array.isArray(rec.fails) ? rec.fails : [];
-  const billing = typeof rec.billing === "boolean" ? rec.billing : Boolean(fails.at(-1)?.billing);
-  return { streak: fails.length, trips: Number(rec.trips) || 1, until: Number(rec.heldUntil), lastError: fails.at(-1)?.error ?? "", ids: fails.slice(-FAIL_STREAK_MAX).map((f) => f.id), notified: !!rec.notifiedAt, billing };
+  const lastFail = fails.at(-1);
+  // Legacy records written before billing classification was persisted lack both fields; fall back to text matching so a live billing hold is not demoted to a blocker at deploy.
+  const billing = typeof rec.billing === "boolean"
+    ? rec.billing
+    : typeof lastFail?.billing === "boolean"
+      ? lastFail.billing
+      : isBillingError(lastFail?.error);
+  return { streak: fails.length, trips: Number(rec.trips) || 1, until: Number(rec.heldUntil), lastError: lastFail?.error ?? "", ids: fails.slice(-FAIL_STREAK_MAX).map((f) => f.id), notified: !!rec.notifiedAt, billing };
 }
 
 /** Claim the hold's one notice: true for exactly one caller per hold (sets notifiedAt). Never rejects. */
