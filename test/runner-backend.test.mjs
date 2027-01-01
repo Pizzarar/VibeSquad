@@ -794,7 +794,7 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
     archivedAt: a.archivedAt ? Date.parse(a.archivedAt) : null,
     provider: 'claude',
     model: 'claude-opus-5-5',
-    meta: { labels: a.labels },
+    meta: { team: a.labels.team, lane: a.labels.lane, role: a.labels.role, labels: a.labels },
   });
   const unarchived = [];
   const rosterError = new Error('roster unavailable');
@@ -806,7 +806,13 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
       if (id !== 'rn-sender' || token !== 'test') return null;
       return { id, team: 'sq', role: 'worker', profile: restricted ? 'Review' : 'Implement' };
     },
-    async request(method, reqPath, body) {
+    async request(method, reqPath, body, opts) {
+      if (method === 'GET' && reqPath === '/verify-agent') {
+        const c = opts?.caller;
+        if (c?.id === 'rn-lead' && c?.token === 'test') return { id: c.id, team: 'sq', role: 'lead', overlord: true };
+        if (c?.id === 'rn-peer' && c?.token === 'test') return { id: c.id, team: 'sq', role: 'worker', profile: 'Implement' };
+        throw Object.assign(new Error('forbidden'), { status: 403 });
+      }
       if (method === 'GET' && reqPath.startsWith('/agents') && !reqPath.startsWith('/agents/')) {
         if (rosterFails) throw rosterError;
         if (restrictAfterScan) restricted = true;
@@ -910,11 +916,41 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
     await assert.rejects(() => backend.unarchiveAgent(id), { code: 'WORKER_SUPERSEDED', successorId });
     assert.ok(agents.get(id).archivedAt, 'direct unarchive leaves the superseded worker archived');
   }
+  // Agent callers must never reach force, whether passed via opts.caller or selfAgentCaller().
+  await assert.rejects(
+    () => backend.unarchiveAgent('rn-sup-1', { caller: { id: 'rn-lead', token: 'test' }, force: true }),
+    { code: 'WORKER_SUPERSEDED', successorId: 'rn-succ-99' },
+  );
+  await assert.rejects(
+    () => backend.unarchiveAgent('rn-sup-1', { caller: { id: 'rn-peer', token: 'test' }, force: true }),
+    (err) => err?.status === 403 && !err.successorId && !String(err.message).includes('rn-succ-99'),
+  );
+  const origSelf = backend.selfAgentCaller.bind(backend);
+  backend.selfAgentCaller = () => ({ id: 'rn-lead', token: 'test' });
+  try {
+    await assert.rejects(
+      () => backend.unarchiveAgent('rn-sup-1', { force: true }),
+      { code: 'WORKER_SUPERSEDED', successorId: 'rn-succ-99' },
+    );
+    await assert.rejects(
+      () => backend.unarchiveAgent('rn-sup-1', { caller: undefined, force: true }),
+      { code: 'WORKER_SUPERSEDED', successorId: 'rn-succ-99' },
+    );
+    await assert.rejects(
+      () => backend.unarchiveAgent('rn-sup-1', { caller: null, force: true }),
+      { code: 'WORKER_SUPERSEDED', successorId: 'rn-succ-99' },
+    );
+  } finally {
+    backend.selfAgentCaller = origSelf;
+  }
+  assert.ok(agents.get('rn-sup-1').archivedAt, 'agent force unarchive leaves superseded worker archived');
   assert.deepEqual(unarchived, ['rn-fallback'], 'no unarchive request was sent for a superseded worker');
 
   await backend.unarchiveAgent('rn-sup-1', { force: true });
   assert.equal(agents.get('rn-sup-1').archivedAt, null);
-  assert.deepEqual(unarchived, ['rn-fallback', 'rn-sup-1']);
+  await backend.unarchiveAgent('rn-sup-2', { caller: null, force: true });
+  assert.equal(agents.get('rn-sup-2').archivedAt, null);
+  assert.deepEqual(unarchived, ['rn-fallback', 'rn-sup-1', 'rn-sup-2']);
 
   const self = { id: 'rn-self', archivedAt: '2026-12-26T00:00:00Z', status: 'closed',
     labels: { role: 'worker', 'vs.auto-archived': '1', respawnedAs: ' rn-self ' } };

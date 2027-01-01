@@ -810,7 +810,10 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
         }
         else if (action === "cancel") await backend.cancelAgent(id, as);
         else if (action === "archive") await backend.archiveAgent(id, as);
-        else if (action === "unarchive") await backend.unarchiveAgent(id, as);
+        else if (action === "unarchive") {
+          const force = caller?.kind === "owner" && body?.force === true;
+          await backend.unarchiveAgent(id, force ? { ...as, force: true } : as);
+        }
         else if (action === "resume") {
           if (agent) {
             const { agent: target } = await backend.fetchAgent(id);
