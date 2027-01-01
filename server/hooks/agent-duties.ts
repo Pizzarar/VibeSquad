@@ -4843,14 +4843,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               summary: String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300),
               ...(reportTs ? { ts: reportTs } : {}),
             };
-            if (!failed) {
-              const agentSnap = await getAuthorSnap(agentId);
-              const promptMs = Date.parse(agentSnap?.lastPromptAt ?? "");
-              const reportMs = reportTs ? parseStrictReportTsMs(reportTs) : NaN;
-              const promptNewer = Number.isFinite(promptMs) && Number.isFinite(reportMs) && promptMs > reportMs;
-              if (!promptNewer && ctx?.member && isFreshDoneReplay(ctx.member, report, agentSnap)) {
-                doneReported.add(agentId);
-              }
+            const agentSnap = await getAuthorSnap(agentId);
+            const promptMs = parseStrictTimestampMs(agentSnap?.lastPromptAt ?? null);
+            const reportMs = reportTs ? parseStrictReportTsMs(reportTs) : NaN;
+            if (promptMs !== null && (!Number.isFinite(reportMs) || promptMs > reportMs)) {
+              return null;
+            }
+            if (!failed && ctx?.member && isFreshDoneReplay(ctx.member, report, agentSnap)) {
+              doneReported.add(agentId);
             }
             return report;
           };
@@ -4870,9 +4870,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 ...(reportTs ? { ts: reportTs } : {}),
               };
               const agentSnap = await getAuthorSnap(agentId);
-              const promptMs = Date.parse(agentSnap?.lastPromptAt ?? "");
+              const promptMs = parseStrictTimestampMs(agentSnap?.lastPromptAt ?? null);
               const reportMs = reportTs ? parseStrictReportTsMs(reportTs) : NaN;
-              if (Number.isFinite(promptMs) && Number.isFinite(reportMs) && promptMs > reportMs) {
+              if (promptMs !== null && (!Number.isFinite(reportMs) || promptMs > reportMs)) {
                 return { archived: false, reason: "stale-done-report" };
               }
               const team = ctx?.specialistTeamId

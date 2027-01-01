@@ -1442,9 +1442,19 @@ function isStaleLiveOutcome(member, outcomeInput) {
   return false;
 }
 
-export function isFreshOutcomeReplay(member, report) {
+function isStaleAgainstPrompt(report, agent) {
+  if (!agent || typeof agent !== "object") return false;
+  const promptMs = parseStrictTimestampMs(agent.lastPromptAt);
+  if (promptMs === null) return false;
+  const reportTs = extractReportTimestamp(report);
+  if (reportTs.state !== "valid") return true;
+  return promptMs > reportTs.ms;
+}
+
+export function isFreshOutcomeReplay(member, report, agent = null) {
   const reportTs = extractReportTimestamp(report);
   if (reportTs.state === "ambiguous") return false;
+  if (isStaleAgainstPrompt(report, agent)) return false;
 
   if (member.status !== "running") {
     if (reportTs.state !== "valid") return false;
@@ -1464,8 +1474,9 @@ export function isFreshOutcomeReplay(member, report) {
 }
 
 /**
- * Guard boot/recovery replay of a "done" report against overriding a newer failure:
+ * Guard boot/recovery replay of a "done" report against overriding a newer failure or rework prompt:
  * - Reject when the live runner snapshot is currently in error/failed/abandoned/cancelled.
+ * - Reject when the report predates (or cannot be verified against) agent.lastPromptAt.
  * - Enforce the same strict freshness baseline as isFreshOutcomeReplay.
  * @param {any} member
  * @param {any} report
@@ -1478,7 +1489,7 @@ export function isFreshDoneReplay(member, report, agent = null) {
       return false;
     }
   }
-  return isFreshOutcomeReplay(member, report);
+  return isFreshOutcomeReplay(member, report, agent);
 }
 
 /**
@@ -1508,43 +1519,74 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
         if (!res.error) ok = true;
         else lastErr = res.error;
       } else if (item.op === "chat-outcome" && item.payload?.agentId) {
-        const outcomeInput = item.payload.outcomeInput ?? { status: "done" };
-        const targetTeamId = item.payload.specialistTeamId || item.specialistTeamId || null;
-        const targetTeam = (targetTeamId ? getSpecialistTeam(scope, targetTeamId, opts) : null)
-          ?? findOpenSpecialistTeamForAgent(scope, item.payload.agentId, opts);
-        const targetMember = targetTeam && targetTeam.state === "open"
-          ? findMember(targetTeam, item.payload.agentId)
-          : null;
-        let replayOutcomeInput = outcomeInput;
-        if (targetMember) {
-          const hasOwnTs = outcomeInput && typeof outcomeInput === "object"
-            && ["ts", "reportedAt", "completedAt", "timestamp"].some(
-              (k) => k in outcomeInput && outcomeInput[k] !== undefined && outcomeInput[k] !== null,
+        const rawOutcomeInput = item.payload.outcomeInput;
+        if (!rawOutcomeInput || typeof rawOutcomeInput !== "object" || Array.isArray(rawOutcomeInput)) {
+          lastErr = new SpecialistTeamError(
+            "malformed chat-outcome recovery payload: missing outcomeInput",
+            SPECIALIST_TEAM_ERROR_CODES.INVALID,
+            400,
+          );
+        } else {
+          const outcomeStatus = clean(rawOutcomeInput.status);
+          if (!SPECIALIST_MEMBER_STATES.includes(outcomeStatus) || outcomeStatus === "running") {
+            lastErr = new SpecialistTeamError(
+              `malformed chat-outcome recovery payload: invalid status "${outcomeStatus}"`,
+              SPECIALIST_TEAM_ERROR_CODES.INVALID,
+              400,
             );
-          const replayReport = hasOwnTs
-            ? outcomeInput
-            : { ...(outcomeInput && typeof outcomeInput === "object" ? outcomeInput : {}), ts: item.payload.ts ?? item.firstFailedAt };
-          if (!isFreshOutcomeReplay(targetMember, replayReport)) {
-            ok = true;
           } else {
-            const replayTs = extractReportTimestamp(replayReport);
-            if (!hasOwnTs && replayTs.state === "valid") {
-              replayOutcomeInput = {
-                ...(outcomeInput && typeof outcomeInput === "object" ? outcomeInput : {}),
-                ts: new Date(replayTs.ms).toISOString(),
-              };
+            const targetTeamId = item.payload.specialistTeamId || item.specialistTeamId || null;
+            const targetTeam = (targetTeamId ? getSpecialistTeam(scope, targetTeamId, opts) : null)
+              ?? findOpenSpecialistTeamForAgent(scope, item.payload.agentId, opts);
+            const targetMember = targetTeam && targetTeam.state === "open"
+              ? findMember(targetTeam, item.payload.agentId)
+              : null;
+            let replayOutcomeInput = rawOutcomeInput;
+            let agentLookupFailed = false;
+            if (targetMember) {
+              let agentSnap = null;
+              if (typeof opts.getAgent === "function") {
+                try {
+                  agentSnap = await opts.getAgent(item.payload.agentId);
+                } catch (err) {
+                  agentLookupFailed = true;
+                  lastErr = err;
+                }
+              }
+              if (!agentLookupFailed) {
+                const hasOwnTs = ["ts", "reportedAt", "completedAt", "timestamp"].some(
+                  (k) => k in rawOutcomeInput && rawOutcomeInput[k] !== undefined && rawOutcomeInput[k] !== null,
+                );
+                const replayReport = hasOwnTs
+                  ? rawOutcomeInput
+                  : { ...rawOutcomeInput, ts: item.payload.ts ?? item.firstFailedAt };
+                const fresh = outcomeStatus === "done"
+                  ? isFreshDoneReplay(targetMember, replayReport, agentSnap)
+                  : isFreshOutcomeReplay(targetMember, replayReport, agentSnap);
+                if (!fresh) {
+                  ok = true;
+                } else {
+                  const replayTs = extractReportTimestamp(replayReport);
+                  if (!hasOwnTs && replayTs.state === "valid") {
+                    replayOutcomeInput = {
+                      ...rawOutcomeInput,
+                      ts: new Date(replayTs.ms).toISOString(),
+                    };
+                  }
+                }
+              }
+            }
+            if (!ok && !agentLookupFailed) {
+              const res = await recordChatDelegationOutcome(
+                scope,
+                item.payload.agentId,
+                replayOutcomeInput,
+                { ...opts, specialistTeamId: targetTeamId },
+              );
+              if (!res.error) ok = true;
+              else lastErr = res.error;
             }
           }
-        }
-        if (!ok) {
-          const res = await recordChatDelegationOutcome(
-            scope,
-            item.payload.agentId,
-            replayOutcomeInput,
-            { ...opts, specialistTeamId: targetTeamId },
-          );
-          if (!res.error) ok = true;
-          else lastErr = res.error;
         }
       } else if (item.op === "close" && item.specialistTeamId) {
         await closeSpecialistTeam(scope, item.specialistTeamId, item.payload?.closeInput ?? { outcome: "cancelled" }, opts);
@@ -1672,7 +1714,7 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
           continue;
         }
 
-        if (report && report.status === "failed" && isFreshOutcomeReplay(m, report)) {
+        if (report && report.status === "failed" && isFreshOutcomeReplay(m, report, agent)) {
           const reportTs = extractReportTimestamp(report);
           const st = agent ? lower(agent.status) : "";
           const unattendedFinal = agentLookupSucceeded && (!agent || Boolean(agent.archivedAt) || st === "abandoned");
