@@ -396,9 +396,10 @@ test("phone project flip at 320px keeps single chat, distinct labels, Earlier wo
     await page.getByTestId("phone-earlier-work-sheet").waitFor();
     assert.match(await page.getByTestId("phone-earlier-lane-old-work").innerText(), /Classic override/);
     await page.getByTestId("phone-earlier-lane-ui-bois").click();
-    await page.getByTestId("phone-earlier-transcript").waitFor();
+    await assertPhoneEarlierTranscriptVisibleAndScrollable(page, "phone-320-classic-earlier");
     await page.getByTestId("phone-earlier-back").click();
     await page.getByTestId("phone-earlier-work-sheet").waitFor();
+    assert.equal(await page.locator(".modal.phone-earlier-modal").count(), 0, "list view drops phone-earlier-modal height lock");
     await page.getByRole("button", { name: "✕", exact: true }).click();
     await page.getByTestId("phone-more").click();
     await page.getByTestId("phone-inbox-btn").click();
@@ -930,6 +931,121 @@ test("revert 409 or failed write with concurrent refresh to Classic preserves al
       await note.waitFor({ state: "detached" });
       assert.equal(await drawer.isVisible(), true, "mouse dismiss keeps phone drawer open");
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    }
+  });
+});
+
+async function assertPhoneEarlierTranscriptVisibleAndScrollable(page, label) {
+  const wrap = page.getByTestId("phone-earlier-transcript");
+  await wrap.waitFor();
+  const timeline = wrap.locator(".timeline");
+  await timeline.waitFor();
+  await page.waitForFunction(() => {
+    const tl = document.querySelector('[data-testid="phone-earlier-transcript"] .timeline');
+    return Boolean(tl && (tl.innerText || "").trim().length > 40);
+  });
+  const m = await page.evaluate(() => {
+    const modal = document.querySelector(".modal");
+    const modalBody = document.querySelector(".modal .modal-body");
+    const wrapEl = document.querySelector('[data-testid="phone-earlier-transcript"]');
+    const drawer = wrapEl?.querySelector(".drawer");
+    const drawerShell = wrapEl?.querySelector(".drawer-shell");
+    const tlCol = wrapEl?.querySelector(".timeline-col");
+    const tl = wrapEl?.querySelector(".timeline");
+    const box = el => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.x, y: r.y, w: r.width, h: r.height, scrollH: el.scrollHeight, clientH: el.clientHeight, scrollW: el.scrollWidth, clientW: el.clientWidth };
+    };
+    const tlRect = tl?.getBoundingClientRect();
+    const visibleText = tlRect
+      ? Array.from(tl.querySelectorAll("*")).some(node => {
+          if (node.children.length > 0) return false;
+          const text = (node.textContent || "").trim();
+          if (text.length < 12) return false;
+          const r = node.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && r.bottom > tlRect.top + 4 && r.top < tlRect.bottom - 4;
+        })
+      : false;
+    return {
+      hasModalClass: Boolean(modal?.classList.contains("phone-earlier-modal")),
+      vw: window.innerWidth,
+      vh: window.innerHeight,
+      modal: box(modal),
+      modalBody: box(modalBody),
+      wrap: box(wrapEl),
+      drawer: box(drawer),
+      drawerShell: box(drawerShell),
+      tlCol: box(tlCol),
+      tl: box(tl),
+      tlText: (tl?.innerText || "").trim().slice(0, 200),
+      visibleText,
+    };
+  });
+  assert.equal(m.hasModalClass, true, `${label}: transcript modal carries phone-earlier-modal`);
+  assert.ok(m.modal && m.modal.y >= 0 && m.modal.y + m.modal.h <= m.vh + 1, `${label}: modal fits viewport height (${JSON.stringify(m.modal)} vh=${m.vh})`);
+  assert.ok(m.modal.x >= 0 && m.modal.x + m.modal.w <= m.vw + 1, `${label}: modal fits viewport width (${JSON.stringify(m.modal)} vw=${m.vw})`);
+  assert.ok(m.drawer && m.drawer.h >= 250, `${label}: drawer is not collapsed (h=${m.drawer?.h})`);
+  assert.ok(m.drawerShell && m.drawerShell.h >= 180, `${label}: drawer-shell is not collapsed (h=${m.drawerShell?.h})`);
+  assert.ok(m.tlCol && m.tlCol.h >= 180, `${label}: timeline-col is not collapsed (h=${m.tlCol?.h})`);
+  assert.ok(m.tl && m.tl.h >= 160, `${label}: timeline has readable height (h=${m.tl?.h})`);
+  assert.equal(m.visibleText, true, `${label}: real earlier transcript text is visibly rendered inside timeline bounds (sample=${JSON.stringify(m.tlText)})`);
+  assert.match(m.tlText, /\S{4,}/, `${label}: timeline contains real message text`);
+  assert.ok(m.modal.scrollW <= m.modal.clientW + 2, `${label}: no horizontal overflow in modal (${m.modal.scrollW} > ${m.modal.clientW})`);
+  assert.ok(m.wrap.scrollW <= m.wrap.clientW + 2, `${label}: no horizontal overflow in transcript wrapper (${m.wrap.scrollW} > ${m.wrap.clientW})`);
+  assert.ok(m.tl.scrollH > m.tl.clientH + 10, `${label}: timeline is vertically scrollable (${m.tl.scrollH} <= ${m.tl.clientH})`);
+  const scrollCheck = await timeline.evaluate(el => {
+    const start = el.scrollTop;
+    const target = Math.max(0, Math.min(200, el.scrollHeight - el.clientHeight));
+    el.scrollTop = start > 0 ? 0 : target;
+    const moved = el.scrollTop;
+    el.scrollTop = start;
+    return { start, moved, max: el.scrollHeight - el.clientHeight };
+  });
+  assert.notEqual(scrollCheck.moved, scrollCheck.start, `${label}: timeline scrollTop actually changes (${JSON.stringify(scrollCheck)})`);
+}
+
+test("phone Earlier work transcript renders visible, scrollable text at 320/390 without stale project data (idea-4718 / rn-cd58da71d470)", { skip }, async t => {
+  await desk(t, async open => {
+    for (const vp of [
+      { width: 320, height: 800, colorScheme: "dark", label: "phone-earlier-320-dark" },
+      { width: 390, height: 844, colorScheme: "light", label: "phone-earlier-390-light" },
+    ]) {
+      const { page } = await open({
+        width: vp.width,
+        height: vp.height,
+        skin: null,
+        shell: null,
+        colorScheme: vp.colorScheme,
+        oneChatTeams: ["vibesquad", "garden"],
+        clearDirection: true,
+        laneOverrides: { "vibesquad/old-work": "classic" },
+      });
+      await page.getByTestId("phone-more").click();
+      await page.getByTestId("phone-earlier-work-btn").click();
+      await page.getByTestId("phone-earlier-work-sheet").waitFor();
+      await page.getByTestId("phone-earlier-lane-ui-bois").click();
+      await assertPhoneEarlierTranscriptVisibleAndScrollable(page, vp.label);
+      await snap(page, `${vp.label}.png`);
+
+      await page.getByTestId("phone-earlier-back").click();
+      await page.getByTestId("phone-earlier-work-sheet").waitFor();
+      assert.equal(await page.locator(".modal.phone-earlier-modal").count(), 0, `${vp.label}: back to list removes phone-earlier-modal`);
+      await page.getByRole("button", { name: "✕", exact: true }).click();
+      await page.getByTestId("phone-earlier-work-sheet").waitFor({ state: "detached" });
+
+      // Switching projects clears Earlier work and shows no stale VibeSquad rows or transcript.
+      await page.getByTestId("phone-squad-pill").click();
+      await page.getByTestId("phone-squad-row-garden").getByRole("option").click();
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"]').waitFor();
+      await page.getByTestId("phone-more").click();
+      await page.getByTestId("phone-earlier-work-btn").click();
+      const gardenSheet = page.getByTestId("phone-earlier-work-sheet");
+      await gardenSheet.waitFor();
+      assert.match(await gardenSheet.innerText(), /No earlier work recorded for this project yet/i);
+      assert.equal(await gardenSheet.getByTestId("phone-earlier-lane-ui-bois").count(), 0, `${vp.label}: no stale vibesquad lane in garden`);
+      assert.equal(await page.getByTestId("phone-earlier-transcript").count(), 0, `${vp.label}: no stale transcript in garden`);
+      await page.getByRole("button", { name: "✕", exact: true }).click();
     }
   });
 });

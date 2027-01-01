@@ -44,6 +44,7 @@ import {
   pickLiveRestart,
   hostRestartKey,
   subscribeBuddyRequest,
+  type BuddyRequest,
   type HostRestartReq,
   type PhoneSurface,
 } from "./phoneCockpitLogic";
@@ -141,6 +142,9 @@ const buddyOf = (view: TeamView | undefined, laneId: string | null): Member | nu
   const l = view.lanes.find((x) => x.lane.id.toLowerCase() === laneId.toLowerCase());
   return l?.brainstorm ?? l?.lead ?? null;
 };
+
+// Track the last consumed module-level openBuddy request so project/mode changes and remounts never replay it.
+let lastHandledBuddyRequest: BuddyRequest = null;
 
 type RestartState = { phase: "idle" | "confirm" | "busy" | "done"; msg?: string };
 
@@ -484,7 +488,14 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     }
     prevShellV2.current = shellV2;
   }, [shellV2, surface]);
-  const [buddyLane, setBuddyLane] = useState<string | null>(null);
+  const [buddyTarget, setBuddyTarget] = useState<{ teamId: string; laneId: string } | null>(null);
+  const currentTeamId = view?.team.id ?? null;
+  const buddyLane = buddyTarget && currentTeamId && buddyTarget.teamId.toLowerCase() === currentTeamId.toLowerCase()
+    ? buddyTarget.laneId
+    : null;
+  const setBuddyLane = useCallback((laneId: string | null) => {
+    setBuddyTarget(laneId && currentTeamId ? { teamId: currentTeamId, laneId } : null);
+  }, [currentTeamId]);
   const [workerAgentId, setWorkerAgentId] = useState<string | null>(() => {
     if (typeof location === "undefined") return null;
     return new URLSearchParams(location.search).get("agent")?.trim() || null;
@@ -1062,8 +1073,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   }, [view?.team.id, projectOneChat]);
   useEffect(() => {
     if (!projectOneChat) return;
+    setBuddyTarget(null);
     if (surface === "buddy" || surface === "riffbot" || surface === "bugs") {
-      setBuddyLane(null);
       setSurface("overlord");
     }
   }, [projectOneChat, surface]);
@@ -1076,11 +1087,27 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     pick("overlord");
   }, [shellV2, projectOneChat, utilityTab, pick]);
 
+  // Clear stale selected Buddy state whenever the active project changes; runs before the openBuddy effect so a current request for the new project is preserved.
+  const prevTeamIdRef = useRef<string | null>(currentTeamId);
+  useEffect(() => {
+    const prev = prevTeamIdRef.current;
+    prevTeamIdRef.current = currentTeamId;
+    if (!prev || (currentTeamId && prev.toLowerCase() === currentTeamId.toLowerCase())) return;
+    setBuddyTarget((cur) => (cur && currentTeamId && cur.teamId.toLowerCase() === currentTeamId.toLowerCase() ? cur : null));
+    setSurface((cur) => (cur === "buddy" ? "overlord" : cur));
+  }, [currentTeamId]);
+
   // E2's contract: openBuddy(laneId) (phoneCockpitLogic.ts) lands here.
   const req = useSyncExternalStore(subscribeBuddyRequest, getBuddyRequest);
   const bugs = phoneBugsSurface(view);
   useEffect(() => {
-    if (!req) return;
+    if (!req) {
+      lastHandledBuddyRequest = null;
+      return;
+    }
+    if (!currentTeamId) return;
+    if (req === lastHandledBuddyRequest) return;
+    lastHandledBuddyRequest = req;
     setUtilityTab(null);
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
@@ -1098,9 +1125,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       setSurface("buddy");
     }
     setMenu(false);
-    // Only a new request re-routes; `bugs` is recomputed every render.
+    // Only a new request re-routes; `bugs` and `projectOneChat` are read for that request only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [req, projectOneChat]);
+  }, [req, currentTeamId]);
 
   // Leave a waiver-only tab when the last grant goes away. Other action
   // receipts still need their selected tab after approval.
@@ -1357,7 +1384,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   // so timeline DOM, scroll position, and draft survive tab switches without re-fetching.
   const lastChatSurfaceRef = useRef<Exclude<PhoneSurface, "decide">>("overlord");
   if (shown !== "decide") lastChatSurfaceRef.current = shown;
-  const chatShown = mockPhoneChat && shown === "decide" ? lastChatSurfaceRef.current : shown;
+  const chatShown = mockPhoneChat && shown === "decide" ? effectiveSurface(lastChatSurfaceRef.current, buddyLane) : shown;
   let body: ReactNode;
   let bodyAgentId: string | undefined;
   const backFromFeature = () => {
@@ -1617,8 +1644,11 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                         pick("overlord");
                         setBoringShownAgent(targetOverlordId);
                       } else if (workerAgentId) {
-                        pick(shown); // an open worker chat would pull the pill back to its own squad
+                        setBuddyLane(null);
+                        pick(shown === "buddy" ? "overlord" : shown); // an open worker chat would pull the pill back to its own squad
                       } else {
+                        setBuddyLane(null);
+                        setSurface((cur) => (cur === "buddy" ? "overlord" : cur));
                         setBoringShownAgent(null);
                       }
                       if (replace || v.team.controller === "one-chat") {
@@ -2331,6 +2361,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         const selectedMember = earlierAgentId ? view.members.find(m => m.agent.id === earlierAgentId) : undefined;
         return (
           <Modal
+            className={selectedMember ? "phone-earlier-modal" : undefined}
             title={selectedMember ? (cleanTitle(selectedMember.agent.title) || "Earlier work") : "Earlier work"}
             onClose={() => { setEarlierAgentId(null); setEarlierWorkOpen(false); }}
             onBack={selectedMember ? () => { setEarlierAgentId(null); return false; } : undefined}
