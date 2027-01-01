@@ -971,7 +971,7 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
       () => backend.unarchiveAgent('rn-sup-1', { caller: null, force: true }),
       { code: 'WORKER_SUPERSEDED', successorId: 'rn-succ-99' },
     );
-    // Non-force { caller: undefined } verifies as rc.caller and does not forward { caller: undefined } (which would turn into admin bearer).
+    // Non-force { caller: undefined } verifies as rc.caller and forwards that resolved identity to POST /unarchive.
     agents.set('rn-undef-ok', {
       id: 'rn-undef-ok', archivedAt: '2026-12-26T00:00:00Z', status: 'closed',
       labels: { team: 'sq', role: 'worker', 'vs.auto-archived': '1' },
@@ -980,7 +980,7 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
     lastUnarchiveOpts = null;
     await backend.unarchiveAgent('rn-undef-ok', { caller: undefined });
     assert.deepEqual(verifyCalls, [{ id: 'rn-lead', token: 'test' }]);
-    assert.equal('caller' in (lastUnarchiveOpts ?? {}), false, 'POST /unarchive omits caller so rc.caller applies');
+    assert.deepEqual(lastUnarchiveOpts?.caller, { id: 'rn-lead', token: 'test' }, 'POST /unarchive forwards resolved caller');
     assert.equal(agents.get('rn-undef-ok').archivedAt, null);
   } finally {
     delete rc.caller;
@@ -1059,4 +1059,86 @@ test('r11 queued ownTurn input leaves the current timeline origin clean', () => 
     RunnerBackend.prototype.emitTimeline.call(backend, { id: 'rn-lead', event: { type: 'input', ownTurn, wakeOrigins } });
   }
   assert.deepEqual(events.map(e => e.wakeOrigins), [undefined, wakeOrigins]);
+});
+
+test('idea-4651: unarchiveAgent, cancelAgent, stopBackground and archiveAgent with { caller: undefined } send agent headers at RunnerClient boundary', async (t) => {
+  const home = tmp();
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeDiscovery(home, { port: 43210, token: 'admin-bearer-secret' });
+  const sent = [];
+  const target = {
+    id: 'rn-target',
+    archivedAt: '2026-12-26T00:00:00Z',
+    status: 'closed',
+    meta: { labels: { team: 'sq', role: 'worker', 'vs.auto-archived': '1' } },
+  };
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    const headers = Object.fromEntries(
+      Object.entries(init.headers || {}).map(([k, v]) => [k.toLowerCase(), v]),
+    );
+    sent.push({ method, path: u.pathname, headers });
+    let json = { ok: true };
+    if (method === 'GET' && u.pathname === '/verify-agent') {
+      json = { id: 'rn-lead', team: 'sq', role: 'lead', overlord: true };
+    } else if (method === 'GET' && u.pathname === '/agents/rn-target') {
+      json = { ...target };
+    } else if (method === 'GET' && u.pathname === '/agents') {
+      json = { agents: [{ ...target }] };
+    } else if (method === 'POST' && u.pathname === '/agents/rn-target/stop-background') {
+      json = { stopped: [] };
+    }
+    return { ok: true, status: 200, json: async () => json, text: async () => JSON.stringify(json) };
+  };
+  const rc = new RunnerClient({
+    home,
+    fetchImpl,
+    env: { VS_AGENT_ID: 'rn-lead', VS_AGENT_TOKEN: 'lead-secret' },
+  });
+  const backend = new RunnerBackend({ client: rc });
+  backend.refreshLaneWhosHere = async () => {};
+  backend.deleteHeartbeat = async () => {};
+
+  const assertAgentHeaders = (req, label) => {
+    assert.ok(req, `${label}: request was sent`);
+    assert.equal(req.headers['x-vs-agent-id'], 'rn-lead', `${label}: x-vs-agent-id`);
+    assert.equal(req.headers['x-vs-agent-token'], 'lead-secret', `${label}: x-vs-agent-token`);
+    assert.equal(req.headers.authorization, undefined, `${label}: must not send admin bearer`);
+  };
+  const assertAdminHeaders = (req, label) => {
+    assert.ok(req, `${label}: request was sent`);
+    assert.equal(req.headers.authorization, 'Bearer admin-bearer-secret', `${label}: admin bearer`);
+    assert.equal(req.headers['x-vs-agent-id'], undefined, `${label}: no agent id`);
+    assert.equal(req.headers['x-vs-agent-token'], undefined, `${label}: no agent token`);
+  };
+
+  for (const [label, fn, route] of [
+    ['unarchiveAgent', () => backend.unarchiveAgent('rn-target', { caller: undefined }), '/agents/rn-target/unarchive'],
+    ['cancelAgent', () => backend.cancelAgent('rn-target', { caller: undefined }), '/agents/rn-target/cancel'],
+    ['stopBackground', () => backend.stopBackground('rn-target', { caller: undefined }), '/agents/rn-target/stop-background'],
+    ['archiveAgent', () => backend.archiveAgent('rn-target', { caller: undefined }), '/agents/rn-target/archive'],
+  ]) {
+    sent.length = 0;
+    await fn();
+    if (label === 'unarchiveAgent') {
+      const verify = sent.find((r) => r.method === 'GET' && r.path === '/verify-agent');
+      assertAgentHeaders(verify, `${label} verify-agent`);
+    }
+    const post = sent.find((r) => r.method === 'POST' && r.path === route);
+    assertAgentHeaders(post, `${label} POST`);
+  }
+
+  // Explicit { caller: null } remains the admin override.
+  for (const [label, fn, route] of [
+    ['unarchiveAgent', () => backend.unarchiveAgent('rn-target', { caller: null }), '/agents/rn-target/unarchive'],
+    ['cancelAgent', () => backend.cancelAgent('rn-target', { caller: null }), '/agents/rn-target/cancel'],
+    ['stopBackground', () => backend.stopBackground('rn-target', { caller: null }), '/agents/rn-target/stop-background'],
+    ['archiveAgent', () => backend.archiveAgent('rn-target', { caller: null }), '/agents/rn-target/archive'],
+  ]) {
+    sent.length = 0;
+    await fn();
+    const post = sent.find((r) => r.method === 'POST' && r.path === route);
+    assertAdminHeaders(post, `${label} explicit caller:null`);
+  }
 });

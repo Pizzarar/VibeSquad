@@ -2893,19 +2893,22 @@ export class RunnerBackend {
   }
 
   async cancelAgent(id, opts = {}) {
-    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
-    await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, asCaller(opts));
+    const caller = opts.caller !== undefined ? opts.caller : (this.selfAgentCaller?.() ?? null);
+    if (!caller) requireWake(opts);
+    await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, { ...mergeWakeFields(opts), caller });
   }
 
   /** idea-230: kill an idle agent's held background shells (runner POST stop-background); { stopped: [{pid,name,cmd}] }. */
   async stopBackground(id, opts = {}) {
-    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
-    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/stop-background`, {}, asCaller(opts));
+    const caller = opts.caller !== undefined ? opts.caller : (this.selfAgentCaller?.() ?? null);
+    if (!caller) requireWake(opts);
+    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/stop-background`, {}, { ...mergeWakeFields(opts), caller });
     return { stopped: Array.isArray(r?.stopped) ? r.stopped : [] };
   }
 
   async archiveAgent(id, opts = {}) {
-    if (!("caller" in opts ? opts.caller : this.selfAgentCaller?.())) requireWake(opts);
+    const caller = opts.caller !== undefined ? opts.caller : (this.selfAgentCaller?.() ?? null);
+    if (!caller) requireWake(opts);
     const agent = (await this.fetchAgent(id).catch(() => null))?.agent;
     const lane = agent?.labels?.lane;
     const hasGuard = opts.ifTurns !== undefined || opts.ifLastSeq !== undefined || opts.autoArchived !== undefined;
@@ -2916,7 +2919,7 @@ export class RunnerBackend {
           ...(opts.autoArchived !== undefined ? { autoArchived: opts.autoArchived } : {}),
         }
       : {};
-    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, body, asCaller(opts));
+    const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/archive`, body, { ...mergeWakeFields(opts), caller });
     if (r?.applied === false) return { archivedAt: null, applied: false };
     // Older runners ignore `autoArchived` and omit `applied`; keep the marker best-effort so auto-archived workers stay revivable.
     if (opts.autoArchived === true && r?.applied === undefined) {
@@ -2981,7 +2984,7 @@ export class RunnerBackend {
         "POST",
         `/agents/${encodeURIComponent(id)}/unarchive`,
         {},
-        opts.caller !== undefined ? asCaller(opts) : mergeWakeFields(opts),
+        { ...mergeWakeFields(opts), caller },
       );
     });
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
