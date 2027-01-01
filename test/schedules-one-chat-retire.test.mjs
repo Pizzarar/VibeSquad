@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { createSchedulesStore } from "../server/schedules.mjs";
+import { closeSpecialistTeam, dispatchSpecialistTeam } from "../server/specialist-teams.mjs";
 
 const tmpDirs = [];
 test.after(() => {
@@ -388,32 +389,47 @@ test("races while resolving target: controller switch, delete, pause, and expiry
   assert.equal(store.get(sExp.id).nextRunAt, null);
 });
 
-test("no forwarding private prompts to other identities through RunnerBackend revive-redirect", async () => {
+test("Classic successor routing preserved (same-scope) while One Chat, self-heartbeat, and out-of-scope redirects stay blocked through RunnerBackend", async () => {
   const home = mkHome();
   const teamsFile = path.join(home, "teams.json");
-  const cfg = makeTeams({ controller: "classic" });
+  let cfg = makeTeams({ controller: "classic" });
   fs.writeFileSync(teamsFile, JSON.stringify(cfg), "utf8");
   const prevTeams = process.env.VIBESQUAD_TEAMS_FILE;
   process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
   try {
     const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
     const sentTo = [];
-    const oldArchivedLead = {
-      id: "rn-old-lead",
+    const oldArchivedArtLead = {
+      id: "rn-old-art-lead",
       status: "closed",
       archivedAt: Date.UTC(2026, 4, 1),
       cwd: "/projects/app",
       labels: { team: "app", lane: "art", role: "lead", "vs.auto-archived": "1" },
     };
-    const liveWinnerLead = {
-      id: "rn-live-lead",
+    const liveArtLead = {
+      id: "rn-live-art-lead",
       status: "idle",
       cwd: "/projects/app",
       labels: { team: "app", lane: "art", role: "lead" },
     };
+    const oldArchivedUiLead = {
+      id: "rn-old-ui-lead",
+      status: "closed",
+      archivedAt: Date.UTC(2026, 4, 1),
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "ui", role: "lead", "vs.auto-archived": "1" },
+    };
+    const liveUiLead = {
+      id: "rn-live-ui-lead",
+      status: "idle",
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "ui", role: "lead" },
+    };
     const byId = new Map([
-      [oldArchivedLead.id, oldArchivedLead],
-      [liveWinnerLead.id, liveWinnerLead],
+      [oldArchivedArtLead.id, oldArchivedArtLead],
+      [liveArtLead.id, liveArtLead],
+      [oldArchivedUiLead.id, oldArchivedUiLead],
+      [liveUiLead.id, liveUiLead],
     ]);
 
     const fakeClient = {
@@ -430,8 +446,8 @@ test("no forwarding private prompts to other identities through RunnerBackend re
         }
         if (method === "POST" && reqPath.endsWith("/input")) {
           const id = decodeURIComponent(reqPath.slice("/agents/".length, -"/input".length));
-          sentTo.push({ id, text: body?.text });
-          if (id === oldArchivedLead.id) {
+          sentTo.push({ id, text: body?.displayText ?? body?.text });
+          if (id === oldArchivedArtLead.id || id === oldArchivedUiLead.id) {
             throw Object.assign(new Error("agent is not running"), { status: 409 });
           }
           return { ok: true };
@@ -442,26 +458,99 @@ test("no forwarding private prompts to other identities through RunnerBackend re
 
     const backend = new RunnerBackend({ client: fakeClient });
     const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
-    const sch = store.create({
-      prompt: "secret private prompt for old lead only",
+
+    // 1) Classic project: agent-type schedule aimed at handed-off Classic lead routes to live same-scope successor
+    //    without recording repeated lastError.
+    const schClassicAgent = store.create({
+      prompt: "classic art handoff prompt",
       cadence: every,
-      target: { type: "agent", agentId: oldArchivedLead.id },
+      target: { type: "agent", agentId: oldArchivedArtLead.id },
+    });
+    const schClassicSelf = store.create({
+      prompt: "classic art self heartbeat",
+      cadence: every,
+      target: { type: "self", agentId: oldArchivedArtLead.id },
     });
 
-    // Even when Classic allows firing (or owner triggers manually), skipRedirect: true ensures RunnerBackend
-    // refuses with LEAD_ALREADY_LIVE instead of forwarding the private prompt to rn-live-lead.
     clock.t += 60_000;
     await store.tick();
 
     assert.deepEqual(
-      sentTo.filter((x) => x.id === liveWinnerLead.id),
-      [],
-      "private scheduled prompt must NEVER be forwarded to another identity",
+      sentTo.filter((x) => x.id === liveArtLead.id),
+      [{ id: liveArtLead.id, text: "classic art handoff prompt" }],
+      "Classic agent-type schedule routes to live same-scope successor; self heartbeat does not redirect",
     );
-    const logs = store.logs(sch.id);
-    assert.equal(logs.length, 1);
-    assert.equal(logs[0].ok, false);
-    assert.match(logs[0].error, /already the live lead/);
+    const classicAgentLog = store.logs(schClassicAgent.id).at(-1);
+    assert.equal(classicAgentLog.ok, true);
+    assert.equal(classicAgentLog.agentId, liveArtLead.id);
+    assert.equal(classicAgentLog.redirectedFrom, oldArchivedArtLead.id);
+    assert.equal(store.get(schClassicAgent.id).lastError, undefined);
+
+    // Self-heartbeat was pruned or refused without redirecting to liveArtLead.
+    assert.equal(
+      sentTo.filter((x) => x.text === "classic art self heartbeat" && x.id === liveArtLead.id).length,
+      0,
+      "self heartbeat must never redirect to another agent",
+    );
+    try { store.delete(schClassicSelf.id); } catch {}
+
+    // 2) Mixed project: app switches to One Chat with art kept Classic.
+    //    - Classic lane override (art) still routes to liveArtLead.
+    //    - One Chat lane (ui) suppresses automatic wakes AND blocks redirect on manual runOnce.
+    sentTo.length = 0;
+    cfg = makeTeams({ controller: "one-chat", artController: "classic" });
+    fs.writeFileSync(teamsFile, JSON.stringify(cfg), "utf8");
+    const schOneChatUi = store.create({
+      prompt: "secret private ui prompt",
+      cadence: every,
+      target: { type: "agent", agentId: oldArchivedUiLead.id },
+    });
+
+    clock.t += 60_000;
+    await store.tick();
+    assert.deepEqual(
+      sentTo.filter((x) => x.id === liveArtLead.id),
+      [{ id: liveArtLead.id, text: "classic art handoff prompt" }],
+      "Classic lane override inside One Chat project preserves successor routing",
+    );
+    assert.deepEqual(
+      sentTo.filter((x) => x.id === liveUiLead.id),
+      [],
+      "One Chat retired lane does not wake or redirect on automatic tick",
+    );
+    assert.equal(store.logs(schOneChatUi.id).at(-1).skipped, "legacy-one-chat");
+
+    // Manual runOnce on One Chat legacy seat must still pass skipRedirect: true (no forwarding to liveUiLead).
+    sentTo.length = 0;
+    await store.runOnce(schOneChatUi.id);
+    assert.deepEqual(
+      sentTo.filter((x) => x.id === liveUiLead.id),
+      [],
+      "manual runOnce on One Chat legacy seat must NEVER forward private prompt to another identity",
+    );
+    assert.match(store.logs(schOneChatUi.id).at(-1).error, /already the live lead/);
+
+    // 3) Full One Chat (no art Classic override) suppresses art; rollback to Classic restores successor routing.
+    sentTo.length = 0;
+    cfg = makeTeams({ controller: "one-chat" });
+    fs.writeFileSync(teamsFile, JSON.stringify(cfg), "utf8");
+    clock.t += 60_000;
+    await store.tick();
+    assert.equal(sentTo.filter((x) => x.id === liveArtLead.id).length, 0);
+    assert.equal(store.logs(schClassicAgent.id).at(-1).skipped, "legacy-one-chat");
+
+    // Rollback to Classic -> successor routing resumes cleanly.
+    sentTo.length = 0;
+    cfg = makeTeams({ controller: "classic" });
+    fs.writeFileSync(teamsFile, JSON.stringify(cfg), "utf8");
+    clock.t += 60_000;
+    await store.tick();
+    assert.deepEqual(
+      sentTo.filter((x) => x.id === liveArtLead.id),
+      [{ id: liveArtLead.id, text: "classic art handoff prompt" }],
+      "rollback to Classic restores same-scope successor routing",
+    );
+    assert.equal(store.get(schClassicAgent.id).lastError, undefined);
   } finally {
     if (prevTeams === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
     else process.env.VIBESQUAD_TEAMS_FILE = prevTeams;
@@ -626,6 +715,7 @@ test("both mixed override directions: One Chat project with Classic lane/hub ove
         lanes: [
           { id: "proj-a", name: "Proj A Hub", hub: true, controller: "classic" },
           { id: "ui", name: "UI" },
+          { id: "billing", name: "Billing", controller: "one-chat" },
           { id: "art", name: "Art", aliases: ["artwork"], controller: "classic" },
         ],
       },
@@ -644,15 +734,20 @@ test("both mixed override directions: One Chat project with Classic lane/hub ove
     folders: [{ name: "Sleep", asleep: true }],
   };
   const agents = new Map([
-    // Direction A
+    // Direction A (project-wide One Chat: non-hub persistent seats stay retired even with explicit lane controller="one-chat")
     ["rn-a-hub-buddy", { id: "rn-a-hub-buddy", status: "idle", labels: { team: "proj-a", lane: "proj-a", role: "brainstorm" } }],
     ["rn-a-ui-lead", { id: "rn-a-ui-lead", status: "idle", labels: { team: "proj-a", lane: "ui", role: "lead" } }],
+    ["rn-a-billing-lead", { id: "rn-a-billing-lead", status: "idle", labels: { team: "proj-a", lane: "billing", role: "lead" } }],
     ["rn-a-art-alias", { id: "rn-a-art-alias", status: "idle", labels: { team: "proj-a", lane: "artwork", role: "lead" } }],
-    // Direction B
+    // Direction B (Classic project with explicit lane-only One Chat: live feature lead fires, retired/Buddy/former suppressed)
     ["rn-b-hub-lead", { id: "rn-b-hub-lead", status: "idle", labels: { team: "proj-b", lane: "proj-b", role: "lead" } }],
     ["rn-b-hub-buddy", { id: "rn-b-hub-buddy", status: "idle", labels: { team: "proj-b", lane: "proj-b", role: "brainstorm" } }],
     ["rn-b-hub-former", { id: "rn-b-hub-former", status: "idle", labels: { team: "proj-b", lane: "proj-b", role: "former-lead" } }],
     ["rn-b-ui-lead", { id: "rn-b-ui-lead", status: "idle", labels: { team: "proj-b", lane: "ui", role: "lead" } }],
+    ["rn-b-ui-buddy", { id: "rn-b-ui-buddy", status: "idle", labels: { team: "proj-b", lane: "ui", role: "brainstorm" } }],
+    ["rn-b-ui-former", { id: "rn-b-ui-former", status: "idle", labels: { team: "proj-b", lane: "ui", role: "former-lead" } }],
+    ["rn-b-ui-archived", { id: "rn-b-ui-archived", status: "closed", archivedAt: clock.t - 1000, labels: { team: "proj-b", lane: "ui", role: "lead" } }],
+    ["rn-b-ui-stray-spec", { id: "rn-b-ui-stray-spec", status: "idle", labels: { team: "proj-b", lane: "ui", role: "lead", specialistTeam: "stm_2_999999" } }],
     ["rn-b-ui-spec", { id: "rn-b-ui-spec", status: "idle", labels: { team: "proj-b", lane: "ui", role: "worker", specialistTeam: "stm_2_123456", specialistRole: "implementer" } }],
     ["rn-b-art-lead", { id: "rn-b-art-lead", status: "idle", labels: { team: "proj-b", lane: "art", role: "lead" } }],
     ["rn-b-art-buddy", { id: "rn-b-art-buddy", status: "idle", labels: { team: "proj-b", lane: "art", role: "brainstorm" } }],
@@ -675,12 +770,20 @@ test("both mixed override directions: One Chat project with Classic lane/hub ove
     "rn-b-art-buddy",
     "rn-b-art-lead",
     "rn-b-hub-lead",
+    "rn-b-ui-lead",
     "rn-b-ui-spec",
   ]);
+  const optsByAgent = new Map(backend.calls.map((c) => [c[1], c[3]]));
+  assert.deepEqual(optsByAgent.get("rn-b-ui-lead"), { serverPing: true, skipRedirect: true }, "lane-only One Chat lead does not use Classic redirect");
+  assert.deepEqual(optsByAgent.get("rn-b-art-lead"), { serverPing: true }, "Classic sibling lane keeps Classic redirect");
   assert.equal(store.logs(ids["rn-a-ui-lead"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-a-billing-lead"].id)[0].skipped, "legacy-one-chat");
   assert.equal(store.logs(ids["rn-b-hub-buddy"].id)[0].skipped, "legacy-one-chat");
   assert.equal(store.logs(ids["rn-b-hub-former"].id)[0].skipped, "legacy-one-chat");
-  assert.equal(store.logs(ids["rn-b-ui-lead"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-ui-buddy"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-ui-former"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-ui-archived"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-ui-stray-spec"].id)[0].skipped, "legacy-one-chat");
 });
 
 test("fallback identity: cwd-only lane path, cwd-only team root, parent chain, and listAgents meta.labels fallback", async () => {
@@ -792,4 +895,405 @@ test("faulted registry (case-colliding team or lane IDs) fails closed to Classic
   assert.deepEqual(backend.calls, []);
   assert.equal(store.logs(sLead.id).at(-1).skipped, "legacy-one-chat");
   assert.equal(store.logs(sHubBuddy.id).at(-1).skipped, "legacy-one-chat");
+});
+
+test("demonstrably live temporary specialists in One Chat (zero lane setup) receive scheduled delivery while retired lanes, stray labels, and closed teams stay suppressed", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  // Project-only One Chat for alpha (lanes: [] — no manual lane setup) and multi-lane One Chat for beta.
+  const cfg = {
+    teams: [
+      { id: "alpha", name: "Alpha", controller: "one-chat", lanes: [] },
+      {
+        id: "beta",
+        name: "Beta",
+        controller: "one-chat",
+        lanes: [
+          { id: "beta", name: "Beta Hub", hub: true },
+          { id: "ui", name: "UI" },
+        ],
+      },
+    ],
+    folders: [{ name: "Sleep", asleep: true }],
+  };
+
+  // Open a real temporary specialist team in alpha (project-only scope, no laneId needed).
+  const opened = await dispatchSpecialistTeam(
+    { teamId: "alpha" },
+    {
+      name: "perf-audit-team",
+      members: [
+        { role: "lead", profile: "Implement", title: "Specialist Lead", agentId: "rn-alpha-spec-lead" },
+        { role: "implementer", profile: "Implement", title: "Specialist Worker", agentId: "rn-alpha-spec-worker" },
+        { role: "lead", profile: "Implement", title: "Archived Specialist Lead", agentId: "rn-alpha-spec-archived" },
+      ],
+    },
+    { homeDir: home, now: () => clock.t },
+  );
+  const teamId = opened.team.id;
+
+  const agents = new Map([
+    // Demonstrably live temporary specialists in open team (no lane setup required).
+    ["rn-alpha-spec-lead", { id: "rn-alpha-spec-lead", status: "idle", labels: { team: "alpha", role: "lead", specialistTeam: teamId, specialistRole: "lead" } }],
+    ["rn-alpha-spec-worker", { id: "rn-alpha-spec-worker", status: "idle", labels: { team: "alpha", role: "worker", specialistTeam: teamId, specialistRole: "implementer" } }],
+    // Archived specialist member (even while team record is open) must be suppressed.
+    ["rn-alpha-spec-archived", { id: "rn-alpha-spec-archived", status: "closed", archivedAt: clock.t - 1000, labels: { team: "alpha", role: "lead", specialistTeam: teamId } }],
+    // Stray specialistTeam label on a legacy non-hub lead (not a member of the open team) must stay suppressed.
+    ["rn-alpha-stray-ui-lead", { id: "rn-alpha-stray-ui-lead", status: "idle", labels: { team: "alpha", lane: "ui", role: "lead", specialistTeam: teamId } }],
+    // Retired persistent non-hub lead in beta must stay suppressed (never revived).
+    ["rn-beta-ui-lead", { id: "rn-beta-ui-lead", status: "idle", labels: { team: "beta", lane: "ui", role: "lead" } }],
+    // Cross-project spoofed label pointing at alpha's open team must stay suppressed.
+    ["rn-beta-spoof-lead", { id: "rn-beta-spoof-lead", status: "idle", labels: { team: "beta", lane: "ui", role: "lead", specialistTeam: teamId } }],
+  ]);
+
+  const backend = makeFixtureBackend(agents);
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+  const ids = {};
+  for (const agentId of agents.keys()) {
+    ids[agentId] = store.create({ prompt: `check ${agentId}`, cadence: every, target: { type: "agent", agentId } });
+  }
+
+  // Tick 1: open specialist team -> only the two live members fire.
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(
+    backend.calls.map((c) => c[1]).sort(),
+    ["rn-alpha-spec-lead", "rn-alpha-spec-worker"],
+    "only demonstrably live temporary specialists fire",
+  );
+  for (const supId of ["rn-alpha-spec-archived", "rn-alpha-stray-ui-lead", "rn-beta-ui-lead", "rn-beta-spoof-lead"]) {
+    assert.equal(store.logs(ids[supId].id).at(-1).skipped, "legacy-one-chat", `${supId} must be suppressed`);
+  }
+
+  // Close the specialist team -> rn-alpha-spec-lead is immediately suppressed on the next tick.
+  await closeSpecialistTeam({ teamId: "alpha" }, teamId, { outcome: "completed", summary: "done" }, { homeDir: home, now: () => clock.t });
+  backend.calls.length = 0;
+  clock.t += 60_000;
+  await store.tick();
+  assert.equal(
+    backend.calls.some((c) => c[1] === "rn-alpha-spec-lead"),
+    false,
+    "closed specialist team lead must be suppressed",
+  );
+  assert.equal(store.logs(ids["rn-alpha-spec-lead"].id).at(-1).skipped, "legacy-one-chat");
+});
+
+test("bounded skip noise (idea-4698 L1): consecutive identical legacy-one-chat skips coalesce and preserve pre-switch history", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const agents = makeAgents();
+  const backend = makeFixtureBackend(agents);
+  let cfg = makeTeams({ controller: "classic" });
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+
+  const sch = store.create({ prompt: "ui lead check", cadence: every, target: { type: "agent", agentId: "rn-ui-lead" } });
+  // Record pre-switch run history.
+  await store.runOnce(sch.id);
+  assert.equal(store.logs(sch.id).length, 1);
+
+  // Switch to One Chat and run 25 consecutive due ticks.
+  cfg = makeTeams({ controller: "one-chat" });
+  for (let i = 0; i < 25; i += 1) {
+    clock.t += 60_000;
+    await store.tick();
+  }
+
+  const logs = store.logs(sch.id);
+  assert.equal(logs.length, 2, "25 consecutive skips coalesce into 1 audit entry, preserving pre-switch history");
+  assert.equal(logs[0].trigger, "manual");
+  assert.equal(logs[1].skipped, "legacy-one-chat");
+  assert.equal(logs[1].skipCount, 25);
+  assert.ok(logs[1].lastSkippedAt);
+
+  // Rollback to Classic -> runs cleanly, then switching back starts a new skip episode.
+  cfg = makeTeams({ controller: "classic" });
+  clock.t += 60_000;
+  await store.tick();
+  assert.equal(store.logs(sch.id).length, 3);
+  assert.equal(store.logs(sch.id)[2].ok, true);
+  assert.equal(store.logs(sch.id)[2].skipped, undefined);
+
+  cfg = makeTeams({ controller: "one-chat" });
+  clock.t += 60_000;
+  await store.tick();
+  assert.equal(store.logs(sch.id).length, 4);
+  assert.equal(store.logs(sch.id)[3].skipped, "legacy-one-chat");
+});
+
+test("lane vs project holds (idea-4698 L2): held lane blocks only that lane while project hold blocks all lanes without leaking to other projects", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = {
+    teams: [
+      {
+        id: "app",
+        name: "App",
+        controller: "one-chat",
+        lanes: [
+          { id: "app", name: "App Hub", hub: true },
+          { id: "ui", name: "UI" },
+          { id: "art", name: "Art", controller: "classic" },
+        ],
+      },
+      {
+        id: "beta",
+        name: "Beta",
+        controller: "classic",
+        lanes: [{ id: "beta", name: "Beta Hub", hub: true }],
+      },
+    ],
+    folders: [{ name: "Sleep", asleep: true }],
+  };
+  const agents = new Map([
+    ["rn-app-hub", { id: "rn-app-hub", status: "idle", labels: { team: "app", lane: "app", role: "lead" } }],
+    ["rn-app-ui-spec", { id: "rn-app-ui-spec", status: "idle", labels: { team: "app", lane: "ui", role: "worker", specialistTeam: "stm_1_111111" } }],
+    ["rn-app-art-lead", { id: "rn-app-art-lead", status: "idle", labels: { team: "app", lane: "art", role: "lead" } }],
+    ["rn-beta-hub", { id: "rn-beta-hub", status: "idle", labels: { team: "beta", lane: "beta", role: "lead" } }],
+  ]);
+
+  const schedulerDir = path.join(home, "studio-scheduler");
+  const schedulerFile = path.join(schedulerDir, "state.json");
+  let writeSeq = 0;
+  const writeSchedulerState = (state) => {
+    fs.mkdirSync(schedulerDir, { recursive: true });
+    const tmp = `${schedulerFile}.${++writeSeq}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, ...state }), "utf8");
+    fs.renameSync(tmp, schedulerFile);
+  };
+
+  // 1) Lane-scoped hold on app/ui only (art has active work, app project itself is NOT held).
+  writeSchedulerState({
+    projects: { app: { posture: "push" }, beta: { posture: "push" } },
+    work: {
+      "w-ui": { workId: "w-ui", project: "app", lane: "ui", state: "held" },
+      "w-art": { workId: "w-art", project: "app", lane: "art", state: "active" },
+    },
+  });
+
+  const backend = makeFixtureBackend(agents);
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+  const sHub = store.create({ prompt: "hub", cadence: every, target: { type: "agent", agentId: "rn-app-hub" } });
+  const sUiSpec = store.create({ prompt: "ui spec", cadence: every, target: { type: "agent", agentId: "rn-app-ui-spec" } });
+  const sArt = store.create({ prompt: "art", cadence: every, target: { type: "agent", agentId: "rn-app-art-lead" } });
+  const sBeta = store.create({ prompt: "beta", cadence: every, target: { type: "agent", agentId: "rn-beta-hub" } });
+
+  clock.t += 60_000;
+  await store.tick();
+
+  assert.deepEqual(
+    backend.calls.map((c) => c[1]).sort(),
+    ["rn-app-art-lead", "rn-app-hub", "rn-beta-hub"],
+    "lane hold on app/ui blocks only app/ui, not app/art, app/hub, or beta",
+  );
+  assert.equal(store.logs(sUiSpec.id).at(-1).skipped, "asleep");
+
+  // 2) Project-level hold on app blocks every lane of app (hub, ui, classic art) without affecting beta.
+  backend.calls.length = 0;
+  writeSchedulerState({
+    projects: { app: { posture: "park" }, beta: { posture: "push" } },
+    work: {
+      "w-ui": { workId: "w-ui", project: "app", lane: "ui", state: "held" },
+      "w-art": { workId: "w-art", project: "app", lane: "art", state: "active" },
+    },
+  });
+
+  clock.t += 60_000;
+  await store.tick();
+
+  assert.deepEqual(
+    backend.calls.map((c) => c[1]),
+    ["rn-beta-hub"],
+    "project hold blocks all app lanes (hub, ui, classic art) while beta continues",
+  );
+  assert.equal(store.logs(sHub.id).at(-1).skipped, "asleep");
+  assert.equal(store.logs(sArt.id).at(-1).skipped, "asleep");
+  assert.equal(store.logs(sBeta.id).at(-1).ok, true);
+});
+
+test("Classic successor scope guard: rejects redirect for faulted registry, ambiguous shared lane, team/lane mismatch, and unlabelled multi-lane agent", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  let cfg = {
+    teams: [
+      {
+        id: "alpha",
+        name: "Alpha",
+        controller: "classic",
+        lanes: [
+          { id: "alpha", name: "Alpha Hub", hub: true },
+          { id: "ui", name: "UI" },
+          { id: "only-alpha", name: "Only Alpha" },
+        ],
+      },
+      {
+        id: "beta",
+        name: "Beta",
+        controller: "classic",
+        lanes: [
+          { id: "beta", name: "Beta Hub", hub: true },
+          { id: "ui", name: "UI" },
+        ],
+      },
+      {
+        id: "solo",
+        name: "Solo",
+        controller: "classic",
+        lanes: [],
+      },
+    ],
+    folders: [{ name: "Sleep", asleep: true }],
+  };
+  const agents = new Map([
+    ["rn-valid-classic", { id: "rn-valid-classic", status: "idle", labels: { team: "alpha", lane: "ui", role: "lead" } }],
+    ["rn-solo-classic", { id: "rn-solo-classic", status: "idle", labels: { team: "solo", role: "lead" } }],
+    ["rn-ambig-lane", { id: "rn-ambig-lane", status: "idle", labels: { lane: "ui", role: "lead" } }],
+    ["rn-mismatch", { id: "rn-mismatch", status: "idle", labels: { team: "beta", lane: "only-alpha", role: "lead" } }],
+    ["rn-unlabelled-multi", { id: "rn-unlabelled-multi", status: "idle", labels: { team: "alpha", role: "lead" } }],
+    ["rn-former-classic", { id: "rn-former-classic", status: "idle", labels: { team: "alpha", lane: "ui", role: "former-lead" } }],
+  ]);
+  const backend = makeFixtureBackend(agents);
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+
+  for (const agentId of agents.keys()) {
+    store.create({ prompt: `ping ${agentId}`, cadence: every, target: { type: "agent", agentId } });
+  }
+
+  clock.t += 60_000;
+  await store.tick();
+
+  const optsByAgent = new Map(backend.calls.map((c) => [c[1], c[3]]));
+  assert.deepEqual(optsByAgent.get("rn-valid-classic"), { serverPing: true }, "validated Classic lane allows redirect");
+  assert.deepEqual(optsByAgent.get("rn-solo-classic"), { serverPing: true }, "validated project-only Classic allows redirect");
+  assert.deepEqual(optsByAgent.get("rn-ambig-lane"), { serverPing: true, skipRedirect: true }, "ambiguous lane blocks redirect");
+  assert.deepEqual(optsByAgent.get("rn-mismatch"), { serverPing: true, skipRedirect: true }, "team/lane mismatch blocks redirect");
+  assert.deepEqual(optsByAgent.get("rn-unlabelled-multi"), { serverPing: true, skipRedirect: true }, "unlabelled multi-lane agent blocks redirect");
+  assert.deepEqual(optsByAgent.get("rn-former-classic"), { serverPing: true, skipRedirect: true }, "retired role blocks redirect");
+
+  // Faulted registry (case-colliding team IDs) fails closed and blocks redirect even for rn-valid-classic.
+  backend.calls.length = 0;
+  cfg = {
+    teams: [
+      { id: "alpha", name: "Alpha", controller: "classic", lanes: [{ id: "ui" }] },
+      { id: "ALPHA", name: "Alpha Dup", controller: "classic", lanes: [] },
+    ],
+    folders: [],
+  };
+  clock.t += 60_000;
+  await store.tick();
+  const faultedOpts = new Map(backend.calls.map((c) => [c[1], c[3]]));
+  assert.deepEqual(faultedOpts.get("rn-valid-classic"), { serverPing: true, skipRedirect: true }, "faulted registry fails closed on redirect");
+});
+
+test("explicit lane-only One Chat in Classic project vs project-wide One Chat: preserves lane feature lead + live specialists, suppresses Buddy/retired/closed, upgrades to project-wide retirement without resurrecting seats, and rolls back cleanly", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  let cfg = {
+    teams: [
+      {
+        id: "vs",
+        name: "VS",
+        controller: "classic",
+        lanes: [
+          { id: "vs", name: "VS Hub", hub: true },
+          { id: "feature-wave", name: "Feature Wave", controller: "one-chat" },
+          { id: "art", name: "Art" },
+        ],
+      },
+    ],
+    folders: [{ name: "Sleep", asleep: true }],
+  };
+
+  const opened = await dispatchSpecialistTeam(
+    { teamId: "vs", laneId: "feature-wave" },
+    {
+      name: "fw-spec-team",
+      members: [{ role: "lead", profile: "Implement", title: "FW Spec Lead", agentId: "rn-fw-spec-lead" }],
+    },
+    { homeDir: home, now: () => clock.t },
+  );
+  const specTeamId = opened.team.id;
+
+  const agents = new Map([
+    ["rn-hub-lead", { id: "rn-hub-lead", status: "idle", labels: { team: "vs", lane: "vs", role: "lead" } }],
+    ["rn-fw-lead", { id: "rn-fw-lead", status: "idle", labels: { team: "vs", lane: "feature-wave", role: "lead" } }],
+    ["rn-fw-buddy", { id: "rn-fw-buddy", status: "idle", labels: { team: "vs", lane: "feature-wave", role: "brainstorm" } }],
+    ["rn-fw-spec-lead", { id: "rn-fw-spec-lead", status: "idle", labels: { team: "vs", lane: "feature-wave", role: "lead", specialistTeam: specTeamId, specialistRole: "lead" } }],
+    ["rn-art-lead", { id: "rn-art-lead", status: "idle", labels: { team: "vs", lane: "art", role: "lead" } }],
+  ]);
+
+  const backend = makeFixtureBackend(agents);
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+
+  const sHub = store.create({ prompt: "hub", cadence: every, target: { type: "agent", agentId: "rn-hub-lead" } });
+  const sFwLead = store.create({ prompt: "fw lead", cadence: every, target: { type: "agent", agentId: "rn-fw-lead" } });
+  const sFwSelf = store.create({ prompt: "fw self beat", cadence: every, target: { type: "self", agentId: "rn-fw-lead" } });
+  const sFwBuddy = store.create({ prompt: "fw buddy", cadence: every, maxRuns: 1, target: { type: "agent", agentId: "rn-fw-buddy" } });
+  const sFwSpec = store.create({ prompt: "fw spec", cadence: every, target: { type: "agent", agentId: "rn-fw-spec-lead" } });
+  const sArt = store.create({ prompt: "art", cadence: every, target: { type: "agent", agentId: "rn-art-lead" } });
+
+  // 1) Classic project with explicit lane-only One Chat on feature-wave:
+  //    feature-wave live lead (agent + self) and live specialist fire with skipRedirect:true;
+  //    feature-wave Buddy is suppressed; Classic art and hub leads preserve Classic redirect.
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(
+    backend.calls.map((c) => `${c[1]}:${c[2]}`).sort(),
+    ["rn-art-lead:art", "rn-fw-lead:fw lead", "rn-fw-lead:fw self beat", "rn-fw-spec-lead:fw spec", "rn-hub-lead:hub"],
+  );
+  const opts1 = new Map(backend.calls.map((c) => [`${c[1]}:${c[2]}`, c[3]]));
+  assert.deepEqual(opts1.get("rn-fw-lead:fw lead"), { serverPing: true, skipRedirect: true });
+  assert.deepEqual(opts1.get("rn-fw-lead:fw self beat"), { serverPing: true, skipRedirect: true });
+  assert.deepEqual(opts1.get("rn-fw-spec-lead:fw spec"), { serverPing: true, skipRedirect: true });
+  assert.deepEqual(opts1.get("rn-art-lead:art"), { serverPing: true });
+  assert.equal(store.logs(sFwBuddy.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.get(sFwBuddy.id).runCount, 0);
+
+  // 2) Upgrade project to project-wide One Chat: non-hub feature-wave lead is now retired (no legacy seat resurrection),
+  //    while hub lead and demonstrably live temporary specialist still fire.
+  backend.calls.length = 0;
+  cfg = {
+    ...cfg,
+    teams: [{ ...cfg.teams[0], controller: "one-chat" }],
+  };
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(backend.calls.map((c) => c[1]).sort(), ["rn-fw-spec-lead", "rn-hub-lead"]);
+  assert.equal(store.logs(sFwLead.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.logs(sFwSelf.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.logs(sArt.id).at(-1).skipped, "legacy-one-chat");
+
+  // 3) Close specialist team: specialist lead is immediately suppressed under project-wide One Chat.
+  await closeSpecialistTeam({ teamId: "vs", laneId: "feature-wave" }, specTeamId, { outcome: "completed", summary: "done" }, { homeDir: home, now: () => clock.t });
+  backend.calls.length = 0;
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(backend.calls.map((c) => c[1]), ["rn-hub-lead"]);
+  assert.equal(store.logs(sFwSpec.id).at(-1).skipped, "legacy-one-chat");
+
+  // 4) Rollback to Classic (removing lane One Chat override too): pending one-off Buddy resumes and completes,
+  //    and Classic successor redirect is restored on art and feature-wave leads.
+  backend.calls.length = 0;
+  cfg = {
+    ...cfg,
+    teams: [
+      {
+        id: "vs",
+        name: "VS",
+        controller: "classic",
+        lanes: [
+          { id: "vs", name: "VS Hub", hub: true },
+          { id: "feature-wave", name: "Feature Wave" },
+          { id: "art", name: "Art" },
+        ],
+      },
+    ],
+  };
+  clock.t += 60_000;
+  await store.tick();
+  assert.ok(backend.calls.some((c) => c[1] === "rn-fw-buddy"), "pending one-off Buddy resumes after rollback");
+  assert.equal(store.get(sFwBuddy.id).status, "completed");
+  const opts4 = new Map(backend.calls.map((c) => [`${c[1]}:${c[2]}`, c[3]]));
+  assert.deepEqual(opts4.get("rn-fw-lead:fw lead"), { serverPing: true }, "Classic redirect restored on feature-wave after rollback");
+  assert.deepEqual(opts4.get("rn-art-lead:art"), { serverPing: true }, "Classic redirect restored on art after rollback");
+  assert.equal(store.get(sHub.id).status, "active");
 });
