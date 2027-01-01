@@ -260,15 +260,21 @@ test("M1 (idea-4924): lookup by ID permits real proposals in registered non-Git 
     ], authId, root),
     (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
   );
-  // Pending list still does NOT count non-Git checkout as complete; keeps partial reporting when mixed with Git lane.
-  const partialPending = findProposals("alpha", [
+  // Owner pending list aligns with ID lookup for verified non-Git checkouts, while unverified empty non-Git dirs stay partial / fail-closed.
+  const alignedPending = findProposals("alpha", [
     { laneId: "gitlane", baseDir: gitDir },
     { laneId: "art", baseDir: nonGitDir },
   ], null, root, { skipMissingBase: true });
-  assert.deepEqual(partialPending.items.map((i) => [i.laneId, i.proposal.id]), [["gitlane", "prop-git-1"]]);
-  assert.deepEqual(partialPending.skippedLanes, ["art"]);
+  assert.deepEqual(alignedPending.items.map((i) => [i.laneId, i.proposal.id]), [["gitlane", "prop-git-1"]]);
+  assert.equal("skippedLanes" in alignedPending, false);
+  const partialEmptyMount = findProposals("alpha", [
+    { laneId: "gitlane", baseDir: gitDir },
+    { laneId: "mount", baseDir: otherEmptyDir },
+  ], null, root, { skipMissingBase: true });
+  assert.deepEqual(partialEmptyMount.items.map((i) => [i.laneId, i.proposal.id]), [["gitlane", "prop-git-1"]]);
+  assert.deepEqual(partialEmptyMount.skippedLanes, ["mount"]);
   assert.throws(
-    () => findProposals("alpha", [{ laneId: "art", baseDir: nonGitDir }], null, root, { skipMissingBase: true }),
+    () => findProposals("alpha", [{ laneId: "mount", baseDir: otherEmptyDir }], null, root, { skipMissingBase: true }),
     (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
   );
 
@@ -479,4 +485,221 @@ test("M1 (idea-4924): non-Git lookup by ID fails closed on symlink paths, symlin
     fsMod.default.readFileSync = origReadFileSync;
     syncBuiltinESMExports();
   }
+});
+
+test("M1 (idea-4938): owner pending list aligns registered non-Git projects with valid PROPOSALS.json while preserving auth, checkout identity, mixed partial-list, and fail-closed checks", async (t) => {
+  const root = mkdtempSync(join(home, "marker-nongit-pending-"));
+  const nonGitDir = join(root, "non-git-proj");
+  const nonGitSubDir = join(nonGitDir, "sub");
+  const otherEmptyDir = join(root, "other-empty-mount");
+  const gitDir = join(root, "git-proj");
+  const goneDir = join(root, "gone-proj");
+  mkdirSync(nonGitSubDir, { recursive: true });
+  mkdirSync(otherEmptyDir, { recursive: true });
+  mkdirSync(join(gitDir, ".git"), { recursive: true });
+
+  seedAuthorized(root, nonGitDir, "alpha", "art", "Non-git authorized");
+  upsertProposal("alpha", "art", { id: "prop-ng-open", title: "Non-git pending", status: "open", promise }, owner, root, nonGitDir);
+  upsertProposal("alpha", "gitlane", { id: "prop-git-open", title: "Git pending", status: "open", promise }, owner, root, gitDir);
+
+  // Direct findProposals: multi-lane non-Git (regardless of lane order) returns complete pending list.
+  for (const laneOrder of [
+    [{ laneId: "empty", baseDir: nonGitDir }, { laneId: "art", baseDir: nonGitDir }],
+    [{ laneId: "art", baseDir: nonGitDir }, { laneId: "empty", baseDir: nonGitDir }],
+  ]) {
+    const res = findProposals("alpha", laneOrder, null, root, { skipMissingBase: true });
+    assert.deepEqual(res.items.map((i) => [i.laneId, i.proposal.id]), [["art", "prop-ng-open"]]);
+    assert.equal("skippedLanes" in res, false);
+  }
+
+  // Non-Git subfolder with no PROPOSALS.json does not inherit checkout identity from parent nonGitDir.
+  const subPartial = findProposals("alpha", [
+    { laneId: "art", baseDir: nonGitDir },
+    { laneId: "sub", baseDir: nonGitSubDir },
+  ], null, root, { skipMissingBase: true });
+  assert.deepEqual(subPartial.items.map((i) => [i.laneId, i.proposal.id]), [["art", "prop-ng-open"]]);
+  assert.deepEqual(subPartial.skippedLanes, ["sub"]);
+
+  // Verified non-Git + separate empty mount-point directory returns partial list (never complete).
+  const ngPlusEmpty = findProposals("alpha", [
+    { laneId: "art", baseDir: nonGitDir },
+    { laneId: "mount", baseDir: otherEmptyDir },
+  ], null, root, { skipMissingBase: true });
+  assert.deepEqual(ngPlusEmpty.items.map((i) => [i.laneId, i.proposal.id]), [["art", "prop-ng-open"]]);
+  assert.deepEqual(ngPlusEmpty.skippedLanes, ["mount"]);
+
+  // Mixed Git + registered non-Git returns both pending items with no skippedLanes.
+  const mixedComplete = findProposals("alpha", [
+    { laneId: "gitlane", baseDir: gitDir },
+    { laneId: "empty", baseDir: nonGitDir },
+    { laneId: "art", baseDir: nonGitDir },
+  ], null, root, { skipMissingBase: true });
+  assert.deepEqual(mixedComplete.items.map((i) => [i.laneId, i.proposal.id]), [
+    ["gitlane", "prop-git-open"],
+    ["art", "prop-ng-open"],
+  ]);
+  assert.equal("skippedLanes" in mixedComplete, false);
+
+  // HTTP /__vibesquad/proposals/find?teamId=...&pending=1 checks.
+  const devices = [
+    { id: "owner", role: "owner", allowedTeams: ["alpha", "mixed", "emptyproj", "unreg"], tokenHash: createHash("sha256").update("fixture-4938-owner").digest("hex") },
+    { id: "tester", role: "bug-tester", allowedTeams: ["alpha"], tokenHash: createHash("sha256").update("fixture-4938-tester").digest("hex") },
+  ];
+  writeFileSync(join(home, "devices.json"), JSON.stringify({ devices }));
+  const teamsFile = join(root, "teams.json");
+  const prevTeamsFile = process.env.VIBESQUAD_TEAMS_FILE;
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  t.after(() => {
+    if (prevTeamsFile === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
+    else process.env.VIBESQUAD_TEAMS_FILE = prevTeamsFile;
+  });
+
+  // Also seed a valid PROPOSALS.json directly inside non-Git rootDir to prove unregistered fallback stays fail-closed.
+  upsertProposal("unreg", "art", { id: "prop-unreg-1", title: "Unregistered fallback", status: "open", promise }, owner, root, root);
+
+  const saveTeams = (teams) => writeFileSync(teamsFile, JSON.stringify({ teams }));
+  saveTeams([
+    {
+      id: "alpha",
+      name: "Alpha",
+      paths: [nonGitDir],
+      lanes: [{ id: "empty" }, { id: "art" }],
+    },
+    {
+      id: "mixed",
+      name: "Mixed",
+      paths: [gitDir],
+      lanes: [
+        { id: "gitlane", paths: [gitDir] },
+        { id: "empty", paths: [nonGitDir] },
+        { id: "art", paths: [nonGitDir] },
+      ],
+    },
+    {
+      id: "emptyproj",
+      name: "EmptyProj",
+      paths: [otherEmptyDir],
+      lanes: [{ id: "empty" }],
+    },
+    {
+      id: "unreg",
+      name: "Unregistered",
+      lanes: [{ id: "art" }],
+    },
+  ]);
+
+  const agents = {
+    "art-lead": { team: "alpha", lane: "art", role: "lead" },
+    "art-buddy": { team: "alpha", lane: "art", role: "brainstorm" },
+    "art-worker": { team: "alpha", lane: "art", role: "worker" },
+    "beta-lead": { team: "beta", lane: "art", role: "lead" },
+  };
+  const api = createVibesquadMiddleware(root, {
+    verifyAgent: async ({ id, token }) => token === "good" && agents[id] ? { id, ...agents[id] } : null,
+  });
+  const get = async (query, headers) => {
+    const req = {
+      url: "/__vibesquad/proposals/find?" + query,
+      method: "GET",
+      headers: { host: "localhost", ...headers },
+      socket: { localAddress: "127.0.0.1" },
+    };
+    const res = { setHeader() {}, end(body) { this.body = JSON.parse(body); } };
+    await api(req, res, () => assert.fail("route fell through"));
+    return res;
+  };
+  const ownerHeaders = { "x-vs-device-token": "fixture-4938-owner" };
+  const testerHeaders = { "x-vs-device-token": "fixture-4938-tester" };
+  const agentHeaders = (id) => ({ "x-vs-agent-id": id, "x-vs-agent-token": "good" });
+
+  // 1. Registered non-Git project returns complete: true with pending item.
+  const ngPending = await get("teamId=alpha&pending=1", ownerHeaders);
+  assert.equal(ngPending.statusCode, 200);
+  assert.equal(ngPending.body.ok, true);
+  assert.equal(ngPending.body.complete, true);
+  assert.equal("skippedLanes" in ngPending.body, false);
+  assert.deepEqual(ngPending.body.items.map((i) => [i.laneId, i.proposal.id]), [["art", "prop-ng-open"]]);
+
+  // 2. Mixed Git + registered non-Git project returns complete: true with both items.
+  const mixedRes = await get("teamId=mixed&pending=1", ownerHeaders);
+  assert.equal(mixedRes.statusCode, 200);
+  assert.equal(mixedRes.body.ok, true);
+  assert.equal(mixedRes.body.complete, true);
+  assert.equal("skippedLanes" in mixedRes.body, false);
+  assert.deepEqual(mixedRes.body.items.map((i) => [i.laneId, i.proposal.id]), [
+    ["gitlane", "prop-git-open"],
+    ["art", "prop-ng-open"],
+  ]);
+
+  // 3. Mixed Git + registered non-Git + offline/empty-mount lanes returns partial complete: false + skippedLanes.
+  saveTeams([
+    {
+      id: "mixed",
+      name: "Mixed",
+      paths: [gitDir],
+      lanes: [
+        { id: "gitlane", paths: [gitDir] },
+        { id: "art", paths: [nonGitDir] },
+        { id: "mount", paths: [otherEmptyDir] },
+        { id: "gone", paths: [goneDir] },
+      ],
+    },
+    { id: "alpha", name: "Alpha", paths: [nonGitDir], lanes: [{ id: "empty" }, { id: "art" }] },
+    { id: "emptyproj", name: "EmptyProj", paths: [otherEmptyDir], lanes: [{ id: "empty" }] },
+    { id: "unreg", name: "Unregistered", lanes: [{ id: "art" }] },
+  ]);
+  const mixedPartial = await get("teamId=mixed&pending=1", ownerHeaders);
+  assert.equal(mixedPartial.statusCode, 200);
+  assert.equal(mixedPartial.body.ok, true);
+  assert.equal(mixedPartial.body.complete, false);
+  assert.deepEqual(mixedPartial.body.items.map((i) => [i.laneId, i.proposal.id]), [
+    ["gitlane", "prop-git-open"],
+    ["art", "prop-ng-open"],
+  ]);
+  assert.deepEqual(mixedPartial.body.skippedLanes.sort(), ["gone", "mount"]);
+
+  // 4. Empty registered non-Git directory fails closed with 409 PROPOSALS_UNREADABLE.
+  const emptyRes = await get("teamId=emptyproj&pending=1", ownerHeaders);
+  assert.equal(emptyRes.statusCode, 409);
+  assert.equal(emptyRes.body.code, "PROPOSALS_UNREADABLE");
+
+  // 5. Unregistered Squad falling back to non-Git rootDir stays fail-closed for both pending=1 and proposalId.
+  for (const q of ["teamId=unreg&pending=1", "teamId=unreg&proposalId=prop-unreg-1"]) {
+    const unregRes = await get(q, ownerHeaders);
+    assert.equal(unregRes.statusCode, 409);
+    assert.equal(unregRes.body.code, "PROPOSALS_UNREADABLE");
+  }
+
+  // 6. Authorization & visibility preserved on pending=1.
+  for (const headers of [{}, testerHeaders, agentHeaders("art-worker"), agentHeaders("beta-lead")]) {
+    const forbidden = await get("teamId=alpha&pending=1", headers);
+    assert.equal(forbidden.statusCode, 403);
+  }
+  for (const id of ["art-lead", "art-buddy"]) {
+    const agentPending = await get("teamId=alpha&pending=1", agentHeaders(id));
+    assert.equal(agentPending.statusCode, 409);
+    assert.equal(agentPending.body.code, "PROPOSALS_UNREADABLE");
+  }
+
+  // 7. Duplicate proposal ID across Git and non-Git lanes fails closed with 409 PROPOSAL_AMBIGUOUS.
+  upsertProposal("mixed", "dup", { id: "prop-git-open", title: "Dup in non-git", status: "open", promise }, owner, root, nonGitDir);
+  assert.throws(
+    () => findProposals("mixed", [
+      { laneId: "gitlane", baseDir: gitDir },
+      { laneId: "dup", baseDir: nonGitDir },
+    ], null, root, { skipMissingBase: true }),
+    (err) => err.statusCode === 409 && err.code === "PROPOSAL_AMBIGUOUS",
+  );
+
+  // 8. Corrupt JSON in a non-Git lane fails closed (never skipped) even when mixed with a healthy Git lane.
+  const corruptDir = join(nonGitDir, "docs", "lanes", "corrupt");
+  mkdirSync(corruptDir, { recursive: true });
+  writeFileSync(join(corruptDir, "PROPOSALS.json"), "{bad-json");
+  assert.throws(
+    () => findProposals("mixed", [
+      { laneId: "gitlane", baseDir: gitDir },
+      { laneId: "corrupt", baseDir: nonGitDir },
+    ], null, root, { skipMissingBase: true }),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
 });

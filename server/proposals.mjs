@@ -387,19 +387,20 @@ export function findProposals(teamId, lanes, proposalId, rootDir, { skipMissingB
   const verifiedNonGitRoots = new Set();
   const pendingNonGitMissing = [];
   const allowSkip = skipMissingBase && proposalId === null;
-  const allowRealDocWithoutGit = proposalId !== null;
-  for (const { laneId, baseDir } of lanes) {
+  const allowNonGitSelector = proposalId !== null || allowSkip;
+  for (const { laneId, baseDir, registered } of lanes) {
+    const allowRealDocWithoutGit = allowNonGitSelector && registered !== false;
     const doc = readProposalDoc(teamId, laneId, rootDir, baseDir, {
       requireCheckoutMarker: true,
       allowRealDocWithoutGit,
     });
     if (doc.unreadable) {
-      if (allowSkip && doc.missingBase) {
-        skippedLanes.push(laneId);
+      if (allowRealDocWithoutGit && doc.nonGitMissingDoc) {
+        pendingNonGitMissing.push({ laneId, checkoutDir: doc.checkoutDir });
         continue;
       }
-      if (allowRealDocWithoutGit && doc.nonGitMissingDoc) {
-        pendingNonGitMissing.push(doc.checkoutDir);
+      if (allowSkip && doc.missingBase) {
+        skippedLanes.push(laneId);
         continue;
       }
       fail(UNREADABLE_MESSAGE, "PROPOSALS_UNREADABLE", 409);
@@ -418,9 +419,13 @@ export function findProposals(teamId, lanes, proposalId, rootDir, { skipMissingB
       if (include) items.push({ laneId, proposal, authorizationState });
     }
   }
-  for (const dir of pendingNonGitMissing) {
-    const realRoot = canonicalDir(dir);
+  for (const { laneId, checkoutDir } of pendingNonGitMissing) {
+    const realRoot = canonicalDir(checkoutDir);
     if (!realRoot || !verifiedNonGitRoots.has(realRoot)) {
+      if (allowSkip) {
+        skippedLanes.push(laneId);
+        continue;
+      }
       fail(UNREADABLE_MESSAGE, "PROPOSALS_UNREADABLE", 409);
     }
   }

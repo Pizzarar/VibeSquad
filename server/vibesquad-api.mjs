@@ -1572,7 +1572,8 @@ function handleProposalFind(req, res, caller, rootDir) {
       // for an unavailable lane checkout, or the dev root for a configured project.
       const hasLanePath = lane.path || lane.paths?.length;
       const scopedTeam = { id: teamId, lanes: [lane], paths: hasLanePath ? [] : team.paths };
-      const baseDir = hasLanePath || team.paths?.length ? laneWorkingDir(teamId, lane.id, rootDir, [scopedTeam]) : rootDir;
+      const registered = Boolean(hasLanePath || team.paths?.length);
+      const baseDir = registered ? laneWorkingDir(teamId, lane.id, rootDir, [scopedTeam]) : rootDir;
       if (!baseDir) {
         // For owner pending=1 listings, skip missing/offline lane checkouts so one bad lane
         // doesn't hide pending promises from healthy lanes.
@@ -1582,7 +1583,7 @@ function handleProposalFind(req, res, caller, rootDir) {
         }
         return sendJson(res, 409, { ok: false, error: "Cannot resolve proposal lane", code: "PROPOSALS_UNREADABLE" });
       }
-      lanes.push({ laneId: lane.id, baseDir });
+      lanes.push({ laneId: lane.id, baseDir, registered });
     }
     if (skippedLanes.length && !lanes.length) {
       return sendJson(res, 409, { ok: false, error: "Cannot resolve proposal lane", code: "PROPOSALS_UNREADABLE" });
