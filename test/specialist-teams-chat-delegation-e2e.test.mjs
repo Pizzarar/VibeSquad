@@ -1433,3 +1433,166 @@ test("H1/M1/L1-L4 regression (rn-e98536b59e4c): resumable turns preserve later d
   assert.equal(respawnL3.team?.supersedesTeamId, "stm_l3_newer", "L3: respawn picks latest team by createdAt, not array position");
   assert.deepEqual(respawnL3.team?.commitmentIds, ["cmt_newer"]);
 });
+
+test("idea-4731 M4 chat lifecycle: reviewer FAIL then fresh replacement PASS without respawnOf closes completed, preserves history & unfinished work, and rejects parallel/unrelated clears", async (t) => {
+  const env = setupOneChatSandbox(t);
+  const { homeDir, wtA, wtBRework, agents, logFile } = env;
+  const scope = { teamId: PROJECT };
+  const ledgerScope = { teamId: PROJECT, laneId: PROJECT };
+  const pendingCmt = (await addCommitment(
+    ledgerScope,
+    { kind: "idea", title: "Preserve unrelated pending work", sourceMsgId: "m4-pending", sourceIndex: 0 },
+    { rootDir: homeDir },
+  )).commitment;
+  await holdCommitment(ledgerScope, pendingCmt.id, { waitReason: "parked" }, { rootDir: homeDir });
+
+  let hooks = env.makeHooksHarness();
+  t.after(() => hooks.stop());
+  await hooks.flushSpecialists();
+  const leadCtx = env.makeLeadCtx(() => hooks);
+
+  const emitDone = (agentId, text = "PASS: done", refs = [agentId]) => {
+    appendFileSync(
+      logFile,
+      JSON.stringify({ ts: new Date().toISOString(), agent: agentId, lane: PROJECT, type: "done", text, refs }) + "\n",
+      "utf8",
+    );
+    hooks.scanLogs(false);
+  };
+
+  // --- Case 1: Live chat lifecycle: imp1 DONE -> rev1 FAIL -> imp2 rework DONE -> fresh rev2 PASS (no respawnOf) ---
+  const imp1 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Implement auth fix",
+    profile: "Implement",
+    prompt: "Implement auth fix",
+    cwd: wtA,
+    labels: { job: "auth-impl", unit: "auth-fix", feature: "Auth", doing: "Implementing auth" },
+  });
+  const rev1 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Review auth fix r1",
+    profile: "Review",
+    prompt: "Review auth fix",
+    cwd: wtA,
+    labels: { job: "auth-review", unit: "auth-fix", feature: "Auth", doing: "Reviewing auth", specialistTeam: imp1.specialistTeamId },
+  });
+  assert.equal(rev1.specialistTeamId, imp1.specialistTeamId);
+
+  agents.get(imp1.id).status = "idle";
+  emitDone(imp1.id, "PASS: implemented auth fix");
+  await hooks.flushSpecialists();
+
+  agents.get(rev1.id).status = "idle";
+  emitDone(rev1.id, "FAIL 1/0/0 abcdef1: missing null check");
+  await hooks.flushSpecialists();
+
+  const afterRev1Fail = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === imp1.specialistTeamId);
+  assert.equal(afterRev1Fail?.state, "open", "team stays open after reviewer FAIL");
+  assert.equal(afterRev1Fail?.members.find((m) => m.agentId === rev1.id)?.status, "failed");
+  assert.equal(agents.get(rev1.id).archivedAt, null, "failed reviewer preserved unarchived");
+
+  // Rework implementer joins and completes -> team must stay open waiting for replacement review.
+  const imp2 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Fix auth review finding",
+    profile: "Implement",
+    prompt: "Fix null check",
+    cwd: wtBRework,
+    labels: { job: "auth-fix-r2", unit: "auth-fix", feature: "Auth", doing: "Fixing null check", specialistTeam: imp1.specialistTeamId },
+  });
+  agents.get(imp2.id).status = "idle";
+  emitDone(imp2.id, "PASS: added null check");
+  await hooks.flushSpecialists();
+  assert.equal(
+    listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === imp1.specialistTeamId)?.state,
+    "open",
+    "rework implementer DONE must not clear reviewer FAIL",
+  );
+
+  // Fresh replacement reviewer joins WITHOUT respawnOf (positive evidence: same role + same job/unit after rev1 failure).
+  const rev2 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Review auth fix r2",
+    profile: "Review",
+    prompt: "Re-review auth fix",
+    cwd: wtBRework,
+    labels: { job: "auth-review", unit: "auth-fix", feature: "Auth", doing: "Re-reviewing auth", specialistTeam: imp1.specialistTeamId },
+  });
+  assert.equal(rev2.specialistTeamId, imp1.specialistTeamId);
+  assert.equal(agents.get(rev2.id)?.labels?.respawnOf, undefined, "fresh replacement has no respawnOf");
+
+  // Even while rev2 is running, team remains open.
+  assert.equal(listSpecialistTeams(scope, { open: true }, { homeDir }).some((x) => x.id === imp1.specialistTeamId), true);
+
+  // rev2 PASSes -> team auto-closes [completed], archives done workers via CAS, preserves failed rev1 history & unarchived.
+  agents.get(rev2.id).status = "idle";
+  emitDone(rev2.id, "PASS 0/0/0 abcdef2: null check verified");
+  await hooks.flushSpecialists();
+
+  const team1Final = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === imp1.specialistTeamId);
+  assert.equal(team1Final?.state, "closed", "team auto-closes after fresh replacement reviewer PASS without respawnOf");
+  assert.equal(team1Final?.outcome, "completed");
+  assert.equal(team1Final?.members.length, 4);
+  assert.equal(team1Final?.members.find((m) => m.agentId === rev1.id)?.status, "failed", "failed reviewer history preserved");
+  assert.equal(team1Final?.members.find((m) => m.agentId === rev2.id)?.status, "done");
+  assert.equal(agents.get(rev1.id).archivedAt, null, "failed reviewer stays unarchived");
+  assert.ok(agents.get(rev2.id).archivedAt, "passing replacement reviewer archived via guarded CAS");
+
+  // --- Case 2: Restart reconciliation after reviewer FAIL + fresh replacement PASS without respawnOf ---
+  const rBoot1 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Boot review r1",
+    profile: "Review",
+    prompt: "Boot review 1",
+    cwd: wtA,
+    labels: { job: "boot-review", unit: "boot-fix", feature: "Boot", doing: "Review 1" },
+  });
+  agents.get(rBoot1.id).status = "idle";
+  emitDone(rBoot1.id, "FAIL 1/0/0 1111111: boot review fail");
+  await hooks.flushSpecialists();
+
+  const rBoot2 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Boot review r2",
+    profile: "Review",
+    prompt: "Boot review 2",
+    cwd: wtA,
+    labels: { job: "boot-review", unit: "boot-fix", feature: "Boot", doing: "Review 2", specialistTeam: rBoot1.specialistTeamId },
+  });
+  hooks.stop();
+  agents.get(rBoot2.id).status = "idle";
+  appendFileSync(
+    logFile,
+    JSON.stringify({ ts: new Date().toISOString(), agent: rBoot2.id, lane: PROJECT, type: "done", text: "PASS 0/0/0 2222222: boot review pass", refs: [rBoot2.id] }) + "\n",
+    "utf8",
+  );
+  hooks = env.makeHooksHarness();
+  await hooks.flushSpecialists();
+
+  const bootTeamFinal = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === rBoot1.specialistTeamId);
+  assert.equal(bootTeamFinal?.state, "closed", "restart reconciliation closes team [completed] after fresh replacement PASS");
+  assert.equal(bootTeamFinal?.outcome, "completed");
+  assert.equal(bootTeamFinal?.members.find((m) => m.agentId === rBoot1.id)?.status, "failed");
+  assert.equal(agents.get(rBoot1.id).archivedAt, null);
+  assert.ok(agents.get(rBoot2.id).archivedAt);
+
+  // --- Case 3: Parallel unrelated reviewer PASS MUST NOT clear another reviewer's FAIL ---
+  const pRev1 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Security review",
+    profile: "Review",
+    prompt: "Security review",
+    cwd: wtA,
+    labels: { job: "sec-review", unit: "sec-fix", feature: "Sec", doing: "Security review" },
+  });
+  const pRev2 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Perf review",
+    profile: "Review",
+    prompt: "Perf review",
+    cwd: wtA,
+    labels: { job: "perf-review", unit: "sec-fix", feature: "Sec", doing: "Perf review", specialistTeam: pRev1.specialistTeamId },
+  });
+  agents.get(pRev1.id).status = "idle";
+  agents.get(pRev2.id).status = "idle";
+  emitDone(pRev1.id, "FAIL 1/0/0 3333333: security issue");
+  emitDone(pRev2.id, "PASS 0/0/0 3333333: perf looks good");
+  await hooks.flushSpecialists();
+
+  const parallelTeam = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === pRev1.specialistTeamId);
+  assert.equal(parallelTeam?.state, "open", "parallel unrelated reviewer PASS must not clear security reviewer FAIL");
+  assert.equal(listCommitments(ledgerScope, { open: true }, { homeDir }).length, 1, "pending work preserved");
+});
