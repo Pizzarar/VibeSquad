@@ -8,7 +8,7 @@ import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { buildContextChips } from "../server/context-chips.mjs";
 import { CAPPED_HANDOFF_LABEL, createLeadHandoffCoordinator, pilotLaneChipsFor, pilotWork } from "../server/lead-handoff.mjs";
 import { createOneChatContinuity, findUnattendedActiveWork, selectLiveLead, startOneChatContinuity } from "../server/one-chat-continuity.mjs";
-import { withReplyLane } from "../server/owner-replies.mjs";
+import { readReplyReceipt, withReplyLane } from "../server/owner-replies.mjs";
 import {
   allocateSlots,
   checkpointWork,
@@ -1720,5 +1720,258 @@ test("L1 + L2 (rn-f6f89ae681c2): S4 10m 15s-tick send failures (502 throws and d
     clock = 1_700_000_000_000 + 15 * 60_000;
     const recovered = await loop.tick();
     assert.ok(recovered.some((r) => r.leadId === "lead-art" && r.workIds.includes(jobArt.workId)), `${mode}: art must recover after backoff`);
+  }
+});
+
+test("M1 (rn-02dab92628f7): resumePilotLead failed/redirected sends use sendFailures backoff over 20 fake-clock ticks, preserve pending replies, and recover on success", async (t) => {
+  for (const mode of ["throw-502", "delivered-false", "redirected"]) {
+    const { homeDir, sent, logs, setAgents, makeLoop } = setup(t);
+    const startClock = 1_700_000_000_000;
+    let clock = startClock;
+
+    const adoptedLead = mkLead("lead-1", { status: "idle", extraLabels: { "vs.handoff-from": "lead-0" } });
+    await withReplyLane({ teamId: "site", laneId: "art", baseHome: homeDir }, async (lane) => {
+      await lane.deliver({
+        kind: "adopt",
+        agent: adoptedLead,
+        chips: `# Context chips (art)\n- pending block ${mode}`,
+        text: "Adopted context.\n",
+        send: async () => { throw new Error("interrupted before ack"); },
+      }).catch(() => {});
+    });
+
+    const beforeReceipt = readReplyReceipt({ teamId: "site", laneId: "art", baseHome: homeDir });
+    const beforeTarget = beforeReceipt?.targets?.find((x) => x.id === "lead-1");
+    assert.ok(beforeTarget?.block?.includes(`pending block ${mode}`), `${mode}: pending reply block must exist before ticks`);
+
+    setAgents([adoptedLead]);
+    let failSend = true;
+    let attempts = 0;
+
+    const buildLoop = () =>
+      makeLoop({
+        now: () => clock,
+        sendFailBaseMs: 60_000,
+        sendFailMaxMs: 30 * 60_000,
+        send: async (id, text, sendOpts) => {
+          attempts += 1;
+          if (failSend) {
+            if (mode === "throw-502") throw new Error("runner 502");
+            if (mode === "delivered-false") return { delivered: false };
+            return { redirectedTo: "lead-2", delivered: true };
+          }
+          sent.push({ id, text, opts: sendOpts, at: clock });
+          return { delivered: true };
+        },
+      });
+
+    let loop = buildLoop();
+
+    // 20 ticks at 15s intervals (0:00 through 4:45):
+    // Backoff schedule 60s -> 120s -> 240s => attempts at 0:00 (tick 0), 1:00 (tick 4), 3:00 (tick 12) = 3 attempts (NOT 20).
+    for (let i = 0; i < 20; i += 1) {
+      assert.deepEqual(await loop.tick(), [], `${mode}: failed/redirected tick ${i} must not report restart-reply`);
+      clock += 15_000;
+    }
+
+    assert.equal(attempts, 3, `${mode}: expected 3 backed-off attempts across 20 ticks (not 20), got ${attempts}`);
+    assert.equal(sent.length, 0);
+
+    // Pending reply block must still be preserved intact on disk.
+    const duringReceipt = readReplyReceipt({ teamId: "site", laneId: "art", baseHome: homeDir });
+    const duringTarget = duringReceipt?.targets?.find((x) => x.id === "lead-1");
+    assert.equal(duringTarget?.block, beforeTarget.block, `${mode}: pending reply block must be preserved across backoff`);
+
+    // Backoff state persisted in sendFailures survives restart (still backed off at +5:00 < +7:00).
+    const persisted = JSON.parse(readFileSync(join(homeDir, "runner", "one-chat-continuity.json"), "utf8"));
+    const failRec = persisted.sendFailures?.["restart-reply:site/art"];
+    assert.equal(failRec?.count, 3, `${mode}: sendFailures must persist count=3`);
+    assert.equal(failRec?.nextRetryAt, startClock + 420_000, `${mode}: nextRetryAt must be 3:00 + 4:00 = 7:00`);
+    assert.equal(typeof failRec?.fingerprint, "string");
+
+    const expectedReason = mode === "redirected" ? "redirected" : mode === "delivered-false" ? "not-delivered" : "send-error";
+    const failMetrics = logs.filter((l) => l.type === "metric" && l.text.includes("one-chat-restart-reply-failed") && l.text.includes(`reason=${expectedReason}`));
+    assert.equal(failMetrics.length, 3, `${mode}: expected 3 bounded failure metrics`);
+
+    loop = buildLoop();
+    assert.deepEqual(await loop.tick(), [], `${mode}: post-restart tick inside backoff must remain backed off`);
+    assert.equal(attempts, 3, `${mode}: restart must not bypass backoff when nothing changed`);
+
+    // Once backoff elapses (+7:00) and send succeeds, pending reply recovers cleanly and clears sendFailures.
+    failSend = false;
+    clock = startClock + 420_000;
+    const recovered = await loop.tick();
+    assert.equal(recovered.length, 1, `${mode}: must recover after backoff elapses`);
+    assert.equal(recovered[0].action, "restart-reply");
+    assert.equal(recovered[0].leadId, "lead-1");
+    assert.equal(attempts, 4);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, new RegExp(`pending block ${mode}`));
+
+    const afterReceipt = readReplyReceipt({ teamId: "site", laneId: "art", baseHome: homeDir });
+    const afterTarget = afterReceipt?.targets?.find((x) => x.id === "lead-1");
+    assert.equal(afterTarget?.block, undefined, `${mode}: pending reply block must be cleared after delivery`);
+
+    const persistedAfter = JSON.parse(readFileSync(join(homeDir, "runner", "one-chat-continuity.json"), "utf8"));
+    assert.equal(persistedAfter.sendFailures?.["restart-reply:site/art"], undefined, `${mode}: sendFailures must be cleared after recovery`);
+
+    // Subsequent tick does not re-send.
+    clock += 15_000;
+    assert.deepEqual(await loop.tick(), []);
+    assert.equal(attempts, 4);
+  }
+});
+
+test("M1 (rn-02dab92628f7): resumePilotLead recovers immediately on genuine change (lead switch, updated pending reply, or status transition) without waiting for backoff", async (t) => {
+  // Case 1: Redirected lead-1 is backed off -> live lead switches to successor lead-2 with pending block -> immediate recovery at +15s.
+  {
+    const { homeDir, sent, setAgents, makeLoop } = setup(t);
+    let clock = 1_700_000_000_000;
+    const lead1 = mkLead("lead-1", { status: "idle", extraLabels: { ord: "1", "vs.handoff-from": "lead-0" } });
+    const lead2 = mkLead("lead-2", { status: "idle", extraLabels: { ord: "2", "vs.handoff-from": "lead-1" } });
+
+    await withReplyLane({ teamId: "site", laneId: "art", baseHome: homeDir }, async (lane) => {
+      await lane.deliver({
+        kind: "adopt",
+        agent: lead1,
+        chips: "# Context chips (art)\n- lead1 block",
+        text: "Adopted.\n",
+        send: async () => { throw new Error("interrupted"); },
+      }).catch(() => {});
+      await lane.deliver({
+        kind: "adopt",
+        agent: lead2,
+        chips: "# Context chips (art)\n- lead2 block",
+        text: "Adopted.\n",
+        send: async () => { throw new Error("interrupted"); },
+      }).catch(() => {});
+    });
+
+    setAgents([lead1]);
+    let lead1Attempts = 0;
+    const loop = makeLoop({
+      now: () => clock,
+      sendFailBaseMs: 60_000,
+      send: async (id, text, sendOpts) => {
+        if (id === "lead-1") {
+          lead1Attempts += 1;
+          return { redirectedTo: "lead-2", delivered: true };
+        }
+        sent.push({ id, text, opts: sendOpts, at: clock });
+        return { delivered: true };
+      },
+    });
+
+    assert.deepEqual(await loop.tick(), []);
+    assert.equal(lead1Attempts, 1);
+
+    // Still on lead-1 at +15s: backed off.
+    clock += 15_000;
+    assert.deepEqual(await loop.tick(), []);
+    assert.equal(lead1Attempts, 1);
+
+    // Genuine change: lead-2 becomes the live lead at +30s (still inside 60s backoff) -> immediate recovery!
+    setAgents([{ ...lead1, labels: { ...lead1.labels, role: "former-lead" } }, lead2]);
+    clock += 15_000;
+    const res = await loop.tick();
+    assert.equal(res.length, 1);
+    assert.equal(res[0].action, "restart-reply");
+    assert.equal(res[0].leadId, "lead-2");
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].id, "lead-2");
+    assert.match(sent[0].text, /lead2 block/);
+  }
+
+  // Case 2: Pending reply block changes for same lead while backed off -> immediate recovery at +15s.
+  {
+    const { homeDir, sent, setAgents, makeLoop } = setup(t);
+    let clock = 1_700_000_000_000;
+    const lead1 = mkLead("lead-1", { status: "idle", extraLabels: { "vs.handoff-from": "lead-0" } });
+
+    await withReplyLane({ teamId: "site", laneId: "art", baseHome: homeDir }, async (lane) => {
+      await lane.deliver({
+        kind: "adopt",
+        agent: lead1,
+        chips: "# Context chips (art)\n- block v1",
+        text: "Adopted.\n",
+        send: async () => { throw new Error("interrupted"); },
+      }).catch(() => {});
+    });
+
+    setAgents([lead1]);
+    let fail = true;
+    const loop = makeLoop({
+      now: () => clock,
+      sendFailBaseMs: 60_000,
+      send: async (id, text, sendOpts) => {
+        if (fail) throw new Error("transient 502");
+        sent.push({ id, text, opts: sendOpts, at: clock });
+        return { delivered: true };
+      },
+    });
+
+    assert.deepEqual(await loop.tick(), []);
+
+    // New adoption with updated block content arrives while backed off.
+    fail = false;
+    const lead1Updated = mkLead("lead-1", { status: "idle", extraLabels: { "vs.handoff-from": "lead-0b" } });
+    await withReplyLane({ teamId: "site", laneId: "art", baseHome: homeDir }, async (lane) => {
+      await lane.deliver({
+        kind: "adopt",
+        agent: lead1Updated,
+        chips: "# Context chips (art)\n- block v2",
+        text: "Adopted v2.\n",
+        send: async () => { throw new Error("interrupted"); },
+      }).catch(() => {});
+    });
+    setAgents([lead1Updated]);
+
+    clock += 15_000;
+    const res = await loop.tick();
+    assert.equal(res.length, 1);
+    assert.equal(res[0].action, "restart-reply");
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /block v1|block v2/);
+  }
+
+  // Case 3: Lead transitions from closed+resumable to idle while backed off -> immediate recovery at +15s.
+  {
+    const { homeDir, sent, setAgents, makeLoop } = setup(t);
+    let clock = 1_700_000_000_000;
+    const closedLead = mkLead("lead-1", { status: "closed", resumable: true, extraLabels: { "vs.handoff-from": "lead-0" } });
+
+    await withReplyLane({ teamId: "site", laneId: "art", baseHome: homeDir }, async (lane) => {
+      await lane.deliver({
+        kind: "adopt",
+        agent: closedLead,
+        chips: "# Context chips (art)\n- resumable block",
+        text: "Adopted.\n",
+        send: async () => { throw new Error("interrupted"); },
+      }).catch(() => {});
+    });
+
+    setAgents([closedLead]);
+    let fail = true;
+    const loop = makeLoop({
+      now: () => clock,
+      sendFailBaseMs: 60_000,
+      send: async (id, text, sendOpts) => {
+        if (fail) throw new Error("closed runner unavailable");
+        sent.push({ id, text, opts: sendOpts, at: clock });
+        return { delivered: true };
+      },
+    });
+
+    assert.deepEqual(await loop.tick(), []);
+
+    // Lead comes back online as idle at +15s (well inside 60s backoff) -> immediate recovery!
+    fail = false;
+    setAgents([mkLead("lead-1", { status: "idle", extraLabels: { "vs.handoff-from": "lead-0" } })]);
+    clock += 15_000;
+    const res = await loop.tick();
+    assert.equal(res.length, 1);
+    assert.equal(res[0].action, "restart-reply");
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /resumable block/);
   }
 });
