@@ -154,6 +154,11 @@ export class RunnerClient {
     return this.request("GET", "/verify-agent", undefined, { caller });
   }
 
+  /** POST /agents/:id/owner-action: allocate a monotonic runner-authoritative Stop/Resume ordering sequence. */
+  beginOwnerAction(id, kind) {
+    return this.request("POST", `/agents/${encodeURIComponent(id)}/owner-action`, { kind });
+  }
+
   /** Explicit `home` wins; otherwise resolved per call so a cached client never keeps pointing at an earlier VIBESQUAD_HOME. */
   get home() {
     const home = this._home ?? runnerHome();
@@ -251,7 +256,8 @@ export class RunnerClient {
     }
     if (!res.ok) {
       const error = new RunnerHttpError(res.status, data.error || `runner ${res.status}`);
-      if (res.status === 409 && data.code === OWNER_RESEND_CONFLICT) error.code = data.code;
+      if (res.status === 409 && (data.code === OWNER_RESEND_CONFLICT || data.code === "OWNER_STOPPED")) error.code = data.code;
+      if (data.supersededByStop === true) error.supersededByStop = true;
       throw error;
     }
     return data;

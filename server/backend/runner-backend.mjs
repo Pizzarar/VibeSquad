@@ -2423,7 +2423,13 @@ export class RunnerBackend {
     const as = asCaller(opts);
     const isAutoWake = opts.serverPing === true;
     const isOwnerSend = opts.owner === true && !isAutoWake && (!scopedCaller || scopedCaller.kind === "owner");
-    const ownerResumeSeq = isOwnerSend && !opts.steerOnly ? this._noteOwnerResumeAction(id) : 0;
+    let ownerResumeSeq = 0;
+    let sharedOwnerOrder = false;
+    if (isOwnerSend && !opts.steerOnly) {
+      const order = await this._beginOwnerAction(id, "resume");
+      ownerResumeSeq = order.seq;
+      sharedOwnerOrder = order.shared;
+    }
     const ownerStoppedByNewerStopError = () => Object.assign(
       new Error(`cannot deliver owner input to ${id}: superseded by newer owner Stop`),
       { code: "OWNER_STOPPED", status: 409, supersededByStop: true },
@@ -2576,6 +2582,7 @@ export class RunnerBackend {
       if (typeof opts.ownerText === "string") body.ownerText = opts.ownerText;
       if (opts.queueAfterTurn) body.queueAfterTurn = true;
       if (opts.resendOwnerInput) body.resendOwnerInput = opts.resendOwnerInput;
+      if (sharedOwnerOrder && ownerResumeSeq > 0) body.ownerActionSeq = ownerResumeSeq;
     }
     else if (opts.owner === false) body.owner = false;
     if (opts.senderId) body.senderId = opts.senderId;
@@ -2761,7 +2768,21 @@ export class RunnerBackend {
       const latestStopSeq = this._latestOwnerStopSeq?.get(id) ?? 0;
       if (ownerResumeSeq && latestStopSeq > ownerResumeSeq) {
         if (isDeliveredResult(result) && !this._hasLaterOwnerResume(id, latestStopSeq)) {
-          await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, { ...mergeWakeFields(opts), caller: scopedCaller }).catch(() => {});
+          try {
+            await this.rc.request(
+              "POST",
+              `/agents/${encodeURIComponent(id)}/cancel`,
+              { owner: true, ...(sharedOwnerOrder ? { ownerActionSeq: latestStopSeq } : {}) },
+              { ...mergeWakeFields(opts), caller: scopedCaller },
+            );
+          } catch (cancelErr) {
+            if (!/is not running/i.test(String(cancelErr?.message ?? cancelErr))) {
+              throw Object.assign(
+                new Error(`owner input to ${id} was superseded by newer owner Stop, but corrective cancel failed: ${cancelErr?.message ?? cancelErr}`, { cause: cancelErr }),
+                { code: "OWNER_STOP_CANCEL_FAILED", status: 503, supersededByStop: true },
+              );
+            }
+          }
         }
         throw ownerStoppedByNewerStopError();
       }
@@ -2856,11 +2877,14 @@ export class RunnerBackend {
         entry.clearPromise = this.updateLabelsIf(id, {
           labels: { [OWNER_STOPPED_LABEL]: "" },
           ifLabels: { [OWNER_STOPPED_LABEL]: [entry.prevOwnerStopped] },
+          ...(sharedOwnerOrder ? { ownerAction: { kind: "resume", seq: entry.maxResumeSeq } } : {}),
         }).catch((e) => {
           console.warn(`[vibesquad] clear owner-stopped ${id}: ${e?.message ?? e}`);
           return null;
         }).then((cleared) => {
+          this._syncOwnerOrder(id, cleared);
           entry.clearedByEntry = Boolean(cleared?.applied);
+          if (cleared?.superseded) entry.supersededByStop = true;
           if (entry.clearedByEntry) {
             this._ownerStoppedIds?.delete(id);
             (this._lastOwnerStopClear ??= new Map()).set(id, { seq: entry.maxResumeSeq, prev: entry.prevOwnerStopped });
@@ -2874,6 +2898,7 @@ export class RunnerBackend {
       let delivered = false;
       try {
         if (entry.clearPromise) await entry.clearPromise;
+        if (entry.supersededByStop) throw ownerStoppedByNewerStopError();
         const result = await deliverWithStopGuard(deliverFn);
         delivered = isDeliveredResult(result);
         return result;
@@ -2923,6 +2948,36 @@ export class RunnerBackend {
       return await withOwnerStopCleared(() => postOrRevive(post));
     }
     return await this._withRulesRefreshLock(id, sendWithRulesRefresh);
+  }
+
+  _syncOwnerOrder(id, meta) {
+    if (!meta || typeof meta !== "object") return;
+    if (Number.isSafeInteger(meta.seq) && meta.seq > 0) {
+      this._ownerActionSeq ??= new Map();
+      if (meta.seq > (this._ownerActionSeq.get(id) ?? 0)) this._ownerActionSeq.set(id, meta.seq);
+    }
+    if (Number.isSafeInteger(meta.latestStopSeq) && meta.latestStopSeq > 0) {
+      this._noteOwnerStopAction(id, meta.latestStopSeq);
+    }
+    if (Number.isSafeInteger(meta.latestResumeSeq) && meta.latestResumeSeq > 0) {
+      this._noteOwnerResumeAction(id, meta.latestResumeSeq);
+    }
+  }
+
+  async _beginOwnerAction(id, kind) {
+    if (typeof this.rc?.beginOwnerAction === "function") {
+      const res = await this.rc.beginOwnerAction(id, kind);
+      if (!res || !Number.isSafeInteger(res.seq) || res.seq <= 0) {
+        throw Object.assign(
+          new Error(`invalid runner owner-action response for ${id}`),
+          { status: 503, code: "OWNER_ORDER_UNAVAILABLE" },
+        );
+      }
+      this._syncOwnerOrder(id, res);
+      return { seq: res.seq, shared: true };
+    }
+    const localSeq = kind === "stop" ? this._noteOwnerStopAction(id) : this._noteOwnerResumeAction(id);
+    return { seq: localSeq, shared: false };
   }
 
   _nextOwnerActionSeq(id) {
@@ -3199,7 +3254,23 @@ export class RunnerBackend {
     if (!caller) requireWake(opts);
     const isOwnerStop = opts.owner === true || caller?.kind === "owner";
     const ownerOrAdmin = !caller || caller.kind === "owner" || caller.kind === "admin";
-    const stopSeq = isOwnerStop ? this._noteOwnerStopAction(id) : 0;
+    let stopSeq = 0;
+    let sharedOwnerOrder = false;
+    let beginOrderErr = null;
+    const ensureOwnerStopOrder = async () => {
+      if (!isOwnerStop || stopSeq > 0) return true;
+      try {
+        const order = await this._beginOwnerAction(id, "stop");
+        stopSeq = order.seq;
+        sharedOwnerOrder = order.shared;
+        beginOrderErr = null;
+        return true;
+      } catch (err) {
+        beginOrderErr = err;
+        return false;
+      }
+    };
+    if (isOwnerStop) await ensureOwnerStopOrder();
     const stopStamp = isOwnerStop ? new Date().toISOString() : "";
 
     const isNonRetryablePersistErr = (err) => {
@@ -3215,11 +3286,21 @@ export class RunnerBackend {
     let confirmedNonLead = false;
     let supersededByLaterOwnerAction = false;
     let sawPrevStopped = "";
-    let lastPersistErr = null;
+    let lastRunnerClear = null;
+    let lastPersistErr = beginOrderErr;
 
     const persistOwnerStop = async ({ maxAttempts, retryDelayMs, stopOnTransportError }) => {
       let lastWasTransportErr = false;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (stopSeq === 0) {
+          const ok = await ensureOwnerStopOrder();
+          if (!ok) {
+            lastPersistErr = beginOrderErr;
+            lastWasTransportErr = true;
+            if (stopOnTransportError || isNonRetryablePersistErr(beginOrderErr)) return;
+            continue;
+          }
+        }
         if (this._hasLaterOwnerResume(id, stopSeq)) {
           supersededByLaterOwnerAction = true;
           return;
@@ -3249,11 +3330,11 @@ export class RunnerBackend {
         }
         const currentStopped = String(current.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
         if (sawPrevStopped && !currentStopped) {
-          const lastClear = this._lastOwnerStopClear?.get(id);
-          const clearedByEarlierInProcessResume = Boolean(
+          const lastClear = lastRunnerClear ?? this._lastOwnerStopClear?.get(id);
+          const clearedByEarlierResume = Boolean(
             lastClear && lastClear.prev === sawPrevStopped && lastClear.seq < stopSeq
           );
-          if (!clearedByEarlierInProcessResume) {
+          if (!clearedByEarlierResume) {
             // A concurrent owner resume cleared the previously observed Stop marker; never clobber it.
             supersededByLaterOwnerAction = true;
             return;
@@ -3285,6 +3366,7 @@ export class RunnerBackend {
             labels: patch,
             ifLabels: { [OWNER_STOPPED_LABEL]: [currentStopped] },
             ifArchived: false,
+            ...(sharedOwnerOrder ? { ownerAction: { kind: "stop", seq: stopSeq } } : {}),
           });
         } catch (err) {
           lastPersistErr = err;
@@ -3292,6 +3374,12 @@ export class RunnerBackend {
           console.warn(`[vibesquad] cancel lead stop/retry update ${id}: ${err?.message ?? err}`);
           if (stopOnTransportError || isNonRetryablePersistErr(err)) return;
           continue;
+        }
+        this._syncOwnerOrder(id, applied);
+        if (applied?.lastClear) lastRunnerClear = applied.lastClear;
+        if (applied?.superseded) {
+          supersededByLaterOwnerAction = true;
+          return;
         }
         if (applied?.applied) {
           (this._ownerStoppedIds ??= new Set()).add(id);
@@ -3319,10 +3407,17 @@ export class RunnerBackend {
     }
 
     let cancelErr = null;
+    let cancelRes = null;
     try {
-      await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, { ...mergeWakeFields(opts), caller });
+      const cancelBody = isOwnerStop
+        ? { owner: true, ...(sharedOwnerOrder && stopSeq > 0 ? { ownerActionSeq: stopSeq } : {}) }
+        : {};
+      cancelRes = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, cancelBody, { ...mergeWakeFields(opts), caller });
     } catch (err) {
       cancelErr = err;
+    }
+    if (cancelRes?.superseded) {
+      supersededByLaterOwnerAction = true;
     }
     const notRunning = Boolean(cancelErr && /is not running/i.test(String(cancelErr.message ?? "")));
 
@@ -3477,15 +3572,26 @@ export class RunnerBackend {
    * matches), in the same step as the
    * write. Resolves { applied }. A runner without the route answers 404 and nothing is written.
    */
-  async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed } = {}) {
+  async updateLabelsIf(id, { labels, ifLabels, ifArchived, ifClosed, ownerAction } = {}) {
     const nextLabels = typeof this._withCompactionRulesInvalidation === "function"
       ? this._withCompactionRulesInvalidation(id, labels)
       : labels;
     const r = await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/labels-if`, {
-      labels: nextLabels, ifLabels, ...(ifArchived !== undefined ? { ifArchived } : {}), ...(ifClosed !== undefined ? { ifClosed } : {}),
+      labels: nextLabels,
+      ifLabels,
+      ...(ifArchived !== undefined ? { ifArchived } : {}),
+      ...(ifClosed !== undefined ? { ifClosed } : {}),
+      ...(ownerAction !== undefined ? { ownerAction } : {}),
     });
     if (nextLabels !== labels && r?.applied === true) this._rulesHashFallback?.delete?.(id);
-    return { applied: r?.applied === true };
+    return {
+      applied: r?.applied === true,
+      ...(r?.superseded ? { superseded: true } : {}),
+      ...(Number.isSafeInteger(r?.seq) ? { seq: r.seq } : {}),
+      ...(Number.isSafeInteger(r?.latestStopSeq) ? { latestStopSeq: r.latestStopSeq } : {}),
+      ...(Number.isSafeInteger(r?.latestResumeSeq) ? { latestResumeSeq: r.latestResumeSeq } : {}),
+      ...(r?.lastClear ? { lastClear: r.lastClear } : {}),
+    };
   }
 
   /** opts.caller: an agent caller may not set protected keys (role/lane/team/ord/profile, digestFor, vs.parent, ...): 403 before any request. */
@@ -3543,7 +3649,13 @@ export class RunnerBackend {
   async refreshAgent(id, opts = {}) {
     requireWake(opts);
     const isOwnerResume = opts.owner === true || opts.caller?.kind === "owner";
-    const ownerResumeSeq = isOwnerResume ? this._noteOwnerResumeAction(id) : 0;
+    let ownerResumeSeq = 0;
+    let sharedOwnerOrder = false;
+    if (isOwnerResume) {
+      const order = await this._beginOwnerAction(id, "resume");
+      ownerResumeSeq = order.seq;
+      sharedOwnerOrder = order.shared;
+    }
     const agent = (await this.fetchAgent(id)).agent;
     const prevStopped = String(agent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
     if (agent.status !== "closed" || agent.archivedAt) {
@@ -3551,10 +3663,12 @@ export class RunnerBackend {
         const cleared = await this.updateLabelsIf(id, {
           labels: { [OWNER_STOPPED_LABEL]: "" },
           ifLabels: { [OWNER_STOPPED_LABEL]: [prevStopped] },
+          ...(sharedOwnerOrder ? { ownerAction: { kind: "resume", seq: ownerResumeSeq } } : {}),
         }).catch((e) => {
           console.warn(`[vibesquad] resume clear owner-stopped ${id}: ${e?.message ?? e}`);
           return null;
         });
+        this._syncOwnerOrder(id, cleared);
         if (cleared?.applied) {
           this._ownerStoppedIds?.delete(id);
           return (await this.fetchAgent(id)).agent;
@@ -3566,22 +3680,25 @@ export class RunnerBackend {
       return agent;
     }
     try {
-      await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, {}, asCaller(opts)), this.busyRetryMs); // idea-3484b
+      const resumeBody = sharedOwnerOrder && ownerResumeSeq > 0 ? { ownerActionSeq: ownerResumeSeq } : {};
+      await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, resumeBody, asCaller(opts)), this.busyRetryMs); // idea-3484b
     } catch (err) {
       // idea-3525 (Bug176 M1): the worktree sweep still holding the lock after the retry budget is retryable (503), never
       // "not resumable": the agent may well be resumable, and a caller reading 409 would replace a resumable Buddy.
       if (isWorktreeCleanupBusy(err)) throw Object.assign(new RunnerHttpError(503, WORKTREE_CLEANUP_BUSY), { code: "WORKTREE_CLEANUP_BUSY" });
-      if (err?.status === 409) return agent; // not resumable (exited, no session): the caller replaces it
+      if (err?.status === 409) return agent; // not resumable (exited, no session) or superseded by newer Stop
       throw err; // runner down / agent cap / IPC failure: surface it, don't replace a resumable Buddy
     }
     if (isOwnerResume && prevStopped && !this._hasLaterOwnerStop(id, ownerResumeSeq)) {
       const cleared = await this.updateLabelsIf(id, {
         labels: { [OWNER_STOPPED_LABEL]: "" },
         ifLabels: { [OWNER_STOPPED_LABEL]: [prevStopped] },
+        ...(sharedOwnerOrder ? { ownerAction: { kind: "resume", seq: ownerResumeSeq } } : {}),
       }).catch((e) => {
         console.warn(`[vibesquad] resume clear owner-stopped ${id}: ${e?.message ?? e}`);
         return null;
       });
+      this._syncOwnerOrder(id, cleared);
       if (cleared?.applied) this._ownerStoppedIds?.delete(id);
     }
     return (await this.fetchAgent(id)).agent;
