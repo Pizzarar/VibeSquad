@@ -79,8 +79,12 @@ const homeOf = (baseHome) => baseHome || process.env.VIBESQUAD_HOME || join(home
 
 export { OWNER_STOPPED_LABEL };
 
+function agentLabel(agent, key) {
+  return String(agent?.labels?.[key] ?? agent?.config?.labels?.[key] ?? "").trim();
+}
+
 export function isOwnerStopped(agent) {
-  return Boolean(String(agent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim());
+  return Boolean(agentLabel(agent, OWNER_STOPPED_LABEL));
 }
 
 function isWakeableLead(agent) {
@@ -207,40 +211,45 @@ export function findUnattendedActiveWork(activeItems, workers, opts = {}) {
   return remaining;
 }
 
-/**
- * Select the single live lead for a lane, skipping a capped lead whose live successor is already present
- * and preferring a live handoff successor / higher ord / newer createdAt when multiple leads exist.
- */
-export function selectLiveLead(laneLeadAgents, allAgents) {
-  const liveLeads = laneLeadAgents.filter((a) => a && isLiveAgent(a) && effectiveAgentRole(a) === "lead");
-  if (!liveLeads.length) return null;
+function inspectLiveLeads(laneLeadAgents, allAgents = laneLeadAgents) {
+  const seen = new Set();
+  const liveLeads = [];
+  for (const a of Array.isArray(laneLeadAgents) ? laneLeadAgents : []) {
+    if (!a || !a.id || seen.has(a.id)) continue;
+    if (!isLiveAgent(a) || effectiveAgentRole(a) !== "lead") continue;
+    seen.add(a.id);
+    liveLeads.push(a);
+  }
+  if (!liveLeads.length) return { lead: null, ambiguous: false, liveLeadIds: [] };
+  const pool = Array.isArray(allAgents) ? allAgents : liveLeads;
   const hasLiveSuccessor = (lead) =>
-    allAgents.some(
+    pool.some(
       (a) =>
         a &&
         a.id !== lead.id &&
-        !a.archivedAt &&
-        a.labels?.["vs.handoff-from"] === lead.id &&
+        isLiveAgent(a) &&
+        agentLabel(a, "vs.handoff-from") === lead.id &&
         effectiveAgentRole(a) === "lead",
     );
   const eligible = liveLeads.filter(
-    (lead) => !(lead.labels?.[CAPPED_HANDOFF_LABEL] === "1" && hasLiveSuccessor(lead)),
+    (lead) => !(agentLabel(lead, CAPPED_HANDOFF_LABEL) === "1" && hasLiveSuccessor(lead)),
   );
-  if (!eligible.length) return null;
-  if (eligible.length === 1) return eligible[0];
-  const ids = new Set(liveLeads.map((a) => a.id));
-  return [...eligible].sort((a, b) => {
-    const aSucc = ids.has(a.labels?.["vs.handoff-from"]) ? 1 : 0;
-    const bSucc = ids.has(b.labels?.["vs.handoff-from"]) ? 1 : 0;
-    if (aSucc !== bSucc) return bSucc - aSucc;
-    const aOrd = Number(a.labels?.ord) || 0;
-    const bOrd = Number(b.labels?.ord) || 0;
-    if (aOrd !== bOrd) return bOrd - aOrd;
-    const aTs = Date.parse(a.createdAt ?? "") || 0;
-    const bTs = Date.parse(b.createdAt ?? "") || 0;
-    if (aTs !== bTs) return bTs - aTs;
-    return String(a.id).localeCompare(String(b.id));
-  })[0];
+  if (eligible.length !== 1) {
+    return {
+      lead: null,
+      ambiguous: eligible.length > 1,
+      liveLeadIds: eligible.map((a) => a.id),
+    };
+  }
+  return { lead: eligible[0], ambiguous: false, liveLeadIds: [eligible[0].id] };
+}
+
+/**
+ * Select the single unambiguous live lead for a lane, skipping a capped lead whose live successor is
+ * already present. Fails closed (returns null) when zero or multiple eligible live leads remain.
+ */
+export function selectLiveLead(laneLeadAgents, allAgents = laneLeadAgents) {
+  return inspectLiveLeads(laneLeadAgents, allAgents).lead;
 }
 
 function normProgressField(val) {
@@ -364,10 +373,10 @@ async function resumeProjectOnlyLead({
 
 function findHubLead(allAgents, teamId, reg) {
   const team = reg.find((t) => t?.id && same(t.id, teamId));
-  if (!team) return { hubLaneId: null, hubLead: null };
+  if (!team) return { hubLaneId: null, hubLead: null, ambiguous: false, liveLeadIds: [] };
   const hubDef = (team.lanes ?? []).find((l) => !isRemovedLane(l) && isHubLane(team, l));
   const hubLaneId = hubDef?.id ?? (isProjectOnlyOneChatScope(team.id, team.id, reg) ? team.id : null);
-  if (!hubLaneId) return { hubLaneId: null, hubLead: null };
+  if (!hubLaneId) return { hubLaneId: null, hubLead: null, ambiguous: false, liveLeadIds: [] };
   const hubLaneLeads = [];
   for (const a of allAgents) {
     if (!a || effectiveAgentRole(a) !== "lead") continue;
@@ -375,7 +384,8 @@ function findHubLead(allAgents, teamId, reg) {
     if (id.isOrphan || !same(id.teamId, team.id) || !same(id.laneId, hubLaneId)) continue;
     hubLaneLeads.push(a);
   }
-  return { hubLaneId, hubLead: selectLiveLead(hubLaneLeads, allAgents) };
+  const { lead: hubLead, ambiguous, liveLeadIds } = inspectLiveLeads(hubLaneLeads, allAgents);
+  return { hubLaneId, hubLead, ambiguous, liveLeadIds };
 }
 
 function formatEscalationPrompt({ teamId, laneId, leadId, attempts, failedAttempts = 0, stalledWork, queuedItems }) {
@@ -537,18 +547,23 @@ function buildTargets(allAgents, reg, state) {
   }
 
   // 1) Identify live One Chat leads per eligible scope (hub/project-only under project One Chat;
-  //    explicit One Chat lanes under Classic projects).
+  //    explicit One Chat lanes under Classic projects). Fail closed when multiple eligible leads exist.
   const targets = new Map(); // laneKey -> { teamId, laneId, lead, laneAgents, work: [], workLanes: Set }
+  const conflictedLanes = new Map(); // laneKey -> string[] (eligible live lead IDs)
   for (const [k, lane] of byLane) {
     if (!isEligibleOneChatTargetScope(lane.teamId, lane.laneId, reg)) continue;
-    const lead = selectLiveLead(lane.agents.map((x) => x.a), allAgents);
-    if (!lead) continue;
+    const laneAgents = lane.agents.map((x) => x.a);
+    const { lead, ambiguous, liveLeadIds } = inspectLiveLeads(laneAgents, allAgents);
+    if (!lead) {
+      if (ambiguous) conflictedLanes.set(k, liveLeadIds);
+      continue;
+    }
     targets.set(k, {
       key: k,
       teamId: lane.teamId,
       laneId: lane.laneId,
       lead,
-      laneAgents: lane.agents.map((x) => x.a),
+      laneAgents,
       work: [],
       workLanes: new Set([lane.laneId]),
     });
@@ -593,7 +608,7 @@ function buildTargets(allAgents, reg, state) {
     owner.workLanes.add(w.lane);
   }
 
-  return { targets, byLane, unrouted, activeOneChatTeams };
+  return { targets, byLane, unrouted, activeOneChatTeams, conflictedLanes };
 }
 
 export function createOneChatContinuity({
@@ -952,7 +967,7 @@ export function createOneChatContinuity({
     }
 
     const drain = isDrained ? undefined : readDrain(homeDir, t0);
-    const { targets, byLane, unrouted, activeOneChatTeams } = buildTargets(allAgents, reg, state);
+    const { targets, byLane, unrouted, activeOneChatTeams, conflictedLanes } = buildTargets(allAgents, reg, state);
 
     syncWorkerIdleTracking(allAgents, t0);
 
@@ -1000,10 +1015,20 @@ export function createOneChatContinuity({
         unroutedLogged.delete(uk);
         continue;
       }
-      const fp = [...unblocked]
+      const directConflict = conflictedLanes.get(uk);
+      const teamObj = teamById.get(entry.teamId.toLowerCase());
+      const hubDef = (teamObj?.lanes ?? []).find((l) => !isRemovedLane(l) && isHubLane(teamObj, l));
+      const hubKey = hubDef
+        ? keyOf(entry.teamId, hubDef.id)
+        : (isProjectOnlyOneChatScope(entry.teamId, entry.teamId, reg) ? keyOf(entry.teamId, entry.teamId) : null);
+      const conflictIds = directConflict ?? (hubKey ? conflictedLanes.get(hubKey) : null);
+      const reasonNote = conflictIds?.length
+        ? `(ambiguous live One Chat leads: ${conflictIds.join(",")})`
+        : "(no live One Chat lead)";
+      const fp = `${reasonNote}|${[...unblocked]
         .map((w) => `${w.workId}:${w.state}`)
         .sort()
-        .join(",");
+        .join(",")}`;
       const prevUnrouted = unroutedLogged.get(uk);
       if (prevUnrouted && (prevUnrouted.fingerprint === fp || t0 - prevUnrouted.at < rearmBaseMs)) continue;
       if (unroutedLogged.size >= MAX_UNROUTED_TRACKED && !unroutedLogged.has(uk)) {
@@ -1020,7 +1045,7 @@ export function createOneChatContinuity({
           teamId: entry.teamId,
           laneId: entry.laneId,
           type: "metric",
-          text: `one-chat-unrouted lane=${entry.laneId} active=${shownActive || "-"}${moreActive} queued=${queuedCount} (no live One Chat lead)`,
+          text: `one-chat-unrouted lane=${entry.laneId} active=${shownActive || "-"}${moreActive} queued=${queuedCount} ${reasonNote}`,
         });
       } catch {}
     }
@@ -1079,11 +1104,35 @@ export function createOneChatContinuity({
           };
           const refreshLead = async (id) => {
             if (checkDrained(id, teamId, homeDir, now())) return null;
-            const f = (await freshAgent(id)) ?? lead;
+            let f = null;
+            try {
+              f = await freshAgent(id);
+            } catch (err) {
+              console.warn(`[vibesquad] one-chat-continuity: freshAgent failed for ${teamId}/${laneId} (${id}): ${err?.message ?? err}`);
+              return null;
+            }
+            if (!f || f.id !== id) return null;
             if (isOwnerStopped(f)) return null;
             const freshReg = readFreshReg();
             if (!isEligibleOneChatTargetScope(teamId, laneId, freshReg)) return null;
             if (!isLiveContinuityLead(f, { teamId, laneId }, freshReg)) return null;
+            let freshRoster;
+            try {
+              freshRoster = ((await listAgents()) ?? []).filter((a) => a && isLiveAgent(a) && !isDigestAgent(a));
+            } catch {
+              return null;
+            }
+            const mergedRoster = freshRoster.some((a) => a.id === f.id)
+              ? freshRoster.map((a) => (a.id === f.id ? f : a))
+              : [...freshRoster, f];
+            const freshLaneLeads = [];
+            for (const a of mergedRoster) {
+              if (effectiveAgentRole(a) !== "lead") continue;
+              const aid = resolveAgentIdentity(a, { teams: freshReg, cwd: a.cwd });
+              if (aid.isOrphan || !same(aid.teamId, teamId) || !same(aid.laneId, laneId)) continue;
+              freshLaneLeads.push(a);
+            }
+            if (selectLiveLead(freshLaneLeads, mergedRoster)?.id !== f.id) return null;
             return f;
           };
           const sendRestart = async (msg, sendOpts) => {
@@ -1240,14 +1289,15 @@ export function createOneChatContinuity({
         console.warn(`[vibesquad] one-chat-continuity: listAgents re-check failed for ${teamId}/${laneId}: ${err?.message ?? err}`);
         continue;
       }
-      const freshFromRoster = freshRoster.find((a) => a.id === lead.id) ?? null;
       let freshFetched = null;
       try {
         freshFetched = await freshAgent(lead.id);
       } catch (err) {
         console.warn(`[vibesquad] one-chat-continuity: freshAgent failed for ${teamId}/${laneId} (${lead.id}): ${err?.message ?? err}`);
+        continue;
       }
-      const fresh = freshFetched ?? freshFromRoster ?? lead;
+      if (!freshFetched || freshFetched.id !== lead.id) continue;
+      const fresh = freshFetched;
       const freshAllAgents = freshRoster.map((a) => (a.id === fresh.id ? fresh : a));
       syncWorkerIdleTracking(freshAllAgents, tNow);
       const freshFullConfig = readConfig() ?? { teams: [], folders: [] };
@@ -1325,16 +1375,22 @@ export function createOneChatContinuity({
         const maxAttemptsUsed = Math.max(...stalledItems.map((x) => (x.rec.attempts || 0) + (x.rec.failedAttempts || 0)));
         const maxFailedAttempts = Math.max(...stalledItems.map((x) => x.rec.failedAttempts || 0));
         const workList = stalledWork.map((w) => (same(w.lane, laneId) ? w.workId : `${w.lane}:${w.workId}`)).join(",");
-        const { hubLaneId, hubLead } = findHubLead(freshAllAgents, teamId, freshReg);
+        const hubInfo = findHubLead(freshAllAgents, teamId, freshReg);
+        const { hubLaneId, hubLead } = hubInfo;
         const hubIsTarget = Boolean((hubLaneId && same(laneId, hubLaneId)) || (hubLead && hubLead.id === fresh.id));
 
         let recipientTeamId = teamId;
         let recipientCandidate = hubLead;
+        let recipientAmbiguous = hubInfo.ambiguous;
         if (hubIsTarget) {
           recipientCandidate = null;
+          recipientAmbiguous = false;
           if (!same(teamId, OVERLORD_TEAM)) {
             const global = findHubLead(freshAllAgents, OVERLORD_TEAM, freshReg);
-            if (global.hubLead && global.hubLead.id !== fresh.id) {
+            if (global.ambiguous) {
+              recipientTeamId = OVERLORD_TEAM;
+              recipientAmbiguous = true;
+            } else if (global.hubLead && global.hubLead.id !== fresh.id) {
               recipientTeamId = OVERLORD_TEAM;
               recipientCandidate = global.hubLead;
             }
@@ -1344,13 +1400,22 @@ export function createOneChatContinuity({
         let freshHubLead = null;
         if (recipientCandidate && recipientCandidate.id !== fresh.id) {
           try {
-            freshHubLead = (await freshAgent(recipientCandidate.id)) ?? recipientCandidate;
+            freshHubLead = await freshAgent(recipientCandidate.id);
           } catch {
-            freshHubLead = recipientCandidate;
+            freshHubLead = null;
+          }
+          if (freshHubLead && freshHubLead.id !== recipientCandidate.id) {
+            freshHubLead = null;
           }
         }
         const hubDrained = Boolean(freshHubLead && checkDrained(freshHubLead.id, recipientTeamId, homeDir, tNow));
-        const hubDeliverable = Boolean(freshHubLead && freshHubLead.id !== fresh.id && isDeliverableRecipient(freshHubLead) && !hubDrained);
+        const hubDeliverable = Boolean(
+          freshHubLead &&
+            freshHubLead.id !== fresh.id &&
+            effectiveAgentRole(freshHubLead) === "lead" &&
+            isDeliverableRecipient(freshHubLead) &&
+            !hubDrained,
+        );
 
         if (hubIsTarget && !hubDeliverable) {
           // Never self-send to the stalled hub lead (avoids self-retrigger loops).
@@ -1449,9 +1514,10 @@ export function createOneChatContinuity({
               workIds: escWorkIds,
               queuedIds,
             });
-          } else if (freshHubLead) {
-            // A distinct global Overlord exists but is temporarily unavailable/drained -> defer and retry when back.
-            const reason = hubDrained ? "recipient-drained" : "recipient-unavailable";
+          } else if (freshHubLead || recipientCandidate || recipientAmbiguous) {
+            // A distinct global Overlord exists but is temporarily unavailable/drained/ambiguous -> defer and retry when back.
+            const reason = recipientAmbiguous ? "recipient-ambiguous" : (hubDrained ? "recipient-drained" : "recipient-unavailable");
+            const deferredRecipientId = freshHubLead?.id ?? recipientCandidate?.id ?? null;
             const failInfo = recordSendFailure(escFailKey, tNow, reason);
             const needsInitialLog = stalledItems.some((item) => item.rec.escalationLoggedAt == null);
             if (needsInitialLog) {
@@ -1460,7 +1526,7 @@ export function createOneChatContinuity({
                   ...item.rec,
                   targetKey: k,
                   escalationStatus: reason,
-                  escalationRecipientId: freshHubLead.id,
+                  escalationRecipientId: deferredRecipientId,
                   escalationLoggedAt: tNow,
                 });
               }
@@ -1476,7 +1542,7 @@ export function createOneChatContinuity({
               action: "escalate-deferred",
               delivered: false,
               reason,
-              recipientId: freshHubLead.id,
+              recipientId: deferredRecipientId,
               attempts: maxAttemptsUsed,
               workIds: escWorkIds,
               queuedIds,
@@ -1520,7 +1586,8 @@ export function createOneChatContinuity({
           }
         } else {
           if (!hubDeliverable) {
-            const reason = hubDrained ? "recipient-drained" : "recipient-unavailable";
+            const reason = recipientAmbiguous ? "recipient-ambiguous" : (hubDrained ? "recipient-drained" : "recipient-unavailable");
+            const deferredRecipientId = freshHubLead?.id ?? recipientCandidate?.id ?? null;
             const failInfo = recordSendFailure(escFailKey, tNow, reason);
             const needsInitialLog = stalledItems.some((item) => item.rec.escalationLoggedAt == null);
             if (needsInitialLog) {
@@ -1529,7 +1596,7 @@ export function createOneChatContinuity({
                   ...item.rec,
                   targetKey: k,
                   escalationStatus: reason,
-                  escalationRecipientId: freshHubLead?.id ?? null,
+                  escalationRecipientId: deferredRecipientId,
                   escalationLoggedAt: tNow,
                 });
               }
@@ -1545,7 +1612,7 @@ export function createOneChatContinuity({
               action: "escalate-deferred",
               delivered: false,
               reason,
-              recipientId: freshHubLead?.id ?? null,
+              recipientId: deferredRecipientId,
               attempts: maxAttemptsUsed,
               workIds: escWorkIds,
               queuedIds,
