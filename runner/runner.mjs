@@ -3121,15 +3121,16 @@ export class Runner {
       let admittedIdx = 0;
       turnGroups(this._pendingTexts(id, plan)).forEach((g) => {
         const isAutoWake = g.serverPing === true || g.bgWake === true;
+        const isStopSuppressed = isAutoWake || g.resume === true;
         const maxSeq = g.inputs?.length ? Math.max(...g.inputs.map((x) => x.seq)) : undefined;
-        if (isAutoWake && (stoppedNow || (stopEventSeq > 0 && (!Number.isSafeInteger(maxSeq) || maxSeq <= stopEventSeq)))) {
+        if (isStopSuppressed && (stoppedNow || (stopEventSeq > 0 && (!Number.isSafeInteger(maxSeq) || maxSeq <= stopEventSeq)))) {
           const seqs = (g.inputs ?? []).map((x) => x.seq).filter(Number.isSafeInteger);
           try { this.store.append(id, 'inputs-consumed', { ...(seqs.length ? { upTo: Math.max(...seqs), seqs } : {}), how: 'dropped', ...wakeRecord(...(g.inputs ?? [])) }); } catch { /* log gone */ }
           this._restoreStatusAfterDrop(id);
           return;
         }
         const i = admittedIdx++;
-        const job = { id, spec: plan.spec, family: providerFamily(plan.spec.provider), needsTurn: true, kind: 'send', owner: plan.owner, digest: isDigestMeta(plan.spec.meta), text: g.text, images: [], run: () => { this._deliverJob(job); const e = g.resume ? this.live.get(id) : null; if (e) e.continueJob = job; }, ...(g.slash ? { slash: true } : {}), ...(i > 0 ? { ownTurn: true } : {}), ...(g.serverPing ? { serverPing: true } : {}), ...(g.bgWake ? { bgWake: true } : {}), ...(Number.isSafeInteger(maxSeq) ? { inputSeq: maxSeq } : {}), ...(isAutoWake ? { admittedStopSeq } : {}), ...this._turnJob(id, g, i > 0) };
+        const job = { id, spec: plan.spec, family: providerFamily(plan.spec.provider), needsTurn: true, kind: 'send', owner: plan.owner, digest: isDigestMeta(plan.spec.meta), text: g.text, images: [], run: () => { this._deliverJob(job); if (job.deliveryResult === 'dropped') return; const e = g.resume ? this.live.get(id) : null; if (e) e.continueJob = job; }, ...(g.slash ? { slash: true } : {}), ...(i > 0 ? { ownTurn: true } : {}), ...(g.resume === true ? { resume: true } : {}), ...(g.serverPing ? { serverPing: true } : {}), ...(g.bgWake ? { bgWake: true } : {}), ...(Number.isSafeInteger(maxSeq) ? { inputSeq: maxSeq } : {}), ...(isStopSuppressed ? { admittedStopSeq } : {}), ...this._turnJob(id, g, i > 0) };
         job.reviewCheckAt = plan.ts + REVIEW_TIMEOUT_MS;
         this._admit(job);
       });
@@ -3201,8 +3202,8 @@ export class Runner {
       // The cut turn is closed first (tagged: never a completed turn on the server): the inputs before it were delivered, so
       // a runner restart while the continue sits queued replays only what comes after it (recoverQueued's cut).
       this.store.append(id, 'status', { status: 'lost', resume: true, reason: 'turn cut by a runner restart; continuing' });
-      this.store.append(id, 'input', { text: CONTINUE_PROMPT, resume: true });
-      this._admit(this._continueJob(id, spec, CONTINUE_PROMPT));
+      const contEv = this.store.append(id, 'input', { text: CONTINUE_PROMPT, resume: true });
+      this._admit(this._continueJob(id, spec, CONTINUE_PROMPT, false, { inputSeq: contEv?.seq }));
       if (owed?.deliverable) this._admitOwed(id, spec, owed, true); // each its own turn after the continue (as they were queued)
       else if (owed) this._dropOwed(id, owed);
       return true;
@@ -3222,21 +3223,30 @@ export class Runner {
 
   // A send job carrying a cut turn's continue. Its entry keeps the job, so an unwedge retry of a continue stuck in its resume
   // handshake re-delivers the same text (a send coalesced into it included) instead of dropping it.
-  _continueJob(id, spec, text, owner = false) {
+  _continueJob(id, spec, text, owner = false, extra = {}) {
+    const admittedStopSeq = Number.isSafeInteger(extra.admittedStopSeq)
+      ? extra.admittedStopSeq
+      : this._getOwnerOrder(id).latestStopSeq;
     const job = {
-      ...wakeRecord(this._fold(id)?.wake), id, spec, family: providerFamily(spec.provider), needsTurn: true, kind: 'send', owner, text, images: [],
-      run: () => { this._deliverJob(job); const e = this.live.get(id); if (e) e.continueJob = job; },
+      ...wakeRecord(this._fold(id)?.wake), id, spec, family: providerFamily(spec.provider), needsTurn: true, kind: 'send', owner, resume: true, admittedStopSeq,
+      ...(Number.isSafeInteger(extra.inputSeq) ? { inputSeq: extra.inputSeq } : {}),
+      text, images: [],
+      run: () => { this._deliverJob(job); if (job.deliveryResult === 'dropped') return; const e = this.live.get(id); if (e) e.continueJob = job; },
     };
     return job;
   }
 
   // Whether the log says a turn was open when the previous runner went away: its last status is `running`, or an untagged
-  // `starting` (a send's resume had taken the turn slot). Never for an agent that may no longer act (retired, superseded) or
-  // a turn older than queueMaxAgeMs (an old turn must not start again on a whim; same bound as recoverQueued).
+  // `starting` (a send's resume had taken the turn slot). Never for an agent that may no longer act (retired, superseded),
+  // an owner-stopped lead (or a turn cut before a durable Stop), or a turn older than queueMaxAgeMs (same bound as recoverQueued).
   _cutTurn(id, meta) {
-    const last = this._fold(id)?.lastStatus ?? null; // the log's last status event (fold, idea-307)
+    const fold = this._fold(id);
+    const last = fold?.lastStatus ?? null; // the log's last status event (fold, idea-307)
     if (!last || last.reviewTimedOut || !(last.status === 'running' || (last.status === 'starting' && last.resume !== true))) return false;
     if (this.queueMaxAgeMs > 0 && Date.now() - (last.ts ?? 0) > this.queueMaxAgeMs) return false;
+    if (this._isOwnerStopped(id)) return false;
+    const stopEventSeq = fold?.ownerStopEventSeq ?? 0;
+    if (stopEventSeq > 0 && (!Number.isSafeInteger(last.seq) || last.seq <= stopEventSeq)) return false;
     return !isRetiredMeta(meta) && !this._successorOf(id, meta);
   }
 
@@ -3280,7 +3290,11 @@ export class Runner {
     this._releaseOverCap(e, Infinity);
     this.live.delete(id);
     try { e.handle?.kill(); } catch { /* already gone */ }
-    if (retry && cont) { this._admit(this._continueJob(id, cont.spec, cont.text, cont.owner === true)); this._pump(); return { action: 'retried' }; }
+    if (retry && cont && !this._isOwnerStopped(id) && !this._isPreStopAutoWake(cont)) {
+      this._admit(this._continueJob(id, cont.spec, cont.text, cont.owner === true, { inputSeq: cont.inputSeq, admittedStopSeq: cont.admittedStopSeq }));
+      this._pump();
+      return { action: 'retried' };
+    }
     let retryErr = null;
     if (retry) {
       try { if (this._resumeAgent(id)) { this._pump(); return { action: 'retried' }; } } catch (err) { retryErr = err; } // idea-3484b: a swept tree (410) or a sweep mid-removal (409) closes it below
@@ -3758,10 +3772,12 @@ export class Runner {
     const mine = this.queue.filter((j) => j.id === id);
     const tail = mine.at(-1);
     const slash = isSlashText(text);
-    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash && !tracked && tail.ownerInput === undefined && Boolean(tail.serverPing) === Boolean(opts.serverPing === true) && Boolean(tail.bgWake) === Boolean(opts.origin === 'bg-wake') ? tail : null;
+    const staleResumeTail = tail?.resume === true && (this._isOwnerStopped(id) || this._isPreStopAutoWake(tail));
+    const queued = tail && !staleResumeTail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash && !tracked && tail.ownerInput === undefined && Boolean(tail.serverPing) === Boolean(opts.serverPing === true) && Boolean(tail.bgWake) === Boolean(opts.origin === 'bg-wake') ? tail : null;
     let spec = null;
     let pending = null; // inputs queued before a runner restart that this send must carry along (they never ran)
     if (!live && !mine.length) {
+      this._discardPreStopAutoWakes(id);
       pending = this._unstartedPlan(id); // checked even when the agent has a session: those inputs are not in the session yet
       if (pending?.supersededBy && tracked) return recordUndelivered();
       if (pending?.supersededBy) throw new Error(`agent ${id} is superseded by ${pending.supersededBy}; send to the successor`);
@@ -3990,7 +4006,7 @@ export class Runner {
       settle: (delivered) => this._settleOwnerInput(job.id, job.ownerInput, delivered),
     };
     if (ownerReceipt && !ownerReceipt.pending()) { job.deliveryResult = 'dropped'; return; }
-    if ((job.serverPing === true || job.bgWake === true) && (this._isOwnerStopped(job.id) || this._isPreStopAutoWake(job))) {
+    if ((job.serverPing === true || job.bgWake === true || job.resume === true) && (this._isOwnerStopped(job.id) || this._isPreStopAutoWake(job))) {
       if (job.upTo !== undefined) this._consumed(job, 'dropped');
       else if (Number.isSafeInteger(job.inputSeq)) {
         try { this.store.append(job.id, 'inputs-consumed', { upTo: job.inputSeq, seqs: [job.inputSeq], how: 'dropped', ...wakeRecord(job) }); } catch { /* log gone */ }
@@ -4143,7 +4159,7 @@ export class Runner {
   }
 
   _isPreStopAutoWake(job) {
-    if (!job || (job.serverPing !== true && job.bgWake !== true)) return false;
+    if (!job || (job.serverPing !== true && job.bgWake !== true && job.resume !== true)) return false;
     if (!this.store.exists(job.id)) return false;
     let fold = null;
     try { fold = this._fold(job.id); } catch { return false; }
@@ -4166,7 +4182,7 @@ export class Runner {
     const stopped = this._isOwnerStopped(id);
     const stopEventSeq = f?.ownerStopEventSeq ?? 0;
     if (!stopped && stopEventSeq <= 0) return 0;
-    const stale = pending.filter((p) => (p.serverPing === true || p.origin === 'bg-wake') && (stopped || !Number.isSafeInteger(p.seq) || p.seq <= stopEventSeq));
+    const stale = pending.filter((p) => (p.serverPing === true || p.origin === 'bg-wake' || p.resume === true) && (stopped || !Number.isSafeInteger(p.seq) || p.seq <= stopEventSeq));
     if (!stale.length) return 0;
     const seqs = stale.map((p) => p.seq).filter(Number.isSafeInteger);
     try {
@@ -4372,7 +4388,7 @@ export class Runner {
         const isTargetAutoWake = dropQueuedAutoWakes
           && job.id === id
           && job.kind === 'send'
-          && (job.serverPing === true || job.bgWake === true);
+          && (job.serverPing === true || job.bgWake === true || job.resume === true);
         if (!isTargetOwnerSend && !isTargetAutoWake) {
           keep.push(job);
           continue;

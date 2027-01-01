@@ -98,7 +98,7 @@ export function foldEvent(st, e) {
   if (e.type === 'status') {
     st.status = e.status;
     st.ahead = e.status === 'queued' && Number.isInteger(e.ahead) ? e.ahead : undefined;
-    st.lastStatus = { status: e.status, resume: e.resume, ts: e.ts };
+    st.lastStatus = { status: e.status, resume: e.resume, ts: e.ts, ...(Number.isSafeInteger(e.seq) ? { seq: e.seq } : {}) };
     st.lastState = e.status;
     // idea-868: a park tagged `queued: true` freed a queued agent's process: its queued inputs are still owed (not delivered).
     // idea-869: a status delivers the inputs that ride the next turn (untagged: the legacy rule, every older log); an input that
@@ -259,6 +259,7 @@ export function loadFold(o) {
   if (typeof o.seqMono !== 'boolean' || typeof o.archived !== 'boolean') throw new Error('bad spec fold');
   if (!Array.isArray(o.pending) || !o.pending.every((p) => isObj(p) && typeof p.text === 'string' && (p.seq === undefined || Number.isSafeInteger(p.seq)) && (p.own === undefined || p.own === true) && (p.resume === undefined || p.resume === true) && (p.serverPing === undefined || p.serverPing === true) && (p.compactManaged === undefined || p.compactManaged === true) && (p.compactSessionId === undefined || typeof p.compactSessionId === 'string') && (p.senderId === undefined || typeof p.senderId === 'string') && (p.origin === undefined || typeof p.origin === 'string'))) throw new Error('bad spec fold');
   for (const k of ['park', 'refused', 'stopped', 'lastStatus']) if (o[k] !== null && !isObj(o[k])) throw new Error('bad spec fold');
+  if (o.lastStatus !== null && o.lastStatus.seq !== undefined && !Number.isSafeInteger(o.lastStatus.seq)) throw new Error('bad spec fold');
   if (o.park !== null && (typeof o.park.prompt !== 'boolean' || (o.park.resendRules !== undefined && typeof o.park.resendRules !== 'boolean') || (o.park.resendPrimer !== undefined && o.park.resendPrimer !== true))) throw new Error('bad spec fold');
   if (o.lastState !== null && typeof o.lastState !== 'string') throw new Error('bad spec fold'); // a non-string status already fails o.status
   st.seqMono = o.seqMono;
