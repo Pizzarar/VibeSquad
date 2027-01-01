@@ -1,21 +1,21 @@
 {
-  "note": "sha256[:16] of injectedPrefix(role)+notes after dedupe, per worker-role default pack profile, rendered under test/setup/hermetic.mjs for idea-4496",
+  "note": "sha256[:16] of injectedPrefix(role)+notes after dedupe, per worker-role default pack profile, rendered under test/setup/hermetic.mjs for idea-4719",
   "profiles": {
-    "Spec - Opus": "96b90b5a235e096d",
-    "Planner - Sonnet": "47f82945f427b064",
-    "Implement - Sonnet": "6e97c19f937e80ed",
-    "Implement - Opus": "081021f2c42e5773",
-    "Work Order - DSP": "8a841bb8a6c8e1eb",
-    "Mechanical - DSF": "fae15d53bd4d9c52",
-    "Audit - DSF": "6eccf8aa0e0f99f2",
-    "Review - Sonnet": "febb2c9acf10ab36",
-    "Review - Gemini": "2f6d45006d6158d3",
-    "Check - Haiku": "e16e9357a840f9d9",
-    "Pre-check - Flash": "846c1308f285b52e",
-    "Scout - Flash": "d41d1f1f0cafd9e2",
-    "Art Director - Gemini": "76c75ff95c54aefb",
-    "Art Painter - Opus": "e78517c102faab7c",
-    "Senior Reasoning - DSP": "bcf56ddbf25f8c5e",
-    "UX Reviewer - Opus": "89c17e6f7684d574"
+    "Spec - Opus": "bb94c7e998d267cc",
+    "Planner - Sonnet": "3eb65682d8a05f92",
+    "Implement - Sonnet": "d1894433a1c806d2",
+    "Implement - Opus": "ab4415aac505af07",
+    "Work Order - DSP": "ca88be6c9f19ae2b",
+    "Mechanical - DSF": "83bdaa1882a3fefd",
+    "Audit - DSF": "0027ad6a26dcbdfa",
+    "Review - Sonnet": "70cdb185b81104be",
+    "Review - Gemini": "60dc11a7c19643cd",
+    "Check - Haiku": "6cad0d1ce318403f",
+    "Pre-check - Flash": "06033e0c1e27bec4",
+    "Scout - Flash": "fd2ce5bf80ee77fd",
+    "Art Director - Gemini": "d9bc21937a9cab66",
+    "Art Painter - Opus": "435b939960361b3d",
+    "Senior Reasoning - DSP": "63ddef35cb4177eb",
+    "UX Reviewer - Opus": "d4184db31952d90d"
   }
 }

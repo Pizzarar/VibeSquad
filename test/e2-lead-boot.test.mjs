@@ -28,7 +28,8 @@ const estTok = (s) => Math.ceil(s.length / 4);
 /** estTok of the "Lead - Claude" request rendered at 3d45b5ba, before E2. */
 const BEFORE_LEAD_EST_TOK = 4172;
 // idea-4382 adds 285 characters for parallel dispatch and 344 for owner decisions after deduplication.
-const LEAD_EST_TOK_LIMIT = BEFORE_LEAD_EST_TOK + 72 + 86;
+// idea-4719 adds ~365 characters (~92 estTok) for explicit --gate none / plain-chat wording.
+const LEAD_EST_TOK_LIMIT = BEFORE_LEAD_EST_TOK + 72 + 86 + 92;
 
 test("each shared lead rule appears once in the full lead request; distinct obligations survive", () => {
   for (const name of ["Lead - Claude", "Lead - Gemini", "Lead - Codex"]) {
