@@ -4678,6 +4678,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         {
           homeDir: baseDir(),
           specialistTeamId: labels.specialistTeam,
+          getAgent: (id: string) => snapStrict(paseo, id),
           // Separate team record closure from archiving: only reuse guarded closeFinishedWorker
           // (all guards + compare-and-swap) on authoritative non-failing done reports.
           archiveWorkers: outcome.status === "done",
@@ -4824,6 +4825,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           {
             homeDir: baseDir(),
             specialistTeamId: team.id,
+            getAgent: (id: string) => snapStrict(paseo, id),
             // Sweep owns worker archiving through its own guarded batch loop; never archive early here.
             archiveWorkers: false,
             appendLog: specialistLogAppend,
@@ -4890,6 +4892,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           {
             homeDir: baseDir(),
             specialistTeamId: team.id,
+            getAgent: (id: string) => snapStrict(paseo, id),
             // Sweep owns worker archiving through its own guarded batch loop; never archive early here.
             archiveWorkers: false,
             appendLog: specialistLogAppend,
@@ -8236,6 +8239,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           {
             homeDir: baseDir(),
             specialistTeamId: team.id,
+            getAgent: (peerId: string) => snapStrict(paseoApi!, peerId),
             archiveWorkers: archivedStatus !== "failed",
             archiveAgent: archivedStatus !== "failed"
               ? (otherId: string) => closeFinishedWorker(paseoApi!, otherId, { rethrowArchiveError: true })
@@ -8665,6 +8669,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                         {
                           homeDir: baseDir(),
                           specialistTeamId: labels.specialistTeam,
+                          getAgent: (id: string) => snapStrict(paseo, id),
                           appendLog: specialistLogAppend,
                         },
                       );
@@ -8699,6 +8704,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                         {
                           homeDir: baseDir(),
                           specialistTeamId: labels.specialistTeam,
+                          getAgent: (id: string) => snapStrict(paseo, id),
                           appendLog: specialistLogAppend,
                         },
                       );
@@ -8964,6 +8970,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   {
                     homeDir: baseDir(),
                     specialistTeamId: labels.specialistTeam,
+                    getAgent: (id: string) => snapStrict(paseoApi!, id),
                     archiveWorkers: false,
                     appendLog: specialistLogAppend,
                   },
