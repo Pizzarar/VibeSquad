@@ -2501,6 +2501,29 @@ export async function resetDispatch(workId, attempt, opts) {
     const { revision, targetSha, retryCap, stakes, stakesReason } = d;
     w.dispatchReset = { attempt, revision, targetSha, retryCap, stakes, stakesReason,
       spent: (d.priorRetries ?? 0) + reviewRetries(d) + (costsRetry(last) ? 0 : 1) };
+    if (!Array.isArray(w.dispatchHistory)) w.dispatchHistory = [];
+    w.dispatchHistory.push({
+      dispatchKey: specialistDispatchKey(workId, d),
+      specialistTeamId: d.specialistTeamId ?? null,
+      branch: d.branch ?? null,
+      nextAction: d.nextAction ?? w.nextAction ?? null,
+      status: d.status ?? null,
+      reason: d.reason ?? null,
+      resetAt: ts,
+      attempts: (d.attempts ?? []).map(a => ({
+        id: a.id,
+        agentId: a.agentId ?? null,
+        profile: a.profile ?? null,
+        ts: a.ts ?? null,
+        tip: a.tip ?? null,
+        outcome: a.outcome ?? null,
+        ...(a.review?.line ? { review: { line: a.review.line } } : {}),
+        ...(a.specialistSync ? { specialistSync: a.specialistSync } : {}),
+      })),
+    });
+    if (w.dispatchHistory.length > 50) {
+      w.dispatchHistory.splice(0, w.dispatchHistory.length - 50);
+    }
     checkpoint(w, { summary: `Reset dispatch ${attempt}`, verificationSha: null }, ts);
     delete w.dispatch;
     emit(state, "dispatch-reset", ts, w.project, w);
@@ -2874,6 +2897,9 @@ export async function dispatchUnit(workId, input, opts) {
     const tip = verifyUnitRefs(d, writer ? null : step.tip, projectRoot);
     if (writer && resolveInRepo({ cwd })(tip, step.tip) !== tip) refuseDispatch("NO_UNIT_COMMIT");
     let hitRetryCap = false;
+    let outcomeTs = null;
+    let outcomeSpec = null;
+    const outcomeDispatchKey = specialistDispatchKey(workId, d);
     const receipt = await update((w, state, cfg, ts) => {
       const active = current(w);
       dispatchGrant(w, cfg, opts, null, stakes, targetBranch, state, input.runId);
@@ -2896,30 +2922,46 @@ export async function dispatchUnit(workId, input, opts) {
           hitRetryCap = true;
         }
       }
+      outcomeTs = ts;
+      outcomeSpec = writer
+        ? {
+            outcomeInput: { status: "done", sha: tip, summary: `Implement ${agent.id} written @ ${tip}`, ts },
+            autoClose: false,
+            closeInput: null,
+          }
+        : result.outcome === "passed"
+          ? {
+              outcomeInput: { status: "done", sha: tip, verdict: result.review?.line ?? "PASS", summary: `Review ${agent.id} passed @ ${tip}`, ts },
+              autoClose: true,
+              closeInput: { outcome: "completed", reason: "review-passed" },
+            }
+          : {
+              outcomeInput: { status: "failed", sha: tip, verdict: result.review?.line ?? result.outcome, summary: `Review ${agent.id} ${result.outcome} @ ${tip}`, ts },
+              autoClose: false,
+              closeInput: hitRetryCap ? { outcome: "failed", reason: "RETRY_CAP" } : null,
+              ...(hitRetryCap ? { archiveWorkers: false } : {}),
+            };
+      if (!active.specialistSync || active.specialistSync.status !== "synced") {
+        active.specialistSync = {
+          status: "pending",
+          dedupeKey: `scheduler-outcome:${outcomeDispatchKey}:${active.id ?? agent.id ?? "-"}`,
+          workId,
+          stepId: active.id ?? null,
+          agentId: agent.id ?? null,
+          specialistTeamId: w.dispatch?.specialistTeamId ?? d?.specialistTeamId ?? null,
+          dispatchKey: outcomeDispatchKey,
+          outcome: result?.outcome ?? null,
+          outcomeInput: outcomeSpec.outcomeInput,
+          autoClose: outcomeSpec.autoClose,
+          closeInput: outcomeSpec.closeInput,
+          ...(outcomeSpec.archiveWorkers !== undefined ? { archiveWorkers: outcomeSpec.archiveWorkers } : {}),
+          ts,
+        };
+      }
       if (passed) return { ok: true, workId, branch: d.branch, targetBranch, base: d.base, tip,
         reviewer: agent.id, review: result.review, revision: d.revision };
     });
     const outcomeScope = specialistScopeOf(work);
-    const outcomeDispatchKey = specialistDispatchKey(workId, d);
-    const outcomeTs = new Date(typeof opts?.now === "function" ? opts.now() : opts?.now ?? Date.now()).toISOString();
-    const outcomeSpec = writer
-      ? {
-          outcomeInput: { status: "done", sha: tip, summary: `Implement ${agent.id} written @ ${tip}`, ts: outcomeTs },
-          autoClose: false,
-          closeInput: null,
-        }
-      : result.outcome === "passed"
-        ? {
-            outcomeInput: { status: "done", sha: tip, verdict: result.review?.line ?? "PASS", summary: `Review ${agent.id} passed @ ${tip}`, ts: outcomeTs },
-            autoClose: true,
-            closeInput: { outcome: "completed", reason: "review-passed" },
-          }
-        : {
-            outcomeInput: { status: "failed", sha: tip, verdict: result.review?.line ?? result.outcome, summary: `Review ${agent.id} ${result.outcome} @ ${tip}`, ts: outcomeTs },
-            autoClose: false,
-            closeInput: hitRetryCap ? { outcome: "failed", reason: "RETRY_CAP" } : null,
-            ...(hitRetryCap ? { archiveWorkers: false } : {}),
-          };
     let resolvedSpTeamId = d?.specialistTeamId ?? null;
     try {
       const spOpts = await specialistLifecycleOpts(opts);
@@ -2946,6 +2988,13 @@ export async function dispatchUnit(workId, input, opts) {
             outcomeSpec.archiveWorkers !== undefined ? { ...spOpts, archiveWorkers: outcomeSpec.archiveWorkers } : spOpts,
           );
         }
+        await update((w) => {
+          const att = w.dispatch?.attempts?.find(a => a.id === step.id);
+          if (att?.specialistSync) {
+            att.specialistSync.status = "synced";
+            att.specialistSync.specialistTeamId = spTeamId;
+          }
+        }).catch(() => {});
       } else {
         await recordSpecialistSyncFailure(
           outcomeScope,

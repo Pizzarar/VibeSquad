@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { addCommitment, listCommitments } from "../server/commitments.mjs";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import {
   getSpecialistTeam,
@@ -652,4 +653,97 @@ test("M2 specialist-teams.mjs freshness & snapshot guards: fail closed on unreso
   assert.equal(getSpecialistTeam(scope, tUndef, { homeDir })?.state, "open", "undefined getAgent preserves open team");
   assert.equal(getSpecialistTeam(scope, tUnres, { homeDir })?.state, "open", "unresolved snapshot preserves open team");
   assert.deepEqual(res.stillPending.map((f) => f.agentId), [wUndef], "undefined getAgent keeps chat-outcome pending");
+});
+
+test("rn-3264ca14e9ed M1: RunnerBackend.fetchAgent propagates promptLogUnavailable on unreadable log and defers stale completion", async (t) => {
+  const { homeDir, scope } = makeUnitSandbox(t);
+  const runnerHome = join(homeDir, "runner-m1");
+  mkdirSync(join(runnerHome, "agents"), { recursive: true });
+
+  const T0 = "2027-01-01T03:00:00.000Z";
+  const T1 = "2027-01-01T03:02:00.000Z";
+  const T2 = "2027-01-01T03:05:00.000Z";
+  const T_BOOT = "2027-01-01T03:10:00.000Z";
+  const agentId = "rn-m1-logmiss";
+
+  const fakeClient = {
+    home: runnerHome,
+    async request(method, reqPath) {
+      assert.equal(method, "GET");
+      assert.equal(reqPath, `/agents/${agentId}`);
+      return {
+        id: agentId,
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        cwd: homeDir,
+        status: "idle",
+        createdAt: Date.parse(T0),
+        updatedAt: Date.parse(T2),
+        lastSeq: 12,
+        meta: { title: "M1 Worker", labels: { team: scope.teamId, lane: scope.laneId, role: "worker" } },
+      };
+    },
+  };
+  const backend = new RunnerBackend({ client: fakeClient, hooks: false });
+
+  // 1. Log file missing/unreadable: lookup succeeds, but promptLogUnavailable MUST be propagated.
+  const snapMissing = await backend.getAgent(agentId);
+  assert.equal(snapMissing.id, agentId);
+  assert.equal(snapMissing.lastPromptAt, undefined);
+  assert.equal(snapMissing.promptLogUnavailable, true);
+
+  const runningMember = { status: "running", startedAt: T0, completedAt: null };
+  assert.equal(isFreshDoneReplay(runningMember, { status: "done", ts: T1 }, snapMissing), false);
+  assert.equal(isFreshOutcomeReplay(runningMember, { status: "failed", ts: T1 }, snapMissing), false);
+
+  // Set up open chat team + pending chat-outcome recovery item (stale T1 completion).
+  const opened = await recordChatDelegationSpawn(
+    scope,
+    { agentId, profile: "Implement", title: "M1 Worker" },
+    { homeDir, now: () => Date.parse(T0) },
+  );
+  await recordSpecialistSyncFailure(
+    scope,
+    {
+      op: "chat-outcome",
+      specialistTeamId: opened.team.id,
+      agentId,
+      error: "transient",
+      payload: { agentId, specialistTeamId: opened.team.id, outcomeInput: { status: "done", summary: "Stale T1", ts: T1 } },
+    },
+    { homeDir, now: () => Date.parse(T1) },
+  );
+
+  // Reconcile while prompt log is unavailable: BOTH step 1 (chat-outcome) and step 2 (boot reconcile) must defer.
+  const recUnavailable = await reconcileSpecialistTeams(scope, {
+    homeDir,
+    now: () => Date.parse(T_BOOT),
+    getAgent: (id) => backend.getAgent(id),
+    getDoneReport: async () => ({ status: "done", summary: "Stale T1", ts: T1 }),
+  });
+  assert.equal(recUnavailable.stillPending.length, 1, "chat-outcome stays pending while prompt log is unavailable");
+  assert.equal(recUnavailable.reconciled.length, 0, "boot reconcile defers member while prompt log is unavailable");
+  assert.equal(getSpecialistTeam(scope, opened.team.id, { homeDir })?.state, "open");
+  assert.equal(getSpecialistTeam(scope, opened.team.id, { homeDir })?.members[0]?.status, "running");
+
+  // 2. Now write the agent log with a rework prompt at T2 > T1: fetchAgent clears promptLogUnavailable & exposes lastPromptAt.
+  writeFileSync(
+    join(runnerHome, "agents", `${agentId}.jsonl`),
+    `${JSON.stringify({ seq: 1, ts: Date.parse(T0), type: "created" })}\n${JSON.stringify({ seq: 12, ts: Date.parse(T2), type: "input", text: "rework" })}\n`,
+    "utf8",
+  );
+  const snapReadable = await backend.getAgent(agentId);
+  assert.equal(snapReadable.promptLogUnavailable, undefined);
+  assert.equal(snapReadable.lastPromptAt, T2);
+
+  // Reconcile now verifies T1 < lastPromptAt (T2): drains stale chat-outcome without completing team.
+  const recVerified = await reconcileSpecialistTeams(scope, {
+    homeDir,
+    now: () => Date.parse("2027-01-01T03:11:00.000Z"),
+    getAgent: (id) => backend.getAgent(id),
+    getDoneReport: async () => ({ status: "done", summary: "Stale T1", ts: T1 }),
+  });
+  assert.equal(recVerified.stillPending.length, 0, "verified stale T1 chat-outcome drains");
+  assert.equal(getSpecialistTeam(scope, opened.team.id, { homeDir })?.state, "open", "team remains open for rework");
+  assert.equal(getSpecialistTeam(scope, opened.team.id, { homeDir })?.members[0]?.status, "running");
 });

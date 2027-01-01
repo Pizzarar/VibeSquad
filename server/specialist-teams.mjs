@@ -696,7 +696,9 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
       const settled = opts.settleTerminal !== false
         ? terminalTeamOutcome(team)
         : (allMembersDone(team) ? { outcome: "completed", closeReason: "all-members-done" } : null);
-      if (settled) {
+      const blockedByPendingFail = settled?.outcome === "completed"
+        && hasPendingSchedulerFailForTeam(scope, team, opts);
+      if (settled && !blockedByPendingFail) {
         team.state = "closed";
         team.outcome = settled.outcome;
         team.closeReason = settled.closeReason;
@@ -829,34 +831,16 @@ export async function closeSpecialistTeam(scope, teamRecordId, closeInput = {}, 
       snapshot = clone(team);
       return;
     }
-    let pendingFailedRefs = null;
-    if (outcome === "completed" && classifySpecialistTeamOwner(team) === "scheduler") {
-      const pendingFails = listSpecialistSyncFailures(scope, { pending: true }, opts).filter(
-        (item) => item.op === "scheduler-outcome"
-          && schedulerFailureMatchesTarget(item, {
-            specialistTeamId: team.id,
-            dispatchKey: team.dispatchKey,
-            workId: parseWorkIdFromDispatchKey(team.dispatchKey),
-          })
-          && isPendingSchedulerFailOutcome(item),
+    if (outcome === "completed" && hasPendingSchedulerFailForTeam(scope, team, opts)) {
+      fail(
+        `cannot close scheduler team "${team.id}" as completed while earlier FAIL outcome is still pending`,
+        SPECIALIST_TEAM_ERROR_CODES.CONFLICT,
+        409,
       );
-      if (pendingFails.length > 0) {
-        pendingFailedRefs = new Set();
-        for (const pf of pendingFails) {
-          const p = pf.payload && typeof pf.payload === "object" ? pf.payload : {};
-          const sId = clean(p.stepId || p.memberId);
-          const aId = clean(p.agentId || pf.agentId);
-          if (sId) pendingFailedRefs.add(sId);
-          if (aId) pendingFailedRefs.add(aId);
-        }
-      }
     }
     for (const m of team.members) {
       if (m.status === "running") {
-        const hasPendingFail = Boolean(
-          pendingFailedRefs && (pendingFailedRefs.has(m.memberId) || (m.agentId && pendingFailedRefs.has(m.agentId))),
-        );
-        m.status = outcome === "completed" && !hasPendingFail ? "done" : "cancelled";
+        m.status = outcome === "completed" ? "done" : "cancelled";
         m.completedAt = ts;
       }
     }
@@ -1496,8 +1480,13 @@ function isUnresolvedAgentSnapshot(agent) {
   return Boolean(agent && typeof agent === "object" && agent.unresolved === true);
 }
 
+function isPromptEvidenceUnavailable(agent) {
+  return Boolean(agent && typeof agent === "object" && agent.promptLogUnavailable === true);
+}
+
 function isStaleAgainstPrompt(report, agent) {
   if (isUnresolvedAgentSnapshot(agent)) return true;
+  if (isPromptEvidenceUnavailable(agent)) return true;
   if (!agent || typeof agent !== "object") return false;
   if (hasMalformedPromptTimestamp(agent)) return true;
   const promptMs = parseStrictTimestampMs(agent.lastPromptAt);
@@ -1596,53 +1585,89 @@ function lookupVerifiedSchedulerAttempt(scope, query = {}, opts = {}) {
   if (!workProject || workProject !== teamId || workLane !== laneId) {
     return { ok: false, reason: `persisted scheduler work "${workId}" scope mismatch` };
   }
-  const dispatch = work.dispatch && typeof work.dispatch === "object" ? work.dispatch : null;
-  const attempts = Array.isArray(dispatch?.attempts) ? dispatch.attempts : [];
-  const firstAttemptId = clean(attempts[0]?.id);
-  if (!dispatch || !firstAttemptId) {
-    return { ok: false, reason: `persisted scheduler work "${workId}" has no active dispatch attempts` };
+  const candidates = [];
+  if (work.dispatch && typeof work.dispatch === "object") {
+    candidates.push(work.dispatch);
+  }
+  if (Array.isArray(work.dispatchHistory)) {
+    for (let i = work.dispatchHistory.length - 1; i >= 0; i -= 1) {
+      const entry = work.dispatchHistory[i];
+      if (entry && typeof entry === "object") candidates.push(entry);
+    }
+  }
+  if (!candidates.length) {
+    return { ok: false, reason: `persisted scheduler work "${workId}" has no active or archived dispatch attempts` };
   }
 
-  const verifiedDispatchKey = `work:${workId}:${firstAttemptId}`;
   const wantDispatchKey = clean(query.dispatchKey);
-  if (wantDispatchKey && wantDispatchKey !== verifiedDispatchKey) {
-    return { ok: false, reason: `dispatchKey mismatch against persisted scheduler work "${workId}"` };
-  }
-  const persistedTeamId = clean(dispatch.specialistTeamId) || null;
   const wantExplicitTeamId = clean(query.explicitTeamId);
-  if (wantExplicitTeamId && persistedTeamId && wantExplicitTeamId !== persistedTeamId) {
-    return { ok: false, reason: `specialistTeamId mismatch against persisted scheduler work "${workId}"` };
-  }
-
   const wantStepId = clean(query.stepId);
   const wantAgentId = clean(query.agentId);
   if (!wantStepId && !wantAgentId) {
     return { ok: false, reason: "missing attempt identity (stepId/agentId) for persisted scheduler verification" };
   }
 
-  let attempt = null;
-  if (wantStepId) {
-    attempt = attempts.find((a) => clean(a?.id) === wantStepId) ?? null;
-    if (!attempt) {
-      return { ok: false, reason: `persisted scheduler attempt "${wantStepId}" not found on work "${workId}"` };
+  const matches = [];
+  let lastMismatchReason = null;
+
+  for (const dispatch of candidates) {
+    const attempts = Array.isArray(dispatch.attempts) ? dispatch.attempts : [];
+    const firstAttemptId = clean(attempts[0]?.id);
+    const verifiedDispatchKey = clean(dispatch.dispatchKey) || (firstAttemptId ? `work:${workId}:${firstAttemptId}` : "");
+    if (!verifiedDispatchKey) continue;
+    if (wantDispatchKey && wantDispatchKey !== verifiedDispatchKey) {
+      lastMismatchReason = `dispatchKey mismatch against persisted scheduler work "${workId}"`;
+      continue;
     }
-    const attAgentId = clean(attempt.agentId);
-    if (!attAgentId) {
-      return { ok: false, reason: `persisted scheduler attempt "${wantStepId}" missing agentId` };
+    const persistedTeamId = clean(dispatch.specialistTeamId) || null;
+    if (wantExplicitTeamId && persistedTeamId && wantExplicitTeamId !== persistedTeamId) {
+      lastMismatchReason = `specialistTeamId mismatch against persisted scheduler work "${workId}"`;
+      continue;
     }
-    if (wantAgentId && attAgentId !== wantAgentId) {
-      return { ok: false, reason: `persisted scheduler attempt "${wantStepId}" agentId mismatch` };
-    }
-  } else {
-    const matches = attempts.filter((a) => clean(a?.agentId) === wantAgentId);
-    if (matches.length !== 1) {
-      return { ok: false, reason: `persisted scheduler attempt for agent "${wantAgentId}" not uniquely verified` };
-    }
-    attempt = matches[0];
-    if (!clean(attempt.id)) {
-      return { ok: false, reason: `persisted scheduler attempt for agent "${wantAgentId}" missing id` };
+
+    if (wantStepId) {
+      const attempt = attempts.find((a) => clean(a?.id) === wantStepId) ?? null;
+      if (!attempt) continue;
+      const attAgentId = clean(attempt.agentId);
+      if (!attAgentId) {
+        lastMismatchReason = `persisted scheduler attempt "${wantStepId}" missing agentId`;
+        continue;
+      }
+      if (wantAgentId && attAgentId !== wantAgentId) {
+        lastMismatchReason = `persisted scheduler attempt "${wantStepId}" agentId mismatch`;
+        continue;
+      }
+      matches.push({ dispatch, attempts, verifiedDispatchKey, persistedTeamId, attempt });
+    } else {
+      for (const attempt of attempts) {
+        if (clean(attempt?.agentId) !== wantAgentId) continue;
+        if (!clean(attempt.id)) {
+          lastMismatchReason = `persisted scheduler attempt for agent "${wantAgentId}" missing id`;
+          continue;
+        }
+        matches.push({ dispatch, attempts, verifiedDispatchKey, persistedTeamId, attempt });
+      }
     }
   }
+
+  if (matches.length === 0) {
+    return {
+      ok: false,
+      reason: lastMismatchReason || (
+        wantStepId
+          ? `persisted scheduler attempt "${wantStepId}" not found on work "${workId}"`
+          : `persisted scheduler attempt for agent "${wantAgentId}" not uniquely verified`
+      ),
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      reason: `persisted scheduler attempt for ${wantStepId ? `step "${wantStepId}"` : `agent "${wantAgentId}"`} not uniquely verified`,
+    };
+  }
+
+  const { dispatch, attempts, verifiedDispatchKey, persistedTeamId, attempt } = matches[0];
 
   const expectedOutcome = clean(query.expectedOutcome);
   const persistedOutcome = clean(attempt.outcome);
@@ -1690,6 +1715,113 @@ function isPendingSchedulerFailOutcome(item) {
   }
   const rawOutcome = clean(payload.outcome);
   return rawOutcome === "failed" || rawOutcome === "unparseable";
+}
+
+function isSchedulerSyncIntentAlreadySettled(scope, item, opts) {
+  const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
+  const resolved = resolveSchedulerReplayTeam(scope, item.specialistTeamId, payload.dispatchKey, opts);
+  if (resolved.status !== "found") return false;
+  const team = resolved.team;
+  const spec = buildSchedulerReplayOutcome(payload, null);
+  if (!spec) return false;
+  const wantStatus = clean(spec.outcomeInput.status);
+  if (team.state === "closed" && wantStatus !== "failed") return true;
+  const member = findMember(team, payload.stepId || payload.agentId);
+  if (!member) return false;
+  if (member.status !== wantStatus) return false;
+  if (spec.closeInput && team.state !== "closed") return false;
+  return true;
+}
+
+function listPersistedSchedulerSyncIntents(scope, target = null, opts = {}) {
+  const { teamId, laneId, rootDir } = resolveScope(scope, opts);
+  const state = readPersistedSchedulerState(rootDir);
+  if (!state) return [];
+  const out = [];
+  for (const [workId, work] of Object.entries(state.work)) {
+    if (!work || typeof work !== "object") continue;
+    const workProject = lower(work.project);
+    const workLane = lower(work.lane) || workProject;
+    if (!workProject || workProject !== teamId || workLane !== laneId) continue;
+    const dispatches = [];
+    if (work.dispatch && typeof work.dispatch === "object") dispatches.push(work.dispatch);
+    if (Array.isArray(work.dispatchHistory)) {
+      for (const h of work.dispatchHistory) {
+        if (h && typeof h === "object") dispatches.push(h);
+      }
+    }
+    for (const d of dispatches) {
+      const attempts = Array.isArray(d.attempts) ? d.attempts : [];
+      const firstAttemptId = clean(attempts[0]?.id);
+      const fallbackKey = clean(d.dispatchKey) || (firstAttemptId ? `work:${workId}:${firstAttemptId}` : "");
+      for (const attempt of attempts) {
+        const intent = attempt?.specialistSync;
+        if (!intent || typeof intent !== "object" || intent.status !== "pending") continue;
+        const dispatchKey = clean(intent.dispatchKey) || fallbackKey || null;
+        const stepId = clean(intent.stepId || attempt.id) || null;
+        const agentId = clean(intent.agentId || attempt.agentId) || null;
+        const specialistTeamId = clean(intent.specialistTeamId || d.specialistTeamId) || null;
+        const dedupeKey = clean(intent.dedupeKey)
+          || `scheduler-outcome:${dispatchKey || workId}:${stepId || agentId || "-"}`;
+        const item = {
+          id: `intent:${dedupeKey}`,
+          op: "scheduler-outcome",
+          dedupeKey,
+          specialistTeamId,
+          agentId,
+          status: "pending",
+          firstFailedAt: intent.ts ?? attempt.ts ?? null,
+          lastFailedAt: intent.ts ?? attempt.ts ?? null,
+          attempts: 0,
+          error: "persisted scheduler sync intent pending",
+          fromSchedulerState: true,
+          payload: {
+            workId,
+            stepId,
+            agentId,
+            specialistTeamId,
+            dispatchKey,
+            outcome: clean(intent.outcome || attempt.outcome) || null,
+            outcomeInput: intent.outcomeInput ?? null,
+            autoClose: intent.autoClose === true,
+            closeInput: intent.closeInput ?? null,
+            ...(intent.archiveWorkers !== undefined ? { archiveWorkers: intent.archiveWorkers } : {}),
+            ts: intent.ts ?? attempt.ts ?? null,
+          },
+        };
+        if (target && !schedulerFailureMatchesTarget(item, target)) continue;
+        if (isSchedulerSyncIntentAlreadySettled(scope, item, opts)) continue;
+        out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+function hasPendingSchedulerFailForTeam(scope, team, opts) {
+  if (!team || classifySpecialistTeamOwner(team) !== "scheduler") return false;
+  const target = {
+    specialistTeamId: team.id,
+    dispatchKey: team.dispatchKey,
+    workId: parseWorkIdFromDispatchKey(team.dispatchKey),
+  };
+  const pendingRows = listSpecialistSyncFailures(scope, { pending: true }, opts);
+  for (const item of pendingRows) {
+    if (
+      item.op === "scheduler-outcome"
+      && schedulerFailureMatchesTarget(item, target)
+      && isPendingSchedulerFailOutcome(item)
+    ) {
+      return true;
+    }
+  }
+  const pendingIntents = listPersistedSchedulerSyncIntents(scope, target, opts);
+  for (const item of pendingIntents) {
+    if (isPendingSchedulerFailOutcome(item)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function schedulerFailureMatchesTarget(item, target = {}) {
@@ -2119,7 +2251,9 @@ async function replaySchedulerOutcome(scope, item, opts) {
         scope,
         team.id,
         spec.closeInput,
-        spec.archiveWorkers !== undefined ? { ...opts, archiveWorkers: spec.archiveWorkers } : opts,
+        spec.archiveWorkers !== undefined
+          ? { ...opts, archiveWorkers: spec.archiveWorkers, _skipSchedulerFlush: true }
+          : { ...opts, _skipSchedulerFlush: true },
       );
       return { ok: true };
     }
@@ -2146,7 +2280,9 @@ async function replaySchedulerOutcome(scope, item, opts) {
       scope,
       team.id,
       spec.closeInput,
-      spec.archiveWorkers !== undefined ? { ...opts, archiveWorkers: spec.archiveWorkers } : opts,
+      spec.archiveWorkers !== undefined
+        ? { ...opts, archiveWorkers: spec.archiveWorkers, _skipSchedulerFlush: true }
+        : { ...opts, _skipSchedulerFlush: true },
     );
   }
   return { ok: true };
@@ -2159,11 +2295,17 @@ async function replaySchedulerOutcome(scope, item, opts) {
  */
 export async function flushPendingSchedulerSyncFailures(scope, target = {}, opts = {}) {
   const { teamId, laneId } = resolveScope(scope, opts);
-  const matching = orderPendingSyncFailuresForReplay(
-    listSpecialistSyncFailures(scope, { pending: true }, opts).filter((item) =>
-      schedulerFailureMatchesTarget(item, target),
-    ),
+  const pendingFromRecovery = listSpecialistSyncFailures(scope, { pending: true }, opts).filter((item) =>
+    schedulerFailureMatchesTarget(item, target),
   );
+  const seenDedupe = new Set(pendingFromRecovery.map((item) => clean(item.dedupeKey)).filter(Boolean));
+  const pendingFromState = listPersistedSchedulerSyncIntents(scope, target, opts).filter(
+    (item) => !item.dedupeKey || !seenDedupe.has(item.dedupeKey),
+  );
+  const matching = orderPendingSyncFailuresForReplay([
+    ...pendingFromRecovery,
+    ...pendingFromState,
+  ]);
   if (!matching.length) {
     return { recovered: [], stillPending: [] };
   }
@@ -2186,22 +2328,43 @@ export async function flushPendingSchedulerSyncFailures(scope, target = {}, opts
       lastErr = err;
     }
 
-    await withFileLock(recoveryFile, () => {
-      const store = readRecoveryRaw(recoveryFile, teamId, laneId);
-      const row = store.failures.find((f) => f.id === item.id);
-      if (!row || row.status === "recovered") return;
+    if (item.fromSchedulerState) {
       if (ok) {
-        row.status = "recovered";
-        row.recoveredAt = ts;
-        recovered.push(clone(row));
+        recovered.push(clone({ ...item, status: "recovered", recoveredAt: ts }));
       } else {
-        row.attempts = (row.attempts || 1) + 1;
-        row.lastFailedAt = ts;
-        if (lastErr) row.error = clean(lastErr?.message ?? String(lastErr)).slice(0, MAX_SUMMARY_LEN);
-        stillPending.push(clone(row));
+        const recorded = await recordSpecialistSyncFailure(
+          scope,
+          {
+            op: item.op,
+            dedupeKey: item.dedupeKey,
+            specialistTeamId: item.specialistTeamId,
+            agentId: item.agentId,
+            error: clean(lastErr?.message ?? String(lastErr ?? "scheduler intent replay failed")),
+            code: lastErr?.code,
+            payload: item.payload,
+          },
+          opts,
+        );
+        stillPending.push(clone(recorded));
       }
-      writeStoreAtomic(recoveryFile, store);
-    });
+    } else {
+      await withFileLock(recoveryFile, () => {
+        const store = readRecoveryRaw(recoveryFile, teamId, laneId);
+        const row = store.failures.find((f) => f.id === item.id);
+        if (!row || row.status === "recovered") return;
+        if (ok) {
+          row.status = "recovered";
+          row.recoveredAt = ts;
+          recovered.push(clone(row));
+        } else {
+          row.attempts = (row.attempts || 1) + 1;
+          row.lastFailedAt = ts;
+          if (lastErr) row.error = clean(lastErr?.message ?? String(lastErr)).slice(0, MAX_SUMMARY_LEN);
+          stillPending.push(clone(row));
+        }
+        writeStoreAtomic(recoveryFile, store);
+      });
+    }
 
     if (ok && typeof opts.appendLog === "function") {
       try {
@@ -2239,11 +2402,21 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
   const stillPending = [];
   const reconciled = [];
 
-  // 1. Replay pending durable sync failures.
-  const pending = orderPendingSyncFailuresForReplay(
-    listSpecialistSyncFailures(scope, { pending: true }, opts),
+  // 1. Replay pending durable sync failures (plus any persisted scheduler sync intents).
+  const pendingFromRecovery = listSpecialistSyncFailures(scope, { pending: true }, opts);
+  const seenDedupe = new Set(pendingFromRecovery.map((item) => clean(item.dedupeKey)).filter(Boolean));
+  const pendingFromState = listPersistedSchedulerSyncIntents(scope, null, opts).filter(
+    (item) => !item.dedupeKey || !seenDedupe.has(item.dedupeKey),
   );
+  const pending = orderPendingSyncFailuresForReplay([
+    ...pendingFromRecovery,
+    ...pendingFromState,
+  ]);
   for (const item of pending) {
+    if (!item.fromSchedulerState) {
+      const currentPending = listSpecialistSyncFailures(scope, { pending: true }, opts);
+      if (!currentPending.some((f) => f.id === item.id)) continue;
+    }
     let ok = false;
     let lastErr = null;
     try {
@@ -2289,9 +2462,13 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
               if (typeof opts.getAgent === "function") {
                 try {
                   agentSnap = await opts.getAgent(item.payload.agentId);
-                  if (agentSnap === undefined || isUnresolvedAgentSnapshot(agentSnap)) {
+                  if (agentSnap === undefined || isUnresolvedAgentSnapshot(agentSnap) || isPromptEvidenceUnavailable(agentSnap)) {
                     agentLookupFailed = true;
-                    lastErr = new Error(`unresolved agent snapshot for ${item.payload.agentId}`);
+                    lastErr = new Error(
+                      isPromptEvidenceUnavailable(agentSnap)
+                        ? `unavailable prompt log evidence for ${item.payload.agentId}`
+                        : `unresolved agent snapshot for ${item.payload.agentId}`,
+                    );
                   }
                 } catch (err) {
                   agentLookupFailed = true;
@@ -2379,22 +2556,43 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
       lastErr = err;
     }
 
-    await withFileLock(recoveryFile, () => {
-      const store = readRecoveryRaw(recoveryFile, teamId, laneId);
-      const row = store.failures.find((f) => f.id === item.id);
-      if (!row) return;
+    if (item.fromSchedulerState) {
       if (ok) {
-        row.status = "recovered";
-        row.recoveredAt = ts;
-        recovered.push(clone(row));
+        recovered.push(clone({ ...item, status: "recovered", recoveredAt: ts }));
       } else {
-        row.attempts = (row.attempts || 1) + 1;
-        row.lastFailedAt = ts;
-        if (lastErr) row.error = clean(lastErr?.message ?? String(lastErr)).slice(0, MAX_SUMMARY_LEN);
-        stillPending.push(clone(row));
+        const recorded = await recordSpecialistSyncFailure(
+          scope,
+          {
+            op: item.op,
+            dedupeKey: item.dedupeKey,
+            specialistTeamId: item.specialistTeamId,
+            agentId: item.agentId,
+            error: clean(lastErr?.message ?? String(lastErr ?? "scheduler intent replay failed")),
+            code: lastErr?.code,
+            payload: item.payload,
+          },
+          opts,
+        );
+        stillPending.push(clone(recorded));
       }
-      writeStoreAtomic(recoveryFile, store);
-    });
+    } else {
+      await withFileLock(recoveryFile, () => {
+        const store = readRecoveryRaw(recoveryFile, teamId, laneId);
+        const row = store.failures.find((f) => f.id === item.id);
+        if (!row || row.status === "recovered") return;
+        if (ok) {
+          row.status = "recovered";
+          row.recoveredAt = ts;
+          recovered.push(clone(row));
+        } else {
+          row.attempts = (row.attempts || 1) + 1;
+          row.lastFailedAt = ts;
+          if (lastErr) row.error = clean(lastErr?.message ?? String(lastErr)).slice(0, MAX_SUMMARY_LEN);
+          stillPending.push(clone(row));
+        }
+        writeStoreAtomic(recoveryFile, store);
+      });
+    }
 
     if (ok && typeof opts.appendLog === "function") {
       try {
@@ -2438,6 +2636,7 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
         const cachedSnap = inspection.snapshots.get(m.agentId);
         const agent = cachedSnap ? cachedSnap.agent : null;
         const agentLookupSucceeded = Boolean(cachedSnap?.ok);
+        if (isPromptEvidenceUnavailable(agent)) continue;
 
         if (report && report.status === "done" && isFreshDoneReplay(m, report, agent)) {
           const reportTs = extractReportTimestamp(report);

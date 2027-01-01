@@ -4211,6 +4211,7 @@ interface AgentSnap {
   updatedAt?: string;
   lastActivityAt?: string;
   lastPromptAt?: string;
+  promptLogUnavailable?: boolean;
   lastProgressAt?: string;
   lastUserMessageAt?: string;
   lastTurnAt?: string;
@@ -4869,6 +4870,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               ...(reportTs ? { ts: reportTs } : {}),
             };
             if (agentSnap) {
+              if (agentSnap.promptLogUnavailable === true) {
+                return null;
+              }
               const rawPrompt = agentSnap.lastPromptAt;
               const hasRawPrompt = rawPrompt !== undefined && rawPrompt !== null && String(rawPrompt).trim() !== "";
               const promptMs = parseStrictTimestampMs(rawPrompt ?? null);
@@ -4905,6 +4909,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               };
               const reportMs = reportTs ? parseStrictReportTsMs(reportTs) : NaN;
               if (agentSnap) {
+                if (agentSnap.promptLogUnavailable === true) {
+                  return { archived: false, reason: "prompt-log-unavailable" };
+                }
                 const rawPrompt = agentSnap.lastPromptAt;
                 const hasRawPrompt = rawPrompt !== undefined && rawPrompt !== null && String(rawPrompt).trim() !== "";
                 const promptMs = parseStrictTimestampMs(rawPrompt ?? null);

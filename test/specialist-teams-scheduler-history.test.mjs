@@ -26,7 +26,7 @@ import {
   recordSpecialistSyncFailure,
   specialistTeamsStorePath,
 } from "../server/specialist-teams.mjs";
-import { createWork, dispatchUnit } from "../server/studio-scheduler.mjs";
+import { createWork, dispatchUnit, resetDispatch } from "../server/studio-scheduler.mjs";
 
 const PROJECT = "sched-m34-history";
 const OWNER = { kind: "owner", id: "owner" };
@@ -863,4 +863,357 @@ test("M4 already-closed scheduler team with unrecorded earlier FAIL (or earlier 
   const recoveredKeys = rec.recovered.map((f) => f.dedupeKey).sort();
   assert.deepEqual(pendingKeys, ["earlier-fail-s2", "earlier-spawn-missing"]);
   assert.deepEqual(recoveredKeys, ["already-recorded-fail-s3", "post-closure-late-fail"]);
+});
+
+test("rn-3264ca14e9ed M2: persisted scheduler sync intent with outcome recovers FAIL after crash before recovery journal write", async (t) => {
+  const { homeDir, scope } = makeSandbox(t, "vs-sched-m2-intent-");
+  const T1 = "2027-01-01T10:00:00.000Z";
+  const T2 = "2027-01-01T10:02:00.000Z";
+  const T3 = "2027-01-01T10:05:00.000Z";
+  const T4 = "2027-01-01T10:06:00.000Z";
+  const workId = "wk-m2-intent";
+  const dispatchKey = `work:${workId}:s1`;
+  const tipSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+  // Open team with s1 (done) and s2 (running).
+  const opened = await dispatchSpecialistTeam(
+    scope,
+    {
+      name: `${PROJECT}/intent-branch`,
+      goal: "Persist sync intent atomically with outcome",
+      dispatchKey,
+      members: [
+        { memberId: "s1", role: "implement", profile: "Implement", title: "Impl 1", agentId: "rn-i1" },
+        { memberId: "s2", role: "review", profile: "Review", title: "Rev 1", agentId: "rn-i2" },
+      ],
+    },
+    { homeDir, now: () => Date.parse(T1) },
+  );
+  await recordSpecialistMemberOutcome(
+    scope,
+    opened.team.id,
+    "s1",
+    { status: "done", sha: tipSha, ts: T1 },
+    { homeDir, autoClose: false, now: () => Date.parse(T1) },
+  );
+
+  // Simulate a crash immediately after studio-scheduler/state.json commits s2 FAIL + specialistSync intent,
+  // before specialist-teams.json or specialist-teams-recovery.json is written.
+  mkdirSync(join(homeDir, "studio-scheduler"), { recursive: true });
+  writeFileSync(
+    join(homeDir, "studio-scheduler", "state.json"),
+    JSON.stringify({
+      version: 1,
+      work: {
+        [workId]: {
+          id: workId,
+          project: PROJECT,
+          lane: PROJECT,
+          nextAction: "Persist sync intent atomically with outcome",
+          dispatch: {
+            branch: "intent-branch",
+            specialistTeamId: opened.team.id,
+            nextAction: "Persist sync intent atomically with outcome",
+            attempts: [
+              { id: "s1", profile: "Implement", agentId: "rn-i1", outcome: "written", tip: tipSha, ts: T1 },
+              {
+                id: "s2",
+                profile: "Review",
+                agentId: "rn-i2",
+                outcome: "failed",
+                tip: tipSha,
+                ts: T2,
+                review: { line: "FAIL 1/0/0" },
+                specialistSync: {
+                  status: "pending",
+                  dedupeKey: `scheduler-outcome:${dispatchKey}:s2`,
+                  workId,
+                  stepId: "s2",
+                  agentId: "rn-i2",
+                  specialistTeamId: opened.team.id,
+                  dispatchKey,
+                  outcome: "failed",
+                  outcomeInput: { status: "failed", sha: tipSha, verdict: "FAIL 1/0/0", summary: "Review rn-i2 failed", ts: T2 },
+                  autoClose: false,
+                  closeInput: null,
+                  ts: T2,
+                },
+              },
+            ],
+          },
+        },
+      },
+    }),
+    "utf8",
+  );
+  assert.equal(listSpecialistSyncFailures(scope, { pending: true }, { homeDir }).length, 0);
+
+  // Later Review PASS arrives and closes team: closeSpecialistTeam MUST flush the persisted intent first!
+  await addSpecialistMember(
+    scope,
+    opened.team.id,
+    { memberId: "s3", role: "review", profile: "Review", title: "Rev 2", agentId: "rn-i3" },
+    { homeDir, now: () => Date.parse(T3) },
+  );
+  await recordSpecialistMemberOutcome(
+    scope,
+    opened.team.id,
+    "s3",
+    { status: "done", verdict: "PASS 0/0/0", ts: T3 },
+    { homeDir, autoClose: false, now: () => Date.parse(T3) },
+  );
+  const closed = await closeSpecialistTeam(
+    scope,
+    opened.team.id,
+    { outcome: "completed", reason: "review-passed" },
+    { homeDir, now: () => Date.parse(T4) },
+  );
+  assert.equal(closed.team.state, "closed");
+  assert.equal(closed.team.members.find((m) => m.memberId === "s2")?.status, "failed");
+  assert.equal(closed.team.members.find((m) => m.memberId === "s2")?.verdict, "FAIL 1/0/0");
+
+  // Subsequent reconcile is idempotent (intent already settled).
+  const rec = await reconcileSpecialistTeams(scope, { homeDir, now: () => Date.parse("2027-01-01T10:10:00.000Z") });
+  assert.equal(rec.recovered.length, 0);
+  assert.equal(rec.stillPending.length, 0);
+});
+
+test("rn-3264ca14e9ed M3: resetDispatch preserves verified legacy attempt identity in dispatchHistory", async (t) => {
+  const { homeDir, scope, root } = makeSandbox(t, "vs-sched-m3-reset-history-");
+  const T1 = "2027-01-01T11:00:00.000Z";
+  const T2 = "2027-01-01T11:02:00.000Z";
+  const T3 = "2027-01-01T11:05:00.000Z";
+  const workId = "wk-m3-reset";
+  const tipSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+  mkdirSync(join(homeDir, "studio-scheduler"), { recursive: true });
+  writeFileSync(
+    join(homeDir, "studio-scheduler", "state.json"),
+    JSON.stringify({
+      version: 1,
+      events: [],
+      pending: {},
+      ops: {},
+      work: {
+        [workId]: {
+          id: workId,
+          project: PROJECT,
+          lane: PROJECT,
+          kind: "feature",
+          status: "active",
+          nextAction: "Preserve identity across reset",
+          checkpoints: [],
+          writerProvenance: [],
+          dispatch: {
+            branch: "reset-branch",
+            revision: 1,
+            targetSha: tipSha,
+            retryCap: 2,
+            stakes: "normal",
+            nextAction: "Preserve identity across reset",
+            attempts: [
+              { id: "r1", profile: "Implement", agentId: "rn-r1", outcome: "written", tip: tipSha, ts: T1 },
+              { id: "r2", profile: "Review", agentId: "rn-r2", outcome: "failed", tip: tipSha, ts: T2, review: { line: "FAIL 1/0/0" } },
+            ],
+          },
+        },
+      },
+    }),
+    "utf8",
+  );
+
+  // Run real resetDispatch: deletes work.dispatch, but MUST preserve dispatchHistory!
+  await resetDispatch(workId, "r2", {
+    homeDir,
+    rootDir: root,
+    now: () => Date.parse(T3),
+    backend: { listAgents: async () => [] },
+  });
+
+  const stateAfterReset = JSON.parse(readFileSync(join(homeDir, "studio-scheduler", "state.json"), "utf8"));
+  assert.equal(stateAfterReset.work[workId].dispatch, undefined);
+  assert.equal(stateAfterReset.work[workId].dispatchHistory.length, 1);
+  assert.equal(stateAfterReset.work[workId].dispatchHistory[0].dispatchKey, `work:${workId}:r1`);
+
+  // Legacy scheduler-spawn (missing profile/role/dispatchKey) and legacy scheduler-outcome (missing dispatchKey)
+  // still recover cleanly via verified dispatchHistory after reset!
+  await recordSpecialistSyncFailure(
+    scope,
+    {
+      op: "scheduler-spawn",
+      agentId: "rn-r1",
+      error: "legacy spawn before reset",
+      payload: { workId, stepId: "r1", agentId: "rn-r1" },
+    },
+    { homeDir, now: () => Date.parse(T1) },
+  );
+  await recordSpecialistSyncFailure(
+    scope,
+    {
+      op: "scheduler-spawn",
+      agentId: "rn-r2",
+      error: "legacy rev spawn before reset",
+      payload: { workId, stepId: "r2", agentId: "rn-r2" },
+    },
+    { homeDir, now: () => Date.parse(T2) },
+  );
+  await recordSpecialistSyncFailure(
+    scope,
+    {
+      op: "scheduler-outcome",
+      agentId: "rn-r2",
+      error: "legacy rev fail before reset",
+      payload: { workId, stepId: "r2", agentId: "rn-r2", outcome: "failed" },
+    },
+    { homeDir, now: () => Date.parse(T2) },
+  );
+
+  const rec = await reconcileSpecialistTeams(scope, { homeDir, now: () => Date.parse("2027-01-01T11:10:00.000Z") });
+  assert.equal(rec.recovered.length, 3);
+  assert.equal(rec.stillPending.length, 0);
+
+  const teams = listSpecialistTeams(scope, {}, { homeDir });
+  assert.equal(teams.length, 1);
+  assert.equal(teams[0].dispatchKey, `work:${workId}:r1`);
+  assert.equal(teams[0].members.find((m) => m.memberId === "r1")?.profile, "Implement");
+  assert.equal(teams[0].members.find((m) => m.memberId === "r2")?.status, "failed");
+  assert.equal(teams[0].members.find((m) => m.memberId === "r2")?.verdict, "FAIL 1/0/0");
+});
+
+test("rn-3264ca14e9ed M4: unsettled pending FAIL blocks premature PASS closure so FAIL remains applicable and settles before close", async (t) => {
+  const { homeDir, scope } = makeSandbox(t, "vs-sched-m4-defer-close-");
+  const T1 = "2027-01-01T12:00:00.000Z";
+  const T2 = "2027-01-01T12:02:00.000Z";
+  const T3 = "2027-01-01T12:05:00.000Z";
+  const T4 = "2027-01-01T12:08:00.000Z";
+  const workId = "wk-m4-defer-close";
+  const dispatchKey = `work:${workId}:s1`;
+
+  // Team has s1 (done) and s3 (Review 2 PASS); s2 (Review 1) has NOT spawned into team yet,
+  // while s2's FAIL outcome is already pending in recovery.
+  const opened = await dispatchSpecialistTeam(
+    scope,
+    {
+      name: `${PROJECT}/defer-close`,
+      goal: "Pending FAIL blocks premature PASS closure",
+      dispatchKey,
+      members: [
+        { memberId: "s1", role: "implement", profile: "Implement", title: "Impl 1", agentId: "rn-d1" },
+        { memberId: "s3", role: "review", profile: "Review", title: "Rev 2", agentId: "rn-d3" },
+      ],
+    },
+    { homeDir, now: () => Date.parse(T1) },
+  );
+  await recordSpecialistMemberOutcome(
+    scope,
+    opened.team.id,
+    "s1",
+    { status: "done", ts: T1 },
+    { homeDir, autoClose: false, now: () => Date.parse(T1) },
+  );
+  await recordSpecialistSyncFailure(
+    scope,
+    {
+      op: "scheduler-outcome",
+      dedupeKey: `scheduler-outcome:${dispatchKey}:s2`,
+      specialistTeamId: opened.team.id,
+      agentId: "rn-d2",
+      error: "s2 spawn not yet applied",
+      payload: {
+        workId,
+        stepId: "s2",
+        agentId: "rn-d2",
+        specialistTeamId: opened.team.id,
+        dispatchKey,
+        outcome: "failed",
+        outcomeInput: { status: "failed", verdict: "FAIL 1/0/0", summary: "Rev 1 failed", ts: T2 },
+        autoClose: false,
+        closeInput: null,
+        ts: T2,
+      },
+    },
+    { homeDir, now: () => Date.parse(T2) },
+  );
+
+  // 1. Recording later PASS with autoClose: true MUST NOT auto-close while s2 FAIL is still pending!
+  const passRec = await recordSpecialistMemberOutcome(
+    scope,
+    opened.team.id,
+    "s3",
+    { status: "done", verdict: "PASS 0/0/0", ts: T3 },
+    { homeDir, autoClose: true, now: () => Date.parse(T3) },
+  );
+  assert.equal(passRec.autoClosed, false);
+  assert.equal(passRec.team.state, "open");
+  assert.equal(passRec.team.members.find((m) => m.memberId === "s3")?.status, "done");
+
+  // 2. Explicit closeSpecialistTeam(completed) MUST refuse while s2 FAIL cannot yet settle!
+  await assert.rejects(
+    () => closeSpecialistTeam(
+      scope,
+      opened.team.id,
+      { outcome: "completed", reason: "review-passed" },
+      { homeDir, now: () => Date.parse(T3) },
+    ),
+    /earlier FAIL outcome is still pending/,
+  );
+  assert.equal(getSpecialistTeam(scope, opened.team.id, { homeDir })?.state, "open");
+
+  // Journal the deferred PASS/close outcome (as studio-scheduler does when closeSpecialistTeam fails).
+  await recordSpecialistSyncFailure(
+    scope,
+    {
+      op: "scheduler-outcome",
+      dedupeKey: `scheduler-outcome:${dispatchKey}:s3`,
+      specialistTeamId: opened.team.id,
+      agentId: "rn-d3",
+      error: "deferred until earlier FAIL settles",
+      payload: {
+        workId,
+        stepId: "s3",
+        agentId: "rn-d3",
+        specialistTeamId: opened.team.id,
+        dispatchKey,
+        outcome: "passed",
+        outcomeInput: { status: "done", verdict: "PASS 0/0/0", ts: T3 },
+        autoClose: true,
+        closeInput: { outcome: "completed", reason: "review-passed" },
+        ts: T3,
+      },
+    },
+    { homeDir, now: () => Date.parse(T3) },
+  );
+
+  // 3. Now s2's spawn arrives; reconcileSpecialistTeams applies s2 spawn -> s2 FAIL -> closes via s3 PASS!
+  await recordSpecialistSyncFailure(
+    scope,
+    {
+      op: "scheduler-spawn",
+      dedupeKey: `scheduler-spawn:${dispatchKey}:s2`,
+      specialistTeamId: opened.team.id,
+      agentId: "rn-d2",
+      error: "s2 spawn delayed",
+      payload: {
+        workId,
+        stepId: "s2",
+        agentId: "rn-d2",
+        specialistTeamId: opened.team.id,
+        dispatchKey,
+        member: { memberId: "s2", role: "review", profile: "Review", title: "Rev 1", agentId: "rn-d2" },
+        ts: T2,
+      },
+    },
+    { homeDir, now: () => Date.parse(T2) },
+  );
+
+  const rec = await reconcileSpecialistTeams(scope, { homeDir, now: () => Date.parse(T4) });
+  assert.equal(rec.stillPending.length, 0);
+  assert.equal(rec.recovered.length, 3);
+
+  const finalTeam = getSpecialistTeam(scope, opened.team.id, { homeDir });
+  assert.equal(finalTeam?.state, "closed");
+  assert.equal(finalTeam?.outcome, "completed");
+  assert.equal(finalTeam?.members.find((m) => m.memberId === "s2")?.status, "failed");
+  assert.equal(finalTeam?.members.find((m) => m.memberId === "s2")?.verdict, "FAIL 1/0/0");
+  assert.equal(finalTeam?.members.find((m) => m.memberId === "s3")?.status, "done");
 });
