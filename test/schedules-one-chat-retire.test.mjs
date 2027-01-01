@@ -1297,3 +1297,318 @@ test("explicit lane-only One Chat in Classic project vs project-wide One Chat: p
   assert.deepEqual(opts4.get("rn-art-lead:art"), { serverPing: true }, "Classic redirect restored on art after rollback");
   assert.equal(store.get(sHub.id).status, "active");
 });
+
+test("R1: Classic former-lead follows handoff-successor chain to live same-scope lead (incl. RunnerBackend), keeps One Chat suppressed", async () => {
+  const home = mkHome();
+  const teamsFile = path.join(home, "teams.json");
+  let cfg = makeTeams({ controller: "classic" });
+  fs.writeFileSync(teamsFile, JSON.stringify(cfg), "utf8");
+  const prevTeams = process.env.VIBESQUAD_TEAMS_FILE;
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  try {
+    const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+    const sentTo = [];
+    const oldFormer = {
+      id: "rn-old-former",
+      status: "closed",
+      archivedAt: Date.UTC(2026, 4, 1),
+      cwd: "/projects/app",
+      labels: {
+        team: "app",
+        lane: "art",
+        role: "former-lead",
+        "handoff-successor": "rn-live-art",
+        "vs.auto-archived": "1",
+      },
+    };
+    const liveArt = {
+      id: "rn-live-art",
+      status: "idle",
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "art", role: "lead" },
+    };
+    const chainA = {
+      id: "rn-chain-a",
+      status: "closed",
+      archivedAt: Date.UTC(2026, 4, 1),
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "ui", role: "former-lead", "handoff-successor": "rn-chain-b" },
+    };
+    const chainB = {
+      id: "rn-chain-b",
+      status: "closed",
+      archivedAt: Date.UTC(2026, 4, 2),
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "ui", role: "former-lead", "handoff-successor": "rn-chain-c" },
+    };
+    const chainC = {
+      id: "rn-chain-c",
+      status: "idle",
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "ui", role: "lead" },
+    };
+    const hubFormer = {
+      id: "rn-hub-former",
+      status: "closed",
+      archivedAt: Date.UTC(2026, 4, 1),
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "app", role: "former-lead", "handoff-successor": "rn-hub-live" },
+    };
+    const hubLive = {
+      id: "rn-hub-live",
+      status: "idle",
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "app", role: "lead" },
+    };
+    const byId = new Map([oldFormer, liveArt, chainA, chainB, chainC, hubFormer, hubLive].map((a) => [a.id, a]));
+
+    const fakeClient = {
+      async requireRunning() {},
+      async startOwned() {},
+      async request(method, reqPath, body) {
+        if (method === "GET" && (reqPath === "/agents" || reqPath.startsWith("/agents?"))) {
+          return { agents: [...byId.values()].map((a) => ({ ...a, meta: { labels: a.labels } })) };
+        }
+        if (method === "GET" && reqPath.startsWith("/agents/")) {
+          const id = decodeURIComponent(reqPath.slice("/agents/".length).split("?")[0]);
+          const a = byId.get(id);
+          return a ? { ...a, meta: { labels: a.labels } } : null;
+        }
+        if (method === "POST" && reqPath.endsWith("/input")) {
+          const id = decodeURIComponent(reqPath.slice("/agents/".length, -"/input".length));
+          const a = byId.get(id);
+          if (!a || a.status === "closed" || a.archivedAt) {
+            throw Object.assign(new Error("agent is not running"), { status: 409 });
+          }
+          sentTo.push({ id, text: body?.displayText ?? body?.text });
+          return { ok: true };
+        }
+        return {};
+      },
+    };
+
+    const backend = new RunnerBackend({ client: fakeClient });
+    const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+
+    const sArt = store.create({ prompt: "art check", cadence: every, target: { type: "agent", agentId: oldFormer.id } });
+    const sChain = store.create({ prompt: "ui chain check", cadence: every, target: { type: "agent", agentId: chainA.id } });
+    const sHub = store.create({ prompt: "hub check", cadence: every, target: { type: "agent", agentId: hubFormer.id } });
+
+    // Reproducer: tick 3x -> delivered to rn-live-art (and chainC / hubLive) every time.
+    for (let i = 0; i < 3; i += 1) {
+      clock.t += 60_000;
+      await store.tick();
+    }
+    assert.equal(sentTo.filter((x) => x.id === liveArt.id && x.text === "art check").length, 3);
+    assert.equal(sentTo.filter((x) => x.id === chainC.id && x.text === "ui chain check").length, 3);
+    assert.equal(sentTo.filter((x) => x.id === hubLive.id && x.text === "hub check").length, 3);
+    assert.equal(store.get(sArt.id).status, "active");
+    assert.equal(store.get(sArt.id).lastError, undefined);
+    const artLog = store.logs(sArt.id).at(-1);
+    assert.equal(artLog.ok, true);
+    assert.equal(artLog.agentId, liveArt.id);
+    assert.equal(artLog.redirectedFrom, oldFormer.id);
+
+    // One Chat suppresses automatic wakes (hub keeps legacy-one-chat-hub-seat) and blocks manual redirect.
+    sentTo.length = 0;
+    cfg = makeTeams({ controller: "one-chat" });
+    fs.writeFileSync(teamsFile, JSON.stringify(cfg), "utf8");
+    clock.t += 60_000;
+    await store.tick();
+    assert.deepEqual(sentTo, []);
+    assert.equal(store.logs(sArt.id).at(-1).skipped, "legacy-one-chat");
+    assert.equal(store.logs(sHub.id).at(-1).skipped, "legacy-one-chat");
+    assert.equal(store.logs(sHub.id).at(-1).reason, "legacy-one-chat-hub-seat");
+
+    const manual = await store.runOnce(sArt.id);
+    assert.match(manual.result.error, /not running/i);
+    assert.deepEqual(sentTo, []);
+    assert.equal(store.get(sArt.id).status, "active", "manual runOnce must not auto-pause");
+    assert.equal(store.get(sChain.id).status, "active");
+  } finally {
+    if (prevTeams === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
+    else process.env.VIBESQUAD_TEAMS_FILE = prevTeams;
+  }
+});
+
+test("R1+R2: rejects cross-lane, cross-team, non-lead, specialist, dead, cyclic, and over-cap successors; pauses after 3 dead-target ticks", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = {
+    teams: [
+      {
+        id: "app",
+        name: "App",
+        controller: "classic",
+        lanes: [
+          { id: "app", name: "App Hub", hub: true },
+          { id: "art", name: "Art" },
+          { id: "ui", name: "UI" },
+        ],
+      },
+      {
+        id: "other",
+        name: "Other",
+        controller: "classic",
+        lanes: [{ id: "art", name: "Art" }],
+      },
+    ],
+    folders: [],
+  };
+
+  const mkFormer = (id, succ, lane = "art") => ({
+    id,
+    status: "closed",
+    archivedAt: Date.UTC(2026, 4, 1),
+    labels: { team: "app", lane, role: "former-lead", ...(succ ? { "handoff-successor": succ } : {}), "vs.auto-archived": "1" },
+  });
+
+  const agents = new Map([
+    ["rn-live-ui", { id: "rn-live-ui", status: "idle", labels: { team: "app", lane: "ui", role: "lead" } }],
+    ["rn-live-other-team", { id: "rn-live-other-team", status: "idle", labels: { team: "other", lane: "art", role: "lead" } }],
+    ["rn-worker", { id: "rn-worker", status: "idle", labels: { team: "app", lane: "art", role: "worker" } }],
+    ["rn-buddy", { id: "rn-buddy", status: "idle", labels: { team: "app", lane: "art", role: "brainstorm" } }],
+    ["rn-spec-lead", { id: "rn-spec-lead", status: "idle", labels: { team: "app", lane: "art", role: "lead", specialistTeam: "stm_1", specialistRole: "lead" } }],
+    ["rn-dead-lead", { id: "rn-dead-lead", status: "closed", archivedAt: Date.UTC(2026, 4, 2), labels: { team: "app", lane: "art", role: "lead" } }],
+    ["rn-f-cross-lane", mkFormer("rn-f-cross-lane", "rn-live-ui")],
+    ["rn-f-cross-team", mkFormer("rn-f-cross-team", "rn-live-other-team")],
+    ["rn-f-worker", mkFormer("rn-f-worker", "rn-worker")],
+    ["rn-f-buddy", mkFormer("rn-f-buddy", "rn-buddy")],
+    ["rn-f-spec", mkFormer("rn-f-spec", "rn-spec-lead")],
+    ["rn-f-dead-succ", mkFormer("rn-f-dead-succ", "rn-dead-lead")],
+    ["rn-f-no-succ", mkFormer("rn-f-no-succ", null)],
+    ["rn-cyc-a", mkFormer("rn-cyc-a", "rn-cyc-b")],
+    ["rn-cyc-b", mkFormer("rn-cyc-b", "rn-cyc-a")],
+  ]);
+  // 9-hop chain (> MAX_SUCCESSOR_HOPS=8) ending at a live lead.
+  for (let i = 0; i < 9; i += 1) {
+    agents.set(`rn-hop-${i}`, mkFormer(`rn-hop-${i}`, i === 8 ? "rn-hop-live" : `rn-hop-${i + 1}`));
+  }
+  agents.set("rn-hop-live", { id: "rn-hop-live", status: "idle", labels: { team: "app", lane: "art", role: "lead" } });
+
+  const calls = [];
+  const backend = {
+    async fetchAgent(id) {
+      const a = agents.get(id);
+      return a ? { agent: a } : null;
+    },
+    async listAgents() {
+      return [...agents.values()];
+    },
+    async sendAgentPrompt(id, text, opts) {
+      calls.push({ id, text, opts });
+      const a = agents.get(id);
+      if (!a || a.status === "closed" || a.archivedAt) throw new Error("agent is not running");
+      return { ok: true };
+    },
+  };
+
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+  const ids = [
+    "rn-f-cross-lane",
+    "rn-f-cross-team",
+    "rn-f-worker",
+    "rn-f-buddy",
+    "rn-f-spec",
+    "rn-f-dead-succ",
+    "rn-f-no-succ",
+    "rn-cyc-a",
+    "rn-hop-0",
+  ];
+  const schedules = ids.map((agentId) => store.create({ prompt: `p ${agentId}`, cadence: every, target: { type: "agent", agentId } }));
+
+  // First 2 ticks fail but remain active.
+  clock.t += 60_000;
+  await store.tick();
+  clock.t += 60_000;
+  await store.tick();
+  for (const s of schedules) {
+    assert.equal(store.get(s.id).status, "active", `${s.target.agentId} should still be active after 2 failures`);
+    assert.equal(store.get(s.id).consecutiveDeadTargetFailures, 2);
+  }
+
+  // 3rd tick pauses all invalid targets with pausedReason and exactly one pause log entry.
+  clock.t += 60_000;
+  await store.tick();
+  for (const s of schedules) {
+    const cur = store.get(s.id);
+    assert.equal(cur.status, "paused", `${s.target.agentId} should pause after 3 dead-target failures`);
+    assert.equal(cur.nextRunAt, null);
+    assert.match(String(cur.pausedReason), /3 consecutive dead-target failures/i);
+    const pauseLogs = store.logs(s.id).filter((l) => l.paused === true);
+    assert.equal(pauseLogs.length, 1);
+    assert.equal(pauseLogs[0].reason, "dead-target");
+    assert.equal(pauseLogs[0].consecutiveFailures, 3);
+  }
+  assert.equal(
+    calls.filter((c) => ["rn-live-ui", "rn-live-other-team", "rn-worker", "rn-buddy", "rn-spec-lead", "rn-hop-live"].includes(c.id)).length,
+    0,
+    "invalid successors must never receive a delivery",
+  );
+
+  // 4th tick does not call backend for paused schedules.
+  const callCount = calls.length;
+  clock.t += 60_000;
+  assert.deepEqual(await store.tick(), []);
+  assert.equal(calls.length, callCount);
+
+  // Resume clears pausedReason and consecutive failure counter.
+  const resumed = store.resume(schedules[0].id);
+  assert.equal(resumed.status, "active");
+  assert.equal(resumed.pausedReason, undefined);
+  assert.equal(resumed.consecutiveDeadTargetFailures, undefined);
+});
+
+test("R2: success resets dead-target failure counter and manual runOnce does not auto-pause", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  let failMode = true;
+  const backend = {
+    async fetchAgent(id) {
+      return { agent: { id, status: failMode ? "closed" : "idle", labels: { team: "app", lane: "art", role: "worker" } } };
+    },
+    async listAgents() { return []; },
+    async sendAgentPrompt() {
+      if (failMode) throw new Error("agent is not running");
+      return { ok: true };
+    },
+  };
+  const cfg = makeTeams({ controller: "classic" });
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+  const s = store.create({ prompt: "ping", cadence: every, target: { type: "agent", agentId: "rn-flaky" } });
+
+  // Manual runOnce 4x reports error without auto-pausing.
+  for (let i = 0; i < 4; i += 1) {
+    const r = await store.runOnce(s.id);
+    assert.match(r.result.error, /not running/i);
+    assert.equal(store.get(s.id).status, "active");
+  }
+
+  // 2 scheduled failures, then 1 success resets counter.
+  clock.t += 60_000;
+  await store.tick();
+  clock.t += 60_000;
+  await store.tick();
+  assert.equal(store.get(s.id).consecutiveDeadTargetFailures, 2);
+
+  failMode = false;
+  clock.t += 60_000;
+  await store.tick();
+  assert.equal(store.get(s.id).status, "active");
+  assert.equal(store.get(s.id).consecutiveDeadTargetFailures, undefined);
+  assert.equal(store.get(s.id).lastError, undefined);
+
+  // 2 more failures stay active; 3rd consecutive failure pauses.
+  failMode = true;
+  clock.t += 60_000;
+  await store.tick();
+  clock.t += 60_000;
+  await store.tick();
+  assert.equal(store.get(s.id).status, "active");
+  assert.equal(store.get(s.id).consecutiveDeadTargetFailures, 2);
+
+  clock.t += 60_000;
+  await store.tick();
+  assert.equal(store.get(s.id).status, "paused");
+  assert.match(String(store.get(s.id).pausedReason), /3 consecutive dead-target failures/i);
+});
