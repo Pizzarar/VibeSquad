@@ -336,8 +336,12 @@ test("One Chat W2-6: an unusable revision refreshes first and never sends an ung
 
 test("One Chat W2-6: the shell wires a confirmed, focus-safe revert for the owner with a selected project only", () => {
   const src = readFileSync(new URL("../src/BoringShellV2.tsx", import.meta.url), "utf8");
-  assert.match(src, /const revert = owner && project && <RevertToClassic key=\{`revert-to-classic:\$\{project\.id\}`\} project=\{project\} \/>/);
-  assert.match(src, /data-testid="shell-v2-revert-classic"[^>]*\n?[^>]*disabled=\{busy \|\| !enabled\}/);
+  const flipSrc = readFileSync(new URL("../src/DeskControllerFlip.tsx", import.meta.url), "utf8");
+  assert.match(src, /const revert = owner && project && !\(projectOneChat && controllerFlip\) && <RevertToClassic key=\{`revert-to-classic:\$\{project\.id\}`\} project=\{project\} \/>/);
+  // One Chat projects already render RevertToClassic inside DeskControllerFlip, so suppressing `revert` prevents a duplicate control.
+  assert.match(flipSrc, /if \(oneChat\) \{\s*return \(\s*<RevertToClassic\b[\s\S]*?testId="project-controller-flip-btn"/);
+  assert.match(src, /testId = "shell-v2-revert-classic"/);
+  assert.match(src, /data-testid=\{testId\}[^>]*\n?[^>]*disabled=\{busy \|\| !enabled\}/);
   // The trigger only opens the confirm; only the confirm's yes button writes.
   assert.match(src, /role="alertdialog"[^>]*data-testid="shell-v2-revert-confirm"/);
   assert.match(src, /data-testid="shell-v2-revert-yes" onClick=\{\(\) => void run\(\)\}/);

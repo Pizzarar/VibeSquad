@@ -29,6 +29,7 @@ async function desk(t, run) {
       laneOverrides = {},
       clearDirection = true,
       skin = "off",
+      colorScheme,
       urlExtra = "",
     }) => {
       const registry = structuredClone(TEAMS_REGISTRY);
@@ -62,8 +63,13 @@ async function desk(t, run) {
           viewport: { width, height: height ?? (width === 1920 ? 1080 : width === 1440 ? 900 : 800) },
           isMobile: width === 320 || width === 390,
           hasTouch: width === 320 || width === 390,
+          ...(colorScheme ? { colorScheme } : {}),
         },
-        initScript: `localStorage.setItem("vs.skin", ${JSON.stringify(skin)}); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)})`,
+        initScript: [
+          skin !== null ? `localStorage.setItem("vs.skin", ${JSON.stringify(skin)});` : "",
+          `localStorage.setItem("vs.vibePicked", "1");`,
+          shell !== null ? `localStorage.setItem("vs.shell", ${JSON.stringify(shell)});` : "",
+        ].filter(Boolean).join(" "),
         routeHandlers: [
           ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: readOnly ? "read-only" : "owner" } })],
           ["**/api/teams", async route => {
@@ -90,7 +96,7 @@ async function desk(t, run) {
           }],
         ],
       });
-      if (width > 390 && !lane && !oneChatTeams.includes("vibesquad")) {
+      if (skin === "off" && width > 390 && !lane && !oneChatTeams.includes("vibesquad")) {
         await page.getByTestId("boring-station-bar").getByRole("button", { name: "Projects", exact: true }).click();
         await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
       }
@@ -556,6 +562,164 @@ test("phone Hub1924 regression at 320px and 390x844: exactly one current project
 
       assert.deepEqual(patches.map(p => p.op), ["setProjectController", "revertAllControllers", "setProjectController", "revertAllControllers"]);
       assert.equal(registry.teams[0].controller, "classic");
+    }
+  });
+});
+
+test("default final-mock desktop Floor exposes One Chat flip at top of More menu with unclipped confirm, Overlord reload persistence, Earlier work/Inbox, and full rollback", { skip }, async t => {
+  await desk(t, async open => {
+    const { page, patches, registry } = await open({
+      width: 1440,
+      height: 900,
+      skin: null,
+      shell: null,
+      colorScheme: "dark",
+      clearDirection: true,
+      laneOverrides: { "vibesquad/old-work": "classic" },
+    });
+    // Actual defaults: no vs.skin/vs.shell saved; desktop resolves to final-mock Shell v2.
+    await page.locator(".shell-v2-mock-topbar").waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.skin), "final-mock");
+    assert.deepEqual(await page.evaluate(() => [localStorage.getItem("vs.skin"), localStorage.getItem("vs.shell")]), [null, null]);
+
+    // Default project Floor (?team=vibesquad) renders More menu with Try One Chat as the first action.
+    await page.getByTestId("shell-v2-cockpit-grid").waitFor();
+    await page.getByTestId("shell-v2-mock-more-trigger").click();
+    const moreMenu = page.getByTestId("shell-v2-mock-more-menu");
+    await moreMenu.waitFor();
+    const firstActionHasFlip = await moreMenu.evaluate(menu => {
+      const first = menu.querySelector(".shell-v2-mock-more-actions")?.firstElementChild;
+      return !!first?.classList.contains("shell-v2-mock-more-flip");
+    });
+    assert.equal(firstActionHasFlip, true, "project controller flip should be the first action in More menu");
+    await assertOneProjectFlipControl(page, moreMenu, "Try One Chat", "final-mock 1440x900 initial");
+    await moreMenu.getByTestId("controller-overrides-note").filter({ hasText: "1 lane override pinned Classic" }).waitFor();
+    await snap(page, "default-mock-desktop-1440-more-before.png");
+
+    // Flip to One Chat without switching skin; verify Overlord target and single conversation controls.
+    await moreMenu.getByTestId("project-controller-flip-btn").click();
+    await moreMenu.getByTestId("project-controller-flip-btn").filter({ hasText: "Leave One Chat (back to lanes)" }).waitFor();
+    assert.deepEqual(patches[0], { op: "setProjectController", teamId: "vibesquad", controller: "one-chat", revision: startingRevision });
+    const to = page.getByTestId("shell-v2-right-chat-to");
+    await to.waitFor({ state: "attached" });
+    assert.equal(await to.getAttribute("data-target-id"), "demo-hub-overlord");
+    assert.match((await to.textContent()) ?? "", /Overlord/i);
+    await moreMenu.getByTestId("controller-overrides-note").filter({ hasText: "1 lane override kept Classic" }).waitFor();
+    await moreMenu.getByTestId("shell-v2-mock-overview").filter({ hasText: "Earlier work" }).waitFor();
+    await moreMenu.getByTestId("shell-v2-mock-inbox").waitFor();
+    await snap(page, "default-mock-desktop-1440-more-after.png");
+
+    // Earlier work and Inbox are reachable with no lane strip or new-lane control.
+    await moreMenu.getByTestId("shell-v2-mock-overview").click();
+    await page.getByTestId("boring-earlier-work").waitFor();
+    await page.getByTestId("boring-earlier-override-old-work").filter({ hasText: "Classic override" }).waitFor();
+    assert.equal(await page.getByTestId("boring-lane-strip").count(), 0);
+    assert.equal(await page.getByTestId("boring-overview-new-lane-btn").count(), 0);
+    await page.getByTestId("boring-tab-inbox").click();
+    await page.getByTestId("boring-tab-inbox").filter({ hasText: "Idea Inbox" }).waitFor();
+    await page.getByTestId("boring-back-to-chat-btn").click();
+    await page.getByTestId("boring-project-view").waitFor({ state: "detached" });
+
+    // Reload keeps default final-mock skin, One Chat mode, and Overlord recipient.
+    await page.reload();
+    await page.getByTestId("shell-v2-cockpit-grid").waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.skin), "final-mock");
+    assert.deepEqual(await page.evaluate(() => [localStorage.getItem("vs.skin"), localStorage.getItem("vs.shell")]), [null, null]);
+    assert.equal(await page.getByTestId("shell-v2-right-chat-to").getAttribute("data-target-id"), "demo-hub-overlord");
+
+    // Revert confirm fits unclipped inside More menu at both 1440x900 and 1280x720.
+    for (const [vw, vh] of [[1440, 900], [1280, 720]]) {
+      await page.setViewportSize({ width: vw, height: vh });
+      if (!(await page.locator(".shell-v2-mock-more").evaluate(el => el.open))) {
+        await page.getByTestId("shell-v2-mock-more-trigger").click();
+      }
+      await moreMenu.getByTestId("project-controller-flip-btn").click();
+      const confirm = moreMenu.getByTestId("shell-v2-revert-confirm");
+      await confirm.waitFor();
+      assert.match(await confirm.innerText(), /1 Classic lane override will also be cleared/);
+      const fit = await page.evaluate(() => {
+        const menu = document.querySelector('[data-testid="shell-v2-mock-more-menu"]');
+        const box = document.querySelector('[data-testid="shell-v2-revert-confirm"]');
+        const mr = menu?.getBoundingClientRect();
+        const br = box?.getBoundingClientRect();
+        return {
+          menuBottom: mr?.bottom ?? 0,
+          confirmBottom: br?.bottom ?? 0,
+          viewportH: window.innerHeight,
+        };
+      });
+      assert.ok(fit.confirmBottom <= fit.menuBottom + 1, `${vw}x${vh}: confirm clipped inside menu (${fit.confirmBottom} > ${fit.menuBottom})`);
+      assert.ok(fit.confirmBottom <= fit.viewportH, `${vw}x${vh}: confirm clipped by viewport (${fit.confirmBottom} > ${fit.viewportH})`);
+      if (vw === 1440) await snap(page, "default-mock-desktop-1440-revert-confirm.png");
+      if (vw === 1280) await snap(page, "default-mock-desktop-1280-revert-confirm.png");
+      await confirm.getByTestId("shell-v2-revert-no").click();
+      await confirm.waitFor({ state: "detached" });
+    }
+
+    // Confirm rollback restores Classic and clears the lane override.
+    const revision = registry.revision;
+    await moreMenu.getByTestId("project-controller-flip-btn").click();
+    await moreMenu.getByTestId("shell-v2-revert-yes").click();
+    await moreMenu.getByTestId("project-controller-flip-btn").filter({ hasText: "Try One Chat" }).waitFor();
+    assert.deepEqual(patches[1], { op: "revertAllControllers", teamId: "vibesquad", revision });
+    assert.equal(registry.teams[0].controller, "classic");
+    assert.equal(registry.teams[0].lanes.every(l => l.controller === undefined), true);
+  });
+});
+
+test("default final-mock phone at 390x844 and 320x800 keeps One Chat entry, Overlord reload persistence, history, and rollback without switching skin", { skip }, async t => {
+  await desk(t, async open => {
+    for (const [width, height] of [[390, 844], [320, 800]]) {
+      const { page, patches, registry } = await open({
+        width,
+        height,
+        skin: null,
+        shell: null,
+        colorScheme: "dark",
+        clearDirection: true,
+        laneOverrides: { "vibesquad/old-work": "classic" },
+      });
+      await page.getByTestId("phone-cockpit").waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.dataset.skin), "final-mock");
+      assert.deepEqual(await page.evaluate(() => [localStorage.getItem("vs.skin"), localStorage.getItem("vs.shell")]), [null, null]);
+
+      await page.getByTestId("phone-more").click();
+      const drawer = page.getByTestId("phone-drawer");
+      await drawer.waitFor();
+      await assertOneProjectFlipControl(page, drawer, "Try One Chat", `default-mock phone ${width}x${height} initial`);
+      const flipBox = await drawer.getByTestId("project-controller-flip-btn").boundingBox();
+      assert.ok(flipBox && flipBox.x >= 0 && flipBox.x + flipBox.width <= width, `phone ${width}x${height}: flip fits horizontally`);
+      if (width === 390) await snap(page, "default-mock-phone-390-drawer-before.png");
+
+      await drawer.getByTestId("project-controller-flip-btn").click();
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"][data-agent-id="demo-hub-overlord"]').waitFor();
+      assert.deepEqual(patches[0], { op: "setProjectController", teamId: "vibesquad", controller: "one-chat", revision: startingRevision });
+
+      // Reload persists default skin and Overlord recipient.
+      await page.reload();
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"][data-agent-id="demo-hub-overlord"]').waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.dataset.skin), "final-mock");
+
+      await page.getByTestId("phone-more").click();
+      await assertOneProjectFlipControl(page, drawer, "Leave One Chat (back to lanes)", `default-mock phone ${width}x${height} after reload`);
+      await drawer.getByTestId("controller-overrides-note").filter({ hasText: "1 lane override kept Classic" }).waitFor();
+      assert.equal(await drawer.getByTestId("phone-lanes").count(), 0);
+      if (width === 390) await snap(page, "default-mock-phone-390-drawer-after-reload.png");
+      await drawer.getByTestId("phone-earlier-work-btn").click();
+      await page.getByTestId("phone-earlier-work-sheet").waitFor();
+      assert.match(await page.getByTestId("phone-earlier-lane-old-work").innerText(), /Classic override/);
+      await page.getByRole("button", { name: "✕", exact: true }).click();
+
+      await page.getByTestId("phone-more").click();
+      const revision = registry.revision;
+      await drawer.getByTestId("project-controller-flip-btn").click();
+      await page.getByTestId("shell-v2-revert-confirm").waitFor();
+      await page.getByTestId("shell-v2-revert-yes").click();
+      await drawer.getByTestId("phone-lanes").waitFor();
+      await assertOneProjectFlipControl(page, drawer, "Try One Chat", `default-mock phone ${width}x${height} after rollback`);
+      assert.deepEqual(patches[1], { op: "revertAllControllers", teamId: "vibesquad", revision });
+      assert.equal(registry.teams[0].controller, "classic");
+      assert.equal(registry.teams[0].lanes.every(l => l.controller === undefined), true);
     }
   });
 });

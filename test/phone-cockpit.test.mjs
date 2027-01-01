@@ -272,7 +272,16 @@ test("idea-463 PhoneCockpit: Bugs tab after RiffBot, openBuddy(bugsLane) routes 
   const iBugs = nav.indexOf('tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)');
   const iBuddy = nav.indexOf('tab("buddy"');
   assert.ok(iRiff > 0 && iBugs > iRiff && iBuddy > iBugs, "Overlord | RiffBot | Bugs | @lane order");
-  assert.match(c, /if \(isBugsLane\(bugs, req\.laneId\)\) \{\s*setSurface\("bugs"\);/);
+  const reqStart = c.indexOf("const req = useSyncExternalStore(subscribeBuddyRequest, getBuddyRequest);");
+  assert.ok(reqStart >= 0, "openBuddy request subscription present");
+  const reqEnd = c.indexOf("setMenu(false);", reqStart);
+  assert.ok(reqEnd > reqStart, "openBuddy routing effect closes menu");
+  const routeCode = c.slice(reqStart, reqEnd).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
+  assert.match(
+    routeCode,
+    /if\s*\(\s*projectOneChat\s*\)\s*\{\s*setBuddyLane\(\s*null\s*\);\s*setSurface\(\s*"overlord"\s*\);\s*\}\s*else\s+if\s*\(\s*isBugsLane\(\s*bugs,\s*req\.laneId\s*\)\s*\)\s*\{\s*setSurface\(\s*"bugs"\s*\);\s*\}\s*else\s*\{\s*setBuddyLane\(\s*req\.laneId\s*\);\s*setSurface\(\s*"buddy"\s*\);\s*\}/,
+    "One Chat routes to Overlord; otherwise Bugs routes to bugs (never a duplicate @lane Buddy tab)",
+  );
   assert.match(c, /shown === "bugs" \? bugs\.member/);
   assert.match(c, /Start Bugs/);
   assert.match(c, /\{bugSlot\}/);
