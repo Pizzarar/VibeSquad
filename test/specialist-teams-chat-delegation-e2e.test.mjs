@@ -22,10 +22,14 @@ import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { heldFromLogText, laneHasOpenNeedsYou, unitsHeldByQuestion } from "../server/idle-lane-kick.mjs";
 import { VS_TOOLS } from "../server/mcp/tools.mjs";
 import {
+  addSpecialistMember,
+  dispatchSpecialistTeam,
   isOneChatSpecialistScope,
   listSpecialistSyncFailures,
   listSpecialistTeams,
+  reconcileSpecialistTeams,
   recordChatDelegationSpawn,
+  recordSpecialistMemberOutcome,
   specialistTeamsRecoveryPath,
   specialistTeamsStorePath,
   summarizeSpecialistTeams,
@@ -1432,4 +1436,344 @@ test("H1/M1/L1-L4 regression (rn-e98536b59e4c): resumable turns preserve later d
   );
   assert.equal(respawnL3.team?.supersedesTeamId, "stm_l3_newer", "L3: respawn picks latest team by createdAt, not array position");
   assert.deepEqual(respawnL3.team?.commitmentIds, ["cmt_newer"]);
+});
+
+test("M3 regression (idea-4712/4731): boot reconcile skips scheduler-owned, mixed-ownership, and unknown-ownership teams ahead of scheduler without early archive, while preserving live chat recovery", async (t) => {
+  const env = setupOneChatSandbox(t);
+  const { homeDir, wtA, wtB, agents, logFile } = env;
+  const scope = { teamId: PROJECT };
+
+  const hooks1 = env.makeHooksHarness({ reconcileSpecialistsOnStart: false });
+  const leadCtx = env.makeLeadCtx(() => hooks1);
+
+  // 1. Live chat-owned team that finishes while server is down -> MUST still reconcile, close, and archive at boot.
+  const sChatLive = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Chat worker live recovery",
+    profile: "Implement",
+    prompt: "Chat task",
+    cwd: wtA,
+    labels: { job: "m3-chat-live", feature: "M3", doing: "Chat recovery" },
+  });
+
+  // 2. Mixed-ownership team: opened as chat (`dispatchKey: chat:...`) but also contains a scheduler-labeled worker.
+  const sMixedChat = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Mixed chat member",
+    profile: "Implement",
+    prompt: "Chat part of mixed team",
+    cwd: wtA,
+    labels: { job: "m3-mixed-chat", feature: "M3", doing: "Mixed chat" },
+  });
+  hooks1.stop();
+
+  const schedMixedId = "rn-schedmix001";
+  agents.set(schedMixedId, {
+    id: schedMixedId,
+    title: "Mixed scheduler member",
+    status: "idle",
+    cwd: wtB,
+    turns: 1,
+    lastSeq: 1,
+    archivedAt: null,
+    labels: {
+      role: "worker",
+      team: PROJECT,
+      lane: PROJECT,
+      profile: "Implement",
+      "vs.work-id": "w-mixed",
+      "vs.scheduler-attempt": "att-mixed-1",
+    },
+  });
+  await addSpecialistMember(
+    scope,
+    sMixedChat.specialistTeamId,
+    { memberId: "att-mixed-1", role: "implementer", profile: "Implement", title: "Mixed scheduler member", agentId: schedMixedId },
+    { homeDir },
+  );
+
+  // 3. Scheduler-owned team A (`dispatchKey: work:...`): Implement already recorded done (`autoClose: false`),
+  //    awaiting scheduler to spawn Review after restart.
+  const schedDoneImpId = "rn-schedimp001";
+  agents.set(schedDoneImpId, {
+    id: schedDoneImpId,
+    title: "Scheduler done Implement",
+    status: "idle",
+    cwd: wtA,
+    turns: 1,
+    lastSeq: 1,
+    archivedAt: null,
+    labels: {
+      role: "worker",
+      team: PROJECT,
+      lane: PROJECT,
+      profile: "Implement",
+      "vs.work-id": "w-sched-done",
+      "vs.scheduler-attempt": "att-sched-done-1",
+    },
+  });
+  const schedDoneTeam = (await dispatchSpecialistTeam(
+    scope,
+    {
+      name: `${PROJECT}/unit-sched-done`,
+      goal: "Await scheduler review spawn",
+      dispatchKey: "work:w-sched-done:att-sched-done-1",
+      members: [{ memberId: "att-sched-done-1", role: "implement", profile: "Implement", title: "Scheduler done Implement", agentId: schedDoneImpId }],
+    },
+    { homeDir },
+  )).team;
+  await recordSpecialistMemberOutcome(
+    scope,
+    schedDoneTeam.id,
+    "att-sched-done-1",
+    { status: "done", sha: "aaaa111", summary: "Implement written; awaiting Review" },
+    { homeDir, autoClose: false },
+  );
+
+  // 4. Scheduler-owned team B (`dispatchKey: work:...`): worker is still `running` in team store, idle in runner,
+  //    and has an authoritative `[done]` line in log.jsonl before scheduler resumes.
+  const schedRunId = "rn-schedrun001";
+  agents.set(schedRunId, {
+    id: schedRunId,
+    title: "Scheduler running Implement",
+    status: "idle",
+    cwd: wtB,
+    turns: 1,
+    lastSeq: 1,
+    archivedAt: null,
+    labels: {
+      role: "worker",
+      team: PROJECT,
+      lane: PROJECT,
+      profile: "Implement",
+      "vs.work-id": "w-sched-run",
+      "vs.scheduler-attempt": "att-sched-run-1",
+    },
+  });
+  const schedRunTeam = (await dispatchSpecialistTeam(
+    scope,
+    {
+      name: `${PROJECT}/unit-sched-run`,
+      goal: "Scheduler waitForFinish pending",
+      dispatchKey: "work:w-sched-run:att-sched-run-1",
+      members: [{ memberId: "att-sched-run-1", role: "implement", profile: "Implement", title: "Scheduler running Implement", agentId: schedRunId }],
+    },
+    { homeDir },
+  )).team;
+
+  // 4b. Scheduler-owned team C (`dispatchKey: work:...`): worker archived without done report -> boot reconcile
+  //     MUST NOT settle it as cancelled ahead of the scheduler.
+  const schedArchId = "rn-schedarch01";
+  agents.set(schedArchId, {
+    id: schedArchId,
+    title: "Scheduler archived worker",
+    status: "closed",
+    cwd: wtB,
+    turns: 1,
+    lastSeq: 1,
+    archivedAt: new Date().toISOString(),
+    labels: {
+      role: "worker",
+      team: PROJECT,
+      lane: PROJECT,
+      profile: "Implement",
+      "vs.work-id": "w-sched-arch",
+      "vs.scheduler-attempt": "att-sched-arch-1",
+    },
+  });
+  const schedArchTeam = (await dispatchSpecialistTeam(
+    scope,
+    {
+      name: `${PROJECT}/unit-sched-arch`,
+      goal: "Scheduler owns archived attempt settlement",
+      dispatchKey: "work:w-sched-arch:att-sched-arch-1",
+      members: [{ memberId: "att-sched-arch-1", role: "implement", profile: "Implement", title: "Scheduler archived worker", agentId: schedArchId }],
+    },
+    { homeDir },
+  )).team;
+
+  // 4c. Mixed-ownership team where BOTH members are already `status: "done"` before restart ->
+  //     boot reconcile MUST inspect done members too and skip settling/archiving.
+  const mixedDoneChatId = "rn-mixdonec001";
+  const mixedDoneSchedId = "rn-mixdones001";
+  agents.set(mixedDoneChatId, {
+    id: mixedDoneChatId,
+    title: "Mixed done chat",
+    status: "idle",
+    cwd: wtA,
+    turns: 1,
+    lastSeq: 1,
+    archivedAt: null,
+    labels: { role: "worker", team: PROJECT, lane: PROJECT, profile: "Implement" },
+  });
+  agents.set(mixedDoneSchedId, {
+    id: mixedDoneSchedId,
+    title: "Mixed done scheduler",
+    status: "idle",
+    cwd: wtB,
+    turns: 1,
+    lastSeq: 1,
+    archivedAt: null,
+    labels: {
+      role: "worker",
+      team: PROJECT,
+      lane: PROJECT,
+      profile: "Implement",
+      "vs.work-id": "w-mixed-done",
+      "vs.scheduler-attempt": "att-mixed-done-1",
+    },
+  });
+  const mixedDoneTeam = (await dispatchSpecialistTeam(
+    scope,
+    {
+      name: "Mixed already-done team",
+      goal: "Contains done scheduler member",
+      dispatchKey: `chat:${mixedDoneChatId}`,
+      members: [
+        { memberId: mixedDoneChatId, role: "implementer", profile: "Implement", title: "Mixed done chat", agentId: mixedDoneChatId },
+        { memberId: "att-mixed-done-1", role: "implement", profile: "Implement", title: "Mixed done scheduler", agentId: mixedDoneSchedId },
+      ],
+    },
+    { homeDir },
+  )).team;
+  await recordSpecialistMemberOutcome(scope, mixedDoneTeam.id, mixedDoneChatId, { status: "done" }, { homeDir, autoClose: false });
+  await recordSpecialistMemberOutcome(scope, mixedDoneTeam.id, "att-mixed-done-1", { status: "done" }, { homeDir, autoClose: false });
+
+  // 5. Unknown-ownership team (`dispatchKey: null` and non-`chat:` custom key): worker has authoritative `[done]` line.
+  const unknownNullId = "rn-unknown0001";
+  const unknownCustomId = "rn-unknown0002";
+  for (const id of [unknownNullId, unknownCustomId]) {
+    agents.set(id, {
+      id,
+      title: `Unknown owner ${id}`,
+      status: "idle",
+      cwd: wtA,
+      turns: 1,
+      lastSeq: 1,
+      archivedAt: null,
+      labels: { role: "worker", team: PROJECT, lane: PROJECT, profile: "Implement" },
+    });
+  }
+  const unknownNullTeam = (await dispatchSpecialistTeam(
+    scope,
+    {
+      name: "Unknown null dispatchKey",
+      goal: "Ownership unknown",
+      members: [{ memberId: unknownNullId, role: "implementer", profile: "Implement", title: "Unknown 1", agentId: unknownNullId }],
+    },
+    { homeDir },
+  )).team;
+  const unknownCustomTeam = (await dispatchSpecialistTeam(
+    scope,
+    {
+      name: "Unknown custom dispatchKey",
+      goal: "Ownership unknown",
+      dispatchKey: "custom:ownerless-1",
+      members: [{ memberId: unknownCustomId, role: "implementer", profile: "Implement", title: "Unknown 2", agentId: unknownCustomId }],
+    },
+    { homeDir },
+  )).team;
+
+  // Mark chat live worker idle and append authoritative `[done]` lines for ALL workers so that any team
+  // wrongly eligible for boot reconcile would close and archive its workers.
+  agents.get(sChatLive.id).status = "idle";
+  agents.get(sMixedChat.id).status = "idle";
+  const ts = new Date().toISOString();
+  appendFileSync(
+    logFile,
+    [sChatLive.id, sMixedChat.id, schedMixedId, schedDoneImpId, schedRunId, unknownNullId, unknownCustomId]
+      .map((id) => JSON.stringify({ ts, agent: id, lane: PROJECT, type: "done", text: `PASS: finished ${id}`, refs: [id] }))
+      .join("\n") + "\n",
+    "utf8",
+  );
+
+  // Boot fresh plugin #2 -> triggers real agent-duties boot reconciliation via setPaseo.
+  const hooks2 = env.makeHooksHarness();
+  t.after(() => hooks2.stop());
+  await hooks2.flushSpecialists();
+
+  const byId = new Map(listSpecialistTeams(scope, {}, { homeDir }).map((team) => [team.id, team]));
+
+  // Live chat recovery MUST still succeed: closed completed + worker archived via guarded CAS.
+  assert.equal(byId.get(sChatLive.specialistTeamId)?.state, "closed", "chat-owned team reconciles and closes at boot");
+  assert.equal(byId.get(sChatLive.specialistTeamId)?.outcome, "completed");
+  assert.ok(agents.get(sChatLive.id)?.archivedAt, "chat-owned completed worker archived via guarded CAS");
+
+  // Scheduler-owned team A (done Implement awaiting Review) MUST stay open and unarchived.
+  assert.equal(byId.get(schedDoneTeam.id)?.state, "open", "scheduler team with done Implement stays open ahead of scheduler");
+  assert.equal(byId.get(schedDoneTeam.id)?.members[0]?.status, "done");
+  assert.equal(agents.get(schedDoneImpId)?.archivedAt, null, "scheduler done Implement worker must not be archived early");
+
+  // Scheduler-owned team B (running Implement with done log) MUST stay open, untouched, and unarchived.
+  assert.equal(byId.get(schedRunTeam.id)?.state, "open", "scheduler team with running worker stays open ahead of scheduler");
+  assert.equal(byId.get(schedRunTeam.id)?.members[0]?.status, "running", "boot reconcile must not mutate scheduler member status");
+  assert.equal(agents.get(schedRunId)?.archivedAt, null, "scheduler running worker must not be archived early");
+
+  // Mixed-ownership team MUST stay open, untouched, and neither worker archived.
+  assert.equal(byId.get(sMixedChat.specialistTeamId)?.state, "open", "mixed-ownership team stays open at boot");
+  assert.equal(byId.get(sMixedChat.specialistTeamId)?.members[0]?.status, "running", "mixed-ownership chat member not mutated");
+  assert.equal(byId.get(sMixedChat.specialistTeamId)?.members[1]?.status, "running", "mixed-ownership scheduler member not mutated");
+  assert.equal(agents.get(sMixedChat.id)?.archivedAt, null, "mixed-ownership chat worker not archived early");
+  assert.equal(agents.get(schedMixedId)?.archivedAt, null, "mixed-ownership scheduler worker not archived early");
+
+  // Scheduler-owned team C (archived worker) MUST stay open ahead of scheduler.
+  assert.equal(byId.get(schedArchTeam.id)?.state, "open", "scheduler team with archived worker stays open ahead of scheduler");
+  assert.equal(byId.get(schedArchTeam.id)?.members[0]?.status, "running");
+
+  // Mixed-ownership already-done team MUST stay open and neither worker archived.
+  assert.equal(byId.get(mixedDoneTeam.id)?.state, "open", "mixed-ownership already-done team is not settled at boot");
+  assert.equal(agents.get(mixedDoneChatId)?.archivedAt, null, "mixed-ownership already-done chat worker not archived early");
+  assert.equal(agents.get(mixedDoneSchedId)?.archivedAt, null, "mixed-ownership already-done scheduler worker not archived early");
+
+  // Unknown-ownership teams (null and custom dispatchKey) MUST stay open, untouched, and unarchived.
+  assert.equal(byId.get(unknownNullTeam.id)?.state, "open", "unknown null-dispatchKey team stays open at boot");
+  assert.equal(byId.get(unknownNullTeam.id)?.members[0]?.status, "running");
+  assert.equal(agents.get(unknownNullId)?.archivedAt, null, "unknown null-dispatchKey worker not archived early");
+
+  assert.equal(byId.get(unknownCustomTeam.id)?.state, "open", "unknown custom-dispatchKey team stays open at boot");
+  assert.equal(byId.get(unknownCustomTeam.id)?.members[0]?.status, "running");
+  assert.equal(agents.get(unknownCustomId)?.archivedAt, null, "unknown custom-dispatchKey worker not archived early");
+
+  // Direct reconcileSpecialistTeams check: transient getAgent failure on a chat team fails closed (unknown member ownership).
+  const transientTeam = (await recordChatDelegationSpawn(
+    scope,
+    { agentId: "rn-transient01", profile: "Implement", title: "Transient lookup worker" },
+    { homeDir },
+  )).team;
+  const archiveCalls = [];
+  await reconcileSpecialistTeams(scope, {
+    homeDir,
+    getAgent: async (id) => {
+      if (id === "rn-transient01") throw new Error("runner temporarily unavailable");
+      return agents.get(id) ?? null;
+    },
+    getDoneReport: async (id) => (id === "rn-transient01" ? { status: "done", summary: "PASS: done" } : null),
+    archiveAgent: async (id) => {
+      archiveCalls.push(id);
+      return { archived: true };
+    },
+  });
+  const transientAfter = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === transientTeam.id);
+  assert.equal(transientAfter?.state, "open", "chat team with failing getAgent fails closed instead of assuming ownership");
+  assert.equal(transientAfter?.members[0]?.status, "running");
+  assert.deepEqual(archiveCalls, [], "no early archive when member ownership lookup fails");
+
+  // Once getAgent recovers and confirms non-scheduler chat ownership, boot reconcile closes & archives it cleanly.
+  agents.set("rn-transient01", {
+    id: "rn-transient01",
+    status: "idle",
+    archivedAt: null,
+    labels: { role: "worker", team: PROJECT, lane: PROJECT, profile: "Implement" },
+  });
+  await reconcileSpecialistTeams(scope, {
+    homeDir,
+    getAgent: async (id) => agents.get(id) ?? null,
+    getDoneReport: async (id) => (id === "rn-transient01" ? { status: "done", summary: "PASS: done" } : null),
+    archiveAgent: async (id) => {
+      archiveCalls.push(id);
+      return { archived: true };
+    },
+  });
+  const transientRecovered = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === transientTeam.id);
+  assert.equal(transientRecovered?.state, "closed", "recovered chat team closes once ownership is verified");
+  assert.equal(transientRecovered?.outcome, "completed");
+  assert.deepEqual(archiveCalls, ["rn-transient01"]);
 });
