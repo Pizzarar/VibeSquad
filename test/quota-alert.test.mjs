@@ -214,7 +214,7 @@ test("pushKindEnabled gates usage-alert independently of needs-you", async () =>
   const { pushKindEnabled } = await import("../server/push.mjs");
   const rDefault = rig();
   rDefault.set(98);
-  await rDefault.check({ pushEnabled: (k) => pushKindEnabled(k, undefined) });
+  await rDefault.check({ pushEnabled: (k) => pushKindEnabled(k, {}) });
   assert.equal(rDefault.pushes.length, 1);
 
   const rMuted = rig();
