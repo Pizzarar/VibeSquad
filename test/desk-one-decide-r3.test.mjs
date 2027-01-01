@@ -103,7 +103,7 @@ async function openMockPage(t, { items = [], agents = [], work = [], proposals =
           const u = new URL(r.request().url());
           if (u.searchParams.get("pending") === "1") {
             const teamId = u.searchParams.get("teamId");
-            return r.fulfill({ json: { ok: true, items: proposals.filter((p) => p.teamId === teamId).map((p) => p.item) } });
+            return r.fulfill({ json: { ok: true, items: proposals.filter((p) => p.teamId === teamId).map((p) => p.item), complete: true } });
           }
           const pid = u.searchParams.get("proposalId");
           const match = proposals.find((p) => p.item.proposal.id === pid);
@@ -148,6 +148,13 @@ async function openMockPage(t, { items = [], agents = [], work = [], proposals =
     });
     await body(page, state);
   });
+}
+
+async function waitForHeadingSettled(page) {
+  await page.waitForFunction(() => {
+    const text = document.querySelector('[data-testid="one-decide-count"]')?.textContent?.trim() ?? "";
+    return /^\d+ (?:ask|asks|proposal|proposals|item|items) needs? you$/.test(text);
+  }, null, { timeout: 10_000 });
 }
 
 test("F1: phone Open chat opens the worker chat with permission prompt, deep link works, Back returns to Decide", { skip, timeout: 120_000 }, async (t) => {
@@ -239,6 +246,7 @@ test("F3: clicking asleep pill removes not-shown banner, explains awake heading 
   ];
   await openMockPage(t, { items, agents: [lead("alpha")] }, async (page) => {
     await page.getByTestId("decide-asleep-scope").waitFor({ timeout: 5_000 });
+    await waitForHeadingSettled(page);
     assert.equal(await page.getByTestId("one-decide-count").innerText(), "6 asks need you");
 
     await page.getByTestId("boring-decision-pill-sleepy").click();
@@ -371,6 +379,7 @@ test("F6: heading count uses calm token colour when 0 and attention amber when >
   await openMockPage(t, { items: [], agents: [lead("alpha")] }, async (page) => {
     const countEl = page.getByTestId("one-decide-count");
     await countEl.waitFor({ timeout: 5_000 });
+    await waitForHeadingSettled(page);
     assert.equal(await countEl.innerText(), "0 asks need you");
     const colors = await countEl.evaluate((el) => {
       const cs = getComputedStyle(el);
