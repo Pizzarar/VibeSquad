@@ -13,6 +13,7 @@ import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { parseClaudeRateLimit } from '../limits.mjs';
 import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { DEFAULT_REDACT_MAX_CHARS, formatStderrTail, redactStderr } from '../provider-errors.mjs';
+import { isBillingDetail } from '../provider-limit.mjs';
 import { readFileSync, readdirSync } from 'node:fs';
 
 const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell', 'run_command', 'execute']);
@@ -570,13 +571,20 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             const isTaskSubtype = /^error_/i.test(subtype);
             const rawResult = typeof m.result === 'string' ? m.result : '';
             const resultText = rawResult.trim();
-            const errorList = Array.isArray(m.errors)
-              ? formatStderrTail(m.errors.slice(-10).filter((x) => typeof x === 'string'), 600)
+            const rawErrors = Array.isArray(m.errors)
+              ? m.errors.filter((x) => typeof x === 'string')
+              : [];
+            const rawErrStr = typeof m.error === 'string' && m.error.trim() ? m.error.trim() : '';
+            const errorList = rawErrors.length
+              ? formatStderrTail(rawErrors.slice(-10), 600)
               : '';
-            const errStr = typeof m.error === 'string' && m.error.trim()
-              ? redactStderr(m.error.trim(), { keep: 'tail', maxChars: 600 })
+            const errStr = rawErrStr
+              ? redactStderr(rawErrStr, { keep: 'tail', maxChars: 600 })
               : '';
             const extraDetail = errorList || errStr;
+            const checkDetail = isTaskSubtype || !resultText;
+            const rawDetail = rawErrors.some((x) => x.trim()) ? rawErrors : rawErrStr;
+            const detailBilling = checkDetail && rawDetail ? isBillingDetail(rawDetail) : false;
             const detail = resultText || extraDetail;
             const stderr = formatStderrTail(stderrTail);
             let message;
@@ -598,7 +606,8 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             emit('error', {
               message,
               ...(subtype ? { subtype } : {}),
-              ...((isTaskSubtype || !resultText) && extraDetail ? { detail: extraDetail } : {}),
+              ...(checkDetail && extraDetail ? { detail: extraDetail } : {}),
+              ...(detailBilling ? { detailBilling: true } : {}),
               ...((failedExecution || !detail) && stderr ? { stderr } : {}),
               ...(failedExecution ? { claudeExecution: failedExecution } : {}),
             }); // subtype: server providerFaultOf tells a task failure from a provider one
