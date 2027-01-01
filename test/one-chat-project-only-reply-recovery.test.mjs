@@ -19,6 +19,7 @@ import {
   createLeadHandoffCoordinator,
   hasPilotLanes,
   isPilotLead,
+  TAKEOVER_CONFIRM_INSTRUCTION,
 } from "../server/lead-handoff.mjs";
 import {
   createOneChatContinuity,
@@ -401,6 +402,287 @@ test("zero-lane project One Chat: real owner send + failed handoff adoption reco
     readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir })?.targets?.find((x) => x.id === successor.id)?.block,
     undefined,
   );
+  assert.equal(existsSync(join(homeDir, "owner-replies", "beta.beta.json")), false);
+  assert.deepEqual(JSON.parse(readFileSync(teamsFile, "utf8")).teams[0].lanes, []);
+});
+
+test("zero-lane project One Chat: real uncapped handoff overlap fails closed until retirement, then resumes pending owner reply once on unique successor", async (t) => {
+  const { homeDir, repoDir, teamsFile, profilesPath } = setup(t);
+  const oldLead = mkLead("rn-acme-overlap-old", { team: "acme", cwd: repoDir });
+  const successor = mkLead("rn-acme-overlap-new", {
+    team: "acme",
+    cwd: repoDir,
+    extraLabels: { ord: "2", "vs.handoff-from": oldLead.id },
+  });
+  const roster = [oldLead];
+
+  // 1) Real owner send through handleRunnerApi writes durable reply state.
+  const backend = {
+    fetchAgent: async (id) => ({ agent: roster.find((a) => a.id === id) ?? null, project: null }),
+    listAgents: async () => roster,
+    sendAgentPrompt: async () => ({ ok: true, delivered: true }),
+  };
+  let status = 0;
+  await handleRunnerApi(
+    { method: "POST", url: `/__vibesquad/runner/agents/${oldLead.id}/input`, headers: {} },
+    {},
+    {
+      readBody: async () => ({ text: "overlap pending instruction" }),
+      sendJson: (_r, code) => { status = code; return code; },
+      backend,
+      caller: { kind: "owner" },
+      rootDir: homeDir,
+      homeDir,
+    },
+  );
+  assert.equal(status, 200);
+  assert.equal(
+    readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir })?.reply?.text,
+    "overlap pending instruction",
+  );
+
+  // 2) Real uncapped handoff without retireImmediately leaves both leads live while failed adoption persists pending block.
+  roster.push(successor);
+  const coord = createLeadHandoffCoordinator({
+    rootDir: homeDir,
+    baseHome: homeDir,
+    profilesPath,
+    listAgents: async () => roster,
+    getAgent: async (id) => roster.find((a) => a.id === id) ?? null,
+    sendMessage: async () => ({ ok: false, delivered: false }),
+    appendLog() {},
+    deleteHeartbeat() {},
+    setLabels: async (id, labels) => {
+      const a = roster.find((x) => x.id === id);
+      if (a) Object.assign(a.labels, labels);
+    },
+    createAgent: async (p) => {
+      Object.assign(successor, { labels: { ...p.labels }, prompt: p.prompt });
+      roster.push(successor);
+      return successor;
+    },
+  });
+  const handoff = await coord.triggerSelfHandoff(oldLead);
+  assert.equal(handoff.retiredImmediately, false);
+  assert.equal(handoff.pendingConfirmation, true);
+  assert.equal(oldLead.labels.role, "lead", "old lead remains live during uncapped handoff overlap");
+  assert.equal(oldLead.labels["handoff-capped"], undefined);
+  assert.equal(successor.labels.role, "lead");
+  assert.equal(successor.labels["vs.handoff-from"], oldLead.id);
+  const afterAdoptFail = readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir });
+  const persistedBlock = afterAdoptFail?.targets?.find((x) => x.id === successor.id)?.block;
+  assert.ok(
+    persistedBlock,
+    "failed zero-lane adoption during overlap must persist pending restart block",
+  );
+
+  // 3) While ambiguous (both uncapped leads live), continuity fails closed with zero wakes and preserves pending block.
+  const sent = [];
+  const loop = createOneChatContinuity({
+    rootDir: homeDir,
+    baseHome: homeDir,
+    listAgents: async () => roster,
+    freshAgent: async (id) => roster.find((a) => a.id === id) ?? null,
+    openNeedsYou: async () => false,
+    send: async (id, text, opts) => {
+      sent.push({ id, text, opts });
+      return { delivered: true };
+    },
+    log: async () => {},
+  });
+  assert.deepEqual(await loop.tick(), []);
+  assert.deepEqual(await loop.tick(), []);
+  assert.equal(sent.length, 0);
+  assert.equal(
+    readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir })?.targets?.find((x) => x.id === successor.id)?.block,
+    persistedBlock,
+    "ambiguous overlap must preserve pending owner reply block",
+  );
+
+  // 4) Real takeover confirmation retires oldLead so successor becomes the unique live lead.
+  const confirm = await coord.confirmTakeover(successor.id);
+  assert.equal(confirm.confirmed, true);
+  assert.equal(oldLead.labels.role, "former-lead");
+  assert.equal(oldLead.labels["handoff-successor"], successor.id);
+
+  // 5) Pending owner reply resumes exactly once on the unique successor and clears the persisted block.
+  const res = await loop.tick();
+  assert.equal(res.length, 1);
+  assert.equal(res[0].action, "restart-reply");
+  assert.equal(res[0].teamId, "acme");
+  assert.equal(res[0].laneId, "acme");
+  assert.equal(res[0].leadId, successor.id);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, successor.id);
+  assert.match(sent[0].text, /Runtime restarted/);
+  assert.ok(sent[0].text.endsWith(persistedBlock), "restart recovery must deliver the persisted pending block");
+  assert.equal(
+    readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir })?.targets?.find((x) => x.id === successor.id)?.block,
+    undefined,
+  );
+
+  // 6) Subsequent tick does not replay the owner reply.
+  assert.deepEqual(await loop.tick(), []);
+  assert.equal(sent.length, 1);
+  assert.equal(existsSync(join(homeDir, "owner-replies", "beta.beta.json")), false);
+  assert.deepEqual(JSON.parse(readFileSync(teamsFile, "utf8")).teams[0].lanes, []);
+});
+
+test("zero-lane project One Chat: real uncapped handoff createAgent branch overlaps safely until takeover confirmation, then recovers pending reply once on unique successor", async (t) => {
+  const { homeDir, repoDir, teamsFile, profilesPath } = setup(t);
+  const oldLead = mkLead("rn-acme-create-old", { team: "acme", cwd: repoDir });
+  const roster = [oldLead];
+  const createCalls = [];
+  let createdSuccessor = null;
+
+  // 1) Real owner send through handleRunnerApi writes durable reply state on the predecessor.
+  const backend = {
+    fetchAgent: async (id) => ({ agent: roster.find((a) => a.id === id) ?? null, project: null }),
+    listAgents: async () => roster,
+    sendAgentPrompt: async () => ({ ok: true, delivered: true }),
+  };
+  let status = 0;
+  await handleRunnerApi(
+    { method: "POST", url: `/__vibesquad/runner/agents/${oldLead.id}/input`, headers: {} },
+    {},
+    {
+      readBody: async () => ({ text: "created successor pending instruction" }),
+      sendJson: (_r, code) => { status = code; return code; },
+      backend,
+      caller: { kind: "owner" },
+      rootDir: homeDir,
+      homeDir,
+    },
+  );
+  assert.equal(status, 200);
+  assert.equal(
+    readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir })?.reply?.text,
+    "created successor pending instruction",
+  );
+
+  // 2) Successor is absent before triggerSelfHandoff -> exercises the actual createAgent branch.
+  assert.equal(roster.length, 1);
+  assert.equal(roster.some((a) => a.labels?.["vs.handoff-from"] === oldLead.id), false);
+
+  const makeCoord = () => createLeadHandoffCoordinator({
+    rootDir: homeDir,
+    baseHome: homeDir,
+    profilesPath,
+    listAgents: async () => roster,
+    getAgent: async (id) => roster.find((a) => a.id === id) ?? null,
+    sendMessage: async () => ({ ok: false, delivered: false }),
+    appendLog() {},
+    deleteHeartbeat() {},
+    setLabels: async (id, labels) => {
+      const a = roster.find((x) => x.id === id);
+      if (a) Object.assign(a.labels, labels);
+    },
+    createAgent: async (p) => {
+      createCalls.push(p);
+      createdSuccessor = {
+        id: "rn-acme-create-new",
+        title: p.title,
+        createdAt: "2099-01-01T00:01:00Z",
+        status: "idle",
+        cwd: p.cwd,
+        provider: p.config?.provider || "claude",
+        model: p.config?.model || "claude-opus-5-5",
+        labels: { ...p.labels },
+        prompt: p.prompt,
+      };
+      roster.push(createdSuccessor);
+      return createdSuccessor;
+    },
+  });
+
+  const coord = makeCoord();
+  const handoff = await coord.triggerSelfHandoff(oldLead);
+  assert.equal(createCalls.length, 1, "triggerSelfHandoff must take the actual createAgent branch when no successor exists");
+  assert.ok(createdSuccessor, "createAgent must mint the successor");
+  assert.equal(handoff.ok, true);
+  assert.equal(handoff.successorId, createdSuccessor.id);
+  assert.equal(handoff.retiredImmediately, false);
+  assert.equal(handoff.pendingConfirmation, true);
+  assert.equal(roster.length, 2);
+  assert.equal(oldLead.labels.role, "lead", "old lead remains live during uncapped handoff overlap");
+  assert.equal(oldLead.labels["handoff-capped"], undefined);
+  assert.equal(createdSuccessor.labels.role, "lead");
+  assert.equal(createdSuccessor.labels.team, "acme");
+  assert.equal(createdSuccessor.labels.lane, "acme");
+  assert.equal(createdSuccessor.labels.ord, "2");
+  assert.equal(createdSuccessor.labels["vs.handoff-from"], oldLead.id);
+  assert.equal(createCalls[0].initialPrompt, createCalls[0].prompt);
+  assert.match(createCalls[0].prompt, /# Context chips \(acme,/);
+  assert.ok(createCalls[0].prompt.includes(TAKEOVER_CONFIRM_INSTRUCTION));
+  assert.doesNotMatch(createCalls[0].prompt, /created successor pending instruction/);
+  assert.equal(
+    readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir })?.targets?.find((x) => x.id === createdSuccessor.id),
+    undefined,
+    "fresh createAgent branch delivers chips via initialPrompt without writing a target.block",
+  );
+
+  // 3) While overlapping leads are both live, continuity emits zero ambiguous wakes.
+  const sent = [];
+  const loop = createOneChatContinuity({
+    rootDir: homeDir,
+    baseHome: homeDir,
+    listAgents: async () => roster,
+    freshAgent: async (id) => roster.find((a) => a.id === id) ?? null,
+    openNeedsYou: async () => false,
+    send: async (id, text, opts) => {
+      sent.push({ id, text, opts });
+      return { delivered: true };
+    },
+    log: async () => {},
+  });
+  assert.deepEqual(await loop.tick(), []);
+  assert.equal(sent.length, 0);
+
+  // A restart/retry handoff evaluation while still overlapping adopts the created successor without minting another
+  // agent and persists a pending target.block when adoption delivery fails; overlap must still fail closed.
+  const retryHandoff = await makeCoord().triggerSelfHandoff(oldLead);
+  assert.equal(createCalls.length, 1, "retry must adopt the created successor instead of calling createAgent twice");
+  assert.equal(retryHandoff.successorId, createdSuccessor.id);
+  const persistedBlock = readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir })
+    ?.targets?.find((x) => x.id === createdSuccessor.id)?.block;
+  assert.ok(persistedBlock, "failed adoption on created successor must persist pending restart block");
+
+  assert.deepEqual(await loop.tick(), []);
+  assert.deepEqual(await loop.tick(), []);
+  assert.equal(sent.length, 0);
+  assert.equal(
+    readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir })
+      ?.targets?.find((x) => x.id === createdSuccessor.id)?.block,
+    persistedBlock,
+    "ambiguous overlap must preserve pending owner reply block",
+  );
+
+  // 4) Real takeover confirmation retires oldLead so the created successor becomes the unique live lead.
+  const confirm = await coord.confirmTakeover(createdSuccessor.id);
+  assert.equal(confirm.confirmed, true);
+  assert.equal(oldLead.labels.role, "former-lead");
+  assert.equal(oldLead.labels["handoff-successor"], createdSuccessor.id);
+
+  // 5) Pending owner reply resumes exactly once on the created successor and clears the persisted block.
+  const res = await loop.tick();
+  assert.equal(res.length, 1);
+  assert.equal(res[0].action, "restart-reply");
+  assert.equal(res[0].teamId, "acme");
+  assert.equal(res[0].laneId, "acme");
+  assert.equal(res[0].leadId, createdSuccessor.id);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, createdSuccessor.id);
+  assert.match(sent[0].text, /Runtime restarted/);
+  assert.ok(sent[0].text.endsWith(persistedBlock), "restart recovery must deliver the persisted pending block");
+  assert.equal(
+    readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir })
+      ?.targets?.find((x) => x.id === createdSuccessor.id)?.block,
+    undefined,
+  );
+
+  // 6) Subsequent tick does not replay the owner reply.
+  assert.deepEqual(await loop.tick(), []);
+  assert.equal(sent.length, 1);
   assert.equal(existsSync(join(homeDir, "owner-replies", "beta.beta.json")), false);
   assert.deepEqual(JSON.parse(readFileSync(teamsFile, "utf8")).teams[0].lanes, []);
 });
