@@ -97,7 +97,7 @@ const isDeadTargetState = (agent) => {
       role === "brainstorm" ||
       role === "buddy" ||
       (role === "worker" && !(respawnedAs && respawnedAs !== selfId)));
-  if (hasAutoArchive) return false; // runner-backend can unarchive & revive in place (never former-lead/old-lead)
+  if (hasAutoArchive) return false; // runner-backend can unarchive & revive in place (never retired roles)
   if (agent.archived === true) return true;
   if (agent.status === "exited" && agent.resumable !== true) return true;
   return isRetiredAgent(agent.labels ? agent : { ...agent, labels });
@@ -447,7 +447,7 @@ export function canRouteClassicSuccessor(target, teamsCfg) {
   if (!target || target.type !== "agent") return false;
   if (!target.agent) return false;
   const labels = target.labels ?? extractAgentLabels(target.agent);
-  const role = String(target.role ?? labels.role ?? "").trim().toLowerCase();
+  const role = String(target.role || labels.role || "").trim().toLowerCase();
   if (isRetiredRole(role)) return false;
   return Boolean(resolveClassicScope(target, teamsCfg));
 }
@@ -578,7 +578,7 @@ export function classifyLegacyOneChatScheduleWake(target, teamsCfg, opts = {}) {
   if (!target || (target.type !== "agent" && target.type !== "self")) return null;
   const labels = target.labels ?? extractAgentLabels(target.agent);
   if (isDigestAgent(labels)) return null;
-  const role = String(target.role ?? labels.role ?? "").trim().toLowerCase();
+  const role = String(target.role || labels.role || "").trim().toLowerCase();
   if (!isLegacyPersistentRole(role)) return null;
 
   const reg = loadRegistry(teamsCfg);
@@ -956,7 +956,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       let resolved = null;
       let allowClassicRedirect = false;
       let redirectedTargetId = null;
-      let skipFormerLead = null;
+      let skipRetiredTarget = null;
       // B11a & One Chat retirement: automatic timer fires check live holds/asleep state and stale
       // legacy persistent-seat suppression after resolving the target, re-reading both the schedule
       // and registry so races while resolving (delete, pause, expire, controller switch) never slip
@@ -1061,13 +1061,28 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         allowClassicRedirect = canRouteClassicSuccessor(targetInfo, cfg);
         if (!allowClassicRedirect) {
           redirectedTargetId = resolveFormerLeadSuccessor(targetInfo, cfg, resolved.successorAgentsById, resolved.allAgents);
-          // L1: never fall back to sending/reviving a former-lead or old-lead in place when its successor
-          // cannot be pinned down (runner-backend's holderRoleOf returns "" for former-lead, so vs.auto-archived=1
-          // would otherwise unarchive and wake it).
-          if (!redirectedTargetId && cur.target?.type === "agent" && resolved.agent && isFormerLeadRole(resolved.labels?.role ?? role)) {
-            skipFormerLead = resolved.rosterFailed
-              ? { skipped: "former-lead-roster-unavailable", msg: `${trigger}: skipped: former-lead ${cur.target.agentId} successor lookup failed (roster unavailable)`, deadTarget: false }
-              : { skipped: "former-lead-no-successor", msg: `${trigger}: skipped: former-lead ${cur.target.agentId} has no unambiguous live successor`, deadTarget: isDeadTargetState(resolved.agent) };
+          // M3 (rn-0c18ecf08b07) / L1: never fall back to sending/reviving any retired role (former-lead,
+          // old-lead, former-buddy, former-*, retired, old) on agent or self schedules when no unambiguous
+          // successor was resolved (runner-backend's hasAutoArchiveMarker accepts any retired role with
+          // vs.auto-archived=1 and would otherwise unarchive and wake it in place).
+          const effectiveRole = String(resolved.labels?.role ?? "").trim().toLowerCase() || String(role ?? "").trim().toLowerCase();
+          if (
+            !redirectedTargetId &&
+            (cur.target?.type === "agent" || cur.target?.type === "self") &&
+            resolved.agent &&
+            isRetiredRole(effectiveRole)
+          ) {
+            if (cur.target?.type === "agent" && isFormerLeadRole(effectiveRole)) {
+              skipRetiredTarget = resolved.rosterFailed
+                ? { skipped: "former-lead-roster-unavailable", msg: `${trigger}: skipped: former-lead ${cur.target.agentId} successor lookup failed (roster unavailable)`, deadTarget: false }
+                : { skipped: "former-lead-no-successor", msg: `${trigger}: skipped: former-lead ${cur.target.agentId} has no unambiguous live successor`, deadTarget: isDeadTargetState(resolved.agent) };
+            } else {
+              skipRetiredTarget = {
+                skipped: "retired-target",
+                msg: `${trigger}: skipped: retired ${effectiveRole} ${cur.target.agentId} cannot be woken`,
+                deadTarget: isDeadTargetState(resolved.agent),
+              };
+            }
           }
         }
         if (redirectedTargetId) {
@@ -1114,17 +1129,17 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       let result;
       let entry;
       let deadTarget = false;
-      if (skipFormerLead) {
-        result = { skipped: skipFormerLead.skipped, error: skipFormerLead.msg };
+      if (skipRetiredTarget) {
+        result = { skipped: skipRetiredTarget.skipped, error: skipRetiredTarget.msg };
         entry = {
           ok: false,
           trigger,
-          skipped: skipFormerLead.skipped,
+          skipped: skipRetiredTarget.skipped,
           agentId: s.target?.agentId,
-          message: skipFormerLead.msg,
-          error: skipFormerLead.msg,
+          message: skipRetiredTarget.msg,
+          error: skipRetiredTarget.msg,
         };
-        deadTarget = skipFormerLead.deadTarget;
+        deadTarget = skipRetiredTarget.deadTarget;
       } else {
         try {
           result = await execute(s, trigger, { allowClassicRedirect, redirectedTargetId });

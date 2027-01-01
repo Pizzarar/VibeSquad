@@ -2372,3 +2372,237 @@ test("M4 (idea-4737): when all target lookups fail or return nothing, retired Bu
   assert.equal(store.logs(sRetiredLead.id).at(-1).skipped, "legacy-one-chat");
   assert.equal(store.logs(sHealthyHub.id).at(-1).ok, true);
 });
+
+test("M3 (rn-0c18ecf08b07): Classic agent & self schedules never wake or revive retired roles (former-buddy, retired, former-*, old), while preserving successor routing, live targets, Stop, outage, and pause", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = makeTeams({ controller: "classic" });
+
+  const archivedAt = Date.UTC(2026, 4, 1);
+  const autoFormerBuddy = {
+    id: "rn-m3-former-buddy",
+    status: "closed",
+    archivedAt,
+    cwd: "/projects/app",
+    labels: { team: "app", lane: "ui", role: "former-buddy", "vs.auto-archived": "1" },
+  };
+  const autoRetired = {
+    id: "rn-m3-retired",
+    status: "closed",
+    archivedAt,
+    cwd: "/projects/app",
+    labels: { team: "app", lane: "ui", role: "retired", "vs.auto-archived": "1" },
+  };
+  const autoFormerWorker = {
+    id: "rn-m3-former-worker",
+    status: "closed",
+    archivedAt,
+    cwd: "/projects/app",
+    labels: { team: "app", lane: "ui", role: "former-worker", "vs.auto-archived": "1" },
+  };
+  const autoFormerCustom = {
+    id: "rn-m3-former-custom",
+    status: "closed",
+    archivedAt,
+    cwd: "/projects/app",
+    labels: { team: "app", lane: "ui", role: "former-review", "vs.auto-archived": "1" },
+  };
+  const autoOld = {
+    id: "rn-m3-old",
+    status: "closed",
+    archivedAt,
+    cwd: "/projects/app",
+    labels: { team: "app", lane: "ui", role: "old", "vs.auto-archived": "1" },
+  };
+  const idleFormerLeadSelf = {
+    id: "rn-m3-former-lead-self",
+    status: "idle",
+    cwd: "/projects/app",
+    labels: { team: "app", lane: "ui", role: "former-lead", "handoff-successor": "rn-m3-ui-lead" },
+  };
+  const stoppedFormerBuddy = {
+    id: "rn-m3-stopped-former-buddy",
+    status: "closed",
+    archivedAt,
+    cwd: "/projects/app",
+    labels: {
+      team: "app",
+      lane: "ui",
+      role: "former-buddy",
+      "vs.auto-archived": "1",
+      "vs.owner-stopped": "2026-06-01T11:55:00.000Z",
+    },
+  };
+  const formerLeadWithSuccessor = {
+    id: "rn-m3-former-lead-redir",
+    status: "closed",
+    archivedAt,
+    cwd: "/projects/app",
+    labels: {
+      team: "app",
+      lane: "ui",
+      role: "former-lead",
+      "handoff-successor": "rn-m3-ui-lead",
+      "vs.auto-archived": "1",
+    },
+  };
+  const liveUiLead = {
+    id: "rn-m3-ui-lead",
+    status: "idle",
+    cwd: "/projects/app",
+    labels: { team: "app", lane: "ui", role: "lead" },
+  };
+  const liveUiBuddy = {
+    id: "rn-m3-ui-buddy",
+    status: "idle",
+    cwd: "/projects/app",
+    labels: { team: "app", lane: "ui", role: "brainstorm" },
+  };
+  const autoArchivedLiveWorker = {
+    id: "rn-m3-auto-worker",
+    status: "closed",
+    archivedAt,
+    cwd: "/projects/app",
+    labels: { team: "app", lane: "ui", role: "worker", "vs.auto-archived": "1" },
+  };
+
+  const all = [
+    autoFormerBuddy,
+    autoRetired,
+    autoFormerWorker,
+    autoFormerCustom,
+    autoOld,
+    idleFormerLeadSelf,
+    stoppedFormerBuddy,
+    formerLeadWithSuccessor,
+    liveUiLead,
+    liveUiBuddy,
+    autoArchivedLiveWorker,
+  ];
+  const byId = new Map(all.map((a) => [a.id, a]));
+
+  let runnerDown = false;
+  const inputCalls = [];
+  const unarchiveCalls = [];
+  const fakeClient = {
+    async requireRunning() {},
+    async startOwned() {},
+    async request(method, reqPath, body) {
+      if (runnerDown) throw new RunnerHttpError(0, "runner is not running");
+      if (method === "GET" && (reqPath === "/agents" || reqPath.startsWith("/agents?"))) {
+        return { agents: [...byId.values()].map((a) => ({ ...a, meta: { labels: a.labels } })) };
+      }
+      if (method === "GET" && reqPath.startsWith("/agents/")) {
+        const id = decodeURIComponent(reqPath.slice("/agents/".length).split("?")[0]);
+        const a = byId.get(id);
+        return a ? { ...a, meta: { labels: a.labels } } : null;
+      }
+      if (method === "POST" && reqPath.endsWith("/unarchive")) {
+        const id = decodeURIComponent(reqPath.slice("/agents/".length, -"/unarchive".length));
+        unarchiveCalls.push(id);
+        const a = byId.get(id);
+        if (a) {
+          a.archivedAt = null;
+          a.status = "idle";
+        }
+        return { ok: true };
+      }
+      if (method === "POST" && reqPath.endsWith("/input")) {
+        const id = decodeURIComponent(reqPath.slice("/agents/".length, -"/input".length));
+        const a = byId.get(id);
+        if (!a || a.status === "closed" || a.archivedAt) {
+          throw new RunnerHttpError(409, "agent is not running");
+        }
+        inputCalls.push({ id, text: body?.displayText ?? body?.text });
+        return { ok: true };
+      }
+      return {};
+    },
+  };
+
+  const backend = new RunnerBackend({ client: fakeClient });
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, pruneEveryMs: 1e15, teamsConfig: () => cfg });
+
+  const retiredSchedules = [
+    store.create({ prompt: "agent former-buddy", cadence: every, target: { type: "agent", agentId: autoFormerBuddy.id } }),
+    store.create({ prompt: "self former-buddy", cadence: every, target: { type: "self", agentId: autoFormerBuddy.id } }),
+    store.create({ prompt: "agent retired", cadence: every, target: { type: "agent", agentId: autoRetired.id } }),
+    store.create({ prompt: "self retired", cadence: every, target: { type: "self", agentId: autoRetired.id } }),
+    store.create({ prompt: "agent former-worker", cadence: every, target: { type: "agent", agentId: autoFormerWorker.id } }),
+    store.create({ prompt: "self former-custom", cadence: every, target: { type: "self", agentId: autoFormerCustom.id } }),
+    store.create({ prompt: "agent old", cadence: every, target: { type: "agent", agentId: autoOld.id } }),
+    store.create({ prompt: "self former-lead", cadence: every, target: { type: "self", agentId: idleFormerLeadSelf.id } }),
+  ];
+  const sStopped = store.create({ prompt: "stopped former-buddy", cadence: every, target: { type: "agent", agentId: stoppedFormerBuddy.id } });
+  const sRedir = store.create({ prompt: "former-lead successor ping", cadence: every, target: { type: "agent", agentId: formerLeadWithSuccessor.id } });
+  const sLiveBuddy = store.create({ prompt: "live buddy self", cadence: every, target: { type: "self", agentId: liveUiBuddy.id } });
+  const sAutoWorker = store.create({ prompt: "auto-archived live worker", cadence: every, target: { type: "agent", agentId: autoArchivedLiveWorker.id } });
+
+  // 1) Outage tick: runner down -> skips target-lookup-unavailable, zero sends, zero unarchives, no dead-target count.
+  runnerDown = true;
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(inputCalls, []);
+  assert.deepEqual(unarchiveCalls, []);
+  for (const s of [...retiredSchedules, sStopped, sRedir, sLiveBuddy, sAutoWorker]) {
+    assert.equal(store.get(s.id).status, "active");
+    assert.equal(store.get(s.id).consecutiveDeadTargetFailures, undefined);
+    assert.equal(store.logs(s.id).at(-1).skipped, "target-lookup-unavailable");
+  }
+
+  // 2) Runner recovers: run 3 ticks.
+  runnerDown = false;
+  for (let i = 0; i < 3; i += 1) {
+    clock.t += 60_000;
+    await store.tick();
+  }
+
+  // Zero sends and zero unarchives to any retired target (only the auto-archived live worker is unarchived).
+  const retiredIds = new Set([
+    autoFormerBuddy.id,
+    autoRetired.id,
+    autoFormerWorker.id,
+    autoFormerCustom.id,
+    autoOld.id,
+    idleFormerLeadSelf.id,
+    stoppedFormerBuddy.id,
+    formerLeadWithSuccessor.id,
+  ]);
+  assert.deepEqual(
+    inputCalls.filter((c) => retiredIds.has(c.id)),
+    [],
+    "must never send input to any retired agent or self target",
+  );
+  assert.deepEqual(
+    unarchiveCalls.filter((id) => retiredIds.has(id)),
+    [],
+    "must never unarchive/revive any retired target",
+  );
+  for (const a of [autoFormerBuddy, autoRetired, autoFormerWorker, autoFormerCustom, autoOld, stoppedFormerBuddy, formerLeadWithSuccessor]) {
+    assert.ok(a.archivedAt, `${a.id} must remain archived`);
+  }
+
+  // All unstopped retired agent & self schedules log retired-target and auto-pause after 3 dead-target ticks.
+  for (const s of retiredSchedules) {
+    const cur = store.get(s.id);
+    assert.equal(cur.status, "paused", `${s.target.type}:${s.target.agentId} should pause after 3 dead-target ticks`);
+    assert.match(String(cur.pausedReason), /3 consecutive dead-target failures/i);
+    const logs = store.logs(s.id);
+    assert.ok(logs.some((e) => e.skipped === "retired-target"), `${s.target.type}:${s.target.agentId} logs retired-target`);
+    assert.equal(logs.filter((e) => e.paused === true).length, 1);
+  }
+
+  // Owner-stopped retired target stays skipped with owner-stopped and NEVER pauses.
+  assert.equal(store.get(sStopped.id).status, "active", "owner-stopped retired target must stay active");
+  assert.equal(store.get(sStopped.id).consecutiveDeadTargetFailures, undefined);
+  assert.equal(store.logs(sStopped.id).at(-1).skipped, "owner-stopped");
+
+  // Supported former-lead successor routing, normal live self target, and auto-archived live worker all deliver normally.
+  assert.equal(inputCalls.filter((c) => c.id === liveUiLead.id && c.text === "former-lead successor ping").length, 3);
+  assert.equal(inputCalls.filter((c) => c.id === liveUiBuddy.id && c.text === "live buddy self").length, 3);
+  assert.equal(inputCalls.filter((c) => c.id === autoArchivedLiveWorker.id && c.text === "auto-archived live worker").length, 3);
+  assert.deepEqual(unarchiveCalls, [autoArchivedLiveWorker.id]);
+  assert.equal(store.get(sRedir.id).status, "active");
+  assert.equal(store.get(sLiveBuddy.id).status, "active");
+  assert.equal(store.get(sAutoWorker.id).status, "active");
+});
