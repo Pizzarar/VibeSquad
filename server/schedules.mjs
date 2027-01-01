@@ -44,7 +44,7 @@ const FIELDS = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]];
 
 const isFormerLeadRole = (role) => {
   const r = String(role ?? "").trim().toLowerCase();
-  return r === "former-lead" || r === "old-lead" || r === "retired" || r === "old";
+  return r === "former-lead" || r === "old-lead";
 };
 const isDeadTargetError = (errMsg) =>
   /\bnot running\b|\bis retired and no live\b|\bno live (?:lead|buddy|brainstorm|successor)\b|\bno successor\b|\bcannot revive\b|\bagent\b[^\n]*\bnot found\b/i.test(
@@ -393,45 +393,82 @@ export function canRouteClassicSuccessor(target, teamsCfg) {
 }
 
 /**
- * Follow a short `handoff-successor` chain from a Classic `former-lead` target to a live
- * non-specialist `role=lead` in the exact same canonical team+lane scope.
- * Returns the successor agentId, or `null` when out of scope, dead, non-lead, cyclic, or past hop cap.
+ * Follow a short `handoff-successor` chain from a Classic `former-lead` target to the single
+ * unambiguous live non-specialist `role=lead` in the exact same canonical team+lane scope.
+ * Returns the successor agentId, or `null` when out of scope, missing/ambiguous labels,
+ * multiple live leads exist, roster cannot be checked, dead, non-lead, cyclic, or past hop cap.
  */
-function resolveFormerLeadSuccessor(target, teamsCfg, agentsById) {
+function resolveFormerLeadSuccessor(target, teamsCfg, agentsById, allAgents) {
   if (!target || target.type !== "agent" || !target.agent) return null;
-  const startLabels = target.labels ?? extractAgentLabels(target.agent);
-  const startRole = String(target.role ?? startLabels.role ?? "").trim().toLowerCase();
-  if (!isFormerLeadRole(startRole)) return null;
   if (!agentsById || typeof agentsById.get !== "function") return null;
+  if (!Array.isArray(allAgents)) return null;
 
   const scope = resolveClassicScope(target, teamsCfg);
-  if (!scope) return null;
+  if (!scope || !scope.laneId) return null;
   const { reg, teamId: expectedTeamId, laneId: expectedLaneId } = scope;
 
-  const matchesScope = (agent) => {
+  const strictIdentity = (agent) => {
     const labels = extractAgentLabels(agent);
-    const idn = resolveScheduleAgentIdentity({ agent, labels }, null, reg);
-    if (!idn.team) return false;
-    const tHit = resolveTeam(reg, idn.team);
-    if (tHit.kind !== "found" || tHit.team.id !== expectedTeamId) return false;
     const rawTeam = String(labels.team ?? "").trim();
-    if (rawTeam) {
-      const rtHit = resolveTeam(reg, rawTeam);
-      if (rtHit.kind !== "found" || rtHit.team.id !== expectedTeamId) return false;
+    const rawLaneOnly = String(labels.lane ?? "").trim();
+    const rawLeadOnly = String(labels.lead ?? "").trim();
+    const rawLane = rawLaneOnly || rawLeadOnly;
+    const rawRole = String(labels.role ?? "").trim().toLowerCase();
+    if (!rawTeam || !rawLane || !rawRole) return null;
+    const tHit = resolveTeam(reg, rawTeam);
+    if (tHit.kind !== "found") return null;
+    const lHit = resolveLane(reg, tHit.team.id, rawLane);
+    if (lHit.kind !== "found") return null;
+    if (rawLaneOnly && rawLeadOnly && rawLaneOnly !== rawLeadOnly) {
+      const leadHit = resolveLane(reg, tHit.team.id, rawLeadOnly);
+      if (leadHit.kind !== "found" || leadHit.lane.id !== lHit.lane.id) return null;
     }
-    if (expectedLaneId) {
-      if (!idn.lane) return false;
-      const lHit = resolveLane(reg, expectedTeamId, idn.lane);
-      if (lHit.kind !== "found" || lHit.lane.id !== expectedLaneId) return false;
-      const rawLane = String(labels.lane ?? labels.lead ?? "").trim();
-      if (rawLane) {
-        const rlHit = resolveLane(reg, expectedTeamId, rawLane);
-        if (rlHit.kind !== "found" || rlHit.lane.id !== expectedLaneId) return false;
-      }
-      return true;
-    }
-    return !idn.lane && !String(labels.lane ?? labels.lead ?? "").trim();
+    return { teamId: tHit.team.id, laneId: lHit.lane.id, role: rawRole, labels };
   };
+
+  const startIdn = strictIdentity(target.agent);
+  if (
+    !startIdn ||
+    !isFormerLeadRole(startIdn.role) ||
+    startIdn.teamId !== expectedTeamId ||
+    startIdn.laneId !== expectedLaneId
+  ) {
+    return null;
+  }
+
+  // Verify uniqueness: there must be exactly one live non-specialist lead in this canonical team+lane.
+  // Any matching agent (strict label OR resolved identity) counts, so partially labelled contenders fail closed.
+  const liveLeadIds = new Set();
+  for (const cand of allAgents) {
+    if (!cand || typeof cand !== "object") continue;
+    const candId = String(cand.id ?? "").trim();
+    if (!candId) continue;
+    const candLabels = extractAgentLabels(cand);
+    const candRole = String(candLabels.role ?? "").trim().toLowerCase();
+    if (candRole !== "lead") continue;
+    const hasSpecialist = Boolean(
+      String(candLabels.specialistTeam ?? "").trim() || String(candLabels.specialistRole ?? "").trim(),
+    );
+    if (hasSpecialist) continue;
+    if (/^\s*\(old\)/i.test(String(cand.title ?? ""))) continue;
+    const normCand = cand.labels ? cand : { ...cand, labels: candLabels };
+    if (!isLiveAgent(normCand)) continue;
+
+    const strictCand = strictIdentity(cand);
+    if (strictCand) {
+      if (strictCand.teamId === expectedTeamId && strictCand.laneId === expectedLaneId) {
+        liveLeadIds.add(candId);
+      }
+      continue;
+    }
+    const resolvedCand = resolveScheduleAgentIdentity({ agent: cand, labels: candLabels }, null, reg);
+    const ctHit = resolvedCand.team ? resolveTeam(reg, resolvedCand.team) : null;
+    const clHit = ctHit?.kind === "found" && resolvedCand.lane ? resolveLane(reg, ctHit.team.id, resolvedCand.lane) : null;
+    if (ctHit?.kind === "found" && ctHit.team.id === expectedTeamId && clHit?.kind === "found" && clHit.lane.id === expectedLaneId) {
+      liveLeadIds.add(candId);
+    }
+  }
+  if (liveLeadIds.size !== 1) return null;
 
   const visited = new Set([String(target.agentId ?? target.agent.id ?? "").trim()].filter(Boolean));
   let curAgent = target.agent;
@@ -443,23 +480,22 @@ function resolveFormerLeadSuccessor(target, teamsCfg, agentsById) {
 
     const nextAgent = agentsById.get(nextId);
     if (!nextAgent) return null;
-    if (!matchesScope(nextAgent)) return null;
+    const nextIdn = strictIdentity(nextAgent);
+    if (!nextIdn || nextIdn.teamId !== expectedTeamId || nextIdn.laneId !== expectedLaneId) return null;
 
-    const nextLabels = extractAgentLabels(nextAgent);
-    const nextRole = String(nextLabels.role ?? "").trim().toLowerCase();
     const hasSpecialistLabel = Boolean(
-      String(nextLabels.specialistTeam ?? "").trim() || String(nextLabels.specialistRole ?? "").trim(),
+      String(nextIdn.labels.specialistTeam ?? "").trim() || String(nextIdn.labels.specialistRole ?? "").trim(),
     );
-    const normalizedNext = nextAgent.labels ? nextAgent : { ...nextAgent, labels: nextLabels };
+    const normalizedNext = nextAgent.labels ? nextAgent : { ...nextAgent, labels: nextIdn.labels };
     if (
-      nextRole === "lead" &&
+      nextIdn.role === "lead" &&
       !hasSpecialistLabel &&
       isLiveAgent(normalizedNext) &&
       !/^\s*\(old\)/i.test(String(nextAgent.title ?? ""))
     ) {
-      return nextId;
+      return liveLeadIds.has(nextId) ? nextId : null;
     }
-    if (isFormerLeadRole(nextRole)) {
+    if (isFormerLeadRole(nextIdn.role)) {
       curAgent = nextAgent;
       continue;
     }
@@ -792,6 +828,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       }
     }
     const successorAgentsById = new Map();
+    let allAgents = null;
     if (tg.type === "agent" && agent && isFormerLeadRole(labels.role)) {
       const visited = new Set([String(tg.agentId ?? agent.id ?? "").trim()].filter(Boolean));
       let curAgent = agent;
@@ -806,6 +843,12 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         if (!isFormerLeadRole(nextLabels.role)) break;
         curAgent = nextAgent;
       }
+      if (successorAgentsById.size > 0 && typeof backend?.listAgents === "function") {
+        try {
+          const list = await backend.listAgents({ filter: { includeArchived: true } });
+          if (Array.isArray(list)) allAgents = list;
+        } catch {}
+      }
     }
     return {
       type: tg.type,
@@ -814,6 +857,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       labels,
       parentsById,
       successorAgentsById,
+      allAgents,
     };
   }
 
@@ -895,7 +939,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
 
         allowClassicRedirect = canRouteClassicSuccessor(targetInfo, cfg);
         if (!allowClassicRedirect) {
-          redirectedTargetId = resolveFormerLeadSuccessor(targetInfo, cfg, resolved.successorAgentsById);
+          redirectedTargetId = resolveFormerLeadSuccessor(targetInfo, cfg, resolved.successorAgentsById, resolved.allAgents);
         }
         s = cur;
       } else if (s.target?.type === "agent") {
@@ -914,7 +958,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         };
         allowClassicRedirect = canRouteClassicSuccessor(targetInfo, cfg);
         if (!allowClassicRedirect) {
-          redirectedTargetId = resolveFormerLeadSuccessor(targetInfo, cfg, resolved.successorAgentsById);
+          redirectedTargetId = resolveFormerLeadSuccessor(targetInfo, cfg, resolved.successorAgentsById, resolved.allAgents);
         }
       }
       let result;

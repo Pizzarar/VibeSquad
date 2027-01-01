@@ -1612,3 +1612,145 @@ test("R2: success resets dead-target failure counter and manual runOnce does not
   assert.equal(store.get(s.id).status, "paused");
   assert.match(String(store.get(s.id).pausedReason), /3 consecutive dead-target failures/i);
 });
+
+test("addendum: ambiguous lane (two live leads), missing/mismatched labels, worker/buddy/retired starts, and unavailable roster fail closed to R2 with visible pausedReason", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = {
+    teams: [
+      {
+        id: "app",
+        name: "App",
+        controller: "classic",
+        lanes: [
+          { id: "app", name: "App Hub", hub: true },
+          { id: "art", name: "Art" },
+          { id: "ui", name: "UI" },
+        ],
+      },
+    ],
+    folders: [],
+  };
+
+  const agents = new Map([
+    // Two live leads in app/art -> ambiguous!
+    ["rn-art-lead-1", { id: "rn-art-lead-1", status: "idle", labels: { team: "app", lane: "art", role: "lead" } }],
+    ["rn-art-lead-2", { id: "rn-art-lead-2", status: "idle", labels: { team: "app", lane: "art", role: "lead" } }],
+    ["rn-former-ambig", {
+      id: "rn-former-ambig",
+      status: "closed",
+      archivedAt: Date.UTC(2026, 4, 1),
+      labels: { team: "app", lane: "art", role: "former-lead", "handoff-successor": "rn-art-lead-1", "vs.auto-archived": "1" },
+    }],
+    // Unique live lead in app/ui for negative checks below.
+    ["rn-ui-lead", { id: "rn-ui-lead", status: "idle", labels: { team: "app", lane: "ui", role: "lead" } }],
+    // Missing lane / missing team / lane-lead disagreement.
+    ["rn-no-lane", {
+      id: "rn-no-lane",
+      status: "closed",
+      cwd: "/projects/app",
+      labels: { team: "app", role: "former-lead", "handoff-successor": "rn-ui-lead" },
+    }],
+    ["rn-no-team", {
+      id: "rn-no-team",
+      status: "closed",
+      cwd: "/projects/app",
+      labels: { lane: "ui", role: "former-lead", "handoff-successor": "rn-ui-lead" },
+    }],
+    ["rn-lane-lead-mismatch", {
+      id: "rn-lane-lead-mismatch",
+      status: "closed",
+      labels: { team: "app", lane: "ui", lead: "art", role: "former-lead", "handoff-successor": "rn-ui-lead" },
+    }],
+    // Non-former-lead starting roles must never use the former-lead redirect path.
+    ["rn-former-buddy", {
+      id: "rn-former-buddy",
+      status: "closed",
+      labels: { team: "app", lane: "ui", role: "former-brainstorm", "handoff-successor": "rn-ui-lead" },
+    }],
+    ["rn-dead-worker", {
+      id: "rn-dead-worker",
+      status: "closed",
+      labels: { team: "app", lane: "ui", role: "worker", "handoff-successor": "rn-ui-lead" },
+    }],
+    ["rn-retired-ambig", {
+      id: "rn-retired-ambig",
+      status: "closed",
+      labels: { team: "app", lane: "ui", role: "retired", "handoff-successor": "rn-ui-lead" },
+    }],
+    // Valid former-lead in app/ui, used below when listAgents throws.
+    ["rn-former-ui-ok", {
+      id: "rn-former-ui-ok",
+      status: "closed",
+      labels: { team: "app", lane: "ui", role: "former-lead", "handoff-successor": "rn-ui-lead" },
+    }],
+  ]);
+
+  const calls = [];
+  let failListAgents = false;
+  const backend = {
+    async fetchAgent(id) {
+      const a = agents.get(id);
+      return a ? { agent: a } : null;
+    },
+    async listAgents() {
+      if (failListAgents) throw new Error("roster unavailable");
+      return [...agents.values()];
+    },
+    async sendAgentPrompt(id, text, opts) {
+      calls.push({ id, text, opts });
+      const a = agents.get(id);
+      if (!a || a.status === "closed" || a.archivedAt) throw new Error("agent is not running");
+      return { ok: true };
+    },
+  };
+
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+  const targetIds = [
+    "rn-former-ambig",
+    "rn-no-lane",
+    "rn-no-team",
+    "rn-lane-lead-mismatch",
+    "rn-former-buddy",
+    "rn-dead-worker",
+    "rn-retired-ambig",
+  ];
+  const schedules = targetIds.map((agentId) => store.create({ prompt: `p ${agentId}`, cadence: every, target: { type: "agent", agentId } }));
+
+  for (let i = 0; i < 3; i += 1) {
+    clock.t += 60_000;
+    await store.tick();
+  }
+
+  // Zero deliveries to either live lead in app/art or the live lead in app/ui.
+  assert.equal(
+    calls.filter((c) => ["rn-art-lead-1", "rn-art-lead-2", "rn-ui-lead"].includes(c.id)).length,
+    0,
+    "ambiguous, missing-label, mismatched, and non-former-lead targets must never redirect",
+  );
+
+  // Every schedule shows paused + pausedReason in both get() and list(), plus one pause log entry.
+  const listed = new Map(store.list().map((row) => [row.id, row]));
+  for (const s of schedules) {
+    const g = store.get(s.id);
+    const l = listed.get(s.id);
+    assert.equal(g.status, "paused", `${s.target.agentId} should be paused in get()`);
+    assert.equal(l.status, "paused", `${s.target.agentId} should be paused in list()`);
+    assert.match(String(g.pausedReason), /3 consecutive dead-target failures/i);
+    assert.equal(l.pausedReason, g.pausedReason);
+    assert.equal(store.logs(s.id).filter((e) => e.paused === true).length, 1);
+  }
+
+  // Unavailable roster (listAgents throws) also fails closed to R2 pause rather than redirecting blindly.
+  calls.length = 0;
+  failListAgents = true;
+  const sNoRoster = store.create({ prompt: "p no roster", cadence: every, target: { type: "agent", agentId: "rn-former-ui-ok" } });
+  for (let i = 0; i < 3; i += 1) {
+    clock.t += 60_000;
+    await store.tick();
+  }
+  assert.equal(calls.filter((c) => c.id === "rn-ui-lead").length, 0);
+  assert.equal(store.get(sNoRoster.id).status, "paused");
+  assert.match(String(store.get(sNoRoster.id).pausedReason), /3 consecutive dead-target failures/i);
+  assert.equal(store.logs(sNoRoster.id).filter((e) => e.paused === true).length, 1);
+});
