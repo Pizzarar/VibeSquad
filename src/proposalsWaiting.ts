@@ -45,6 +45,28 @@ export type PendingProposalsReply = {
   skippedLanes: string[];
 };
 
+const SAFE_LANE_ID_RE = /^[A-Za-z0-9_-]+$/;
+const VALID_AUTH_STATES = new Set(["authorized", "stale", "revoked", "none"]);
+
+/**
+ * Internal sentinel lane token emitted when a pending-proposals reply drops malformed entries without a valid laneId.
+ * Keeping skippedLanes non-empty ensures existing consumers (proposalCounts, PromiseTrack, DirectionQueue, Home)
+ * mark the Squad incomplete instead of treating the response as ready with an exact count.
+ */
+export const UNKNOWN_PROPOSALS_LANE = "some lanes";
+
+function isUsablePendingItem(item: unknown): item is ApplyItem {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const candidate = item as { laneId?: unknown; proposal?: unknown; authorizationState?: unknown };
+  if (typeof candidate.laneId !== "string" || !SAFE_LANE_ID_RE.test(candidate.laneId)) return false;
+  if (!candidate.proposal || typeof candidate.proposal !== "object" || Array.isArray(candidate.proposal)) return false;
+  const proposal = candidate.proposal as { id?: unknown; status?: unknown };
+  if (typeof proposal.id !== "string" || proposal.id.trim().length === 0) return false;
+  if (typeof proposal.status !== "string" || proposal.status.trim().length === 0) return false;
+  if (typeof candidate.authorizationState !== "string" || !VALID_AUTH_STATES.has(candidate.authorizationState)) return false;
+  return true;
+}
+
 /** Parse a `GET /__vibesquad/proposals/find?teamId=&pending=1` JSON body into items plus completeness. */
 export function parsePendingProposalsReply(body: unknown): PendingProposalsReply {
   if (!body || typeof body !== "object") throw new Error("the reply was not JSON");
@@ -58,14 +80,33 @@ export function parsePendingProposalsReply(body: unknown): PendingProposalsReply
     throw new Error("the reply had invalid completeness metadata");
   }
   const rawSkipped = Array.isArray(record.skippedLanes) ? record.skippedLanes : [];
-  const skippedLanes = [...new Set(rawSkipped.filter((id): id is string => typeof id === "string" && /^[A-Za-z0-9_-]+$/.test(id)))];
+  const skippedLanes = [...new Set(rawSkipped.filter((id): id is string => typeof id === "string" && SAFE_LANE_ID_RE.test(id)))];
   if ((rawSkipped.length > 0 && (record.complete === true || skippedLanes.length === 0))
     || (record.complete === false && skippedLanes.length === 0)) {
     throw new Error("the reply had invalid completeness metadata");
   }
-  const complete = record.complete !== false && rawSkipped.length === 0;
-  const items = (record.items as ApplyItem[]).filter(item => typeof item?.laneId === "string" && typeof item.proposal?.id === "string");
-  return { items, complete, skippedLanes };
+  const items: ApplyItem[] = [];
+  const skipped = new Set(skippedLanes);
+  let hasMalformedItem = false;
+  let hasUnknownMalformedLane = false;
+  for (const rawItem of record.items) {
+    if (isUsablePendingItem(rawItem)) {
+      items.push(rawItem);
+      continue;
+    }
+    hasMalformedItem = true;
+    const maybeLaneId = rawItem && typeof rawItem === "object" && !Array.isArray(rawItem)
+      ? (rawItem as { laneId?: unknown }).laneId
+      : undefined;
+    if (typeof maybeLaneId === "string" && SAFE_LANE_ID_RE.test(maybeLaneId)) {
+      skipped.add(maybeLaneId);
+    } else {
+      hasUnknownMalformedLane = true;
+    }
+  }
+  if (hasUnknownMalformedLane) skipped.add(UNKNOWN_PROPOSALS_LANE);
+  const complete = record.complete !== false && rawSkipped.length === 0 && !hasMalformedItem;
+  return { items, complete, skippedLanes: [...skipped] };
 }
 
 export function formatCompleteAge(at: number | null, now = Date.now()): string {
@@ -108,13 +149,15 @@ export function resolveSkippedLaneLabels(
     const matchedView = teamToken
       ? views.find((v) => v.team.id.toLowerCase() === teamLower || (v.team.name?.toLowerCase() ?? "") === teamLower)
       : views.length === 1 ? views[0] : undefined;
-    const laneName = matchedView?.team.lanes?.find((l) => l.id === laneToken || l.id.toLowerCase() === laneToken.toLowerCase())?.name
-      || (!teamToken ? views.flatMap((v) => v.team.lanes ?? []).find((l) => l.id === laneToken || l.id.toLowerCase() === laneToken.toLowerCase())?.name : undefined)
-      || laneToken;
+    const laneName = laneToken === UNKNOWN_PROPOSALS_LANE
+      ? UNKNOWN_PROPOSALS_LANE
+      : matchedView?.team.lanes?.find((l) => l.id === laneToken || l.id.toLowerCase() === laneToken.toLowerCase())?.name
+        || (!teamToken ? views.flatMap((v) => v.team.lanes ?? []).find((l) => l.id === laneToken || l.id.toLowerCase() === laneToken.toLowerCase())?.name : undefined)
+        || laneToken;
     const label = teamToken && multi && matchedView?.team.name
-      ? `${matchedView.team.name}/${laneName}`
+      ? laneToken === UNKNOWN_PROPOSALS_LANE ? `${matchedView.team.name} (${laneName})` : `${matchedView.team.name}/${laneName}`
       : teamToken && multi
-        ? `${teamToken}/${laneName}`
+        ? laneToken === UNKNOWN_PROPOSALS_LANE ? `${teamToken} (${laneName})` : `${teamToken}/${laneName}`
         : laneName;
     if (!out.includes(label)) out.push(label);
   }
@@ -134,7 +177,7 @@ export function isProposalLaneSkipped(
   if (!laneId) return true;
   if (info.skippedByTeam) {
     for (const [k, lanes] of Object.entries(info.skippedByTeam)) {
-      if (k.toLowerCase() === teamId && lanes.some((l) => l.toLowerCase() === laneId)) return true;
+      if (k.toLowerCase() === teamId && lanes.some((l) => l === UNKNOWN_PROPOSALS_LANE || l.toLowerCase() === laneId)) return true;
     }
     return false;
   }
@@ -144,8 +187,8 @@ export function isProposalLaneSkipped(
     if (slash > 0) {
       const entryTeam = entry.slice(0, slash).toLowerCase();
       const entryLane = entry.slice(slash + 1).toLowerCase();
-      if (entryTeam === teamId && entryLane === laneId) return true;
-    } else if (entry.toLowerCase() === laneId) {
+      if (entryTeam === teamId && (entryLane === UNKNOWN_PROPOSALS_LANE || entryLane === laneId)) return true;
+    } else if (entry === UNKNOWN_PROPOSALS_LANE || entry.toLowerCase() === laneId) {
       return true;
     }
   }
