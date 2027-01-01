@@ -39,11 +39,26 @@ function run(args) {
   return spawnSync(process.execPath, [path.resolve("cli/vs.mjs"), "log", "needs-you", ...args, "--team", "sq", "--lane", "desk"], { env, encoding: "utf8" });
 }
 
-test("CLI: lettered ask without --alt warns and still logs", () => {
-  const r = run(["Which one: A, B, or C?"]);
+test("CLI: lettered ask without --alt warns and still logs (hard-gated and omitted-gate cards); explicit --gate none ordinary ask routes to FYI", async () => {
+  const { NEEDS_YOU_NO_CARD_NOTICE } = await import("../server/needs-you-fields.mjs");
+  const r = run(["Which one: A, B, or C?", "--gate", "public-outward"]);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /warning:.*--alt/);
   assert.equal(JSON.parse(r.stdout.trim()).type, "needs-you");
+
+  const gateless = run(["Which one: A, B, or C?"]);
+  assert.equal(gateless.status, 0, gateless.stderr);
+  assert.match(gateless.stderr, /warning:.*hard gates only/);
+  assert.match(gateless.stderr, /warning:.*--alt/);
+  assert.equal(JSON.parse(gateless.stdout.trim()).type, "needs-you");
+
+  const fyi = run(["Which one: A, B, or C?", "--gate", "none"]);
+  assert.equal(fyi.status, 0, fyi.stderr);
+  assert.ok(fyi.stderr.includes(NEEDS_YOU_NO_CARD_NOTICE), fyi.stderr);
+  assert.doesNotMatch(fyi.stderr, /warning:/);
+  const fyiEntry = JSON.parse(fyi.stdout.trim());
+  assert.equal(fyiEntry.type, "decision");
+  assert.equal(fyiEntry.chatFyi, true);
 });
 test("CLI: with --alt and --gate there is no warning", () => {
   const r = run(["Which one: A, B, or C?", "--gate", "public-outward", "--decides", "x", "--lean", "A: do it", "--alt", "B: wait", "--alt", "C: skip"]);
@@ -78,12 +93,12 @@ test("idea-1155: bare-letter lean without a matching lettered alt warns (helper 
   assert.equal(isUnmatchedBareLean("B: keep partial", ["A: cancel"]), false, "spelled-out lean is not bare");
   assert.equal(isUnmatchedBareLean("Ship it", []), false, "word lean is not bare");
 
-  const rWarn = run(["Which cache policy?", "--lean", "B", "--alt", "A: LRU"]);
+  const rWarn = run(["Which cache policy?", "--gate", "public-outward", "--lean", "B", "--alt", "A: LRU"]);
   assert.equal(rWarn.status, 0, rWarn.stderr);
   assert.match(rWarn.stderr, /warning:.*bare letter/);
   assert.equal(JSON.parse(rWarn.stdout.trim()).type, "needs-you");
 
-  const rDash = run(["Which cache policy?", "--lean", "B -", "--alt", "A: LRU"]);
+  const rDash = run(["Which cache policy?", "--gate", "public-outward", "--lean", "B -", "--alt", "A: LRU"]);
   assert.equal(rDash.status, 0, rDash.stderr);
   assert.match(rDash.stderr, /warning:.*bare letter/);
 

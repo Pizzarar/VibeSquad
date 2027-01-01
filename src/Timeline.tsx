@@ -46,6 +46,7 @@ import { isDecisionDismissed, refreshDismissedCards, dismissedVersion, subscribe
 import { CouncilGuestCard } from "./CouncilGuestCard";
 import { placeGuests, type CouncilAsk } from "./councilAsk";
 import { useOneChatReceipts, type OneChatReceipt } from "./oneChatReceipts";
+import { clipChatFyiToTimelineWindow, resolveChatFyiScope, useOneChatFyi, type ChatFyiItem } from "./oneChatFyi";
 import { decodeChatTransfer, findContextEntry, messageSourceRef } from "./contextChipLogic";
 import { useContextAnswer } from "./chatContext";
 import { SourceChatChip } from "./ContextChip";
@@ -3188,6 +3189,25 @@ const ReceiptLine = ({ receipt }: { receipt: OneChatReceipt }) => (
   <div className="tl one-chat-receipt" data-tone={receipt.tone} data-testid="one-chat-receipt"><time dateTime={receipt.ts}>{etClock(receipt.ts)}</time> {receipt.text}</div>
 );
 
+/** One Chat (idea-4599 M2): explicit owner-facing team-log FYI decision. Plain text, read-only, no controls. */
+const ChatFyiLine = ({ entry, showLane, hubLaneId }: { entry: ChatFyiItem; showLane: boolean; hubLaneId: string }) => {
+  const showTag = showLane && entry.lane && entry.lane.toLowerCase() !== hubLaneId.toLowerCase();
+  return (
+    <div
+      className="tl one-chat-fyi"
+      role="note"
+      data-testid="one-chat-fyi"
+      data-fyi-lane={entry.lane || undefined}
+      data-moved={entry.movedFromLegacy ? "true" : undefined}
+    >
+      <time dateTime={entry.ts} title={etDateTime(entry.ts)}>{etClock(entry.ts)}</time>
+      <span className="one-chat-fyi-badge">FYI</span>
+      {showTag && <span className="one-chat-fyi-lane">{entry.lane}</span>}
+      <span className="one-chat-fyi-text">{entry.text}</span>
+    </div>
+  );
+};
+
 export function Timeline({
   agentId,
   conversationKey,
@@ -3487,6 +3507,22 @@ export function Timeline({
   const guestSlots = useMemo(() => placeGuests(rowTimes, guestAsks ?? []), [rowTimes, guestAsks]);
   const receipts = useOneChatReceipts(agentId, compactOverlordChat);
   const receiptSlots = useMemo(() => placeGuests(rowTimes, receipts), [rowTimes, receipts]);
+  const fyiPin = findPinForAgent(agentId);
+  const fyiScope = useMemo(
+    () => resolveChatFyiScope({
+      compactOverlordChat,
+      agentId,
+      pin: fyiPin,
+      isHub: Boolean(fyiPin && isHubPin(fyiPin)),
+    }),
+    [compactOverlordChat, agentId, fyiPin?.squad.id, fyiPin?.lane.id, fyiPin?.lead?.agent.id, fyiPin?.brainstorm?.agent.id, fyiPin ? isHubPin(fyiPin) : false],
+  );
+  const rawFyiEntries = useOneChatFyi(fyiScope, `${entries.length}:${agentStatus ?? ""}`);
+  const fyiEntries = useMemo(
+    () => clipChatFyiToTimelineWindow(rawFyiEntries, rowTimes, Boolean(hasMore)),
+    [rawFyiEntries, rowTimes, hasMore],
+  );
+  const fyiSlots = useMemo(() => placeGuests(rowTimes, fyiEntries), [rowTimes, fyiEntries]);
   const slowFirstLoad = useDelayedBusy(!loaded && entries.length === 0);
   const slowMore = useDelayedBusy(loadingMore);
   const slowSearch = useDelayedBusy(searching);
@@ -3521,6 +3557,7 @@ export function Timeline({
     queuedAhead,
     guestAsks?.length ?? 0,
     receipts.at(-1)?.id, // not the count: that stops growing at the cap
+    fyiEntries.at(-1)?.id,
   ].join("|");
   const seenHeight = useRef(0);
   const pendingPrependRef = useRef<{ scrollHeight: number; scrollTop: number; firstKey: string } | null>(null);
@@ -4167,6 +4204,7 @@ export function Timeline({
         {shown.flatMap((e, i) => [
           ...(guestSlots.before[i] ?? []).map((a) => <CouncilGuestCard key={a.askId} ask={a} />),
           ...(receiptSlots.before[i] ?? []).map((r) => <ReceiptLine key={r.id} receipt={r} />),
+          ...(fyiSlots.before[i] ?? []).map((f) => <ChatFyiLine key={f.id} entry={f} showLane={Boolean(fyiScope?.isHubLead)} hubLaneId={fyiScope?.laneId ?? ""} />),
           ...(agentTrafficRows.has(i) ? [] : [renderShownRow(e, i)]),
         ])}
         {hasTraffic && (!mock?.trafficSlot || agentTrafficOpen) && (
@@ -4187,6 +4225,7 @@ export function Timeline({
       </ProposalTimelineContext.Provider>
       {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
       {receiptSlots.tail.map((r) => <ReceiptLine key={r.id} receipt={r} />)}
+      {fyiSlots.tail.map((f) => <ChatFyiLine key={f.id} entry={f} showLane={Boolean(fyiScope?.isHubLead)} hubLaneId={fyiScope?.laneId ?? ""} />)}
       {queuedAhead !== undefined && (
         <div className="tl tl-note info" data-testid="tl-queued">
           <Spinner label={`Queued, ${queuedAhead} ahead — starts when a slot frees`} />

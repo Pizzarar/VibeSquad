@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import os from "node:os";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, formatDisplayTitle, isHiddenLane, isHubLane, isLiveAgent, isRetiredAgent, laneCodeFor, loadTeamsRegistry, resolveWorktreeRootPath, topicOf } from "./identity.mjs";
 import { PLAN_HANDOFF_DEDUPE_MS, planLogFields } from "./plan-log.mjs";
-import { isNeedsYouType, validateNeedsYouFields, validateNeedsYouSlot } from "./needs-you-fields.mjs";
+import { classifyNeedsYouGate, formatChatFyiText, isNeedsYouType, isOrdinaryNewNeedsYou, NEEDS_YOU_CHAT_FYI_MAX_TEXT, validateNeedsYouFields, validateNeedsYouSlot } from "./needs-you-fields.mjs";
 import { linesFromEnd, linesFromEndSync } from "./log-tail.mjs";
 import { assertBuddyRestartAllowed } from "./buddy-restart-auth.mjs";
 import { DEFAULT_PACK_PROFILES, findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
@@ -232,58 +232,99 @@ function recentPlanHandoff(laneLogPath, entry) {
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
 // G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
 // caller; only a `decision` entry keeps it.
-export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, gate, action, slot, askNonce, closes, duplicateOf, supersededBy, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
+export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, gate, action, cardType, slot, replaces, askNonce, closes, duplicateOf, supersededBy, closeReason, chatFyi = false, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
   const baseHome = homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const safeTeam = safeSegment(teamId || "vibesquad");
   const safeLane = safeSegment(laneId || safeTeam || "vibesquad");
   const logType = String(type || "metric");
   const fullText = String(text ?? "").trim();
   const fittedAuth = logType === "decision" ? fitReviewOverrideAuthText(fullText, MAX_LOG_TEXT) : null;
-  const rawText = fittedAuth ?? fullText.slice(0, MAX_LOG_TEXT);
+  const maxTextLen = logType === "decision" && chatFyi === true ? NEEDS_YOU_CHAT_FYI_MAX_TEXT : MAX_LOG_TEXT;
+  const rawText = fittedAuth ?? fullText.slice(0, maxTextLen);
   if (!rawText) throw new Error("log text cannot be empty");
   const pf = planLogFields(logType, rawText, plan, pass === true);
   const ny = validateNeedsYouFields(logType, rawText, { summary, decides, do: leanDo, alt, kind, gate: isNeedsYouType(logType) && gate === undefined ? "none" : gate, action });
-  const slotKey = logType === "needs-you" ? validateNeedsYouSlot(slot) : undefined;
-
-  const entry = {
-    ts: new Date().toISOString(),
-    ...wakeFields(),
-    agent: String(agent || "you"),
-    lane: safeLane,
-    team: safeTeam, // idea-2743: owning Squad on the row; logs/<team>--<lane>.jsonl is ambiguous when a team id contains `--`
+  const ordinaryChatFyi = isOrdinaryNewNeedsYou({
     type: logType,
-    text: pf.text,
-    refs: Array.isArray(refs) ? refs.map(String) : [],
-    ...(pf.plan ? { plan: pf.plan } : {}),
-    ...(pf.plan && pf.pass ? { pass: true } : {}),
-    ...(ny ?? {}),
-    ...(slotKey ? { slot: slotKey } : {}),
-    ...(logType === "needs-you" && askNonce ? { askNonce } : {}),
-    ...(actionAudit ? { actionAudit } : {}), // Internal owner-action runner only.
-    ...(actionRefusal ? { actionRefusal } : {}),
-    ...(logType === "done" && verdict?.reviewer && verdict?.line
-      ? { verdict: {
-          reviewer: String(verdict.reviewer),
-          profile: verdict.profile ? String(verdict.profile) : null,
-          line: String(verdict.line),
-          branch: verdict.branch ?? null,
-          writer_family: verdict.writer_family ?? null,
-          findings: verdict.findings ?? [],
-        } }
-      : {}),
-    ...(logType === "decision" && Array.isArray(closes) && closes.length
-      ? {
-          closes: closes.map(String),
-          withdrawn: true,
-          ...(typeof duplicateOf === "string" && /^n[yl]-[0-9a-f]{20}$/.test(duplicateOf) ? { duplicateOf } : {}),
-          ...(typeof supersededBy === "string" && /^ny-[0-9a-f]{20}$/.test(supersededBy) ? { supersededBy } : {}),
-        }
-      : {}),
-    // M1 (idea-2992): server-verified issuer authority at write time ("owner" | "overlord"), stamped only on auth grant rows.
-    ...(logType === "decision" && (reviewOverrideAuthority === "owner" || reviewOverrideAuthority === "overlord") && parseReviewOverrideAuth(pf.text)
-      ? { reviewOverrideAuthority }
-      : {}),
-  };
+    gate,
+    gateAmbiguous: ny?.gateAmbiguous,
+    kind,
+    action,
+    cardType,
+    refs,
+    slot,
+    replaces,
+    askNonce,
+    agent,
+    text: rawText,
+    summary: ny?.summary ?? summary,
+    decides: ny?.decides ?? decides,
+    do: ny?.do ?? leanDo,
+    alt: ny?.alt ?? alt,
+  });
+  const gateAmbiguous = !ordinaryChatFyi && isNeedsYouType(logType) && (ny?.gateAmbiguous === true || classifyNeedsYouGate(gate) === "invalid");
+  const slotKey = !ordinaryChatFyi && logType === "needs-you" ? validateNeedsYouSlot(slot) : undefined;
+  const safeCloseReason = typeof closeReason === "string" ? closeReason.trim() : "";
+
+  const entry = ordinaryChatFyi
+    ? {
+        ts: new Date().toISOString(),
+        ...wakeFields(),
+        agent: String(agent || "you"),
+        lane: safeLane,
+        team: safeTeam,
+        type: "decision",
+        chatFyi: true,
+        text: formatChatFyiText(ny?.summary || rawText, ny?.do || ""),
+        refs: Array.isArray(refs) ? refs.map(String) : [],
+        ...(ny?.decides ? { decides: ny.decides } : {}),
+        ...(ny?.do ? { do: ny.do } : {}),
+        ...(ny?.alt ? { alt: ny.alt } : {}),
+        ...(ny?.kind ? { kind: ny.kind } : {}),
+        gate: "none",
+      }
+    : {
+        ts: new Date().toISOString(),
+        ...wakeFields(),
+        agent: String(agent || "you"),
+        lane: safeLane,
+        team: safeTeam, // idea-2743: owning Squad on the row; logs/<team>--<lane>.jsonl is ambiguous when a team id contains `--`
+        type: logType,
+        text: pf.text,
+        refs: Array.isArray(refs) ? refs.map(String) : [],
+        ...(pf.plan ? { plan: pf.plan } : {}),
+        ...(pf.plan && pf.pass ? { pass: true } : {}),
+        ...(ny ?? {}),
+        ...(gateAmbiguous ? { gateAmbiguous: true } : {}),
+        ...(slotKey ? { slot: slotKey } : {}),
+        ...(logType === "needs-you" && askNonce ? { askNonce } : {}),
+        ...(logType === "decision" && chatFyi === true ? { chatFyi: true } : {}),
+        ...(actionAudit ? { actionAudit } : {}), // Internal owner-action runner only.
+        ...(actionRefusal ? { actionRefusal } : {}),
+        ...(logType === "done" && verdict?.reviewer && verdict?.line
+          ? { verdict: {
+              reviewer: String(verdict.reviewer),
+              profile: verdict.profile ? String(verdict.profile) : null,
+              line: String(verdict.line),
+              branch: verdict.branch ?? null,
+              writer_family: verdict.writer_family ?? null,
+              findings: verdict.findings ?? [],
+            } }
+          : {}),
+        ...(logType === "decision" && Array.isArray(closes) && closes.length
+          ? {
+              closes: closes.map(String),
+              withdrawn: true,
+              ...(typeof duplicateOf === "string" && /^n[yl]-[0-9a-f]{20}$/.test(duplicateOf) ? { duplicateOf } : {}),
+              ...(typeof supersededBy === "string" && /^ny-[0-9a-f]{20}$/.test(supersededBy) ? { supersededBy } : {}),
+              ...(safeCloseReason ? { closeReason: safeCloseReason } : {}),
+            }
+          : {}),
+        // M1 (idea-2992): server-verified issuer authority at write time ("owner" | "overlord"), stamped only on auth grant rows.
+        ...(logType === "decision" && (reviewOverrideAuthority === "owner" || reviewOverrideAuthority === "overlord") && parseReviewOverrideAuth(pf.text)
+          ? { reviewOverrideAuthority }
+          : {}),
+      };
   const line = JSON.stringify(entry) + "\n";
 
   const logsDir = join(baseHome, "logs");

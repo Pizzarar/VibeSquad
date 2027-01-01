@@ -15,6 +15,8 @@ import { createAcpAdapter } from '../runner/adapters/acp.mjs';
 import { toAgent, readRunnerAgentSync } from '../server/backend/runner-backend.mjs';
 import { DEFAULT_PACK_PROFILES } from '../server/profiles.mjs';
 import { ALIASES, callTool, createContext, VS_TOOLS } from '../server/mcp/tools.mjs';
+import { appendVsLogEntry } from '../server/brainstorm.mjs';
+import { collectOpenDecisions } from '../server/decisions.mjs';
 import { handleMessage, toolList } from '../server/mcp/server.mjs';
 import { commandAgentVerb, parseArgs, resolveIdentity, runAgentVerb } from '../cli/vs.mjs';
 
@@ -540,7 +542,7 @@ test('report needs-you carries validated structured fields (D1); fields on other
   const rStruct = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pick a db', decides: 'storage engine', do: 'sqlite', alt: ['postgres', 'sqlite'], kind: 'answer' });
   assert.equal(ctx.logs.length, 1);
   assert.match(rStruct.warning, /hard gates only/);
-  assert.deepEqual({ ...ctx.logs[0] }, { type: 'needs-you', text: 'Pick a db', refs: undefined, summary: 'Pick a db', decides: 'storage engine', do: 'sqlite', alt: ['postgres'], kind: 'answer', gate: 'none' });
+  assert.deepEqual({ ...ctx.logs[0] }, { type: 'needs-you', text: 'Pick a db', refs: undefined, summary: 'Pick a db', decides: 'storage engine', do: 'sqlite', alt: ['postgres'], kind: 'answer' }, 'omitted gate is preserved as undefined across write boundary');
   await assert.rejects(callTool(ctx, 'report', { type: 'needs-you', text: 'x', decides: 'y', kind: 'maybe' }), /invalid kind/);
   await assert.rejects(callTool(ctx, 'report', { type: 'needs-you', text: 'x', alt: ['1', '2', '3', '4', '5', '6', '7'] }), /max 6/);
   await assert.rejects(callTool(ctx, 'report', { type: 'blocker', text: 'x', decides: 'y' }), /only apply to type needs-you/);
@@ -548,15 +550,72 @@ test('report needs-you carries validated structured fields (D1); fields on other
   const rPlain = await callTool(ctx, 'report', { type: 'needs-you', text: 'plain' });
   assert.equal(rPlain.logged, true);
   assert.match(rPlain.warning, /hard gates only/);
-  assert.deepEqual({ ...ctx.logs[1] }, { type: 'needs-you', text: 'plain', refs: undefined, gate: 'none' }, 'no structured fields: only gate=none added (unstructured)');
+  assert.deepEqual({ ...ctx.logs[1] }, { type: 'needs-you', text: 'plain', refs: undefined }, 'omitted gate stays unstructured and does not fabricate gate=none');
   const badGate = await callTool(ctx, 'report', { type: 'needs-you', text: 'Unknown gate', gate: 'nope' });
   assert.equal(badGate.logged, true);
   assert.match(badGate.warning, /hard gates only/);
-  assert.equal(ctx.logs[2].gate, 'none');
+  assert.deepEqual({ ...ctx.logs[2] }, { type: 'needs-you', text: 'Unknown gate', refs: undefined, gate: 'nope', gateAmbiguous: true }, 'raw invalid gate and ambiguous provenance preserved across write boundary');
   const goodGate = await callTool(ctx, 'report', { type: 'needs-you', text: 'Rotate secret?', gate: 'secrets' });
   assert.equal(goodGate.logged, true);
   assert.equal(goodGate.warning, undefined);
   assert.deepEqual({ ...ctx.logs[3] }, { type: 'needs-you', text: 'Rotate secret?', refs: undefined, gate: 'secrets' }, 'gate-only stays unstructured');
+  const explicitNone = await callTool(ctx, 'report', { type: 'needs-you', text: 'Use 6px radius?', gate: 'none' });
+  assert.equal(explicitNone.logged, true);
+  assert.deepEqual({ ...ctx.logs[4] }, { type: 'needs-you', text: 'Use 6px radius?', refs: undefined, gate: 'none' }, 'explicit gate=none preserved across write boundary');
+});
+
+test('report needs-you fails closed to an open Decide card for omitted/invalid/ambiguous gates while explicit gate=none ordinary asks route to chatFyi', async () => {
+  const homeDir = tmp();
+  const base = fakeCtx({ runnerBackend: fakeBackend('rn'), paseoBackend: fakeBackend('ps') });
+  const ctx = {
+    ...base,
+    async writeLog(payload) {
+      base.logs.push(payload);
+      return appendVsLogEntry({
+        teamId: 'sq',
+        laneId: 'desk',
+        agent: 'rn-caller',
+        ...payload,
+      }, { homeDir }).entry;
+    },
+  };
+
+  const omitted = await callTool(ctx, 'report', { type: 'needs-you', text: 'Pushing to master now?' });
+  assert.equal(omitted.logged, true);
+  assert.equal(omitted.type, 'needs-you');
+  assert.equal(omitted.chatFyi, undefined);
+  assert.match(omitted.warning, /hard gates only/);
+  assert.equal('gate' in base.logs[0], false, 'omitted gate must not fabricate gate=none');
+
+  for (const [label, gate] of [['unknown', 'nope'], ['legacy', 'master-push'], ['blank', '   ']]) {
+    const res = await callTool(ctx, 'report', { type: 'needs-you', text: `Fail closed ${label}`, gate });
+    assert.equal(res.logged, true, label);
+    assert.equal(res.type, 'needs-you', label);
+    assert.equal(res.chatFyi, undefined, label);
+    assert.match(res.warning, /hard gates only/, label);
+  }
+  assert.equal(base.logs[1].gate, 'nope');
+  assert.equal(base.logs[1].gateAmbiguous, true);
+  assert.equal(base.logs[2].gate, 'master-push');
+  assert.equal(base.logs[2].gateAmbiguous, true);
+  assert.equal(base.logs[3].gate, '   ');
+  assert.equal(base.logs[3].gateAmbiguous, true);
+
+  const ord = await callTool(ctx, 'report', { type: 'needs-you', text: 'Use 6px border radius?', gate: 'none', do: 'Use 6px' });
+  assert.equal(ord.logged, true);
+  assert.equal(ord.type, 'decision');
+  assert.equal(ord.chatFyi, true);
+  assert.ok(ord.note);
+  assert.equal(ord.warning, undefined);
+
+  const open = await collectOpenDecisions({
+    teams: [{ id: 'sq', name: 'Sq', lanes: [{ id: 'desk', name: 'Desk' }] }],
+    agents: [],
+    homeDir,
+  });
+  const texts = open.map((item) => item.rawText);
+  assert.deepEqual(texts, ['Pushing to master now?', 'Fail closed unknown', 'Fail closed legacy', 'Fail closed blank']);
+  for (const item of open) assert.equal(item.gate, 'none');
 });
 
 test('every Paseo-name alias maps to its VS tool and logs a metric with caller + lane', async () => {

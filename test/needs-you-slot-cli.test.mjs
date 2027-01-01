@@ -62,7 +62,6 @@ test("needs-you posts the slot and replacement as fields in one append and print
       refs: [],
       summary: "Ship this version?",
       do: "Ship",
-      gate: "none",
       slot: "push.v2_beta",
       replaces: prior,
     },
@@ -86,7 +85,7 @@ test("needs-you accepts either option independently and help describes both", as
   assert.equal(slotted.entry.gate, "public-outward");
   assert.equal(slotted.entry.slot, "push-ask");
   assert.equal("replaces" in slotted.entry, false);
-  assert.equal(replaced.entry.gate, "none");
+  assert.equal("gate" in replaced.entry, false);
   assert.equal(replaced.entry.replaces, older);
   assert.equal("slot" in replaced.entry, false);
   const help = (await run("--help")).stdout;

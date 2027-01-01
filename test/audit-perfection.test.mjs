@@ -6,9 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fileFindings, staleUsageReviewFindings, transcriptFindings, newModelFindings, preferenceSummary, trustSummary, AUDIT_SOURCE } from '../scripts/audit-perfection.mjs';
+import { fileFindings, staleUsageReviewFindings, transcriptFindings, newModelFindings, preferenceSummary, trustSummary, AUDIT_SOURCE, buildNeedsYouArgs } from '../scripts/audit-perfection.mjs';
 import { COMMS_PROMPT_VERSION } from '../scripts/comms-labeler.mjs';
 import { readInboxCards, addInboxCards } from '../server/inbox.mjs';
+import { appendVsLogEntry } from '../server/brainstorm.mjs';
+import { collectOpenDecisions } from '../server/decisions.mjs';
+import { parseArgs } from '../cli/vs.mjs';
 
 const tmpDirs = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-audit-')); tmpDirs.push(d); return d; };
@@ -184,10 +187,76 @@ for (const status of ['archived', 'rejected']) {
 test('risky findings call needsYou only when filed; missing evidence throws', () => {
   const baseHome = tmp();
   const seen = [];
-  fileFindings([f('r', { risky: true }), f('n')], { baseHome, needsYou: (t) => seen.push(t) });
-  fileFindings([f('r', { risky: true })], { baseHome, needsYou: (t) => seen.push(t) });
+  fileFindings([f('r', { risky: true, gate: 'money' }), f('n')], { baseHome, needsYou: (t, finding) => seen.push({ t, finding }) });
+  fileFindings([f('r', { risky: true, gate: 'money' })], { baseHome, needsYou: (t, finding) => seen.push({ t, finding }) });
   assert.equal(seen.length, 1);
+  assert.equal(seen[0].finding.gate, 'money');
   assert.throws(() => fileFindings([{ key: 'x', text: 't' }], { baseHome }), /evidence/);
+});
+
+test('audit-perfection external risky findings forward explicit hard gates and fail closed for uncertain risky asks while ordinary findings proceed', async () => {
+  const baseHome = tmp();
+  const captured = [];
+  const findings = [
+    f('ext-hard', { text: 'Trim paid overage budget?', risky: true, gate: 'tiera-security' }),
+    f('ext-uncertain-missing', { text: 'Panel layout drift on wide screen.', risky: true }),
+    f('ext-uncertain-none', { text: 'Tab label wording unclear.', risky: true, gate: 'none' }),
+    f('ext-uncertain-flag', { text: 'Header spacing off.', risky: true, gate: '--bad' }),
+    f('ext-ordinary', { text: 'Minor polish note.' }),
+  ];
+  const res = fileFindings(findings, {
+    baseHome,
+    needsYou: (text, finding) => captured.push({ text, finding, args: buildNeedsYouArgs(text, finding) }),
+  });
+
+  // All 5 findings file as inbox cards, including ordinary ones; only risky ones escalate to needs-you.
+  assert.equal(res.filed.length, 5);
+  assert.equal(readInboxCards(baseHome).length, 5);
+  assert.equal(captured.length, 4);
+
+  // Explicit genuine hard gate is canonicalized and forwarded.
+  const hardArgs = parseArgs(captured[0].args);
+  assert.equal(hardArgs.gate, 'tierA-security');
+
+  // Uncertain risky findings do not invent a hard gate and use the fail-closed ambiguous-gate path.
+  for (const item of captured.slice(1)) {
+    const parsed = parseArgs(item.args);
+    assert.equal(parsed.gate, 'uncertain');
+    assert.doesNotMatch(parsed._[2], /\b(secrets|delete|money|tierA-security|irreversible|public-outward)\b/i);
+  }
+
+  // Feed each escalated risky CLI arg payload through appendVsLogEntry + collectOpenDecisions.
+  for (const item of captured) {
+    const parsed = parseArgs(item.args);
+    const { entry } = appendVsLogEntry({
+      teamId: 'sq',
+      laneId: 'perfection',
+      agent: 'rn-audit',
+      type: 'needs-you',
+      text: parsed._[2],
+      gate: parsed.gate,
+    }, { homeDir: baseHome });
+    assert.equal(entry.type, 'needs-you');
+    assert.equal(entry.chatFyi, undefined);
+    if (item.finding.key === 'ext-hard') {
+      assert.equal(entry.gate, 'tierA-security');
+      assert.equal(entry.gateAmbiguous, undefined);
+    } else {
+      assert.equal(entry.gate, 'none');
+      assert.equal(entry.gateAmbiguous, true);
+    }
+  }
+
+  const open = await collectOpenDecisions({
+    teams: [{ id: 'sq', name: 'Sq', lanes: [{ id: 'perfection', name: 'Perfection' }] }],
+    agents: [],
+    homeDir: baseHome,
+  });
+  assert.equal(open.length, 4);
+  assert.equal(open.find((c) => c.rawText.includes('ext-hard'))?.gate, 'tierA-security');
+  assert.equal(open.find((c) => c.rawText.includes('ext-uncertain-missing'))?.gate, 'none');
+  assert.equal(open.find((c) => c.rawText.includes('ext-uncertain-none'))?.gate, 'none');
+  assert.equal(open.find((c) => c.rawText.includes('ext-uncertain-flag'))?.gate, 'none');
 });
 
 test('stale usage-review items older than 3 days become findings', () => {

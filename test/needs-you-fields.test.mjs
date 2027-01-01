@@ -43,14 +43,20 @@ const {
   NEEDS_YOU_LETTERED_WARNING,
   NEEDS_YOU_MAX_FIELD,
   NEEDS_YOU_MAX_ALTS,
+  NEEDS_YOU_CHAT_FYI_MAX_TEXT,
+  NEEDS_YOU_NO_CARD_NOTICE,
+  classifyNeedsYouGate,
+  formatChatFyiText,
+  isOrdinaryNewNeedsYou,
 } = await import("../server/needs-you-fields.mjs");
-const { collectOpenDecisions } = await import("../server/decisions.mjs");
+const { collectOpenDecisions, createOpenAskIndex } = await import("../server/decisions.mjs");
 
 // Ensure the local token exists on disk for owner-authenticated requests and CLI runs.
 getLocalToken();
 
 const mw = createVibesquadMiddleware(ROOT);
 const srv = http.createServer((req, res) => mw(req, res, () => { res.statusCode = 404; res.end("not found"); }));
+srv.keepAliveTimeout = 0;
 const port = await listen(srv);
 after(() => close(srv));
 
@@ -73,6 +79,7 @@ test("structured needs-you round-trips through POST and GET /__vibesquad/log wit
     lane: "desk",
     type: "needs-you",
     text: "Make Decision Desk the default Normal landing page?",
+    gate: "public-outward",
     decides: "Whether opening Normal mode lands on Decisions or Overview",
     do: "Make Decision Desk default landing",
     alt: ["Sidebar link only", "Keep Overview default"],
@@ -99,26 +106,63 @@ test("structured needs-you round-trips through POST and GET /__vibesquad/log wit
   assert.equal(found.kind, "yesno");
 });
 
-test("free-text needs-you round-trips unchanged with no structured keys added", async () => {
+test("explicit gate=none ordinary ask routes to chat FYI while missing/invalid gates fail safe with no structured keys added", async () => {
   const post = await reqJson("POST", "/__vibesquad/log", {
     team: "sq",
     lane: "desk",
     type: "needs-you",
     text: "Plain free-text escalation",
+    gate: "none",
   });
   assert.equal(post.status, 200, post.text);
-  assert.equal(post.json.text, "Plain free-text escalation");
+  assert.equal(post.json.type, "decision");
+  assert.equal(post.json.chatFyi, true);
+  assert.match(post.json.text, /FYI — going ahead on lean — Plain free-text escalation/);
   assert.equal(post.json.gate, "none");
-  assert.equal(post.json.warning, NEEDS_YOU_GATE_WARNING);
+  assert.equal(post.json.note, NEEDS_YOU_NO_CARD_NOTICE);
   for (const k of ["summary", "decides", "do", "alt", "kind"]) {
-    assert.equal(k in post.json, false, `free-text entry must not contain ${k}`);
+    assert.equal(k in post.json, false, `free-text FYI entry must not contain ${k}`);
   }
   const get = await reqJson("GET", "/__vibesquad/log?team=sq");
-  const found = get.json.find((e) => e.ts === post.json.ts && e.text === "Plain free-text escalation");
+  const found = get.json.find((e) => e.ts === post.json.ts && e.chatFyi && e.text.includes("Plain free-text escalation"));
   assert.ok(found);
   assert.equal(found.gate, "none");
   for (const k of ["summary", "decides", "do", "alt", "kind"]) {
-    assert.equal(k in found, false, `read-back free-text entry must not contain ${k}`);
+    assert.equal(k in found, false, `read-back free-text FYI entry must not contain ${k}`);
+  }
+
+  const missing = await reqJson("POST", "/__vibesquad/log", {
+    team: "sq",
+    lane: "desk",
+    type: "needs-you",
+    text: "Missing gate free-text escalation",
+  });
+  assert.equal(missing.status, 200, missing.text);
+  assert.equal(missing.json.type, "needs-you");
+  assert.equal(missing.json.text, "Missing gate free-text escalation");
+  assert.equal(missing.json.gate, "none");
+  assert.equal(missing.json.gateExplicitNone, undefined);
+  assert.equal(missing.json.chatFyi, undefined);
+  assert.equal(missing.json.warning, NEEDS_YOU_GATE_WARNING);
+  for (const k of ["summary", "decides", "do", "alt", "kind"]) {
+    assert.equal(k in missing.json, false, `missing-gate fail-safe entry must not contain ${k}`);
+  }
+
+  const invalid = await reqJson("POST", "/__vibesquad/log", {
+    team: "sq",
+    lane: "desk",
+    type: "needs-you",
+    text: "Ambiguous gate free-text escalation",
+    gate: "ambiguous-gate",
+  });
+  assert.equal(invalid.status, 200, invalid.text);
+  assert.equal(invalid.json.type, "needs-you");
+  assert.equal(invalid.json.text, "Ambiguous gate free-text escalation");
+  assert.equal(invalid.json.gate, "none");
+  assert.equal(invalid.json.gateAmbiguous, true);
+  assert.equal(invalid.json.warning, NEEDS_YOU_GATE_WARNING);
+  for (const k of ["summary", "decides", "do", "alt", "kind"]) {
+    assert.equal(k in invalid.json, false, `fail-safe free-text entry must not contain ${k}`);
   }
 });
 
@@ -160,6 +204,7 @@ test("240-char ask with structured flags succeeds (flags do not eat into text bu
     lane: "desk",
     type: "needs-you",
     text: maxAsk,
+    gate: "public-outward",
     decides: maxDecides,
     do: maxDo,
     alt: ["d".repeat(240)],
@@ -191,9 +236,11 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
 
   assert.equal(validateNeedsYouFields("done", "shipped", { gate: "secrets" }), null);
   assert.deepEqual(validateNeedsYouFields("needs-you", "Rotate key?", { gate: "secrets" }), { gate: "secrets" });
-  assert.deepEqual(validateNeedsYouFields("needs-you", "Rotate key?", { gate: "bogus" }), { gate: "none" });
-  assert.deepEqual(validateNeedsYouFields("needs-you", "Push private master?", { gate: "master-push" }), { gate: "none" });
-  assert.deepEqual(validateNeedsYouFields("needs-you", "Tweak scope?", { gate: "scope-change" }), { gate: "none" });
+  assert.deepEqual(validateNeedsYouFields("needs-you", "Rotate key?", { gate: "bogus" }), { gate: "none", gateAmbiguous: true });
+  assert.deepEqual(validateNeedsYouFields("needs-you", "Push private master?", { gate: "master-push" }), { gate: "none", gateAmbiguous: true });
+  assert.deepEqual(validateNeedsYouFields("needs-you", "Tweak scope?", { gate: "scope-change" }), { gate: "none", gateAmbiguous: true });
+  assert.deepEqual(validateNeedsYouFields("needs-you", "Blank gate?", { gate: "   " }), { gate: "none", gateAmbiguous: true });
+  assert.deepEqual(validateNeedsYouFields("needs-you", "Rotate key?", { gate: "none" }), { gate: "none" });
   assert.deepEqual(
     validateNeedsYouFields("needs-you", "Rotate key?", { decides: "d", gate: "tiera-security" }),
     { summary: "Rotate key?", decides: "d", gate: "tierA-security" },
@@ -227,15 +274,29 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
     team: "sq", lane: "desk", type: "needs-you", text: "Legacy route no gate?",
   });
   assert.equal(missingGate.status, 200, missingGate.text);
+  assert.equal(missingGate.json.type, "needs-you");
+  assert.equal(missingGate.json.chatFyi, undefined);
   assert.equal(missingGate.json.gate, "none");
   assert.equal(missingGate.json.warning, NEEDS_YOU_GATE_WARNING);
   assert.equal("summary" in missingGate.json, false);
+
+  const explicitNone = await reqJson("POST", "/__vibesquad/log", {
+    team: "sq", lane: "desk", type: "needs-you", text: "Explicit none route?", gate: "none",
+  });
+  assert.equal(explicitNone.status, 200, explicitNone.text);
+  assert.equal(explicitNone.json.type, "decision");
+  assert.equal(explicitNone.json.chatFyi, true);
+  assert.equal(explicitNone.json.gate, "none");
+  assert.equal(explicitNone.json.warning, undefined);
+  assert.equal("summary" in explicitNone.json, false);
 
   const badGate = await reqJson("POST", "/__vibesquad/log", {
     team: "sq", lane: "desk", type: "needs-you", text: "Bad gate still logged?", gate: "nope",
   });
   assert.equal(badGate.status, 200, badGate.text);
+  assert.equal(badGate.json.type, "needs-you");
   assert.equal(badGate.json.gate, "none");
+  assert.equal(badGate.json.gateAmbiguous, true);
   assert.equal(badGate.json.warning, NEEDS_YOU_GATE_WARNING);
   assert.equal("summary" in badGate.json, false);
 
@@ -244,17 +305,36 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
   });
   assert.equal(vsMissing.status, 200, vsMissing.text);
   assert.equal(vsMissing.json.ok, true);
+  assert.ok(vsMissing.json.decisionId, "missing gate fails closed to a Decision Desk card");
+  assert.equal(vsMissing.json.entry.type, "needs-you");
+  assert.equal(vsMissing.json.entry.chatFyi, undefined);
   assert.equal(vsMissing.json.entry.gate, "none");
   assert.equal(vsMissing.json.warning, NEEDS_YOU_GATE_WARNING);
   assert.equal("summary" in vsMissing.json.entry, false);
   assert.equal("warning" in vsMissing.json.entry, false);
+
+  const vsExplicitNone = await reqJson("POST", "/__vibesquad/vs-log", {
+    teamId: "sq", laneId: "desk", type: "needs-you", text: "vs-log explicit none?", gate: "none",
+  });
+  assert.equal(vsExplicitNone.status, 200, vsExplicitNone.text);
+  assert.equal(vsExplicitNone.json.ok, true);
+  assert.equal(vsExplicitNone.json.decisionId, undefined);
+  assert.equal(vsExplicitNone.json.entry.type, "decision");
+  assert.equal(vsExplicitNone.json.entry.chatFyi, true);
+  assert.equal(vsExplicitNone.json.entry.gate, "none");
+  assert.equal(vsExplicitNone.json.warning, undefined);
+  assert.equal("summary" in vsExplicitNone.json.entry, false);
+  assert.equal("warning" in vsExplicitNone.json.entry, false);
 
   const vsBad = await reqJson("POST", "/__vibesquad/vs-log", {
     teamId: "sq", laneId: "desk", type: "needs-you", text: "vs-log bad gate?", gate: "nope",
   });
   assert.equal(vsBad.status, 200, vsBad.text);
   assert.equal(vsBad.json.ok, true);
+  assert.ok(vsBad.json.decisionId, "invalid gate fails safe to a Decision Desk card");
+  assert.equal(vsBad.json.entry.type, "needs-you");
   assert.equal(vsBad.json.entry.gate, "none");
+  assert.equal(vsBad.json.entry.gateAmbiguous, true);
   assert.equal(vsBad.json.warning, NEEDS_YOU_GATE_WARNING);
   assert.equal("summary" in vsBad.json.entry, false);
 
@@ -263,19 +343,22 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
   });
   assert.equal(vsValid.status, 200, vsValid.text);
   assert.equal(vsValid.json.ok, true);
+  assert.ok(vsValid.json.decisionId);
   assert.equal(vsValid.json.entry.gate, "tierA-security");
   assert.equal(vsValid.json.warning, undefined);
   assert.equal("summary" in vsValid.json.entry, false);
 
   const logPath = path.join(HOME, "teams", "sq", "log.jsonl");
   const diskLines = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  assert.equal(diskLines.find((e) => e.text === "Legacy route no gate?")?.gate, "none");
-  assert.equal(diskLines.find((e) => e.text === "vs-log no gate?")?.gate, "none");
+  assert.equal(diskLines.find((e) => e.text === "Legacy route no gate?")?.type, "needs-you");
+  assert.equal(diskLines.find((e) => e.text === "vs-log no gate?")?.type, "needs-you");
+  assert.equal(diskLines.find((e) => e.chatFyi && e.text.includes("Explicit none route?"))?.gate, "none");
+  assert.equal(diskLines.find((e) => e.chatFyi && e.text.includes("vs-log explicit none?"))?.gate, "none");
   assert.equal(diskLines.find((e) => e.text === "vs-log bad gate?")?.gate, "none");
   assert.equal(diskLines.find((e) => e.text === "vs-log valid gate?")?.gate, "tierA-security");
-  assert.equal("warning" in diskLines.find((e) => e.text === "vs-log no gate?"), false);
+  assert.equal("warning" in diskLines.find((e) => e.chatFyi && e.text.includes("vs-log explicit none?")), false);
 
-  // Reader fallback: old log entries written without gate still read as "none",
+  // Reader fallback: old log entries written without gate still read as "none" and stay open (ambiguous legacy),
   // and legacy master-push/scope-change gates stay preserved on read (idea-4603).
   writeFileSync(
     logPath,
@@ -294,8 +377,11 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
   });
   const openGated = open.find((i) => i.rawText === "Buy domain?");
   const openBad = open.find((i) => i.rawText === "Bad gate still logged?");
-  const openPlain = open.find((i) => i.rawText === "Plain free-text escalation");
+  const openVsBad = open.find((i) => i.rawText === "vs-log bad gate?");
+  const openPlain = open.find((i) => i.rawText.includes("Plain free-text escalation"));
+  const openMissing = open.find((i) => i.rawText === "Missing gate free-text escalation");
   const openVsMissing = open.find((i) => i.rawText === "vs-log no gate?");
+  const openVsExplicitNone = open.find((i) => i.rawText.includes("vs-log explicit none?"));
   const openLegacy = open.find((i) => i.rawText === "Old entry without gate");
   const openLegacyPush = open.find((i) => i.rawText === "Old master-push entry");
   const openLegacyScope = open.find((i) => i.rawText === "Old scope-change entry");
@@ -303,9 +389,11 @@ test("idea-4492: gate validation, normalization, warnings, HTTP storage, and Dec
   assert.equal(openGated?.structured, false);
   assert.equal(openBad?.gate, "none");
   assert.equal(openBad?.structured, false);
-  assert.equal(openPlain?.gate, "none");
+  assert.equal(openVsBad?.gate, "none");
+  assert.equal(openPlain, undefined);
+  assert.equal(openMissing?.gate, "none");
   assert.equal(openVsMissing?.gate, "none");
-  assert.equal(openVsMissing?.structured, false);
+  assert.equal(openVsExplicitNone, undefined);
   assert.equal(openLegacy?.gate, "none");
   assert.equal(openLegacyPush?.gate, "master-push");
   assert.equal(openLegacyScope?.gate, "scope-change");
@@ -348,7 +436,7 @@ test("CLI `vs log needs-you` writes structured entry, keeps free-text unchanged,
 
   const help = spawnSync(process.execPath, [cliPath, "--help"], { env, encoding: "utf8" });
   assert.equal(help.status, 0);
-  assert.match(help.stdout, /vs log needs-you.*--gate secrets\|delete\|money\|tierA-security\|irreversible\|public-outward.*--decides.*--lean.*--alt.*--kind/);
+  assert.match(help.stdout, /vs log needs-you.*--gate secrets\|delete\|money\|tierA-security\|irreversible\|public-outward\|none.*--decides.*--lean.*--alt.*--kind/);
 
   const structured = spawnSync(
     process.execPath,
@@ -375,15 +463,34 @@ test("CLI `vs log needs-you` writes structured entry, keeps free-text unchanged,
   assert.equal(parsed.kind, "yesno");
   assert.equal(parsed.gate, "public-outward");
 
-  const freeText = spawnSync(
+  const freeTextMissing = spawnSync(
     process.execPath,
     [cliPath, "log", "needs-you", "Legacy free text", "--team", "sq", "--lane", "desk"],
     { env, encoding: "utf8" },
   );
+  assert.equal(freeTextMissing.status, 0, freeTextMissing.stderr);
+  assert.match(freeTextMissing.stderr, /warning:.*hard gates only.*R13/);
+  const freeMissingParsed = JSON.parse(freeTextMissing.stdout.trim());
+  assert.equal(freeMissingParsed.type, "needs-you");
+  assert.equal(freeMissingParsed.chatFyi, undefined);
+  assert.equal(freeMissingParsed.text, "Legacy free text");
+  assert.equal(freeMissingParsed.gate, "none");
+  assert.equal("decides" in freeMissingParsed, false);
+  assert.equal("kind" in freeMissingParsed, false);
+  assert.equal("summary" in freeMissingParsed, false);
+
+  const freeText = spawnSync(
+    process.execPath,
+    [cliPath, "log", "needs-you", "Ordinary free text", "--gate", "none", "--team", "sq", "--lane", "desk"],
+    { env, encoding: "utf8" },
+  );
   assert.equal(freeText.status, 0, freeText.stderr);
-  assert.match(freeText.stderr, /warning:.*hard gates only.*R13/);
+  assert.ok(freeText.stderr.includes(NEEDS_YOU_NO_CARD_NOTICE), freeText.stderr);
+  assert.doesNotMatch(freeText.stderr, /warning:/);
   const freeParsed = JSON.parse(freeText.stdout.trim());
-  assert.equal(freeParsed.text, "Legacy free text");
+  assert.equal(freeParsed.type, "decision");
+  assert.equal(freeParsed.chatFyi, true);
+  assert.match(freeParsed.text, /FYI — going ahead on lean — Ordinary free text/);
   assert.equal("decides" in freeParsed, false);
   assert.equal("kind" in freeParsed, false);
   assert.equal("summary" in freeParsed, false);
@@ -397,7 +504,9 @@ test("CLI `vs log needs-you` writes structured entry, keeps free-text unchanged,
   assert.equal(unknownGate.status, 0, unknownGate.stderr);
   assert.match(unknownGate.stderr, /warning:.*hard gates only.*R13/);
   const unknownParsed = JSON.parse(unknownGate.stdout.trim());
+  assert.equal(unknownParsed.type, "needs-you");
   assert.equal(unknownParsed.gate, "none");
+  assert.equal(unknownParsed.gateAmbiguous, true);
   assert.equal("summary" in unknownParsed, false);
 
   const canonGate = spawnSync(
@@ -464,7 +573,126 @@ test("CLI `vs log needs-you` writes structured entry, keeps free-text unchanged,
   assert.ok(stored, "structured entry persisted in log.jsonl");
   assert.equal(stored.kind, "yesno");
   assert.equal(stored.gate, "public-outward");
-  const storedFree = lines.find((e) => e.ts === freeParsed.ts && e.text === "Legacy free text");
-  assert.ok(storedFree, "free-text CLI entry persisted in log.jsonl");
+  const storedFree = lines.find((e) => e.ts === freeParsed.ts && e.chatFyi && e.text.includes("Ordinary free text"));
+  assert.ok(storedFree, "explicit gate=none CLI FYI entry persisted in log.jsonl");
+  assert.equal(storedFree.type, "decision");
   assert.equal(storedFree.gate, "none");
+  const storedMissing = lines.find((e) => e.ts === freeMissingParsed.ts && e.text === "Legacy free text");
+  assert.ok(storedMissing, "omitted-gate CLI ask persisted as fail-closed needs-you in log.jsonl");
+  assert.equal(storedMissing.type, "needs-you");
+});
+
+test("D0a/H1 fail-closed validation: omitted gate, SPAWN HOLD, blank/ambiguous/legacy gates, malformed refs, protected topics, and system agents stay on Decide; explicit gate=none routes ordinary asks to FYI", () => {
+  assert.equal(classifyNeedsYouGate(undefined), "missing");
+  assert.equal(classifyNeedsYouGate(null), "missing");
+  assert.equal(classifyNeedsYouGate("none"), "none");
+  assert.equal(classifyNeedsYouGate("NONE"), "none");
+  assert.equal(classifyNeedsYouGate("money"), "hard");
+  assert.equal(classifyNeedsYouGate("public-outward"), "hard");
+  assert.equal(classifyNeedsYouGate(""), "invalid");
+  assert.equal(classifyNeedsYouGate("   "), "invalid");
+  assert.equal(classifyNeedsYouGate(123), "invalid");
+  assert.equal(classifyNeedsYouGate("master-push"), "invalid");
+  assert.equal(classifyNeedsYouGate("scope-change"), "invalid");
+  assert.equal(classifyNeedsYouGate("bogus"), "invalid");
+
+  // H1 structural rule: missing gate / free-form text is NOT positive evidence that an ask is ordinary.
+  for (const text of [
+    "Use 6px border radius on tabs?",
+    "Pushing to master now?",
+    "Merge to master and deploy?",
+    "Drop the prod bucket?",
+    "Send email to customer?",
+    "Rotate the AWS cert?",
+  ]) {
+    assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", text, agent: "rn-lead1" }), false, `omitted gate must fail closed: ${text}`);
+    assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: null, text, agent: "rn-lead1" }), false, `null gate must fail closed: ${text}`);
+  }
+
+  // Explicit gate="none" on ordinary reversible ask -> FYI
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Use 6px border radius on tabs?", agent: "rn-lead1" }), true);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "NONE", text: "Reorder lane columns?", agent: "rn-lead1" }), true);
+
+  // H1: SPAWN HOLD and billing/overage/balance notices never downgrade to FYI even with explicit gate="none"
+  assert.equal(isOrdinaryNewNeedsYou({
+    type: "needs-you",
+    gate: "none",
+    text: "SPAWN HOLD lane desk: last 3 worker spawns failed at start (w1, w2, w3; last: crash). spawn_worker refused until 5:00 PM EST (~10 min).",
+    agent: "rn-lead1",
+  }), false);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Raise paid overage cap?", agent: "rn-lead1" }), false);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Provider balance is low", agent: "rn-lead1" }), false);
+
+  // Ambiguous/blank/legacy/hard gates fail closed
+  for (const gate of ["", "   ", "bogus", "master-push", "scope-change", "money", "secrets", "delete", "tierA-security", "irreversible", "public-outward", 42]) {
+    assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate, text: "Ordinary wording?", agent: "rn-lead1" }), false, `gate=${String(gate)} must fail closed`);
+  }
+
+  // Protected topics fail closed even with explicit gate="none" (defense-in-depth)
+  for (const text of [
+    "Push wave 4G to origin/master?",
+    "Run irreversible migration?",
+    "Post public-outward announcement?",
+    "Message third-party vendor?",
+    "Call external service webhook?",
+    "Approve remote-gui launch?",
+    "Revoke paired device?",
+    "Approve pairing request?",
+  ]) {
+    assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text, agent: "rn-lead1" }), false, `protected text must fail closed: ${text}`);
+  }
+
+  // System agents, malformed refs, sensitive/button-only refs, and structural markers fail closed even with gate="none"
+  for (const agent of ["vibesquad-server", "model-drift", "runner", "server"]) {
+    assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Ordinary wording?", agent }), false, `system agent ${agent} must fail closed`);
+  }
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Ordinary wording?", refs: "secret:key" }), false);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Ordinary wording?", refs: [123] }), false);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Ordinary wording?", refs: ["remote-gui:gui-1"] }), false);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Ordinary wording?", refs: ["spawn-hold:desk"] }), false);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Ordinary wording?", askNonce: "n1" }), false);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Ordinary wording?", slot: "my-slot" }), false);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Ordinary wording?", replaces: "ny-00000000000000000000" }), false);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Ordinary wording?", cardType: "owner-confirm" }), false);
+  assert.equal(isOrdinaryNewNeedsYou({ type: "needs-you", gate: "none", text: "Ordinary wording?", kind: "action" }), false);
+
+  // L2: formatChatFyiText is strictly bounded to NEEDS_YOU_CHAT_FYI_MAX_TEXT (600) on both new-ask and legacy-migration paths
+  const boundedNew = formatChatFyiText("a".repeat(400), "b".repeat(400));
+  assert.equal(boundedNew.length <= NEEDS_YOU_CHAT_FYI_MAX_TEXT, true, `expected <= ${NEEDS_YOU_CHAT_FYI_MAX_TEXT}, got ${boundedNew.length}`);
+  assert.ok(boundedNew.endsWith("…"));
+  const boundedLegacy = formatChatFyiText("a".repeat(400), "b".repeat(400), { movedFromLegacy: true });
+  assert.equal(boundedLegacy.length <= NEEDS_YOU_CHAT_FYI_MAX_TEXT, true, `expected <= ${NEEDS_YOU_CHAT_FYI_MAX_TEXT}, got ${boundedLegacy.length}`);
+  assert.ok(boundedLegacy.endsWith("… (moved to chat)"));
+});
+
+test("D0b legacy preservation: no silent historical closes — all stored legacy needs-you rows stay visible on Decision Desk", async () => {
+  const migHome = tmp("vs-d0b-mig-");
+  const teamDir = path.join(migHome, "teams", "mig");
+  mkdirSync(teamDir, { recursive: true });
+  const nowIso = new Date().toISOString();
+  const seed = [
+    { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "none", gateExplicitNone: true, summary: "Use rounded corners on tabs?", do: "Use 6px radius", text: "Use rounded corners on tabs?", refs: [] },
+    { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "none", text: "Ship wave 4G?", refs: [] },
+    { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", text: "Pre-gate ambiguous ask", refs: [] },
+    { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "none", gateExplicitNone: true, text: "Push wave 4G to origin/master?", refs: [] },
+    { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "master-push", text: "Push reviewed wave?", refs: [] },
+    { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "none", gateExplicitNone: true, cardType: "owner-confirm", payload: { ok: true }, text: "Confirm ownership transfer", refs: [] },
+    { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "none", gateExplicitNone: true, slot: "living-ask", text: "Living slot ask", refs: [] },
+    { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "bogus", text: "Invalid gate legacy ask", refs: [] },
+    { ts: nowIso, agent: "vibesquad-server", lane: "desk", team: "mig", type: "needs-you", gate: "none", gateExplicitNone: true, text: "Relay flood lock triggered", refs: [] },
+  ];
+  const logPath = path.join(teamDir, "log.jsonl");
+  const initialRaw = seed.map((e) => JSON.stringify(e)).join("\n") + "\n";
+  writeFileSync(logPath, initialRaw, "utf8");
+  const teams = [{ id: "mig", name: "Mig", lanes: [{ id: "desk", name: "Desk" }] }];
+  const expectedTexts = seed.map((e) => e.text);
+
+  const open1 = await collectOpenDecisions({ teams, agents: [], homeDir: migHome });
+  assert.deepEqual(open1.map((i) => i.rawText), expectedTexts, "every legacy ask stays visible with no silent historical closes");
+  assert.equal(readFileSync(logPath, "utf8"), initialRaw, "collectOpenDecisions never appends silent closes to stored logs");
+
+  const index = createOpenAskIndex();
+  const idxOpen = await index.collectOpenDecisions({ teams, agents: [], homeDir: migHome, closedIds: new Set() });
+  assert.deepEqual(idxOpen.map((i) => i.rawText), expectedTexts, "openAskIndex preserves every legacy ask with no silent closes");
+  assert.equal(readFileSync(logPath, "utf8"), initialRaw, "openAskIndex never appends silent closes to stored logs");
 });

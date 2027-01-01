@@ -7,7 +7,7 @@
 //       -> JSON { findings: [...], w1: [...], trust: [...], prefs: [...] } and readable summaries on stderr.
 //   node scripts/audit-perfection.mjs file <findings.json|-> [--dry-run]
 //       -> files each finding as one inbox item (lane perfection, source "audit:perfection"), deduped against OPEN items and keys archived/rejected in the last 14 days.
-// A finding is { key, text, evidence, risky? }. `key` is the stable dedupe id; risky/owner-only ones also go to `vs log needs-you`.
+// A finding is { key, text, evidence, risky?, gate? }. `key` is the stable dedupe id; risky/owner-only ones also go to `vs log needs-you`.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, fork, spawn } from 'node:child_process';
 import { killTree } from '../runner/spawn.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards, buildConciseTitle } from '../server/inbox.mjs';
+import { normalizeNeedsYouGate } from '../server/needs-you-fields.mjs';
 import { canonicalFamily, catalogFallbacks, crossLineProviderOf, lineageOfModel, poolOfRun, registryRow } from '../server/provider-registry.mjs';
 import { buildCatalog, probeModelLists } from '../server/providers-catalog.mjs';
 import { loadTierLadder, routeProviderFamily, stakesLadderPath } from '../server/stakes-ladder.mjs';
@@ -87,7 +88,7 @@ export function fileFindings(findings, { baseHome, dryRun = false, needsYou = ()
   if (!dryRun) {
     if (lines.length) addInboxCards({ ideas: lines, laneId: auditLaneId(), teamId: 'vibesquad', source: AUDIT_SOURCE, baseHome });
     for (const u of updated) triageInboxCards({ action: 'update', cardId: u.id, patch: { text: renderFinding(u.finding), title: buildConciseTitle(renderFinding(u.finding)) }, baseHome });
-    for (const f of filed) if (f.risky) needsYou(renderFinding(f));
+    for (const f of filed) if (f.risky) needsYou(renderFinding(f), f);
   }
   return {
     filed: filed.map((f, i) => ({ key: f.key, risky: !!f.risky, text: lines[i] })),
@@ -383,9 +384,22 @@ function parseArgs(argv) {
   return a;
 }
 
-function vsNeedsYou(text) {
+/**
+ * Build `vs log needs-you` CLI args for a risky external audit finding:
+ * forward a genuine explicit hard gate when present; otherwise retain owner escalation
+ * for uncertain risky findings via the existing fail-closed ambiguous-gate path
+ * without inventing a hard-gate classification.
+ */
+export function buildNeedsYouArgs(text, finding = null) {
+  const rawGate = typeof finding?.gate === 'string' ? finding.gate.trim() : '';
+  const canonicalGate = normalizeNeedsYouGate(rawGate);
+  const gate = canonicalGate || (rawGate && rawGate.toLowerCase() !== 'none' && !rawGate.startsWith('-') ? rawGate : 'uncertain');
+  return ['log', 'needs-you', `perfection audit: ${String(text).slice(0, 300)}`, '--gate', gate];
+}
+
+function vsNeedsYou(text, finding = null) {
   const vs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'cli', 'vs.mjs');
-  try { execFileSync(process.execPath, [vs, 'log', 'needs-you', `perfection audit: ${text.slice(0, 300)}`], { stdio: 'ignore' }); }
+  try { execFileSync(process.execPath, [vs, ...buildNeedsYouArgs(text, finding)], { stdio: 'ignore' }); }
   catch (e) { console.error(`needs-you log failed: ${e?.message ?? e}`); }
 }
 

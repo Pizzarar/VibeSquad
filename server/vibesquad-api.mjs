@@ -122,7 +122,7 @@ import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
 import { addSlotPredecessor, claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, LOG_CLOSE_NOT_OPEN, logItemId, recordDecisionSupersession, resolveLogClose, validateDuplicateOf } from "./decisions.mjs";
-import { needsYouWarnings } from "./needs-you-fields.mjs";
+import { NEEDS_YOU_NO_CARD_NOTICE, needsYouWarnings } from "./needs-you-fields.mjs";
 import { handlePushAct, handlePushPending } from "./push-actions.mjs";
 import { nativePushEnabled } from "./push-flag.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
@@ -1132,7 +1132,7 @@ async function handleLog(req, res, opts = {}) {
         reviewOverrideAuthority,
       });
       const warning = needsYouWarnings(entry.type, entry.text, entry).join("; ");
-      return sendJson(res, 200, { ...entry, ...(warning ? { warning } : {}) });
+      return sendJson(res, 200, { ...entry, ...(entry.chatFyi ? { note: NEEDS_YOU_NO_CARD_NOTICE } : {}), ...(warning ? { warning } : {}) });
     }
     res.statusCode = 405;
     res.end();
@@ -2050,6 +2050,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
           gate: body.gate,
           action: body.action,
           slot,
+          replaces: replaces || undefined,
           // Two identical asks logged in the same millisecond still need different Desk IDs.
           askNonce: supersedes ? randomUUID() : undefined,
           ...logCloseFields(close, dupOf),
@@ -2065,7 +2066,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         : {};
       const entry = slotUpdate ? { ...resEntry.entry, slotUpdate } : resEntry.entry;
       const warning = needsYouWarnings(resEntry.entry?.type, resEntry.entry?.text, resEntry.entry).join("; ");
-      return sendJson(res, 200, { ok: true, entry, ...(decisionId ? { decisionId } : {}), ...(warning ? { warning } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
+      return sendJson(res, 200, { ok: true, entry, ...(decisionId ? { decisionId } : {}), ...(entry?.chatFyi ? { note: NEEDS_YOU_NO_CARD_NOTICE } : {}), ...(warning ? { warning } : {}), ...(close ? { close } : {}), ...(warnings?.length ? { warnings } : {}) }); // idea-242 L1: no host log path in the answer
     }
     res.statusCode = 405;
     res.end();

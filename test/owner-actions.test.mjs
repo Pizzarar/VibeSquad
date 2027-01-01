@@ -330,8 +330,16 @@ test("unknown verbs and extra action fields are refused; free text never builds 
   const postedPreview = await request(previewPath(posted.decisionId), 200);
   assert.deepEqual(postedPreview.preview.targets, preview.targets);
   assert.equal(JSON.stringify(postedPreview).includes(text), false);
-  const plain = await request("/vs-log", 200, { headers: agent, body: { type: "needs-you", text } });
-  await request(previewPath(plain.decisionId), 404);
+  const gatedPlain = await request("/vs-log", 200, { headers: agent, body: { type: "needs-you", text, gate: "irreversible" } });
+  assert.ok(gatedPlain.decisionId, "explicit genuine gate creates a Decision Desk card");
+  await request(previewPath(gatedPlain.decisionId), 404);
+  const gatelessPlain = await request("/vs-log", 200, { headers: agent, body: { type: "needs-you", text } });
+  assert.ok(gatelessPlain.decisionId, "omitted gate fails closed to a Decision Desk card");
+  await request(previewPath(gatelessPlain.decisionId), 404);
+  const ordinaryFyi = await request("/vs-log", 200, { headers: agent, body: { type: "needs-you", text: "Use 6px tab radius?", gate: "none" } });
+  assert.equal(ordinaryFyi.decisionId, undefined, "explicit gate=none ordinary ask routes to FYI with no card");
+  assert.equal(ordinaryFyi.entry.type, "decision");
+  assert.equal(ordinaryFyi.entry.chatFyi, true);
 });
 
 function catchUpRepo(t, name) {
