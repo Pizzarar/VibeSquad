@@ -14,13 +14,13 @@ import {
   BALANCE_CAP_TTL_MS, BALANCE_CONFIRM_WINDOW_MS, BALANCE_ERROR_RE, BALANCE_FIRST_TTL_MS, BINARY_CAP_TTL_MS, PROVIDER_ERROR_MAX_CHARS, SPAWN_FAIL_WINDOW_MS, UPSTREAM_CAP_TTL_MS,
   RunnerBackend, capProviderOnUpstreamExit, noteBalanceStrike, providerFaultOf, reduceTurn, spawnOutcomeOf,
 } from "../server/backend/runner-backend.mjs";
-import { openDecisions } from "../server/decisions.mjs";
+import { openDecisions, mayCloseItem } from "../server/decisions.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { PAYMENT_REQUIRED, isBillingError } from "../runner/provider-limit.mjs";
 import { normalizeProviderFamily, readCappedProviders, setProviderCapped } from "../server/provider-failover.mjs";
 import {
-  FAIL_STREAK_COOLDOWN_MAX_MS, FAIL_STREAK_COOLDOWN_MS, FAIL_STREAK_MAX,
-  claimHoldNotice, holdText, laneSpawnHold, markHoldNoticeClosed, noteLaneSpawnOutcome, recordHoldNotice, releaseHoldNotice, spawnStreakPath, stepLaneStreak,
+  FAIL_STREAK_COOLDOWN_MAX_MS, FAIL_STREAK_COOLDOWN_MS, FAIL_STREAK_MAX, HOLD_CLOSE_LEASE_MS, HOLD_CLOSE_MAX_ATTEMPTS,
+  claimHoldNotice, claimPendingHoldCloses, holdText, laneSpawnHold, markHoldNoticeClosed, noteLaneSpawnOutcome, recordHoldNotice, releaseHoldNotice, releaseHoldNoticeClose, spawnStreakPath, stepLaneStreak,
 } from "../server/spawn-streak.mjs";
 import { spawnErrorMessage } from "../runner/spawn.mjs";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
@@ -639,4 +639,346 @@ test("idea-4638 M1: legacy hold record without billing fields falls back to last
   assert.equal(laneSpawnHold({ team: "mx", lane: "legacy-billing", now }, { file })?.billing, true);
   assert.equal(laneSpawnHold({ team: "mx", lane: "legacy-other", now }, { file })?.billing, false);
   assert.equal(laneSpawnHold({ team: "mx", lane: "explicit-false", now }, { file })?.billing, false);
+});
+
+// ---- idea-4642 L1/L2 + idea-4643 L1/L3 ----
+
+test("idea-4642 L1: owner-shell billing hold logs and closes as vibesquad-server, never the owner", async () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  await holdLane(home, "feat", "Insufficient credits on OpenRouter");
+
+  const loggedEntries = [];
+  const ownerCtx = createContext({
+    env: { VIBESQUAD_HOME: home, VS_EXP6_END: "2999-01-01T00:00:00Z" },
+    identity: { team: "mx", lane: "feat" },
+    cwd: "/w",
+    now: () => Date.parse("2026-12-14T05:00:00Z"),
+    teams: TEAMS,
+    loadProfiles: async () => USER_PROFILES,
+    withBackend: async (_t, fn) => fn({ createAgent: async () => assert.fail("held"), sendAgentPrompt: async () => {}, fetchAgents: async () => ({ entries: [] }) }),
+    findLiveLeads: async () => [],
+    writeLog: async (entry) => {
+      assert.equal(entry.agent, "vibesquad-server", "owner shell notice must attribute to vibesquad-server");
+      const res = appendVsLogEntry({ teamId: entry.team, laneId: entry.lane, ...entry }, { homeDir: home });
+      loggedEntries.push(res.entry);
+      return res.entry;
+    },
+  });
+  assert.match((await callError(spawn(ownerCtx, { team: "mx", lane: "feat" }))) ?? "", /SPAWN HOLD/);
+  assert.equal(loggedEntries.length, 1);
+  assert.equal(loggedEntries[0].agent, "vibesquad-server");
+  assert.equal(loggedEntries[0].type, "needs-you");
+  assert.equal(loggedEntries[0].gate, "money");
+
+  const openBefore = openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: loggedEntries }], agents: [], teams: TEAMS });
+  assert.equal(openBefore.length, 1);
+  const cardId = openBefore[0].id;
+
+  const rb = new RunnerBackend({ client: { home: path.join(home, "runner") }, hooks: false, buildPrefix: async () => "" });
+  rb.spawnStreakFile = file;
+  rb.homeDir = home;
+  rb.appendLog = (entry, opts) => {
+    const res = appendVsLogEntry(entry, opts);
+    loggedEntries.push(res.entry);
+    return res;
+  };
+  await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-ok1", outcome: "completed" });
+  const closeEntry = loggedEntries.find((e) => e.type === "decision");
+  assert.ok(closeEntry);
+  assert.equal(closeEntry.agent, "vibesquad-server");
+  assert.deepEqual(closeEntry.closes, [cardId]);
+  assert.equal(openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: loggedEntries }], agents: [], teams: TEAMS }).length, 0);
+});
+
+test("idea-4642 L1: legacy owner-authored ('you') money card closes as vibesquad-server and leaves Decision Desk; button-only stays protected", async () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  const now = Date.now();
+  const loggedEntries = [];
+  const ask = appendVsLogEntry({
+    teamId: "mx", laneId: "feat", agent: "you", type: "needs-you", gate: "money",
+    text: "SPAWN HOLD lane feat: legacy card",
+  }, { homeDir: home }).entry;
+  loggedEntries.push(ask);
+  const cardId = openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: loggedEntries }], agents: [], teams: TEAMS })[0].id;
+  writeFileSync(file, JSON.stringify({
+    lanes: {
+      "mx:feat": {
+        fails: [], ok: [], trips: 0, heldUntil: 0,
+        pendingCloses: [{ decisionId: cardId, agent: "you", team: "mx", lane: "feat" }],
+      },
+    },
+  }));
+  const rb = new RunnerBackend({ client: { home: path.join(home, "runner") }, hooks: false, buildPrefix: async () => "" });
+  rb.spawnStreakFile = file;
+  rb.homeDir = home;
+  rb.appendLog = (entry, opts) => {
+    const res = appendVsLogEntry(entry, opts);
+    loggedEntries.push(res.entry);
+    return res;
+  };
+  await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-ok1", outcome: "completed" });
+  const closeEntry = loggedEntries.find((e) => e.type === "decision");
+  assert.ok(closeEntry);
+  assert.equal(closeEntry.agent, "vibesquad-server", "must never write automatic close as owner");
+  assert.equal(openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: loggedEntries }], agents: [], teams: TEAMS }).length, 0);
+  // Button-only approval cards must never be closable by vibesquad-server.
+  assert.equal(mayCloseItem("vibesquad-server", { id: cardId, squad: "mx", lane: "feat", askerId: "you", gate: "money", rawText: "SPAWN HOLD lane feat: legacy card", buttonOnly: true }, { byId: new Map(), teams: TEAMS, ownerNames: ["you"], squad: "mx" }), false);
+});
+
+test("idea-4642 M2: vibesquad-server may only close same-Squad SPAWN HOLD money cards asked by vibesquad-server or owner", () => {
+  const ctx = { byId: new Map(), teams: TEAMS, ownerNames: ["you"], squad: "mx" };
+  const base = { id: `ny-${"e".repeat(20)}`, squad: "mx", lane: "feat", askerId: "vibesquad-server", gate: "money", rawText: "SPAWN HOLD lane feat: last 3 worker spawns failed" };
+  // Allowed: vibesquad-server or owner name, gate money, SPAWN HOLD text, same Squad.
+  assert.equal(mayCloseItem("vibesquad-server", base, ctx), true);
+  assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId: "you" }, ctx), true);
+  // Negative: secrets, delete, tierA-security, another Squad (and missing squad), non-spawn-hold money card.
+  for (const askerId of ["vibesquad-server", "you"]) {
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId, gate: "secrets" }, ctx), false, `secrets (${askerId})`);
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId, gate: "delete" }, ctx), false, `delete (${askerId})`);
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId, gate: "tierA-security" }, ctx), false, `tierA (${askerId})`);
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId, squad: "other" }, ctx), false, `other squad (${askerId})`);
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId }, { byId: new Map(), teams: TEAMS, ownerNames: ["you"] }), false, `missing squad (${askerId})`);
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId, rawText: "Approve billing invoice #42" }, ctx), false, `non-spawn-hold money (${askerId})`);
+  }
+  assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId: "rn-worker1" }, ctx), false, "agent-asked card");
+  assert.equal(mayCloseItem("vibesquad-server", base, { ...ctx, byId: new Map([["vibesquad-server", { id: "vibesquad-server" }]]) }), false, "registered agent with reserved id");
+
+  // Verify end-to-end through openDecisions: vibesquad-server decision --closes cannot close forbidden cards.
+  const home = spawnHome();
+  const secretsCard = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "vibesquad-server", type: "needs-you", gate: "secrets", text: "SPAWN HOLD lane feat: rotate key" }, { homeDir: home }).entry;
+  const deleteCard = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "you", type: "needs-you", gate: "delete", text: "SPAWN HOLD lane feat: drop table" }, { homeDir: home }).entry;
+  const tierACard = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "you", type: "needs-you", gate: "tierA-security", text: "SPAWN HOLD lane feat: auth policy" }, { homeDir: home }).entry;
+  const invoiceCard = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "vibesquad-server", type: "needs-you", gate: "money", text: "Approve billing invoice #42" }, { homeDir: home }).entry;
+  const otherSquadCard = appendVsLogEntry({ teamId: "other", laneId: "feat", agent: "vibesquad-server", type: "needs-you", gate: "money", text: "SPAWN HOLD lane feat: other squad" }, { homeDir: home }).entry;
+  const mxCards = [secretsCard, deleteCard, tierACard, invoiceCard];
+  const ids = [
+    ...mxCards.map((e) => openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: [e] }], agents: [], teams: TEAMS })[0].id),
+    openDecisions({ squads: [{ id: "other", name: "Other", entries: [otherSquadCard] }], agents: [], teams: TEAMS })[0].id,
+  ];
+  const closeEntry = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "vibesquad-server", type: "decision", text: "auto close attempt", closes: ids }, { homeDir: home }).entry;
+  const stillOpen = openDecisions({
+    squads: [
+      { id: "mx", name: "Matrix", entries: [...mxCards, closeEntry] },
+      { id: "other", name: "Other", entries: [otherSquadCard] },
+    ],
+    agents: [],
+    teams: TEAMS,
+  });
+  assert.equal(stillOpen.length, 5, "all five protected cards must stay open");
+});
+
+test("idea-4642 L2: clear-before-record race queues notice to pendingCloses and closes once; replay after close is ignored", async () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  await holdLane(home, "feat", "Insufficient credits on OpenRouter");
+  const hold1 = laneSpawnHold({ team: "mx", lane: "feat" }, { file });
+  assert.equal(await claimHoldNotice({ team: "mx", lane: "feat" }, { file }), true);
+
+  const ask = appendVsLogEntry({
+    teamId: "mx", laneId: "feat", agent: "vibesquad-server", type: "needs-you", gate: "money",
+    text: holdText("feat", hold1),
+  }, { homeDir: home }).entry;
+  const loggedEntries = [ask];
+  const cardId = openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: loggedEntries }], agents: [], teams: TEAMS })[0].id;
+
+  const rb = new RunnerBackend({ client: { home: path.join(home, "runner") }, hooks: false, buildPrefix: async () => "" });
+  rb.spawnStreakFile = file;
+  rb.homeDir = home;
+  rb.appendLog = (entry, opts) => {
+    const res = appendVsLogEntry(entry, opts);
+    loggedEntries.push(res.entry);
+    return res;
+  };
+
+  // Hold clears BEFORE recordHoldNotice runs.
+  await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-clear-first", outcome: "completed" });
+  assert.equal(loggedEntries.filter((e) => e.type === "decision").length, 0);
+
+  // Delayed recordHoldNotice must NOT drop the id: it queues directly into pendingCloses.
+  assert.equal(await recordHoldNotice({ team: "mx", lane: "feat", decisionId: cardId, agent: "vibesquad-server", teamId: "mx", laneId: "feat", holdUntil: hold1.until }, { file }), true);
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).lanes["mx:feat"].pendingCloses?.length, 1);
+
+  // Next completed outcome closes the card exactly once.
+  await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-after", outcome: "completed" });
+  assert.equal(loggedEntries.filter((e) => e.type === "decision").length, 1);
+  assert.equal(openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: loggedEntries }], agents: [], teams: TEAMS }).length, 0);
+
+  // Replaying recordHoldNotice after close is an idempotent no-op and never re-queues it.
+  assert.equal(await recordHoldNotice({ team: "mx", lane: "feat", decisionId: cardId, agent: "vibesquad-server", teamId: "mx", laneId: "feat", holdUntil: hold1.until }, { file }), false);
+  await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-replay", outcome: "completed" });
+  assert.equal(loggedEntries.filter((e) => e.type === "decision").length, 1);
+});
+
+test("idea-4642 L2: delayed recordHoldNotice for hold #1 arriving after hold #2 trips queues for close instead of attaching to hold #2", async () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  const now = Date.now();
+  await holdLane(home, "feat", "Insufficient credits");
+  const hold1 = laneSpawnHold({ team: "mx", lane: "feat" }, { file });
+  // Clear hold #1 and trip hold #2 with a different heldUntil.
+  await noteLaneSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-clear1", outcome: "completed", now: now + 10 }, { file });
+  for (let i = 1; i <= 3; i++) {
+    await noteLaneSpawnOutcome({ team: "mx", lane: "feat", agentId: `rn-h2-${i}`, outcome: "failed", error: "Insufficient credits", now: now + 20 + i }, { file });
+  }
+  await claimHoldNotice({ team: "mx", lane: "feat", now: now + 30 }, { file });
+  const hold1CardId = `ny-${"a".repeat(20)}`;
+  assert.equal(await recordHoldNotice({
+    team: "mx", lane: "feat", decisionId: hold1CardId, agent: "vibesquad-server", teamId: "mx", laneId: "feat",
+    holdUntil: hold1.until, now: now + 31,
+  }, { file }), true);
+  const rec = JSON.parse(readFileSync(file, "utf8")).lanes["mx:feat"];
+  assert.equal(rec.notices, undefined, "hold #1 notice must not attach to hold #2");
+  assert.deepEqual(rec.pendingCloses?.map((n) => n.decisionId), [hold1CardId]);
+});
+
+test("idea-4642 L2: concurrent retry claims close exactly once (no double-close)", async () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  const cardId = `ny-${"b".repeat(20)}`;
+  writeFileSync(file, JSON.stringify({
+    lanes: {
+      "mx:feat": {
+        fails: [], ok: [], trips: 0, heldUntil: 0,
+        pendingCloses: [{ decisionId: cardId, agent: "vibesquad-server", team: "mx", lane: "feat" }],
+      },
+    },
+  }));
+  const rb = new RunnerBackend({ client: { home: path.join(home, "runner") }, hooks: false, buildPrefix: async () => "" });
+  rb.spawnStreakFile = file;
+  rb.homeDir = home;
+  let writes = 0;
+  rb.appendLog = () => { writes++; return { entry: {} }; };
+
+  await Promise.all([
+    rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-c1", outcome: "completed" }),
+    rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-c2", outcome: "completed" }),
+    rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-c3", outcome: "completed" }),
+  ]);
+  assert.equal(writes, 1, "concurrent completed outcomes must write the close entry exactly once");
+  const rec = JSON.parse(readFileSync(file, "utf8")).lanes["mx:feat"];
+  assert.equal(rec.pendingCloses, undefined);
+  assert.deepEqual(rec.closedNotices, [cardId]);
+
+  // Lease expiry allows recovery if a previous holder crashed before marking closed.
+  const card2 = `ny-${"c".repeat(20)}`;
+  const t0 = Date.now();
+  writeFileSync(file, JSON.stringify({
+    lanes: {
+      "mx:feat": {
+        fails: [], ok: [], trips: 0, heldUntil: 0,
+        pendingCloses: [{ decisionId: card2, agent: "vibesquad-server", team: "mx", lane: "feat" }],
+      },
+    },
+  }));
+  const [a, b] = await Promise.all([
+    claimPendingHoldCloses({ team: "mx", lane: "feat", now: t0 }, { file }),
+    claimPendingHoldCloses({ team: "mx", lane: "feat", now: t0 }, { file }),
+  ]);
+  assert.equal(a.length + b.length, 1);
+  assert.equal((await claimPendingHoldCloses({ team: "mx", lane: "feat", now: t0 + HOLD_CLOSE_LEASE_MS - 1 }, { file })).length, 0);
+  assert.equal((await claimPendingHoldCloses({ team: "mx", lane: "feat", now: t0 + HOLD_CLOSE_LEASE_MS + 1 }, { file })).length, 1);
+});
+
+test("idea-4643 L1: legacy hold (rec.billing unset) followed by a billing:false failure stays billing:true", async () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  const now = Date.now();
+  writeFileSync(file, JSON.stringify({
+    lanes: {
+      "mx:legacy-then-nonbilling": {
+        trips: 1,
+        heldUntil: now + FAIL_STREAK_COOLDOWN_MS,
+        fails: [
+          { id: "rn-1", at: now - 3, error: "Insufficient Balance" },
+          { id: "rn-2", at: now - 2, error: "Insufficient Balance" },
+          { id: "rn-3", at: now - 1, error: "Insufficient Balance" },
+        ],
+      },
+      "mx:rec-billing-false": {
+        trips: 1,
+        billing: false,
+        heldUntil: now + FAIL_STREAK_COOLDOWN_MS,
+        fails: [
+          { id: "rn-a", at: now - 2, error: "Insufficient Balance", billing: true },
+          { id: "rn-b", at: now - 1, error: "claude binary not found", billing: false },
+        ],
+      },
+    },
+  }));
+  await noteLaneSpawnOutcome({
+    team: "mx", lane: "legacy-then-nonbilling", agentId: "rn-4", outcome: "failed",
+    error: "request timed out", billing: false, now,
+  }, { file });
+  assert.equal(laneSpawnHold({ team: "mx", lane: "legacy-then-nonbilling", now }, { file })?.billing, true);
+  assert.equal(laneSpawnHold({ team: "mx", lane: "rec-billing-false", now }, { file })?.billing, false);
+});
+
+test("idea-4643 L3: failed outcomes do not retry pendingCloses, and persistent failures stop at HOLD_CLOSE_MAX_ATTEMPTS", async () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  const cardId = `ny-${"d".repeat(20)}`;
+  writeFileSync(file, JSON.stringify({
+    lanes: {
+      "mx:feat": {
+        fails: [], ok: [], trips: 0, heldUntil: 0,
+        pendingCloses: [{ decisionId: cardId, agent: "vibesquad-server", team: "mx", lane: "feat" }],
+      },
+    },
+  }));
+  const rb = new RunnerBackend({ client: { home: path.join(home, "runner") }, hooks: false, buildPrefix: async () => "" });
+  rb.spawnStreakFile = file;
+  rb.homeDir = home;
+  let attempts = 0;
+  let blockerAttempts = 0;
+  rb.appendLog = (entry) => {
+    if (entry.type === "decision") attempts++;
+    if (entry.type === "blocker") blockerAttempts++;
+    throw new Error("disk full");
+  };
+
+  // Failed outcomes must not retry pendingCloses.
+  await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-f1", outcome: "failed", error: "boom" });
+  await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-f2", outcome: "failed", error: "boom" });
+  assert.equal(attempts, 0);
+
+  // Completed outcomes retry only up to HOLD_CLOSE_MAX_ATTEMPTS, then prune the entry and log a blocker (L1).
+  for (let i = 1; i <= HOLD_CLOSE_MAX_ATTEMPTS + 2; i++) {
+    await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: `rn-ok${i}`, outcome: "completed" });
+  }
+  assert.equal(attempts, HOLD_CLOSE_MAX_ATTEMPTS);
+  assert.equal(blockerAttempts, 1);
+  const rec = JSON.parse(readFileSync(file, "utf8")).lanes["mx:feat"];
+  assert.equal(rec.pendingCloses, undefined, "exhausted entry must be pruned from pendingCloses");
+  assert.equal(rec.closedNotices?.includes(cardId) ?? false, false, "unclosed card must not be marked closed");
+  assert.equal(await releaseHoldNoticeClose({ team: "mx", lane: "missing", decisionId: cardId }, { file }), false);
+
+  // When only the decision close write fails and blocker logging works, one blocker with lastError is logged and pruned.
+  const card2 = `ny-${"f".repeat(20)}`;
+  writeFileSync(file, JSON.stringify({
+    lanes: {
+      "mx:feat": {
+        fails: [], ok: [], trips: 0, heldUntil: 0,
+        pendingCloses: [{ decisionId: card2, agent: "vibesquad-server", team: "mx", lane: "feat" }],
+      },
+    },
+  }));
+  const blockers = [];
+  let closeAttempts = 0;
+  rb.appendLog = (entry) => {
+    if (entry.type === "decision") { closeAttempts++; throw new Error("permission denied on close"); }
+    if (entry.type === "blocker") blockers.push(entry);
+    return { entry };
+  };
+  for (let i = 1; i <= HOLD_CLOSE_MAX_ATTEMPTS + 1; i++) {
+    await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: `rn-b${i}`, outcome: "completed" });
+  }
+  assert.equal(closeAttempts, HOLD_CLOSE_MAX_ATTEMPTS);
+  assert.equal(blockers.length, 1);
+  assert.match(blockers[0].text, new RegExp(card2));
+  assert.match(blockers[0].text, /permission denied on close/);
+  const rec2 = JSON.parse(readFileSync(file, "utf8")).lanes["mx:feat"];
+  assert.equal(rec2.pendingCloses, undefined);
+  assert.equal(rec2.closedNotices?.includes(card2) ?? false, false);
 });

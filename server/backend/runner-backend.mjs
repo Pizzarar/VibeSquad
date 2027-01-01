@@ -34,7 +34,7 @@ import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole, isLiveAgent, isRetiredRole, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner } from "../identity.mjs";
 import { tokenFlagClearOps } from "../token-flag.mjs";
-import { markHoldNoticeClosed, noteLaneSpawnOutcome } from "../spawn-streak.mjs";
+import { HOLD_CLOSE_MAX_ATTEMPTS, claimPendingHoldCloses, markHoldNoticeClosed, noteLaneSpawnOutcome, releaseHoldNoticeClose } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
 import { boundHeadText, maskPemBlocks, redactSecrets } from "../../runner/redact-secrets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
@@ -3685,37 +3685,60 @@ export class RunnerBackend {
   }
 
   /**
-   * idea-820 + idea-4638: fold one worker spawn outcome into the lane streak store, and when a hold clears with a
-   * stored money needs-you notice, close that Decision Desk card through the existing decision `--closes` log format
-   * under the card's own asker (mayCloseItem allows who === item.askerId). Never throws.
+   * idea-820 + idea-4638 + idea-4642 + idea-4643: fold one worker spawn outcome into the lane streak store, and when a
+   * completed outcome sees pending money needs-you notices to close, claim them atomically (prevents concurrent
+   * double-closes, bounds retries) and close each Decision Desk card. Non-agent askers close as "vibesquad-server",
+   * never the owner. Never throws.
    */
   async _noteSpawnOutcome(spawnOutcome) {
     try {
       const fileOpts = this.spawnStreakFile ? { file: this.spawnStreakFile } : undefined;
       const out = await noteLaneSpawnOutcome(spawnOutcome, fileOpts);
-      const pending = Array.isArray(out?.rec?.pendingCloses) ? out.rec.pendingCloses : (Array.isArray(out?.clearedNotices) ? out.clearedNotices : []);
-      if (!pending.length) return;
+      if (spawnOutcome.outcome !== "completed") return;
+      if (!Array.isArray(out?.rec?.pendingCloses) || !out.rec.pendingCloses.length) return;
       const homeDir = this.homeDir ?? (typeof this.rc?.home === "string" && this.rc.home ? path.dirname(this.rc.home) : undefined);
       if (!homeDir || isForbiddenRealHome(homeDir)) return;
       let appendLog = this.appendLog;
       if (!appendLog) {
         ({ appendVsLogEntry: appendLog } = await import("../brainstorm.mjs"));
       }
-      for (const n of pending) {
+      const claimed = await claimPendingHoldCloses({ team: spawnOutcome.team, lane: spawnOutcome.lane }, fileOpts);
+      if (!claimed.length) return;
+      for (const n of claimed) {
         if (!n?.decisionId || !n?.agent) continue;
         try {
           const laneId = n.lane || spawnOutcome.lane;
           const teamId = n.team || spawnOutcome.team;
+          const closeAgent = /^rn-/.test(String(n.agent)) ? n.agent : "vibesquad-server";
           appendLog({
             teamId,
             laneId,
-            agent: n.agent,
+            agent: closeAgent,
             type: "decision",
             text: `Spawn hold cleared for lane ${laneId}: worker ${spawnOutcome.agentId} completed a turn.`,
             closes: [n.decisionId],
           }, { homeDir });
           await markHoldNoticeClosed({ team: spawnOutcome.team, lane: spawnOutcome.lane, decisionId: n.decisionId }, fileOpts);
-        } catch { /* kept in pendingCloses so the next completed outcome retries */ }
+        } catch (err) {
+          const errText = String(err?.message ?? err).replace(/\s+/g, " ").slice(0, 160);
+          const exhausted = (Number(n.attempts) || 0) >= HOLD_CLOSE_MAX_ATTEMPTS;
+          await releaseHoldNoticeClose({ team: spawnOutcome.team, lane: spawnOutcome.lane, decisionId: n.decisionId, error: errText, ...(exhausted ? { prune: true } : {}) }, fileOpts);
+          if (exhausted) {
+            const laneId = n.lane || spawnOutcome.lane;
+            const teamId = n.team || spawnOutcome.team;
+            const blockerText = `Spawn hold close gave up for ${n.decisionId} on lane ${laneId} after ${HOLD_CLOSE_MAX_ATTEMPTS} attempts (last error: ${errText || "unknown"}). Close the Decision Desk card manually.`;
+            console.warn(`[vibesquad] ${blockerText}`);
+            try {
+              appendLog({
+                teamId,
+                laneId,
+                agent: "vibesquad-server",
+                type: "blocker",
+                text: blockerText,
+              }, { homeDir });
+            } catch { /* log itself may be unwritable; console.warn already fired */ }
+          }
+        }
       }
     } catch { /* best effort: never break handleLogEvent */ }
   }

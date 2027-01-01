@@ -342,6 +342,15 @@ test("idea-176: /log, /vs-log and /inbox bind an agent's writes to its own Squad
   // The owner (app / shell) keeps writing any Squad.
   assert.equal((await call("header", "POST", "/__vibesquad/vs-log", { team: "oth", lane: "oth-main", type: "decision", text: "x176-owner" })).status, 200);
   assert.equal(has("oth", "oth-main", "x176-owner"), true);
+  // idea-4642 L4: owner-shell SPAWN HOLD money needs-you keeps agent: "vibesquad-server" through real /vs-log.
+  const srvNy = await call("header", "POST", "/__vibesquad/vs-log", { team: "oth", lane: "oth-main", type: "needs-you", gate: "money", agent: "vibesquad-server", text: "SPAWN HOLD lane oth-main: insufficient credits" });
+  assert.equal(srvNy.status, 200, JSON.stringify(srvNy.body));
+  assert.equal(srvNy.body.entry?.agent, "vibesquad-server");
+  assert.equal(srvNy.body.entry?.gate, "money");
+  // An agent caller trying to spoof agent: "vibesquad-server" is still forced to its own verified id.
+  const spoofSrv = await call(ids.lead, "POST", "/__vibesquad/vs-log", logBody({ type: "needs-you", gate: "money", agent: "vibesquad-server", text: "spoof server" }));
+  assert.equal(spoofSrv.status, 200, JSON.stringify(spoofSrv.body));
+  assert.equal(spoofSrv.body.entry?.agent, ids.lead);
   assert.equal((await call("cookie", "POST", "/__vibesquad/log", { team: "oth", lane: "oth-main", type: "you", text: "x176-owner-ui" })).status, 200);
   const ownerCard = await call("header", "POST", "/__vibesquad/inbox", { text: "x176 owner card", teamId: "sq", laneId: "art" });
   assert.equal(ownerCard.status, 200);
