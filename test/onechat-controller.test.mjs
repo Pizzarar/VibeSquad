@@ -6,6 +6,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { OWNER_STOPPED_LABEL } from "../runner/runner.mjs";
+import { resolveAgentIdentity } from "../server/identity.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { createIdleLaneKick, startIdleLaneKick } from "../server/idle-lane-kick.mjs";
@@ -361,4 +363,199 @@ test("B7 M2: Reject re-prime stays capped with many workers", async t => {
   assert.equal(sent.length, 1);
   assert.ok((sent[0].text.match(/^- worker /gm) ?? []).length <= 12);
   assert.ok(sent[0].text.length < 6000 + 200);
+});
+
+test("rn-3c908ff170b7 H1: zero-lane One Chat team-only lead stays paused while genuine Classic and overrides keep kicking", async t => {
+  const homeDir = mkdtempSync(join(tmpdir(), "zero-lane-kick-"));
+  const oldHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = homeDir;
+  t.after(() => { process.env.VIBESQUAD_HOME = oldHome; });
+  const teams = [
+    { id: "solo", controller: "one-chat", lanes: [] },
+    { id: "hybrid", controller: "one-chat", lanes: [{ id: "art", controller: "classic" }, { id: "web" }] },
+    { id: "classic-team", lanes: [{ id: "main" }] },
+  ];
+  writeFileSync(join(homeDir, "teams.json"), JSON.stringify({ teams }));
+
+  const soloLead = { id: "solo-lead", status: "idle", labels: { team: "solo", role: "lead" } };
+  const resolved = resolveAgentIdentity(soloLead, { teams });
+  assert.equal(resolved.isOrphan, false);
+  assert.equal(resolved.teamId, "solo");
+  assert.equal(resolved.laneId, "solo");
+
+  const hybridClassic = { id: "hybrid-art", status: "idle", labels: { team: "hybrid", lane: "art", role: "lead" } };
+  const hybridOneChat = { id: "hybrid-web", status: "idle", labels: { team: "hybrid", lane: "web", role: "lead" } };
+  const classicLead = { id: "classic-main", status: "idle", labels: { team: "classic-team", lane: "main", role: "lead" } };
+  const agents = [soloLead, hybridClassic, hybridOneChat, classicLead];
+  const sent = [];
+  let nowMs = 1_000_000;
+  const kick = createIdleLaneKick({
+    rootDir: homeDir,
+    baseHome: homeDir,
+    now: () => nowMs,
+    idleMs: 0,
+    listAgents: () => agents,
+    openWork: (teamId) => teamId === "solo"
+      ? [{ text: "u1: ship solo", unit: { id: "u1", status: "todo", goal: "ship solo" } }, { text: "solo card" }]
+      : [{ text: "open card" }],
+    armedOwners: () => new Set(),
+    openNeedsYou: () => false,
+    send: (id, text) => { sent.push({ id, text }); return { delivered: true }; },
+    log() {},
+  });
+
+  await kick.tick();
+  assert.deepEqual(sent.map((x) => x.id), ["hybrid-art", "classic-main"]);
+
+  // Second idle episode for solo-lead must still never kick or escalate.
+  soloLead.status = "running";
+  await kick.tick();
+  soloLead.status = "idle";
+  nowMs += 60_000;
+  await kick.tick();
+  assert.deepEqual(sent.map((x) => x.id), ["hybrid-art", "classic-main"]);
+});
+
+test("rn-3c908ff170b7 H1: Classic resume recheck stops reprime when project flips to zero-lane One Chat during freshAgent", async t => {
+  const homeDir = mkdtempSync(join(tmpdir(), "zero-lane-resume-"));
+  const oldHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = homeDir;
+  t.after(() => { process.env.VIBESQUAD_HOME = oldHome; });
+  const file = join(homeDir, "teams.json");
+  const writeTeams = (teams) => writeFileSync(file, JSON.stringify({ teams }));
+  writeTeams([{ id: "solo", controller: "one-chat", lanes: [{ id: "solo" }] }]);
+
+  const opts = { homeDir, rootDir: homeDir, appendLog() {} };
+  const w = await createWork({ project: "solo", lane: "solo", kind: "deliver", state: "active" }, opts);
+  await checkpointWork(w.workId, { nextAction: "continue work" }, opts);
+
+  const soloLead = { id: "solo-lead", status: "idle", labels: { team: "solo", lane: "solo", role: "lead" } };
+  const sent = [];
+  let flipToZeroLane = false;
+  const kick = createIdleLaneKick({
+    rootDir: homeDir,
+    baseHome: homeDir,
+    idleMs: 600_000,
+    listAgents: () => [soloLead],
+    freshAgent: async () => {
+      if (flipToZeroLane) {
+        writeTeams([{ id: "solo", controller: "one-chat", lanes: [] }]);
+      }
+      return soloLead;
+    },
+    openWork: () => [{ text: "fallback card" }],
+    armedOwners: () => new Set(),
+    openNeedsYou: () => false,
+    send: (id, text) => { sent.push({ id, text }); return { delivered: true }; },
+    log() {},
+  });
+
+  // Pause while One Chat so resumeClassic is armed.
+  await kick.tick();
+  assert.deepEqual(sent, []);
+
+  // Flip to Classic with a registered lane, then flip to zero-lane One Chat during async freshAgent.
+  writeTeams([{ id: "solo", controller: "classic", lanes: [{ id: "solo" }] }]);
+  flipToZeroLane = true;
+  const blocked = await kick.tick();
+  assert.deepEqual(blocked, []);
+  assert.deepEqual(sent, []);
+
+  // Restore genuine Classic and verify resume reprime succeeds once.
+  flipToZeroLane = false;
+  writeTeams([{ id: "solo", controller: "classic", lanes: [{ id: "solo" }] }]);
+  const resumed = await kick.tick();
+  assert.deepEqual(resumed, [{ lane: "solo", action: "reprime" }]);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /Classic control restored/);
+});
+
+test("rn-3c908ff170b7 H1: durable owner Stop blocks sync and async kicks, unit nudges, and resume reprimes", async t => {
+  const { opts, agents, idle, sent, flip } = setup(t);
+  const stopStamp = "2027-01-01T06:00:00.000Z";
+
+  // 1. Sync owner-stopped lead gets no card kick.
+  agents[0].labels[OWNER_STOPPED_LABEL] = stopStamp;
+  const kick = idle();
+  await kick.tick();
+  assert.deepEqual(sent, []);
+
+  // 2. Async owner-stopped during freshAgent blocks card kick.
+  delete agents[0].labels[OWNER_STOPPED_LABEL];
+  let asyncStop = true;
+  const asyncKick = idle({
+    freshAgent: async (id) => asyncStop
+      ? { ...agents[0], id, labels: { ...agents[0].labels, [OWNER_STOPPED_LABEL]: stopStamp } }
+      : agents[0],
+  });
+  await asyncKick.tick();
+  assert.deepEqual(sent, []);
+
+  // 3. Async owner-stopped during freshAgent blocks unit nudge.
+  const unitKick = idle({
+    openWork: () => [{ text: "u1: ship", unit: { id: "u1", status: "todo", goal: "ship" } }],
+    freshAgent: async (id) => ({ ...agents[0], id, labels: { ...agents[0].labels, [OWNER_STOPPED_LABEL]: stopStamp } }),
+  });
+  const unitBlocked = await unitKick.tick();
+  assert.deepEqual(unitBlocked, []);
+  assert.deepEqual(sent, []);
+
+  // 4. Async owner-stopped during freshAgent blocks Classic resume reprime without falling through to kick.
+  const w = await createWork({ ...scope, kind: "deliver", state: "active" }, opts);
+  await checkpointWork(w.workId, { nextAction: "resume check" }, opts);
+  await flip("one-chat");
+  await asyncKick.tick();
+  await flip("classic");
+  const resumeBlocked = await asyncKick.tick();
+  assert.deepEqual(resumeBlocked, []);
+  assert.deepEqual(sent, []);
+
+  // Once owner Stop is cleared, resume reprime fires once.
+  asyncStop = false;
+  const resumed = await asyncKick.tick();
+  assert.deepEqual(resumed, [{ lane: "art", action: "reprime" }]);
+  assert.equal(sent.length, 1);
+});
+
+test("rn-3c908ff170b7 H1: durable owner Stop on Overlord defers escalation across async recheck without duplicate", async t => {
+  const { opts, file, team } = setup(t);
+  const stopStamp = "2027-01-01T06:00:00.000Z";
+  team.lanes[0].hub = true;
+  writeFileSync(file, JSON.stringify({ teams: [team] }));
+  const webLead = lead("web");
+  const escAgents = [lead("art"), webLead];
+  const escSent = [];
+  let hubStopped = true;
+  const escKick = createIdleLaneKick({
+    rootDir: opts.rootDir,
+    baseHome: opts.homeDir,
+    idleMs: 0,
+    listAgents: () => escAgents,
+    freshAgent: async (id) => {
+      const found = escAgents.find((a) => a.id === id);
+      if (id === "art" && hubStopped) {
+        return { ...found, labels: { ...found.labels, [OWNER_STOPPED_LABEL]: stopStamp } };
+      }
+      return found;
+    },
+    openWork: () => ["build"],
+    armedOwners: () => new Set(),
+    openNeedsYou: () => false,
+    send: (id, text) => { escSent.push({ id, text }); return { delivered: true }; },
+    log() {},
+  });
+  await escKick.tick();
+  assert.deepEqual(escSent.map((x) => x.id), ["web"]);
+  webLead.status = "running";
+  await escKick.tick();
+  webLead.status = "idle";
+  await escKick.tick();
+  assert.deepEqual(escSent.map((x) => x.id), ["web"], "owner-stopped Overlord must not receive escalation");
+  hubStopped = false;
+  await escKick.tick();
+  assert.deepEqual(escSent.map((x) => x.id), ["web", "art"]);
+  assert.match(escSent[1].text, /Lane web went idle/);
+  // Subsequent tick must not duplicate the escalation.
+  await escKick.tick();
+  assert.equal(escSent.length, 2);
 });

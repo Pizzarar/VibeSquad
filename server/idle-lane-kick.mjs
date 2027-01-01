@@ -14,8 +14,9 @@ import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { isOpenUnit, openUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
 import { checkStudioSpawnGate } from "./studio-allocator.mjs";
-import { isWorkWakeBlocked, listWakeWork, readSchedulerState, teams as schedulerTeams } from "./studio-scheduler.mjs";
-import { laneControllerOf, onClassicRestored, resolveTeamsWritePath } from "./teams-file.mjs";
+import { isOneChatWorkScope, isWorkWakeBlocked, listWakeWork, readSchedulerState, teams as schedulerTeams } from "./studio-scheduler.mjs";
+import { onClassicRestored, resolveTeamsWritePath } from "./teams-file.mjs";
+import { OWNER_STOPPED_LABEL } from "../runner/runner.mjs";
 import { liveReplyLead, withReplyLane } from "./owner-replies.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { asleepTeamIds, effectiveAgentRole, isLiveAgent, readTeamsConfig, resolveAgentIdentity, isDigestAgent } from "./identity.mjs";
@@ -78,8 +79,10 @@ export const kickText = (item) => `You are idle with open work: ${item}. Pick th
 const awaitLandText = (item) => `Your queued tips are waiting on the Hub. Start the next independent reversible slice: ${item}.`;
 export const escalateText = (lane, item, mins) => `Lane ${lane} went idle again on "${item}" within ${mins} min of an idle-kick and has not moved. Unblock it or re-route it.`;
 
-/** A freshly fetched agent may be nudged: still live (not archived or retired), idle, and not waiting on the owner. */
-const canTakeNudge = (a) => isLiveAgent(a) && String(a.status ?? "").toLowerCase() === "idle" && !a.pendingPermissions?.length && a.requiresAttention !== true;
+const isOwnerStopped = (a) => Boolean(String(a?.labels?.[OWNER_STOPPED_LABEL] ?? a?.config?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim());
+
+/** A freshly fetched agent may be nudged: still live (not archived or retired), not owner-stopped, idle, and not waiting on the owner. */
+const canTakeNudge = (a) => isLiveAgent(a) && !isOwnerStopped(a) && String(a.status ?? "").toLowerCase() === "idle" && !a.pendingPermissions?.length && a.requiresAttention !== true;
 
 const oneLine = (x) => String(x ?? "").replace(/\s+/g, " ").trim();
 const unitList = (texts, lane) => `${texts.slice(0, 3).map(oneLine).join("; ")}${texts.length > 3 ? ` (+${texts.length - 3} more: vs task list --lane ${lane})` : ""}`;
@@ -1317,7 +1320,7 @@ export function createIdleLaneKick({
     const cached = listOf(items);
     if (!cached || noLeadTold.get(k) === cached || t0 - noLeadSince.get(k) < idleMs) return;
     const ov = hubLeadOf(agents, team, lane.teamId, reg);
-    if (!ov || ov === "one-chat") return; // nobody to tell yet: tried again next tick
+    if (!ov || ov === "one-chat" || isOwnerStopped(ov)) return; // nobody to tell yet: tried again next tick
     const hubLaneId = team?.lanes?.find((l) => isHubLane(team, l))?.id;
     const freshWc = await refreshWork(k, lane.teamId, lane.laneId, t0, { hubLaneId });
     const list = listOf(freshWc.items);
@@ -1326,6 +1329,8 @@ export function createIdleLaneKick({
     if (activeScope.laneWide) return;
     const units = await freeUnits(lane, freshWc.items.filter((i) => i.unit), readTickState, undefined, activeScope);
     if (!units.length || paused(k, lane, teams()) || isWorkWakeBlocked({ project: lane.teamId, lane: lane.laneId, role: "kick" }, storage)) return;
+    const freshOv = await freshAgent(ov.id);
+    if ((freshOv && isOwnerStopped(freshOv)) || paused(k, lane, teams()) || isWorkWakeBlocked({ project: lane.teamId, lane: lane.laneId, role: "kick" }, storage)) return;
     const sent = await withWakeOrigins(unitOrigins(units), () => send(ov.id, noLeadText(lane.laneId, units.map((i) => i.text)), { serverPing: true }));
     if (sent?.delivered === false) return;
     noLeadTold.set(k, list);
@@ -1384,9 +1389,20 @@ export function createIdleLaneKick({
     if (blocked()) return true;
     const item = units[0].text;
     const left = units.map((i) => oneLine(i.unit.title || i.unit.goal || i.unit.id).slice(0, GOAL_MAX));
+    let current;
+    let currentLoaded = false;
+    const loadCurrent = async () => {
+      if (!currentLoaded) {
+        currentLoaded = true;
+        current = await freshAgent(target.id);
+      }
+      return current;
+    };
     if (ignored) {
-      run.escalated = true;
+      const latest = await loadCurrent();
+      if ((latest && !canTakeNudge(latest)) || blocked()) return true;
       if (hub) {
+        run.escalated = true;
         run.note = { project: lane.teamId, lane: lane.laneId, since: new Date(run.since).toISOString(), left };
         setWorkStopped(k, run.note);
         log({ teamId: lane.teamId, laneId: lane.laneId, text: `work-stopped lane=${lane.laneId} open=${left.length}` });
@@ -1394,6 +1410,9 @@ export function createIdleLaneKick({
       } else {
         const ov = hubLeadOf(agents, team, lane.teamId, reg);
         if (ov !== "one-chat") {
+          const freshOv = ov ? await freshAgent(ov.id) : null;
+          if (ov && (isOwnerStopped(ov) || (freshOv && isOwnerStopped(freshOv)))) return true;
+          run.escalated = true;
           if (ov) await withWakeOrigins(unitOrigins(units), () => send(ov.id, unitEscalateText(lane.laneId, item, run.count), { serverPing: true }));
           log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-escalate lane=${lane.laneId} item=${item}` });
           results.push({ lane: lane.laneId, action: "escalate", item });
@@ -1405,8 +1424,8 @@ export function createIdleLaneKick({
     const family = String(normalizeProviderFamily(target.provider) || target.provider || "").toLowerCase();
     const capped = family ? cappedFamilies() : [];
     if (capKin(family).some((f) => capped.includes(f))) return true;
-    const current = await freshAgent(target.id);
-    if (current && !canTakeNudge(current)) return true;
+    const latest = await loadCurrent();
+    if (latest && !canTakeNudge(latest)) return true;
     if (blocked()) return true;
     if (!run) unitRuns.set(k, (run = { since, count: 0, escalated: false, busyAt: null, reply: false, all }));
     run.lastAt = t0;
@@ -1430,7 +1449,7 @@ export function createIdleLaneKick({
       hubId = i;
       return true;
     });
-    return ov && laneControllerOf(hubId.teamId, hubId.laneId, { teams: teams() }) === "one-chat" ? "one-chat" : ov;
+    return ov && isOneChatWorkScope(hubId.teamId, hubId.laneId, { teams: teams() }) ? "one-chat" : ov;
   }
 
   async function nudgeIdleCapacity({ reg, agents, byLane, asleep, watchItemsByOwner, readTickState, restartDrain, t0, results }) {
@@ -1503,8 +1522,8 @@ export function createIdleLaneKick({
       for (const lane of settledLanes) {
         const { laneId } = lane;
         const scope = { project: team.id, lane: laneId, role: "kick" };
-        if (laneControllerOf(team.id, laneId, { teams: reg }) === "one-chat" || isWorkWakeBlocked(scope, storage) ||
-            lane.agents.some(({ a, role }) => a.pendingPermissions?.length || a.requiresAttention === true || (role === "lead" && restartDrain?.isDrained(a.id, team.id)))) continue;
+        if (isOneChatWorkScope(team.id, laneId, { teams: reg }) || isWorkWakeBlocked(scope, storage) ||
+            lane.agents.some(({ a, role }) => a.pendingPermissions?.length || a.requiresAttention === true || isOwnerStopped(a) || (role === "lead" && restartDrain?.isDrained(a.id, team.id)))) continue;
         const watchItems = lane.agents.flatMap(({ a }) => watchItemsByOwner.get(a.id) ?? []);
         let hasHeldWork = false;
         const markHeld = () => { hasHeldWork = true; };
@@ -1558,7 +1577,7 @@ export function createIdleLaneKick({
   }
 
   function paused(k, lane, reg) {
-    if (laneControllerOf(lane.teamId, lane.laneId, { teams: reg }) !== "one-chat") return false;
+    if (!isOneChatWorkScope(lane.teamId, lane.laneId, { teams: reg })) return false;
     if (!resumeClassic.has(k)) restoreClassic(lane.teamId, lane.laneId);
     return true;
   }
@@ -1718,6 +1737,7 @@ export function createIdleLaneKick({
       if (lead && target === lead.a && restartDrain?.isDrained(target.id, lane.teamId)) continue;
       // A Reject restores context only. It can coexist with running WF1 workers.
       const bgHeldActive = target.bgHeld === true && t0 - idleSince.get(target.id) < BG_HELD_MAX_MS;
+      if (isOwnerStopped(target)) continue;
       if (lane.agents.some(({ a }) => (a.pendingPermissions?.length ?? 0) > 0 || a.requiresAttention === true)) continue;
       if (bgHeldActive) {
         laneWorkAt.set(k, t0);
@@ -1757,7 +1777,7 @@ export function createIdleLaneKick({
           const current = await freshAgent(target.id) ?? target;
           const registry = teams();
           if (paused(k, lane, registry) || isWorkWakeBlocked(scope, storage) ||
-              current.status !== "idle" || !liveReplyLead(current, replyScope, registry)) return false;
+              !canTakeNudge(current) || !liveReplyLead(current, replyScope, registry)) return false;
           const chips = laneChipsContext({
             ...replyScope, lead: current, work: context,
             openWorkers: findOpenWorkersForLead(agents, current, lane.teamId, lane.laneId),
@@ -1844,7 +1864,7 @@ export function createIdleLaneKick({
           workId, promiseRef: candidate.promiseRef ?? (awaitLand ? kickItem.promiseRef : undefined),
           kind: candidate.kind ?? (awaitLand ? kickItem.kind : undefined), kickItem, ...storage, state: readTickState() });
         if (awaitLand && workId && isWorkWakeBlocked({ ...scope, lane: candidate.sourceLane ?? lane.laneId, workId }, storage)) continue;
-        if (candidate.sourceLane && (laneControllerOf(lane.teamId, candidate.sourceLane, { teams: reg }) === "one-chat" ||
+        if (candidate.sourceLane && (isOneChatWorkScope(lane.teamId, candidate.sourceLane, { teams: reg }) ||
             !gateFor(candidate.sourceLane).allowed)) continue;
         const gate = gateFor(lane.laneId);
         if (gate.allowed) {
@@ -1861,7 +1881,7 @@ export function createIdleLaneKick({
         const current = await refreshWork(k, lane.teamId, lane.laneId, t0, { hubLaneId });
         if (current.awaitLand !== awaitLand ||
             (!top.sourceLane && !current.items.some((candidate) => workKey(candidate) === workKey(top)))) continue;
-        if (top.sourceLane && laneControllerOf(lane.teamId, top.sourceLane, { teams: teams() }) === "one-chat") continue;
+        if (top.sourceLane && isOneChatWorkScope(lane.teamId, top.sourceLane, { teams: teams() })) continue;
         const source = top.sourceLane ? `${item} (source lane: ${top.sourceLane})` : item;
         const sent = await withWakeOrigins(wakeFields(top, card), () => send(target.id, awaitLandText(source), { serverPing: true }));
         if (sent?.delivered === false) continue;
@@ -1876,7 +1896,11 @@ export function createIdleLaneKick({
       if (st) {
         if (st.escalated || t0 - st.at > escalateMs) continue; // 1 kick + 1 escalation per item; no re-kick
         const ov = hubLeadOf(agents, team, lane.teamId, reg);
-        if (ov === "one-chat") continue;
+        if (ov === "one-chat" || (ov && isOwnerStopped(ov))) continue;
+        if (ov) {
+          const freshOv = await freshAgent(ov.id);
+          if ((freshOv && isOwnerStopped(freshOv)) || paused(k, lane, teams()) || isWorkWakeBlocked(scope, storage)) continue;
+        }
         episode.set(k, { acted: true, at: t0 });
         st.escalated = true;
         if (ov) await withWakeOrigins(wakeFields(top, card), () => send(ov.id, escalateText(lane.laneId, item, Math.round(escalateMs / 60_000)), { serverPing: true }));
