@@ -11,6 +11,8 @@ import {
   openBuddy,
   resetBuddyRequest,
 } from "../src/phoneCockpitLogic.ts";
+import { loadRegistry, registryFaults, resolveLane } from "../server/registry-resolve.mjs";
+import { validateTeamsBody } from "../server/teams-file.mjs";
 
 const moduleUrl = (source) => `data:text/javascript,${encodeURIComponent(source)}`;
 
@@ -46,8 +48,15 @@ const makeStubUrl = (spec) => {
     if (name === "useSchedulerStatus") return `export const ${name} = () => ({ status: null, error: false, refresh: () => {} });`;
     if (name === "useProfiles") return `export const ${name} = () => ({});`;
     if (name === "usePref") return `export const ${name} = () => ["boring"];`;
-    if (name === "readShell") return `export const ${name} = () => "v2";`;
-    if (name === "useSkin") return `export const ${name} = () => false;`;
+    if (name === "readShell") return `export const ${name} = () => globalThis.pcBuddyShellMode ?? "v2";`;
+    if (name === "useSkin") return `export const ${name} = () => Boolean(globalThis.pcBuddySkinOn);`;
+    if (name === "PHONE_PROJECT_SORT_OPTIONS") return `export const ${name} = [];`;
+    if (name === "groupPhoneViews") return `export const ${name} = (views) => ({ activeViews: views, folderGroups: [] });`;
+    if (name === "phoneProjectNeedsCount") return `export const ${name} = () => 0;`;
+    if (name === "canMove") return `export const ${name} = () => false;`;
+    if (name === "knownFolderNames") return `export const ${name} = () => [];`;
+    if (name === "navigateFromPhoneLayers") return `export const ${name} = (fn) => fn(false);`;
+    if (name === "PhoneMockChatFrame") return `export function ${name}({ children }) { return children; }`;
     if (name === "skyZonesFor") return `export const ${name} = (v) => ({ hub: null, overlord: { member: v?.members?.find((m) => m.kind === "lead" && m.laneId === v.team.id) ?? null }, riffbot: { member: null } });`;
     if (name === "UNASSIGNED") return `export const ${name} = { id: "unassigned" };`;
     if (name === "NO_ACTIVE_PROVIDERS") return `export const ${name} = "none";`;
@@ -254,6 +263,8 @@ function createHarness(t, initialSearch = "") {
     unmount();
     resetBuddyRequest();
     delete globalThis.pcBuddyHooks;
+    delete globalThis.pcBuddyShellMode;
+    delete globalThis.pcBuddySkinOn;
     if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
     if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
     if (prevLoc === undefined) delete globalThis.location; else globalThis.location = prevLoc;
@@ -270,6 +281,12 @@ function createHarness(t, initialSearch = "") {
     root: () => findElement(lastTree, (el) => el.props?.["data-testid"] === "phone-cockpit"),
     drawer: () => findElement(lastTree, (el) => el.props?.className === "phone-drawer"),
     moreBtn: () => findElement(lastTree, (el) => el.props?.["data-testid"] === "phone-more"),
+    squadPill: () => findElement(lastTree, (el) => el.props?.["data-testid"] === "phone-squad-pill"),
+    squadOption: (teamId) => {
+      const row = findElement(lastTree, (el) => el.props?.["data-testid"] === `phone-squad-row-${teamId}`);
+      return findElement(row, (el) => el.props?.role === "option");
+    },
+    buddyTab: () => findElement(lastTree, (el) => el.props?.["data-testid"] === "phone-tab-buddy"),
     surface: () => findElement(lastTree, (el) => el.props?.["data-testid"] === "phone-cockpit")?.props["data-surface"],
     agentId: () => findElement(lastTree, (el) => el.props?.["data-testid"] === "phone-cockpit")?.props["data-agent-id"],
   };
@@ -450,4 +467,153 @@ test("M7: handled Buddy request in classic never clears open worker chat when en
   h.flush(baseProps([projAOneChat], projAOneChat));
   assert.equal(h.agentId(), "w-1", "open worker chat must stay open when entering One Chat");
   assert.equal(h.surface(), "overlord", "One Chat clears hidden buddy surface without closing worker chat");
+});
+
+test("idea-4715: same lane ID across two distinct projects is valid registry data", () => {
+  const alpha = makeProject({ id: "alpha", name: "Alpha", extraLaneId: "shared", workerId: "w-alpha" });
+  const beta = makeProject({ id: "beta", name: "Beta", extraLaneId: "shared", workerId: "w-beta" });
+  const teams = [alpha.team, beta.team];
+
+  assert.doesNotThrow(() => validateTeamsBody(teams), "validateTeamsBody accepts shared lane IDs across distinct projects");
+  assert.deepEqual(registryFaults(teams), [], "registryFaults reports zero faults for shared lane IDs across distinct projects");
+
+  const reg = loadRegistry({ teams });
+  assert.equal(reg.faulted, false);
+  const alphaLane = resolveLane(reg, "alpha", "shared");
+  const betaLane = resolveLane(reg, "beta", "shared");
+  assert.equal(alphaLane.kind, "found");
+  assert.equal(betaLane.kind, "found");
+  assert.equal(alphaLane.team.id, "alpha");
+  assert.equal(betaLane.team.id, "beta");
+  assert.equal(alphaLane.lane.id, "shared");
+  assert.equal(betaLane.lane.id, "shared");
+});
+
+test("idea-4715: selected Buddy is project-scoped and cleared on switch when two projects share a lane ID", (t) => {
+  resetBuddyRequest();
+  const h = createHarness(t);
+  const alpha = makeProject({ id: "alpha", name: "Alpha", extraLaneId: "shared", workerId: "w-alpha" });
+  const beta = makeProject({ id: "beta", name: "Beta", extraLaneId: "shared", workerId: "w-beta" });
+  const views = [alpha, beta];
+
+  // Open @shared Buddy on Alpha.
+  h.flush(baseProps(views, alpha));
+  openBuddy("shared");
+  h.flush();
+  assert.equal(h.surface(), "buddy");
+  assert.equal(h.agentId(), "buddy-alpha-shared");
+
+  // Switch to Beta (which also has lane "shared"): Alpha's Buddy selection must NOT leak onto Beta.
+  h.flush(baseProps(views, beta));
+  assert.equal(h.surface(), "overlord", "Beta must not inherit Alpha's selected Buddy surface");
+  assert.equal(h.agentId(), "ov-beta", "Beta must show its own Overlord instead of a leaked Buddy");
+
+  // Switch back to Alpha: stale Alpha Buddy state must stay cleared rather than resurrecting.
+  h.flush(baseProps(views, alpha));
+  assert.equal(h.surface(), "overlord", "switching back to Alpha must not resurrect stale Buddy state");
+  assert.equal(h.agentId(), "ov-alpha");
+
+  // Switch to Beta via Squad menu after opening @shared on Alpha, then verify a fresh request on Beta works.
+  openBuddy("shared");
+  h.flush();
+  assert.equal(h.surface(), "buddy");
+  assert.equal(h.agentId(), "buddy-alpha-shared");
+
+  let selectedId = "alpha";
+  const onSquad = (id) => { selectedId = id; };
+  h.flush(baseProps(views, alpha, onSquad));
+  h.squadPill().props.onClick();
+  h.flush(baseProps(views, alpha, onSquad));
+  h.squadOption("beta").props.onClick();
+  assert.equal(selectedId, "beta");
+  h.flush(baseProps(views, beta, onSquad));
+  assert.equal(h.surface(), "overlord", "Squad menu switch clears Alpha Buddy selection");
+  assert.equal(h.agentId(), "ov-beta");
+
+  // Legitimate current request on Beta MUST still open Beta's @shared Buddy.
+  openBuddy("shared");
+  h.flush();
+  assert.equal(h.surface(), "buddy");
+  assert.equal(h.agentId(), "buddy-beta-shared");
+});
+
+test("idea-4715: classic phone tab bar clears Alpha's @shared Buddy tab on switch to Beta", (t) => {
+  resetBuddyRequest();
+  globalThis.pcBuddyShellMode = "classic";
+  const h = createHarness(t);
+  const alpha = makeProject({ id: "alpha", name: "Alpha", extraLaneId: "shared", workerId: "w-alpha" });
+  const beta = makeProject({ id: "beta", name: "Beta", extraLaneId: "shared", workerId: "w-beta" });
+  const views = [alpha, beta];
+
+  h.flush(baseProps(views, alpha));
+  openBuddy("shared");
+  h.flush();
+  assert.equal(h.surface(), "buddy");
+  assert.equal(h.agentId(), "buddy-alpha-shared");
+  assert.ok(h.buddyTab(), "Alpha classic tab bar shows @shared Buddy tab");
+
+  // Switch to Beta: Beta must NOT show Alpha's @shared Buddy tab or open Beta's @shared Buddy.
+  h.flush(baseProps(views, beta));
+  assert.equal(h.surface(), "overlord");
+  assert.equal(h.agentId(), "ov-beta");
+  assert.equal(h.buddyTab(), null, "Beta classic tab bar must not inherit Alpha's @shared Buddy tab");
+
+  // Switch back to Alpha: stale @shared tab must remain cleared.
+  h.flush(baseProps(views, alpha));
+  assert.equal(h.surface(), "overlord");
+  assert.equal(h.buddyTab(), null, "switching back to Alpha must not resurrect stale @shared tab");
+
+  // Fresh openBuddy("shared") on Beta works and shows Beta's tab.
+  h.flush(baseProps(views, beta));
+  openBuddy("shared");
+  h.flush();
+  assert.equal(h.surface(), "buddy");
+  assert.equal(h.agentId(), "buddy-beta-shared");
+  assert.ok(h.buddyTab(), "fresh openBuddy on Beta shows Beta's @shared Buddy tab");
+});
+
+test("idea-4715: project switch preserves a legitimate current openBuddy request and pre-load requests", (t) => {
+  resetBuddyRequest();
+  const h = createHarness(t);
+  const alpha = makeProject({ id: "alpha", name: "Alpha", extraLaneId: "shared", workerId: "w-alpha" });
+  const beta = makeProject({ id: "beta", name: "Beta", extraLaneId: "shared", workerId: "w-beta" });
+  const views = [alpha, beta];
+
+  // 1. Pre-load request while view is still undefined settles once Beta loads.
+  openBuddy("shared");
+  h.flush({ ...baseProps([], undefined), teamsLoaded: false });
+  h.flush(baseProps(views, beta));
+  assert.equal(h.surface(), "buddy", "pre-load openBuddy request is preserved until view loads");
+  assert.equal(h.agentId(), "buddy-beta-shared");
+
+  // 2. Simultaneous project switch (Beta -> Alpha) + fresh openBuddy("shared") preserves Alpha's new request.
+  openBuddy("shared");
+  h.flush(baseProps(views, alpha));
+  assert.equal(h.surface(), "buddy", "legitimate current request during switch is preserved");
+  assert.equal(h.agentId(), "buddy-alpha-shared");
+});
+
+test("idea-4715: mockPhoneChat on Needs tab does not keep stale Buddy surface across project switch", (t) => {
+  resetBuddyRequest();
+  globalThis.pcBuddyShellMode = "v2";
+  globalThis.pcBuddySkinOn = true;
+  const h = createHarness(t);
+  const alpha = makeProject({ id: "alpha", name: "Alpha", extraLaneId: "shared", workerId: "w-alpha" });
+  const beta = makeProject({ id: "beta", name: "Beta", extraLaneId: "shared", workerId: "w-beta" });
+  const views = [alpha, beta];
+
+  h.flush(baseProps(views, alpha));
+  openBuddy("shared");
+  h.flush();
+  assert.equal(h.surface(), "buddy");
+  assert.equal(h.agentId(), "buddy-alpha-shared");
+
+  // Move to Needs tab, then switch to Beta while staying on Needs.
+  h.tabs().props.onPick("Needs");
+  h.flush();
+  assert.equal(h.surface(), "decide");
+
+  h.flush(baseProps(views, beta));
+  assert.equal(h.surface(), "decide");
+  assert.equal(h.agentId(), "ov-beta", "hidden chat pane under Needs must fall back to Beta Overlord, not stale Buddy");
 });
