@@ -58,12 +58,14 @@ export function createSpecialistTeamId(nowMs = Date.now()) {
 
 function resolveScope(scope, opts = {}) {
   if (!scope || typeof scope !== "object" || Array.isArray(scope)) {
-    fail("specialist team scope must be an object with teamId and laneId");
+    fail("specialist team scope must be an object with teamId");
   }
   const teamId = lower(scope.teamId);
-  const laneId = lower(scope.laneId);
   if (!teamId || !SCOPE_PART_RE.test(teamId)) fail(`invalid teamId "${scope.teamId ?? ""}"`);
-  if (!laneId || !SCOPE_PART_RE.test(laneId)) fail(`invalid laneId "${scope.laneId ?? ""}"`);
+  // Project-level One Chat requires no manual lane setup: omit laneId to scope directly to the project chat.
+  const rawLaneId = clean(scope.laneId);
+  const laneId = rawLaneId ? lower(rawLaneId) : teamId;
+  if (!SCOPE_PART_RE.test(laneId)) fail(`invalid laneId "${scope.laneId ?? ""}"`);
   const rootDir = resolve(opts.homeDir || opts.rootDir || vibesquadHome());
   return { teamId, laneId, rootDir };
 }

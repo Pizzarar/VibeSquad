@@ -452,3 +452,98 @@ test("concurrent completions across two specialist teams preserve both closures 
   assert.equal(listSpecialistTeams(f.scope, { open: false }, f.opts).length, 2);
   assert.equal(f.readTeamsRaw(), f.initialRegistryRaw, "zero persistent lanes created");
 });
+
+test("zero manual lane setup + no lane-at-a-time conversion: project-only scope opens/closes temporary teams, avoids registry persistence, and preserves legacy lane work", async (t) => {
+  const homeDir = mkdtempSync(join(tmpdir(), "vs-specialist-nolane-"));
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+
+  // 1. Project with NO lanes configured at all (zero manual lane setup) and no teams.json writes.
+  const bareHome = mkdtempSync(join(tmpdir(), "vs-specialist-bare-"));
+  t.after(() => rmSync(bareHome, { recursive: true, force: true }));
+  const bareTeamsFile = join(bareHome, "teams.json");
+  const bareRaw = JSON.stringify({ teams: [{ id: "solo", controller: "one-chat", lanes: [] }] }, null, 2) + "\n";
+  writeFileSync(bareTeamsFile, bareRaw, "utf8");
+
+  let seq = 0;
+  const agents = new Map();
+  const spawnWorker = async ({ teamId, laneId, specialistTeamId, role, profile, title, labels }) => {
+    const id = `tmp_${++seq}`;
+    agents.set(id, { id, title, status: "running", archivedAt: null, labels: { ...labels, team: teamId, lane: laneId, specialistTeam: specialistTeamId, specialistRole: role, profile } });
+    return { id, title };
+  };
+  const archiveAgent = async (id) => {
+    const a = agents.get(id);
+    if (a && !a.archivedAt) { a.status = "archived"; a.archivedAt = new Date().toISOString(); }
+  };
+
+  // Scope passes ONLY { teamId: "solo" } — no manual laneId or lane setup required.
+  const bareOpts = { homeDir: bareHome, spawnWorker, archiveAgent };
+  const t1 = await dispatchSpecialistTeam(
+    { teamId: "solo" },
+    { name: "Temp Team 1", members: [{ role: "implementer", profile: "Implement" }] },
+    bareOpts,
+  );
+  const t2 = await dispatchSpecialistTeam(
+    { teamId: "solo" },
+    { name: "Temp Team 2", members: [{ role: "reviewer", profile: "Review" }] },
+    bareOpts,
+  );
+  assert.equal(readFileSync(bareTeamsFile, "utf8"), bareRaw, "no registry persistence on open");
+
+  await recordSpecialistMemberOutcome({ teamId: "solo" }, t1.team.id, t1.team.members[0].agentId, { status: "done", sha: "aaaa111" }, bareOpts);
+  await recordSpecialistMemberOutcome({ teamId: "solo" }, t2.team.id, t2.team.members[0].agentId, { status: "done", sha: "bbbb222" }, bareOpts);
+
+  assert.equal(listSpecialistTeams({ teamId: "solo" }, { open: true }, bareOpts).length, 0);
+  assert.equal(listSpecialistTeams({ teamId: "solo" }, { open: false }, bareOpts).length, 2);
+  assert.equal([...agents.values()].filter((a) => !a.archivedAt).length, 0);
+  assert.equal(readFileSync(bareTeamsFile, "utf8"), bareRaw, "no registry persistence on close; lanes stay []");
+
+  // 2. Project with legacy classic lanes holding old work: no lane-at-a-time conversion, old work preserved.
+  const legacyTeamsFile = join(homeDir, "teams.json");
+  const legacyRaw = JSON.stringify({
+    teams: [{
+      id: "studio",
+      controller: "one-chat",
+      lanes: [
+        { id: "legacy-ui", controller: "classic" },
+        { id: "legacy-bugs", controller: "classic" },
+      ],
+    }],
+  }, null, 2) + "\n";
+  writeFileSync(legacyTeamsFile, legacyRaw, "utf8");
+
+  const oldUi = (await addCommitment(
+    { teamId: "studio", laneId: "legacy-ui" },
+    { kind: "work", title: "Old UI polish in progress", sourceMsgId: "old-1", sourceIndex: 0 },
+    { rootDir: homeDir },
+  )).commitment;
+  const oldBug = (await addCommitment(
+    { teamId: "studio", laneId: "legacy-bugs" },
+    { kind: "bug", title: "Old bug held for repro", sourceMsgId: "old-2", sourceIndex: 0 },
+    { rootDir: homeDir },
+  )).commitment;
+  await holdCommitment({ teamId: "studio", laneId: "legacy-bugs" }, oldBug.id, { waitReason: "waiting on trace" }, { rootDir: homeDir });
+
+  // One project chat ({ teamId: "studio" }) dispatches & closes two temporary teams without touching legacy lanes.
+  const studioOpts = { homeDir, spawnWorker, archiveAgent };
+  const sA = await dispatchSpecialistTeam(
+    { teamId: "studio" },
+    { name: "Temp Perf Team", members: [{ role: "implementer", profile: "Implement" }] },
+    studioOpts,
+  );
+  const sB = await dispatchSpecialistTeam(
+    { teamId: "studio" },
+    { name: "Temp Docs Team", members: [{ role: "implementer", profile: "Implement" }] },
+    studioOpts,
+  );
+  await recordSpecialistMemberOutcome({ teamId: "studio" }, sA.team.id, sA.team.members[0].agentId, { status: "done", sha: "cccc333" }, studioOpts);
+  await recordSpecialistMemberOutcome({ teamId: "studio" }, sB.team.id, sB.team.members[0].agentId, { status: "done", sha: "dddd444" }, studioOpts);
+
+  assert.equal(readFileSync(legacyTeamsFile, "utf8"), legacyRaw, "legacy lanes untouched: no lane-at-a-time conversion or registry writes");
+  assert.equal(listCommitments({ teamId: "studio", laneId: "legacy-ui" }, { open: true }, { rootDir: homeDir })[0]?.id, oldUi.id);
+  const keptOldBug = listCommitments({ teamId: "studio", laneId: "legacy-bugs" }, { open: true }, { rootDir: homeDir })[0];
+  assert.equal(keptOldBug?.id, oldBug.id);
+  assert.equal(keptOldBug?.state, "held");
+  assert.equal(listSpecialistTeams({ teamId: "studio" }, { open: true }, studioOpts).length, 0);
+  assert.equal(listSpecialistTeams({ teamId: "studio" }, { open: false }, studioOpts).length, 2);
+});
