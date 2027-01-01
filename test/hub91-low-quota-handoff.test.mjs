@@ -6,7 +6,7 @@
 import "./setup/hermetic.mjs";
 import "./helpers/clean-env.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -24,6 +24,7 @@ import {
   LEAD_FLAG_DEFAULT,
   LEAD_HARD_CAP_DEFAULT,
   createLeadHandoffCoordinator,
+  getHandoffPacketPath,
   isAllCappedSpawnError,
   isRunnerTransportError,
   resetLeadHandoffState,
@@ -1679,5 +1680,200 @@ test("idea-4729 rn-f1cf1d1644db M1: idle lead preserves durable capped retry unt
     await waitUntil(() => hSleep.created.length >= 1 && hSleep.agents.get(sleepIdle.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
     assert.equal(hSleep.created.length, 1, "idle lead recovered once after Squad woke");
     assert.equal(hSleep.agents.get(sleepIdle.id).labels[CAPPED_RETRY_AT_LABEL], "");
+  });
+});
+
+test("rn-3ac6cee3bc37 M3: route probe honors dispatch slots (no churn on repeated limits writes), recovers when slot frees, and preserves Stop and real cooldown", async (t) => {
+  await t.test("repeated limits writes while codex slot is blocked produce zero stamp/packet/log churn and recover once when dispatch-slots.json frees", async (st) => {
+    const h = makeHarness(st, { oneChat: false });
+    const runnerDir = join(h.vsHome, "runner");
+    const slotsPath = join(h.vsHome, "dispatch-slots.json");
+    mkdirSync(runnerDir, { recursive: true });
+    const now = Date.now();
+    // Cap every lead pool except codex; codex has unknown quota + an active canary-in-flight lease.
+    const nonCodex = ALL_CAPPED.filter((p) => p !== "codex");
+    writeFileSync(h.capsPath, makeCapsFile(nonCodex, now), "utf8");
+    writeFileSync(slotsPath, JSON.stringify({
+      leases: [{ token: "tok-m3-1", pool: "codex", role: "lead", unknown: true, until: now + 30 * 60_000, id: "rn-other-lead" }],
+      stopped: [],
+      notices: [],
+    }), "utf8");
+    writeFileSync(join(runnerDir, "limits.jsonl"), "", "utf8");
+
+    const lead = h.addLead("rn-lead-m3-slot-churn", { status: "error" });
+    let stampWrites = 0;
+    const baseRunner = makeMockRunner(h);
+    const runner = {
+      ...baseRunner,
+      async updateAgent(id, patch) {
+        stampWrites++;
+        return baseRunner.updateAgent(id, patch);
+      },
+      async updateLabelsIf(id, op) {
+        stampWrites++;
+        return baseRunner.updateLabelsIf(id, op);
+      },
+    };
+
+    const w = startTokenWatcher({
+      runner,
+      rootDir: h.dir,
+      baseHome: h.vsHome,
+      profilesPath: h.profilesPath,
+      watchCapSignals: true,
+      capSignalDebounceMs: 20,
+      cappedRetryMs: 600_000,
+      cappedRetryMaxAttempts: 3,
+      readEvents: () => [],
+    });
+    st.after(() => w.stop());
+
+    runner.emit({
+      kind: "turn_ended",
+      agentId: lead.id,
+      agent: lead,
+      outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(lead) } },
+    });
+    await waitUntil(() => h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_COUNT_LABEL] === "1");
+    assert.equal(h.created.length, 0);
+
+    const packetPath = getHandoffPacketPath("vibesquad", "vibesquad", h.vsHome);
+    const logPath = join(h.vsHome, "teams", "vibesquad", "log.jsonl");
+    const countLogLines = () => {
+      try { return readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).length; } catch { return 0; }
+    };
+    const initStampWrites = stampWrites;
+    const initLogLines = countLogLines();
+    const initPacketMtime = statSync(packetPath).mtimeMs;
+
+    // Repeated limits writes during cooldown while no slot is free must NOT bypass cooldown or churn stamps/packet/log.
+    for (let i = 1; i <= 4; i++) {
+      writeFileSync(join(runnerDir, "limits.jsonl"), JSON.stringify({ ts: Date.now(), i }) + "\n", { flag: "a" });
+      await new Promise((r) => setTimeout(r, 70));
+    }
+    assert.equal(stampWrites - initStampWrites, 0, "no stamp/retry label churn during slot-blocked cooldown");
+    assert.equal(countLogLines() - initLogLines, 0, "no log churn during slot-blocked cooldown");
+    assert.equal(statSync(packetPath).mtimeMs, initPacketMtime, "no handoff packet rewrite churn during slot-blocked cooldown");
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "1", "retry attempt count unchanged");
+    assert.equal(h.created.length, 0);
+
+    // Free the dispatch slot on disk -> watcher wakes promptly and recovers once on codex.
+    writeFileSync(slotsPath, JSON.stringify({ leases: [], stopped: [], notices: [] }), "utf8");
+    await waitUntil(() => h.created.length >= 1 && h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "", 3_000);
+    assert.equal(h.created.length, 1, "recovered exactly once when slot freed");
+    assert.equal(h.agents.get(h.created[0].id).provider, "codex");
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "");
+  });
+
+  await t.test("known-quota reserved slot blocks probe during cooldown, bounded timer recovers after lease expiry, and real cooldown + Stop are preserved", async (st) => {
+    const startMs = Date.parse("2027-01-02T04:00:00.000Z");
+    st.mock.timers.enable({ apis: ["setTimeout", "Date"], now: startMs });
+    const h = makeHarness(st, { oneChat: true });
+    const slotsPath = join(h.vsHome, "dispatch-slots.json");
+    const nonCodex = ALL_CAPPED.filter((p) => p !== "codex");
+    writeFileSync(h.capsPath, makeCapsFile(nonCodex, startMs), "utf8");
+    // Codex has 94% used (hard=95 -> margin 1) + 1 active lease => margin 0 => excluded as "reserved".
+    const leaseUntil = startMs + 60_000;
+    writeFileSync(slotsPath, JSON.stringify({
+      leases: [{ token: "tok-m3-res", pool: "codex", role: "lead", unknown: false, until: leaseUntil, id: "rn-other-res" }],
+      stopped: [],
+      notices: [],
+    }), "utf8");
+
+    const usageProviders = () => [{ id: "codex", usedPct: 94, status: "ok", checkedAt: Date.now() }];
+    let labelWrites = 0;
+    const coord = h.makeCoordinator({
+      usageProviders,
+      now: () => Date.now(),
+      cappedRetryMs: 120_000,
+      setLabels: async (id, labels) => {
+        labelWrites++;
+        const a = h.agents.get(id);
+        if (a) a.labels = { ...a.labels, ...labels };
+      },
+      clearLabelsIf: async (id, op) => {
+        labelWrites++;
+        return casLabelsOn((aid) => h.agents.get(aid))(id, op);
+      },
+    });
+    const lead = h.addLead("rn-lead-m3-reserved", { status: "error" });
+    const qe = quotaBoundaryState(lead);
+
+    const first = await coord.evaluateLead(lead, { usedTokens: EARLY_TOKENS, quotaExit: true, quotaExhausted: qe });
+    assert.equal(first.stage, "capped-retry");
+    assert.equal(first.retryAttempt, 1);
+    assert.equal(h.created.length, 0);
+    const writesAfterFirst = labelWrites;
+
+    // Mid-cooldown with capSignal=true while reserved slot is still active -> stays in cooldown with zero label writes.
+    st.mock.timers.tick(30_000);
+    const mid = await coord.evaluateLead(h.agents.get(lead.id), { usedTokens: EARLY_TOKENS, capSignal: true });
+    assert.equal(mid.stage, "capped-retry");
+    assert.equal(mid.triggered, false);
+    assert.equal(mid.retryAttempt, 1);
+    assert.equal(labelWrites, writesAfterFirst, "reserved slot keeps probe in cooldown with zero label writes");
+
+    // Advance past lease expiry AND past cappedRetryMs (no file write) -> bounded recovery succeeds once.
+    st.mock.timers.tick(95_000);
+    const recovered = await coord.evaluateLead(h.agents.get(lead.id), { usedTokens: EARLY_TOKENS });
+    assert.equal(recovered.stage, "capped");
+    assert.equal(recovered.triggered, true);
+    assert.equal(h.created.length, 1);
+    assert.equal(h.agents.get(h.created[0].id).provider, "codex");
+
+    // Real cooldown preserved when all routes remain capped even if dispatch-slots.json is empty.
+    const hCap = makeHarness(st, { oneChat: true });
+    writeFileSync(hCap.capsPath, makeCapsFile(ALL_CAPPED, Date.now()), "utf8");
+    writeFileSync(join(hCap.vsHome, "dispatch-slots.json"), JSON.stringify({ leases: [], stopped: [], notices: [] }), "utf8");
+    const capCoord = hCap.makeCoordinator({ now: () => Date.now(), cappedRetryMs: 120_000 });
+    const capLead = hCap.addLead("rn-lead-m3-real-cooldown", { status: "error" });
+    const capFirst = await capCoord.evaluateLead(capLead, { usedTokens: EARLY_TOKENS, quotaExit: true, quotaExhausted: quotaBoundaryState(capLead) });
+    assert.equal(capFirst.stage, "capped-retry");
+    st.mock.timers.tick(20_000);
+    const capMid = await capCoord.evaluateLead(hCap.agents.get(capLead.id), { usedTokens: EARLY_TOKENS, capSignal: true });
+    assert.equal(capMid.stage, "capped-retry");
+    assert.equal(capMid.retryAttempt, 1, "real cooldown preserved when all pools are still capped");
+    assert.ok(capMid.recheckInMs >= 95_000 && capMid.recheckInMs <= 105_000, `remaining cooldown preserved: ${capMid.recheckInMs}`);
+
+    // Owner Stop while waiting on a slot cancels durable retry and never spawns even after slot frees.
+    const hStop = makeHarness(st, { oneChat: true });
+    const stopSlotsPath = join(hStop.vsHome, "dispatch-slots.json");
+    writeFileSync(hStop.capsPath, makeCapsFile(nonCodex, Date.now()), "utf8");
+    writeFileSync(stopSlotsPath, JSON.stringify({
+      leases: [{ token: "tok-m3-stop", pool: "codex", role: "lead", unknown: true, until: Date.now() + 30 * 60_000, id: "rn-other-stop" }],
+      stopped: [],
+      notices: [],
+    }), "utf8");
+    const stopLead = hStop.addLead("rn-lead-m3-stop", { status: "error" });
+    const stopRunner = makeMockRunner(hStop);
+    const wStop = startTokenWatcher({
+      runner: stopRunner,
+      rootDir: hStop.dir,
+      baseHome: hStop.vsHome,
+      profilesPath: hStop.profilesPath,
+      watchCapSignals: false,
+      cappedRetryMs: 120_000,
+      readEvents: () => [],
+    });
+    st.after(() => wStop.stop());
+
+    stopRunner.emit({
+      kind: "turn_ended",
+      agentId: stopLead.id,
+      agent: stopLead,
+      outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(stopLead) } },
+    });
+    await waitUntil(() => hStop.agents.get(stopLead.id)?.labels?.[CAPPED_RETRY_COUNT_LABEL] === "1");
+
+    // Owner stops the lead.
+    hStop.agents.get(stopLead.id).labels[OWNER_STOPPED_LABEL] = new Date(Date.now()).toISOString();
+    stopRunner.emit({ kind: "agent", agent: hStop.agents.get(stopLead.id) });
+    await waitUntil(() => hStop.agents.get(stopLead.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
+
+    // Free slot and advance well past cooldown -> must never spawn.
+    writeFileSync(stopSlotsPath, JSON.stringify({ leases: [], stopped: [], notices: [] }), "utf8");
+    st.mock.timers.tick(300_000);
+    await flush();
+    assert.equal(hStop.created.length, 0, "owner Stop prevents revival even after slot frees and cooldown elapses");
   });
 });

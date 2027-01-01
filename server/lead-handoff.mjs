@@ -2502,11 +2502,22 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
     return { delayMs: fallbackMs, slowMode, nextResetAt: null };
   };
+  const resolveDispatchSlots = () => {
+    if (deps.dispatchSlots) return deps.dispatchSlots;
+    const file = join(getBaseHome(getBase()), "dispatch-slots.json");
+    if (isForbiddenRealHome(file)) return null;
+    return createDispatchSlots({ file, clock: nowMs });
+  };
   // Pure local check (no paid probes, no label writes) used when an explicit cap reset signal or restart wakes a
-  // lead during cooldown: avoids stamp/label churn while all routes remain capped, and resumes promptly once eligible.
+  // lead during cooldown: avoids stamp/label churn while all routes remain capped or slot-blocked, and resumes promptly once eligible.
   const probeLeadRouteEligibility = (leadObj, lane) => {
     try {
-      resolveLeadProfile(leadObj, deps.profilesPath, { ...capOptions(), lane });
+      const dispatchSlots = resolveDispatchSlots();
+      resolveLeadProfile(leadObj, deps.profilesPath, {
+        ...capOptions(),
+        lane,
+        ...(dispatchSlots ? { slots: dispatchSlots } : {}),
+      });
       return { eligible: true, nextResetAt: null };
     } catch (err) {
       return { eligible: false, nextResetAt: isAllCappedSpawnError(err) ? (err?.nextResetAt ?? null) : null };
@@ -2937,15 +2948,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const summary = readBrainstormSummary(laneId, rootDir);
     const cwd = oldLead?.cwd || rootDir;
     const latestPlan = findLanePlanFile(cwd, rootDir, laneId, summary.content);
-    const liveQuota = readLiveQuota(); // the coordinator's quota source (readLiveQuota above)
-    const dispatchSlots = deps.dispatchSlots ?? createDispatchSlots({ file: join(getBaseHome(getBase()), "dispatch-slots.json") });
+    const dispatchSlots = resolveDispatchSlots();
     const resolveOpts = {
+      ...capOptions(),
       requestedProfile,
       lane: laneId,
-      slots: dispatchSlots,
-      ...(deps.cappedProviders !== undefined ? { cappedProviders: deps.cappedProviders } : {}),
-      ...(deps.cappedProvidersPath ? { cappedProvidersPath: deps.cappedProvidersPath } : {}),
-      ...(liveQuota ? { usageProviders: liveQuota } : {}),
+      ...(dispatchSlots ? { slots: dispatchSlots } : {}),
     };
     const resolved = resolveLeadProfile(oldLead, deps.profilesPath, resolveOpts);
     const { profileName, spawnCfg, failover, auto: autoProfile, leadModelPick } = resolved;
