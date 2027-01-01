@@ -1106,7 +1106,11 @@ test("H1 + L2 (rn-f6f89ae681c2): S3 10h 15s-tick ping-pong (no timestamps) stays
   assert.ok(persisted.workNotified?.[`site::${jobA.workId}`]?.escalatedAt != null);
 
   // Fresh meaningful progress on jobA resets retry budget cleanly -> lead-art wakes as fresh attempt 1.
-  await checkpointWork(jobA.workId, { summary: "reviewer unblocked", nextAction: "land reviewed patch" }, opts);
+  await checkpointWork(
+    jobA.workId,
+    { summary: "reviewer unblocked", nextAction: "land reviewed patch", verificationSha: "abc1234def5678" },
+    opts,
+  );
   workerRunningUntil = 0;
   setAgents(makeRoster());
   // Advance past 2m idle grace for w-s3 (w-s3 has been idle for hours, so already past grace).
@@ -1239,9 +1243,9 @@ test("idea-4675 (a): 10h 15s-tick loop with real checkpoint() writes of identica
   assert.equal(logs.filter((l) => l.type === "blocker" && l.text.includes("one-chat-stalled")).length, 1);
 });
 
-test("idea-4675 (b): genuine progress change (new nextAction or verificationSha) mid-run resets count to attempt 1 and re-bounds to 3 wakes + 1 escalation", async (t) => {
+test("idea-4675 (b): genuine progress change (new lastPlayableRef or verificationSha) mid-run resets count to attempt 1 and re-bounds to 3 wakes + 1 escalation", async (t) => {
   for (const [label, progressPatch] of [
-    ["nextAction", { summary: "still blocked", nextAction: "run final verification" }],
+    ["lastPlayableRef", { summary: "still blocked", nextAction: "run final verification", lastPlayableRef: "playable-build-002" }],
     ["verificationSha", { summary: "still blocked", nextAction: "waiting on review", verificationSha: "deadbeef12345678" }],
   ]) {
     const { opts, sent, setAgents, makeLoop } = setup(t, {
@@ -2155,4 +2159,115 @@ test("M1 (rn-610e29c3485f): real owner Stop is durably respected by continuity a
   };
   await backend.sendAgentPrompt(leadArt.id, "race msg", { owner: true });
   assert.equal(leadArt.labels[OWNER_STOPPED_LABEL], "2027-01-01T05:01:00.000Z", "newer concurrent Stop preserved by CAS");
+});
+
+test("H1 (rn-ba7654e527e1 / rn-4f75a697c5e4): changing nextAction or summary every tick via real checkpointWork cannot reset budget (3 wakes + 1 escalation); genuine durable progress resets and owner Stop stays honored", async (t) => {
+  const TICK_MS = 15_000;
+
+  for (const mode of ["nextAction", "summary", "both"]) {
+    const { opts, sent, logs, setAgents, makeLoop } = setup(t, {
+      lanes: [
+        { id: "site", isHub: true, controller: "one-chat" },
+        { id: "art", controller: "one-chat" },
+      ],
+    });
+    let clock = 1_700_000_000_000;
+    const job = await createWork(
+      { ...scope, kind: "deliver", state: "active", nextAction: "wait on reviewer #0" },
+      opts,
+    );
+    const hubLead = mkLead("lead-hub", { lane: "site", status: "idle" });
+    const artLead = mkLead("lead-art", { lane: "art", status: "idle" });
+    setAgents([hubLead, artLead]);
+
+    let wakeNum = 0;
+    const loop = makeLoop({
+      now: () => clock,
+      rearmBaseMs: 5 * 60_000,
+      rearmMaxMs: 30 * 60_000,
+      maxWakeAttempts: 3,
+      send: async (id, text, sendOpts) => {
+        sent.push({ id, text, opts: sendOpts, at: clock });
+        if (id === "lead-art") {
+          wakeNum += 1;
+          await checkpointWork(
+            job.workId,
+            {
+              summary: mode === "nextAction" ? "still waiting on reviewer" : `still waiting on reviewer (wake #${wakeNum})`,
+              nextAction: mode === "summary" ? "wait on reviewer #0" : `wait on reviewer (wake #${wakeNum})`,
+              actor: "lead-art",
+            },
+            opts,
+          );
+        }
+        return { delivered: true };
+      },
+    });
+
+    // First 40 ticks (10 min): churn nextAction/summary on EVERY tick as well as every wake.
+    // Must stay bounded (2 wakes in 10m: t=0m and t=5m, never 40/40).
+    for (let i = 0; i < 40; i += 1) {
+      if (i > 0) {
+        await checkpointWork(
+          job.workId,
+          {
+            summary: mode === "nextAction" ? "still waiting on reviewer" : `still waiting on reviewer (tick #${i})`,
+            nextAction: mode === "summary" ? "wait on reviewer #0" : `wait on reviewer (tick #${i})`,
+            actor: "lead-art",
+          },
+          opts,
+        );
+      }
+      await loop.tick();
+      clock += TICK_MS;
+    }
+    assert.equal(
+      sent.filter((s) => s.id === "lead-art").length,
+      2,
+      `${mode}: 10m churn must produce 2 wakes (0m, 5m), not 40/40`,
+    );
+    assert.equal(sent.filter((s) => s.id === "lead-hub").length, 0, `${mode}: should not escalate before 3rd wake + backoff`);
+
+    // Continue fake clock through 2h (t=10m..120m): completes 3rd wake at 15m and single escalation at 35m.
+    for (let i = 40; i <= 480; i += 1) {
+      await loop.tick();
+      clock += TICK_MS;
+    }
+    const artWakes = sent.filter((s) => s.id === "lead-art");
+    const hubEscalations = sent.filter((s) => s.id === "lead-hub");
+    assert.equal(artWakes.length, 3, `${mode}: stalled episode must stay at exactly 3 wakes`);
+    assert.match(artWakes[1].text, /re-arm 2\/3/);
+    assert.match(artWakes[2].text, /re-arm 3\/3/);
+    assert.equal(hubEscalations.length, 1, `${mode}: stalled episode must produce exactly 1 escalation`);
+    assert.equal(
+      logs.filter((l) => l.type === "blocker" && l.text.includes("one-chat-stalled")).length,
+      1,
+      `${mode}: exactly 1 blocker log for stalled episode`,
+    );
+
+    // Genuine durable progress (new verificationSha) resets the budget immediately to attempt 1,
+    // and then re-bounds cleanly to 3 wakes + 1 escalation if stalled again.
+    await checkpointWork(
+      job.workId,
+      { summary: "landed verified fix", nextAction: "verify build", verificationSha: "abc123def456", actor: "lead-art" },
+      opts,
+    );
+    const resetRes = await loop.tick();
+    assert.equal(resetRes.length, 1, `${mode}: genuine verificationSha progress must wake immediately`);
+    assert.equal(resetRes[0].action, "continue");
+    assert.equal(resetRes[0].attempt, 1);
+
+    // Owner Stop must still block wakes even when another genuine durable progress update lands.
+    setAgents([
+      hubLead,
+      mkLead("lead-art", { lane: "art", status: "idle", extraLabels: { [OWNER_STOPPED_LABEL]: "2027-01-01T06:00:00.000Z" } }),
+    ]);
+    await checkpointWork(
+      job.workId,
+      { summary: "new playable build", lastPlayableRef: "build-v2", directionRef: "dir-v2", actor: "lead-art" },
+      opts,
+    );
+    clock += TICK_MS;
+    assert.deepEqual(await loop.tick(), [], `${mode}: owner Stop must block wake even after genuine progress`);
+  }
 });
