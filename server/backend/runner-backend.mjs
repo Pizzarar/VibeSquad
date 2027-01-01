@@ -2451,7 +2451,7 @@ export class RunnerBackend {
         if (!verified || !targetMeta || !agentMay(verified, "input", targetMeta)) {
           throw new RunnerHttpError(403, `${verified?.id ?? scopedCaller.id ?? "agent"} may not send input to ${targetId}`);
         }
-        if (String(target?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) {
+        if (String(target?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim() || (this._pendingOwnerResumes?.get(targetId)?.count ?? 0) > 0) {
           throw Object.assign(
             new Error(
               redirectedTo
@@ -2491,7 +2491,7 @@ export class RunnerBackend {
           },
         );
       }
-      if (String(targetAgent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) {
+      if (String(targetAgent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim() || (this._pendingOwnerResumes?.get(targetId)?.count ?? 0) > 0) {
         throw Object.assign(
           new Error(
             redirectedTo
@@ -2727,6 +2727,74 @@ export class RunnerBackend {
         return await postFn();
       }
     };
+    let prevOwnerStopped = "";
+    if (isOwnerSend && !opts.steerOnly) {
+      const cached = this.live?.known?.get?.(id);
+      prevOwnerStopped = String(cached?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+      if (!prevOwnerStopped && (!cached || this._ownerStoppedIds?.has(id))) {
+        const fetched = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
+        prevOwnerStopped = String(fetched?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+      }
+    }
+    const isDeliveredResult = (result) =>
+      result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && !result?.redirectedTo;
+    const withOwnerStopCleared = async (deliverFn) => {
+      if (!prevOwnerStopped) return await deliverFn();
+      this._pendingOwnerResumes ??= new Map();
+      let pendingEntry = this._pendingOwnerResumes.get(id);
+      if (!pendingEntry) {
+        let resolve;
+        const promise = new Promise((r) => { resolve = r; });
+        pendingEntry = { count: 0, promise, resolve };
+        this._pendingOwnerResumes.set(id, pendingEntry);
+      }
+      pendingEntry.count += 1;
+      const releasePending = () => {
+        if (!pendingEntry || !this._pendingOwnerResumes) return;
+        const entry = pendingEntry;
+        pendingEntry = null;
+        entry.count -= 1;
+        if (entry.count <= 0) {
+          if (this._pendingOwnerResumes.get(id) === entry) this._pendingOwnerResumes.delete(id);
+          entry.resolve();
+        }
+      };
+      let clearedByThisSend = false;
+      const restoreOwnerStopped = async () => {
+        if (!clearedByThisSend) return;
+        const restored = await this.updateLabelsIf(id, {
+          labels: { [OWNER_STOPPED_LABEL]: prevOwnerStopped },
+          ifLabels: { [OWNER_STOPPED_LABEL]: [""] },
+        }).catch((e) => {
+          console.warn(`[vibesquad] restore owner-stopped ${id}: ${e?.message ?? e}`);
+          return null;
+        });
+        if (restored?.applied) (this._ownerStoppedIds ??= new Set()).add(id);
+      };
+      try {
+        const cleared = await this.updateLabelsIf(id, {
+          labels: { [OWNER_STOPPED_LABEL]: "" },
+          ifLabels: { [OWNER_STOPPED_LABEL]: [prevOwnerStopped] },
+        }).catch((e) => {
+          console.warn(`[vibesquad] clear owner-stopped ${id}: ${e?.message ?? e}`);
+          return null;
+        });
+        clearedByThisSend = Boolean(cleared?.applied);
+        if (clearedByThisSend) {
+          this._ownerStoppedIds?.delete(id);
+        } else {
+          releasePending();
+        }
+        const result = await deliverFn();
+        if (!isDeliveredResult(result)) await restoreOwnerStopped();
+        return result;
+      } catch (err) {
+        await restoreOwnerStopped();
+        throw err;
+      } finally {
+        releasePending();
+      }
+    };
     const sendWithRulesRefresh = async () => {
       await assertNotOwnerStopped(id);
       const refresh = await this._prepareRulesRefresh(id, text, opts);
@@ -2739,9 +2807,9 @@ export class RunnerBackend {
             displayText: originalDisplayText,
           }
         : body;
-      const result = await postOrRevive(() => retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, bodyToSend, as)));
+      const result = await withOwnerStopCleared(() => postOrRevive(() => retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, bodyToSend, as))));
       // L1: only stamp vs.rules-hash when the runner accepted delivery to this agent (never on undelivered/dropped/redirected sends).
-      const delivered = result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && !result?.redirectedTo;
+      const delivered = isDeliveredResult(result);
       if (refresh.inject && delivered) {
         if (refresh.compactSeq !== undefined) {
           const prevInvalidated = this._rulesCompactInvalidatedSeq.get(id);
@@ -2759,34 +2827,16 @@ export class RunnerBackend {
       }
       return result;
     };
-    let prevOwnerStopped = "";
-    if (isOwnerSend && !opts.steerOnly) {
-      const cached = this.live?.known?.get?.(id);
-      prevOwnerStopped = String(cached?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
-      if (!prevOwnerStopped && (!cached || this._ownerStoppedIds?.has(id))) {
-        const fetched = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
-        prevOwnerStopped = String(fetched?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
-      }
-    }
-    const clearOwnerStoppedIfDelivered = async (result) => {
-      if (!prevOwnerStopped) return result;
-      const delivered = result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && !result?.redirectedTo;
-      if (!delivered) return result;
-      const cleared = await this.updateLabelsIf(id, {
-        labels: { [OWNER_STOPPED_LABEL]: "" },
-        ifLabels: { [OWNER_STOPPED_LABEL]: [prevOwnerStopped] },
-      }).catch((e) => {
-        console.warn(`[vibesquad] clear owner-stopped ${id}: ${e?.message ?? e}`);
-        return null;
-      });
-      if (cleared?.applied) this._ownerStoppedIds?.delete(id);
-      return result;
-    };
     if (opts.steerOnly || opts.resendOwnerInput || !shouldRefreshRules({ labels: { role: "lead" } }, text, opts)) {
       await assertNotOwnerStopped(id);
-      return await clearOwnerStoppedIfDelivered(await postOrRevive(post));
+      return await withOwnerStopCleared(() => postOrRevive(post));
     }
-    return await clearOwnerStoppedIfDelivered(await this._withRulesRefreshLock(id, sendWithRulesRefresh));
+    return await this._withRulesRefreshLock(id, sendWithRulesRefresh);
+  }
+
+  waitOwnerResumePending(id) {
+    const entry = this._pendingOwnerResumes?.get(id);
+    return entry ? entry.promise : Promise.resolve();
   }
 
   _rulesRefreshEnabled() {

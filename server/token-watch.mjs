@@ -525,6 +525,10 @@ export function startTokenWatcher({
       return { role: "skip" };
     }
     if (role === "lead") {
+      if (typeof runner.waitOwnerResumePending === "function") {
+        await runner.waitOwnerResumePending(agent.id);
+        if (stopped) return { role: "skip" };
+      }
       if (isOwnerStopped(agent)) {
         transportRetryLeads.delete(agent.id);
         clearCappedRetryTimer(agent.id);
