@@ -29,7 +29,7 @@ import { effectiveAgentRole, findLaneInRegistry, isLiveAgent, isRemovedLane } fr
 import { directionOf, foldersOf, isTeamAsleep, laneControllerOf, projectControllerOf, readTeamsConfig, resolveTeamsFilePath, vibesquadHome } from "./teams-file.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
-import { addSpecialistMember, closeSpecialistTeam, dispatchSpecialistTeam, flushPendingSchedulerSyncFailures, listSpecialistTeams, recordSpecialistMemberOutcome, recordSpecialistSyncFailure } from "./specialist-teams.mjs";
+import { addSpecialistMember, closeSpecialistTeam, dispatchSpecialistTeam, flushPendingSchedulerSyncFailures, getSpecialistTeam, listSpecialistTeams, recordSpecialistMemberOutcome, recordSpecialistSyncFailure } from "./specialist-teams.mjs";
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const stateFile = opts => join(home(opts), "studio-scheduler", "state.json");
@@ -1856,8 +1856,12 @@ export async function retireWork(workId, { outcome, verificationSha = null, reas
   const res = await mutate("retire", { workId }, opts, (state, cfg, ts) => {
     const w = findWork(state, workId);
     if (w.state === "done") return w;
-    if (w.dispatch?.specialistTeamId) {
-      closingTeam = { scope: specialistScopeOf(w), id: w.dispatch.specialistTeamId };
+    if (w.dispatch?.specialistTeamId || (w.dispatch && specialistDispatchKey(workId, w.dispatch))) {
+      closingTeam = {
+        scope: specialistScopeOf(w),
+        id: w.dispatch.specialistTeamId ?? null,
+        dispatchKey: specialistDispatchKey(workId, w.dispatch),
+      };
     }
     checkpoint(w, { actor: "wave-loop", summary: `wave unit ${outcome}${reason ? " " + reason : ""}`,
       ...(outcome === "merged" && { verificationSha }) }, ts);
@@ -1875,7 +1879,7 @@ export async function retireWork(workId, { outcome, verificationSha = null, reas
       closingTeam.id,
       { outcome: spOutcome, reason: reason || `work-${outcome}` },
       opts,
-      { archiveWorkers: spOutcome === "completed" },
+      { archiveWorkers: spOutcome === "completed", dispatchKey: closingTeam.dispatchKey, workId },
     );
   }
   return res;
@@ -1958,14 +1962,24 @@ export async function closeWork(workId, { reason = "superseded", idempotencyKey 
     if (w.state === "done") return w;
     const running = workRunningReason(w, state, agents);
     if (running) fail(`work ${running}`, 409, "WORK_RUNNING");
-    if (w.dispatch?.specialistTeamId) {
-      closingTeam = { scope: specialistScopeOf(w), id: w.dispatch.specialistTeamId };
+    if (w.dispatch?.specialistTeamId || (w.dispatch && specialistDispatchKey(workId, w.dispatch))) {
+      closingTeam = {
+        scope: specialistScopeOf(w),
+        id: w.dispatch.specialistTeamId ?? null,
+        dispatchKey: specialistDispatchKey(workId, w.dispatch),
+      };
     }
     applyWorkClose(state, w, ts, { reason: cleanReason, actor: "owner" });
     return w;
   });
   if (closingTeam) {
-    await closeSpecialistTeamSafe(closingTeam.scope, closingTeam.id, { outcome: "cancelled", reason: cleanReason }, opts, { archiveWorkers: false });
+    await closeSpecialistTeamSafe(
+      closingTeam.scope,
+      closingTeam.id,
+      { outcome: "cancelled", reason: cleanReason },
+      opts,
+      { archiveWorkers: false, dispatchKey: closingTeam.dispatchKey, workId },
+    );
   }
   return closed;
 }
@@ -2450,6 +2464,39 @@ async function specialistLifecycleOpts(opts) {
   };
 }
 
+function buildSpecialistSpawnSpec(work, workId, d, step, agentId, title, ts) {
+  const dispatchKey = specialistDispatchKey(workId, d);
+  const profile = step?.profile ?? "";
+  const memberSpec = {
+    memberId: step.id,
+    role: String(profile).toLowerCase(),
+    profile,
+    title: title || (d?.branch ? `${profile} · ${d.branch}` : `${profile} (${agentId})`),
+    agentId,
+  };
+  const teamSpec = {
+    name: d?.branch ? `${work.project}/${d.branch}` : work.project,
+    goal: d?.nextAction || work.nextAction || "",
+    dispatchKey,
+    commitmentIds: work.promiseRef ? [work.promiseRef] : [],
+  };
+  const intent = {
+    status: "pending",
+    dedupeKey: `scheduler-spawn:${dispatchKey}:${step?.id ?? agentId ?? "-"}`,
+    workId,
+    stepId: step?.id ?? null,
+    agentId: agentId ?? null,
+    specialistTeamId: d?.specialistTeamId ?? null,
+    dispatchKey,
+    name: teamSpec.name,
+    goal: teamSpec.goal,
+    commitmentIds: teamSpec.commitmentIds,
+    member: memberSpec,
+    ts: step?.ts ?? ts ?? null,
+  };
+  return { dispatchKey, memberSpec, teamSpec, intent };
+}
+
 function resolveSpecialistTeamId(scope, d, workId, spOpts) {
   if (d?.specialistTeamId) return d.specialistTeamId;
   const key = specialistDispatchKey(workId, d);
@@ -2458,23 +2505,37 @@ function resolveSpecialistTeamId(scope, d, workId, spOpts) {
 }
 
 async function closeSpecialistTeamSafe(scope, teamRecordId, closeInput, opts, extra = {}) {
-  if (!teamRecordId) return null;
+  const { dispatchKey = null, workId = null, ...closeOpts } = extra;
+  if (!teamRecordId && !dispatchKey) return null;
   let spOpts;
+  let resolvedId = teamRecordId;
   try {
     spOpts = await specialistLifecycleOpts(opts);
-    return await closeSpecialistTeam(scope, teamRecordId, closeInput, { ...spOpts, ...extra });
+    if (!resolvedId && dispatchKey) {
+      await flushPendingSchedulerSyncFailures(scope, { dispatchKey, workId }, spOpts).catch(() => {});
+      const hit = listSpecialistTeams(scope, {}, spOpts).find(t => t.dispatchKey === dispatchKey);
+      resolvedId = hit?.id ?? null;
+    }
+    if (!resolvedId) return null;
+    return await closeSpecialistTeam(scope, resolvedId, closeInput, { ...spOpts, ...closeOpts });
   } catch (err) {
-    await recordSpecialistSyncFailure(
-      scope,
-      {
-        op: "close",
-        specialistTeamId: teamRecordId,
-        error: err?.message ?? String(err),
-        code: err?.code,
-        payload: { specialistTeamId: teamRecordId, closeInput },
-      },
-      spOpts ?? { homeDir: home(opts), ...(opts.now !== undefined ? { now: opts.now } : {}) },
-    ).catch(() => {});
+    if (resolvedId) {
+      await recordSpecialistSyncFailure(
+        scope,
+        {
+          op: "close",
+          specialistTeamId: resolvedId,
+          error: err?.message ?? String(err),
+          code: err?.code,
+          payload: {
+            specialistTeamId: resolvedId,
+            closeInput,
+            ...(closeOpts.archiveWorkers !== undefined ? { archiveWorkers: closeOpts.archiveWorkers } : {}),
+          },
+        },
+        spOpts ?? { homeDir: home(opts), ...(opts.now !== undefined ? { now: opts.now } : {}) },
+      ).catch(() => {});
+    }
     return null;
   }
 }
@@ -2495,15 +2556,16 @@ export async function resetDispatch(workId, attempt, opts) {
     if (agents.some(a => (a.id === last.agentId || a.labels?.["vs.scheduler-attempt"] === attempt) &&
         !["idle", "closed", "archived", "error", "cancelled"].includes(a.status))) refuseDispatch("DISPATCH_BUSY");
     if (w.publish?.state === "in-flight") refuseDispatch("RELEASE_PENDING");
-    if (d.specialistTeamId) {
-      closingTeam = { scope: specialistScopeOf(w), id: d.specialistTeamId };
+    const dispatchKey = specialistDispatchKey(workId, d);
+    if (d.specialistTeamId || dispatchKey) {
+      closingTeam = { scope: specialistScopeOf(w), id: d.specialistTeamId ?? null, dispatchKey };
     }
     const { revision, targetSha, retryCap, stakes, stakesReason } = d;
     w.dispatchReset = { attempt, revision, targetSha, retryCap, stakes, stakesReason,
       spent: (d.priorRetries ?? 0) + reviewRetries(d) + (costsRetry(last) ? 0 : 1) };
     if (!Array.isArray(w.dispatchHistory)) w.dispatchHistory = [];
     w.dispatchHistory.push({
-      dispatchKey: specialistDispatchKey(workId, d),
+      dispatchKey,
       specialistTeamId: d.specialistTeamId ?? null,
       branch: d.branch ?? null,
       nextAction: d.nextAction ?? w.nextAction ?? null,
@@ -2518,6 +2580,7 @@ export async function resetDispatch(workId, attempt, opts) {
         tip: a.tip ?? null,
         outcome: a.outcome ?? null,
         ...(a.review?.line ? { review: { line: a.review.line } } : {}),
+        ...(a.specialistSpawnSync ? { specialistSpawnSync: a.specialistSpawnSync } : {}),
         ...(a.specialistSync ? { specialistSync: a.specialistSync } : {}),
       })),
     });
@@ -2531,7 +2594,13 @@ export async function resetDispatch(workId, attempt, opts) {
     return { workId, attempt };
   });
   if (closingTeam) {
-    await closeSpecialistTeamSafe(closingTeam.scope, closingTeam.id, { outcome: "cancelled", reason: "dispatch-reset" }, opts, { archiveWorkers: false });
+    await closeSpecialistTeamSafe(
+      closingTeam.scope,
+      closingTeam.id,
+      { outcome: "cancelled", reason: "dispatch-reset" },
+      opts,
+      { archiveWorkers: false, dispatchKey: closingTeam.dispatchKey, workId },
+    );
   }
   return res;
 }
@@ -2718,6 +2787,94 @@ export async function dispatchUnit(workId, input, opts) {
         refuseDispatch("DISPATCH_STALE");
       return active;
     };
+    const syncSchedulerSpawn = async (dispatchObj, stepObj, title) => {
+      const scope = specialistScopeOf(work);
+      const { dispatchKey, memberSpec, teamSpec } = buildSpecialistSpawnSpec(
+        work,
+        workId,
+        dispatchObj,
+        stepObj,
+        stepObj.agentId,
+        title ?? stepObj.specialistSpawnSync?.member?.title ?? null,
+        stepObj.ts ?? null,
+      );
+      try {
+        const spOpts = await specialistLifecycleOpts(opts);
+        await flushPendingSchedulerSyncFailures(
+          scope,
+          { specialistTeamId: dispatchObj?.specialistTeamId ?? null, dispatchKey, workId },
+          spOpts,
+        ).catch(() => {});
+        let spTeamId = resolveSpecialistTeamId(scope, dispatchObj, workId, spOpts);
+        if (!spTeamId) {
+          const opened = await dispatchSpecialistTeam(
+            scope,
+            {
+              ...teamSpec,
+              members: [memberSpec],
+            },
+            spOpts,
+          );
+          spTeamId = opened.team.id;
+        } else {
+          const existingTeam = getSpecialistTeam(scope, spTeamId, spOpts);
+          const hasMember = Boolean(
+            existingTeam?.members?.some(
+              m => m.memberId === stepObj.id || (stepObj.agentId && m.agentId === stepObj.agentId),
+            ),
+          );
+          if (!hasMember) {
+            await addSpecialistMember(scope, spTeamId, memberSpec, spOpts);
+          }
+        }
+        const needsTeamIdUpdate = Boolean(spTeamId && dispatchObj.specialistTeamId !== spTeamId);
+        const needsIntentMark = Boolean(stepObj.specialistSpawnSync && stepObj.specialistSpawnSync.status !== "synced");
+        if (spTeamId) dispatchObj.specialistTeamId = spTeamId;
+        if (stepObj.specialistSpawnSync) {
+          stepObj.specialistSpawnSync.status = "synced";
+          if (spTeamId) stepObj.specialistSpawnSync.specialistTeamId = spTeamId;
+        }
+        if (needsTeamIdUpdate || needsIntentMark) {
+          await update((w) => {
+            if (spTeamId && w.dispatch && !w.dispatch.specialistTeamId) w.dispatch.specialistTeamId = spTeamId;
+            const att = w.dispatch?.attempts?.find(a => a.id === stepObj.id);
+            if (att?.specialistSpawnSync) {
+              att.specialistSpawnSync.status = "synced";
+              if (spTeamId) att.specialistSpawnSync.specialistTeamId = spTeamId;
+            }
+          });
+        }
+      } catch (spErr) {
+        const spOpts = await specialistLifecycleOpts(opts).catch(() => ({
+          homeDir: home(opts),
+          ...(opts.now !== undefined ? { now: opts.now } : {}),
+        }));
+        await recordSpecialistSyncFailure(
+          scope,
+          {
+            op: "scheduler-spawn",
+            dedupeKey: `scheduler-spawn:${dispatchKey}:${stepObj?.id ?? stepObj?.agentId ?? "-"}`,
+            specialistTeamId: dispatchObj?.specialistTeamId ?? null,
+            agentId: stepObj?.agentId ?? null,
+            error: spErr?.message ?? String(spErr),
+            code: spErr?.code,
+            payload: {
+              workId,
+              stepId: stepObj?.id ?? null,
+              agentId: stepObj?.agentId ?? null,
+              specialistTeamId: dispatchObj?.specialistTeamId ?? null,
+              dispatchKey,
+              name: teamSpec.name,
+              goal: teamSpec.goal,
+              commitmentIds: teamSpec.commitmentIds,
+              member: memberSpec,
+              ts: stepObj?.ts ?? null,
+            },
+          },
+          spOpts,
+        ).catch(() => {});
+      }
+    };
     if (args) {
       let created;
       try {
@@ -2741,13 +2898,19 @@ export async function dispatchUnit(workId, input, opts) {
       // M1 / H3 / M2: re-take withWaveMutex and re-check both epoch (!superseded) and claim.id before binding agentId.
       // If settle refuses, keep spawnClaim marked cancel-pending with the late agent id until cancel is confirmed.
       let settleRefusal = null;
+      let persistedSpawnIntent = null;
       await withMutex(projectKey, () => update((w, state, _cfg, ts) => {
         if (claim) {
           try {
             const { unit } = assertWaveWorkPromise(state, w, undefined, { targetBranch, homeDir: opts.homeDir, requireOwnerOk: true });
             if (unit.bindEpoch !== claim.epoch) refuseDispatch("WAVE_EPOCH_STALE");
             if (unit.spawnClaim?.id !== claim.id) refuseDispatch("DISPATCH_STALE");
-            current(w).agentId = created.id;
+            const active = current(w);
+            active.agentId = created.id;
+            if (!active.specialistSpawnSync || active.specialistSpawnSync.status !== "synced") {
+              active.specialistSpawnSync = buildSpecialistSpawnSpec(w, workId, w.dispatch, active, created.id, args.title, ts).intent;
+            }
+            persistedSpawnIntent = active.specialistSpawnSync;
             unit.spawnClaim = null;
             return;
           } catch (err) {
@@ -2784,7 +2947,12 @@ export async function dispatchUnit(workId, input, opts) {
             return;
           }
         }
-        current(w).agentId = created.id;
+        const active = current(w);
+        active.agentId = created.id;
+        if (!active.specialistSpawnSync || active.specialistSpawnSync.status !== "synced") {
+          active.specialistSpawnSync = buildSpecialistSpawnSpec(w, workId, w.dispatch, active, created.id, args.title, ts).intent;
+        }
+        persistedSpawnIntent = active.specialistSpawnSync;
       }));
       if (settleRefusal) {
         const outcome = await tryCancelLateAgent(backend, created.id);
@@ -2807,78 +2975,11 @@ export async function dispatchUnit(workId, input, opts) {
         throw settleRefusal;
       }
       step.agentId = created.id;
-      const scope = specialistScopeOf(work);
-      const dispatchKey = specialistDispatchKey(workId, d);
-      const memberSpec = {
-        memberId: step.id,
-        role: step.profile.toLowerCase(),
-        profile: step.profile,
-        title: args.title,
-        agentId: created.id,
-      };
-      const teamSpec = {
-        name: `${work.project}/${d.branch}`,
-        goal: d.nextAction || work.nextAction || "",
-        dispatchKey,
-        commitmentIds: work.promiseRef ? [work.promiseRef] : [],
-      };
-      try {
-        const spOpts = await specialistLifecycleOpts(opts);
-        await flushPendingSchedulerSyncFailures(
-          scope,
-          { specialistTeamId: d?.specialistTeamId ?? null, dispatchKey, workId },
-          spOpts,
-        ).catch(() => {});
-        let spTeamId = resolveSpecialistTeamId(scope, d, workId, spOpts);
-        if (!spTeamId) {
-          const opened = await dispatchSpecialistTeam(
-            scope,
-            {
-              ...teamSpec,
-              members: [memberSpec],
-            },
-            spOpts,
-          );
-          spTeamId = opened.team.id;
-        } else {
-          await addSpecialistMember(scope, spTeamId, memberSpec, spOpts);
-        }
-        if (spTeamId && d.specialistTeamId !== spTeamId) {
-          d.specialistTeamId = spTeamId;
-          await update((w) => {
-            if (w.dispatch && !w.dispatch.specialistTeamId) w.dispatch.specialistTeamId = spTeamId;
-          });
-        }
-      } catch (spErr) {
-        const spOpts = await specialistLifecycleOpts(opts).catch(() => ({
-          homeDir: home(opts),
-          ...(opts.now !== undefined ? { now: opts.now } : {}),
-        }));
-        await recordSpecialistSyncFailure(
-          scope,
-          {
-            op: "scheduler-spawn",
-            dedupeKey: `scheduler-spawn:${dispatchKey}:${step?.id ?? step?.agentId ?? "-"}`,
-            specialistTeamId: d?.specialistTeamId ?? null,
-            agentId: step?.agentId ?? null,
-            error: spErr?.message ?? String(spErr),
-            code: spErr?.code,
-            payload: {
-              workId,
-              stepId: step?.id ?? null,
-              agentId: step?.agentId ?? null,
-              specialistTeamId: d?.specialistTeamId ?? null,
-              dispatchKey,
-              name: teamSpec.name,
-              goal: teamSpec.goal,
-              commitmentIds: teamSpec.commitmentIds,
-              member: memberSpec,
-              ts: step?.ts ?? null,
-            },
-          },
-          spOpts,
-        ).catch(() => {});
-      }
+      if (persistedSpawnIntent) step.specialistSpawnSync = persistedSpawnIntent;
+      await syncSchedulerSpawn(d, step, args.title);
+    } else if (step.agentId) {
+      // Resumed pending/replay dispatch: recover specialist team membership before waiting / outcome.
+      await syncSchedulerSpawn(d, step, step.specialistSpawnSync?.member?.title ?? null);
     }
     const { status, agent } = await backend.waitForFinish(step.agentId);
     if (status !== "idle" || agent?.id !== step.agentId || agent.labels?.respawnedAs ||
