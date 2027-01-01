@@ -355,7 +355,8 @@ test("zero-lane project One Chat: real owner send + failed handoff adoption reco
       return successor;
     },
   });
-  await coord.triggerSelfHandoff(oldLead);
+  await coord.triggerSelfHandoff(oldLead, { retireImmediately: true });
+  assert.equal(oldLead.labels.role, "former-lead", "old lead must be retired so successor is the unique live lead");
   const afterAdoptFail = readReplyReceipt({ teamId: "acme", laneId: "acme", baseHome: homeDir });
   assert.ok(
     afterAdoptFail?.targets?.find((x) => x.id === successor.id)?.block,
