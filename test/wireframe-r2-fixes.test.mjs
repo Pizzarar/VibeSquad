@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { rolldown } from "rolldown";
-import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession, withStepTimeout } from "../scripts/ui-overlap/env.mjs";
 
 const tmpRoot = process.env.VS_TEST_TMPDIR || path.join(homedir(), ".cache", "vs-test-tmp", "hub68");
 mkdirSync(tmpRoot, { recursive: true });
@@ -96,9 +96,75 @@ function buildBundle() {
   return cachedBundlePromise;
 }
 
-// withBrowserSession starts workTimeoutMs after bundle build and browser-slot acquisition so neither consumes the test budget (idea-4522 / idea-4688).
-// workTimeoutMs: 90_000 keeps launch headroom (DEFAULT_LAUNCH_TIMEOUT_MS is 45_000) under parallel load.
-test("mounted WireframeBody R2 fixes (items 1, 2, 3, 4, 5, 6, 7, 8, 10)", async (t) => {
+// Share one rolldown bundle, local HTTP server, Chromium browser, and browser slot across both tests in this file (idea-4688).
+// Each test still runs in its own isolated BrowserContext (closed in finally) under its original 60_000ms post-launch deadline.
+let sharedWf = null;
+let sharedWfPromise = null;
+let releaseSharedWf = null;
+let sharedWfDone = null;
+let sharedWfAbort = null;
+let sharedWfSrv = null;
+
+async function closeSharedWfSession() {
+  const release = releaseSharedWf;
+  const done = sharedWfDone;
+  const srv = sharedWfSrv;
+  sharedWf = null;
+  sharedWfPromise = null;
+  releaseSharedWf = null;
+  sharedWfDone = null;
+  sharedWfAbort = null;
+  sharedWfSrv = null;
+  release?.();
+  await done?.catch(() => {});
+  if (srv) {
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+  }
+}
+
+async function getSharedWfSession(pw, exe) {
+  if (sharedWf && !sharedWf.session.browser?.isConnected?.()) {
+    await closeSharedWfSession();
+  }
+  if (!sharedWfPromise) {
+    sharedWfAbort = new AbortController();
+    sharedWfPromise = (async () => {
+      const code = await buildBundle();
+      const srv = createServer((_req, res) => {
+        res.setHeader("content-type", "text/html; charset=utf-8");
+        res.end("<!doctype html><html><head><title>wf-r2-test</title></head><body></body></html>");
+      });
+      await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+      sharedWfSrv = srv;
+      const testUrl = `http://127.0.0.1:${srv.address().port}/`;
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        const done = withBrowserSession(
+          { chromium: pw.chromium, exe, signal: sharedWfAbort.signal, workTimeoutMs: 0, ensure: null, serve: null },
+          async (session) => {
+            sharedWf = { session, code, testUrl };
+            settled = true;
+            resolve(sharedWf);
+            await new Promise((r) => { releaseSharedWf = r; });
+          },
+        );
+        sharedWfDone = done;
+        done.catch((err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+      });
+    })();
+  }
+  return sharedWfPromise;
+}
+
+test.after(closeSharedWfSession);
+
+async function withSharedWfPage(t, body) {
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
   const skip = browserSkipReason({ pw, exe });
@@ -106,19 +172,20 @@ test("mounted WireframeBody R2 fixes (items 1, 2, 3, 4, 5, 6, 7, 8, 10)", async 
     if (process.env.VS_ALLOW_E2E_SKIP !== "1") assert.fail(`browser e2e unavailable: ${skip}`);
     return t.skip(skip);
   }
+  const { session, code, testUrl } = await getSharedWfSession(pw, exe);
+  await withStepTimeout(t.name, async () => {
+    const { context, page } = await session.openPage({ url: testUrl, routes: null });
+    try {
+      await page.addScriptTag({ content: code });
+      await body(page);
+    } finally {
+      await context.close().catch(() => {});
+    }
+  }, 60_000, { signal: t.signal });
+}
 
-  const code = await buildBundle();
-  const srv = createServer((_req, res) => {
-    res.setHeader("content-type", "text/html; charset=utf-8");
-    res.end("<!doctype html><html><head><title>wf-r2-test</title></head><body></body></html>");
-  });
-  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  t.after(() => new Promise((r) => srv.close(r)));
-  const testUrl = `http://127.0.0.1:${srv.address().port}/`;
-
-  await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, workTimeoutMs: 90_000, ensure: null, serve: null }, async ({ openPage }) => {
-    const { page } = await openPage({ url: testUrl, routes: null });
-    await page.addScriptTag({ content: code });
+test("mounted WireframeBody R2 fixes (items 1, 2, 3, 4, 5, 6, 7, 8, 10)", async (t) => {
+  await withSharedWfPage(t, async (page) => {
 
     await page.evaluate(() => {
       const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -419,26 +486,7 @@ test("mounted WireframeBody R2 fixes (items 1, 2, 3, 4, 5, 6, 7, 8, 10)", async 
 });
 
 test("WireframeBody remountCache keeps linkedOverrides on remount, clears on real close, and caps LRU size", async (t) => {
-  const pw = resolvePlaywright({ npx: false });
-  const exe = findBrowser();
-  const skip = browserSkipReason({ pw, exe });
-  if (skip) {
-    if (process.env.VS_ALLOW_E2E_SKIP !== "1") assert.fail(`browser e2e unavailable: ${skip}`);
-    return t.skip(skip);
-  }
-
-  const code = await buildBundle();
-  const srv = createServer((_req, res) => {
-    res.setHeader("content-type", "text/html; charset=utf-8");
-    res.end("<!doctype html><html><head><title>wf-cache-test</title></head><body></body></html>");
-  });
-  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  t.after(() => new Promise((r) => srv.close(r)));
-  const testUrl = `http://127.0.0.1:${srv.address().port}/`;
-
-  await withBrowserSession({ chromium: pw.chromium, exe, signal: t.signal, workTimeoutMs: 90_000, ensure: null, serve: null }, async ({ openPage }) => {
-    const { page } = await openPage({ url: testUrl, routes: null });
-    await page.addScriptTag({ content: code });
+  await withSharedWfPage(t, async (page) => {
 
     await page.evaluate(() => {
       globalThis.__wfStub = {
