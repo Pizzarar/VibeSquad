@@ -196,6 +196,14 @@ function extractAgentLabels(agent) {
   return agent?.labels ?? agent?.config?.labels ?? agent?.meta?.labels ?? {};
 }
 
+function unwrapAgent(r) {
+  if (!r || typeof r !== "object" || Array.isArray(r)) return null;
+  const a = "agent" in r ? r.agent : r;
+  if (!a || typeof a !== "object" || Array.isArray(a)) return null;
+  if (!a.id && !a.status && !a.labels && !a.meta?.labels && !a.config?.labels) return null;
+  return a;
+}
+
 // Reuses OWNER_STOPPED_LABEL directly (matches token-watch.mjs / lead-handoff.mjs / one-chat-continuity.mjs)
 // without creating a schedules -> one-chat-continuity -> lead-handoff -> schedules import cycle.
 function isOwnerStopped(agent) {
@@ -801,14 +809,12 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       let found = null;
       if (typeof backend?.fetchAgent === "function") {
         try {
-          const r = await backend.fetchAgent(agentId);
-          found = r?.agent ?? r ?? null;
+          found = unwrapAgent(await backend.fetchAgent(agentId));
         } catch {}
       }
       if (!found && typeof backend?.getAgent === "function") {
         try {
-          const r = await backend.getAgent(agentId);
-          found = r?.agent ?? r ?? null;
+          found = unwrapAgent(await backend.getAgent(agentId));
         } catch {}
       }
       if (!found && typeof backend?.listAgents === "function") {
@@ -918,7 +924,25 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
           return { skipped: "asleep" };
         }
 
-        if ((resolved.type === "agent" || resolved.type === "self") && resolved.agent && isOwnerStopped(resolved.agent)) {
+        if ((resolved.type === "agent" || resolved.type === "self") && !resolved.agent) {
+          log(id, {
+            ok: true,
+            trigger,
+            skipped: "target-lookup-unavailable",
+            reason: "target-lookup-unavailable",
+            agentId: cur.target?.agentId,
+            team,
+            lane,
+            role,
+            message: `${trigger}: skipped: target-lookup-unavailable (${cur.target?.agentId})`,
+          });
+          if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+          finishIfDone(cur, t);
+          save(fresh);
+          return { skipped: "target-lookup-unavailable", reason: "target-lookup-unavailable" };
+        }
+
+        if ((resolved.type === "agent" || resolved.type === "self") && isOwnerStopped(resolved.agent)) {
           log(id, {
             ok: true,
             trigger,

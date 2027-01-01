@@ -1922,3 +1922,87 @@ test("M3 (idea-4737): vs.owner-stopped skips redirected successors on BOTH R1 fo
     else process.env.VIBESQUAD_TEAMS_FILE = prevTeams;
   }
 });
+
+test("M4 (idea-4737): when all target lookups fail or return nothing, retired Buddy/lead never wake, reason is logged (coalesced, no R2 pause), healthy target resumes after recovery", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = makeTeams({ controller: "one-chat" });
+  const agents = makeAgents();
+  let mode = "throw"; // "throw" | "empty" | "null-wrap" | "ok"
+  const calls = [];
+  const backend = {
+    async fetchAgent(id) {
+      if (mode === "throw") throw new Error("fetch down");
+      if (mode === "empty") return null;
+      if (mode === "null-wrap") return { agent: null };
+      const a = agents.get(id);
+      return a ? { agent: a } : null;
+    },
+    async getAgent(id) {
+      if (mode === "throw") throw new Error("get down");
+      if (mode === "empty") return {};
+      if (mode === "null-wrap") return { agent: null };
+      return agents.get(id) ?? null;
+    },
+    async listAgents() {
+      if (mode === "throw") throw new Error("list down");
+      if (mode === "empty" || mode === "null-wrap") return [];
+      return [...agents.values()];
+    },
+    async sendAgentPrompt(id, text, opts) {
+      calls.push({ id, text, opts });
+      return { ok: true };
+    },
+  };
+
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+  const sRetiredBuddy = store.create({ prompt: "retired buddy ping", cadence: every, maxRuns: 1, target: { type: "agent", agentId: "rn-ui-buddy" } });
+  const sRetiredBuddySelf = store.create({ prompt: "retired buddy self ping", cadence: every, target: { type: "self", agentId: "rn-ui-buddy" } });
+  const sRetiredLead = store.create({ prompt: "retired lead ping", cadence: every, target: { type: "agent", agentId: "rn-ui-lead" } });
+  const sHealthyHub = store.create({ prompt: "hub lead ping", cadence: every, target: { type: "agent", agentId: "rn-hub-lead" } });
+
+  // First 2 ticks: all lookups throw -> zero sends for agent AND self targets (pruneDead also skips on throw).
+  for (let i = 0; i < 2; i += 1) {
+    mode = "throw";
+    clock.t += 60_000;
+    await store.tick();
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(store.get(sRetiredBuddySelf.id).status, "active");
+  assert.equal(store.logs(sRetiredBuddySelf.id)[0].skipped, "target-lookup-unavailable");
+  assert.equal(store.logs(sRetiredBuddySelf.id)[0].skipCount, 2);
+
+  // Next 2 ticks: empty ({}/null/[]) and { agent: null } -> agent targets stay active with coalesced skip.
+  // (pruneDead legitimately removes self heartbeats when listAgents() succeeds without the agent.)
+  for (const m of ["empty", "null-wrap"]) {
+    mode = m;
+    clock.t += 60_000;
+    await store.tick();
+  }
+  assert.deepEqual(calls, []);
+  for (const sch of [sRetiredBuddy, sRetiredLead, sHealthyHub]) {
+    const cur = store.get(sch.id);
+    assert.equal(cur.status, "active", `${sch.target.agentId} must not permanently pause on transient lookup outage`);
+    assert.equal(cur.runCount, 0);
+    assert.equal(cur.consecutiveDeadTargetFailures, undefined);
+    assert.equal(cur.lastError, undefined);
+    const logs = store.logs(sch.id);
+    assert.equal(logs.length, 1, `${sch.target.agentId} lookup-unavailable skips coalesce`);
+    assert.equal(logs[0].skipped, "target-lookup-unavailable");
+    assert.equal(logs[0].reason, "target-lookup-unavailable");
+    assert.equal(logs[0].skipCount, 4);
+    assert.ok(logs[0].lastSkippedAt);
+  }
+
+  // Lookups recover: retired Buddy and retired lead are suppressed by legacy-one-chat; healthy hub lead delivers.
+  mode = "ok";
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(calls.map((c) => c.id), ["rn-hub-lead"]);
+  assert.equal(store.get(sHealthyHub.id).runCount, 1);
+  assert.equal(store.get(sRetiredBuddy.id).runCount, 0);
+  assert.equal(store.get(sRetiredLead.id).runCount, 0);
+  assert.equal(store.logs(sRetiredBuddy.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.logs(sRetiredLead.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.logs(sHealthyHub.id).at(-1).ok, true);
+});
