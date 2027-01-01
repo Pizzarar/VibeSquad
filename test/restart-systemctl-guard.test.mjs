@@ -447,7 +447,8 @@ test("real non-test restart from matching home (including agent-shell env) succe
 
     // Wait for restart-<ts>.json to appear (restarted through fake systemctl!)
     let resultDoc = null;
-    const deadline = Date.now() + 10_000;
+    // Measured 8.65s isolated (detached restart + fake systemctl + bootWait backoff); leave headroom under load.
+    const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       const files = existsSync(liveHome) ? (await import("node:fs")).readdirSync(liveHome).filter((f) => /^restart-.*\.json$/.test(f)) : [];
       if (files.length) {
