@@ -127,7 +127,27 @@ test('idea-4648: table-driven billing detail classification (L1/L2/L3)', () => {
     { label: 'standalone Anthropic error JSON', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '{"type":"error","error":{"type":"invalid_request_error","message":"Credit balance is too low"}}' }, expected: true },
     { label: 'OpenRouter insufficient credits', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Insufficient credits. Add more at https://openrouter.ai/settings/credits' }, expected: true },
     { label: 'HTTP/1.1 402', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'HTTP/1.1 402 Payment Required' }, expected: true },
-    { label: 'joined detail with credit wall segment', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Pre-note | Credit balance is too low' }, expected: true },
+    { label: 'joined string detail without detailBilling is not split', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Pre-note | Credit balance is too low' }, expected: false },
+    { label: 'joined string detail with detailBilling trusts adapter', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Pre-note | Credit balance is too low', detailBilling: true }, expected: true },
+    { label: 'tool text with pipe separator in string detail', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Bash failed: echo ok | Credit balance is too low' }, expected: false },
+    { label: 'leading status code JSON type:error credit wall (no API Error prefix)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}' }, expected: true },
+    { label: 'leading 402 JSON type:error payment required', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '402 {"type":"error","error":{"message":"Payment Required"}}' }, expected: true },
+    { label: 'leading status code JSON without type:error rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '400 {"tool":"bash","error":{"message":"Your credit balance is too low"}}' }, expected: false },
+    { label: 'leading status code JSON type:error with non-billing prose rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '400 {"type":"error","error":{"message":"Tool output echoed credit balance is too low"}}' }, expected: false },
+    { label: 'leading 400 JSON type:error Payment Required rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '400 {"type":"error","error":{"message":"Payment Required"}}' }, expected: false },
+    { label: 'Error prefix credit wall', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Error: Your credit balance is too low to access the Anthropic API.' }, expected: true },
+    { label: 'Error prefix short credit wall', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Error: Your credit balance is too low' }, expected: true },
+    { label: 'Error prefix with leading status JSON', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Error: 400 {"type":"error","error":{"message":"Your credit balance is too low"}}' }, expected: true },
+    { label: 'Error prefix with trailing prose rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Error: Credit balance is too low was logged by tool' }, expected: false },
+    { label: 'Error prefix with non-error JSON rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Error: {"tool":"bash","error":{"message":"Your credit balance is too low"}}' }, expected: false },
+    { label: 'API Error 402 JSON Payment Required', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {"error":{"message":"Payment Required"}}' }, expected: true },
+    { label: 'API Error 402 arbitrary JSON rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {"foo":"bar"}' }, expected: false },
+    { label: 'API Error 402 bare brace rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {' }, expected: false },
+    { label: 'API Error 402 unrelated error message rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {"type":"error","error":{"message":"bad request"}}' }, expected: false },
+    { label: 'bare 402 arbitrary JSON rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '402 {"foo":"bar"}' }, expected: false },
+    { label: 'bare 402 brace rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '402 {' }, expected: false },
+    { label: 'API Error code with credit wall plus trailing prose rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 500 Credit balance is too low in test fixture' }, expected: false },
+    { label: 'API Error 402 with unrelated prose rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 something unrelated' }, expected: false },
     { label: 'credit wall with en/em dash follow-up', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Your credit balance is too low — please add funds' }, expected: true },
     { label: 'OpenCode Go subscription required', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'OpenCode Go subscription required.' }, expected: true },
     // L1: hook / MCP / tool text quoting billing words -> false
@@ -153,7 +173,8 @@ test('idea-4648: table-driven billing detail classification (L1/L2/L3)', () => {
     { label: 'success + isError=false ignores billing detail', msg: 'success', opts: { subtype: 'success', isError: false, detail: 'Credit balance is too low' }, expected: false },
     { label: 'success + non-empty billing message', msg: 'Credit balance is too low', opts: { subtype: 'success' }, expected: true },
     // L3: long detail (>600 chars) and pre-truncation detailBilling flag
-    { label: 'long detail with credit wall segment at end', msg: 'success', opts: { subtype: 'success', detail: `${'x'.repeat(700)} | Credit balance is too low` }, expected: true },
+    { label: 'long string detail without detailBilling is not split', msg: 'success', opts: { subtype: 'success', detail: `${'x'.repeat(700)} | Credit balance is too low` }, expected: false },
+    { label: 'long string detail with detailBilling trusts adapter', msg: 'success', opts: { subtype: 'success', detail: `${'x'.repeat(700)} | Credit balance is too low`, detailBilling: true }, expected: true },
     { label: 'long detail with unseparated prose prefix', msg: 'success', opts: { subtype: 'success', detail: `${'Tool failed: '.repeat(60)}Credit balance is too low` }, expected: false },
     { label: 'long API Error JSON with filler before/after', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: `API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."},"request_id":"${'x'.repeat(700)}"}` }, expected: true },
     { label: 'detailBilling overrides truncated error_* detail', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'x'.repeat(600), detailBilling: true }, expected: true },
@@ -166,4 +187,8 @@ test('idea-4648: table-driven billing detail classification (L1/L2/L3)', () => {
   assert.equal(isBillingDetail(['Credit balance is too low', ...Array(12).fill('other error')]), true);
   assert.equal(isBillingDetail(['x'.repeat(700), 'Credit balance is too low']), true);
   assert.equal(isBillingDetail(['Bash failed: echo "ok" | Credit balance is too low']), false);
+  // String form (production server path): treated as ONE entry, never split on ' | '
+  assert.equal(isBillingDetail('Bash failed: echo ok | Credit balance is too low'), false);
+  assert.equal(isBillingDetail('Pre-note | Credit balance is too low'), false);
+  assert.equal(isBillingDetail('Credit balance is too low'), true);
 });

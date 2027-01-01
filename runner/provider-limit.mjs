@@ -14,11 +14,13 @@ export const BALANCE_ERROR_RE = /insufficient[ _](account[ _])?balance|insuffici
 // Only accept Claude CLI's own API-error shape, a standalone Anthropic error JSON envelope,
 // an HTTP 402 status line, or an exact standalone credit-wall phrase.
 const API_ERROR_PREFIX_RE = /^API Error:\s*/i;
+const ERROR_PREFIX_RE = /^Error:\s*/i;
 const LEADING_HTTP_STATUS_RE = /^(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?(\d{3})\b\s*/i;
-const DURATION_OR_UNIT_PREFIX_RE = /^(?:ms|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hrs|hour|hours|bytes?|kb|mb|gb|chars?|lines?|tokens?|retries|attempts)\b/i;
-const DETAIL_402_RE = /^(?:(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error)\W{1,6})?402\b(?!\s*(?:ms|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hrs|hour|hours|bytes?|kb|mb|gb|chars?|lines?|tokens?|retries|attempts)\b)(?:\W{0,3}payment required)?(?:\s*\{[\s\S]*\}|[.!?](?:\s|$)|\s*$)/i;
+const LEADING_STATUS_CODE_RE = /^(\d{3})\s+/;
+const DETAIL_402_RE = /^(?:(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error)\W{1,6})?402\b(?!\s*(?:ms|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hrs|hour|hours|bytes?|kb|mb|gb|chars?|lines?|tokens?|retries|attempts)\b)(?:\W{0,3}payment required)?(?:[.!?](?:\s|$)|\s*$)/i;
+const PAYMENT_REQUIRED_MSG_RE = /^payment required(?:[.!?]|\s*$)/i;
 const CREDIT_WALL_PHRASE_RE = /^(?:(?:your\s+)?credit balance is too low(?:\s+to\s+access\s+the\s+(?:anthropic\s+)?api)?|insufficient[ _](?:account[ _])?balance|insufficient_quota|insufficient[ _]credits|(?:you(?:\s+have)?\s+)?exceeded your current quota|opencode go subscription required)(?:\s*[.!?,:;](?:\s+(?:please|add|visit|go to|upgrade|contact|check|see|this account)\b[^\r\n]*)?|\s*[·—–-]\s*(?:please|add|visit|go to|upgrade)\b[^\r\n]*|\s*)$/i;
-const CREDIT_WALL_API_RE = /^(?:(?:your\s+)?credit balance is too low|insufficient[ _](?:account[ _])?balance|insufficient_quota|\binsufficient[ _]credits\b|(?:you(?:\s+have)?\s+)?exceeded your current quota|\bopencode go subscription required\b)/i;
+const CREDIT_WALL_API_RE = CREDIT_WALL_PHRASE_RE;
 
 function jsonErrorMessage(text, { requireTypeError = false } = {}) {
   const s = text.trim();
@@ -36,7 +38,7 @@ function jsonErrorMessage(text, { requireTypeError = false } = {}) {
 
 function isBillingDetailEntry(entry) {
   if (typeof entry !== 'string') return false;
-  const s = entry.trim();
+  let s = entry.trim();
   if (!s) return false;
 
   if (API_ERROR_PREFIX_RE.test(s)) {
@@ -45,12 +47,25 @@ function isBillingDetailEntry(entry) {
     if (DETAIL_402_RE.test(rest)) return true;
     const statusMatch = LEADING_HTTP_STATUS_RE.exec(rest);
     const body = statusMatch ? rest.slice(statusMatch[0].length).trim() : rest;
-    if (statusMatch && statusMatch[1] === '402' && !DURATION_OR_UNIT_PREFIX_RE.test(body)) {
-      return true;
-    }
     const jsonMsg = jsonErrorMessage(body);
-    if (jsonMsg !== null) return CREDIT_WALL_API_RE.test(jsonMsg);
+    if (jsonMsg !== null) {
+      return CREDIT_WALL_API_RE.test(jsonMsg) || (statusMatch?.[1] === '402' && PAYMENT_REQUIRED_MSG_RE.test(jsonMsg));
+    }
     return CREDIT_WALL_API_RE.test(body);
+  }
+
+  if (ERROR_PREFIX_RE.test(s)) {
+    s = s.replace(ERROR_PREFIX_RE, '').trim();
+    if (!s) return false;
+  }
+
+  const statusJsonMatch = LEADING_STATUS_CODE_RE.exec(s);
+  if (statusJsonMatch) {
+    const body = s.slice(statusJsonMatch[0].length).trim();
+    const jsonMsg = jsonErrorMessage(body, { requireTypeError: true });
+    if (jsonMsg !== null) {
+      return CREDIT_WALL_API_RE.test(jsonMsg) || (statusJsonMatch[1] === '402' && PAYMENT_REQUIRED_MSG_RE.test(jsonMsg));
+    }
   }
 
   const jsonMsg = jsonErrorMessage(s, { requireTypeError: true });
@@ -61,14 +76,15 @@ function isBillingDetailEntry(entry) {
 }
 
 /**
- * Return true when CLI-provided `detail` (an `errors[]` array or a ` | `-joined string)
+ * Return true when CLI-provided `detail` (an `errors[]` array or a single string entry)
  * contains a real CLI API billing error or exact credit-wall phrase.
+ * Strings are never split on ` | `; adapters classify raw `errors[]` and pass `detailBilling: true`.
  * Tool/hook prose merely quoting a billing phrase does not match.
  */
 export function isBillingDetail(detail) {
   if (Array.isArray(detail)) return detail.some(isBillingDetailEntry);
   if (typeof detail !== 'string' || !detail) return false;
-  return detail.split(/\s+\|\s+/).some(isBillingDetailEntry);
+  return isBillingDetailEntry(detail);
 }
 
 /**

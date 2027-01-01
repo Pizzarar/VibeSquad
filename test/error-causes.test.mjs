@@ -754,6 +754,16 @@ test('idea-4648: claude adapter classifies billing detail before truncating and 
       frame: { type: 'result', subtype: 'success', is_error: true, result: '', errors: ['   '], error: 'Credit balance is too low' },
       expected: true,
     },
+    {
+      label: 'single errors[] entry containing pipe separator is not split',
+      frame: { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Bash failed: echo ok | Credit balance is too low'] },
+      expected: false,
+    },
+    {
+      label: 'separate errors[] entries joined with pipe preserve detailBilling',
+      frame: { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Bash failed: echo ok', 'Credit balance is too low'] },
+      expected: true,
+    },
   ];
 
   for (let i = 0; i < cases.length; i++) {
