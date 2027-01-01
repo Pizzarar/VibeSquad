@@ -607,3 +607,278 @@ test("Durable Stop monotonicity survives runner restart", async (t) => {
   );
   assert.equal(ctl2.sends.length, 0, "stale input after runner restart must not execute");
 });
+
+test("H1 (rn-0cb7ae916d6a): delayed automated wake that passed backend check before Stop is rejected at runner admission (409 OWNER_STOPPED)", async (t) => {
+  const env = await bootTwoBackends(t);
+  const { backendA, backendB, rcA, sends } = env;
+
+  const lead = await backendA.createAgent({
+    config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+    initialPrompt: "init",
+    labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+    env: {},
+  });
+
+  // Gate Backend A's /input AFTER Backend A's assertNotOwnerStopped check has already passed (lead is not stopped yet).
+  const wakeInputReached = deferred();
+  const releaseWakeInput = deferred();
+  wrapClientRequests(rcA, async (orig, method, route, body, opts) => {
+    if (method === "POST" && route.endsWith("/input") && body?.serverPing === true) {
+      wakeInputReached.resolve();
+      await releaseWakeInput.promise;
+    }
+    return orig(method, route, body, opts);
+  });
+
+  const sendsBefore = sends.length;
+  const delayedWake = backendA.sendAgentPrompt(lead.id, "automated wake: worker finished", { serverPing: true });
+  await wakeInputReached.promise;
+
+  // Owner Stop succeeds via Backend B before the delayed wake reaches runner admission.
+  await backendB.cancelAgent(lead.id, { owner: true });
+  const stopStamp = (await backendB.fetchAgent(lead.id)).agent.labels[OWNER_STOPPED_LABEL];
+  assert.ok(stopStamp, "vs.owner-stopped must be stamped");
+
+  // Release delayed wake -> runner admission enforces durable vs.owner-stopped and rejects 409 OWNER_STOPPED.
+  releaseWakeInput.resolve();
+  await assert.rejects(
+    () => delayedWake,
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+  assert.equal(sends.length, sendsBefore, "delayed automated wake must not start a turn after Stop");
+
+  // Direct steerOnly automated wake to runner is also rejected at runner admission.
+  await assert.rejects(
+    () => env.rcB.request("POST", `/agents/${encodeURIComponent(lead.id)}/input`, { text: "steer-wake", serverPing: true, steerOnly: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+  assert.equal(sends.length, sendsBefore);
+});
+
+test("H1 (rn-0cb7ae916d6a): queued automated wake cannot start after Stop (enforced on both cancel and queued dispatch)", async (t) => {
+  // 1) Queued serverPing wake behind full turn cap is purged by owner Stop and never runs when slots free up.
+  {
+    const env = await bootTwoBackends(t, { turnCaps: { claude: 1 } });
+    const { runner, backendA, backendB, sends, activeTurns, waitForTurnStart } = env;
+
+    const holder = await backendA.createAgent({
+      config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Bug1 · lead", modeId: "default" },
+      initialPrompt: "init",
+      labels: { team: "vibesquad", lane: "bug", role: "lead", ord: "1" },
+      env: {},
+    });
+    const lead = await backendA.createAgent({
+      config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+      initialPrompt: "init",
+      labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+      env: {},
+    });
+
+    await backendA.sendAgentPrompt(holder.id, "occupy-slot", { owner: false });
+    await waitForTurnStart(holder.id);
+
+    const queuedWake = await backendA.sendAgentPrompt(lead.id, "queued-auto-wake", { serverPing: true });
+    assert.equal(queuedWake?.queued, true, "automated wake must be queued behind full turn cap");
+
+    await backendB.cancelAgent(lead.id, { owner: true });
+
+    // Free slot -> pump runs -> queued automated wake must NOT start!
+    activeTurns.get(holder.id).finish();
+    assert.equal(sends.some((s) => s.id === lead.id && s.text === "queued-auto-wake"), false, "queued automated wake must not run after Stop");
+    assert.equal(runner.queue.some((j) => j.id === lead.id), false);
+    assert.ok((await backendA.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL]);
+  }
+
+  // 2) Dispatch-time enforcement (_deliverJob): even if durable vs.owner-stopped lands before /cancel runs,
+  //    freeing the slot and pumping the queue drops the queued serverPing wake instead of delivering it.
+  {
+    const env = await bootTwoBackends(t, { turnCaps: { claude: 1 } });
+    const { runner, backendA, sends, activeTurns, waitForTurnStart } = env;
+
+    const holder = await backendA.createAgent({
+      config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Bug1 · lead", modeId: "default" },
+      initialPrompt: "init",
+      labels: { team: "vibesquad", lane: "bug", role: "lead", ord: "1" },
+      env: {},
+    });
+    const lead = await backendA.createAgent({
+      config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+      initialPrompt: "init",
+      labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+      env: {},
+    });
+
+    await backendA.sendAgentPrompt(holder.id, "occupy-slot", { owner: false });
+    await waitForTurnStart(holder.id);
+
+    const queuedWake = await backendA.sendAgentPrompt(lead.id, "queued-dispatch-wake", { serverPing: true });
+    assert.equal(queuedWake?.queued, true);
+
+    // Stamp durable vs.owner-stopped WITHOUT calling /cancel yet (simulating window between labels-if and /cancel).
+    const applied = await backendA.updateLabelsIf(lead.id, {
+      labels: { [OWNER_STOPPED_LABEL]: new Date().toISOString() },
+      ifLabels: { [OWNER_STOPPED_LABEL]: [""] },
+    });
+    assert.equal(applied?.applied, true);
+
+    // Free slot -> _pump() dequeues and calls _deliverJob -> durable Stop guard drops wake without starting turn!
+    activeTurns.get(holder.id).finish();
+    assert.equal(sends.some((s) => s.id === lead.id && s.text === "queued-dispatch-wake"), false, "queued dispatch must refuse automated wake when durable Stop is set");
+    assert.equal(runner.queue.some((j) => j.id === lead.id), false);
+    assert.notEqual((await backendA.fetchAgent(lead.id)).agent.status, "queued");
+  }
+});
+
+test("M1 (rn-0cb7ae916d6a): failed owner send cannot supersede in-flight Stop, while successful later owner resume does", async (t) => {
+  // 1) Failed owner send (cross-backend /input 503) MUST NOT supersede in-flight Stop.
+  {
+    const env = await bootTwoBackends(t);
+    const { backendA, backendB, rcA, rcB, activeTurns, waitForTurnStart } = env;
+
+    const lead = await backendA.createAgent({
+      config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+      initialPrompt: "init",
+      labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+      env: {},
+    });
+    await backendA.sendAgentPrompt(lead.id, "active-turn", { owner: true });
+    await waitForTurnStart(lead.id);
+
+    // Suspend Backend B's Stop before labels-if.
+    const stopLabelsGate = deferred();
+    const releaseStopLabels = deferred();
+    wrapClientRequests(rcB, async (orig, method, route, body, opts) => {
+      if (method === "POST" && route.endsWith("/labels-if")) {
+        stopLabelsGate.resolve();
+        await releaseStopLabels.promise;
+      }
+      return orig(method, route, body, opts);
+    });
+
+    // Make Backend A's later owner send fail at /input with 503.
+    wrapClientRequests(rcA, async (orig, method, route, body, opts) => {
+      if (method === "POST" && route.endsWith("/input")) {
+        throw Object.assign(new Error("transient input failure"), { status: 503 });
+      }
+      return orig(method, route, body, opts);
+    });
+
+    const inFlightStop = backendB.cancelAgent(lead.id, { owner: true });
+    await stopLabelsGate.promise;
+
+    // Later owner send starts (allocates seq > stopSeq) and FAILS.
+    await assert.rejects(
+      () => backendA.sendAgentPrompt(lead.id, "failing-resume", { owner: true }),
+      /transient input failure/,
+    );
+
+    // Release in-flight Stop -> must NOT be superseded; must stamp durable Stop and cancel active-turn!
+    releaseStopLabels.resolve();
+    await inFlightStop;
+
+    assert.equal(activeTurns.has(lead.id), false, "in-flight Stop must still cancel running turn after failed owner send");
+    const snap = (await backendB.fetchAgent(lead.id)).agent;
+    assert.ok(snap.labels?.[OWNER_STOPPED_LABEL], "in-flight Stop must still write durable vs.owner-stopped after failed owner send");
+  }
+
+  // 2) Successful later owner resume DOES supersede in-flight Stop and preserves the resumed turn + clears stale Stop.
+  {
+    const env = await bootTwoBackends(t);
+    const { backendA, backendB, rcA, rcB, activeTurns, waitForTurnStart } = env;
+
+    const lead = await backendA.createAgent({
+      config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+      initialPrompt: "init",
+      labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+      env: {},
+    });
+
+    // Suspend Backend B's Stop before labels-if, then let Backend A's later resume succeed first.
+    const stopLabelsGate = deferred();
+    const releaseStopLabels = deferred();
+    wrapClientRequests(rcB, async (orig, method, route, body, opts) => {
+      if (method === "POST" && route.endsWith("/labels-if")) {
+        stopLabelsGate.resolve();
+        await releaseStopLabels.promise;
+      }
+      return orig(method, route, body, opts);
+    });
+
+    const inFlightStop = backendB.cancelAgent(lead.id, { owner: true });
+    await stopLabelsGate.promise;
+
+    const resumeRes = await backendA.sendAgentPrompt(lead.id, "successful-later-resume", { owner: true });
+    assert.equal(resumeRes?.ok, true);
+    await waitForTurnStart(lead.id);
+
+    releaseStopLabels.resolve();
+    await inFlightStop;
+
+    assert.equal(activeTurns.get(lead.id)?.text, "successful-later-resume", "successful later owner resume must remain running");
+    assert.equal((await backendA.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL] ?? "", "", "in-flight earlier Stop must not stamp marker over successful later resume");
+    activeTurns.get(lead.id).finish();
+
+    // 3) Subcase: in-flight Stop (seq=N) stamps marker BEFORE later owner resume (seq=N+1) delivers /input ->
+    //    runner clears the stale earlier Stop marker atomically on delivery confirmation.
+    const inputGate = deferred();
+    const releaseInput = deferred();
+    wrapClientRequests(rcA, async (orig, method, route, body, opts) => {
+      if (method === "POST" && route.endsWith("/input")) {
+        inputGate.resolve();
+        await releaseInput.promise;
+      }
+      return orig(method, route, body, opts);
+    });
+
+    const stop2 = backendB.cancelAgent(lead.id, { owner: true });
+    // Let stop2 finish stamping Stop and cancelling (after we allocate resume2 while stop2 is in flight).
+    await stop2;
+    // Actually simulate exact overlap: allocate Stop (seq=S), allocate Resume (seq=S+1) before Stop stamps,
+    // let Stop stamp + cancel, then release Resume's /input -> Resume succeeds and clears stale Stop marker!
+    const stop3Gate = deferred();
+    const releaseStop3 = deferred();
+    const rcC = new RunnerClient({ home: env.home, env: {} });
+    const backendC = new RunnerBackend({ client: rcC, buildPrefix: async () => "", hooks: false });
+    wrapClientRequests(rcC, async (orig, method, route, body, opts) => {
+      if (method === "POST" && route.endsWith("/labels-if")) {
+        stop3Gate.resolve();
+        await releaseStop3.promise;
+      }
+      return orig(method, route, body, opts);
+    });
+    // Clear Stop first so lead starts unstopped.
+    await backendA.updateLabelsIf(lead.id, { labels: { [OWNER_STOPPED_LABEL]: "" }, ifLabels: { [OWNER_STOPPED_LABEL]: [(await backendA.fetchAgent(lead.id)).agent.labels[OWNER_STOPPED_LABEL]] } });
+
+    const input3Gate = deferred();
+    const releaseInput3 = deferred();
+    const rcD = new RunnerClient({ home: env.home, env: {} });
+    const backendD = new RunnerBackend({ client: rcD, buildPrefix: async () => "", hooks: false });
+    wrapClientRequests(rcD, async (orig, method, route, body, opts) => {
+      if (method === "POST" && route.endsWith("/input")) {
+        input3Gate.resolve();
+        await releaseInput3.promise;
+      }
+      return orig(method, route, body, opts);
+    });
+
+    const stop3 = backendC.cancelAgent(lead.id, { owner: true });
+    await stop3Gate.promise;
+
+    const resume3 = backendD.sendAgentPrompt(lead.id, "resume-clears-stale-stop", { owner: true });
+    await input3Gate.promise;
+
+    // Now Stop 3 stamps vs.owner-stopped BEFORE resume3's /input arrives!
+    releaseStop3.resolve();
+    await stop3;
+    assert.ok((await backendC.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL], "Stop 3 stamped marker while resume3 was unconfirmed");
+
+    // Now resume3's /input (seq > stop3) arrives and succeeds -> runner atomically clears Stop 3's stale marker!
+    releaseInput3.resolve();
+    const r3 = await resume3;
+    assert.equal(r3?.ok, true);
+    await waitForTurnStart(lead.id);
+    assert.equal(activeTurns.get(lead.id)?.text, "resume-clears-stale-stop");
+    assert.equal((await backendD.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL] ?? "", "", "confirmed later resume must clear stale Stop marker");
+    activeTurns.get(lead.id).finish();
+  }
+});
