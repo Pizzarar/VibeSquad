@@ -5140,24 +5140,96 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     };
     /**
+     * Authoritative writer-family resolution for Review upstream/quota fallback (mirrors beforeAgentCreate).
+     * Fails closed (returns null) when lineage is unknown, invalid, or cannot be verified on Tier A.
+     */
+    const resolveReviewFallbackWriter = async (
+      fromProfile: string,
+      stakes: string,
+      roles: ReturnType<typeof liveRoles>,
+      ctx: { labels?: Labels; cwd?: string; agents?: () => Promise<any[]> },
+    ): Promise<{ families: string[]; stakes: string; writersUnresolved: boolean } | null> => {
+      const labels = ctx.labels ?? {};
+      const cwd = String(ctx.cwd ?? "").trim();
+      const loadAgents = ctx.agents ?? (async () => []);
+      const uxReview = roleNameHit(fromProfile, roles)?.key === "ux-review";
+      let risk: Awaited<ReturnType<typeof inspectReview>> | null = null;
+      try {
+        risk = await inspectReview(cwd, { ...labels, stakes }, "", { elevateOnPaths: !uxReview });
+      } catch {
+        return null;
+      }
+      const effectiveStakes = risk?.stakes || stakes;
+      const stamped = parseWriterFamilies(labels[WRITER_FAMILY_LABEL] || "");
+      const writerLabels = stamped.length ? { ...labels, [WRITER_FAMILY_LABEL]: [...new Set(stamped)].join("+") } : labels;
+      let promise: { families: string[]; branch: string; tip: string; loadPromiseContext?: () => Promise<Record<string, any> | null> } | null = null;
+      if (risk?.elevated && risk.tip) {
+        try {
+          const agents = await loadAgents();
+          const evidence = await promiseWriterEvidence(cwd, writerLabels, risk, agents);
+          promise = { families: evidence.families, branch: risk.branch, tip: risk.tip, loadPromiseContext: evidence.loadPromiseContext };
+        } catch {
+          return null;
+        }
+      }
+      let got: Awaited<ReturnType<typeof resolveWriterFamilies>>;
+      try {
+        got = await resolveWriterFamilies({
+          labels: writerLabels,
+          cwd,
+          agents: loadAgents,
+          promise,
+          runWorktrees: (list: any[]) => loadRunWorktrees(cwd, list),
+          namesBranch: (run: any, names: string[], opts?: { times?: number[] }) => runLogNamesBranch(run?.id, names, opts),
+          rangeWriters: (explainedTip: string) => loadRangeWriterFamilies(cwd, writerLabels, risk?.tip, defaultGit, explainedTip),
+          evidence: ({ branch, base, runs }: { branch: string; base: string; runs: any[] }) =>
+            loadWriterEvidence({ cwd, branch, base, runs }),
+          perFamily: true,
+        });
+      } catch {
+        return null;
+      }
+      const invalidWriter: string[] = [];
+      for (const t of [...invalidWriterTokens(labels), ...((got as any).invalid ?? [])]) {
+        if (!invalidWriter.includes(t)) invalidWriter.push(t);
+      }
+      if (invalidWriter.length || !got.families.length) return null;
+      const writersUnresolved = normalizeStakes(effectiveStakes).startsWith("tierA")
+        ? got.unresolved === true
+        : (got as any).crossUnresolved === true;
+      return { families: got.families, stakes: effectiveStakes, writersUnresolved };
+    };
+    /**
      * idea-504: the profile a worker that died upstream on `failedProvider` is re-spawned on. A P5c role-name profile
      * ("Implement", "Work Order": R2 M2) routes through roleSpawnProfile with the failed family, capped and over-quota families
      * as caps (the legacy failover returns null for role names); an old/stored profile name uses the idea-218 failover order.
+     * For Review roles, resolves authoritative writer families first and fails closed on unknown/ineligible lineage.
      * null when nothing off the failed family is available.
      */
-    const alternateWorkerProfile = (fromProfile: string, failedProvider: string, stakes: string, kind = ""): StoredProfile | null => {
+    const alternateWorkerProfile = async (
+      fromProfile: string,
+      failedProvider: string,
+      stakes: string,
+      kind = "",
+      ctx: { labels?: Labels; cwd?: string; agents?: () => Promise<any[]> } = {},
+    ): Promise<StoredProfile | null> => {
       const stored = loadStoredProfiles();
       const roles = liveRoles(stored);
       const failedFam = normalizeProviderFamily(failedProvider);
+      const reviewSpawn = isReviewRole(fromProfile) || isReviewRole(fromProfile, { roles });
+      const reviewWriter = reviewSpawn ? await resolveReviewFallbackWriter(fromProfile, stakes, roles, ctx) : null;
+      if (reviewSpawn && !reviewWriter) return null;
+      const effectiveStakes = reviewWriter?.stakes || stakes;
       const found = roleNameHit(fromProfile, roles);
       if (found) {
         const exhausted = (id: string) => ({ id, status: "exhausted", usedPct: 100 });
         const quota = quotaList();
         const usage: any[] = [...(failedFam ? [exhausted(failedFam)] : []), ...Object.keys(readCappedProviderMap()).map(exhausted), ...quota];
-        const softOpts = { stakes: stakes || undefined, kind: kind || undefined, role: found.key };
+        const softOpts = { stakes: effectiveStakes || undefined, kind: kind || undefined, role: found.key };
         const route = roleSpawnProfile(fromProfile, {
-          stakes: stakes || undefined,
+          stakes: effectiveStakes || undefined,
           kind: kind || undefined,
+          ...(reviewWriter ? { writerFamilies: reviewWriter.families, writersUnresolved: reviewWriter.writersUnresolved } : {}),
           ...quotaSnapshot(usage, failedFam ? [failedFam] : [], softOpts), slots,
           usageList: usage,
           roles,
@@ -5165,12 +5237,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const p = (route?.profile ?? null) as StoredProfile | null;
         // R10: spawn family (agy-claude runs on the antigravity-cli runner, a separate quota from Gemini).
         const fam = spawnFamily(p?.provider, p?.model);
-        // An exhausted chain has no alternate for an automatic retry.
-        if (route?.route?.capped) return null;
+        // An exhausted chain or review writer wait has no alternate for an automatic retry.
+        if (route?.route?.capped || (route as any)?.reviewWaits) return null;
+        if (reviewWriter && p?.provider && reviewWriter.families.includes(reviewFamilyOf(p.provider, p.model))) return null;
         return p?.provider && fam && fam !== failedFam ? p : null;
       }
       const own = [...stored, ...(DEFAULT_PACK_PROFILES as StoredProfile[])].find((p) => p?.name?.toLowerCase() === fromProfile.toLowerCase());
-      return alternateProfileFor(fromProfile, [failedProvider], own ? digestCanExecute(own) : true, { stakes, kind });
+      const writerExcluded = reviewWriter ? reviewWriter.families.flatMap(routeFamiliesOf) : [];
+      const alt = alternateProfileFor(fromProfile, [failedProvider, ...writerExcluded], own ? digestCanExecute(own) : true, { stakes: effectiveStakes, kind });
+      if (alt && reviewWriter && reviewWriter.families.includes(reviewFamilyOf(alt.provider, alt.model))) return null;
+      return alt;
     };
 
     // ---- Hook 1: before agent.create ---------------------------------------
@@ -8331,17 +8407,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         originalPrompt = plan.prompt;
       }
       // At most once per task, across restarts: a replacement already carrying respawnOf=<dead> ends it.
+      let allAgents: any[] = [];
       try {
         // R2 M1: archived agents too: a replacement that already finished and was archived still counts.
         const { entries: all } = await paseo.agents.list({ filter: { includeArchived: true } });
-        const prior = (all ?? []).map((e: any) => e?.agent ?? e).find((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
+        allAgents = (all ?? []).map((e: any) => e?.agent ?? e);
+        const prior = allAgents.find((a: any) => a?.labels?.[RESPAWN_OF_LABEL] === deadId);
         if (prior) return skip(`already-respawned(${prior.id})`);
       } catch {
         return skip("list-failed"); // can't prove there is no replacement: never risk a second one
       }
       const fromProfile = String(labels.profile ?? "").trim();
       if (!fromProfile) return skip("no-profile");
-      const alt = alternateWorkerProfile(fromProfile, fromFam === "?" ? fromProvider : fromFam, String(labels.stakes ?? ""), String(labels.kind ?? ""));
+      const alt = await alternateWorkerProfile(fromProfile, fromFam === "?" ? fromProvider : fromFam, String(labels.stakes ?? ""), String(labels.kind ?? ""), {
+        labels,
+        cwd: spawnCwd || cwd,
+        agents: async () => allAgents,
+      });
       if (!alt?.provider) return skip("no-alternate");
       // R2 H1: the claim, synchronously before the create (no await since the A4 check).
       if (retries.has(deadId) || digestRetryPending.has(deadId)) return skip("a4-retry-scheduled");
