@@ -2361,6 +2361,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         const selectedMember = earlierAgentId ? view.members.find(m => m.agent.id === earlierAgentId) : undefined;
         return (
           <Modal
+            className={selectedMember ? "phone-earlier-modal" : undefined}
             title={selectedMember ? (cleanTitle(selectedMember.agent.title) || "Earlier work") : "Earlier work"}
             onClose={() => { setEarlierAgentId(null); setEarlierWorkOpen(false); }}
             onBack={selectedMember ? () => { setEarlierAgentId(null); return false; } : undefined}

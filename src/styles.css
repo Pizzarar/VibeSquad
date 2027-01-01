@@ -1456,6 +1456,11 @@ code {
 .modal.wide { width: 1000px; }
 .modal-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); font-family: var(--arcade); color: var(--cyan-t); letter-spacing: 1px; }
 .modal-body { padding: 14px; overflow-y: auto; flex: 1; }
+.modal.phone-earlier-modal { height: calc(86vh / var(--vs-ui-scale, 1)); height: calc(86dvh / var(--vs-ui-scale, 1)); }
+.modal.phone-earlier-modal .modal-body { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.phone-earlier-transcript { display: flex; flex-direction: column; flex: 1 1 0; gap: 8px; min-height: 0; min-width: 0; }
+.phone-earlier-transcript > .phone-back-pill { align-self: flex-start; flex: none; }
+.phone-earlier-transcript > .drawer { flex: 1 1 0; height: auto; min-height: 0; }
 /* Chat file actions (Attach to Conference room): native modal <dialog> shell, transparent so the existing .modal-back/.modal look is unchanged. */
 dialog.cfa-dialog { border: 0; padding: 0; margin: 0; background: transparent; color: inherit; max-width: none; max-height: none; width: 100vw; height: 100vh; inset: 0; overflow: visible; }
 dialog.cfa-dialog::backdrop { background: transparent; }

@@ -1893,7 +1893,8 @@ html[data-vibe="boring"] .desk-controller-overrides { font-size: 11px; color: va
 html[data-vibe="boring"] .desk-controller-flip { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; position: relative; }
 html[data-vibe="boring"] .boring-topbar .desk-controller-flip { position: static; }
 html[data-vibe="boring"] .boring-topbar .desk-controller-flip > .shell-v2-lift,
-html[data-vibe="boring"] .boring-topbar .desk-controller-flip > .shell-v2-revert-note {
+html[data-vibe="boring"] .boring-topbar .desk-controller-flip > .shell-v2-revert-note,
+html[data-vibe="boring"] .boring-topbar .desk-controller-flip-wrap > .shell-v2-revert-note {
   position: absolute;
   z-index: 40;
   inset-block-start: calc(100% + 4px);
@@ -1904,8 +1905,10 @@ html[data-vibe="boring"] .boring-topbar .desk-controller-flip > .shell-v2-revert
   box-sizing: border-box;
 }
 html[data-vibe="boring"] .boring-overview-bar { position: relative; z-index: 30; }
+html[data-vibe="boring"] .boring-overview-actions .desk-controller-flip-wrap { position: relative; }
 html[data-vibe="boring"] .boring-overview-actions .desk-controller-flip > .shell-v2-lift,
-html[data-vibe="boring"] .boring-overview-actions .desk-controller-flip > .shell-v2-revert-note {
+html[data-vibe="boring"] .boring-overview-actions .desk-controller-flip > .shell-v2-revert-note,
+html[data-vibe="boring"] .boring-overview-actions .desk-controller-flip-wrap > .shell-v2-revert-note {
   position: absolute;
   z-index: 40;
   inset-block-start: calc(100% + 4px);
@@ -1923,7 +1926,8 @@ html[data-vibe="boring"] .phone-drawer .desk-controller-flip {
   position: static;
 }
 html[data-vibe="boring"] .phone-drawer .desk-controller-flip > .shell-v2-lift,
-html[data-vibe="boring"] .phone-drawer .desk-controller-flip > .shell-v2-revert-note {
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip > .shell-v2-revert-note,
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip-wrap > .shell-v2-revert-note {
   position: static;
   inset: auto;
   width: 100%;
@@ -1940,6 +1944,18 @@ html[data-vibe="boring"] .phone-drawer .desk-controller-flip > .shell-v2-revert-
   overflow-wrap: anywhere;
 }
 html[data-vibe="boring"] .phone-drawer .desk-controller-flip > .shell-v2-lift button { min-height: 36px; }
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip > .shell-v2-revert-note,
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip-wrap > .shell-v2-revert-note {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip > .shell-v2-revert-note .shell-v2-revert-dismiss,
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip-wrap > .shell-v2-revert-note .shell-v2-revert-dismiss {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 6px;
+}
+html[data-vibe="boring"] .phone-earlier-transcript > .drawer { height: auto; }
 html[data-vibe="boring"] .phone-earlier-list { display: grid; gap: 6px; }
 html[data-vibe="boring"] .phone-earlier-row {
   display: grid;
