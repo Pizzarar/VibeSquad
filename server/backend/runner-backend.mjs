@@ -2423,6 +2423,7 @@ export class RunnerBackend {
     const as = asCaller(opts);
     const isAutoWake = opts.serverPing === true;
     const isOwnerSend = opts.owner === true && !isAutoWake && (!scopedCaller || scopedCaller.kind === "owner");
+    if (isOwnerSend && !opts.steerOnly) this._noteOwnerResumeAction(id);
     const assertNotOwnerStopped = async (targetId, { redirectedTo } = {}) => {
       if (!isAutoWake) return;
       if (scopedCaller && scopedCaller.kind !== "owner" && scopedCaller.kind !== "admin") {
@@ -2451,7 +2452,7 @@ export class RunnerBackend {
         if (!verified || !targetMeta || !agentMay(verified, "input", targetMeta)) {
           throw new RunnerHttpError(403, `${verified?.id ?? scopedCaller.id ?? "agent"} may not send input to ${targetId}`);
         }
-        if (String(target?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim() || (this._pendingOwnerResumes?.get(targetId)?.count ?? 0) > 0) {
+        if (String(target?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim() || this._hasUnconfirmedOwnerResume(targetId)) {
           throw Object.assign(
             new Error(
               redirectedTo
@@ -2491,7 +2492,7 @@ export class RunnerBackend {
           },
         );
       }
-      if (String(targetAgent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim() || (this._pendingOwnerResumes?.get(targetId)?.count ?? 0) > 0) {
+      if (String(targetAgent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim() || this._hasUnconfirmedOwnerResume(targetId)) {
         throw Object.assign(
           new Error(
             redirectedTo
@@ -2727,72 +2728,112 @@ export class RunnerBackend {
         return await postFn();
       }
     };
-    let prevOwnerStopped = "";
-    if (isOwnerSend && !opts.steerOnly) {
+    const resolvePrevOwnerStopped = async () => {
+      if (!isOwnerSend || opts.steerOnly) return "";
       const cached = this.live?.known?.get?.(id);
-      prevOwnerStopped = String(cached?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
-      if (!prevOwnerStopped && (!cached || this._ownerStoppedIds?.has(id))) {
+      let prev = String(cached?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+      if (!prev && (!cached || this._ownerStoppedIds?.has(id))) {
         const fetched = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
-        prevOwnerStopped = String(fetched?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+        prev = String(fetched?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
       }
-    }
+      return prev;
+    };
     const isDeliveredResult = (result) =>
       result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && !result?.redirectedTo;
     const withOwnerStopCleared = async (deliverFn) => {
-      if (!prevOwnerStopped) return await deliverFn();
+      if (!isOwnerSend || opts.steerOnly) return await deliverFn();
       this._pendingOwnerResumes ??= new Map();
-      let pendingEntry = this._pendingOwnerResumes.get(id);
-      if (!pendingEntry) {
-        let resolve;
-        const promise = new Promise((r) => { resolve = r; });
-        pendingEntry = { count: 0, promise, resolve };
-        this._pendingOwnerResumes.set(id, pendingEntry);
+      while (this._pendingOwnerResumes.get(id)?.restoring) {
+        await this._pendingOwnerResumes.get(id).promise;
       }
-      pendingEntry.count += 1;
-      const releasePending = () => {
-        if (!pendingEntry || !this._pendingOwnerResumes) return;
-        const entry = pendingEntry;
-        pendingEntry = null;
+      let entry = this._pendingOwnerResumes.get(id);
+      let createdEntry = false;
+      if (!entry) {
+        const prevOwnerStopped = await resolvePrevOwnerStopped();
+        while (this._pendingOwnerResumes.get(id)?.restoring) {
+          await this._pendingOwnerResumes.get(id).promise;
+        }
+        entry = this._pendingOwnerResumes.get(id);
+        if (!entry) {
+          if (!prevOwnerStopped) return await deliverFn();
+          let resolve;
+          const promise = new Promise((r) => { resolve = r; });
+          entry = {
+            prevOwnerStopped,
+            count: 0,
+            anyDelivered: false,
+            clearedByEntry: false,
+            restoring: false,
+            clearPromise: null,
+            promise,
+            resolve,
+          };
+          this._pendingOwnerResumes.set(id, entry);
+          createdEntry = true;
+        }
+      }
+      entry.count += 1;
+      let settled = false;
+      const settleEntry = async (delivered) => {
+        if (settled) return;
+        settled = true;
+        if (delivered) {
+          entry.anyDelivered = true;
+          if (this._pendingOwnerResumes.get(id) === entry) {
+            this._pendingOwnerResumes.delete(id);
+          }
+          entry.resolve();
+        }
         entry.count -= 1;
         if (entry.count <= 0) {
-          if (this._pendingOwnerResumes.get(id) === entry) this._pendingOwnerResumes.delete(id);
+          const shouldRestore = entry.clearedByEntry && !entry.anyDelivered;
+          if (shouldRestore) {
+            entry.restoring = true;
+            try {
+              const restored = await this.updateLabelsIf(id, {
+                labels: { [OWNER_STOPPED_LABEL]: entry.prevOwnerStopped },
+                ifLabels: { [OWNER_STOPPED_LABEL]: [""] },
+              }).catch((e) => {
+                console.warn(`[vibesquad] restore owner-stopped ${id}: ${e?.message ?? e}`);
+                return null;
+              });
+              if (restored?.applied) (this._ownerStoppedIds ??= new Set()).add(id);
+            } finally {
+              entry.restoring = false;
+            }
+          }
+          if (this._pendingOwnerResumes.get(id) === entry) {
+            this._pendingOwnerResumes.delete(id);
+          }
           entry.resolve();
         }
       };
-      let clearedByThisSend = false;
-      const restoreOwnerStopped = async () => {
-        if (!clearedByThisSend) return;
-        const restored = await this.updateLabelsIf(id, {
-          labels: { [OWNER_STOPPED_LABEL]: prevOwnerStopped },
-          ifLabels: { [OWNER_STOPPED_LABEL]: [""] },
-        }).catch((e) => {
-          console.warn(`[vibesquad] restore owner-stopped ${id}: ${e?.message ?? e}`);
-          return null;
-        });
-        if (restored?.applied) (this._ownerStoppedIds ??= new Set()).add(id);
-      };
-      try {
-        const cleared = await this.updateLabelsIf(id, {
+      if (createdEntry) {
+        entry.clearPromise = this.updateLabelsIf(id, {
           labels: { [OWNER_STOPPED_LABEL]: "" },
-          ifLabels: { [OWNER_STOPPED_LABEL]: [prevOwnerStopped] },
+          ifLabels: { [OWNER_STOPPED_LABEL]: [entry.prevOwnerStopped] },
         }).catch((e) => {
           console.warn(`[vibesquad] clear owner-stopped ${id}: ${e?.message ?? e}`);
           return null;
+        }).then((cleared) => {
+          entry.clearedByEntry = Boolean(cleared?.applied);
+          if (entry.clearedByEntry) {
+            this._ownerStoppedIds?.delete(id);
+          } else if (this._pendingOwnerResumes.get(id) === entry) {
+            this._pendingOwnerResumes.delete(id);
+            entry.resolve();
+          }
+          return entry.clearedByEntry;
         });
-        clearedByThisSend = Boolean(cleared?.applied);
-        if (clearedByThisSend) {
-          this._ownerStoppedIds?.delete(id);
-        } else {
-          releasePending();
-        }
+      }
+      let delivered = false;
+      try {
+        if (entry.clearPromise) await entry.clearPromise;
         const result = await deliverFn();
-        if (!isDeliveredResult(result)) await restoreOwnerStopped();
+        delivered = isDeliveredResult(result);
         return result;
-      } catch (err) {
-        await restoreOwnerStopped();
-        throw err;
       } finally {
-        releasePending();
+        await settleEntry(delivered);
       }
     };
     const sendWithRulesRefresh = async () => {
@@ -2834,9 +2875,32 @@ export class RunnerBackend {
     return await this._withRulesRefreshLock(id, sendWithRulesRefresh);
   }
 
+  _nextOwnerActionSeq(id) {
+    this._ownerActionSeq ??= new Map();
+    const next = (this._ownerActionSeq.get(id) ?? 0) + 1;
+    this._ownerActionSeq.set(id, next);
+    return next;
+  }
+
+  _noteOwnerResumeAction(id, seq = this._nextOwnerActionSeq(id)) {
+    this._latestOwnerResumeSeq ??= new Map();
+    const prev = this._latestOwnerResumeSeq.get(id) ?? 0;
+    if (seq > prev) this._latestOwnerResumeSeq.set(id, seq);
+    return seq;
+  }
+
+  _hasLaterOwnerResume(id, sinceSeq) {
+    return (this._latestOwnerResumeSeq?.get(id) ?? 0) > sinceSeq;
+  }
+
+  _hasUnconfirmedOwnerResume(id) {
+    const entry = this._pendingOwnerResumes?.get(id);
+    return Boolean(entry && (entry.count > 0 || entry.restoring) && !entry.anyDelivered);
+  }
+
   waitOwnerResumePending(id) {
     const entry = this._pendingOwnerResumes?.get(id);
-    return entry ? entry.promise : Promise.resolve();
+    return entry && !entry.anyDelivered ? entry.promise : Promise.resolve();
   }
 
   _rulesRefreshEnabled() {
@@ -3072,49 +3136,116 @@ export class RunnerBackend {
   async cancelAgent(id, opts = {}) {
     const caller = opts.caller !== undefined ? opts.caller : (this.selfAgentCaller?.() ?? null);
     if (!caller) requireWake(opts);
-    const agent = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
-    const retryAt = String(agent?.labels?.["handoff-capped-retry-at"] ?? "").trim();
     const isOwnerStop = opts.owner === true || caller?.kind === "owner";
     const ownerOrAdmin = !caller || caller.kind === "owner" || caller.kind === "admin";
-    const isLead = Boolean(agent && !agent.archivedAt && effectiveAgentRole({ labels: agent.labels ?? {} }) === "lead");
+    const stopSeq = isOwnerStop ? this._nextOwnerActionSeq(id) : 0;
+    const stopStamp = isOwnerStop ? new Date().toISOString() : "";
+
+    const isNonRetryablePersistErr = (err) => {
+      const status = Number(err?.status ?? 0);
+      if (status === 400 || status === 401 || status === 403 || status === 404) return true;
+      return /no such agent/i.test(String(err?.message ?? ""));
+    };
+    const isNonArchivedLead = (a) =>
+      Boolean(a && !a.archivedAt && effectiveAgentRole({ labels: a.labels ?? {} }) === "lead");
+
+    let agent = null;
     let ownerStopRecorded = false;
+    let confirmedNonLead = false;
+    let supersededByLaterOwnerAction = false;
+    let sawPrevStopped = "";
+    let lastPersistErr = null;
+
+    const persistOwnerStop = async ({ maxAttempts, retryDelayMs, stopOnTransportError }) => {
+      let lastWasTransportErr = false;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (this._hasLaterOwnerResume(id, stopSeq)) {
+          supersededByLaterOwnerAction = true;
+          return;
+        }
+        if (attempt > 0 && lastWasTransportErr && retryDelayMs > 0) {
+          await delay(retryDelayMs);
+          if (this._hasLaterOwnerResume(id, stopSeq)) {
+            supersededByLaterOwnerAction = true;
+            return;
+          }
+        }
+        lastWasTransportErr = false;
+        let current = null;
+        try {
+          current = (await this.fetchAgent(id))?.agent ?? null;
+          agent = current;
+        } catch (err) {
+          lastPersistErr = err;
+          lastWasTransportErr = true;
+          console.warn(`[vibesquad] cancel lead fetch ${id}: ${err?.message ?? err}`);
+          if (stopOnTransportError || isNonRetryablePersistErr(err)) return;
+          continue;
+        }
+        if (!isNonArchivedLead(current)) {
+          confirmedNonLead = true;
+          return;
+        }
+        const currentStopped = String(current.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
+        if (sawPrevStopped && !currentStopped) {
+          // A concurrent owner resume cleared the previously observed Stop marker; never clobber it.
+          supersededByLaterOwnerAction = true;
+          return;
+        }
+        const newerStopAlreadyLanded = Boolean(currentStopped && sawPrevStopped !== currentStopped && (attempt > 0 || !stopOnTransportError));
+        if (!sawPrevStopped && currentStopped) sawPrevStopped = currentStopped;
+        if (this._hasLaterOwnerResume(id, stopSeq)) {
+          supersededByLaterOwnerAction = true;
+          return;
+        }
+        const currentRetryAt = String(current.labels?.["handoff-capped-retry-at"] ?? "").trim();
+        if (newerStopAlreadyLanded && !currentRetryAt) {
+          (this._ownerStoppedIds ??= new Set()).add(id);
+          ownerStopRecorded = true;
+          return;
+        }
+        // Clear any pending capped-retry intent atomically with vs.owner-stopped without gating on
+        // handoff-capped-retry-* values so concurrent retry label churn cannot cause Stop loss.
+        const patch = {
+          ...(newerStopAlreadyLanded ? {} : { [OWNER_STOPPED_LABEL]: stopStamp }),
+          "handoff-capped-retry-at": "",
+          "handoff-capped-retry-count": "",
+          "handoff-capped-retry-next": "",
+        };
+        let applied = null;
+        try {
+          applied = await this.updateLabelsIf(id, {
+            labels: patch,
+            ifLabels: { [OWNER_STOPPED_LABEL]: [currentStopped] },
+            ifArchived: false,
+          });
+        } catch (err) {
+          lastPersistErr = err;
+          lastWasTransportErr = true;
+          console.warn(`[vibesquad] cancel lead stop/retry update ${id}: ${err?.message ?? err}`);
+          if (stopOnTransportError || isNonRetryablePersistErr(err)) return;
+          continue;
+        }
+        if (applied?.applied) {
+          (this._ownerStoppedIds ??= new Set()).add(id);
+          ownerStopRecorded = true;
+          return;
+        }
+        lastPersistErr = null;
+      }
+    };
+
     // M1 / L1 / L3: for an explicit owner Stop on a non-archived lead, durably record vs.owner-stopped
     // (and atomically clear any pending capped-retry intent) BEFORE cancelling the turn so there is no
     // race window where the lead goes idle or mid-spawn automation proceeds before the stop marker lands.
     // Agent callers never enter this branch and always hit the runner's scoped cancel check first.
-    if (isOwnerStop && isLead) {
-      const prevStopped = String(agent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
-      const patch = {
-        [OWNER_STOPPED_LABEL]: new Date().toISOString(),
-        ...(retryAt ? {
-          "handoff-capped-retry-at": "",
-          "handoff-capped-retry-count": "",
-          "handoff-capped-retry-next": "",
-        } : {}),
-      };
-      const ifLabels = {
-        [OWNER_STOPPED_LABEL]: [prevStopped],
-        ...(retryAt ? {
-          "handoff-capped-retry-at": [retryAt],
-          "handoff-capped-retry-count": [String(agent?.labels?.["handoff-capped-retry-count"] ?? "").trim()],
-          "handoff-capped-retry-next": [String(agent?.labels?.["handoff-capped-retry-next"] ?? "").trim()],
-        } : {}),
-      };
-      const applied = await this.updateLabelsIf(id, { labels: patch, ifLabels }).catch((e) => {
-        console.warn(`[vibesquad] cancel lead stop/retry update ${id}: ${e?.message ?? e}`);
-        return null;
-      });
-      if (applied?.applied) {
-        (this._ownerStoppedIds ??= new Set()).add(id);
-        ownerStopRecorded = true;
-      } else {
-        const latest = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
-        if (String(latest?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) {
-          (this._ownerStoppedIds ??= new Set()).add(id);
-          ownerStopRecorded = true;
-        }
-      }
+    if (isOwnerStop) {
+      const preMax = Math.max(1, Number(this.ownerStopPreCancelAttempts ?? 3));
+      await persistOwnerStop({ maxAttempts: preMax, retryDelayMs: 0, stopOnTransportError: true });
+    } else {
+      agent = (await this.fetchAgent(id).catch(() => null))?.agent ?? null;
     }
+
     let cancelErr = null;
     try {
       await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/cancel`, {}, { ...mergeWakeFields(opts), caller });
@@ -3122,8 +3253,33 @@ export class RunnerBackend {
       cancelErr = err;
     }
     const notRunning = Boolean(cancelErr && /is not running/i.test(String(cancelErr.message ?? "")));
-    if (notRunning && ownerStopRecorded) return;
-    if (!ownerStopRecorded && retryAt) {
+
+    // If pre-cancel persistence could not complete (e.g. transient initial fetch/update failure),
+    // preserve immediate /cancel above and perform bounded post-cancel persistence recovery.
+    if (isOwnerStop && !ownerStopRecorded && !confirmedNonLead && !supersededByLaterOwnerAction && (!cancelErr || notRunning)) {
+      const postMax = Math.max(1, Number(this.ownerStopPostCancelAttempts ?? 3));
+      const retryDelayMs = Math.max(0, Number(this.ownerStopRetryDelayMs ?? 25));
+      await persistOwnerStop({ maxAttempts: postMax, retryDelayMs, stopOnTransportError: false });
+    }
+
+    if (isOwnerStop && !ownerStopRecorded && !confirmedNonLead && !supersededByLaterOwnerAction && (!cancelErr || notRunning)) {
+      const detail = lastPersistErr?.message ?? "compare-and-set did not apply";
+      const err = new Error(
+        cancelErr
+          ? `failed to persist ${OWNER_STOPPED_LABEL} for ${id}: ${detail}`
+          : `cancelled ${id}, but failed to persist ${OWNER_STOPPED_LABEL}: ${detail}`,
+        lastPersistErr ? { cause: lastPersistErr } : undefined,
+      );
+      err.code = "OWNER_STOP_PERSIST_FAILED";
+      err.status = 503;
+      err.cancelled = !cancelErr;
+      err.notRunning = notRunning;
+      throw err;
+    }
+
+    if (notRunning && (ownerStopRecorded || supersededByLaterOwnerAction)) return;
+    const retryAt = String(agent?.labels?.["handoff-capped-retry-at"] ?? "").trim();
+    if (!ownerStopRecorded && !supersededByLaterOwnerAction && retryAt) {
       // L1: explicit stop of an agent with pending durable capped-retry intent cancels the intent across restarts.
       // Only clear when the runner accepted the cancel, OR when the lead simply wasn't running (closed/error
       // waiting on retry) and an owner/admin initiated the stop (never bypass runner-side agent scope checks).
@@ -3316,6 +3472,7 @@ export class RunnerBackend {
     requireWake(opts);
     const agent = (await this.fetchAgent(id)).agent;
     const isOwnerResume = opts.owner === true || opts.caller?.kind === "owner";
+    if (isOwnerResume) this._noteOwnerResumeAction(id);
     const prevStopped = String(agent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
     if (agent.status !== "closed" || agent.archivedAt) {
       if (isOwnerResume && prevStopped && !agent.archivedAt) {

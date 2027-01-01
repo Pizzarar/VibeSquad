@@ -453,3 +453,420 @@ test("M1 (rn-c5faebe1b932): automation never resumes stopped lead and running st
   assert.equal(h.cancelled.length, 1, "running stopped lead over hard cap must still be cancelled");
   assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "2027-01-01T06:00:00.000Z");
 });
+
+test("M1 (rn-4c70ffef2a08): cancelAgent preserves durable Stop across concurrent handoff-capped-retry label churn and CAS contention", async () => {
+  // 1) Concurrent handoff-capped-retry-* churn between fetchAgent and updateLabelsIf.
+  {
+    let churned = false;
+    const h = makeHarness({
+      leadExtra: {
+        status: "running",
+        labels: {
+          [OWNER_STOPPED_LABEL]: "",
+          "handoff-capped-retry-at": "2027-01-01T06:00:00.000Z",
+          "handoff-capped-retry-count": "2",
+          "handoff-capped-retry-next": "2027-01-01T06:05:00.000Z",
+        },
+      },
+      onLabelsIf: async ({ id, agents }) => {
+        if (!churned) {
+          churned = true;
+          const a = agents.get(id);
+          a.labels["handoff-capped-retry-count"] = "3";
+          a.labels["handoff-capped-retry-next"] = "2027-01-01T06:10:00.000Z";
+        }
+        return undefined;
+      },
+    });
+    h.backend._ownerStoppedIds.clear();
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+
+    const finalLabels = h.agents.get(h.lead.id).labels;
+    assert.ok(finalLabels[OWNER_STOPPED_LABEL], "vs.owner-stopped must be durably stamped despite retry label churn");
+    assert.equal(finalLabels["handoff-capped-retry-at"], "", "handoff-capped-retry-at cleared");
+    assert.equal(finalLabels["handoff-capped-retry-count"], "", "handoff-capped-retry-count cleared");
+    assert.equal(finalLabels["handoff-capped-retry-next"], "", "handoff-capped-retry-next cleared");
+    assert.equal(h.cancelled.length, 1, "immediate /cancel executed");
+  }
+
+  // 2) Transient CAS contention ({ applied: false } once) retries within bounded pre-cancel attempts before /cancel.
+  {
+    let casCalls = 0;
+    const h = makeHarness({
+      leadExtra: { status: "running", labels: { [OWNER_STOPPED_LABEL]: "" } },
+      onLabelsIf: async () => {
+        casCalls += 1;
+        if (casCalls === 1) return { applied: false };
+        return undefined;
+      },
+    });
+    h.backend._ownerStoppedIds.clear();
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+
+    assert.equal(casCalls, 2);
+    assert.ok(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "vs.owner-stopped persisted on bounded CAS retry");
+    assert.equal(h.cancelled.length, 1);
+    const lastLabelsIdx = h.calls.map((c) => c.kind).lastIndexOf("labels-if");
+    const cancelIdx = h.calls.findIndex((c) => c.kind === "rc" && c.path.endsWith("/cancel"));
+    assert.ok(lastLabelsIdx >= 0 && cancelIdx >= 0 && lastLabelsIdx < cancelIdx, "CAS retry completed before /cancel");
+  }
+});
+
+test("M1 (rn-4c70ffef2a08): cancelAgent recovers from initial fetch failure and transient update failures while preserving immediate cancel", async () => {
+  // 1) Initial fetchAgent fails transiently -> /cancel still runs immediately -> post-cancel recovery persists Stop.
+  {
+    const h = makeHarness({
+      leadExtra: {
+        status: "running",
+        labels: {
+          [OWNER_STOPPED_LABEL]: "",
+          "handoff-capped-retry-at": "2027-01-01T06:00:00.000Z",
+          "handoff-capped-retry-count": "1",
+          "handoff-capped-retry-next": "2027-01-01T06:05:00.000Z",
+        },
+      },
+    });
+    h.backend._ownerStoppedIds.clear();
+    h.backend.ownerStopRetryDelayMs = 1;
+    let fetchCount = 0;
+    const origFetch = h.backend.fetchAgent;
+    h.backend.fetchAgent = async (id) => {
+      fetchCount += 1;
+      if (fetchCount === 1) throw Object.assign(new Error("runner ECONNRESET"), { code: "ECONNRESET" });
+      return origFetch(id);
+    };
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+
+    assert.equal(h.cancelled.length, 1, "/cancel ran immediately despite initial fetch failure");
+    assert.ok(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "post-cancel recovery stamped vs.owner-stopped");
+    assert.equal(h.agents.get(h.lead.id).labels["handoff-capped-retry-at"], "");
+    const cancelIdx = h.calls.findIndex((c) => c.kind === "rc" && c.path.endsWith("/cancel"));
+    const labelsIdx = h.calls.findIndex((c) => c.kind === "labels-if");
+    assert.ok(cancelIdx >= 0 && labelsIdx > cancelIdx, "/cancel ran before post-cancel recovery");
+  }
+
+  // 2) Initial fetch failure + runner reports 'is not running' -> post-cancel recovery persists Stop and resolves cleanly.
+  {
+    const h = makeHarness({
+      leadExtra: { status: "idle", labels: { [OWNER_STOPPED_LABEL]: "" } },
+    });
+    h.backend._ownerStoppedIds.clear();
+    h.backend.ownerStopRetryDelayMs = 1;
+    let fetchCount = 0;
+    const origFetch = h.backend.fetchAgent;
+    h.backend.fetchAgent = async (id) => {
+      fetchCount += 1;
+      if (fetchCount === 1) throw new Error("transient 503");
+      return origFetch(id);
+    };
+    const origReq = h.backend.rc.request.bind(h.backend.rc);
+    h.backend.rc.request = async (method, path, body, opts) => {
+      if (method === "POST" && path.endsWith("/cancel")) {
+        h.cancelled.push({ id: h.lead.id, opts });
+        throw new Error(`agent ${h.lead.id} is not running`);
+      }
+      return origReq(method, path, body, opts);
+    };
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    assert.equal(h.cancelled.length, 1);
+    assert.ok(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL]);
+  }
+
+  // 3) Transient updateLabelsIf failures across pre-cancel and post-cancel retry #1, then succeeds on retry #2.
+  {
+    let updateAttempts = 0;
+    const h = makeHarness({
+      leadExtra: { status: "running", labels: { [OWNER_STOPPED_LABEL]: "" } },
+      onLabelsIf: async () => {
+        updateAttempts += 1;
+        if (updateAttempts <= 2) throw Object.assign(new Error("transient 503"), { status: 503 });
+        return undefined;
+      },
+    });
+    h.backend._ownerStoppedIds.clear();
+    h.backend.ownerStopRetryDelayMs = 1;
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+
+    assert.equal(h.cancelled.length, 1, "immediate /cancel preserved");
+    assert.equal(updateAttempts, 3, "1 pre-cancel attempt + 2 post-cancel bounded attempts");
+    assert.ok(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "vs.owner-stopped persisted after transient failures");
+  }
+
+  // 4) Initial fetch failure on a worker (non-lead) -> post-cancel recovery sees worker and does not stamp Stop or error.
+  {
+    const h = makeHarness({
+      leadExtra: { status: "running", labels: { role: "worker", [OWNER_STOPPED_LABEL]: "" } },
+    });
+    h.backend._ownerStoppedIds.clear();
+    h.backend.ownerStopRetryDelayMs = 1;
+    let fetchCount = 0;
+    const origFetch = h.backend.fetchAgent;
+    h.backend.fetchAgent = async (id) => {
+      fetchCount += 1;
+      if (fetchCount === 1) throw new Error("transient fetch blip");
+      return origFetch(id);
+    };
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    assert.equal(h.cancelled.length, 1);
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "");
+  }
+});
+
+test("M1 (rn-4c70ffef2a08): cancelAgent surfaces unresolved Stop persistence explicitly after bounded retries while preserving immediate cancel", async () => {
+  // 1) Persistent transport error on updateLabelsIf.
+  {
+    let updateAttempts = 0;
+    const h = makeHarness({
+      leadExtra: { status: "running", labels: { [OWNER_STOPPED_LABEL]: "" } },
+      onLabelsIf: async () => {
+        updateAttempts += 1;
+        throw Object.assign(new Error("runner storage unavailable"), { status: 503 });
+      },
+    });
+    h.backend._ownerStoppedIds.clear();
+    h.backend.ownerStopRetryDelayMs = 1;
+    h.backend.ownerStopPostCancelAttempts = 3;
+
+    await assert.rejects(
+      () => h.backend.cancelAgent(h.lead.id, { owner: true }),
+      (err) =>
+        err?.code === "OWNER_STOP_PERSIST_FAILED" &&
+        err?.status === 503 &&
+        err?.cancelled === true &&
+        /failed to persist vs\.owner-stopped/i.test(err.message),
+    );
+    assert.equal(h.cancelled.length, 1, "immediate /cancel must still execute even when persistence fails");
+    assert.equal(updateAttempts, 4, "bounded attempts: 1 pre-cancel + 3 post-cancel");
+  }
+
+  // 2) Persistent CAS rejection ({ applied: false }) across bounded retries.
+  {
+    let updateAttempts = 0;
+    const h = makeHarness({
+      leadExtra: { status: "running", labels: { [OWNER_STOPPED_LABEL]: "" } },
+      onLabelsIf: async () => {
+        updateAttempts += 1;
+        return { applied: false };
+      },
+    });
+    h.backend._ownerStoppedIds.clear();
+    h.backend.ownerStopRetryDelayMs = 1;
+    h.backend.ownerStopPreCancelAttempts = 2;
+    h.backend.ownerStopPostCancelAttempts = 2;
+
+    await assert.rejects(
+      () => h.backend.cancelAgent(h.lead.id, { owner: true }),
+      (err) => err?.code === "OWNER_STOP_PERSIST_FAILED" && err?.status === 503 && err?.cancelled === true,
+    );
+    assert.equal(h.cancelled.length, 1);
+    assert.equal(updateAttempts, 4, "bounded attempts: 2 pre-cancel + 2 post-cancel");
+  }
+});
+
+test("M1 (rn-4c70ffef2a08): cancelAgent post-cancel recovery does not clobber later owner send, resume, or newer Stop", async () => {
+  // 1) Later owner send starts right after /cancel (while cancelAgent is entering post-cancel recovery) -> must not be clobbered.
+  {
+    const h = makeHarness({
+      leadExtra: { status: "running", labels: { [OWNER_STOPPED_LABEL]: "" } },
+    });
+    h.backend._ownerStoppedIds.clear();
+    h.backend.ownerStopRetryDelayMs = 1;
+    let fetchCount = 0;
+    const origFetch = h.backend.fetchAgent;
+    h.backend.fetchAgent = async (id) => {
+      fetchCount += 1;
+      if (fetchCount === 1) throw new Error("initial fetch failed");
+      return origFetch(id);
+    };
+    const origReq = h.backend.rc.request.bind(h.backend.rc);
+    let laterSendPromise = null;
+    h.backend.rc.request = async (method, path, body, opts) => {
+      const res = await origReq(method, path, body, opts);
+      if (method === "POST" && path.endsWith("/cancel")) {
+        // Owner immediately sends a new message after cancel completes.
+        laterSendPromise = h.backend.sendAgentPrompt(h.lead.id, "continue now", { owner: true });
+        await laterSendPromise;
+      }
+      return res;
+    };
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    await laterSendPromise;
+
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "", "later owner send must not be clobbered by stale Stop retry");
+    assert.equal(h.agents.get(h.lead.id).status, "running");
+  }
+
+  // 2) Cross-process owner resume clears previously observed Stop T0 before retry -> must not re-stamp Stop.
+  {
+    let clearedByExternalResume = false;
+    const h = makeHarness({
+      leadExtra: { status: "running", labels: { [OWNER_STOPPED_LABEL]: "2027-01-01T06:00:00.000Z" } },
+      onLabelsIf: async ({ id, agents }) => {
+        if (!clearedByExternalResume) {
+          clearedByExternalResume = true;
+          agents.get(id).labels[OWNER_STOPPED_LABEL] = "";
+          return { applied: false };
+        }
+        return undefined;
+      },
+    });
+    h.backend.ownerStopRetryDelayMs = 1;
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "", "externally cleared Stop must not be clobbered");
+  }
+
+  // 3) Newer concurrent Stop T2 lands -> preserved without overwriting T2, while retry labels are cleared.
+  {
+    const T2 = "2027-01-01T06:59:59.000Z";
+    let stampedNewer = false;
+    const h = makeHarness({
+      leadExtra: {
+        status: "running",
+        labels: {
+          [OWNER_STOPPED_LABEL]: "",
+          "handoff-capped-retry-at": "2027-01-01T06:00:00.000Z",
+        },
+      },
+      onLabelsIf: async ({ id, agents }) => {
+        if (!stampedNewer) {
+          stampedNewer = true;
+          agents.get(id).labels[OWNER_STOPPED_LABEL] = T2;
+          return { applied: false };
+        }
+        return undefined;
+      },
+    });
+    h.backend._ownerStoppedIds.clear();
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], T2, "newer Stop T2 preserved");
+    assert.equal(h.agents.get(h.lead.id).labels["handoff-capped-retry-at"], "", "retry label cleared");
+  }
+});
+
+test("L2 (rn-4c70ffef2a08): overlapping failed and successful owner sends never restore stale Stop", async () => {
+  // 1) Send A (normal path) clears Stop and is in-flight; overlapping Send B (fast path: resendOwnerInput)
+  // succeeds before Send A fails -> stale Stop NOT restored.
+  {
+    const sendAStarted = deferred();
+    const releaseSendA = deferred();
+    let inputCount = 0;
+    const h = makeHarness({
+      onInput: async ({ id, body, agents, emitAgent }) => {
+        inputCount += 1;
+        if (inputCount === 1) {
+          sendAStarted.resolve();
+          await releaseSendA.promise;
+          throw new Error("send A failed");
+        }
+        const a = agents.get(id);
+        a.status = "running";
+        emitAgent(id);
+        return { ok: true, text: body.text };
+      },
+    });
+
+    const sendA = h.backend.sendAgentPrompt(h.lead.id, "first (will fail)", { owner: true });
+    await sendAStarted.promise;
+
+    const sendBRes = await h.backend.sendAgentPrompt(h.lead.id, "second (succeeds)", { owner: true, resendOwnerInput: true });
+    assert.equal(sendBRes?.ok, true);
+
+    releaseSendA.resolve();
+    await assert.rejects(() => sendA, /send A failed/);
+
+    assert.equal(
+      h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL],
+      "",
+      "failed Send A must not restore stale Stop after overlapping Send B succeeded",
+    );
+  }
+
+  // 2) Send A (fast path) fails BEFORE overlapping Send B (normal path) finishes, then Send B succeeds -> stale Stop NOT restored.
+  {
+    const sendAStarted = deferred();
+    const sendBStarted = deferred();
+    const releaseSendA = deferred();
+    const releaseSendB = deferred();
+    let inputCount = 0;
+    const h = makeHarness({
+      onInput: async ({ id, agents, emitAgent }) => {
+        inputCount += 1;
+        if (inputCount === 1) {
+          sendAStarted.resolve();
+          await releaseSendA.promise;
+          return { ok: true, delivered: false };
+        }
+        sendBStarted.resolve();
+        await releaseSendB.promise;
+        const a = agents.get(id);
+        a.status = "running";
+        emitAgent(id);
+        return { ok: true };
+      },
+    });
+
+    const sendA = h.backend.sendAgentPrompt(h.lead.id, "first (undelivered)", { owner: true, resendOwnerInput: true });
+    await sendAStarted.promise;
+
+    const sendB = h.backend.sendAgentPrompt(h.lead.id, "second (succeeds later)", { owner: true });
+    await sendBStarted.promise;
+
+    releaseSendA.resolve();
+    const resA = await sendA;
+    assert.equal(resA?.delivered, false);
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "", "Stop must not be restored while Send B is still in-flight");
+
+    releaseSendB.resolve();
+    const resB = await sendB;
+    assert.equal(resB?.ok, true);
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "", "Stop remains cleared after Send B succeeds");
+  }
+
+  // 3) Both overlapping Send A and Send B fail -> Stop IS restored once the last overlapping send finishes.
+  {
+    const sendAStarted = deferred();
+    const sendBStarted = deferred();
+    const releaseSendA = deferred();
+    const releaseSendB = deferred();
+    let inputCount = 0;
+    const h = makeHarness({
+      onInput: async () => {
+        inputCount += 1;
+        if (inputCount === 1) {
+          sendAStarted.resolve();
+          await releaseSendA.promise;
+          throw new Error("send A failed");
+        }
+        sendBStarted.resolve();
+        await releaseSendB.promise;
+        throw new Error("send B failed");
+      },
+    });
+
+    const sendA = h.backend.sendAgentPrompt(h.lead.id, "first (fails)", { owner: true });
+    await sendAStarted.promise;
+    const sendB = h.backend.sendAgentPrompt(h.lead.id, "second (also fails)", { owner: true, resendOwnerInput: true });
+    await sendBStarted.promise;
+
+    releaseSendA.resolve();
+    await assert.rejects(() => sendA, /send A failed/);
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "", "not restored until last overlapping send settles");
+
+    releaseSendB.resolve();
+    await assert.rejects(() => sendB, /send B failed/);
+    assert.equal(
+      h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL],
+      "2027-01-01T06:00:00.000Z",
+      "Stop restored once all overlapping owner sends fail",
+    );
+  }
+});
