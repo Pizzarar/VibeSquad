@@ -262,15 +262,35 @@ function restartReplyFingerprint(lead, receipt, target) {
   ]);
 }
 
+// Durable substantive progress fingerprint for per-work wake budgeting.
+// Intentionally excludes free-text prose (`nextAction`, checkpoint `summary`) and
+// timestamp/count metadata so a stalled lead rewording notes every tick cannot reset its wake budget.
 function workProgressFingerprint(w) {
-  const ckpt = Array.isArray(w?.checkpoints) && w.checkpoints.length ? w.checkpoints.at(-1) : null;
+  const lastAttempt = Array.isArray(w?.dispatch?.attempts) && w.dispatch.attempts.length
+    ? w.dispatch.attempts.at(-1)
+    : null;
+  const writerShas = Array.isArray(w?.writerProvenance)
+    ? w.writerProvenance.map((p) => normProgressField(p?.sha)).filter(Boolean)
+    : [];
   return JSON.stringify([
     normProgressField(w?.lane),
     normProgressField(w?.state),
-    normProgressField(w?.nextAction),
     normProgressField(w?.verificationSha),
+    normProgressField(w?.lastPlayableRef),
+    normProgressField(w?.directionRef),
+    normProgressField(w?.promiseRef),
     normProgressField(w?.authRevision),
-    normProgressField(ckpt?.summary),
+    normProgressField(w?.bindEpoch),
+    normProgressField(w?.targetSha),
+    normProgressField(w?.publish?.state),
+    normProgressField(w?.publish?.sha),
+    normProgressField(w?.publish?.finishedAt),
+    normProgressField(lastAttempt?.id),
+    normProgressField(lastAttempt?.outcome),
+    normProgressField(lastAttempt?.tip),
+    normProgressField(w?.dispatchReset?.attempt),
+    writerShas.at(-1) ?? "",
+    normProgressField(w?.resumedAt),
   ]);
 }
 
