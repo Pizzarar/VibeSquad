@@ -41,6 +41,8 @@ const MAX_SUCCESSOR_HOPS = 8;
 // Auto-pause applies to ALL agent and self schedules with a confirmed dead target,
 // not only former-lead handoff targets (new-agent schedules are excluded).
 const MAX_DEAD_TARGET_FAILURES = 3;
+// Local literal keeps schedules.mjs light (avoids importing runner/runner.mjs at module load).
+const OWNER_STOPPED_LABEL = "vs.owner-stopped";
 const ID_RE = /^sch-[A-Za-z0-9_-]{1,64}$/;
 const FIELDS = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]];
 
@@ -48,6 +50,8 @@ const isFormerLeadRole = (role) => {
   const r = String(role ?? "").trim().toLowerCase();
   return r === "former-lead" || r === "old-lead";
 };
+const isOwnerStoppedAgent = (agent) =>
+  Boolean(agent && typeof agent === "object" && String(extractAgentLabels(agent)[OWNER_STOPPED_LABEL] ?? "").trim());
 const DEAD_TARGET_ERROR_CODES = new Set([
   "RETIRED_NO_SUCCESSOR",
   "LEAD_ALREADY_LIVE",
@@ -55,7 +59,6 @@ const DEAD_TARGET_ERROR_CODES = new Set([
   "BUDDY_ALREADY_LIVE",
   "BUDDY_REVIVE_LOSER",
   "WORKER_SUPERSEDED",
-  "AGENT_NOT_FOUND",
 ]);
 const isNotFoundError = (err) => err?.status === 404 || err?.code === "AGENT_NOT_FOUND";
 const isTransientError = (err, depth = 0) => {
@@ -81,6 +84,7 @@ const isTransientError = (err, depth = 0) => {
 };
 const isDeadTargetState = (agent) => {
   if (!agent || typeof agent !== "object") return false;
+  if (isOwnerStoppedAgent(agent)) return false;
   const labels = extractAgentLabels(agent);
   const role = String(labels.role ?? "").trim().toLowerCase();
   const respawnedAs = String(labels.respawnedAs ?? "").trim();
@@ -1061,16 +1065,15 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         } catch (e) {
           result = { error: String(e?.message ?? e) };
           entry = { ok: false, trigger, message: `${trigger}: failed: ${result.error}`, error: result.error };
-          if (isTransientError(e)) {
+          if (isTransientError(e) || isOwnerStoppedAgent(resolved?.agent)) {
             deadTarget = false;
           } else if (DEAD_TARGET_ERROR_CODES.has(e?.code)) {
             deadTarget = true;
           } else if (redirectedTargetId && redirectedTargetId !== s.target?.agentId) {
             deadTarget = isDeadTargetState(resolved?.successorAgentsById?.get(redirectedTargetId));
-          } else if (resolved) {
-            deadTarget =
-              resolved.agentLookupStatus === "not-found" ||
-              (resolved.agent ? isDeadTargetState(resolved.agent) : false);
+          } else if (resolved?.agent) {
+            // Unknown targets or lookups that failed / returned nothing never count toward dead-target pause.
+            deadTarget = isDeadTargetState(resolved.agent);
           }
         }
       }

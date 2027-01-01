@@ -1801,8 +1801,8 @@ test("H1 regression: runner-down and transient lookup errors never pause live se
   const sSelf = store.create({ prompt: "self heartbeat", cadence: every, target: { type: "self", agentId: liveLead.id } });
   const sAgent = store.create({ prompt: "agent ping", cadence: every, target: { type: "agent", agentId: liveLead.id } });
 
-  // 3 ticks with runner down (status 0 / "runner is not running").
-  for (let i = 0; i < 3; i += 1) {
+  // 4 ticks (> 3 bound) with runner down (status 0 / "runner is not running").
+  for (let i = 0; i < 4; i += 1) {
     clock.t += 60_000;
     await store.tick();
   }
@@ -1940,4 +1940,170 @@ test("L1 regression: auto-archived former-lead/old-lead with ambiguous or missin
     assert.equal(logs[0].skipped, "former-lead-no-successor");
     assert.equal(logs.filter((e) => e.paused === true).length, 1);
   }
+});
+
+test("Hub (2): confirmed retired former-lead with no live lead in lane pauses after bound and persists paused + pausedReason across reload", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = makeTeams({ controller: "classic" });
+  const retiredFormer = {
+    id: "rn-former-no-live-lead",
+    status: "closed",
+    archivedAt: Date.UTC(2026, 4, 1),
+    cwd: "/projects/app",
+    labels: {
+      team: "app",
+      lane: "art",
+      role: "former-lead",
+      "handoff-successor": "rn-gone-successor",
+    },
+  };
+  let sendCalls = 0;
+  const backend = {
+    async fetchAgent(id) {
+      return id === retiredFormer.id ? { agent: retiredFormer } : null;
+    },
+    async listAgents() {
+      // No live lead in app/art.
+      return [retiredFormer];
+    },
+    async sendAgentPrompt() {
+      sendCalls += 1;
+      return { ok: true };
+    },
+  };
+
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+  const s = store.create({ prompt: "missing successor", cadence: every, target: { type: "agent", agentId: retiredFormer.id } });
+
+  for (let i = 0; i < 3; i += 1) {
+    clock.t += 60_000;
+    await store.tick();
+  }
+  const beforeReload = store.get(s.id);
+  assert.equal(sendCalls, 0);
+  assert.equal(beforeReload.status, "paused");
+  assert.equal(beforeReload.nextRunAt, null);
+  assert.match(String(beforeReload.pausedReason), /3 consecutive dead-target failures/i);
+  assert.match(String(beforeReload.pausedReason), /no unambiguous live successor/i);
+
+  // Simulate server restart / store reload against the same home directory.
+  const reloaded = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+  const afterReload = reloaded.get(s.id);
+  const listed = reloaded.list().find((row) => row.id === s.id);
+  assert.equal(afterReload.status, "paused", "paused status persists across store reload");
+  assert.equal(afterReload.nextRunAt, null, "nextRunAt remains null across store reload");
+  assert.equal(afterReload.pausedReason, beforeReload.pausedReason, "pausedReason persists across store reload");
+  assert.equal(listed.status, "paused");
+  assert.equal(listed.pausedReason, beforeReload.pausedReason);
+
+  clock.t += 60_000;
+  assert.deepEqual(await reloaded.tick(), [], "reloaded paused schedule does not fire");
+  assert.equal(sendCalls, 0);
+});
+
+test("Hub (3): owner-stopped label, unknown target, failed lookup, and empty lookup never count toward dead-target pause", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = makeTeams({ controller: "classic" });
+
+  // 3a) vs.owner-stopped label: counter ignores both send failures and former-lead skips.
+  const ownerStoppedLead = {
+    id: "rn-owner-stopped-lead",
+    status: "closed",
+    labels: { team: "app", lane: "art", role: "lead", "vs.owner-stopped": "2026-06-01T11:55:00.000Z" },
+  };
+  const ownerStoppedFormer = {
+    id: "rn-owner-stopped-former",
+    status: "closed",
+    archivedAt: Date.UTC(2026, 4, 1),
+    labels: { team: "app", lane: "art", role: "former-lead", "vs.owner-stopped": "2026-06-01T11:55:00.000Z" },
+  };
+  const ownerStoppedAgents = new Map([
+    [ownerStoppedLead.id, ownerStoppedLead],
+    [ownerStoppedFormer.id, ownerStoppedFormer],
+  ]);
+  const ownerStoppedBackend = {
+    async fetchAgent(id) {
+      const a = ownerStoppedAgents.get(id);
+      return a ? { agent: a } : null;
+    },
+    async listAgents() {
+      return [...ownerStoppedAgents.values()];
+    },
+    async sendAgentPrompt() {
+      throw new Error("agent is not running");
+    },
+  };
+  const sOwner = createSchedulesStore({ home: mkHome(), backend: ownerStoppedBackend, now: () => clock.t, teamsConfig: () => cfg });
+  const schStoppedLead = sOwner.create({ prompt: "stopped lead", cadence: every, target: { type: "agent", agentId: ownerStoppedLead.id } });
+  const schStoppedFormer = sOwner.create({ prompt: "stopped former", cadence: every, target: { type: "agent", agentId: ownerStoppedFormer.id } });
+  for (let i = 0; i < 4; i += 1) {
+    clock.t += 60_000;
+    await sOwner.tick();
+  }
+  assert.equal(sOwner.get(schStoppedLead.id).status, "active", "owner-stopped lead never pauses");
+  assert.equal(sOwner.get(schStoppedLead.id).consecutiveDeadTargetFailures, undefined);
+  assert.equal(sOwner.get(schStoppedFormer.id).status, "active", "owner-stopped former-lead never pauses");
+  assert.equal(sOwner.get(schStoppedFormer.id).consecutiveDeadTargetFailures, undefined);
+
+  // 3b) Unknown target (backend has no lookup methods).
+  const noLookupBackend = {
+    async sendAgentPrompt() {
+      throw new Error("agent is not running");
+    },
+  };
+  const sUnknown = createSchedulesStore({ home: mkHome(), backend: noLookupBackend, now: () => clock.t, teamsConfig: () => cfg });
+  const schUnknownAgent = sUnknown.create({ prompt: "unknown agent", cadence: every, target: { type: "agent", agentId: "rn-unknown" } });
+  const schUnknownSelf = sUnknown.create({ prompt: "unknown self", cadence: every, target: { type: "self", agentId: "rn-unknown" } });
+  for (let i = 0; i < 4; i += 1) {
+    clock.t += 60_000;
+    await sUnknown.tick();
+  }
+  assert.equal(sUnknown.get(schUnknownAgent.id).status, "active", "unknown agent target never pauses");
+  assert.equal(sUnknown.get(schUnknownAgent.id).consecutiveDeadTargetFailures, undefined);
+  assert.equal(sUnknown.get(schUnknownSelf.id).status, "active", "unknown self target never pauses");
+  assert.equal(sUnknown.get(schUnknownSelf.id).consecutiveDeadTargetFailures, undefined);
+
+  // 3c) Lookup failed (fetchAgent and listAgents throw).
+  const failedLookupBackend = {
+    async fetchAgent() {
+      throw new Error("lookup boom");
+    },
+    async listAgents() {
+      throw new Error("list boom");
+    },
+    async sendAgentPrompt() {
+      throw new Error("agent is not running");
+    },
+  };
+  const sFailedLookup = createSchedulesStore({ home: mkHome(), backend: failedLookupBackend, now: () => clock.t, teamsConfig: () => cfg });
+  const schFailedLookup = sFailedLookup.create({ prompt: "failed lookup", cadence: every, target: { type: "agent", agentId: "rn-lookup-fail" } });
+  for (let i = 0; i < 4; i += 1) {
+    clock.t += 60_000;
+    await sFailedLookup.tick();
+  }
+  assert.equal(sFailedLookup.get(schFailedLookup.id).status, "active", "failed lookup never pauses");
+  assert.equal(sFailedLookup.get(schFailedLookup.id).consecutiveDeadTargetFailures, undefined);
+
+  // 3d) Lookup returned nothing (fetchAgent returns null, listAgents returns []).
+  const emptyLookupBackend = {
+    async fetchAgent() {
+      return null;
+    },
+    async listAgents() {
+      return [];
+    },
+    async sendAgentPrompt() {
+      throw new Error("agent is not running");
+    },
+  };
+  const sEmptyLookup = createSchedulesStore({ home, backend: emptyLookupBackend, now: () => clock.t, teamsConfig: () => cfg });
+  const schEmptyLookup = sEmptyLookup.create({ prompt: "empty lookup", cadence: every, target: { type: "agent", agentId: "rn-missing" } });
+  for (let i = 0; i < 4; i += 1) {
+    clock.t += 60_000;
+    await sEmptyLookup.tick();
+  }
+  assert.equal(sEmptyLookup.get(schEmptyLookup.id).status, "active", "empty lookup (returned nothing) never pauses");
+  assert.equal(sEmptyLookup.get(schEmptyLookup.id).consecutiveDeadTargetFailures, undefined);
 });
