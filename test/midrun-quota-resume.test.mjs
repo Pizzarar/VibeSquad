@@ -316,7 +316,7 @@ test("1101-3: Gemini quota -> classified with reset TTL, caps antigravity-cli, e
     id: "rn-mid-gem",
     provider: "antigravity-cli",
     model: "gemini-4-neon-medium",
-    labels: { profile: "Review" },
+    labels: { profile: "Review", stakes: "normal", writer: "codex" },
     timeline: MIDRUN_TIMELINE(GEMINI_QUOTA),
   });
   await emitQuotaWall(f, "rn-mid-gem", GEMINI_QUOTA, { cappedProviders: ["codex", "antigravity-cli", AGY_CLAUDE_FAMILY] });
@@ -353,7 +353,7 @@ test("1101-3b: M1 — a Gemini quota error naming its googleapis service is flag
   assert.equal(ex.filter((e) => e.kind === "upstream_exit" && e.quota).length, 1);
 
   // Hook: the quota-flagged failed turn schedules no A4 resend, so the resume is not pre-empted (a4-retry-scheduled).
-  const f = fakeRunner({ id: "rn-mid-gapi", provider: "antigravity-cli", model: "gemini-4-neon-medium", labels: { profile: "Review" }, timeline: MIDRUN_TIMELINE(GAPI) });
+  const f = fakeRunner({ id: "rn-mid-gapi", provider: "antigravity-cli", model: "gemini-4-neon-medium", labels: { profile: "Review", stakes: "normal", writer: "codex" }, timeline: MIDRUN_TIMELINE(GAPI) });
   const sends = [];
   f.backend.sendAgentPrompt = async (aid, p) => { sends.push([aid, p]); return { queued: false }; };
   await emitQuotaWall(f, "rn-mid-gapi", GAPI, { cappedProviders: ["codex", "antigravity-cli", AGY_CLAUDE_FAMILY] });
@@ -694,12 +694,12 @@ test("1101-11: M2 — resume brief is bounded with thousands of untracked/change
 });
 
 test("1101-12: L2 — superseded worker is archived after a mid-run resume; vs verdict <oldId> follows respawnedAs", async () => {
-  // This app.js review uses normal stakes. fakeRunner bypasses Tier A Review admission.
+  // This app.js review uses normal stakes with known non-conflicting writer lineage.
   const f = fakeRunner({
     id: "rn-l2-old",
     provider: "antigravity-cli",
     model: "claude-opus-5-5-high",
-    labels: { profile: "Review", stakes: "normal" },
+    labels: { profile: "Review", stakes: "normal", writer: "codex" },
     timeline: MIDRUN_TIMELINE(AGY_NOTICE),
   });
   await emitQuotaWall(f, "rn-l2-old", AGY_NOTICE, { cappedProviders: [AGY_CLAUDE_FAMILY] });
@@ -749,4 +749,237 @@ test("1101-13: L3 — a sanctuary worktree created by a shell tool call (detail.
   // ACP rawInput as a string works too; an unrelated command still refuses the main checkout.
   assert.equal((await resolveWorkerWorktree(MAIN_REPO, "", [{ item: { type: "tool_call", name: "execute", detail: { input: "vs worktree create unit-1101-shell" } } }], { vsHome: VS_HOME })).kind, "worktree");
   assert.equal((await resolveWorkerWorktree(MAIN_REPO, "", [{ item: { type: "tool_call", name: "Bash", detail: { input: { command: "ls" } } } }], { vsHome: VS_HOME })).kind, "main-checkout");
+});
+
+// ---- 3. Review mid-run quota fallback respects authoritative writer families ----
+
+const { createDispatchSlots } = await import("../server/dispatch-slots.mjs");
+
+async function emitQuotaWallWithBeforeCreate(f, id, errorText, { cappedProviders = [], ts = Date.now(), outcomeQuota = true } = {}) {
+  writeCaps({});
+  const beforeErrors = [];
+  let createAttempts = 0;
+  let host;
+  const origCreate = f.backend.createAgent;
+  f.backend.createAgent = async (opts) => {
+    createAttempts++;
+    let req = {
+      config: { ...opts.config },
+      cwd: opts.config?.cwd,
+      title: opts.config?.title,
+      prompt: opts.prompt,
+      labels: { ...(opts.labels ?? {}) },
+      env: { ...(opts.env ?? {}) },
+      ...(opts.trustedRespawnOf ? { trustedRespawnOf: opts.trustedRespawnOf } : {}),
+    };
+    let settle = null;
+    try {
+      const out = await host.before("agent.create", { request: req, onDispatch: (fn) => { settle = fn; } });
+      if (out) req = out;
+    } catch (err) {
+      beforeErrors.push(err);
+      throw err;
+    }
+    const created = await origCreate({
+      ...opts,
+      config: req.config ?? opts.config,
+      cwd: req.cwd ?? req.config?.cwd ?? opts.config?.cwd,
+      prompt: req.prompt ?? opts.prompt,
+      labels: req.labels ?? opts.labels,
+      env: req.env ?? opts.env,
+    });
+    if (settle) await settle(created?.id);
+    return created;
+  };
+  host = await createRunnerHookHost(f.backend, {
+    startWatcher: false,
+    deps: {
+      cappedProviders,
+      retryBaseMs: 30,
+      watchSets: false,
+      dispatchSlots: createDispatchSlots({ file: path.join(tmp("vs-1101-slots-"), "dispatch-slots.json") }),
+    },
+    pollMs: 20,
+  });
+  try {
+    const agent = await f.backend.getAgent(id);
+    await host.emit("agent.turn_ended", { agent, turnId: "7", outcome: { kind: "failed", error: { message: errorText, ...(outcomeQuota ? { quota: true } : {}) } } });
+    await host.emit("agent.upstream_exit", { agent, error: errorText, ts, quota: true });
+    return { beforeErrors, createAttempts, host };
+  } finally {
+    f.backend.createAgent = origCreate;
+    host.dispose();
+  }
+}
+
+test("hub91-1: Review mid-run quota fallback skips claude/agy-claude to next eligible provider and preserves downstream guards", async () => {
+  // Case A: explicit writer=claude, antigravity-cli + codex capped -> skips agy-claude/claude to opencode-go.
+  const f = fakeRunner({
+    id: "rn-rev-skip-1",
+    provider: "antigravity-cli",
+    model: "gemini-4-neon-medium",
+    labels: { profile: "Review", stakes: "normal", writer: "claude", branch: "unit-1101-demo" },
+    timeline: MIDRUN_TIMELINE(GEMINI_QUOTA),
+  });
+  const res = await emitQuotaWallWithBeforeCreate(f, "rn-rev-skip-1", GEMINI_QUOTA, {
+    cappedProviders: ["antigravity-cli", "codex"],
+  });
+  assert.equal(res.beforeErrors.length, 0, `downstream before(agent.create) should allow eligible fallback, got: ${res.beforeErrors[0]?.message}`);
+  assert.equal(f.created.length, 1);
+  assert.equal(f.created[0].provider, "opencode");
+  assert.match(String(f.created[0].model), /^opencode-go\//);
+  assert.notEqual(spawnFamily(f.created[0].provider, f.created[0].model), AGY_CLAUDE_FAMILY);
+  assert.notEqual(spawnFamily(f.created[0].provider, f.created[0].model), "claude");
+  assert.equal(f.created[0].labels[RESPAWN_OF_LABEL], "rn-rev-skip-1");
+  assert.equal(f.created[0].labels[RESUME_MODE_LABEL], "midrun");
+
+  // Case B: authoritative branch writer run (claude) WITHOUT a writer label -> still skips agy-claude/claude to opencode-go.
+  const fAuth = fakeRunner({
+    id: "rn-rev-skip-auth",
+    provider: "antigravity-cli",
+    model: "gemini-4-neon-medium",
+    labels: { profile: "Review", stakes: "normal", branch: "unit-1101-demo" },
+    timeline: MIDRUN_TIMELINE(GEMINI_QUOTA),
+  });
+  fAuth.agents.set("rn-writer-claude-1", {
+    id: "rn-writer-claude-1",
+    title: "Bug7 · unit-1101-demo",
+    cwd: LINKED_WT,
+    provider: "claude",
+    model: "claude-sonnet-5-5",
+    status: "idle",
+    archivedAt: new Date().toISOString(),
+    labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", profile: "Implement", branch: "unit-1101-demo" },
+  });
+  const resAuth = await emitQuotaWallWithBeforeCreate(fAuth, "rn-rev-skip-auth", GEMINI_QUOTA, {
+    cappedProviders: ["antigravity-cli", "codex"],
+  });
+  assert.equal(resAuth.beforeErrors.length, 0, resAuth.beforeErrors[0]?.message);
+  assert.equal(fAuth.created.length, 1);
+  assert.equal(fAuth.created[0].provider, "opencode");
+  assert.match(String(fAuth.created[0].model), /^opencode-go\//);
+
+  // Downstream guard preserved: direct before(agent.create) still refuses an agy-claude Review on a claude-written scope.
+  const guardHost = await createRunnerHookHost(fAuth.backend, {
+    startWatcher: false,
+    deps: {
+      cappedProviders: ["antigravity-cli", "codex"],
+      retryBaseMs: 30,
+      watchSets: false,
+      dispatchSlots: createDispatchSlots({ file: path.join(tmp("vs-1101-slots-"), "dispatch-slots.json") }),
+    },
+    pollMs: 20,
+  });
+  try {
+    await assert.rejects(
+      () => guardHost.before("agent.create", {
+        request: {
+          config: { provider: "antigravity-cli", model: "claude-sonnet-5-5-medium", cwd: LINKED_WT, title: "Review · unit-1101-demo" },
+          cwd: LINKED_WT,
+          title: "Review · unit-1101-demo",
+          labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", profile: "Review", stakes: "normal", writer: "claude", branch: "unit-1101-demo" },
+          env: { VS_PROFILE: "Review" },
+        },
+      }),
+      /REVIEW_WAITS_WRITER_FAMILY|refused Review spawn|override/i,
+    );
+  } finally {
+    guardHost.dispose();
+  }
+});
+
+test("hub91-2: Review mid-run quota fallback with no eligible independent alternative skips cleanly without attempting agy-claude", async () => {
+  const f = fakeRunner({
+    id: "rn-rev-noalt",
+    provider: "antigravity-cli",
+    model: "gemini-4-neon-medium",
+    labels: { profile: "Review", stakes: "normal", writer: "claude", branch: "unit-1101-demo" },
+    timeline: MIDRUN_TIMELINE(GEMINI_QUOTA),
+  });
+  const res = await emitQuotaWallWithBeforeCreate(f, "rn-rev-noalt", GEMINI_QUOTA, {
+    cappedProviders: ["antigravity-cli", "codex", "opencode-go", "grok-sub"],
+  });
+  assert.equal(res.createAttempts, 0, "must not select agy-claude and fail downstream");
+  assert.equal(res.beforeErrors.length, 0);
+  assert.equal(f.created.length, 0);
+  assert.match(metricsFor("rn-rev-noalt").at(-1).text, /result=skipped reason=no-alternate/);
+  assert.equal(f.agents.get("rn-rev-noalt").archivedAt, null, "unresumed reviewer stays unarchived");
+});
+
+test("hub91-3: Review mid-run quota fallback fails closed on unknown, invalid, or unverified Tier A writer lineage", async () => {
+  // Unknown lineage: no writer label and no writer run on the branch.
+  const fUnknown = fakeRunner({
+    id: "rn-rev-unknown",
+    provider: "antigravity-cli",
+    model: "gemini-4-neon-medium",
+    labels: { profile: "Review", stakes: "normal", branch: "unit-1101-demo" },
+    timeline: MIDRUN_TIMELINE(GEMINI_QUOTA),
+  });
+  const rUnknown = await emitQuotaWallWithBeforeCreate(fUnknown, "rn-rev-unknown", GEMINI_QUOTA, {
+    cappedProviders: ["antigravity-cli", "codex"],
+  });
+  assert.equal(rUnknown.createAttempts, 0);
+  assert.equal(fUnknown.created.length, 0);
+  assert.match(metricsFor("rn-rev-unknown").at(-1).text, /result=skipped reason=no-alternate/);
+
+  // Invalid writer token: fail closed.
+  const fInvalid = fakeRunner({
+    id: "rn-rev-invalid",
+    provider: "antigravity-cli",
+    model: "gemini-4-neon-medium",
+    labels: { profile: "Review", stakes: "normal", writer: "mistral", branch: "unit-1101-demo" },
+    timeline: MIDRUN_TIMELINE(GEMINI_QUOTA),
+  });
+  const rInvalid = await emitQuotaWallWithBeforeCreate(fInvalid, "rn-rev-invalid", GEMINI_QUOTA, {
+    cappedProviders: ["antigravity-cli", "codex"],
+  });
+  assert.equal(rInvalid.createAttempts, 0);
+  assert.equal(fInvalid.created.length, 0);
+  assert.match(metricsFor("rn-rev-invalid").at(-1).text, /result=skipped reason=no-alternate/);
+
+  // Tier A with unexplained branch commit (no runner evidence): fail closed even if a writer label is present.
+  const fTierA = fakeRunner({
+    id: "rn-rev-tiera-unexplained",
+    provider: "antigravity-cli",
+    model: "gemini-4-neon-medium",
+    labels: { profile: "Review", stakes: "tierA-invariant", writer: "claude", branch: "unit-1101-demo" },
+    timeline: MIDRUN_TIMELINE(GEMINI_QUOTA),
+  });
+  const rTierA = await emitQuotaWallWithBeforeCreate(fTierA, "rn-rev-tiera-unexplained", GEMINI_QUOTA, {
+    cappedProviders: ["antigravity-cli", "codex"],
+  });
+  assert.equal(rTierA.createAttempts, 0);
+  assert.equal(fTierA.created.length, 0);
+  assert.match(metricsFor("rn-rev-tiera-unexplained").at(-1).text, /result=skipped reason=no-alternate/);
+});
+
+test("hub91-4: Review mid-run quota fallback never spawns duplicates on replay or across restart", async () => {
+  const f = fakeRunner({
+    id: "rn-rev-nodup",
+    provider: "antigravity-cli",
+    model: "gemini-4-neon-medium",
+    labels: { profile: "Review", stakes: "normal", writer: "claude", branch: "unit-1101-demo" },
+    timeline: MIDRUN_TIMELINE(GEMINI_QUOTA),
+  });
+  const r1 = await emitQuotaWallWithBeforeCreate(f, "rn-rev-nodup", GEMINI_QUOTA, {
+    cappedProviders: ["antigravity-cli", "codex"],
+  });
+  assert.equal(r1.beforeErrors.length, 0);
+  assert.equal(f.created.length, 1);
+
+  // Replay across fresh host with archived + respawnedAs set: no duplicate.
+  await emitQuotaWallWithBeforeCreate(f, "rn-rev-nodup", GEMINI_QUOTA, {
+    cappedProviders: ["antigravity-cli", "codex"],
+  });
+  assert.equal(f.created.length, 1);
+
+  // Simulate lost archive + respawnedAs label write: respawnOf on successor still blocks duplicate.
+  const orig = f.agents.get("rn-rev-nodup");
+  orig.archivedAt = null;
+  delete orig.labels[RESPAWNED_AS_LABEL];
+  await emitQuotaWallWithBeforeCreate(f, "rn-rev-nodup", GEMINI_QUOTA, {
+    cappedProviders: ["antigravity-cli", "codex"],
+  });
+  assert.equal(f.created.length, 1);
+  assert.match(metricsFor("rn-rev-nodup").at(-1).text, /reason=already-respawned\(rn-resumed-1\)/);
 });
