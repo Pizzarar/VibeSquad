@@ -15,6 +15,8 @@ import { createAcpAdapter } from '../runner/adapters/acp.mjs';
 import { toAgent, readRunnerAgentSync } from '../server/backend/runner-backend.mjs';
 import { DEFAULT_PACK_PROFILES } from '../server/profiles.mjs';
 import { ALIASES, callTool, createContext, VS_TOOLS } from '../server/mcp/tools.mjs';
+import { appendVsLogEntry } from '../server/brainstorm.mjs';
+import { collectOpenDecisions } from '../server/decisions.mjs';
 import { handleMessage, toolList } from '../server/mcp/server.mjs';
 import { commandAgentVerb, parseArgs, resolveIdentity, runAgentVerb } from '../cli/vs.mjs';
 
@@ -552,11 +554,58 @@ test('report needs-you carries validated structured fields (D1); fields on other
   const badGate = await callTool(ctx, 'report', { type: 'needs-you', text: 'Unknown gate', gate: 'nope' });
   assert.equal(badGate.logged, true);
   assert.match(badGate.warning, /hard gates only/);
-  assert.equal(ctx.logs[2].gate, 'none');
+  assert.deepEqual({ ...ctx.logs[2] }, { type: 'needs-you', text: 'Unknown gate', refs: undefined, gate: 'nope', gateAmbiguous: true }, 'raw invalid gate and ambiguous provenance preserved across write boundary');
   const goodGate = await callTool(ctx, 'report', { type: 'needs-you', text: 'Rotate secret?', gate: 'secrets' });
   assert.equal(goodGate.logged, true);
   assert.equal(goodGate.warning, undefined);
   assert.deepEqual({ ...ctx.logs[3] }, { type: 'needs-you', text: 'Rotate secret?', refs: undefined, gate: 'secrets' }, 'gate-only stays unstructured');
+});
+
+test('report needs-you fails closed to an open Decide card for invalid/ambiguous gates while ordinary gateless asks route to chatFyi', async () => {
+  const homeDir = tmp();
+  const base = fakeCtx({ runnerBackend: fakeBackend('rn'), paseoBackend: fakeBackend('ps') });
+  const ctx = {
+    ...base,
+    async writeLog(payload) {
+      base.logs.push(payload);
+      return appendVsLogEntry({
+        teamId: 'sq',
+        laneId: 'desk',
+        agent: 'rn-caller',
+        ...payload,
+      }, { homeDir }).entry;
+    },
+  };
+
+  for (const [label, gate] of [['unknown', 'nope'], ['legacy', 'master-push'], ['blank', '   ']]) {
+    const res = await callTool(ctx, 'report', { type: 'needs-you', text: `Fail closed ${label}`, gate });
+    assert.equal(res.logged, true, label);
+    assert.equal(res.type, 'needs-you', label);
+    assert.equal(res.chatFyi, undefined, label);
+    assert.match(res.warning, /hard gates only/, label);
+  }
+  assert.equal(base.logs[0].gate, 'nope');
+  assert.equal(base.logs[0].gateAmbiguous, true);
+  assert.equal(base.logs[1].gate, 'master-push');
+  assert.equal(base.logs[1].gateAmbiguous, true);
+  assert.equal(base.logs[2].gate, '   ');
+  assert.equal(base.logs[2].gateAmbiguous, true);
+
+  const ord = await callTool(ctx, 'report', { type: 'needs-you', text: 'Use 6px border radius?', do: 'Use 6px' });
+  assert.equal(ord.logged, true);
+  assert.equal(ord.type, 'decision');
+  assert.equal(ord.chatFyi, true);
+  assert.ok(ord.note);
+  assert.equal(ord.warning, undefined);
+
+  const open = await collectOpenDecisions({
+    teams: [{ id: 'sq', name: 'Sq', lanes: [{ id: 'desk', name: 'Desk' }] }],
+    agents: [],
+    homeDir,
+  });
+  const texts = open.map((item) => item.rawText);
+  assert.deepEqual(texts, ['Fail closed unknown', 'Fail closed legacy', 'Fail closed blank']);
+  for (const item of open) assert.equal(item.gate, 'none');
 });
 
 test('every Paseo-name alias maps to its VS tool and logs a metric with caller + lane', async () => {
