@@ -19,11 +19,13 @@ import { join } from "node:path";
 import test from "node:test";
 import { addCommitment, holdCommitment, listCommitments } from "../server/commitments.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { heldFromLogText, laneHasOpenNeedsYou, unitsHeldByQuestion } from "../server/idle-lane-kick.mjs";
 import { VS_TOOLS } from "../server/mcp/tools.mjs";
 import {
   isOneChatSpecialistScope,
   listSpecialistSyncFailures,
   listSpecialistTeams,
+  recordChatDelegationSpawn,
   specialistTeamsRecoveryPath,
   specialistTeamsStorePath,
   summarizeSpecialistTeams,
@@ -379,7 +381,8 @@ test("ordinary One Chat project lead spawn_worker + authoritative done report ho
   await hooks.flushSpecialists();
   assert.equal(hooks.casArchiveCalls.length, casCountBeforeRescan, "silent team-close [done] summary triggers zero duplicate events");
 
-  // 3. Job B fails -> real agent.turn_ended records failure durably and keeps Team B OPEN for rework.
+  // 3. Job B fails -> real agent.turn_ended records failure durably while keeping Team B OPEN
+  //    (active resumable worker B1 stays unarchived so it can resume or accept a replacement).
   const workerB1 = agents.get(spawnB.id);
   workerB1.status = "error";
   await hooks.emit("agent.turn_ended", {
@@ -388,11 +391,14 @@ test("ordinary One Chat project lead spawn_worker + authoritative done report ho
     outcome: { kind: "failed", error: { message: "audio codec assertion failed" } },
   });
 
-  const teamBAfterFail = listSpecialistTeams(scope, { open: true }, { homeDir }).find((x) => x.id === spawnB.specialistTeamId);
-  assert.ok(teamBAfterFail, "Team B remains open after worker failure");
+  const teamBAfterFail = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === spawnB.specialistTeamId);
+  assert.ok(teamBAfterFail, "Team B retained in durable store after worker failure");
+  assert.equal(teamBAfterFail.state, "open", "resumable failed chat worker keeps team open");
   assert.equal(teamBAfterFail.members[0].status, "failed");
+  assert.equal(workerB1.archivedAt, null, "failed worker B1 is preserved unarchived");
 
-  // 4. Lead delegates rework worker for Job B (respawnOf: workerB1.id) -> joins Team B.
+  // 4. Lead delegates rework worker for Job B (respawnOf: workerB1.id) -> joins the open Team B
+  //    superseding failed worker B1 without losing failed member history.
   const spawnBRework = await VS_TOOLS.spawn_worker.run(leadCtx, {
     title: "Audio pop rework",
     profile: "Implement",
@@ -402,6 +408,9 @@ test("ordinary One Chat project lead spawn_worker + authoritative done report ho
   });
   assert.equal(spawnCalls.length, 3);
   assert.equal(spawnBRework.specialistTeamId, spawnB.specialistTeamId);
+  const teamBWithRework = listSpecialistTeams(scope, { open: true }, { homeDir }).find((x) => x.id === spawnB.specialistTeamId);
+  assert.equal(teamBWithRework?.members.length, 2);
+  assert.equal(teamBWithRework?.members[1]?.supersedesAgentId, spawnB.id);
 
   // 5. Simulate server restart mid-run: worker B2 completes with an authoritative [done] report in log.jsonl
   //    while server is down. Boot plugin #2 (setPaseo triggers boot reconciliation WITHOUT any new spawn!).
@@ -589,16 +598,41 @@ test("H1 regression (actual hook paths): turn end without done report never clos
   await hooks.flushSpecialists();
   assert.equal(wDir.archivedAt, null, "Art Director with live Painter partner preserved live");
 
-  // 9. Authoritative FAIL report -> team stays OPEN with status=failed, worker preserved LIVE.
+  // 9. Authoritative FAIL report -> keeps team OPEN with worker preserved LIVE for fix round (idea-3141 / H1).
+  //    Once abandoned (unattended final outcome), settles closed [failed] with a metric log (never done or decision).
   const sFail = await spawnJob("fail-report", wtA);
   const wFail = agents.get(sFail.id);
   wFail.status = "idle";
   emitDoneLog(sFail.id, "FAIL 1/0/0 abcdef1: regression found");
   await hooks.flushSpecialists();
+  const teamFailOpen = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === sFail.specialistTeamId);
+  assert.equal(teamFailOpen?.state, "open", "resumable FAIL report keeps team open for fix round");
+  assert.equal(teamFailOpen?.members[0]?.status, "failed");
+  assert.equal(wFail.archivedAt, null, "failed worker preserved live");
+
+  await hooks.emit("agent.abandoned", { agentId: sFail.id });
+  await hooks.flushSpecialists();
   const teamFail = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === sFail.specialistTeamId);
-  assert.equal(teamFail?.state, "open", "FAIL report keeps specialist team open");
+  assert.equal(teamFail?.state, "closed", "abandoned failed worker settles team closed");
+  assert.equal(teamFail?.outcome, "failed");
   assert.equal(teamFail?.members[0]?.status, "failed");
   assert.equal(wFail.archivedAt, null, "failed worker preserved live");
+  const failLogs = readJsonl(logFile);
+  assert.equal(
+    failLogs.some((e) => e.type === "done" && String(e.text).includes(sFail.specialistTeamId)),
+    false,
+    "failed team settlement never writes a done history line",
+  );
+  assert.equal(
+    failLogs.some((e) => e.type === "decision" && String(e.text).includes(sFail.specialistTeamId)),
+    false,
+    "failed team settlement never writes a decision line (M1: must not clear open owner asks)",
+  );
+  assert.equal(
+    failLogs.some((e) => e.type === "metric" && String(e.text).includes(sFail.specialistTeamId) && String(e.text).includes("closed [failed]")),
+    true,
+    "failed team settlement records a metric history line",
+  );
 
   // 10. Normal clean idle worker -> auto-closes team AND archives cleanly via CAS with zero raw archive fallback.
   const sClean = await spawnJob("clean-ok", wtA);
@@ -675,7 +709,9 @@ test("M1 & L2 regression: boot reconciliation runs without new spawn, marks arch
   assert.equal(tDone?.outcome, "completed");
   assert.ok(agents.get(sDone.id)?.archivedAt, "completed worker archived via guarded CAS at boot");
 
-  // M1: Archived worker without done report is marked cancelled, NEVER done/completed!
+  // M1 + M4: Archived worker without done report is marked cancelled and settles the team as cancelled, NEVER completed!
+  assert.equal(tArchived?.state, "closed", "all-terminal cancelled team settles closed on boot reconciliation");
+  assert.equal(tArchived?.outcome, "cancelled", "archived without done report settles as cancelled");
   assert.equal(tArchived?.members[0]?.status, "cancelled", "archived without done report must be cancelled, not done");
   assert.notEqual(tArchived?.outcome, "completed", "archived without done report must never close as completed");
   const logs = readJsonl(logFile);
@@ -720,4 +756,680 @@ test("L1 regression: synthetic project-only scope is limited to zero-lane One Ch
   assert.equal(env.spawnCalls.length, 1);
   assert.notEqual(env.spawnCalls[0].labels.lane, PROJECT, "spawn_worker must not stamp synthetic lane=<team> when team has manual lanes");
   assert.equal(spawned.specialistTeamId, undefined, "no specialist team opened under unregistered synthetic lane");
+});
+
+test("M2 parity regression: lead, Buddy, Overlord, retired manager, and non-verdict worker done refs never close active workers or mask FAIL (live and restart)", async (t) => {
+  const env = setupOneChatSandbox(t);
+  const { homeDir, wtA, wtB, agents, logFile, leadRec } = env;
+  const scope = { teamId: PROJECT };
+
+  // Register manager roles, a non-digest worker, and a real digest agent.
+  const buddyRec = {
+    id: "rn-buddy0000001",
+    title: "Buddy",
+    status: "idle",
+    cwd: env.repoDir,
+    archivedAt: null,
+    wakeVersion: 1,
+    wakeOrigins: [],
+    labels: { role: "brainstorm", team: PROJECT, lane: PROJECT },
+  };
+  const overlordRec = {
+    id: "rn-overlord0001",
+    title: "Overlord",
+    status: "idle",
+    cwd: env.repoDir,
+    archivedAt: null,
+    wakeVersion: 1,
+    wakeOrigins: [],
+    labels: { role: "overlord", team: PROJECT, lane: PROJECT },
+  };
+  const retiredLeadRec = {
+    id: "rn-oldlead00001",
+    title: "Former Lead",
+    status: "idle",
+    cwd: env.repoDir,
+    archivedAt: null,
+    wakeVersion: 1,
+    wakeOrigins: [],
+    labels: { role: "former-lead", team: PROJECT, lane: PROJECT },
+  };
+  const digestRec = {
+    id: "rn-digest000001",
+    title: "Digest",
+    status: "idle",
+    cwd: env.repoDir,
+    archivedAt: null,
+    wakeVersion: 1,
+    wakeOrigins: [],
+    labels: { role: "worker", digestFor: "rn-any", team: PROJECT, lane: PROJECT },
+  };
+  for (const rec of [buddyRec, overlordRec, retiredLeadRec, digestRec]) agents.set(rec.id, rec);
+
+  let hooks = env.makeHooksHarness();
+  t.after(() => hooks.stop());
+  await hooks.flushSpecialists();
+  const leadCtx = env.makeLeadCtx(() => hooks);
+
+  const sActive = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Active worker",
+    profile: "Implement",
+    prompt: "Work on active task",
+    cwd: wtA,
+    labels: { job: "m2-active", feature: "M2", doing: "Active work" },
+  });
+  const sFail = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Failing worker",
+    profile: "Implement",
+    prompt: "Work on failing task",
+    cwd: wtB,
+    labels: { job: "m2-fail", feature: "M2", doing: "Fail work" },
+  });
+  const sOtherWorker = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Peer worker",
+    profile: "Implement",
+    prompt: "Peer work",
+    cwd: wtA,
+    labels: { job: "m2-peer", feature: "M2", doing: "Peer work" },
+  });
+
+  // Make workers idle so a bogus doneReported mark WOULD otherwise close & archive them!
+  agents.get(sActive.id).status = "idle";
+  agents.get(sFail.id).status = "idle";
+  agents.get(sOtherWorker.id).status = "idle";
+
+  const appendDone = (agent, text, refs) => {
+    appendFileSync(
+      logFile,
+      JSON.stringify({ ts: new Date().toISOString(), agent, lane: PROJECT, type: "done", text, refs }) + "\n",
+      "utf8",
+    );
+    hooks.scanLogs(false);
+  };
+
+  // 1. Lead, Buddy, Overlord, retired lead (even with PASS prefix!) and non-verdict peer worker refs must NOT close sActive.
+  appendDone(leadRec.id, "PASS: milestone shipped", [sActive.id]);
+  appendDone(buddyRec.id, "PASS: owner synced", [sActive.id]);
+  appendDone(overlordRec.id, "PASS 0/0/0 abcdef1: hub check", [sActive.id]);
+  appendDone(retiredLeadRec.id, "PASS: handoff done", [sActive.id]);
+  appendDone(sOtherWorker.id, "Finished my part, see ref", [sActive.id]);
+  await hooks.flushSpecialists();
+
+  assert.equal(
+    listSpecialistTeams(scope, { open: true }, { homeDir }).some((x) => x.id === sActive.specialistTeamId),
+    true,
+    "manager and non-verdict refs must not close active worker team",
+  );
+  assert.equal(agents.get(sActive.id).archivedAt, null, "active worker must stay unarchived");
+
+  // 2. Digest FAIL for sFail -> records member failed while keeping team open and sFail unarchived.
+  //    Subsequent Lead/Buddy/Overlord PASS done refs MUST NOT mask FAIL or archive sFail.
+  appendDone(digestRec.id, "FAIL 1/0/0 abcdef1: regression in check", [sFail.id]);
+  await hooks.flushSpecialists();
+  const teamFailBefore = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === sFail.specialistTeamId);
+  assert.equal(teamFailBefore?.state, "open");
+  assert.equal(teamFailBefore?.members[0]?.status, "failed");
+  assert.equal(agents.get(sFail.id).archivedAt, null);
+
+  appendDone(leadRec.id, "PASS: closing sprint", [sFail.id]);
+  appendDone(buddyRec.id, "PASS: wrapped up", [sFail.id]);
+  appendDone(overlordRec.id, "PASS 0/0/0 abcdef1: all clear", [sFail.id]);
+  await hooks.flushSpecialists();
+  const teamFailAfterManager = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === sFail.specialistTeamId);
+  assert.equal(teamFailAfterManager?.state, "open", "manager done refs must never close failed worker team");
+  assert.equal(teamFailAfterManager?.members[0]?.status, "failed", "manager done refs must never mask FAIL");
+  assert.equal(agents.get(sFail.id).archivedAt, null, "manager done refs must never mask FAIL or archive failed worker");
+
+  // 3. Real digest PASS for sActive DOES close & archive sActive via guarded CAS.
+  appendDone(digestRec.id, "PASS: verified active worker", [sActive.id]);
+  await hooks.flushSpecialists();
+  const teamActiveAfter = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === sActive.specialistTeamId);
+  assert.equal(teamActiveAfter?.state, "closed");
+  assert.equal(teamActiveAfter?.outcome, "completed");
+  assert.ok(agents.get(sActive.id).archivedAt, "digest PASS closes and archives worker via guarded CAS");
+
+  // 4. Restart parity: spawn a new worker, stop plugin, write Lead/Buddy/Overlord PASS refs to log.jsonl, boot plugin #2.
+  const sRestart = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Restart parity worker",
+    profile: "Implement",
+    prompt: "Work across restart",
+    cwd: wtA,
+    labels: { job: "m2-restart", feature: "M2", doing: "Restart check" },
+  });
+  agents.get(sRestart.id).status = "idle";
+  hooks.stop();
+
+  appendFileSync(
+    logFile,
+    JSON.stringify({ ts: new Date().toISOString(), agent: leadRec.id, lane: PROJECT, type: "done", text: "PASS: lead summary", refs: [sRestart.id] }) + "\n"
+      + JSON.stringify({ ts: new Date().toISOString(), agent: overlordRec.id, lane: PROJECT, type: "done", text: "PASS: overlord summary", refs: [sRestart.id] }) + "\n",
+    "utf8",
+  );
+
+  hooks = env.makeHooksHarness();
+  await hooks.flushSpecialists();
+
+  assert.equal(
+    listSpecialistTeams(scope, { open: true }, { homeDir }).some((x) => x.id === sRestart.specialistTeamId),
+    true,
+    "restart reconciliation matches live: manager done refs never close active worker",
+  );
+  assert.equal(agents.get(sRestart.id).archivedAt, null, "restart reconciliation never archives worker from manager done refs");
+});
+
+test("M4 chat team settlement: multi-worker failure, cancellation, replacement, late reports, archive guards, pending work, and restart reconciliation", async (t) => {
+  const env = setupOneChatSandbox(t);
+  const { homeDir, wtA, wtB, wtBRework, agents, logFile } = env;
+  const scope = { teamId: PROJECT };
+  const ledgerScope = { teamId: PROJECT, laneId: PROJECT };
+
+  const pendingCmt = (await addCommitment(
+    ledgerScope,
+    { kind: "ask", title: "Keep pending item untouched", sourceMsgId: "msg-m4", sourceIndex: 0 },
+    { homeDir },
+  )).commitment;
+  await holdCommitment(ledgerScope, pendingCmt.id, { reason: "waiting" }, { homeDir });
+
+  const dirtyCwds = new Set([wtB]);
+  let hooks = env.makeHooksHarness({
+    isWorktreeDirty: async (cwd) => dirtyCwds.has(cwd),
+  });
+  t.after(() => hooks.stop());
+  await hooks.flushSpecialists();
+  const leadCtx = env.makeLeadCtx(() => hooks);
+
+  const emitDone = (agentId, text = "PASS: done") => {
+    appendFileSync(
+      logFile,
+      JSON.stringify({ ts: new Date().toISOString(), agent: agentId, lane: PROJECT, type: "done", text, refs: [agentId] }) + "\n",
+      "utf8",
+    );
+    hooks.scanLogs(false);
+  };
+
+  // Case 1: Multi-worker team with failure + replacement while open + late report from superseded worker.
+  const w1 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Multi W1",
+    profile: "Implement",
+    prompt: "Part 1",
+    cwd: wtA,
+    labels: { job: "multi-1", feature: "Multi", doing: "Part 1" },
+  });
+  const w2 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Multi W2",
+    profile: "Implement",
+    prompt: "Part 2",
+    cwd: wtA,
+    labels: { job: "multi-2", feature: "Multi", doing: "Part 2", specialistTeam: w1.specialistTeamId },
+  });
+  assert.equal(w2.specialistTeamId, w1.specialistTeamId);
+
+  // W1 fails while W2 is still running -> team stays OPEN!
+  agents.get(w1.id).status = "error";
+  await hooks.emit("agent.turn_ended", {
+    agent: agents.get(w1.id),
+    turnId: "t-w1-fail",
+    outcome: { kind: "failed", error: { message: "W1 crashed" } },
+  });
+  assert.equal(listSpecialistTeams(scope, { open: true }, { homeDir }).some((x) => x.id === w1.specialistTeamId), true);
+
+  // Replacement W3 joins same open team (respawnOf: w1.id).
+  const w3 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Multi W3 replacement",
+    profile: "Implement",
+    prompt: "Replace W1",
+    cwd: wtBRework,
+    labels: { job: "multi-1-fix", feature: "Multi", doing: "Replace W1", respawnOf: w1.id },
+  });
+  assert.equal(w3.specialistTeamId, w1.specialistTeamId);
+
+  // Late report from superseded W1 must NOT close the team while W2 and W3 are still running.
+  emitDone(w1.id, "PASS: late message from superseded W1");
+  await hooks.flushSpecialists();
+  assert.equal(listSpecialistTeams(scope, { open: true }, { homeDir }).some((x) => x.id === w1.specialistTeamId), true);
+
+  // W2 and W3 complete -> team settles closed [completed], W2 & W3 archived via CAS, superseded W1 retained unarchived!
+  agents.get(w2.id).status = "idle";
+  agents.get(w3.id).status = "idle";
+  emitDone(w2.id, "PASS: W2 done");
+  emitDone(w3.id, "PASS: W3 done");
+  await hooks.flushSpecialists();
+
+  const team1 = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === w1.specialistTeamId);
+  assert.equal(team1?.state, "closed");
+  assert.equal(team1?.outcome, "completed");
+  assert.equal(team1?.members.length, 3);
+  assert.equal(agents.get(w1.id).archivedAt, null, "superseded/errored W1 stays unarchived");
+  assert.ok(agents.get(w2.id).archivedAt, "clean W2 archived via guarded CAS");
+  assert.ok(agents.get(w3.id).archivedAt, "clean W3 archived via guarded CAS");
+
+  // Late failure event from W1 after team closed is a safe no-op (no mutation, no deletion).
+  await hooks.emit("agent.turn_ended", {
+    agent: agents.get(w1.id),
+    turnId: "t-w1-late",
+    outcome: { kind: "failed", error: { message: "late error" } },
+  });
+  assert.equal(listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === w1.specialistTeamId)?.outcome, "completed");
+
+  // Case 2: Multi-worker team where W4 finishes done (dirty worktree -> archive guard preserves live) and W5 fails turn.
+  //         While W5 is still live/resumable, team stays OPEN. Once W5 is abandoned (unattended final), settles closed [failed].
+  const w4 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Dirty peer W4",
+    profile: "Implement",
+    prompt: "Dirty peer",
+    cwd: wtB,
+    labels: { job: "fail-team-1", feature: "FT", doing: "Part 1" },
+  });
+  const w5 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Failing peer W5",
+    profile: "Implement",
+    prompt: "Failing peer",
+    cwd: wtA,
+    labels: { job: "fail-team-2", feature: "FT", doing: "Part 2", specialistTeam: w4.specialistTeamId },
+  });
+  agents.get(w4.id).status = "idle";
+  emitDone(w4.id, "PASS: W4 done on dirty worktree");
+  await hooks.flushSpecialists();
+  assert.equal(listSpecialistTeams(scope, { open: true }, { homeDir }).some((x) => x.id === w4.specialistTeamId), true);
+
+  agents.get(w5.id).status = "error";
+  await hooks.emit("agent.turn_ended", {
+    agent: agents.get(w5.id),
+    turnId: "t-w5-fail",
+    outcome: { kind: "failed", error: { message: "W5 failed" } },
+  });
+  assert.equal(
+    listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === w4.specialistTeamId)?.state,
+    "open",
+    "team stays open while failed worker W5 is still live/resumable",
+  );
+  await hooks.emit("agent.abandoned", { agentId: w5.id });
+  await hooks.flushSpecialists();
+  const team2 = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === w4.specialistTeamId);
+  assert.equal(team2?.state, "closed", "team with [done, abandoned-failed] settles closed when no resumable work remains");
+  assert.equal(team2?.outcome, "failed");
+  assert.equal(agents.get(w4.id).archivedAt, null, "dirty done worker W4 preserved live by archive guard");
+  assert.equal(agents.get(w5.id).archivedAt, null, "failed worker W5 preserved live");
+
+  // Case 3: Cancelled chat worker stays open while live/resumable; archiving it without done settles closed [cancelled] with metric log.
+  const w6 = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Cancelled W6",
+    profile: "Implement",
+    prompt: "Cancelled work",
+    cwd: wtA,
+    labels: { job: "cancel-job", feature: "Cancel", doing: "Cancelled" },
+  });
+  agents.get(w6.id).status = "cancelled";
+  await hooks.emit("agent.turn_ended", {
+    agent: agents.get(w6.id),
+    turnId: "t-w6-cancel",
+    outcome: { kind: "cancelled" },
+  });
+  assert.equal(
+    listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === w6.specialistTeamId)?.state,
+    "open",
+    "cancelled turn on live resumable worker never closes team prematurely",
+  );
+  agents.get(w6.id).archivedAt = new Date().toISOString();
+  await hooks.emit("agent.archived", { agent: agents.get(w6.id), agentId: w6.id });
+  await hooks.flushSpecialists();
+  const team3 = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === w6.specialistTeamId);
+  assert.equal(team3?.state, "closed");
+  assert.equal(team3?.outcome, "cancelled");
+
+  // Case 4: Restart reconciliation settles pre-existing open all-terminal team on disk (e.g. from prior version/crash).
+  hooks.stop();
+  const storePath = specialistTeamsStorePath(scope, { homeDir });
+  const store = JSON.parse(readFileSync(storePath, "utf8"));
+  store.teams.push({
+    id: "stm_legacy_abcdef",
+    teamId: PROJECT,
+    laneId: PROJECT,
+    name: "Legacy stuck failed team",
+    goal: "Should settle on boot",
+    dispatchKey: "chat:rn-legacyfail01",
+    commitmentIds: [pendingCmt.id],
+    state: "open",
+    outcome: null,
+    closeReason: null,
+    summary: "",
+    members: [
+      {
+        memberId: "rn-legacyfail01",
+        role: "implementer",
+        profile: "Implement",
+        title: "Legacy failed",
+        agentId: "rn-legacyfail01",
+        status: "failed",
+        summary: "failed before upgrade",
+        sha: null,
+        refs: [],
+        verdict: null,
+        startedAt: new Date().toISOString(),
+        completedAt: new Date().toISOString(),
+        archivedAt: null,
+      },
+    ],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    closedAt: null,
+  });
+  writeFileSync(storePath, JSON.stringify(store, null, 2) + "\n", "utf8");
+
+  hooks = env.makeHooksHarness();
+  await hooks.flushSpecialists();
+
+  const legacyAfter = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === "stm_legacy_abcdef");
+  assert.equal(legacyAfter?.state, "closed", "pre-existing open all-terminal team settles on boot");
+  assert.equal(legacyAfter?.outcome, "failed");
+  assert.equal(summarizeSpecialistTeams(scope, { homeDir }).openCount, 0);
+  assert.equal(listSpecialistTeams(scope, {}, { homeDir }).length, 4, "no teams deleted; full history retained");
+  assert.equal(listCommitments(ledgerScope, { open: true }, { homeDir }).length, 1, "pending work preserved");
+});
+
+test("H1/M1/L1-L4 regression (rn-e98536b59e4c): resumable turns preserve later done, failed/cancelled closes preserve open owner asks, boot cancelled archives done peers, cached digest author, createdAt sort, and owner verdict refs", async (t) => {
+  const env = setupOneChatSandbox(t);
+  const { homeDir, wtA, agents, logFile, leadRec } = env;
+  const scope = { teamId: PROJECT };
+  const laneLogFile = join(homeDir, "logs", `${PROJECT}--${PROJECT}.jsonl`);
+  mkdirSync(join(homeDir, "logs"), { recursive: true });
+  mkdirSync(join(homeDir, "teams", PROJECT), { recursive: true });
+
+  // Seed open owner asks (lane-wide + idea-4699 + unit-alpha) BEFORE any specialist-team closes.
+  const askTs = new Date(Date.now() - 1000).toISOString();
+  const seedAsk = JSON.stringify({
+    ts: askTs,
+    agent: leadRec.id,
+    lane: PROJECT,
+    team: PROJECT,
+    type: "needs-you",
+    text: "Need owner approval for idea-4699 on unit-alpha before release",
+    refs: ["idea-4699"],
+  }) + "\n" + JSON.stringify({
+    ts: askTs,
+    agent: leadRec.id,
+    lane: PROJECT,
+    team: PROJECT,
+    type: "needs-you",
+    text: "General lane direction question for owner",
+    refs: [],
+  }) + "\n";
+  appendFileSync(laneLogFile, seedAsk, "utf8");
+  appendFileSync(logFile, seedAsk, "utf8");
+
+  let hooks = env.makeHooksHarness();
+  t.after(() => hooks.stop());
+  await hooks.flushSpecialists();
+  const leadCtx = env.makeLeadCtx(() => hooks);
+
+  const emitDone = (agentId, text = "PASS: done", refs = [agentId]) => {
+    appendFileSync(
+      logFile,
+      JSON.stringify({ ts: new Date().toISOString(), agent: agentId, lane: PROJECT, type: "done", text, refs }) + "\n",
+      "utf8",
+    );
+    hooks.scanLogs(false);
+  };
+
+  // --- H1a: Failed turn on resumable 1-worker team keeps team OPEN; later done on same worker closes [completed] ---
+  const wFailResume = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Resumable failed worker",
+    profile: "Implement",
+    prompt: "Attempt 1",
+    cwd: wtA,
+    labels: { job: "h1-fail-resume", feature: "H1", doing: "Fail then resume" },
+  });
+  agents.get(wFailResume.id).status = "error";
+  await hooks.emit("agent.turn_ended", {
+    agent: agents.get(wFailResume.id),
+    turnId: "t-fail-1",
+    outcome: { kind: "failed", error: { message: "transient compile failure" } },
+  });
+  const afterFailTurn = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wFailResume.specialistTeamId);
+  assert.equal(afterFailTurn?.state, "open", "H1: failed turn on resumable worker must not close team");
+  assert.equal(afterFailTurn?.members[0]?.status, "failed");
+
+  // Same worker resumed and completes -> team transitions to closed [completed] and archives via CAS.
+  agents.get(wFailResume.id).status = "idle";
+  emitDone(wFailResume.id, "PASS: fixed after resume");
+  await hooks.flushSpecialists();
+  const afterFailDone = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wFailResume.specialistTeamId);
+  assert.equal(afterFailDone?.state, "closed", "H1: later done on resumed worker closes team");
+  assert.equal(afterFailDone?.outcome, "completed");
+  assert.equal(afterFailDone?.members[0]?.status, "done");
+  assert.ok(agents.get(wFailResume.id).archivedAt, "H1: resumed worker archived via guarded CAS after done");
+
+  // --- H1b: Cancelled turn on resumable 1-worker team keeps team OPEN; later done on same worker closes [completed] ---
+  const wCancelResume = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Resumable cancelled worker",
+    profile: "Implement",
+    prompt: "Attempt 1",
+    cwd: wtA,
+    labels: { job: "h1-cancel-resume", feature: "H1", doing: "Cancel then resume" },
+  });
+  agents.get(wCancelResume.id).status = "cancelled";
+  await hooks.emit("agent.turn_ended", {
+    agent: agents.get(wCancelResume.id),
+    turnId: "t-cancel-1",
+    outcome: { kind: "cancelled" },
+  });
+  const afterCancelTurn = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wCancelResume.specialistTeamId);
+  assert.equal(afterCancelTurn?.state, "open", "H1: cancelled turn on resumable worker must not close team");
+  assert.equal(afterCancelTurn?.members[0]?.status, "cancelled");
+
+  agents.get(wCancelResume.id).status = "idle";
+  emitDone(wCancelResume.id, "PASS: completed after cancel+steer");
+  await hooks.flushSpecialists();
+  const afterCancelDone = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wCancelResume.specialistTeamId);
+  assert.equal(afterCancelDone?.state, "closed");
+  assert.equal(afterCancelDone?.outcome, "completed");
+  assert.ok(agents.get(wCancelResume.id).archivedAt);
+
+  // --- H1c: FAIL report keeps team OPEN for fix round; later PASS on same worker closes [completed] ---
+  const wFailReport = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "FAIL then PASS worker",
+    profile: "Implement",
+    prompt: "Attempt 1",
+    cwd: wtA,
+    labels: { job: "h1-fail-report", feature: "H1", doing: "FAIL report then PASS" },
+  });
+  agents.get(wFailReport.id).status = "idle";
+  emitDone(wFailReport.id, "FAIL 1/0/0 abcdef1: first pass failed");
+  await hooks.flushSpecialists();
+  assert.equal(
+    listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wFailReport.specialistTeamId)?.state,
+    "open",
+    "H1: FAIL report keeps team open for fix round",
+  );
+  emitDone(wFailReport.id, "PASS 0/0/0 abcdef2: fix verified");
+  await hooks.flushSpecialists();
+  const afterFailPass = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wFailReport.specialistTeamId);
+  assert.equal(afterFailPass?.state, "closed");
+  assert.equal(afterFailPass?.outcome, "completed");
+  assert.ok(agents.get(wFailReport.id).archivedAt);
+
+  // --- M1: Failed (abandoned) and cancelled (archived) closes write metric, NEVER decision, preserving open owner asks ---
+  const wAbandoned = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Abandoned worker",
+    profile: "Implement",
+    prompt: "Will be abandoned",
+    cwd: wtA,
+    labels: { job: "m1-abandoned", feature: "M1", doing: "Abandoned" },
+  });
+  await hooks.emit("agent.abandoned", { agentId: wAbandoned.id });
+  await hooks.flushSpecialists();
+  assert.equal(listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wAbandoned.specialistTeamId)?.outcome, "failed");
+
+  const wArchived = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Archived worker",
+    profile: "Implement",
+    prompt: "Will be archived",
+    cwd: wtA,
+    labels: { job: "m1-archived", feature: "M1", doing: "Archived" },
+  });
+  agents.get(wArchived.id).archivedAt = new Date().toISOString();
+  await hooks.emit("agent.archived", { agent: agents.get(wArchived.id), agentId: wArchived.id });
+  await hooks.flushSpecialists();
+  assert.equal(listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wArchived.specialistTeamId)?.outcome, "cancelled");
+
+  // Verify no specialist-team close wrote a decision line and all open owner asks remain open in idle-lane-kick.
+  const laneLogText = readFileSync(laneLogFile, "utf8");
+  const allTeamLogs = readJsonl(logFile);
+  assert.equal(
+    allTeamLogs.some((e) => e.type === "decision" && String(e.text).includes("specialist-team")),
+    false,
+    "M1: specialist-team closes must never write decision lines",
+  );
+  assert.equal(
+    await laneHasOpenNeedsYou({ teamId: PROJECT, laneId: PROJECT, baseHome: homeDir, nowMs: Date.now() }),
+    true,
+    "M1: lane-wide open owner ask remains open after failed/cancelled specialist-team closes",
+  );
+  assert.equal(
+    heldFromLogText(laneLogText, Date.now()).has("idea-4699"),
+    true,
+    "M1: idea-4699 card hold remains open after failed/cancelled specialist-team closes",
+  );
+  assert.equal(
+    unitsHeldByQuestion(laneLogText, [{ id: "unit-alpha", title: "Unit Alpha" }], Date.now()).has("unit-alpha"),
+    true,
+    "M1: unit-alpha question hold remains open after failed/cancelled specialist-team closes",
+  );
+
+  // --- L4: Owner ("you") done lines with verdict credit refs both live and on restart; non-verdict does not ---
+  const wOwnerLive = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Owner verdict live",
+    profile: "Implement",
+    prompt: "Owner live check",
+    cwd: wtA,
+    labels: { job: "l4-live", feature: "L4", doing: "Live owner verdict" },
+  });
+  agents.get(wOwnerLive.id).status = "idle";
+  emitDone("you", "Non-verdict owner note", [wOwnerLive.id]);
+  await hooks.flushSpecialists();
+  assert.equal(
+    listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wOwnerLive.specialistTeamId)?.state,
+    "open",
+    "L4: non-verdict owner done line does not credit ref",
+  );
+  emitDone("you", "PASS 0/0/0 abcdef3: owner verified", [wOwnerLive.id]);
+  await hooks.flushSpecialists();
+  const teamOwnerLive = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wOwnerLive.specialistTeamId);
+  assert.equal(teamOwnerLive?.state, "closed", "L4: owner verdict done line credits ref live");
+  assert.equal(teamOwnerLive?.outcome, "completed");
+
+  // --- L1 + L4 restart + H1 restart: boot reconcile ---
+  // 1) Multi-worker team [wBootDone (done, clean, unarchived), wBootArch (archived without done)] -> settles cancelled AND archives wBootDone.
+  // 2) Live unarchived failed worker -> stays OPEN across restart.
+  // 3) Owner ("you") verdict done line written before boot -> credits ref on restart.
+  const wBootDone = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Boot done peer",
+    profile: "Implement",
+    prompt: "Part 1",
+    cwd: wtA,
+    labels: { job: "l1-boot-1", feature: "L1", doing: "Done peer" },
+  });
+  const wBootArch = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Boot archived peer",
+    profile: "Implement",
+    prompt: "Part 2",
+    cwd: wtA,
+    labels: { job: "l1-boot-2", feature: "L1", doing: "Archived peer", specialistTeam: wBootDone.specialistTeamId },
+  });
+  const wBootResumable = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Boot resumable failed",
+    profile: "Implement",
+    prompt: "Failed but live",
+    cwd: wtA,
+    labels: { job: "h1-boot-resumable", feature: "H1", doing: "Resumable across restart" },
+  });
+  const wOwnerBoot = await VS_TOOLS.spawn_worker.run(leadCtx, {
+    title: "Owner verdict restart",
+    profile: "Implement",
+    prompt: "Owner restart check",
+    cwd: wtA,
+    labels: { job: "l4-boot", feature: "L4", doing: "Restart owner verdict" },
+  });
+
+  // Mark wBootDone done while wBootArch is still running (team stays open, wBootDone not yet archived).
+  agents.get(wBootDone.id).status = "idle";
+  emitDone(wBootDone.id, "PASS: peer done before restart");
+  await hooks.flushSpecialists();
+  assert.equal(listSpecialistTeams(scope, { open: true }, { homeDir }).some((x) => x.id === wBootDone.specialistTeamId), true);
+
+  hooks.stop();
+  // While server is down: wBootArch is archived without done, wBootResumable errors (still unarchived),
+  // and owner ("you") writes a verdict done line for wOwnerBoot.
+  agents.get(wBootArch.id).archivedAt = new Date().toISOString();
+  agents.get(wBootResumable.id).status = "error";
+  agents.get(wOwnerBoot.id).status = "idle";
+  appendFileSync(
+    logFile,
+    JSON.stringify({ ts: new Date().toISOString(), agent: "you", lane: PROJECT, type: "done", text: "PASS 0/0/0 abcdef4: owner restart pass", refs: [wOwnerBoot.id] }) + "\n",
+    "utf8",
+  );
+
+  hooks = env.makeHooksHarness();
+  await hooks.flushSpecialists();
+
+  const bootCancelTeam = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wBootDone.specialistTeamId);
+  assert.equal(bootCancelTeam?.state, "closed", "L1: boot reconcile settles cancelled team");
+  assert.equal(bootCancelTeam?.outcome, "cancelled");
+  assert.ok(agents.get(wBootDone.id).archivedAt, "L1: boot reconcile archives done peer on cancelled team (parity with live)");
+
+  const bootResumableTeam = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wBootResumable.specialistTeamId);
+  assert.equal(bootResumableTeam?.state, "open", "H1: live unarchived errored worker stays open across restart");
+  assert.equal(bootResumableTeam?.members[0]?.status, "failed");
+
+  const bootOwnerTeam = listSpecialistTeams(scope, {}, { homeDir }).find((x) => x.id === wOwnerBoot.specialistTeamId);
+  assert.equal(bootOwnerTeam?.state, "closed", "L4: owner verdict done line credits ref on restart");
+  assert.equal(bootOwnerTeam?.outcome, "completed");
+
+  // --- L3: findLatestSpecialistTeamForAgent sorts by createdAt rather than assuming array order ---
+  const storePath = specialistTeamsStorePath(scope, { homeDir });
+  const store = JSON.parse(readFileSync(storePath, "utf8"));
+  store.teams.push(
+    {
+      id: "stm_l3_newer",
+      teamId: PROJECT,
+      laneId: PROJECT,
+      name: "Newer by createdAt",
+      goal: "Newer",
+      dispatchKey: "chat:rn-l3agent001-new",
+      commitmentIds: ["cmt_newer"],
+      state: "closed",
+      outcome: "failed",
+      closeReason: "explicit-failed",
+      summary: "newer",
+      members: [{ memberId: "rn-l3agent001", role: "implementer", profile: "Implement", title: "L3", agentId: "rn-l3agent001", status: "failed", summary: "", sha: null, refs: [], verdict: null, startedAt: "2027-01-01T02:00:00.000Z", completedAt: "2027-01-01T02:05:00.000Z", archivedAt: null }],
+      createdAt: "2027-01-01T02:00:00.000Z",
+      updatedAt: "2027-01-01T02:05:00.000Z",
+      closedAt: "2027-01-01T02:05:00.000Z",
+    },
+    {
+      id: "stm_l3_older",
+      teamId: PROJECT,
+      laneId: PROJECT,
+      name: "Older by createdAt appended later",
+      goal: "Older",
+      dispatchKey: "chat:rn-l3agent001-old",
+      commitmentIds: ["cmt_older"],
+      state: "closed",
+      outcome: "failed",
+      closeReason: "explicit-failed",
+      summary: "older",
+      members: [{ memberId: "rn-l3agent001", role: "implementer", profile: "Implement", title: "L3", agentId: "rn-l3agent001", status: "failed", summary: "", sha: null, refs: [], verdict: null, startedAt: "2027-01-01T01:00:00.000Z", completedAt: "2027-01-01T01:05:00.000Z", archivedAt: null }],
+      createdAt: "2027-01-01T01:00:00.000Z",
+      updatedAt: "2027-01-01T01:05:00.000Z",
+      closedAt: "2027-01-01T01:05:00.000Z",
+    },
+  );
+  writeFileSync(storePath, JSON.stringify(store, null, 2) + "\n", "utf8");
+  const respawnL3 = await recordChatDelegationSpawn(
+    scope,
+    { agentId: "rn-l3respawn01", profile: "Implement", title: "L3 respawn", respawnOf: "rn-l3agent001" },
+    { homeDir },
+  );
+  assert.equal(respawnL3.team?.supersedesTeamId, "stm_l3_newer", "L3: respawn picks latest team by createdAt, not array position");
+  assert.deepEqual(respawnL3.team?.commitmentIds, ["cmt_newer"]);
 });

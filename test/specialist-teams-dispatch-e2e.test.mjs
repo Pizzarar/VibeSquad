@@ -23,6 +23,7 @@ import { listSpecialistTeams, specialistTeamsStorePath } from "../server/special
 import { checkStudioSpawnGate } from "../server/studio-allocator.mjs";
 import { isOneChatWorkScope, retireWork } from "../server/studio-scheduler.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { makeNo4180Fetch } from "./fixtures/no-4180-fetch.mjs";
 
 const PROJECT = "demo";
@@ -335,14 +336,87 @@ test("real One Chat HTTP scheduler entrypoint drives two concurrent specialist t
   //    a) Zero manual lanes: teams.json byte-identical to initial empty-lanes registry.
   assert.equal(readFileSync(teamsFile, "utf8"), initialRegistryRaw, "teams.json untouched: zero persistent lanes created");
 
-  //    b) Durable VS conversation log has specialist-team opened + closed history for all teams.
+  //    b) Durable VS conversation log has specialist-team opened + closed history for all teams,
+  //       and completed-team [done] history lines are marked silent: true so agent-duties never double-wakes (M3).
   const logFile = join(homeDir, "logs", `${PROJECT}--${PROJECT}.jsonl`);
+  const teamLogFile = join(homeDir, "teams", PROJECT, "log.jsonl");
   const logRows = readJsonl(logFile);
+  const teamLogRows = readJsonl(teamLogFile);
   assert.ok(logRows.some((r) => r.text.includes(teamAId) && r.text.includes("opened")));
-  assert.ok(logRows.some((r) => r.type === "done" && r.text.includes(teamAId) && r.text.includes("closed [completed]")));
+  const doneA = logRows.find((r) => r.type === "done" && r.text.includes(teamAId) && r.text.includes("closed [completed]"));
+  assert.ok(doneA, "Team A completion history logged");
+  assert.equal(doneA.silent, true, "scheduler Team A completion history [done] line must be silent: true (M3)");
   assert.ok(logRows.some((r) => r.text.includes(teamBId) && r.text.includes("opened")));
-  assert.ok(logRows.some((r) => r.type === "done" && r.text.includes(teamBId) && r.text.includes("closed [completed]")));
-  assert.ok(logRows.some((r) => r.type === "decision" && r.text.includes(teamFail.id) && r.text.includes("closed [failed]")));
+  const doneB = logRows.find((r) => r.type === "done" && r.text.includes(teamBId) && r.text.includes("closed [completed]"));
+  assert.ok(doneB, "Team B completion history logged");
+  assert.equal(doneB.silent, true, "scheduler Team B completion history [done] line must be silent: true (M3)");
+  assert.ok(logRows.some((r) => r.type === "metric" && r.text.includes(teamFail.id) && r.text.includes("closed [failed]")));
+  assert.equal(logRows.some((r) => r.type === "decision" && r.text.includes(teamFail.id)), false, "failed team close must never emit decision (M1)");
+  assert.ok(
+    teamLogRows.filter((r) => r.type === "done" && r.agent === "scheduler").every((r) => r.silent === true),
+    "team log mirrors silent: true on scheduler team completion history lines",
+  );
+
+  //    M3 runtime check: scanning the scheduler's team log in agent-duties triggers ZERO wakes and ZERO archives.
+  const leadSends = [];
+  const casArchives = [];
+  const leadAgent = {
+    id: "rn-lead-m3",
+    title: "Demo Lead",
+    status: "idle",
+    cwd: repoDir,
+    archivedAt: null,
+    wakeVersion: 1,
+    wakeOrigins: [],
+    labels: { role: "lead", team: PROJECT, lane: PROJECT },
+  };
+  const prevHome = process.env.VIBESQUAD_HOME;
+  const prevTeams = process.env.VIBESQUAD_TEAMS_FILE;
+  process.env.VIBESQUAD_HOME = homeDir;
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  try {
+    const pluginStop = createPlugin({
+      startWatcher: false,
+      doneSweepOnStart: false,
+      reconcileSpecialistsOnStart: false,
+      archiveAgentIf: async (id) => {
+        casArchives.push(id);
+        return { applied: true };
+      },
+    })({
+      before: () => () => {},
+      on: () => () => {},
+    });
+    const m3Paseo = {
+      agents: {
+        list: async () => ({ entries: [{ agent: leadAgent }, ...[...agents.values()].map((agent) => ({ agent }))] }),
+        ref: (id) => ({
+          get: async () => (id === leadAgent.id ? leadAgent : agents.get(id) ?? null),
+          snapshot: async () => (id === leadAgent.id ? leadAgent : agents.get(id) ?? null),
+          refresh: async () => {
+            const a = id === leadAgent.id ? leadAgent : agents.get(id);
+            return a ? { agent: { ...a, labels: { ...(a.labels ?? {}) } } } : null;
+          },
+          send: async (text) => {
+            leadSends.push({ id, text });
+            return { delivered: true };
+          },
+          timeline: { refetch: async () => ({ entries: [] }) },
+        }),
+      },
+    };
+    pluginStop.setPaseo(m3Paseo);
+    pluginStop.scanLogs(false);
+    await pluginStop.flushSpecialists();
+    pluginStop();
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    if (prevTeams === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
+    else process.env.VIBESQUAD_TEAMS_FILE = prevTeams;
+  }
+  assert.equal(leadSends.length, 0, "scheduler silent team-completion [done] lines must trigger zero duplicate lead wakes");
+  assert.equal(casArchives.length, 0, "scheduler silent team-completion [done] lines must trigger zero worker archives");
 
   //    c) Specialist store file exists on disk with all 3 closed teams.
   const storePath = specialistTeamsStorePath({ teamId: PROJECT }, { homeDir });

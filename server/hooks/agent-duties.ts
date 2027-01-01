@@ -60,6 +60,8 @@ import {
 import { assertTeamCanStart } from "../teams-file.mjs";
 import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import {
+  findOpenSpecialistTeamForAgent,
+  getSpecialistTeam,
   isOneChatSpecialistScope,
   recordChatDelegationOutcome,
   recordChatDelegationSpawn,
@@ -4579,7 +4581,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     const specialistLogAppend = (entry: any) => {
       const teamId = teamIdOf(entry.team, currentTeams());
-      const type = entry.type === "specialist-team-opened" ? "metric" : entry.type;
+      const type = entry.type === "done" ? "done" : "metric";
       appendLog(teamId, {
         agent: "plugin",
         lane: entry.lane || teamId,
@@ -4646,21 +4648,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         if (!scopes.length) continue;
         const teamId = teamIdOf(t.id, teams);
-        const authorKinds = new Map<string, Promise<"digest" | "manager" | "other">>();
-        const authorKind = (id: string) => {
-          let k = authorKinds.get(id);
-          if (!k) {
-            k = (async () => {
-              const s = await snap(paseo, id).catch(() => null);
-              const labels = s?.labels ?? {};
-              if (isDigestAgent(labels)) return "digest" as const;
-              const role = String(labels.role ?? "").trim().toLowerCase();
-              return ["lead", "brainstorm", "overlord"].includes(role) || isRetiredRole(role) ? ("manager" as const) : ("other" as const);
-            })().catch(() => "other" as const);
-            authorKinds.set(id, k);
+        const authorSnaps = new Map<string, Promise<AgentSnap | null>>();
+        const getAuthorSnap = (id: string) => {
+          let p = authorSnaps.get(id);
+          if (!p) {
+            p = snap(paseo, id).catch(() => null);
+            authorSnaps.set(id, p);
           }
-          return k;
+          return p;
         };
+        const authorKind = (id: string, entry?: LogEntry) => classifyDoneAuthorWithLookup(id, getAuthorSnap, entry);
         const doneIndex = await indexDoneEntries(teamId, authorKind).catch(() => new Map<string, LogEntry>());
         const getDoneReport = async (agentId: string) => {
           const entry = doneIndex.get(agentId);
@@ -7859,7 +7856,48 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const releaseDispatch = async ({ agentId, failed }: { agentId: string; failed?: boolean }) => {
       await slots.finish(agentId, Boolean(failed)).catch(e => log(`dispatch release failed: ${e}`));
     };
-    stops.push(server.on("agent.archived" as any, releaseDispatch));
+    const handleArchivedSpecialist = async ({ agent, agentId, failed }: { agent?: any; agentId?: string; failed?: boolean }) => {
+      const id = String(agentId || agent?.id || "").trim();
+      if (id) await releaseDispatch({ agentId: id, failed });
+      if (!id || !paseoApi) return;
+      await trackSpecialistWork((async () => {
+        const s = agent?.labels ? (agent as AgentSnap) : await snap(paseoApi, id).catch(() => null);
+        if (!s) return;
+        const labels = s.labels ?? {};
+        if (isDigestAgent(labels) || effectiveAgentRole({ labels }) !== "worker") return;
+        if (String(labels["vs.scheduler-attempt"] ?? "").trim()) return;
+        const spScope = specialistScopeFor(labels, s.cwd);
+        if (!spScope) return;
+        const team = (labels.specialistTeam ? getSpecialistTeam(spScope, labels.specialistTeam, { homeDir: baseDir() }) : null)
+          ?? findOpenSpecialistTeamForAgent(spScope, id, { homeDir: baseDir() });
+        if (!team || team.state === "closed") return;
+        const member = team.members.find((m: any) => m.agentId === id || m.memberId === id);
+        if (!member || member.status === "done") return;
+        const st = String(s.status ?? "").trim().toLowerCase();
+        const archivedStatus = member.status === "failed" || st === "error" || st === "failed" ? "failed" : "cancelled";
+        await recordChatDelegationOutcome(
+          spScope,
+          id,
+          {
+            status: archivedStatus,
+            summary: archivedStatus === "failed"
+              ? String(member.summary || (s as any).lastError || "worker archived after failure")
+              : "worker archived without done report",
+            final: true,
+          },
+          {
+            homeDir: baseDir(),
+            specialistTeamId: team.id,
+            archiveWorkers: archivedStatus !== "failed",
+            archiveAgent: archivedStatus !== "failed"
+              ? (otherId: string) => closeFinishedWorker(paseoApi!, otherId, { rethrowArchiveError: true })
+              : undefined,
+            appendLog: specialistLogAppend,
+          },
+        );
+      })().catch((e: unknown) => log(`specialist-team archive settle failed for ${id}: ${e}`)));
+    };
+    stops.push(server.on("agent.archived" as any, handleArchivedSpecialist));
     stops.push(server.on("agent.closed" as any, releaseDispatch));
 
     // ---- agent.created: auto-label, antigravity everyone-layer, first dispatch
@@ -8524,23 +8562,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       stops.push(server.on("agent.abandoned" as any, async ({ agentId }: { agentId: string }) => {
         await slots.finish(agentId, true).catch(e => log(`dispatch release failed: ${e}`));
         if (paseoApi && agentId) {
-          const s = await snap(paseoApi, agentId).catch(() => null);
-          const labels = s?.labels ?? {};
-          if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
-            const spScope = specialistScopeFor(labels, s?.cwd);
-            if (spScope) {
-              await recordChatDelegationOutcome(
-                spScope,
-                agentId,
-                { status: "failed", summary: "worker abandoned" },
-                {
-                  homeDir: baseDir(),
-                  specialistTeamId: labels.specialistTeam,
-                  appendLog: specialistLogAppend,
-                },
-              );
+          await trackSpecialistWork((async () => {
+            const s = await snap(paseoApi!, agentId).catch(() => null);
+            const labels = s?.labels ?? {};
+            if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+              const spScope = specialistScopeFor(labels, s?.cwd);
+              if (spScope) {
+                await recordChatDelegationOutcome(
+                  spScope,
+                  agentId,
+                  { status: "failed", summary: "worker abandoned", final: true },
+                  {
+                    homeDir: baseDir(),
+                    specialistTeamId: labels.specialistTeam,
+                    archiveWorkers: false,
+                    appendLog: specialistLogAppend,
+                  },
+                );
+              }
             }
-          }
+          })().catch((e: unknown) => log(`specialist-team abandoned settle failed for ${agentId}: ${e}`)));
         }
       }));
     } catch {
@@ -9305,42 +9346,139 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
+    type DoneAuthorKind = "digest" | "manager" | "system" | "other";
+    const SYSTEM_DONE_AUTHORS = new Set(["plugin", "scheduler", "server", "vibesquad-server"]);
+    const VERDICT_RE = new RegExp(`^\\s*(?:UNVERIFIED\\b.*?:\\s*)?${VERDICT_PREFIX_SRC}(?:PASS|FAIL|NO-VERDICT)\\b`);
+    const DONE_AUTHOR_CACHE_TTL_MS = 60_000;
+    const DONE_AUTHOR_CACHE_MAX = 500;
+    const doneAuthorKindCache = new Map<string, { kind: DoneAuthorKind; at: number }>();
+
+    function cacheDoneAuthorKind(id: string, kind: DoneAuthorKind, now = Date.now()) {
+      if (doneAuthorKindCache.size >= DONE_AUTHOR_CACHE_MAX) {
+        const oldest = doneAuthorKindCache.keys().next().value;
+        if (oldest !== undefined) doneAuthorKindCache.delete(oldest);
+      }
+      doneAuthorKindCache.set(id, { kind, at: now });
+    }
+
+    async function classifyDoneAuthorWithLookup(
+      id: string,
+      lookup: (agentId: string) => Promise<AgentSnap | null>,
+      entry?: LogEntry,
+    ): Promise<DoneAuthorKind> {
+      const cleanId = String(id ?? "").trim();
+      const lowerId = cleanId.toLowerCase();
+      if (!cleanId || SYSTEM_DONE_AUTHORS.has(lowerId)) return "system";
+      // Owner ("you") done lines carrying a verdict credit their refs (live and restart parity).
+      if (lowerId === "you") return "other";
+      const s = await lookup(cleanId).catch(() => null);
+      if (s) {
+        const labels = s.labels ?? {};
+        if (isDigestAgent(labels)) return "digest";
+        const role = String(labels.role ?? "").trim().toLowerCase();
+        return ["lead", "brainstorm", "overlord"].includes(role) || isRetiredRole(role) ? "manager" : "other";
+      }
+      const origins = Array.isArray((entry as any)?.wakeOrigins) ? (entry as any).wakeOrigins : [];
+      for (const origin of origins) {
+        if (String(origin?.id ?? "").trim() !== cleanId) continue;
+        const role = String(origin?.role ?? "").trim().toLowerCase();
+        if (["lead", "brainstorm", "overlord"].includes(role) || isRetiredRole(role)) return "manager";
+      }
+      return "other";
+    }
+
+    function doneRefsCredited(kind: DoneAuthorKind, entry: LogEntry): boolean {
+      if (kind === "digest") return true;
+      if (kind === "manager" || kind === "system") return false;
+      return VERDICT_RE.test(String(entry.text ?? ""));
+    }
+
     function entryReportsFailure(entry: LogEntry): boolean {
       if (entryVerdict(entry)?.verdict === "PASS") return false;
       return reportsFailure(entry.text);
     }
 
     function noteWorkerDone(entry: LogEntry, epochs?: Map<string, number>) {
-      // The subject of a final report: the author (worker's own `report`) and its refs (the digest agent files PASS/FAIL verdicts
-      // against the worker). Non-agent refs and non-worker roles fall out in closeFinishedWorker / recordSpecialistReportOutcome.
-      const ids = new Set([entry.agent, ...(entry.refs ?? [])].map((x) => String(x ?? "").trim()).filter((x) => x && x !== "plugin" && x !== "you"));
+      // Live/restart parity with indexDoneEntries:
+      // - The author itself is always eligible (non-worker roles fall out in closeFinishedWorker / recordSpecialistReportOutcome).
+      // - Referenced ids (`refs`) are credited ONLY when the author is a digest agent, or a non-manager ("other", including
+      //   owner "you") whose text starts with a verdict prefix. A lead/Buddy/Overlord (or retired manager / system author) `done`
+      //   line that merely refs a worker must never close an active worker or mask a FAIL.
+      const author = String(entry.agent ?? "").trim();
+      const authorLower = author.toLowerCase();
+      const ownIds = author && authorLower !== "you" && !SYSTEM_DONE_AUTHORS.has(authorLower) ? [author] : [];
+      const extraRefs = [...new Set(
+        (entry.refs ?? [])
+          .map((x) => String(x ?? "").trim())
+          .filter((x) => x && x !== author && x.toLowerCase() !== "you" && !SYSTEM_DONE_AUTHORS.has(x.toLowerCase())),
+      )];
       const summary = String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
-      // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
-      if (entryReportsFailure(entry)) {
+      const isFail = entryReportsFailure(entry);
+
+      const applyIds = (ids: string[], checkEpochs?: Map<string, number>) => {
+        // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
+        if (isFail) {
+          for (const id of ids) {
+            if (checkEpochs && checkEpochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
+            doneReported.delete(id);
+            if (paseoApi) {
+              void trackSpecialistWork(
+                recordSpecialistReportOutcome(paseoApi, id, { status: "failed", summary: summary || "worker reported failure" })
+                  .catch((e: unknown) => log(`specialist-team fail report failed for ${id}: ${e}`)),
+              );
+            }
+          }
+          return;
+        }
         for (const id of ids) {
-          if (epochs && epochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
+          if (checkEpochs && checkEpochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
+          doneReported.add(id);
           if (paseoApi) {
             void trackSpecialistWork(
-              recordSpecialistReportOutcome(paseoApi, id, { status: "failed", summary: summary || "worker reported failure" })
-                .catch((e: unknown) => log(`specialist-team fail report failed for ${id}: ${e}`)),
+              recordSpecialistReportOutcome(paseoApi, id, { status: "done", summary: summary || `${id} completed` })
+                .catch((e: unknown) => log(`specialist-team done report failed for ${id}: ${e}`)),
             );
           }
+          later(() => {
+            if (paseoApi) void closeFinishedWorker(paseoApi, id).catch((e: unknown) => log(`worker auto-close failed for ${id}: ${e}`));
+          }, WORKER_CLOSE_GRACE_MS);
         }
+      };
+
+      if (ownIds.length) applyIds(ownIds, epochs);
+      if (!extraRefs.length) return;
+      if (!author || SYSTEM_DONE_AUTHORS.has(authorLower)) return;
+      if (authorLower === "you") {
+        if (doneRefsCredited("other", entry)) applyIds(extraRefs, epochs);
         return;
       }
-      for (const id of ids) {
-        if (epochs && epochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
-        doneReported.add(id);
-        if (paseoApi) {
-          void trackSpecialistWork(
-            recordSpecialistReportOutcome(paseoApi, id, { status: "done", summary: summary || `${id} completed` })
-              .catch((e: unknown) => log(`specialist-team done report failed for ${id}: ${e}`)),
-          );
-        }
-        later(() => {
-          if (paseoApi) void closeFinishedWorker(paseoApi, id).catch((e: unknown) => log(`worker auto-close failed for ${id}: ${e}`));
-        }, WORKER_CLOSE_GRACE_MS);
+      const now = Date.now();
+      const cached = doneAuthorKindCache.get(author);
+      if (cached && now - cached.at < DONE_AUTHOR_CACHE_TTL_MS) {
+        if (doneRefsCredited(cached.kind, entry)) applyIds(extraRefs, epochs);
+        return;
       }
+      const api = paseoApi;
+      if (!api) return; // fail closed without a roster to verify author kind
+      const refEpochs = epochs ?? new Map(extraRefs.map((id) => [id, turnEpoch.get(id) ?? 0] as const));
+      void trackSpecialistWork(
+        (async () => {
+          let sawSnap = false;
+          const kind = await classifyDoneAuthorWithLookup(
+            author,
+            async (id) => {
+              const s = await snap(api, id);
+              if (s) sawSnap = true;
+              return s;
+            },
+            entry,
+          );
+          if (lifetime.signal.aborted) return;
+          if (sawSnap || kind === "manager") cacheDoneAuthorKind(author, kind);
+          if (!doneRefsCredited(kind, entry)) return;
+          applyIds(extraRefs, refEpochs);
+        })().catch((e: unknown) => log(`noteWorkerDone author check failed for ${author}: ${e}`)),
+      );
     }
 
     /**
@@ -10880,14 +11018,13 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
     /** The newest done entry attributed to a worker. */
     type DoneIndex = Map<string, LogEntry>;
     /** A verdict-shaped text: "PASS: …", "FAIL: …", "UNVERIFIED (digest failed): FAIL …", "NO-VERDICT: …", plus a `VERDICT:` prefix or bold markers. */
-    const VERDICT_RE = new RegExp(`^\\s*(?:UNVERIFIED\\b.*?:\\s*)?${VERDICT_PREFIX_SRC}(?:PASS|FAIL|NO-VERDICT)\\b`);
     /**
      * One pass over a team log: per worker, the NEWEST `done` entry that belongs to it. Workers cannot `vs log`, so the report
      * is normally the digest's `{agent: digest, refs: [worker]}`. An entry belongs to worker W when its author is W, or when it
      * refs W and the author is a digest agent, or the author is not a lead/Buddy/Overlord and the text is a PASS/FAIL verdict.
      * A lead's or Buddy's decision that merely refs W never counts. `authorKind` resolves an author id (memoized per sweep).
      */
-    async function indexDoneEntries(team: string, authorKind: (id: string) => Promise<"digest" | "manager" | "other">): Promise<DoneIndex> {
+    async function indexDoneEntries(team: string, authorKind: (id: string, entry?: LogEntry) => Promise<DoneAuthorKind>): Promise<DoneIndex> {
       const idx: DoneIndex = new Map();
       let text = "";
       try {
@@ -10910,11 +11047,11 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
           continue; // skip malformed
         }
         if (e.type !== "done") continue;
-        if (e.agent) credit(e.agent, e);
-        const refs = (e.refs ?? []).filter((r) => r && r !== e.agent);
+        if (e.agent && !SYSTEM_DONE_AUTHORS.has(String(e.agent).trim().toLowerCase())) credit(e.agent, e);
+        const refs = (e.refs ?? []).filter((r) => r && r !== e.agent && !SYSTEM_DONE_AUTHORS.has(String(r).trim().toLowerCase()));
         if (!refs.length) continue;
-        const kind = await authorKind(e.agent);
-        if (kind === "manager" || (kind === "other" && !VERDICT_RE.test(String(e.text ?? "")))) continue;
+        const kind = await authorKind(e.agent, e);
+        if (!doneRefsCredited(kind, e)) continue;
         for (const ref of refs) credit(ref, e);
       }
       return idx;
@@ -11002,21 +11139,16 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
         const teams = currentTeams();
         const grace = deps.doneArchiveGraceMs ?? 30 * 60_000;
         const logIndex = new Map<string, DoneIndex>(); // once per team per sweep
-        const kinds = new Map<string, Promise<"digest" | "manager" | "other">>(); // author id -> kind, once per sweep
-        const authorKind = (id: string) => {
-          let k = kinds.get(id);
-          if (!k) {
-            k = (async () => {
-              const fromList = roster.get(id);
-              const labels = (fromList ?? (await snap(paseo, id)))?.labels ?? {};
-              if (isDigestAgent(labels)) return "digest" as const;
-              const role = String(labels.role ?? "").trim().toLowerCase();
-              return ["lead", "brainstorm", "overlord"].includes(role) || isRetiredRole(role) ? ("manager" as const) : ("other" as const);
-            })().catch(() => "other" as const);
-            kinds.set(id, k);
+        const authorSnaps = new Map<string, Promise<AgentSnap | null>>(); // author id -> snapshot, once per sweep
+        const getAuthorSnap = (id: string) => {
+          let p = authorSnaps.get(id);
+          if (!p) {
+            p = (async () => roster.get(id) ?? (await snap(paseo, id)))().catch(() => null);
+            authorSnaps.set(id, p);
           }
-          return k;
+          return p;
         };
+        const authorKind = (id: string, entry?: LogEntry) => classifyDoneAuthorWithLookup(id, getAuthorSnap, entry);
         const branchState = new Map<string, Promise<{ unit: string; merged: boolean; error?: boolean }>>(); // once per cwd per sweep
         const getBranchState = (cwd: string | undefined): Promise<{ unit: string; merged: boolean; error?: boolean }> => {
           const key = cwd ?? "";
