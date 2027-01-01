@@ -60,7 +60,21 @@ test("paid overage or credit-spend quota alert keeps needs-you with gate money a
   assert.equal(r.pushes[0].kind, "needs-you");
   assert.equal(r.pushes[0].body, "resets in 2d; paid overage or credit spend?");
   assert.deepEqual(r.pushKinds, ["needs-you"]);
-  assert.deepEqual(r.logs[0], ["log", "needs-you", `Claude overage 2% left, resets ${R1}`, "--team", "vibesquad", "--lane", "usage", "--gate", "money"]);
+  assert.deepEqual(r.logs[0], [
+    "log", "needs-you", `Claude overage 2% left, resets ${R1}`,
+    "--team", "vibesquad", "--lane", "usage", "--gate", "money",
+    "--decides", "Whether to keep Claude paid overage off or raise its spend cap",
+    "--lean", "Keep Claude paid overage off until it resets",
+    "--alt", "Raise Claude paid overage cap to keep running",
+    "--kind", "yesno",
+  ]);
+  const { validateNeedsYouFields, needsYouWarnings } = await import("../server/needs-you-fields.mjs");
+  const args = r.logs[0];
+  const val = (flag) => args[args.indexOf(flag) + 1];
+  const fields = validateNeedsYouFields("needs-you", args[2], {
+    gate: val("--gate"), decides: val("--decides"), do: val("--lean"), alt: [val("--alt")], kind: val("--kind"),
+  });
+  assert.deepEqual(needsYouWarnings("needs-you", args[2], fields), []);
 });
 
 test("quota blocker routed to hub lane vibesquad wakes the live Overlord via agent-duties", async () => {
@@ -194,6 +208,26 @@ test("needsYou push disabled: no push, still logs", async () => {
   r.set(98); await r.check();
   assert.equal(r.pushes.length, 0);
   assert.equal(r.logs.length, 1);
+});
+
+test("pushKindEnabled gates usage-alert independently of needs-you", async () => {
+  const { pushKindEnabled } = await import("../server/push.mjs");
+  const rDefault = rig();
+  rDefault.set(98);
+  await rDefault.check({ pushEnabled: (k) => pushKindEnabled(k, undefined) });
+  assert.equal(rDefault.pushes.length, 1);
+
+  const rMuted = rig();
+  rMuted.set(98);
+  await rMuted.check({ pushEnabled: (k) => pushKindEnabled(k, { usageAlert: false }) });
+  assert.equal(rMuted.pushes.length, 0);
+  assert.equal(rMuted.logs.length, 1);
+
+  const rPaid = rig();
+  rPaid.set(98, R1, "claude", { window: "overage" });
+  await rPaid.check({ pushEnabled: (k) => pushKindEnabled(k, { usageAlert: false }) });
+  assert.equal(rPaid.pushes.length, 1);
+  assert.equal(rPaid.pushes[0].kind, "needs-you");
 });
 
 test("86% and non-claude providers do not fire", async () => {

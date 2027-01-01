@@ -14,6 +14,7 @@ import {
 export const QUOTA_ALERT_LEFT_PCT = 2;
 export const QUOTA_ALERT_LANE = "vibesquad";
 const USAGE_ALERT_PUSH_KIND = "usage-alert";
+// No current limit source emits paid/overage flags or matching window names; kept for future paid-overage rows (prepaid credits use server/credit-guard.mjs).
 const PAID_OVERAGE_WINDOW_RE = /(?:^|[^a-z])(?:overage|extra[-_ ]?usage|paid|credits?|spend|metered|billing)(?:$|[^a-z])/i;
 /** True when a quota limit row represents paid overage or credit spend (owner money hard gate). */
 export const isPaidQuotaAlert = (l) => Boolean(l?.paid || l?.overage || PAID_OVERAGE_WINDOW_RE.test(String(l?.window ?? "")));
@@ -103,7 +104,8 @@ export async function checkQuotaAlerts({ home, readLimits, push, pushEnabled = (
   pruneFired(state, t);
   writeQuotaState(home, state);
   for (const l of fresh) {
-    const label = `${providerName(l.provider)} ${l.window}`;
+    const pName = providerName(l.provider);
+    const label = `${pName} ${l.window}`;
     const left = Math.max(0, Math.round(100 - l.usedPct));
     const paid = isPaidQuotaAlert(l);
     const pushKind = paid ? "needs-you" : USAGE_ALERT_PUSH_KIND;
@@ -117,7 +119,14 @@ export async function checkQuotaAlerts({ home, readLimits, push, pushEnabled = (
     }
     const logType = paid ? "needs-you" : "blocker";
     const logArgs = paid
-      ? ["log", "needs-you", `${label} ${left}% left, resets ${l.resetsAt}`, "--team", "vibesquad", "--lane", "usage", "--gate", "money"]
+      ? [
+          "log", "needs-you", `${label} ${left}% left, resets ${l.resetsAt}`,
+          "--team", "vibesquad", "--lane", "usage", "--gate", "money",
+          "--decides", `Whether to keep ${pName} paid overage off or raise its spend cap`,
+          "--lean", `Keep ${pName} paid overage off until it resets`,
+          "--alt", `Raise ${pName} paid overage cap to keep running`,
+          "--kind", "yesno",
+        ]
       : ["log", "blocker", `${label} ${left}% left, resets ${l.resetsAt}`, "--team", "vibesquad", "--lane", QUOTA_ALERT_LANE];
     const r = await Promise.resolve(runVs(logArgs)).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
     if (!r?.ok) log(`quota-alert ${logType} log failed: ${r?.error}`);
