@@ -56,12 +56,12 @@ async function desk(t, run) {
       const patches = [];
       let failure;
       const { page } = await openPage({
-        url: baseUrl + "/?demo=1&riff=1&team=vibesquad" + (lane ? "&agent=demo-lead-ui-bois" : width === 320 ? "&focus=needs-you" : "") + urlExtra,
+        url: baseUrl + "/?demo=1&riff=1&team=vibesquad" + (lane ? "&agent=demo-lead-ui-bois" : (width === 320 || width === 390) ? "&focus=needs-you" : "") + urlExtra,
         defaultTimeout: 10_000,
         contextOptions: {
           viewport: { width, height: height ?? (width === 1920 ? 1080 : width === 1440 ? 900 : 800) },
-          isMobile: width === 320,
-          hasTouch: width === 320,
+          isMobile: width === 320 || width === 390,
+          hasTouch: width === 320 || width === 390,
         },
         initScript: `localStorage.setItem("vs.skin", ${JSON.stringify(skin)}); localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", ${JSON.stringify(shell)})`,
         routeHandlers: [
@@ -90,7 +90,7 @@ async function desk(t, run) {
           }],
         ],
       });
-      if (width > 320 && !lane && !oneChatTeams.includes("vibesquad")) {
+      if (width > 390 && !lane && !oneChatTeams.includes("vibesquad")) {
         await page.getByTestId("boring-station-bar").getByRole("button", { name: "Projects", exact: true }).click();
         await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
       }
@@ -109,6 +109,26 @@ async function assertMenuUnclipped(page, menuLocator, viewportHeight, label) {
     const b = await btn.boundingBox();
     assert.ok(b, `${label}: button box visible`);
     assert.ok(b.y >= menuBox.y - 1 && b.y + b.height <= menuBox.y + menuBox.height + 1, `${label}: button "${await btn.innerText()}" unclipped`);
+  }
+}
+
+async function assertOneProjectFlipControl(page, scope, expectedText, label, { expectLegacy = 0, expectCrunch, expectShellToggle } = {}) {
+  const flips = scope.getByTestId("project-controller-flip-btn");
+  await flips.filter({ hasText: expectedText }).first().waitFor();
+  assert.equal(await flips.count(), 1, `${label}: expected exactly 1 project-controller-flip-btn`);
+  assert.equal((await flips.innerText()).trim(), expectedText, `${label}: expected flip label "${expectedText}"`);
+  const wrapSel = expectedText === "Try One Chat" ? ".desk-controller-flip-wrap" : ".desk-controller-flip";
+  assert.equal(await scope.locator(wrapSel).count(), 1, `${label}: expected exactly 1 ${wrapSel} (no stale duplicate)`);
+  assert.equal(await scope.getByTestId("legacy-revert-one-chat-btn").count(), expectLegacy, `${label}: unexpected legacy revert count`);
+  assert.equal(await scope.getByTestId("lane-controller-flip-btn").count(), 0, `${label}: no lane-level flip`);
+  if (expectCrunch !== undefined) {
+    assert.equal(await scope.getByTestId("phone-crunch-btn").count(), expectCrunch, `${label}: unexpected phone-crunch-btn count`);
+  }
+  if (expectShellToggle !== undefined) {
+    const toggle = scope.getByTestId("phone-shell-toggle");
+    assert.equal(await toggle.count(), 1, `${label}: expected exactly 1 phone-shell-toggle`);
+    assert.equal((await toggle.innerText()).trim(), expectShellToggle, `${label}: expected shell toggle "${expectShellToggle}"`);
+    assert.notEqual((await toggle.innerText()).trim(), expectedText, `${label}: shell toggle and controller flip must be distinct`);
   }
 }
 
@@ -220,7 +240,10 @@ test("Classic desktop project flip without direction gives direct Earlier work/I
       clearDirection: true,
       laneOverrides: { "vibesquad/old-work": "classic" },
     });
-    const overviewFlip = page.getByTestId("boring-project-view").getByTestId("project-controller-flip-btn");
+    const overview = page.getByTestId("boring-project-view");
+    await assertOneProjectFlipControl(page, overview, "Try One Chat", "desktop overview initial");
+    assert.equal(await overview.locator(".boring-direction-menu").count(), 1, "desktop overview direction menu count === 1");
+    const overviewFlip = overview.getByTestId("project-controller-flip-btn");
     await overviewFlip.filter({ hasText: "Try One Chat" }).click();
     assert.deepEqual(patches, [{ op: "setProjectController", teamId: "vibesquad", controller: "one-chat", revision: startingRevision }]);
 
@@ -275,6 +298,7 @@ test("Classic desktop project flip without direction gives direct Earlier work/I
     assert.match(page.url(), /agent=demo-hub-overlord/);
 
     // Confirmed rollback via revertAllControllers clears default AND Classic override.
+    await assertOneProjectFlipControl(page, page.getByTestId("boring-topbar"), "Leave One Chat (back to lanes)", "desktop topbar before rollback");
     await page.getByTestId("boring-topbar").getByTestId("project-controller-flip-btn").click();
     const confirm = page.getByTestId("shell-v2-revert-confirm");
     await confirm.waitFor();
@@ -282,9 +306,12 @@ test("Classic desktop project flip without direction gives direct Earlier work/I
     await snap(page, "classic-1920-revert-confirm.png");
     await page.getByTestId("shell-v2-revert-yes").click();
     await page.getByTestId("boring-topbar").getByTestId("project-controller-flip-btn").filter({ hasText: "Try One Chat" }).waitFor();
+    await assertOneProjectFlipControl(page, page.getByTestId("boring-topbar"), "Try One Chat", "desktop topbar after rollback");
     await page.getByTestId("boring-station-bar").getByRole("button", { name: "Projects", exact: true }).click();
     await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
     await page.getByTestId("boring-lane-strip").waitFor();
+    await assertOneProjectFlipControl(page, page.getByTestId("boring-project-view"), "Try One Chat", "desktop overview after rollback");
+    assert.equal(await page.getByTestId("boring-project-view").locator(".boring-direction-menu").count(), 1, "desktop overview direction menu count === 1 after rollback");
     assert.equal(patches.length, 2);
     assert.equal(patches[1].op, "revertAllControllers");
     assert.equal(registry.teams[0].controller, "classic");
@@ -396,6 +423,92 @@ test("phone project switch in Shell v2 shows distinct Old look vs Leave One Chat
     await page.getByTestId("phone-earlier-work-btn").waitFor();
     await page.getByTestId("phone-inbox-btn").waitFor();
     await snap(page, "phone-320-v2-distinct-labels.png");
+  });
+});
+
+test("phone Hub1924 regression at 320px and 390x844: exactly one current project control with zero stale orphans across repeated flips, rollback, switches, rerender, and reload", { skip }, async t => {
+  await desk(t, async open => {
+    for (const [width, height] of [[320, 800], [390, 844]]) {
+      const { page, patches, registry } = await open({ width, height, clearDirection: true });
+      const drawer = page.locator(".phone-drawer");
+      const openDrawer = async () => {
+        if ((await drawer.count()) === 0) await page.getByTestId("phone-more").click();
+        await drawer.waitFor();
+      };
+      const closeDrawer = async () => {
+        if ((await drawer.count()) > 0) {
+          await page.keyboard.press("Escape");
+          if ((await drawer.count()) > 0) await page.getByTestId("phone-more").click();
+        }
+      };
+      const switchProject = async (teamId) => {
+        await closeDrawer();
+        await page.getByTestId("phone-squad-pill").click();
+        await page.getByTestId(`phone-squad-row-${teamId}`).getByRole("option").click();
+      };
+      const tag = `${width}x${height}`;
+
+      // 1. Initial load: exactly one Try One Chat control, zero stale orphans.
+      await openDrawer();
+      await assertOneProjectFlipControl(page, drawer, "Try One Chat", `${tag} initial`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+
+      // 2. First flip -> One Chat: exactly one Leave One Chat control.
+      await drawer.getByTestId("project-controller-flip-btn").click();
+      await drawer.waitFor({ state: "detached" });
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"]').waitFor();
+      await openDrawer();
+      await assertOneProjectFlipControl(page, drawer, "Leave One Chat (back to lanes)", `${tag} after flip 1`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+      await drawer.getByTestId("phone-earlier-work-btn").waitFor();
+      await drawer.getByTestId("phone-inbox-btn").waitFor();
+      if (width === 390) await snap(page, "phone-390-drawer-after-flip.png");
+
+      // 3. Rerender cycle (close/reopen drawer + slight viewport toggle) -> still 1 control, 0 stale.
+      await closeDrawer();
+      await page.setViewportSize({ width, height: height - 20 });
+      await page.setViewportSize({ width, height });
+      await openDrawer();
+      await assertOneProjectFlipControl(page, drawer, "Leave One Chat (back to lanes)", `${tag} after rerender`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+
+      // 4. Project switch away to Classic Garden and back to One Chat VibeSquad.
+      await switchProject("garden");
+      await openDrawer();
+      await assertOneProjectFlipControl(page, drawer, "Try One Chat", `${tag} switched to garden`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+      await switchProject("vibesquad");
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"]').waitFor();
+      await openDrawer();
+      await assertOneProjectFlipControl(page, drawer, "Leave One Chat (back to lanes)", `${tag} switched back to vibesquad`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+
+      // 5. Rollback to Classic -> exactly 1 Try One Chat, ZERO stale Leave One Chat orphans (Hub1924).
+      await drawer.getByTestId("project-controller-flip-btn").click();
+      await page.getByTestId("shell-v2-revert-confirm").waitFor();
+      await page.getByTestId("shell-v2-revert-yes").click();
+      await drawer.getByTestId("phone-lanes").waitFor();
+      await assertOneProjectFlipControl(page, drawer, "Try One Chat", `${tag} after rollback 1`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+      if (width === 390) await snap(page, "phone-390-drawer-after-rollback.png");
+
+      // 6. Repeated flip -> One Chat again, then reload -> still exactly 1 Leave One Chat.
+      await drawer.getByTestId("project-controller-flip-btn").click();
+      await drawer.waitFor({ state: "detached" });
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"]').waitFor();
+      await openDrawer();
+      await assertOneProjectFlipControl(page, drawer, "Leave One Chat (back to lanes)", `${tag} after flip 2`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+      await page.reload();
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"]').waitFor();
+      await openDrawer();
+      await assertOneProjectFlipControl(page, drawer, "Leave One Chat (back to lanes)", `${tag} after reload (one-chat)`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+
+      // 7. Second rollback + reload -> exactly 1 Try One Chat, zero stale controls.
+      await drawer.getByTestId("project-controller-flip-btn").click();
+      await page.getByTestId("shell-v2-revert-yes").click();
+      await drawer.getByTestId("phone-lanes").waitFor();
+      await assertOneProjectFlipControl(page, drawer, "Try One Chat", `${tag} after rollback 2`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+      await page.reload();
+      await openDrawer();
+      await assertOneProjectFlipControl(page, drawer, "Try One Chat", `${tag} after reload (classic)`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+
+      assert.deepEqual(patches.map(p => p.op), ["setProjectController", "revertAllControllers", "setProjectController", "revertAllControllers"]);
+      assert.equal(registry.teams[0].controller, "classic");
+    }
   });
 });
 
