@@ -665,83 +665,34 @@ test("D0a/H1 fail-closed validation: omitted gate, SPAWN HOLD, blank/ambiguous/l
   assert.ok(boundedLegacy.endsWith("… (moved to chat)"));
 });
 
-test("D0b legacy migration: confirmed ordinary legacy asks move to chat FYI idempotently; historical flattened/protected/ambiguous asks stay open", async () => {
+test("D0b legacy preservation: no silent historical closes — all stored legacy needs-you rows stay visible on Decision Desk", async () => {
   const migHome = tmp("vs-d0b-mig-");
   const teamDir = path.join(migHome, "teams", "mig");
   mkdirSync(teamDir, { recursive: true });
   const nowIso = new Date().toISOString();
   const seed = [
-    // Confirmed ordinary legacy ask (explicitly stamped gateExplicitNone: true + gate: "none") -> moves to chat FYI.
     { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "none", gateExplicitNone: true, summary: "Use rounded corners on tabs?", do: "Use 6px radius", text: "Use rounded corners on tabs?", refs: [] },
-    // Historical flattened gate: "none" (no gateExplicitNone) -> MUST stay open.
     { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "none", text: "Ship wave 4G?", refs: [] },
-    // Pre-gate ambiguous ask (no gate field) -> MUST stay open.
     { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", text: "Pre-gate ambiguous ask", refs: [] },
-    // Protected topic even if stamped -> MUST stay open.
     { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "none", gateExplicitNone: true, text: "Push wave 4G to origin/master?", refs: [] },
-    // Legacy explicit master-push gate -> MUST stay open.
     { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "master-push", text: "Push reviewed wave?", refs: [] },
-    // Legacy typed owner-confirm card with gate: "none" -> MUST stay open even if stamped.
     { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "none", gateExplicitNone: true, cardType: "owner-confirm", payload: { ok: true }, text: "Confirm ownership transfer", refs: [] },
-    // Legacy slotted card with gate: "none" -> MUST stay open even if stamped.
     { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "none", gateExplicitNone: true, slot: "living-ask", text: "Living slot ask", refs: [] },
-    // Legacy invalid/ambiguous gate -> MUST stay open.
     { ts: nowIso, agent: "rn-lead1", lane: "desk", team: "mig", type: "needs-you", gate: "bogus", text: "Invalid gate legacy ask", refs: [] },
-    // Legacy system alert from vibesquad-server -> MUST stay open even if stamped.
     { ts: nowIso, agent: "vibesquad-server", lane: "desk", team: "mig", type: "needs-you", gate: "none", gateExplicitNone: true, text: "Relay flood lock triggered", refs: [] },
   ];
   const logPath = path.join(teamDir, "log.jsonl");
-  writeFileSync(logPath, seed.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+  const initialRaw = seed.map((e) => JSON.stringify(e)).join("\n") + "\n";
+  writeFileSync(logPath, initialRaw, "utf8");
   const teams = [{ id: "mig", name: "Mig", lanes: [{ id: "desk", name: "Desk" }] }];
+  const expectedTexts = seed.map((e) => e.text);
 
   const open1 = await collectOpenDecisions({ teams, agents: [], homeDir: migHome });
-  const texts1 = open1.map((i) => i.rawText);
-  assert.ok(!texts1.includes("Use rounded corners on tabs?"), "confirmed ordinary legacy ask leaves Decide");
-  for (const keep of [
-    "Ship wave 4G?",
-    "Pre-gate ambiguous ask",
-    "Push wave 4G to origin/master?",
-    "Push reviewed wave?",
-    "Confirm ownership transfer",
-    "Living slot ask",
-    "Invalid gate legacy ask",
-    "Relay flood lock triggered",
-  ]) {
-    assert.ok(texts1.includes(keep), `expected protected/ambiguous legacy ask to stay open: ${keep}`);
-  }
+  assert.deepEqual(open1.map((i) => i.rawText), expectedTexts, "every legacy ask stays visible with no silent historical closes");
+  assert.equal(readFileSync(logPath, "utf8"), initialRaw, "collectOpenDecisions never appends silent closes to stored logs");
 
-  // Verify the auditable close record was written to the log with reason "moved to chat".
-  const linesAfter1 = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const closes1 = linesAfter1.filter((e) => e.type === "decision" && e.closeReason === "moved to chat");
-  assert.equal(closes1.length, 1, "exactly one auditable moved-to-chat close written");
-  assert.equal(closes1[0].agent, "vibesquad-server");
-  assert.equal(closes1[0].chatFyi, true);
-  assert.equal(closes1[0].withdrawn, true);
-  assert.match(closes1[0].text, /FYI — going ahead on lean: Use 6px radius/);
-  assert.match(closes1[0].text, /moved to chat/);
-  assert.equal(Array.isArray(closes1[0].closes) && closes1[0].closes.length, 1);
-
-  // Repeat collectOpenDecisions (even with empty closedIds) must be idempotent and write no duplicate close.
-  const open2 = await collectOpenDecisions({ teams, agents: [], homeDir: migHome, closedIds: new Set() });
-  assert.deepEqual(open2.map((i) => i.rawText), texts1);
-  const linesAfter2 = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const closes2 = linesAfter2.filter((e) => e.type === "decision" && e.closeReason === "moved to chat");
-  assert.equal(closes2.length, 1, "idempotent: no duplicate moved-to-chat close written");
-
-  // M3: createOpenAskIndex().collectOpenDecisions applies the same ordinary-only migration and preserves historical flattened gate=none.
-  const idxHome = tmp("vs-d0b-idx-");
-  const idxTeamDir = path.join(idxHome, "teams", "mig");
-  mkdirSync(idxTeamDir, { recursive: true });
-  const idxLogPath = path.join(idxTeamDir, "log.jsonl");
-  writeFileSync(idxLogPath, seed.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
   const index = createOpenAskIndex();
-  const idxOpen1 = await index.collectOpenDecisions({ teams, agents: [], homeDir: idxHome, closedIds: new Set() });
-  const idxTexts1 = idxOpen1.map((i) => i.rawText);
-  assert.ok(!idxTexts1.includes("Use rounded corners on tabs?"), "openAskIndex moves confirmed ordinary legacy ask");
-  assert.ok(idxTexts1.includes("Ship wave 4G?"), "openAskIndex preserves historical flattened gate=none ask");
-  assert.deepEqual(idxTexts1, texts1);
-  const idxOpen2 = await index.collectOpenDecisions({ teams, agents: [], homeDir: idxHome, closedIds: new Set() });
-  assert.deepEqual(idxOpen2.map((i) => i.rawText), texts1);
-  const idxCloses = readFileSync(idxLogPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.type === "decision" && e.closeReason === "moved to chat");
-  assert.equal(idxCloses.length, 1, "openAskIndex migration writes one idempotent close");
+  const idxOpen = await index.collectOpenDecisions({ teams, agents: [], homeDir: migHome, closedIds: new Set() });
+  assert.deepEqual(idxOpen.map((i) => i.rawText), expectedTexts, "openAskIndex preserves every legacy ask with no silent closes");
+  assert.equal(readFileSync(logPath, "utf8"), initialRaw, "openAskIndex never appends silent closes to stored logs");
 });

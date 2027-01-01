@@ -83,30 +83,6 @@ export function isOrdinaryNewNeedsYou({ type, gate, gateAmbiguous, kind, action,
   return true;
 }
 
-/**
- * D0b: true only for an existing log needs-you entry explicitly stamped as confirmed ordinary (`gateExplicitNone: true` + `gate: "none"`),
- * with no typed/button-only/sensitive/slot/system-alert markers and no protected-topic wording.
- * Pre-stamp legacy rows (missing `gate` or historical flattened `gate: "none"`), invalid gates, hard gates, and protected/ambiguous entries stay actionable.
- * Note (L1): new ordinary asks with explicit `gate: "none"` route directly to `chatFyi` decisions instead of writing `needs-you` rows,
- * and new fail-closed rows never stamp `gateExplicitNone: true`, so stored-log migration is intentionally inert on pre-stamp historical logs
- * to preserve legacy uncertain asks unless a row carries an explicit `gateExplicitNone: true` stamp.
- */
-export function isConfirmedOrdinaryLegacyNeedsYou(entry) {
-  if (!entry || typeof entry !== "object") return false;
-  if (!isNeedsYouType(entry.type)) return false;
-  if (entry.gateExplicitNone !== true) return false;
-  if (typeof entry.gate !== "string" || norm(entry.gate).toLowerCase() !== "none") return false;
-  if (entry.gateAmbiguous === true) return false;
-  if (String(entry.kind ?? "").trim().toLowerCase() === "action" || entry.action !== undefined) return false;
-  if (typeof entry.cardType === "string" && entry.cardType.trim() !== "") return false;
-  if (typeof entry.slot === "string" && entry.slot.trim() !== "") return false;
-  if (typeof entry.askNonce === "string" && entry.askNonce.trim() !== "") return false;
-  if (SYSTEM_NEEDS_YOU_AGENTS.has(String(entry.agent ?? "").trim().toLowerCase())) return false;
-  if (hasProtectedNeedsYouRef(entry.refs)) return false;
-  if (hasProtectedNeedsYouText(entry)) return false;
-  return true;
-}
-
 /** Format the One Chat FYI note for an ordinary ask routed out of Decision Desk, bounded to maxLen (default 600). */
 export function formatChatFyiText(ask, lean = "", { movedFromLegacy = false, maxLen = NEEDS_YOU_CHAT_FYI_MAX_TEXT } = {}) {
   const cleanAsk = norm(ask);
