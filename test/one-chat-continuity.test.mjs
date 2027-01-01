@@ -634,16 +634,26 @@ test("L1 (P3): pre-send fresh snapshot aborts duplicate dispatch and includes ne
   assert.match(sent[0].text, /- worker w-b-mid/, "freshly started worker must appear in context chips");
 });
 
-test("L2 (P4): tagged worker covers its job across non-terminal statuses and never covers another job via writerProvenance", async (t) => {
-  const { opts, sent, setAgents, makeLoop } = setup(t);
+test("H1 (rn-8174ce595372): tagged idle finished worker cannot hide job forever (bounded grace, backoff rearm, single escalation over 10h fake clock, no live duplication, preserves holds)", async (t) => {
+  const { opts, sent, logs, setAgents, makeLoop } = setup(t);
+  let clock = 1_700_000_000_000;
+  const escalations = [];
+
   const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "job A" }, opts);
   const lead = mkLead("lead-1");
-  const loop = makeLoop({ stateFile: null });
+  const loop = makeLoop({
+    now: () => clock,
+    rearmBaseMs: 5 * 60_000,
+    rearmMaxMs: 30 * 60_000,
+    maxWakeAttempts: 3,
+    workerIdleGraceMs: 2 * 60_000,
+    onEscalate: (info) => escalations.push(info),
+  });
 
-  for (const status of ["idle", "waiting", "blocked", "paused", "compacting"]) {
-    const w = mkWorker(`w-${status}`, { status, workId: jobA.workId });
-    setAgents([lead, w]);
-    assert.deepEqual(await loop.tick(), [], `tagged worker in status=${status} must cover its job`);
+  // 1) Actively running/working/waiting/compacting tagged worker covers its job (never duplicates live work).
+  for (const status of ["running", "working", "waiting", "compacting"]) {
+    setAgents([lead, mkWorker(`w-${status}`, { status, workId: jobA.workId })]);
+    assert.deepEqual(await loop.tick(), [], `active tagged worker in status=${status} must cover its job`);
   }
   assert.equal(sent.length, 0);
 
@@ -652,6 +662,283 @@ test("L2 (P4): tagged worker covers its job across non-terminal statuses and nev
   const b = { workId: "wrk_b", lane: "art", writerProvenance: [] };
   const wBusyOnB = mkWorker("w-1", { status: "running", workId: "wrk_b" });
   assert.deepEqual(findUnattendedActiveWork([a, b], [wBusyOnB]).map((w) => w.workId), ["wrk_a"]);
+
+  // Worker with a finished dispatch attempt outcome and status=idle does NOT cover even within grace.
+  const aFinished = {
+    workId: "wrk_fin",
+    lane: "art",
+    dispatch: { attempts: [{ agentId: "w-fin", outcome: "done" }] },
+  };
+  const wFin = { ...mkWorker("w-fin", { status: "idle", workId: "wrk_fin" }), lastProgressAt: new Date(clock).toISOString() };
+  assert.deepEqual(
+    findUnattendedActiveWork([aFinished], [wFin], { nowMs: clock, workerIdleGraceMs: 2 * 60_000 }).map((w) => w.workId),
+    ["wrk_fin"],
+    "finished dispatch attempt must not hide active work",
+  );
+
+  // 2) Tagged worker finishes turn -> status=idle: bounded 2m grace prevents immediate wake, then wakes/rearms/escalates.
+  const idleWorker = { ...mkWorker("w-idle-a", { status: "idle", workId: jobA.workId }), lastProgressAt: new Date(clock).toISOString() };
+  setAgents([lead, idleWorker]);
+
+  // Within 2m grace -> no premature wake.
+  assert.deepEqual(await loop.tick(), [], "within bounded idle grace, tagged worker temporarily covers job");
+  clock += 60_000;
+  assert.deepEqual(await loop.tick(), [], "still within 2m grace");
+  assert.equal(sent.length, 0);
+
+  // Grace expires at +2m -> attempt 1 (continue).
+  clock += 60_000;
+  const r1 = await loop.tick();
+  assert.equal(r1.length, 1);
+  assert.equal(r1[0].action, "continue");
+  assert.equal(r1[0].attempt, 1);
+  assert.deepEqual(r1[0].workIds, [jobA.workId]);
+  assert.equal(sent.length, 1);
+
+  // Backoff 5m -> attempt 2 (rearm 2/3).
+  clock += 5 * 60_000;
+  const r2 = await loop.tick();
+  assert.equal(r2.length, 1);
+  assert.equal(r2[0].action, "rearm");
+  assert.equal(r2[0].attempt, 2);
+  assert.equal(sent.length, 2);
+
+  // Backoff 10m -> attempt 3 (rearm 3/3).
+  clock += 10 * 60_000;
+  const r3 = await loop.tick();
+  assert.equal(r3.length, 1);
+  assert.equal(r3[0].action, "rearm");
+  assert.equal(r3[0].attempt, 3);
+  assert.equal(sent.length, 3);
+
+  // Backoff 20m -> single visible escalation, no 4th wake.
+  clock += 20 * 60_000;
+  const r4 = await loop.tick();
+  assert.equal(r4.length, 1);
+  assert.equal(r4[0].action, "escalate");
+  assert.equal(r4[0].attempts, 3);
+  assert.deepEqual(r4[0].workIds, [jobA.workId]);
+  assert.equal(sent.length, 3);
+  assert.equal(escalations.length, 1);
+  assert.ok(logs.some((l) => l.type === "blocker" && l.text.includes("one-chat-stalled")));
+
+  // Advance 10h fake clock in 30m steps -> 0 extra wakes and 0 duplicate escalations.
+  for (let i = 0; i < 20; i += 1) {
+    clock += 30 * 60_000;
+    assert.deepEqual(await loop.tick(), [], `no extra wake/escalation during 10h window (step ${i + 1})`);
+  }
+  assert.equal(sent.length, 3);
+  assert.equal(escalations.length, 1);
+
+  // 3) Project hold is NEVER overridden even when tagged worker has been idle past grace.
+  const jobHeld = await createWork({ ...scope, kind: "explore", state: "active", nextAction: "held job" }, opts);
+  await holdHere({ project: "site" }, opts);
+  const oldIdleWorker = { ...mkWorker("w-old-idle", { status: "idle", workId: jobHeld.workId }), lastProgressAt: new Date(clock - 10 * 60_000).toISOString() };
+  setAgents([lead, oldIdleWorker]);
+  const holdLoop = makeLoop({ now: () => clock, stateFile: null });
+  assert.deepEqual(await holdLoop.tick(), [], "project hold must never be overridden by idle worker expiry");
+  assert.equal(sent.length, 3);
+  await unhold({ project: "site" }, opts);
+
+  // 4) If tagged worker resumes running, live work is never duplicated.
+  setAgents([lead, mkWorker("w-old-idle", { status: "running", workId: jobHeld.workId }), mkWorker("w-idle-a", { status: "running", workId: jobA.workId })]);
+  assert.deepEqual(await holdLoop.tick(), [], "resumed running workers must never be duplicated");
+  assert.equal(sent.length, 3);
+});
+
+test("M1 (rn-8174ce595372): stale lead vs.work-id must never narrow lane-wide owner question on A+B; only explicit refs or trusted worker tags scope", async (t) => {
+  const { opts, sent, setAgents, makeLoop } = setup(t);
+  const nowMs = Date.now();
+
+  const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "job A work" }, opts);
+  const jobB = await createWork({ ...scope, kind: "explore", state: "active", nextAction: "job B work" }, opts);
+
+  // Case 1: Lead has stale vs.work-id=jobA AND a lane-wide needs-you label (no explicit workId/idea/proposal ref).
+  // Both A and B MUST be blocked.
+  const leadStaleLaneWide = mkLead("lead-1", {
+    extraLabels: {
+      "vs.work-id": jobA.workId,
+      "needs-you": "1",
+      "needs-you-reason": "Need production API secret before continuing",
+      "needs-you-at": new Date(nowMs - 1_000).toISOString(),
+    },
+  });
+  setAgents([leadStaleLaneWide]);
+  const loop = makeLoop({ now: () => nowMs, openNeedsYou: undefined, stateFile: null });
+  assert.deepEqual(await loop.tick(), [], "stale lead vs.work-id must not narrow lane-wide owner question (A+B both blocked)");
+  assert.equal(sent.length, 0);
+
+  // Case 2: Lead has stale vs.work-id=jobA AND explicit ref to jobA in needs-you-reason -> scopes to jobA, jobB advances.
+  const leadExplicitRef = mkLead("lead-1", {
+    extraLabels: {
+      "vs.work-id": jobA.workId,
+      "needs-you": "1",
+      "needs-you-reason": `Approve spend for ${jobA.workId}`,
+      "needs-you-at": new Date(nowMs - 1_000).toISOString(),
+    },
+  });
+  setAgents([leadExplicitRef]);
+  const rExplicit = await loop.tick();
+  assert.equal(rExplicit.length, 1);
+  assert.deepEqual(rExplicit[0].workIds, [jobB.workId], "explicit ref in lead question scopes to jobA so jobB advances");
+  assert.equal(sent.length, 1);
+
+  // Case 3: Trusted worker-specific vs.work-id=jobA with needs-you label (no explicit ref) -> scopes to jobA, jobB advances.
+  const cleanLead = mkLead("lead-1");
+  const wTrusted = mkWorker("w-trusted", {
+    status: "running",
+    workId: jobA.workId,
+    extraLabels: {
+      "needs-you": "1",
+      "needs-you-reason": "Need secret for this worker task",
+      "needs-you-at": new Date(nowMs - 1_000).toISOString(),
+    },
+  });
+  setAgents([cleanLead, wTrusted]);
+  const loopWorker = makeLoop({ now: () => nowMs, openNeedsYou: undefined, stateFile: null });
+  const rWorker = await loopWorker.tick();
+  assert.equal(rWorker.length, 1);
+  assert.deepEqual(rWorker[0].workIds, [jobB.workId], "trusted worker-specific work tag scopes to jobA so jobB advances");
+  assert.equal(sent.length, 2);
+
+  // Case 4: Worker with STALE/unknown vs.work-id (not in active/queued target work) and no explicit ref -> lane-wide block.
+  const wStale = mkWorker("w-stale", {
+    status: "running",
+    workId: "wrk_retired_unknown",
+    extraLabels: {
+      "needs-you": "1",
+      "needs-you-reason": "Need owner decision",
+      "needs-you-at": new Date(nowMs - 1_000).toISOString(),
+    },
+  });
+  setAgents([cleanLead, wStale]);
+  const loopStaleWorker = makeLoop({ now: () => nowMs, openNeedsYou: undefined, stateFile: null });
+  assert.deepEqual(await loopStaleWorker.tick(), [], "untrusted/stale worker vs.work-id must fall back to lane-wide block");
+  assert.equal(sent.length, 2);
+});
+
+test("L1 (rn-8174ce595372): failed send for first destination is isolated so second destination still wakes cleanly without duplicate", async (t) => {
+  const { opts, sent, setAgents, makeLoop } = setup(t, {
+    lanes: [
+      { id: "art", controller: "one-chat" },
+      { id: "ops", controller: "one-chat" },
+    ],
+  });
+
+  const jobArt = await createWork({ project: "site", lane: "art", kind: "deliver", state: "active", nextAction: "art task" }, opts);
+  const jobOps = await createWork({ project: "site", lane: "ops", kind: "explore", state: "active", nextAction: "ops task" }, opts);
+  const leadArt = mkLead("lead-art", { lane: "art" });
+  const leadOps = mkLead("lead-ops", { lane: "ops" });
+  setAgents([leadArt, leadOps]);
+
+  let failFirst = true;
+  const loop = makeLoop({
+    send: async (id, text, sendOpts) => {
+      if (id === "lead-art" && failFirst) {
+        throw new Error("transient runner transport error");
+      }
+      sent.push({ id, text, opts: sendOpts });
+      return { delivered: true };
+    },
+  });
+
+  // Tick 1: lead-art throws, lead-ops MUST still be woken without crashing the tick.
+  const r1 = await loop.tick();
+  assert.equal(r1.length, 1);
+  assert.equal(r1[0].leadId, "lead-ops");
+  assert.deepEqual(r1[0].workIds, [jobOps.workId]);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, "lead-ops");
+
+  // Tick 2: transport recovers -> lead-art wakes cleanly, lead-ops is NOT duplicated.
+  failFirst = false;
+  const r2 = await loop.tick();
+  assert.equal(r2.length, 1);
+  assert.equal(r2[0].leadId, "lead-art");
+  assert.deepEqual(r2[0].workIds, [jobArt.workId]);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].id, "lead-art");
+});
+
+test("L2 (rn-8174ce595372): empty boot roster after restart cannot wipe durable retry/escalation history", async (t) => {
+  const { homeDir, opts, sent, setAgents, makeLoop } = setup(t);
+  let clock = 1_700_000_000_000;
+  const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "durable job" }, opts);
+  const lead = mkLead("lead-1");
+  setAgents([lead]);
+
+  const loop1 = makeLoop({
+    now: () => clock,
+    rearmBaseMs: 5 * 60_000,
+    rearmMaxMs: 30 * 60_000,
+    maxWakeAttempts: 2,
+  });
+
+  // Reach attempt 2 and escalation before restart.
+  assert.equal((await loop1.tick())[0].attempt, 1);
+  clock += 5 * 60_000;
+  assert.equal((await loop1.tick())[0].attempt, 2);
+  clock += 10 * 60_000;
+  assert.equal((await loop1.tick())[0].action, "escalate");
+  assert.equal(sent.length, 2);
+
+  // Server restarts -> new continuity instance boots while runner roster is temporarily empty [].
+  clock += 5_000;
+  setAgents([]);
+  const loop2 = makeLoop({
+    now: () => clock,
+    rearmBaseMs: 5 * 60_000,
+    rearmMaxMs: 30 * 60_000,
+    maxWakeAttempts: 2,
+  });
+  assert.deepEqual(await loop2.tick(), []);
+
+  // Durable state file MUST still preserve site/art retry/escalation record.
+  const persisted = JSON.parse(readFileSync(join(homeDir, "runner", "one-chat-continuity.json"), "utf8"));
+  assert.ok(persisted.notified["site/art"], "empty boot roster must not wipe durable retry history");
+  assert.ok(persisted.notified["site/art"].escalatedAt != null, "escalatedAt must survive empty boot roster");
+
+  // Roster populates after boot -> must NOT re-wake or duplicate escalation.
+  clock += 15_000;
+  setAgents([lead]);
+  assert.deepEqual(await loop2.tick(), [], "populated roster after empty boot must preserve escalation and not re-wake");
+  assert.equal(sent.length, 2);
+  assert.equal(getWork(jobA.workId, opts).state, "active");
+});
+
+test("L3 (rn-8174ce595372): emits bounded one-chat-unrouted metric without spamming across repeated ticks", async (t) => {
+  const { opts, logs, writeTeams, setAgents, makeLoop } = setup(t);
+  let clock = 1_700_000_000_000;
+  writeTeams([
+    {
+      id: "site",
+      name: "Site",
+      controller: "one-chat",
+      paths: ["/tmp/site"],
+      lanes: [
+        { id: "art", controller: "one-chat" },
+        { id: "ops", controller: "one-chat" },
+      ],
+    },
+  ]);
+
+  // Two feature leads (no hub/project lead) + eligible active work in leadless lane "feat" -> unrouted.
+  const unroutedJob = await createWork({ project: "site", lane: "feat", kind: "deliver", state: "active", nextAction: "unrouted work" }, opts);
+  setAgents([mkLead("lead-art", { lane: "art" }), mkLead("lead-ops", { lane: "ops" })]);
+
+  const loop = makeLoop({ now: () => clock, stateFile: null });
+  await loop.tick();
+
+  const unroutedMetrics = () => logs.filter((l) => l.type === "metric" && l.text.includes("one-chat-unrouted"));
+  assert.equal(unroutedMetrics().length, 1, "must emit one-chat-unrouted metric once");
+  assert.match(unroutedMetrics()[0].text, new RegExp(unroutedJob.workId));
+
+  // Repeated ticks over 2 hours with unchanged unrouted work must NOT spam additional metrics.
+  for (let i = 0; i < 8; i += 1) {
+    clock += 15 * 60_000;
+    await loop.tick();
+  }
+  assert.equal(unroutedMetrics().length, 1, "unrouted metric must be bounded and not spam on every tick");
 });
 
 test("L3 (P6 + allocate churn + leader selection): persists wake state across restart, avoids no-op allocate writes, and picks live successor over capped lead", async (t) => {

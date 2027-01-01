@@ -42,22 +42,22 @@ export const ONE_CHAT_CONTINUITY_BOOT_DELAY_MS = 2_000;
 export const ONE_CHAT_REARM_BASE_MS = 5 * 60_000;
 export const ONE_CHAT_REARM_MAX_MS = 30 * 60_000;
 export const ONE_CHAT_MAX_WAKE_ATTEMPTS = 3;
+export const ONE_CHAT_WORKER_IDLE_GRACE_MS = 2 * 60_000;
 
 const ALLOCATE_PROMISE_RECHECK_MS = 60_000;
+const BG_HELD_MAX_MS = 60 * 60_000;
+const MAX_UNROUTED_TRACKED = 256;
 
-const TAGGED_COVERING_STATUSES = new Set([
+const ACTIVE_COVERING_STATUSES = new Set([
   ...BUSY,
   "waiting",
-  "blocked",
-  "paused",
   "compacting",
-  "idle",
 ]);
 
-const UNTAGGED_COVERING_STATUSES = new Set([
-  ...BUSY,
-  "waiting",
-  "compacting",
+const GRACE_ELIGIBLE_STATUSES = new Set([
+  "idle",
+  "blocked",
+  "paused",
 ]);
 
 const WORK_ID_RE = /\bwrk_[A-Za-z0-9_-]+\b/gi;
@@ -86,17 +86,42 @@ function normalizeStatus(worker) {
 function isLiveOpenWorker(worker) {
   if (!worker || !worker.id) return false;
   if (worker.archivedAt || worker.internal || ownerGone(worker)) return false;
+  if (normalizeStatus(worker) === "closed") return false;
   return true;
 }
 
-function isWorkerCoveringTagged(worker) {
+function parseWorkerIdleSince(worker, nowMs) {
+  for (const field of [worker?.idleSince, worker?.finishedAt, worker?.lastProgressAt]) {
+    const ts = typeof field === "number" ? field : Date.parse(field ?? "");
+    if (Number.isFinite(ts) && ts > 0 && ts <= nowMs) return ts;
+  }
+  return null;
+}
+
+function workerHasFinishedAttempt(worker, work) {
+  const attempts = Array.isArray(work?.dispatch?.attempts) ? work.dispatch.attempts : [];
+  if (!attempts.length) return false;
+  const mine = attempts.filter((a) => a && a.agentId === worker.id);
+  return mine.length > 0 && mine.every((a) => Boolean(a.outcome));
+}
+
+function isWorkerCoveringTagged(worker, boundWork, { nowMs, workerIdleSince, workerIdleGraceMs = ONE_CHAT_WORKER_IDLE_GRACE_MS } = {}) {
   if (!isLiveOpenWorker(worker)) return false;
-  return TAGGED_COVERING_STATUSES.has(normalizeStatus(worker));
+  const st = normalizeStatus(worker);
+  if (ACTIVE_COVERING_STATUSES.has(st)) return true;
+  if (!GRACE_ELIGIBLE_STATUSES.has(st)) return false;
+  if (workerHasFinishedAttempt(worker, boundWork)) return false;
+  if (!Number.isFinite(nowMs)) return false;
+  const graceMs = st === "idle" && worker.bgHeld === true ? BG_HELD_MAX_MS : workerIdleGraceMs;
+  if (!(graceMs > 0)) return false;
+  const since = workerIdleSince?.get(worker.id) ?? parseWorkerIdleSince(worker, nowMs);
+  if (!Number.isFinite(since)) return false;
+  return nowMs - since < graceMs;
 }
 
 function isWorkerCoveringUntagged(worker) {
   if (!isLiveOpenWorker(worker)) return false;
-  return UNTAGGED_COVERING_STATUSES.has(normalizeStatus(worker));
+  return ACTIVE_COVERING_STATUSES.has(normalizeStatus(worker));
 }
 
 function workerExplicitWorkId(worker, activeItems) {
@@ -113,14 +138,16 @@ function workerExplicitWorkId(worker, activeItems) {
 
 /**
  * Pure helper: identify active runnable work items that have no live worker covering them.
- * - Tagged workers (`vs.work-id` or open dispatch attempt) cover ONLY their own work item while in any
- *   non-terminal live status (running, working, queued, initializing, starting, waiting, blocked, paused, compacting, idle).
- *   They never cover another work item via historical writerProvenance.
+ * - Tagged workers (`vs.work-id` or open dispatch attempt) cover ONLY their own work item while actively
+ *   working (running, working, queued, initializing, starting, waiting, compacting) or during a bounded
+ *   grace window after going idle (unless their dispatch attempt already recorded a finished outcome).
+ *   They never hide a job forever once finished/idle, and never cover another work item via historical writerProvenance.
  * - Untagged workers in active statuses (running/working/waiting/compacting) conservatively cover at most
  *   one unmatched active item in the same lane (or any lane when lane is unset).
  */
-export function findUnattendedActiveWork(activeItems, workers) {
+export function findUnattendedActiveWork(activeItems, workers, opts = {}) {
   const list = Array.isArray(workers) ? workers : [];
+  const activeById = new Map(activeItems.map((w) => [w.workId, w]));
   const coveredWorkIds = new Set();
   const matchedWorkerIds = new Set();
 
@@ -128,7 +155,7 @@ export function findUnattendedActiveWork(activeItems, workers) {
     const boundId = workerExplicitWorkId(worker, activeItems);
     if (!boundId) continue;
     matchedWorkerIds.add(worker.id);
-    if (isWorkerCoveringTagged(worker)) {
+    if (isWorkerCoveringTagged(worker, activeById.get(boundId), opts)) {
       coveredWorkIds.add(boundId);
     }
   }
@@ -380,18 +407,25 @@ function buildTargets(allAgents, reg, state) {
 
   // 3) Route eligible active/queued work to its feature lead, or to the single project lead preserving work.lane.
   const teamById = new Map(reg.filter((t) => t?.id).map((t) => [t.id.toLowerCase(), t]));
+  const unrouted = new Map(); // laneKey -> { teamId, laneId, work: [] }
+  const activeOneChatTeams = new Set();
   for (const w of Object.values(state?.work ?? {})) {
     if (!w || w.superseded === true || (w.state !== "active" && w.state !== "queued")) continue;
     const team = teamById.get(String(w.project ?? "").toLowerCase());
     if (!team || !isOneChatWorkEligible(w, team, reg)) continue;
     const directKey = keyOf(team.id, w.lane);
+    activeOneChatTeams.add(team.id.toLowerCase());
     const owner = targets.get(directKey) ?? projectLeadByTeam.get(team.id.toLowerCase());
-    if (!owner) continue;
+    if (!owner) {
+      if (!unrouted.has(directKey)) unrouted.set(directKey, { teamId: team.id, laneId: w.lane, work: [] });
+      unrouted.get(directKey).work.push(w);
+      continue;
+    }
     owner.work.push(w);
     owner.workLanes.add(w.lane);
   }
 
-  return { targets, byLane };
+  return { targets, byLane, unrouted, activeOneChatTeams };
 }
 
 export function createOneChatContinuity({
@@ -414,24 +448,34 @@ export function createOneChatContinuity({
   rearmBaseMs = ONE_CHAT_REARM_BASE_MS,
   rearmMaxMs = ONE_CHAT_REARM_MAX_MS,
   maxWakeAttempts = ONE_CHAT_MAX_WAKE_ATTEMPTS,
+  workerIdleGraceMs = ONE_CHAT_WORKER_IDLE_GRACE_MS,
   stateFile,
 } = {}) {
   const resolvedStateFile = stateFile === undefined ? join(homeOf(baseHome), "runner", "one-chat-continuity.json") : stateFile;
   const notified = new Map(); // targetKey -> { leadId, fingerprint, firstAt, lastAt, attempts, escalatedAt }
+  const workerIdleSince = new Map(); // workerId -> ms first seen non-active (or real activity ts)
+  const unroutedLogged = new Map(); // laneKey -> { fingerprint, at }
   const restartRecordCache = new Map();
   const lastNoopAllocate = new Map(); // teamKey -> { sig, at }
   let savedJson = "";
   const startedAt = now();
+
+  function serializeState() {
+    return JSON.stringify({
+      notified: Object.fromEntries(notified),
+      workerIdleSince: Object.fromEntries(workerIdleSince),
+    });
+  }
 
   function restoreState() {
     if (!resolvedStateFile) return;
     try {
       const doc = JSON.parse(readFileSync(resolvedStateFile, "utf8"));
       const past = (x) => Number.isFinite(x) && x > 0;
+      const clamp = (x) => Math.min(x, startedAt);
       for (const [k, rec] of Object.entries(doc?.notified ?? {})) {
         if (!rec || typeof rec.leadId !== "string" || typeof rec.fingerprint !== "string") continue;
         if (!past(rec.lastAt) || !Number.isInteger(rec.attempts) || rec.attempts < 1) continue;
-        const clamp = (x) => Math.min(x, startedAt);
         notified.set(k, {
           leadId: rec.leadId,
           fingerprint: rec.fingerprint,
@@ -441,19 +485,48 @@ export function createOneChatContinuity({
           escalatedAt: past(rec.escalatedAt) ? clamp(rec.escalatedAt) : null,
         });
       }
-      savedJson = JSON.stringify({ notified: Object.fromEntries(notified) });
+      for (const [wid, ts] of Object.entries(doc?.workerIdleSince ?? {})) {
+        if (typeof wid === "string" && wid && past(ts)) {
+          workerIdleSince.set(wid, clamp(ts));
+        }
+      }
+      savedJson = serializeState();
     } catch {}
   }
 
   function saveState() {
     if (!resolvedStateFile) return;
-    const text = JSON.stringify({ notified: Object.fromEntries(notified) });
+    const text = serializeState();
     if (text === savedJson) return;
     try {
       mkdirSync(dirname(resolvedStateFile), { recursive: true });
       writeFileAtomic(resolvedStateFile, text);
       savedJson = text;
     } catch {}
+  }
+
+  function syncWorkerIdleTracking(allAgents, nowMs) {
+    if (!allAgents.length) return;
+    const liveIds = new Set();
+    for (const a of allAgents) {
+      if (!a?.id) continue;
+      liveIds.add(a.id);
+      if (effectiveAgentRole(a) !== "worker") continue;
+      const st = normalizeStatus(a);
+      if (ACTIVE_COVERING_STATUSES.has(st)) {
+        workerIdleSince.delete(a.id);
+      } else if (GRACE_ELIGIBLE_STATUSES.has(st)) {
+        if (!workerIdleSince.has(a.id)) {
+          const parsed = parseWorkerIdleSince(a, nowMs);
+          workerIdleSince.set(a.id, parsed ?? nowMs);
+        }
+      } else {
+        workerIdleSince.delete(a.id);
+      }
+    }
+    for (const wid of [...workerIdleSince.keys()]) {
+      if (!liveIds.has(wid)) workerIdleSince.delete(wid);
+    }
   }
 
   restoreState();
@@ -472,7 +545,7 @@ export function createOneChatContinuity({
     return Boolean(drain?.isDrained(leadId, teamId));
   };
 
-  async function evaluateHardGates({ teamId, leadLaneId, lead, laneAgents, openWorkers, workLanes, byLane, nowMs }) {
+  async function evaluateHardGates({ teamId, leadLaneId, lead, laneAgents, openWorkers, targetWork, workLanes, byLane, nowMs }) {
     // 1) Lead or non-worker lane agent permission/attention gates are always target-wide.
     if ((lead.pendingPermissions?.length ?? 0) > 0 || lead.requiresAttention === true) {
       return { laneBlocked: true, blockedLanes: new Set(), blockedWorkIds: new Set(), scopedGatesByLane: new Map() };
@@ -484,6 +557,11 @@ export function createOneChatContinuity({
       }
     }
 
+    const trustedWorkIds = new Set(
+      (Array.isArray(targetWork) ? targetWork : [])
+        .map((w) => String(w?.workId ?? "").trim().toLowerCase())
+        .filter(Boolean),
+    );
     const blockedWorkIds = new Set();
     const blockedLanes = new Set();
     const scopedGatesByLane = new Map(); // lowercased laneId -> Array<GateRefs>
@@ -493,12 +571,13 @@ export function createOneChatContinuity({
       scopedGatesByLane.get(lk).push(refs);
     };
 
-    // 2) Worker permission/attention gates: tagged worker gates its own workId; untagged worker blocks its lane (or target).
+    // 2) Worker permission/attention gates: trusted worker-specific work tag gates its own workId;
+    //    untagged or stale-tagged worker blocks its lane (or target).
     for (const w of openWorkers) {
       if ((w.pendingPermissions?.length ?? 0) === 0 && w.requiresAttention !== true) continue;
-      const wid = w.labels?.["vs.work-id"];
-      if (typeof wid === "string" && wid.trim()) {
-        blockedWorkIds.add(wid.trim().toLowerCase());
+      const wid = typeof w.labels?.["vs.work-id"] === "string" ? w.labels["vs.work-id"].trim().toLowerCase() : "";
+      if (wid && trustedWorkIds.has(wid)) {
+        blockedWorkIds.add(wid);
       } else {
         const wLane = String(w.labels?.lane || w.labels?.lead || "").trim().toLowerCase();
         if (!wLane || wLane === leadLaneId.toLowerCase()) {
@@ -540,18 +619,27 @@ export function createOneChatContinuity({
       }
 
       for (const label of labelEntries) {
-        if (label.workId) {
-          blockedWorkIds.add(String(label.workId).toLowerCase());
-          continue;
-        }
         const refs = extractGateRefs(label.reason);
+        const isWorker = String(label.role ?? "").trim().toLowerCase() === "worker";
+        const labelWorkId = typeof label.workId === "string" ? label.workId.trim().toLowerCase() : "";
+        // Stale lead/non-worker vs.work-id must never narrow a lane-wide owner question.
+        const hasTrustedWorkerWorkTag = isWorker && Boolean(labelWorkId) && trustedWorkIds.has(labelWorkId);
+
         if (refs.hasAny) {
           pushScoped(checkLane, refs);
-        } else if (same(checkLane, leadLaneId)) {
-          return { laneBlocked: true, blockedLanes, blockedWorkIds, scopedGatesByLane };
-        } else {
-          blockedLanes.add(lk);
+          if (hasTrustedWorkerWorkTag) {
+            blockedWorkIds.add(labelWorkId);
+          }
+          continue;
         }
+        if (hasTrustedWorkerWorkTag) {
+          blockedWorkIds.add(labelWorkId);
+          continue;
+        }
+        if (same(checkLane, leadLaneId)) {
+          return { laneBlocked: true, blockedLanes, blockedWorkIds, scopedGatesByLane };
+        }
+        blockedLanes.add(lk);
       }
     }
 
@@ -602,11 +690,60 @@ export function createOneChatContinuity({
     }
 
     const drain = isDrained ? undefined : readDrain(homeDir, t0);
-    const { targets, byLane } = buildTargets(allAgents, reg, state);
+    const { targets, byLane, unrouted, activeOneChatTeams } = buildTargets(allAgents, reg, state);
 
-    // Prune notified entries for lanes no longer active in One Chat.
-    for (const k of [...notified.keys()]) {
-      if (!targets.has(k)) notified.delete(k);
+    syncWorkerIdleTracking(allAgents, t0);
+
+    // Prune notified entries only when the roster is populated and the lane is no longer active in One Chat.
+    // An empty boot roster (or transient missing lead while eligible One Chat work remains) must never wipe durable retry history.
+    if (allAgents.length > 0) {
+      for (const k of [...notified.keys()]) {
+        if (targets.has(k)) continue;
+        const [tKey, lKey] = k.split("/");
+        const team = reg.find((t) => t?.id && t.id.toLowerCase() === tKey);
+        const stillOneChat = Boolean(team && laneControllerOf(team.id, lKey, { teams: reg }) === "one-chat");
+        if (!stillOneChat || !activeOneChatTeams.has(tKey)) notified.delete(k);
+      }
+    }
+
+    // Bounded unrouted metric: emit at most once per unchanged unrouted state (rate-limited on churn).
+    for (const uk of [...unroutedLogged.keys()]) {
+      if (!unrouted.has(uk)) unroutedLogged.delete(uk);
+    }
+    for (const [uk, entry] of unrouted) {
+      if (asleep.has(entry.teamId.toLowerCase())) continue;
+      if (quietHoursRefusal({ squad: entry.teamId, nowMs: t0, env, processEnv: env, file: baseHome ? join(baseHome, "settings.json") : undefined })) {
+        continue;
+      }
+      if (projectPause(state, teamsCfg, entry.teamId).paused) continue;
+      const unblocked = entry.work.filter((w) => !isWorkWakeBlocked(w, { ...storage, state }));
+      if (!unblocked.length) {
+        unroutedLogged.delete(uk);
+        continue;
+      }
+      const fp = [...unblocked]
+        .map((w) => `${w.workId}:${w.state}`)
+        .sort()
+        .join(",");
+      const prevUnrouted = unroutedLogged.get(uk);
+      if (prevUnrouted && (prevUnrouted.fingerprint === fp || t0 - prevUnrouted.at < rearmBaseMs)) continue;
+      if (unroutedLogged.size >= MAX_UNROUTED_TRACKED && !unroutedLogged.has(uk)) {
+        const oldestKey = unroutedLogged.keys().next().value;
+        if (oldestKey !== undefined) unroutedLogged.delete(oldestKey);
+      }
+      unroutedLogged.set(uk, { fingerprint: fp, at: t0 });
+      const activeIds = unblocked.filter((w) => w.state === "active").map((w) => w.workId).sort();
+      const queuedCount = unblocked.filter((w) => w.state === "queued").length;
+      const shownActive = activeIds.slice(0, 6).join(",");
+      const moreActive = activeIds.length > 6 ? `(+${activeIds.length - 6})` : "";
+      try {
+        await log({
+          teamId: entry.teamId,
+          laneId: entry.laneId,
+          type: "metric",
+          text: `one-chat-unrouted lane=${entry.laneId} active=${shownActive || "-"}${moreActive} queued=${queuedCount} (no live One Chat lead)`,
+        });
+      } catch {}
     }
 
     for (const [k, target] of targets) {
@@ -635,6 +772,7 @@ export function createOneChatContinuity({
         lead,
         laneAgents,
         openWorkers: initialOpenWorkers,
+        targetWork: target.work,
         workLanes: target.workLanes,
         byLane,
         nowMs: t0,
@@ -713,6 +851,7 @@ export function createOneChatContinuity({
         lead,
         laneAgents,
         openWorkers,
+        targetWork: target.work,
         workLanes: target.workLanes,
         byLane,
         nowMs: t0,
@@ -720,7 +859,11 @@ export function createOneChatContinuity({
       if (gates.laneBlocked) continue;
 
       const runnableActive = filterUngatedWork(activeItems, laneId, gates);
-      const unattendedActive = findUnattendedActiveWork(runnableActive, openWorkers);
+      const unattendedActive = findUnattendedActiveWork(runnableActive, openWorkers, {
+        nowMs: t0,
+        workerIdleSince,
+        workerIdleGraceMs,
+      });
 
       if (!unattendedActive.length) {
         notified.delete(k);
@@ -745,10 +888,23 @@ export function createOneChatContinuity({
 
       // 3) Final race re-check right before sending/escalating: re-read roster, lead, config, state, drain, and hard gates.
       const tNow = now();
-      const freshRoster = ((await listAgents()) ?? []).filter((a) => a && isLiveAgent(a) && !isDigestAgent(a));
+      let freshRoster;
+      try {
+        freshRoster = ((await listAgents()) ?? []).filter((a) => a && isLiveAgent(a) && !isDigestAgent(a));
+      } catch (err) {
+        console.warn(`[vibesquad] one-chat-continuity: listAgents re-check failed for ${teamId}/${laneId}: ${err?.message ?? err}`);
+        continue;
+      }
       const freshFromRoster = freshRoster.find((a) => a.id === lead.id) ?? null;
-      const fresh = (await freshAgent(lead.id)) ?? freshFromRoster ?? lead;
+      let freshFetched = null;
+      try {
+        freshFetched = await freshAgent(lead.id);
+      } catch (err) {
+        console.warn(`[vibesquad] one-chat-continuity: freshAgent failed for ${teamId}/${laneId} (${lead.id}): ${err?.message ?? err}`);
+      }
+      const fresh = freshFetched ?? freshFromRoster ?? lead;
       const freshAllAgents = freshRoster.map((a) => (a.id === fresh.id ? fresh : a));
+      syncWorkerIdleTracking(freshAllAgents, tNow);
       const freshFullConfig = readConfig() ?? { teams: [], folders: [] };
       const freshReg = Array.isArray(freshFullConfig) ? freshFullConfig : (freshFullConfig.teams ?? []);
       const freshTeamsCfg = Array.isArray(freshFullConfig) ? { teams: freshFullConfig, folders: [] } : freshFullConfig;
@@ -797,6 +953,7 @@ export function createOneChatContinuity({
         lead: fresh,
         laneAgents: freshTarget.laneAgents,
         openWorkers: freshOpenWorkers,
+        targetWork: freshTarget.work,
         workLanes: freshTarget.workLanes,
         byLane: freshBuilt.byLane,
         nowMs: tNow,
@@ -804,7 +961,11 @@ export function createOneChatContinuity({
       if (freshGates.laneBlocked) continue;
 
       const freshRunnableActive = filterUngatedWork(freshActive, laneId, freshGates);
-      const freshUnattended = findUnattendedActiveWork(freshRunnableActive, freshOpenWorkers);
+      const freshUnattended = findUnattendedActiveWork(freshRunnableActive, freshOpenWorkers, {
+        nowMs: tNow,
+        workerIdleSince,
+        workerIdleGraceMs,
+      });
       if (!freshUnattended.length) {
         notified.delete(k);
         continue;
@@ -853,7 +1014,13 @@ export function createOneChatContinuity({
         attempt: nextAttempt,
         maxAttempts: maxWakeAttempts,
       });
-      const delivery = await send(fresh.id, message, { serverPing: true });
+      let delivery;
+      try {
+        delivery = await send(fresh.id, message, { serverPing: true });
+      } catch (err) {
+        console.warn(`[vibesquad] one-chat-continuity: send failed for ${teamId}/${laneId} (${fresh.id}): ${err?.message ?? err}`);
+        continue;
+      }
       if (delivery?.delivered === false) continue;
 
       const isRearm = nextAttempt > 1 && prev && prev.leadId === fresh.id && prev.fingerprint === freshFingerprint;
