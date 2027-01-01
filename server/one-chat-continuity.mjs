@@ -4,8 +4,9 @@
 // preserving holds, studio caps, spend caps, dependencies, promise auth, restart drains, and hard gates.
 import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { appendVsLogEntry } from "./brainstorm.mjs";
+import { broadcastWebPush, readPushSubscriptions } from "./push.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import {
   asleepTeamIds,
@@ -49,6 +50,7 @@ export const ONE_CHAT_SEND_FAIL_MAX_MS = 30 * 60_000;
 const ALLOCATE_PROMISE_RECHECK_MS = 60_000;
 const BG_HELD_MAX_MS = 60 * 60_000;
 const MAX_UNROUTED_TRACKED = 256;
+const OVERLORD_TEAM = "vibesquad";
 
 const ACTIVE_COVERING_STATUSES = new Set([
   ...BUSY,
@@ -229,15 +231,21 @@ export function selectLiveLead(laneLeadAgents, allAgents) {
   })[0];
 }
 
+function normProgressField(val) {
+  if (val == null || val === "") return "";
+  return String(val).replace(/\s+/g, " ").trim();
+}
+
 function workProgressFingerprint(w) {
-  const ckpt = w?.checkpoints?.at(-1);
-  const ckptId = ckpt?.id ?? "-";
-  const ckptCount = Array.isArray(w?.checkpoints) ? w.checkpoints.length : 0;
-  const sha = w?.verificationSha ?? "-";
-  const updatedAt = w?.updatedAt ?? "-";
-  const nextAction = w?.nextAction ?? "-";
-  const authRev = w?.authRevision ?? "-";
-  return `${w?.lane ?? ""}|${ckptCount}:${ckptId}|${sha}|${updatedAt}|${nextAction}|${authRev}`;
+  const ckpt = Array.isArray(w?.checkpoints) && w.checkpoints.length ? w.checkpoints.at(-1) : null;
+  return JSON.stringify([
+    normProgressField(w?.lane),
+    normProgressField(w?.state),
+    normProgressField(w?.nextAction),
+    normProgressField(w?.verificationSha),
+    normProgressField(w?.authRevision),
+    normProgressField(ckpt?.summary),
+  ]);
 }
 
 function findHubLead(allAgents, teamId, reg) {
@@ -486,6 +494,7 @@ export function createOneChatContinuity({
   readState = (opts) => readSchedulerState(opts),
   log = ({ teamId, laneId, type = "metric", text, refs = [] }) =>
     appendVsLogEntry({ teamId, laneId, agent: "vibesquad-server", type, text, refs }, { homeDir: homeOf(baseHome) }),
+  notifyOwner = null,
   rearmBaseMs = ONE_CHAT_REARM_BASE_MS,
   rearmMaxMs = ONE_CHAT_REARM_MAX_MS,
   maxWakeAttempts = ONE_CHAT_MAX_WAKE_ATTEMPTS,
@@ -1097,52 +1106,191 @@ export function createOneChatContinuity({
         const { hubLaneId, hubLead } = findHubLead(freshAllAgents, teamId, freshReg);
         const hubIsTarget = Boolean((hubLaneId && same(laneId, hubLaneId)) || (hubLead && hubLead.id === fresh.id));
 
+        let recipientTeamId = teamId;
+        let recipientCandidate = hubLead;
         if (hubIsTarget) {
-          // Never self-send to the stalled hub lead (avoids self-retrigger loops).
-          for (const item of stalledItems) {
-            workNotified.set(item.wk, {
-              targetKey: k,
-              workId: item.work.workId,
-              leadId: fresh.id,
-              fingerprint: item.fp,
-              firstAt: item.rec.firstAt,
-              lastAt: tNow,
-              attempts: item.rec.attempts,
-              escalatedAt: tNow,
-              escalationStatus: "hub-is-target",
-              escalationRecipientId: null,
-              escalationLoggedAt: tNow,
-            });
-          }
-          sendFailures.delete(escFailKey);
-          const escText = `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} delivery=skipped(hub-is-target) (no progress after bounded re-arms; manual check needed)`;
-          try {
-            await log({ teamId, laneId, type: "blocker", text: escText, refs: escWorkIds });
-          } catch {}
-          results.push({
-            teamId,
-            laneId,
-            leadId: fresh.id,
-            action: "escalate",
-            delivered: false,
-            reason: "hub-is-target",
-            recipientId: null,
-            attempts: maxAttemptsUsed,
-            workIds: escWorkIds,
-            queuedIds,
-          });
-        } else {
-          let freshHubLead = null;
-          if (hubLead) {
-            try {
-              freshHubLead = (await freshAgent(hubLead.id)) ?? hubLead;
-            } catch {
-              freshHubLead = hubLead;
+          recipientCandidate = null;
+          if (!same(teamId, OVERLORD_TEAM)) {
+            const global = findHubLead(freshAllAgents, OVERLORD_TEAM, freshReg);
+            if (global.hubLead && global.hubLead.id !== fresh.id) {
+              recipientTeamId = OVERLORD_TEAM;
+              recipientCandidate = global.hubLead;
             }
           }
-          const hubDrained = Boolean(freshHubLead && checkDrained(freshHubLead.id, teamId, homeDir, tNow));
-          const hubDeliverable = Boolean(freshHubLead && isDeliverableRecipient(freshHubLead) && !hubDrained);
+        }
 
+        let freshHubLead = null;
+        if (recipientCandidate && recipientCandidate.id !== fresh.id) {
+          try {
+            freshHubLead = (await freshAgent(recipientCandidate.id)) ?? recipientCandidate;
+          } catch {
+            freshHubLead = recipientCandidate;
+          }
+        }
+        const hubDrained = Boolean(freshHubLead && checkDrained(freshHubLead.id, recipientTeamId, homeDir, tNow));
+        const hubDeliverable = Boolean(freshHubLead && freshHubLead.id !== fresh.id && isDeliverableRecipient(freshHubLead) && !hubDrained);
+
+        if (hubIsTarget && !hubDeliverable) {
+          // Never self-send to the stalled hub lead (avoids self-retrigger loops).
+          // When no distinct global Overlord is deliverable, surface the stall via the existing
+          // owner-visible Web Push path (no new card type, no needs-you).
+          let ownerRes = null;
+          let ownerErr = null;
+          if (notifyOwner) {
+            try {
+              ownerRes = await notifyOwner({
+                title: "VibeSquad · One Chat Stall",
+                body: `${teamId}/${laneId} lead ${fresh.id} stalled after ${maxAttemptsUsed} wake(s) on ${stalledWork.length} item(s): ${workList}`,
+                url: `/?agent=${encodeURIComponent(fresh.id)}`,
+                tag: `vs-one-chat-stall-${safeSegment(teamId)}-${safeSegment(laneId)}`,
+                agentId: fresh.id,
+                kind: "stall",
+              });
+            } catch (err) {
+              ownerErr = err;
+            }
+          }
+          const ownerDelivered = Boolean(!ownerErr && (ownerRes?.delivered === true || Number(ownerRes?.sent) > 0));
+          const ownerFailed = Boolean(ownerErr || Number(ownerRes?.failed) > 0);
+          if (ownerDelivered) {
+            sendFailures.delete(escFailKey);
+            for (const item of stalledItems) {
+              workNotified.set(item.wk, {
+                targetKey: k,
+                workId: item.work.workId,
+                leadId: fresh.id,
+                fingerprint: item.fp,
+                firstAt: item.rec.firstAt,
+                lastAt: tNow,
+                attempts: item.rec.attempts,
+                escalatedAt: tNow,
+                escalationStatus: "owner-notice",
+                escalationRecipientId: "owner-push",
+                escalationLoggedAt: tNow,
+              });
+            }
+            const escText = `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} recipient=owner-push delivery=notified(owner-notice)`;
+            try {
+              await log({ teamId, laneId, type: "blocker", text: escText, refs: escWorkIds });
+            } catch {}
+            results.push({
+              teamId,
+              laneId,
+              leadId: fresh.id,
+              action: "escalate",
+              delivered: true,
+              reason: "owner-notice",
+              recipientId: "owner-push",
+              attempts: maxAttemptsUsed,
+              workIds: escWorkIds,
+              queuedIds,
+            });
+          } else if (ownerFailed) {
+            const errDetail = ownerErr ? (ownerErr?.message ?? String(ownerErr)) : `failed:${ownerRes?.failed ?? 1}`;
+            const failInfo = recordSendFailure(escFailKey, tNow, errDetail);
+            console.warn(
+              `[vibesquad] one-chat-continuity: owner stall notice failed for ${teamId}/${laneId} (attempt ${failInfo.count}, retry in ${Math.round(failInfo.delayMs / 1000)}s): ${errDetail}`,
+            );
+            const needsInitialLog = stalledItems.some((item) => item.rec.escalationLoggedAt == null);
+            if (needsInitialLog) {
+              for (const item of stalledItems) {
+                workNotified.set(item.wk, {
+                  ...item.rec,
+                  targetKey: k,
+                  escalationStatus: "owner-notice-failed",
+                  escalationRecipientId: "owner-push",
+                  escalationLoggedAt: tNow,
+                });
+              }
+              try {
+                await log({
+                  teamId,
+                  laneId,
+                  type: "blocker",
+                  text: `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} recipient=owner-push delivery=failed(owner-notice-failed) failCount=${failInfo.count} retryIn=${Math.round(failInfo.delayMs / 1000)}s`,
+                  refs: escWorkIds,
+                });
+              } catch {}
+            }
+            results.push({
+              teamId,
+              laneId,
+              leadId: fresh.id,
+              action: "escalate-failed",
+              delivered: false,
+              reason: "owner-notice-failed",
+              recipientId: "owner-push",
+              attempts: maxAttemptsUsed,
+              workIds: escWorkIds,
+              queuedIds,
+            });
+          } else if (freshHubLead) {
+            // A distinct global Overlord exists but is temporarily unavailable/drained -> defer and retry when back.
+            const reason = hubDrained ? "recipient-drained" : "recipient-unavailable";
+            const failInfo = recordSendFailure(escFailKey, tNow, reason);
+            const needsInitialLog = stalledItems.some((item) => item.rec.escalationLoggedAt == null);
+            if (needsInitialLog) {
+              for (const item of stalledItems) {
+                workNotified.set(item.wk, {
+                  ...item.rec,
+                  targetKey: k,
+                  escalationStatus: reason,
+                  escalationRecipientId: freshHubLead.id,
+                  escalationLoggedAt: tNow,
+                });
+              }
+              const escText = `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} delivery=deferred(${reason}) retryIn=${Math.round(failInfo.delayMs / 1000)}s`;
+              try {
+                await log({ teamId, laneId, type: "blocker", text: escText, refs: escWorkIds });
+              } catch {}
+            }
+            results.push({
+              teamId,
+              laneId,
+              leadId: fresh.id,
+              action: "escalate-deferred",
+              delivered: false,
+              reason,
+              recipientId: freshHubLead.id,
+              attempts: maxAttemptsUsed,
+              workIds: escWorkIds,
+              queuedIds,
+            });
+          } else {
+            for (const item of stalledItems) {
+              workNotified.set(item.wk, {
+                targetKey: k,
+                workId: item.work.workId,
+                leadId: fresh.id,
+                fingerprint: item.fp,
+                firstAt: item.rec.firstAt,
+                lastAt: tNow,
+                attempts: item.rec.attempts,
+                escalatedAt: tNow,
+                escalationStatus: "hub-is-target",
+                escalationRecipientId: null,
+                escalationLoggedAt: tNow,
+              });
+            }
+            sendFailures.delete(escFailKey);
+            const escText = `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} delivery=skipped(hub-is-target) (no progress after bounded re-arms; manual check needed)`;
+            try {
+              await log({ teamId, laneId, type: "blocker", text: escText, refs: escWorkIds });
+            } catch {}
+            results.push({
+              teamId,
+              laneId,
+              leadId: fresh.id,
+              action: "escalate",
+              delivered: false,
+              reason: "hub-is-target",
+              recipientId: null,
+              attempts: maxAttemptsUsed,
+              workIds: escWorkIds,
+              queuedIds,
+            });
+          }
+        } else {
           if (!hubDeliverable) {
             const reason = hubDrained ? "recipient-drained" : "recipient-unavailable";
             const failInfo = recordSendFailure(escFailKey, tNow, reason);
@@ -1197,15 +1345,27 @@ export function createOneChatContinuity({
               console.warn(
                 `[vibesquad] one-chat-continuity: escalation send failed for ${teamId}/${laneId} -> ${freshHubLead.id} (attempt ${failInfo.count}, retry in ${Math.round(failInfo.delayMs / 1000)}s): ${errDetail}`,
               );
-              try {
-                await log({
-                  teamId,
-                  laneId,
-                  type: "blocker",
-                  text: `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} recipient=${freshHubLead.id} delivery=failed(${reason}) failCount=${failInfo.count} retryIn=${Math.round(failInfo.delayMs / 1000)}s`,
-                  refs: escWorkIds,
-                });
-              } catch {}
+              const needsInitialLog = stalledItems.some((item) => item.rec.escalationLoggedAt == null);
+              if (needsInitialLog) {
+                for (const item of stalledItems) {
+                  workNotified.set(item.wk, {
+                    ...item.rec,
+                    targetKey: k,
+                    escalationStatus: reason,
+                    escalationRecipientId: freshHubLead.id,
+                    escalationLoggedAt: tNow,
+                  });
+                }
+                try {
+                  await log({
+                    teamId,
+                    laneId,
+                    type: "blocker",
+                    text: `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} recipient=${freshHubLead.id} delivery=failed(${reason}) failCount=${failInfo.count} retryIn=${Math.round(failInfo.delayMs / 1000)}s`,
+                    refs: escWorkIds,
+                  });
+                } catch {}
+              }
               results.push({
                 teamId,
                 laneId,
@@ -1352,14 +1512,23 @@ export function startOneChatContinuity({
   baseHome,
   tickMs = ONE_CHAT_CONTINUITY_TICK_MS,
   bootDelayMs = ONE_CHAT_CONTINUITY_BOOT_DELAY_MS,
+  notifyOwner,
   ...rest
 } = {}) {
+  const defaultNotifyOwner = async (payload) => {
+    const envHome = resolve(process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"));
+    if (baseHome && resolve(baseHome) !== envHome) return { ok: true, sent: 0, subCount: 0 };
+    const subs = readPushSubscriptions();
+    if (!subs.some((s) => s.keys?.p256dh && s.keys?.auth)) return { ok: true, sent: 0, subCount: subs.length };
+    return broadcastWebPush(payload);
+  };
   const loop = createOneChatContinuity({
     rootDir,
     baseHome,
     listAgents: () => runner.listAgents(),
     freshAgent: async (id) => (await runner.fetchAgent(id).catch(() => null))?.agent ?? null,
     send: (id, text, opts) => runner.sendAgentPrompt(id, text, opts),
+    notifyOwner: notifyOwner === undefined ? defaultNotifyOwner : notifyOwner,
     ...rest,
   });
   let running = false;
