@@ -46,7 +46,7 @@ test("saved Implement chain keeps its order within the quota bucket on spill", (
   const role = implement([gemini, claude, codex]);
   const capped = [gemini];
   const quota = { [claude]: { hard: 95, usedPct: 90 }, [codex]: { hard: 95, usedPct: 10 } };
-  const expected = landing(routeFor(role, stakes, { caps: capped }));
+  const expected = landing(routeFor(role, stakes, { caps: capped, quota }));
   assert.equal(expected.provider, claude);
   assert.deepEqual(landing(landingPick(role, ladder, stakes, { capped, margins: { [claude]: 5, [codex]: 85 } })), expected);
 

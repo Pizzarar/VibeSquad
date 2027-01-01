@@ -725,3 +725,58 @@ test("idea-3071 L3: rankSpill under pressure prefers a mid-rung candidate with p
   );
   assert.equal(topHit.chosen, "pool-a");
 });
+
+test("rn-7c05806bd9fb M2: customOrder preserves next eligible explicit rung over higher headroom while default headroom policy and quota buckets stay intact", async () => {
+  const unavailableGemini = failure("antigravity-cli");
+  const codexLowerHeadroom = candidate("codex", 55, 95, "gpt-6.2-sol");
+  const claudeHigherHeadroom = candidate("claude", 10, 95, "claude-opus-5-6");
+
+  // Explicit customOrder: Gemini unavailable -> picks next eligible explicit rung (codex), not higher-headroom claude.
+  assert.equal(
+    rankSpill([unavailableGemini, codexLowerHeadroom, claudeHigherHeadroom], {
+      role: "lead", useScores: false, useOwnerChain: false, customOrder: true,
+    }).chosen,
+    "codex",
+  );
+  // Even if called directly with default useScores/useOwnerChain, customOrder does not let owner-chain/scores override explicit order.
+  assert.equal(
+    rankSpill([unavailableGemini, codexLowerHeadroom, claudeHigherHeadroom], {
+      role: "lead", customOrder: true,
+    }).chosen,
+    "codex",
+  );
+
+  // Default headroom policy (customOrder=false, unranked pools) still picks highest headroom.
+  assert.equal(
+    rankSpill([unavailableGemini, candidate("less-headroom", 55), candidate("more-headroom", 10)], {
+      useScores: false, useOwnerChain: false,
+    }).chosen,
+    "more-headroom",
+  );
+
+  // customOrder still respects soft-cap quota buckets: soft codex yields to healthy claude.
+  assert.equal(
+    rankSpill([unavailableGemini, candidate("codex", 80, 95, "gpt-6.2-sol"), claudeHigherHeadroom], {
+      role: "implement", useScores: false, useOwnerChain: false, customOrder: true,
+    }).chosen,
+    "claude",
+  );
+  // When both are in the same soft-cap bucket, customOrder still preserves explicit order (codex over claude).
+  assert.equal(
+    rankSpill([unavailableGemini, candidate("codex", 85, 95, "gpt-6.2-sol"), candidate("claude", 72, 95, "claude-opus-5-6")], {
+      role: "implement", useScores: false, useOwnerChain: false, customOrder: true,
+    }).chosen,
+    "codex",
+  );
+
+  // customOrder still respects hard caps and dispatch-slot reservations.
+  const slots = createDispatchSlots();
+  await slots.reserve("codex", "implement", { usedPct: 94, hard: 95 }, "codex-last-point");
+  assert.equal(
+    rankSpill([unavailableGemini, candidate("codex", 94, 95, "gpt-6.2-sol"), claudeHigherHeadroom], {
+      role: "implement", useScores: false, useOwnerChain: false, customOrder: true, slots,
+    }).chosen,
+    "claude",
+  );
+  await slots.finish("codex-last-point");
+});

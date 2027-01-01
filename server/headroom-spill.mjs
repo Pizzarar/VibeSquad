@@ -151,10 +151,11 @@ export function rankSpill(candidates, { role, useScores = true, useOwnerChain = 
   }
   // A healthy source stays first even if an unrelated tail pool is capped.
   if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || eligible[0]?.fallbackWeekly || !eligible[0]?.known)) {
-    // Legacy pins and stored overrides retain margin-based spill.
-    const rankedRole = useScores ? role : undefined;
+    // Legacy pins retain margin-based spill; explicit customOrder preserves its
+    // saved chain order within the winning quota bucket.
+    const rankedRole = !customOrder && useScores ? role : undefined;
     const spilled = force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || eligible[0]?.fallbackWeekly;
-    const ownerRole = useOwnerChain && (useScores || spilled) ? role : undefined;
+    const ownerRole = !customOrder && useOwnerChain && (useScores || spilled) ? role : undefined;
     // A flat plan with no price must not demote a legacy preference.
     const unpriced = new Set();
     for (const e of eligible) {
@@ -172,12 +173,9 @@ export function rankSpill(candidates, { role, useScores = true, useOwnerChain = 
       || Number(b.known) - Number(a.known)
       || Number(a.unread) - Number(b.unread)
       || Number(!customOrder && a.last && !OWNER_ROLE_CHAINS[role]?.includes(a.candidate.pool)) - Number(!customOrder && b.last && !OWNER_ROLE_CHAINS[role]?.includes(b.candidate.pool))
-      || Number(useScores && b.tier === "cheap" && b.preferred) - Number(useScores && a.tier === "cheap" && a.preferred)
+      || Number(!customOrder && useScores && b.tier === "cheap" && b.preferred) - Number(!customOrder && useScores && a.tier === "cheap" && a.preferred)
       || Number(!!prefersMidRole(b, rankedRole)) - Number(!!prefersMidRole(a, rankedRole))
-      || (customOrder
-        ? (b.margin ?? 0) - (a.margin ?? 0)
-          || (a.known && !unpriced.has(a.margin) ? (a.cost ?? Infinity) - (b.cost ?? Infinity) : 0)
-        : compareRoleRank(a, b, rankedRole, a.known && !unpriced.has(a.margin))));
+      || (customOrder ? 0 : compareRoleRank(a, b, rankedRole, a.known && !unpriced.has(a.margin))));
   }
   const pick = eligible[0]?.candidate;
   return { pick, source: candidates[0]?.pool, exclusions, chosen: pick?.pool, model: pick?.model };
