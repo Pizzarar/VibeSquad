@@ -43,8 +43,9 @@ function fakeAdapters() {
     start({ id, emit, resume }) {
       setImmediate(() => emit("session", { sessionId: resume ?? `sess-${id}` }));
       return {
-        send(text) {
+        send(text, opts) {
           sends.push({ id, text });
+          opts?.ownerReceipt?.settle(true);
           emit("status", { status: "running" });
           emit("output", { text: `echo:${text}` });
           emit("turn_done", {});

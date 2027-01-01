@@ -267,7 +267,7 @@ test("M1 (rn-687aa7d81175): queued owner send on non-running target behind full 
 });
 
 test("M2 (rn-687aa7d81175): two separate RunnerBackend instances preserve newer Stop during concurrent resume CAS", async (t) => {
-  // Case A: Backend A (UI) starts resume (seq=1), suspended before labels-if; Backend B (MCP) starts Stop (seq=2) and completes.
+  // Case A: Backend A (UI) starts resume (seq=1), suspended before /input; Backend B (MCP) starts Stop (seq=2) and completes.
   {
     const env = await bootTwoBackends(t);
     const { backendA, backendB, rcA, sends } = env;
@@ -284,27 +284,27 @@ test("M2 (rn-687aa7d81175): two separate RunnerBackend instances preserve newer 
     const t0 = (await backendA.fetchAgent(lead.id)).agent.labels[OWNER_STOPPED_LABEL];
     assert.ok(t0);
 
-    const aLabelsReached = deferred();
-    const releaseALabels = deferred();
+    const aInputReached = deferred();
+    const releaseAInput = deferred();
     wrapClientRequests(rcA, async (orig, method, route, body, opts) => {
-      if (method === "POST" && route.endsWith("/labels-if") && body?.labels?.[OWNER_STOPPED_LABEL] === "") {
-        aLabelsReached.resolve();
-        await releaseALabels.promise;
+      if (method === "POST" && route.endsWith("/input")) {
+        aInputReached.resolve();
+        await releaseAInput.promise;
       }
       return orig(method, route, body, opts);
     });
 
     const sendsBefore = sends.length;
     const resumePromise = backendA.sendAgentPrompt(lead.id, "stale-resume-from-A", { owner: true });
-    await aLabelsReached.promise;
+    await aInputReached.promise;
 
-    // Separate backend B issues a newer owner Stop while A is suspended before labels-if.
+    // Separate backend B issues a newer owner Stop while A is suspended before /input.
     await backendB.cancelAgent(lead.id, { owner: true });
     const t1 = (await backendB.fetchAgent(lead.id)).agent.labels[OWNER_STOPPED_LABEL];
     assert.ok(t1, "newer Stop from backend B must be durably recorded");
 
-    // Release A: runner rejects A's stale labels-if as superseded -> A fails 409 OWNER_STOPPED and never sends /input.
-    releaseALabels.resolve();
+    // Release A: runner rejects A's stale /input as superseded -> A fails 409 OWNER_STOPPED and delivers zero turns.
+    releaseAInput.resolve();
     await assert.rejects(
       () => resumePromise,
       (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
@@ -314,11 +314,12 @@ test("M2 (rn-687aa7d81175): two separate RunnerBackend instances preserve newer 
     assert.equal((await backendB.fetchAgent(lead.id)).agent.labels[OWNER_STOPPED_LABEL], t1, "newer Stop marker preserved");
   }
 
-  // Case B (exact rn-687aa7d81175 M2 CAS race): Backend B reads T0 before Backend A's earlier resume (seq=1) clears T0 -> "",
-  // then B's newer Stop (seq=2) hits CAS failure on T0, retries, sees "" cleared by earlier seq=1 < 2, and STILL stamps Stop!
+  // Case B (exact rn-687aa7d81175 M2 CAS race): Backend B reads stale T0 after Backend A's earlier resume (seq=N)
+  // confirmed delivery and cleared T0 -> "" (recording lastClear={seq: N, prev: T0}), then B's newer Stop (seq=N+1)
+  // hits CAS failure on T0, retries, sees "" cleared by earlier seq=N < N+1, and STILL stamps Stop!
   {
     const env = await bootTwoBackends(t);
-    const { backendA, backendB, rcA, rcB, sends } = env;
+    const { backendA, backendB, rcB, activeTurns, waitForTurnStart } = env;
 
     const lead = await backendA.createAgent({
       config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
@@ -330,17 +331,6 @@ test("M2 (rn-687aa7d81175): two separate RunnerBackend instances preserve newer 
     await backendA.cancelAgent(lead.id, { owner: true });
     const t0 = (await backendA.fetchAgent(lead.id)).agent.labels[OWNER_STOPPED_LABEL];
     assert.ok(t0);
-
-    // Gate A right AFTER labels-if clears T0 (so A's /input hasn't arrived yet).
-    const aCleared = deferred();
-    const releaseAInput = deferred();
-    wrapClientRequests(rcA, async (orig, method, route, body, opts) => {
-      if (method === "POST" && route.endsWith("/input")) {
-        aCleared.resolve();
-        await releaseAInput.promise;
-      }
-      return orig(method, route, body, opts);
-    });
 
     // Make B's FIRST GET /agents/:id return the stale T0 snapshot (simulating B reading T0 right before A's clear landed).
     let bStaleInjected = false;
@@ -359,25 +349,17 @@ test("M2 (rn-687aa7d81175): two separate RunnerBackend instances preserve newer 
       return res;
     });
 
-    const sendsBefore = sends.length;
-    const resumeA = backendA.sendAgentPrompt(lead.id, "earlier-resume-A", { owner: true });
-    await aCleared.promise;
+    // A's earlier resume confirms delivery and clears T0 -> "" (with seq = N).
+    await backendA.sendAgentPrompt(lead.id, "earlier-resume-A", { owner: true });
+    await waitForTurnStart(lead.id);
+    assert.equal((await backendA.fetchAgent(lead.id)).agent.labels[OWNER_STOPPED_LABEL] ?? "", "");
 
-    // A cleared T0 -> "" (with seq = N). Now B starts newer Stop (seq = N+1), sees stale T0 on attempt 0,
+    // Now B starts newer Stop (seq = N+1), sees stale T0 on attempt 0,
     // fails CAS against runner's "", receives lastClear={seq: N, prev: T0}, retries on "", and STAMPS durable Stop!
     await backendB.cancelAgent(lead.id, { owner: true });
     const stoppedAfterB = (await backendB.fetchAgent(lead.id)).agent.labels[OWNER_STOPPED_LABEL];
     assert.ok(stoppedAfterB, "newer Stop from separate backend B must NOT be dropped on resume CAS race");
-
-    // Now release A's delayed /input (with seq = N < N+1) -> runner rejects with 409 OWNER_STOPPED!
-    releaseAInput.resolve();
-    await assert.rejects(
-      () => resumeA,
-      (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
-    );
-
-    assert.equal(sends.length, sendsBefore, "delayed /input from A must be rejected by runner");
-    assert.equal((await backendB.fetchAgent(lead.id)).agent.labels[OWNER_STOPPED_LABEL], stoppedAfterB);
+    assert.equal(activeTurns.has(lead.id), false, "newer Stop from B must cancel A's running turn");
   }
 });
 

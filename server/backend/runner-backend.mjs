@@ -2774,8 +2774,10 @@ export class RunnerBackend {
       return prev;
     };
     const isAcceptedResult = (result) =>
-      result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && !result?.redirectedTo;
+      result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && result?.rejected !== true && !result?.redirectedTo;
     const isDeliveredResult = (result) => isAcceptedResult(result) && result?.queued !== true;
+    const isConfirmedOwnerDelivery = (result) =>
+      isDeliveredResult(result) && (sharedOwnerOrder ? result?.ownerDeliveryConfirmed === true : result?.ownerDeliveryConfirmed !== false);
     const deliverWithStopGuard = async (deliverFn) => {
       assertNotSupersededByStop();
       const result = await deliverFn();
@@ -2800,9 +2802,11 @@ export class RunnerBackend {
         }
         throw ownerStoppedByNewerStopError();
       }
-      // rn-0cb7ae916d6a M1: confirm resume ordering ONLY after delivery succeeds, so a failed owner send never supersedes an in-flight Stop.
-      if (ownerResumeSeq && isDeliveredResult(result)) {
+      // rn-0cb7ae916d6a M1 + rn-04785d96ee6a H1: confirm resume ordering ONLY after actual delivery is confirmed,
+      // never on queue acceptance or unqueued-but-unconfirmed (pending receipt) acceptance.
+      if (ownerResumeSeq && isConfirmedOwnerDelivery(result)) {
         this._noteOwnerResumeAction(id, ownerResumeSeq);
+        this._ownerStoppedIds?.delete(id);
       }
       return result;
     };
@@ -2817,6 +2821,10 @@ export class RunnerBackend {
     };
     const withOwnerStopCleared = async (deliverFn) => {
       if (!isOwnerSend || opts.steerOnly) return await deliverFn();
+      // rn-04785d96ee6a H1: when runner-authoritative shared owner ordering is active, never clear durable
+      // vs.owner-stopped ahead of POST /input or on queue/unqueued acceptance. The runner confirms actual
+      // delivery in _deliverWithOwnerConfirm / _confirmOrderedOwnerDelivery and clears Stop atomically there.
+      if (sharedOwnerOrder) return await deliverWithStopGuard(deliverFn);
       assertNotSupersededByStop();
       this._pendingOwnerResumes ??= new Map();
       while (detachSupersededResumeEntry()?.restoring) {
@@ -2920,7 +2928,7 @@ export class RunnerBackend {
         if (entry.clearPromise) await entry.clearPromise;
         if (entry.supersededByStop) throw ownerStoppedByNewerStopError();
         const result = await deliverWithStopGuard(deliverFn);
-        delivered = isDeliveredResult(result);
+        delivered = isConfirmedOwnerDelivery(result);
         return result;
       } finally {
         await settleEntry(delivered);

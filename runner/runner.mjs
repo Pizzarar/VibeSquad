@@ -3798,9 +3798,12 @@ export class Runner {
       const pos = this.queuePosition(id);
       const failed = job && (job.deliveryResult === 'failed' || job.deliveryResult === 'dropped');
       const base = failed ? { ...pos, delivered: false, undelivered: true } : pos;
+      const withOwnerConfirm = job && job.owner === true && Number.isSafeInteger(job.ownerActionSeq)
+        ? { ...base, ownerDeliveryConfirmed: job.ownerDeliveryConfirmed === true }
+        : base;
       // M3: omit inputSeq on ordinary receipts to preserve the exact legacy response contract;
       // attach it only for guarded server-managed compaction invocations.
-      const withSeq = opts.compactGuard && Number.isSafeInteger(inputSeq) ? { ...base, inputSeq } : base;
+      const withSeq = opts.compactGuard && Number.isSafeInteger(inputSeq) ? { ...withOwnerConfirm, inputSeq } : withOwnerConfirm;
       return preDelivery ? { ...withSeq, ...this._deliveryMeta(preDelivery, pos) } : withSeq;
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
@@ -4108,7 +4111,9 @@ export class Runner {
         const wasPending = ownerReceipt.pending();
         ownerReceipt.settle(confirmed);
         if (confirmed === true && wasPending) {
-          this._confirmOrderedOwnerDelivery(job.id, orderedOwnerSeq);
+          if (this._confirmOrderedOwnerDelivery(job.id, orderedOwnerSeq)) {
+            job.ownerDeliveryConfirmed = true;
+          }
         }
       },
     } : ownerReceipt;
@@ -4130,7 +4135,9 @@ export class Runner {
     }
     job.deliveryResult = 'delivered';
     if (!trackedReceipt && orderedOwnerSeq !== null) {
-      this._confirmOrderedOwnerDelivery(job.id, orderedOwnerSeq);
+      if (this._confirmOrderedOwnerDelivery(job.id, orderedOwnerSeq)) {
+        job.ownerDeliveryConfirmed = true;
+      }
     }
     return true;
   }

@@ -79,8 +79,9 @@ function controllableBgAdapter({ autoFinishInitial = true } = {}) {
       emit("session", { sessionId: resume ?? `sess-${id}` });
       return {
         pid,
-        send(text) {
+        send(text, opts) {
           sends.push({ id, text });
+          opts?.ownerReceipt?.settle(true);
           emit("status", { status: "running" });
           if (autoFinishInitial && text === "init") {
             emit("output", { text: "init-ok" });

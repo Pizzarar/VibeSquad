@@ -8,6 +8,7 @@ import { Runner, OWNER_STOPPED_LABEL, OWNER_ACTION_SEQ_LABEL } from "../runner/r
 import { createServer, writeDiscovery } from "../runner/server.mjs";
 import { RunnerClient } from "../server/backend/runner-client.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { handleRunnerApi } from "../server/runner-api.mjs";
 
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), "vs-stop-confirm-"));
 const TOKEN = "stop-confirm-delivery-token";
@@ -821,4 +822,283 @@ test("H1 (rn-3264ca14e9ed): later Stop wins over late ownerReceipt.settle(true),
   assert.equal(snap.labels?.[OWNER_STOPPED_LABEL] ?? "", "");
   assert.equal(Number(snap.labels?.[OWNER_ACTION_SEQ_LABEL]), rNewer.seq, "late older confirmation must not regress sequence");
   activeTurns.get(lead.id)?.finish();
+});
+
+async function ownerComposerPost(backend, id, action, body = {}) {
+  const out = { status: null, body: null };
+  await handleRunnerApi(
+    { url: `/__vibesquad/runner/agents/${encodeURIComponent(id)}/${action}`, method: "POST", headers: {} },
+    {},
+    {
+      readBody: async () => body,
+      sendJson: (_res, status, payload) => {
+        out.status = status;
+        out.body = payload;
+      },
+      backend,
+      caller: { kind: "owner" },
+    },
+  );
+  return out;
+}
+
+test("H1 (rn-04785d96ee6a): real owner composer through backend+runner keeps durable Stop and resume seq across unqueued pending, delayed failure, and confirmed success", async (t) => {
+  const env = await bootEnv(t, { deferOwnerReceipt: true });
+  const { runner, backendA, backendB, rcA, activeTurns, pendingReceipts } = env;
+
+  const lead = await backendA.createAgent({
+    config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+    initialPrompt: "init",
+    labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+    env: {},
+  });
+
+  // Track any premature labels-if Stop clear from backendA during composer send.
+  const prematureClearCalls = [];
+  wrapClientRequests(rcA, async (orig, method, route, body, opts) => {
+    if (method === "POST" && route.endsWith("/labels-if") && body?.labels?.[OWNER_STOPPED_LABEL] === "") {
+      prematureClearCalls.push({ route, body });
+    }
+    return orig(method, route, body, opts);
+  });
+
+  // Owner presses Stop via real composer cancel route.
+  const stopRes = await ownerComposerPost(backendB, lead.id, "cancel", {});
+  assert.equal(stopRes.status, 200);
+  const stopSnap = (await backendB.fetchAgent(lead.id)).agent;
+  const stopStamp = stopSnap.labels?.[OWNER_STOPPED_LABEL];
+  const stopSeq = Number(stopSnap.labels?.[OWNER_ACTION_SEQ_LABEL]);
+  assert.ok(stopStamp, "durable Stop must be stamped");
+  assert.ok(stopSeq >= 1, "durable Stop sequence must be stamped");
+
+  // 1) Owner sends via real composer (unqueued acceptance, deferred ownerReceipt).
+  const sendRes1 = await ownerComposerPost(backendA, lead.id, "input", { text: "composer-delayed-fail" });
+  assert.equal(sendRes1.status, 200);
+  assert.equal(sendRes1.body?.ok, true);
+  assert.equal(prematureClearCalls.length, 0, "composer send must never pre-clear durable Stop via labels-if");
+  assert.equal(pendingReceipts.length, 1);
+  const receipt1 = pendingReceipts[0].receipt;
+  assert.equal(receipt1.pending(), true);
+
+  // While pending (unqueued acceptance, before confirmation): durable Stop, seq, backend resume order, and automated wake guards stay intact!
+  const whilePending = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(whilePending.labels?.[OWNER_STOPPED_LABEL], stopStamp, "durable Stop must stay set on unqueued acceptance before confirmation");
+  assert.equal(Number(whilePending.labels?.[OWNER_ACTION_SEQ_LABEL]), stopSeq, "durable sequence must not advance before confirmation");
+  assert.equal(backendA._hasLaterOwnerResume(lead.id, stopSeq), false, "backend must not advance resume seq before confirmation");
+  await assert.rejects(
+    () => backendA.sendAgentPrompt(lead.id, "server-ping-while-composer-pending", { serverPing: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+  assert.throws(
+    () => runner.send(lead.id, "bg-wake-while-composer-pending", { origin: "bg-wake", yieldHolds: false }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+
+  // Delayed failure -> Stop, sequence, and automated wake guards stay intact; input recorded undelivered.
+  receipt1.settle(false);
+  activeTurns.get(lead.id)?.finish();
+  const afterFail = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(afterFail.labels?.[OWNER_STOPPED_LABEL], stopStamp, "delayed failure must preserve durable Stop");
+  assert.equal(Number(afterFail.labels?.[OWNER_ACTION_SEQ_LABEL]), stopSeq, "delayed failure must preserve Stop sequence");
+  assert.equal(backendA._hasLaterOwnerResume(lead.id, stopSeq), false, "delayed failure must not advance backend resume seq");
+  assert.ok(
+    runner.undeliveredOwnerInputs("vibesquad", "art").some((u) => u.agentId === lead.id && u.text === "composer-delayed-fail"),
+    "delayed composer failure must be recorded undelivered",
+  );
+  await assert.rejects(
+    () => backendA.sendAgentPrompt(lead.id, "server-ping-after-composer-fail", { serverPing: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+
+  // 2) Confirmed composer send clears durable Stop, advances sequence, and re-enables automated wakes.
+  const sendRes2 = await ownerComposerPost(backendA, lead.id, "input", { text: "composer-confirmed-ok" });
+  assert.equal(sendRes2.status, 200);
+  assert.equal(prematureClearCalls.length, 0);
+  const receipt2 = pendingReceipts[1].receipt;
+  assert.equal((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL], stopStamp, "still stopped until receipt2 confirms");
+  receipt2.settle(true);
+
+  const afterConfirm = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(afterConfirm.labels?.[OWNER_STOPPED_LABEL] ?? "", "", "confirmed composer delivery must clear durable Stop");
+  assert.ok(Number(afterConfirm.labels?.[OWNER_ACTION_SEQ_LABEL]) > stopSeq, "confirmed composer delivery must advance durable sequence");
+  activeTurns.get(lead.id)?.finish();
+
+  const wakeAck = await backendA.sendAgentPrompt(lead.id, "post-confirm-server-ping", { serverPing: true });
+  assert.notEqual(wakeAck?.ok, false);
+  activeTurns.get(lead.id)?.finish();
+});
+
+test("H1 (rn-04785d96ee6a): real owner composer queued path keeps durable Stop and resume seq intact across queueing, slot release, delayed failure, and confirmed delivery", async (t) => {
+  const env = await bootEnv(t, { turnCaps: { claude: 1 }, deferOwnerReceipt: true });
+  const { runner, backendA, backendB, rcA, activeTurns, pendingReceipts, waitForTurnStart } = env;
+
+  const holder = await backendA.createAgent({
+    config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Bug1 · lead", modeId: "default" },
+    initialPrompt: "init",
+    labels: { team: "vibesquad", lane: "bug", role: "lead", ord: "1" },
+    env: {},
+  });
+  const lead = await backendA.createAgent({
+    config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+    initialPrompt: "init",
+    labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+    env: {},
+  });
+
+  const prematureClearCalls = [];
+  wrapClientRequests(rcA, async (orig, method, route, body, opts) => {
+    if (method === "POST" && route.endsWith("/labels-if") && body?.labels?.[OWNER_STOPPED_LABEL] === "") {
+      prematureClearCalls.push({ route, body });
+    }
+    return orig(method, route, body, opts);
+  });
+
+  // Stamp durable Stop on lead.
+  await backendB.cancelAgent(lead.id, { owner: true });
+  const stopSnap = (await backendB.fetchAgent(lead.id)).agent;
+  const stopStamp = stopSnap.labels?.[OWNER_STOPPED_LABEL];
+  const stopSeq = Number(stopSnap.labels?.[OWNER_ACTION_SEQ_LABEL]);
+  assert.ok(stopStamp);
+
+  // Saturate turn cap + owner over-cap slots so composer send queues.
+  await backendA.sendAgentPrompt(holder.id, "hold-base", { owner: false });
+  await waitForTurnStart(holder.id);
+  const extras = [];
+  for (let i = 0; i < 2; i++) {
+    const a = await backendA.createAgent({
+      config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: `extra-q-${i}`, modeId: "default" },
+      initialPrompt: "init",
+      labels: { team: "vibesquad", lane: "bug", role: "worker" },
+      env: {},
+    });
+    await backendA.sendAgentPrompt(a.id, `hold-owner-q-${i}`, { owner: true });
+    await waitForTurnStart(a.id);
+    extras.push(a);
+  }
+
+  // Send via real composer -> queued!
+  const qRes = await ownerComposerPost(backendA, lead.id, "input", { text: "composer-queued-fail" });
+  assert.equal(qRes.status, 200);
+  assert.equal(qRes.body?.queued, true, "composer send must queue under slot pressure");
+  assert.equal(prematureClearCalls.length, 0, "queued composer send must never call labels-if to clear Stop");
+
+  // While queued: durable Stop, seq, backend resume order, and automated wake guards stay intact.
+  const whileQueued = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(whileQueued.labels?.[OWNER_STOPPED_LABEL], stopStamp);
+  assert.equal(Number(whileQueued.labels?.[OWNER_ACTION_SEQ_LABEL]), stopSeq);
+  assert.equal(backendA._hasLaterOwnerResume(lead.id, stopSeq), false);
+  await assert.rejects(
+    () => backendA.sendAgentPrompt(lead.id, "ping-while-composer-queued", { serverPing: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+
+  // Free slots -> pumped to adapter, receipt still pending -> Stop STILL intact until receipt settles!
+  activeTurns.get(holder.id).finish();
+  for (const a of extras) activeTurns.get(a.id).finish();
+  await waitForTurnStart(lead.id);
+  const failReceipt = pendingReceipts.find((r) => r.id === lead.id && r.text === "composer-queued-fail")?.receipt;
+  assert.ok(failReceipt && failReceipt.pending(), "pumped composer send must await ownerReceipt confirmation");
+  assert.equal((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL], stopStamp, "Stop stays set until pumped receipt confirms");
+  assert.equal(Number((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_ACTION_SEQ_LABEL]), stopSeq);
+
+  // Delayed failure after pump -> Stop, seq, and automated wake guards stay intact.
+  failReceipt.settle(false);
+  activeTurns.get(lead.id)?.finish();
+  assert.equal((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL], stopStamp, "queued delayed failure must preserve Stop");
+  assert.equal(Number((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_ACTION_SEQ_LABEL]), stopSeq, "queued delayed failure must preserve seq");
+  assert.equal(backendA._hasLaterOwnerResume(lead.id, stopSeq), false);
+  await assert.rejects(
+    () => backendA.sendAgentPrompt(lead.id, "ping-after-queued-delayed-fail", { serverPing: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+
+  // Direct backend.sendAgentPrompt owner path (unqueued pending -> confirmed) also never pre-clears and confirms only on receipt.
+  const directRes = await backendA.sendAgentPrompt(lead.id, "direct-backend-confirmed", { owner: true });
+  assert.equal(directRes?.ownerDeliveryConfirmed, false, "unconfirmed direct owner send must report ownerDeliveryConfirmed: false");
+  assert.equal(prematureClearCalls.length, 0, "direct owner send must never pre-clear durable Stop via labels-if");
+  assert.equal(backendA._hasLaterOwnerResume(lead.id, stopSeq), false, "unconfirmed direct owner send must not advance backend resume seq");
+  assert.equal((await backendB.fetchAgent(lead.id)).agent.labels?.[OWNER_STOPPED_LABEL], stopStamp);
+
+  const okReceipt = pendingReceipts.find((r) => r.id === lead.id && r.text === "direct-backend-confirmed")?.receipt;
+  assert.ok(okReceipt && okReceipt.pending());
+  okReceipt.settle(true);
+  const afterConfirm = (await backendB.fetchAgent(lead.id)).agent;
+  assert.equal(afterConfirm.labels?.[OWNER_STOPPED_LABEL] ?? "", "", "confirmed direct owner send clears Stop");
+  assert.ok(Number(afterConfirm.labels?.[OWNER_ACTION_SEQ_LABEL]) > stopSeq);
+  activeTurns.get(lead.id)?.finish();
+});
+
+test("H1 (rn-04785d96ee6a): real owner composer restart while pending and newer Stop while pending preserve durable Stop and automated wake guards", async (t) => {
+  const dir = tmp();
+  const home = tmp();
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1) Restart while composer send is pending (unconfirmed).
+  const env1 = await bootEnv(t, { dir, home, deferOwnerReceipt: true, cleanup: false });
+  const lead = await env1.backendA.createAgent({
+    config: { provider: "claude", model: "claude-haiku-5-5", cwd: process.cwd(), title: "★ Art1 · lead", modeId: "default" },
+    initialPrompt: "init",
+    labels: { team: "vibesquad", lane: "art", role: "lead", ord: "1" },
+    env: {},
+  });
+
+  await ownerComposerPost(env1.backendB, lead.id, "cancel", {});
+  const stopSnap = (await env1.backendB.fetchAgent(lead.id)).agent;
+  const stopStamp = stopSnap.labels?.[OWNER_STOPPED_LABEL];
+  const stopSeq = Number(stopSnap.labels?.[OWNER_ACTION_SEQ_LABEL]);
+  assert.ok(stopStamp);
+
+  const pendingSend = await ownerComposerPost(env1.backendA, lead.id, "input", { text: "composer-pending-before-restart" });
+  assert.equal(pendingSend.status, 200);
+  assert.equal(env1.pendingReceipts.length, 1);
+  assert.equal(env1.pendingReceipts[0].receipt.pending(), true);
+
+  // Crash/restart runner before receipt settles.
+  env1.close({ keepResumable: true });
+
+  const env2 = await bootEnv(t, { dir, home, deferOwnerReceipt: true, cleanup: false });
+  env2.runner.recoverQueued();
+
+  const afterRestart = (await env2.backendB.fetchAgent(lead.id)).agent;
+  assert.equal(afterRestart.labels?.[OWNER_STOPPED_LABEL], stopStamp, "durable Stop must survive restart during pending composer send");
+  assert.equal(Number(afterRestart.labels?.[OWNER_ACTION_SEQ_LABEL]), stopSeq, "durable sequence must survive restart during pending composer send");
+  assert.ok(
+    env2.runner.undeliveredOwnerInputs("vibesquad", "art").some((u) => u.agentId === lead.id && u.text === "composer-pending-before-restart"),
+    "unconfirmed composer input must recover as undelivered after restart",
+  );
+  await assert.rejects(
+    () => env2.backendA.sendAgentPrompt(lead.id, "ping-after-composer-restart", { serverPing: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+  assert.throws(
+    () => env2.runner.send(lead.id, "bg-wake-after-composer-restart", { origin: "bg-wake", yieldHolds: false }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
+
+  // 2) Newer Stop arrives while composer send is pending -> late settle(true) must NOT clear newer Stop or regress seq.
+  const staleSend = await ownerComposerPost(env2.backendA, lead.id, "input", { text: "composer-superseded-by-newer-stop" });
+  assert.equal(staleSend.status, 200);
+  const staleReceipt = env2.pendingReceipts.at(-1).receipt;
+  assert.equal(staleReceipt.pending(), true);
+
+  const newerStopRes = await ownerComposerPost(env2.backendB, lead.id, "cancel", {});
+  assert.equal(newerStopRes.status, 200);
+  const newerStopSnap = (await env2.backendB.fetchAgent(lead.id)).agent;
+  const newerStopStamp = newerStopSnap.labels?.[OWNER_STOPPED_LABEL];
+  const newerStopSeq = Number(newerStopSnap.labels?.[OWNER_ACTION_SEQ_LABEL]);
+  assert.ok(newerStopStamp);
+  assert.ok(newerStopSeq > stopSeq);
+
+  // Late confirmation of stale composer send arrives AFTER newer Stop -> must be ignored!
+  staleReceipt.settle(true);
+  const afterLateSettle = (await env2.backendB.fetchAgent(lead.id)).agent;
+  assert.equal(afterLateSettle.labels?.[OWNER_STOPPED_LABEL], newerStopStamp, "late receipt settle(true) must never clear newer Stop");
+  assert.equal(Number(afterLateSettle.labels?.[OWNER_ACTION_SEQ_LABEL]), newerStopSeq, "late receipt settle(true) must never regress sequence");
+  await assert.rejects(
+    () => env2.backendA.sendAgentPrompt(lead.id, "ping-after-newer-stop", { serverPing: true }),
+    (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+  );
 });
