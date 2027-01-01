@@ -59,6 +59,12 @@ import {
 } from "../identity.mjs";
 import { assertTeamCanStart } from "../teams-file.mjs";
 import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
+import {
+  isOneChatSpecialistScope,
+  recordChatDelegationOutcome,
+  recordChatDelegationSpawn,
+  reconcileSpecialistTeams,
+} from "../specialist-teams.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { linesFromEndSync, tailLinesSync } from "../log-tail.mjs";
@@ -799,6 +805,7 @@ export const ROLE_PACKS = {
 
 interface TeamDef {
   id: string;
+  controller?: string;
   direction?: {
     polishStopped?: boolean;
     releaseFreeze?: { commit: string; release?: string; items?: string[] };
@@ -807,7 +814,7 @@ interface TeamDef {
   vibeMode?: boolean;
   studioEnabled?: boolean;
   gameProject?: boolean;
-  lanes?: { id: string; name?: string; code?: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
+  lanes?: { id: string; name?: string; code?: string; hub?: boolean; aliases?: string[]; crunch?: boolean; controller?: string }[];
   paths?: string[];
 }
 
@@ -4558,6 +4565,63 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return resolveByCwd(cwd, currentTeams());
     };
 
+    const specialistScopeFor = (labels: Labels, cwd?: string): { teamId: string; laneId: string } | null => {
+      const where = teamOf(labels, cwd);
+      if (!where?.team) return null;
+      const teams = currentTeams();
+      const teamId = teamIdOf(where.team, teams);
+      const laneId = where.lane || teamId;
+      if (!isOneChatSpecialistScope(teamId, laneId, { teams })) return null;
+      return { teamId, laneId };
+    };
+
+    const specialistLogAppend = (entry: any) => {
+      const teamId = teamIdOf(entry.team, currentTeams());
+      appendLog(teamId, {
+        agent: "plugin",
+        lane: entry.lane || teamId,
+        type: entry.type === "specialist-team-opened" ? "metric" : entry.type,
+        text: entry.text,
+        refs: Array.isArray(entry.refs) ? entry.refs : [],
+      });
+    };
+
+    const specialistArchiveAgent = async (paseo: Paseo, agentId: string) => {
+      const fresh = await snap(paseo, agentId).catch(() => null);
+      if (fresh?.archivedAt) return;
+      await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" }).catch(() => {});
+      await deps.archiveAgent(agentId);
+    };
+
+    const reconcileAllOneChatSpecialists = async (paseo: Paseo) => {
+      const teams = currentTeams();
+      for (const t of teams) {
+        const scopes: Array<{ teamId: string; laneId: string }> = [];
+        const lanes = Array.isArray(t?.lanes) ? t.lanes : [];
+        if (t?.controller === "one-chat" && lanes.length === 0) {
+          scopes.push({ teamId: t.id, laneId: t.id });
+        } else {
+          for (const l of lanes) {
+            if (isOneChatSpecialistScope(t.id, l.id, { teams })) {
+              scopes.push({ teamId: t.id, laneId: l.id });
+            }
+          }
+          if (t?.controller === "one-chat" && !scopes.some((s) => s.laneId.toLowerCase() === t.id.toLowerCase())) {
+            scopes.push({ teamId: t.id, laneId: t.id });
+          }
+        }
+        for (const scope of scopes) {
+          await reconcileSpecialistTeams(scope, {
+            homeDir: baseDir(),
+            getAgent: (id: string) => snap(paseo, id),
+            archiveAgent: (id: string) => specialistArchiveAgent(paseo, id),
+            appendLog: specialistLogAppend,
+          }).catch((e: unknown) => log(`specialist-team reconcile failed (${scope.teamId}/${scope.laneId}): ${e}`));
+        }
+      }
+    };
+    let specialistsReconciledOnBoot = false;
+
     const recentBeforeMismatches = new Map<string, number>();
     const beforeConfiguredSpawns = new Map<string, number>();
     /** Spawns before(agent.create) failed over to another provider: key (agent id or title::cwd) -> the profile the agent now runs. */
@@ -7838,6 +7902,43 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           st.mark("set-labels");
 
           const finalRole = labels.role || want.role || "";
+          const mergedLabels: Labels = { ...labels, ...want };
+          if (!specialistsReconciledOnBoot) {
+            specialistsReconciledOnBoot = true;
+            void reconcileAllOneChatSpecialists(paseo);
+          }
+          if (
+            finalRole === "worker"
+            && agent?.id
+            && !isDigestAgent(mergedLabels)
+            && !isSeatTranscript({ labels: mergedLabels })
+            && !String(mergedLabels["vs.scheduler-attempt"] ?? "").trim()
+          ) {
+            const spScope = specialistScopeFor(mergedLabels, agentCwd);
+            const fromLead = Boolean(parent && effectiveAgentRole(parent) === "lead")
+              || Boolean(String(mergedLabels.specialistTeam ?? "").trim())
+              || Boolean(String(mergedLabels.respawnOf ?? "").trim());
+            if (spScope && fromLead) {
+              const spRec = await recordChatDelegationSpawn(
+                spScope,
+                {
+                  agentId: agent.id,
+                  profile: String(mergedLabels.profile || (me as any)?.profile || agent?.profile || "Worker"),
+                  title: String(agent.title ?? me?.title ?? mergedLabels.job ?? agent.id),
+                  labels: mergedLabels,
+                },
+                {
+                  homeDir: baseDir(),
+                  appendLog: specialistLogAppend,
+                },
+              );
+              if (spRec?.team?.id && mergedLabels.specialistTeam !== spRec.team.id) {
+                await deps.setLabels(agent.id, { ...mergedLabels, specialistTeam: spRec.team.id }).catch((e) =>
+                  log(`specialistTeam label failed for ${agent.id}: ${e}`),
+                );
+              }
+            }
+          }
           const finalTopic = finalRole === "brainstorm" ? brainstormTopicOf({ ...labels, ...want }) : "";
           // An explicit lane label beats cwd for retirement: if the label lane was
           // overridden from cwd, the plugin is guessing, so never retire anyone on a guess.
@@ -8007,6 +8108,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               // idea-3140 Q1: a worker whose failed turn is NOT being retried reaches its live lane lead (the owner's Needs-you skips it).
               if (!retrying && !isDigestAgent(labels) && effectiveAgentRole({ labels }) === "worker") {
                 await relayWorkerFailure(paseo, agent, labels, String(error?.message ?? ""), turnId).catch((e) => log(`worker-failure relay failed: ${e}`));
+                if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+                  const spScope = specialistScopeFor(labels, agent.cwd);
+                  if (spScope) {
+                    await recordChatDelegationOutcome(
+                      spScope,
+                      agent.id,
+                      { status: "failed", summary: String(error?.message ?? "worker turn failed") },
+                      {
+                        homeDir: baseDir(),
+                        specialistTeamId: labels.specialistTeam,
+                        appendLog: specialistLogAppend,
+                      },
+                    );
+                  }
+                }
               }
               return;
             }
@@ -8016,6 +8132,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const { labels } = seen;
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
+              }
+              if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "worker" && !String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+                const spScope = specialistScopeFor(labels, agent.cwd);
+                if (spScope) {
+                  await recordChatDelegationOutcome(
+                    spScope,
+                    agent.id,
+                    { status: "cancelled", summary: `worker turn ${outcome.kind}` },
+                    {
+                      homeDir: baseDir(),
+                      specialistTeamId: labels.specialistTeam,
+                      appendLog: specialistLogAppend,
+                    },
+                  );
+                }
               }
               return;
             }
@@ -8041,6 +8172,27 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (role === "worker") {
               try {
                 await spawnDigest(paseo, agent, turnId, labels, me);
+                if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+                  const spScope = specialistScopeFor(labels, agent.cwd ?? me?.cwd);
+                  if (spScope) {
+                    const lastText = await lastAssistantText(paseo, agent.id, false, false, true).catch(() => "");
+                    const failedReport = Boolean(lastText && reportsFailure(lastText));
+                    await recordChatDelegationOutcome(
+                      spScope,
+                      agent.id,
+                      {
+                        status: failedReport ? "failed" : "done",
+                        summary: (lastText || `${agent.title || agent.id} completed`).replace(/\s+/g, " ").trim().slice(0, 300),
+                      },
+                      {
+                        homeDir: baseDir(),
+                        specialistTeamId: labels.specialistTeam,
+                        archiveAgent: (id: string) => specialistArchiveAgent(paseo, id),
+                        appendLog: specialistLogAppend,
+                      },
+                    );
+                  }
+                }
               } finally {
                 await closeFinishedWorker(paseo, agent.id, { turnEnded: true });
               }
@@ -8241,6 +8393,25 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       );
       stops.push(server.on("agent.abandoned" as any, async ({ agentId }: { agentId: string }) => {
         await slots.finish(agentId, true).catch(e => log(`dispatch release failed: ${e}`));
+        if (paseoApi && agentId) {
+          const s = await snap(paseoApi, agentId).catch(() => null);
+          const labels = s?.labels ?? {};
+          if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+            const spScope = specialistScopeFor(labels, s?.cwd);
+            if (spScope) {
+              await recordChatDelegationOutcome(
+                spScope,
+                agentId,
+                { status: "failed", summary: "worker abandoned" },
+                {
+                  homeDir: baseDir(),
+                  specialistTeamId: labels.specialistTeam,
+                  appendLog: specialistLogAppend,
+                },
+              );
+            }
+          }
+        }
       }));
     } catch {
       // A host (the Paseo daemon) may restrict on() event names: runner agents only.

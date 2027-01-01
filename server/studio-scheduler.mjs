@@ -29,7 +29,7 @@ import { effectiveAgentRole, findLaneInRegistry, isLiveAgent, isRemovedLane } fr
 import { directionOf, foldersOf, isTeamAsleep, laneControllerOf, projectControllerOf, readTeamsConfig, resolveTeamsFilePath, vibesquadHome } from "./teams-file.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
-import { addSpecialistMember, closeSpecialistTeam, dispatchSpecialistTeam, listSpecialistTeams, recordSpecialistMemberOutcome } from "./specialist-teams.mjs";
+import { addSpecialistMember, closeSpecialistTeam, dispatchSpecialistTeam, listSpecialistTeams, recordSpecialistMemberOutcome, recordSpecialistSyncFailure } from "./specialist-teams.mjs";
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const stateFile = opts => join(home(opts), "studio-scheduler", "state.json");
@@ -2423,7 +2423,17 @@ async function specialistLifecycleOpts(opts) {
           { homeDir },
         );
       } catch (err) {
-        console.warn("specialist-team log failed", err?.message ?? err);
+        await recordSpecialistSyncFailure(
+          { teamId: entry.team, laneId: entry.lane },
+          {
+            op: "history-log",
+            specialistTeamId: entry.specialistTeamId,
+            error: err?.message ?? String(err),
+            code: err?.code,
+            payload: { specialistTeamId: entry.specialistTeamId, type: entry.type, text: entry.text },
+          },
+          { homeDir, ...(opts.now !== undefined ? { now: opts.now } : {}) },
+        ).catch(() => {});
       }
     },
   };
@@ -2438,11 +2448,22 @@ function resolveSpecialistTeamId(scope, d, workId, spOpts) {
 
 async function closeSpecialistTeamSafe(scope, teamRecordId, closeInput, opts) {
   if (!teamRecordId) return null;
+  let spOpts;
   try {
-    const spOpts = await specialistLifecycleOpts(opts);
+    spOpts = await specialistLifecycleOpts(opts);
     return await closeSpecialistTeam(scope, teamRecordId, closeInput, spOpts);
   } catch (err) {
-    console.warn(`specialist-team close failed (${teamRecordId}): ${err?.message ?? err}`);
+    await recordSpecialistSyncFailure(
+      scope,
+      {
+        op: "close",
+        specialistTeamId: teamRecordId,
+        error: err?.message ?? String(err),
+        code: err?.code,
+        payload: { specialistTeamId: teamRecordId, closeInput },
+      },
+      spOpts ?? { homeDir: home(opts), ...(opts.now !== undefined ? { now: opts.now } : {}) },
+    ).catch(() => {});
     return null;
   }
 }
@@ -2628,7 +2649,23 @@ export async function dispatchUnit(workId, input, opts) {
             await closeSpecialistTeam(scope, spTeamId, { outcome: "failed", reason: needsOwnerReason || error.code || "dispatch-failed" }, spOpts);
           }
         } catch (spErr) {
-          console.warn(`specialist-team failure close failed (${workId}): ${spErr?.message ?? spErr}`);
+          const scope = specialistScopeOf(work);
+          const spOpts = await specialistLifecycleOpts(opts).catch(() => ({ homeDir: home(opts) }));
+          await recordSpecialistSyncFailure(
+            scope,
+            {
+              op: "close",
+              specialistTeamId: d?.specialistTeamId ?? null,
+              agentId: step?.agentId ?? null,
+              error: spErr?.message ?? String(spErr),
+              code: spErr?.code,
+              payload: {
+                workId,
+                closeInput: { outcome: "failed", reason: needsOwnerReason || error.code || "dispatch-failed" },
+              },
+            },
+            spOpts,
+          ).catch(() => {});
         }
       }
       throw error;
@@ -2765,7 +2802,20 @@ export async function dispatchUnit(workId, input, opts) {
           });
         }
       } catch (spErr) {
-        console.warn(`specialist-team spawn sync failed (${workId}): ${spErr?.message ?? spErr}`);
+        const scope = specialistScopeOf(work);
+        const spOpts = await specialistLifecycleOpts(opts).catch(() => ({ homeDir: home(opts) }));
+        await recordSpecialistSyncFailure(
+          scope,
+          {
+            op: "scheduler-spawn",
+            specialistTeamId: d?.specialistTeamId ?? null,
+            agentId: step?.agentId ?? null,
+            error: spErr?.message ?? String(spErr),
+            code: spErr?.code,
+            payload: { workId, stepId: step?.id, agentId: step?.agentId ?? null },
+          },
+          spOpts,
+        ).catch(() => {});
       }
     }
     const { status, agent } = await backend.waitForFinish(step.agentId);
@@ -2848,7 +2898,20 @@ export async function dispatchUnit(workId, input, opts) {
         }
       }
     } catch (spErr) {
-      console.warn(`specialist-team outcome sync failed (${workId}): ${spErr?.message ?? spErr}`);
+      const scope = specialistScopeOf(work);
+      const spOpts = await specialistLifecycleOpts(opts).catch(() => ({ homeDir: home(opts) }));
+      await recordSpecialistSyncFailure(
+        scope,
+        {
+          op: "scheduler-outcome",
+          specialistTeamId: d?.specialistTeamId ?? null,
+          agentId: step?.agentId ?? null,
+          error: spErr?.message ?? String(spErr),
+          code: spErr?.code,
+          payload: { workId, stepId: step?.id, agentId: step?.agentId ?? null, outcome: result?.outcome ?? null },
+        },
+        spOpts,
+      ).catch(() => {});
     }
     if (receipt) {
       verifyUnitRefs(d, tip, projectRoot);

@@ -533,8 +533,12 @@ function matchSinglePathString(targetPath, teams) {
     for (const pat of teamPaths) {
       const p = String(pat ?? "").replace(/\\/g, "/").toLowerCase();
       // A Squad-level path only names a lane when the Squad has exactly one; never guess lanes[0].
+      // Project-only One Chat (zero manual lanes) scopes directly to the project itself.
       if (p && pathHasSegments(norm, p)) {
         if (team.lanes?.length === 1) return { team, lane: team.lanes[0] };
+        if (team.controller === "one-chat" && (!team.lanes || team.lanes.length === 0)) {
+          return { team, lane: { id: team.id, name: team.name || team.id } };
+        }
         break;
       }
     }
@@ -611,11 +615,19 @@ export function resolveAgentIdentity(agentOrInput, options = {}) {
     (labels.orphan === "1" || labels.orphan === "true") && !options.recomputeOrphan;
 
   // Step 1: Registry lookup on `labels.lane` (or legacy `labels.lead`)
-  if (rawLane && !explicitOrphan) {
+  if ((rawLane || rawTeam) && !explicitOrphan) {
     const callerTeamObj = rawTeam ? findTeamInRegistry(rawTeam, teams) : null;
-    const regMatch = findLaneInRegistry(rawLane, teams, callerTeamObj?.id || rawTeam) || matchDynamicPrefixedLane(rawLane, rawTeam, teams);
-    if (regMatch) {
-      const { team, lane } = regMatch;
+    const regMatch = rawLane
+      ? (findLaneInRegistry(rawLane, teams, callerTeamObj?.id || rawTeam) || matchDynamicPrefixedLane(rawLane, rawTeam, teams))
+      : null;
+    const projectOnlyOneChat = !regMatch && callerTeamObj && callerTeamObj.controller === "one-chat"
+      && (!callerTeamObj.lanes || callerTeamObj.lanes.length === 0)
+      && (!rawLane || rawLane.toLowerCase() === callerTeamObj.id.toLowerCase())
+      ? { team: callerTeamObj, lane: { id: callerTeamObj.id, name: callerTeamObj.name || callerTeamObj.id } }
+      : null;
+    const hit = regMatch || projectOnlyOneChat;
+    if (hit) {
+      const { team, lane } = hit;
       const teamMismatch = Boolean(rawTeam && (!callerTeamObj || callerTeamObj.id !== team.id));
       return {
         laneId: lane.id,
