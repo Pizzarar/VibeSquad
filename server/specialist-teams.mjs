@@ -1308,6 +1308,9 @@ async function inspectTeamForBootReconcile(team, opts) {
       if (!m.agentId || snapshots.has(m.agentId)) continue;
       try {
         const agent = await opts.getAgent(m.agentId);
+        if (agent === undefined || isUnresolvedAgentSnapshot(agent)) {
+          return { eligible: false, owner: "unknown", snapshots };
+        }
         if (isSchedulerAgentSnapshot(agent)) {
           return { eligible: false, owner: "mixed", snapshots };
         }
@@ -1442,8 +1445,21 @@ function isStaleLiveOutcome(member, outcomeInput) {
   return false;
 }
 
-function isStaleAgainstPrompt(report, agent) {
+function hasMalformedPromptTimestamp(agent) {
   if (!agent || typeof agent !== "object") return false;
+  if (agent.lastPromptAt === undefined || agent.lastPromptAt === null) return false;
+  if (typeof agent.lastPromptAt === "string" && agent.lastPromptAt.trim() === "") return false;
+  return parseStrictTimestampMs(agent.lastPromptAt) === null;
+}
+
+function isUnresolvedAgentSnapshot(agent) {
+  return Boolean(agent && typeof agent === "object" && agent.unresolved === true);
+}
+
+function isStaleAgainstPrompt(report, agent) {
+  if (isUnresolvedAgentSnapshot(agent)) return true;
+  if (!agent || typeof agent !== "object") return false;
+  if (hasMalformedPromptTimestamp(agent)) return true;
   const promptMs = parseStrictTimestampMs(agent.lastPromptAt);
   if (promptMs === null) return false;
   const reportTs = extractReportTimestamp(report);
@@ -1452,6 +1468,7 @@ function isStaleAgainstPrompt(report, agent) {
 }
 
 export function isFreshOutcomeReplay(member, report, agent = null) {
+  if (isUnresolvedAgentSnapshot(agent)) return false;
   const reportTs = extractReportTimestamp(report);
   if (reportTs.state === "ambiguous") return false;
   if (isStaleAgainstPrompt(report, agent)) return false;
@@ -1475,7 +1492,7 @@ export function isFreshOutcomeReplay(member, report, agent = null) {
 
 /**
  * Guard boot/recovery replay of a "done" report against overriding a newer failure or rework prompt:
- * - Reject when the live runner snapshot is currently in error/failed/abandoned/cancelled.
+ * - Reject when the live runner snapshot is unresolved or currently in error/failed/abandoned/cancelled.
  * - Reject when the report predates (or cannot be verified against) agent.lastPromptAt.
  * - Enforce the same strict freshness baseline as isFreshOutcomeReplay.
  * @param {any} member
@@ -1483,6 +1500,7 @@ export function isFreshOutcomeReplay(member, report, agent = null) {
  * @param {any} [agent]
  */
 export function isFreshDoneReplay(member, report, agent = null) {
+  if (isUnresolvedAgentSnapshot(agent)) return false;
   if (agent && typeof agent === "object") {
     const st = lower(agent.status);
     if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") {
@@ -1879,6 +1897,10 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
               if (typeof opts.getAgent === "function") {
                 try {
                   agentSnap = await opts.getAgent(item.payload.agentId);
+                  if (agentSnap === undefined || isUnresolvedAgentSnapshot(agentSnap)) {
+                    agentLookupFailed = true;
+                    lastErr = new Error(`unresolved agent snapshot for ${item.payload.agentId}`);
+                  }
                 } catch (err) {
                   agentLookupFailed = true;
                   lastErr = err;
