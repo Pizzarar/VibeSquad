@@ -34,7 +34,7 @@ import {
 } from "../server/inbox.mjs";
 import { moveInboxCard } from "../server/inbox-move.mjs";
 import { validatePlanPath } from "../server/plan-log.mjs";
-import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYouFields, validateNeedsYouSlot } from "../server/needs-you-fields.mjs";
+import { isNeedsYouType, namesLetteredOptions, NEEDS_YOU_NO_CARD_NOTICE, needsYouWarnings, validateNeedsYouFields, validateNeedsYouSlot } from "../server/needs-you-fields.mjs";
 
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
@@ -757,7 +757,7 @@ Usage:
   vs log <type> "<text>" [--ref <ref>...]
   vs log --since-me [--limit <N>] [--peek]
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
-  vs log needs-you "<ask>" [--gate secrets|delete|money|tierA-security|irreversible|public-outward] [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; missing/unknown --gate warns and records gate=none; legacy master-push/scope-change stay readable on old logs; free-text without flags still works; prints the Decision Desk id)
+  vs log needs-you "<ask>" [--gate secrets|delete|money|tierA-security|irreversible|public-outward] [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; ordinary gateless/none asks route to a team-log FYI decision with no card; invalid/legacy --gate or protected topics fail safe to a card and warn; legacy master-push/scope-change stay readable on old logs; prints the Decision Desk id or FYI notice)
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
     [--slot <key>] [--replaces <id>]   supersede open asks in the same Squad by slot key (1–64 characters from a-z, 0-9, ".", "_" and "-") or Decision Desk id, subject to --closes authorization
   vs log decision ["<why>"] --closes <decision-id|last> [--dup-of <decision-id>]   withdraw/close a Decision Desk card that is duplicate or obsolete (never counts as an owner answer/approval; last = your own newest open needs-you); the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner
@@ -1059,9 +1059,6 @@ async function commandLog(flags) {
         gate: flags.gate === undefined ? "none" : String(flags.gate),
       })
     : null;
-  for (const w of needsYouWarnings(type, text, needsYou)) {
-    process.stderr.write(`warning: ${w} (logged anyway)\n`);
-  }
   const entry = await ctx.writeLog({
     type: who.type,
     text,
@@ -1070,11 +1067,18 @@ async function commandLog(flags) {
     ...(plan ? { plan } : {}),
     ...(flags.pass ? { pass: true } : {}),
     ...(needsYou ?? {}),
+    // Preserve raw --gate value so invalid/ambiguous/blank gates fail closed on the server instead of pre-flattening to "none".
+    ...(isNeedsYouType(type) && flags.gate !== undefined ? { gate: String(flags.gate) } : {}),
     ...(closes ? { closes } : {}),
     ...(dupOf ? { duplicateOf: dupOf } : {}),
     slot,
     replaces,
   });
+  if (!entry?.chatFyi) {
+    for (const w of needsYouWarnings(type, text, needsYou)) {
+      process.stderr.write(`warning: ${w} (logged anyway)\n`);
+    }
+  }
   const { warnings: serverWarnings, ...logged } = entry ?? {};
   for (const warning of serverWarnings ?? []) process.stderr.write(`warning: ${warning}\n`);
   process.stdout.write(JSON.stringify(entry ? logged : entry) + "\n");
@@ -1087,6 +1091,7 @@ async function commandLog(flags) {
     if (overrideWindowAuth && entry?.ts) process.stderr.write(`override-auth-ref: ${entry.ts} (matching lanes pass --override-auth-ref ${entry.ts} until ${overrideWindowUntil})\n`);
   }
   if (entry?.decisionId) process.stderr.write(`decision id: ${entry.decisionId} (no longer needed? vs log decision "<why>" --closes ${entry.decisionId})\n`);
+  else if (entry?.chatFyi) process.stderr.write(`${NEEDS_YOU_NO_CARD_NOTICE}\n`);
   if (entry?.close) {
     const c = entry.close;
     const dupNote = c.closed && entry.duplicateOf ? ` (duplicate of ${entry.duplicateOf})` : "";

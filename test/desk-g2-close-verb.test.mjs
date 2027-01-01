@@ -108,8 +108,8 @@ const agentHeaders = (id) => ({ "x-vs-agent-id": id, "x-vs-agent-token": tokenOf
 const openIds = async () => new Set((await collectOpenDecisions({ teams: TEAMS, agents: await backend.listAgents(), ownerNames: ["you"] })).map((i) => i.id));
 const teamLog = () => (existsSync(path.join(HOME, "teams", "sq", "log.jsonl")) ? readFileSync(path.join(HOME, "teams", "sq", "log.jsonl"), "utf8").split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l)) : []);
 
-async function ask(who, text) {
-  const r = await vs(["log", "needs-you", text], { who });
+async function ask(who, text, gate = "public-outward") {
+  const r = await vs(["log", "needs-you", text, "--gate", gate], { who });
   assert.equal(r.status, 0, r.stderr);
   const entry = r.json();
   assert.match(entry.decisionId, /^ny-[0-9a-f]{20}$/, "the needs-you write answer names the Decision Desk id");
@@ -218,12 +218,56 @@ test("G2: --closes on a non-decision type is an error (CLI, server and MCP); the
 
 test("G2: MCP report closes = last from the asker closes its card; a needs-you report returns its decisionId", async () => {
   const ctx = createToolContext({ env: { VS_AGENT_ID: ids.buddy, VS_AGENT_TOKEN: tokenOf(ids.buddy), VIBESQUAD_HOME: HOME, VIBESQUAD_PORT: String(vsPort) } });
-  const asked = await TOOLS.report.run(ctx, { type: "needs-you", text: "G2 MCP ask: rename the lane?" });
+  const asked = await TOOLS.report.run(ctx, { type: "needs-you", text: "G2 MCP ask: rename the lane?", gate: "public-outward" });
   assert.match(asked.decisionId, /^ny-[0-9a-f]{20}$/);
   assert.equal((await openIds()).has(asked.decisionId), true);
   const closed = await TOOLS.report.run(ctx, { type: "decision", text: "done, no longer needed", closes: "last" });
   assert.deepEqual(closed.close, { id: asked.decisionId, closed: true, as: "asker" });
   assert.equal((await openIds()).has(asked.decisionId), false);
+});
+
+test("D0a live CLI and MCP: ordinary gateless needs-you routes to FYI decision with no card, while invalid/legacy gate or protected topic stays a card", async () => {
+  const { NEEDS_YOU_NO_CARD_NOTICE } = await import("../server/needs-you-fields.mjs");
+  const cliFyi = await vs(["log", "needs-you", "Try rounded tabs in art lane?", "--lean", "Use 6px radius"], { who: ids.lead });
+  assert.equal(cliFyi.status, 0, cliFyi.stderr);
+  const cliEntry = cliFyi.json();
+  assert.equal(cliEntry.type, "decision");
+  assert.equal(cliEntry.chatFyi, true);
+  assert.equal(cliEntry.decisionId, undefined);
+  assert.ok(cliFyi.stderr.includes(NEEDS_YOU_NO_CARD_NOTICE), cliFyi.stderr);
+  assert.ok(!cliFyi.stderr.includes("decision id:"), cliFyi.stderr);
+
+  const ctx = createToolContext({ env: { VS_AGENT_ID: ids.buddy, VS_AGENT_TOKEN: tokenOf(ids.buddy), VIBESQUAD_HOME: HOME, VIBESQUAD_PORT: String(vsPort) } });
+  const mcpFyi = await TOOLS.report.run(ctx, { type: "needs-you", text: "Use warmer border tone?" });
+  assert.equal(mcpFyi.logged, true);
+  assert.equal(mcpFyi.type, "decision");
+  assert.equal(mcpFyi.chatFyi, true);
+  assert.equal(mcpFyi.decisionId, undefined);
+  assert.equal(mcpFyi.note, NEEDS_YOU_NO_CARD_NOTICE);
+
+  const mcpInvalid = await TOOLS.report.run(ctx, { type: "needs-you", text: "Ship wave 4G?", gate: "master_push" });
+  assert.equal(mcpInvalid.type, "needs-you");
+  assert.match(mcpInvalid.decisionId, /^ny-[0-9a-f]{20}$/);
+  assert.equal((await openIds()).has(mcpInvalid.decisionId), true);
+  await TOOLS.report.run(ctx, { type: "decision", text: "cleanup", closes: mcpInvalid.decisionId });
+
+  const mcpBlank = await TOOLS.report.run(ctx, { type: "needs-you", text: "Ambiguous blank gate?", gate: "   " });
+  assert.equal(mcpBlank.type, "needs-you");
+  assert.match(mcpBlank.decisionId, /^ny-[0-9a-f]{20}$/);
+  assert.equal((await openIds()).has(mcpBlank.decisionId), true);
+  await TOOLS.report.run(ctx, { type: "decision", text: "cleanup", closes: mcpBlank.decisionId });
+
+  const mcpProtected = await TOOLS.report.run(ctx, { type: "needs-you", text: "Push wave 4G to origin/master?" });
+  assert.equal(mcpProtected.type, "needs-you");
+  assert.match(mcpProtected.decisionId, /^ny-[0-9a-f]{20}$/);
+  assert.equal((await openIds()).has(mcpProtected.decisionId), true);
+  await TOOLS.report.run(ctx, { type: "decision", text: "cleanup", closes: mcpProtected.decisionId });
+
+  const mcpHold = await TOOLS.report.run(ctx, { type: "needs-you", text: "SPAWN HOLD lane art: last 3 worker spawns failed at start." });
+  assert.equal(mcpHold.type, "needs-you");
+  assert.match(mcpHold.decisionId, /^ny-[0-9a-f]{20}$/);
+  assert.equal((await openIds()).has(mcpHold.decisionId), true);
+  await TOOLS.report.run(ctx, { type: "decision", text: "cleanup", closes: mcpHold.decisionId });
 });
 
 // ---- Pure: the derive-time rule in openDecisions (entries reaching the log another way are re-checked) ----
@@ -571,7 +615,7 @@ test("w24-rest-lows L3: --dup-of target must exist, be open, be in the same Squa
     }), "utf8");
     const otherLead = mk({ team: "other", lane: "other", role: "lead", labels: {} });
     const otherRes = await post(agentHeaders(otherLead), "/__vibesquad/vs-log", {
-      teamId: "other", laneId: "other", type: "needs-you", text: "L3 other squad card",
+      teamId: "other", laneId: "other", type: "needs-you", text: "L3 other squad card", gate: "public-outward",
     });
     assert.equal(otherRes.status, 200, otherRes.text);
     const otherId = otherRes.body.decisionId;

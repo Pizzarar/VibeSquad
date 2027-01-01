@@ -19,10 +19,97 @@ const logKindSet = new Set(logKinds);
 export const NEEDS_YOU_KIND_SET = new Set(NEEDS_YOU_KINDS);
 export const NEEDS_YOU_MAX_FIELD = 240;
 export const NEEDS_YOU_MAX_ALTS = 6;
+export const NEEDS_YOU_CHAT_FYI_PREFIX = "FYI — going ahead on lean";
+export const NEEDS_YOU_NO_CARD_NOTICE = "no card: proceeding on lean; logged as team-log FYI decision";
+export const NEEDS_YOU_MOVED_TO_CHAT_REASON = "moved to chat";
+
+const BUTTON_ONLY_REF_RE = /^(?:remote-gui|remote-launch|review-waiver|sweep-apply|worktree-sweep-apply|catch-up-shared-main|shared-main-catchup|proposal-authorize|pairing|pair|device|mintedby):/i;
+const SENSITIVE_REF_RE = /^(?:secret|secrets|credential|credentials|token|api[-_]?key|private[-_]?key|signing[-_]?key|keystore|password|env|push|master[-_]?push|git[-_]?push|delete|remove|drop|destroy|purge|billing|money|payment|spend|charge|invoice|stripe|paypal|refund|purchase|irreversible|public[-_]?outward|outward|external|third[-_]?party|spawn[-_]?hold|hold|security|tier[-_]?a|release|publish):/i;
+const PROTECTED_LEGACY_TEXT_RE = /\b(?:master[\s-]?push|git\s+push|push\b[^\n]{0,40}\b(?:origin\/)?master|secrets?|api[\s_-]?keys?|credentials?|private[\s_-]?keys?|passwords?|tokens?|delete|destroy|drop\s+table|purge|rm\s+-rf|money|billing|spend|charge|payment|invoice|credits?|purchase|overage|balance|tier[\s-]?a|security|waivers?|release|publish|restart-request|spawn[\s-]?hold|irreversible|public[\s-]?outward|third[\s-]?part(?:y|ies)|external\s+services?|remote[\s-]?gui|pairing|revoke)\b|\$\d/i;
+const SYSTEM_NEEDS_YOU_AGENTS = new Set(["vibesquad-server", "model-drift", "runner", "server"]);
 
 export const isNeedsYouType = (type) => type === "needs-you" || type === LEGACY_NEEDS_LABEL;
 
 const norm = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+
+/**
+ * Classify a raw `gate` value:
+ *  - "missing": undefined or null
+ *  - "none": explicit "none" (case-insensitive)
+ *  - "hard": a valid canonical hard gate in NEEDS_YOU_GATES
+ *  - "invalid": blank string, non-string, legacy-only gate, or any unknown value (fail-closed: never downgrade to chat FYI)
+ */
+export function classifyNeedsYouGate(raw) {
+  if (raw === undefined || raw === null) return "missing";
+  if (typeof raw !== "string") return "invalid";
+  const v = norm(raw);
+  if (!v) return "invalid";
+  if (v.toLowerCase() === "none") return "none";
+  return normalizeNeedsYouGate(v) ? "hard" : "invalid";
+}
+
+function hasProtectedNeedsYouRef(refs) {
+  if (refs === undefined || refs === null) return false;
+  if (!Array.isArray(refs)) return true;
+  return refs.some((r) => typeof r !== "string" || BUTTON_ONLY_REF_RE.test(r) || SENSITIVE_REF_RE.test(r));
+}
+
+function hasProtectedNeedsYouText({ text, summary, decides, do: leanDo, alt } = {}) {
+  const alts = typeof alt === "string" ? [alt] : Array.isArray(alt) ? alt : [];
+  const parts = [text, summary, decides, leanDo, ...alts]
+    .filter((v) => typeof v === "string" && v.trim());
+  return parts.length > 0 && PROTECTED_LEGACY_TEXT_RE.test(parts.join(" "));
+}
+
+/**
+ * D0a: true only for a new ordinary, reversible needs-you ask (missing or explicit "none" gate)
+ * with no typed owner action, cardType, protected/sensitive ref, protected-topic wording, slot/replaces/askNonce target, or system-alert agent.
+ * Explicit hard gates, invalid/ambiguous/blank gate values, malformed refs, and protected-topic wording fail closed (return false -> keep Decide card).
+ */
+export function isOrdinaryNewNeedsYou({ type, gate, gateAmbiguous, kind, action, cardType, refs, slot, replaces, askNonce, agent, text, summary, decides, do: leanDo, alt } = {}) {
+  if (!isNeedsYouType(type)) return false;
+  if (gateAmbiguous === true) return false;
+  const gateClass = classifyNeedsYouGate(gate);
+  if (gateClass !== "missing" && gateClass !== "none") return false;
+  if (String(kind ?? "").trim().toLowerCase() === "action" || action !== undefined) return false;
+  if (cardType !== undefined && cardType !== null && String(cardType).trim() !== "") return false;
+  if (slot || replaces || askNonce) return false;
+  if (SYSTEM_NEEDS_YOU_AGENTS.has(String(agent ?? "").trim().toLowerCase())) return false;
+  if (hasProtectedNeedsYouRef(refs)) return false;
+  if (hasProtectedNeedsYouText({ text, summary, decides, do: leanDo, alt })) return false;
+  return true;
+}
+
+/**
+ * D0b: true only for an existing log needs-you entry explicitly stamped as confirmed ordinary (`gateExplicitNone: true` + `gate: "none"`),
+ * with no typed/button-only/sensitive/slot/system-alert markers and no protected-topic wording.
+ * Pre-stamp legacy rows (missing `gate` or historical flattened `gate: "none"`), invalid gates, hard gates, and protected/ambiguous entries stay actionable.
+ */
+export function isConfirmedOrdinaryLegacyNeedsYou(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  if (!isNeedsYouType(entry.type)) return false;
+  if (entry.gateExplicitNone !== true) return false;
+  if (typeof entry.gate !== "string" || norm(entry.gate).toLowerCase() !== "none") return false;
+  if (entry.gateAmbiguous === true) return false;
+  if (String(entry.kind ?? "").trim().toLowerCase() === "action" || entry.action !== undefined) return false;
+  if (typeof entry.cardType === "string" && entry.cardType.trim() !== "") return false;
+  if (typeof entry.slot === "string" && entry.slot.trim() !== "") return false;
+  if (typeof entry.askNonce === "string" && entry.askNonce.trim() !== "") return false;
+  if (SYSTEM_NEEDS_YOU_AGENTS.has(String(entry.agent ?? "").trim().toLowerCase())) return false;
+  if (hasProtectedNeedsYouRef(entry.refs)) return false;
+  if (hasProtectedNeedsYouText(entry)) return false;
+  return true;
+}
+
+/** Format the One Chat FYI note for an ordinary ask routed out of Decision Desk. */
+export function formatChatFyiText(ask, lean = "", { movedFromLegacy = false } = {}) {
+  const cleanAsk = norm(ask);
+  const cleanLean = norm(lean);
+  const base = cleanLean
+    ? `${NEEDS_YOU_CHAT_FYI_PREFIX}: ${cleanLean} — ${cleanAsk}`
+    : `${NEEDS_YOU_CHAT_FYI_PREFIX} — ${cleanAsk}`;
+  return movedFromLegacy ? `${base} (${NEEDS_YOU_MOVED_TO_CHAT_REASON})` : base;
+}
 
 function checkStringField(name, raw) {
   if (typeof raw !== "string") throw new Error(`${name} must be a string`);
@@ -66,8 +153,9 @@ export function validateNeedsYouFields(type, text, raw = {}) {
   const hasGate = raw.gate !== undefined;
   const hasD1 = hasSummary || hasDecides || hasDo || hasAlt || hasKind || hasAction;
   if (!hasD1 && !hasGate) return null;
+  const gateAmbiguous = hasGate && classifyNeedsYouGate(raw.gate) === "invalid";
   const gate = hasGate ? normalizeNeedsYouGate(raw.gate) || "none" : "";
-  if (!hasD1) return { gate };
+  if (!hasD1) return { gate, ...(gateAmbiguous ? { gateAmbiguous: true } : {}) };
 
   const summary = hasSummary ? checkStringField("summary", raw.summary) : checkStringField("summary", String(text ?? ""));
   const decides = hasDecides ? checkStringField("decides", raw.decides) : "";
@@ -101,6 +189,7 @@ export function validateNeedsYouFields(type, text, raw = {}) {
     ...(alts.length ? { alt: alts } : {}),
     ...(kind ? { kind } : {}),
     ...(gate ? { gate } : {}),
+    ...(gateAmbiguous ? { gateAmbiguous: true } : {}),
     ...(hasAction ? { action: validateOwnerAction(raw.action) } : {}),
   };
 }
