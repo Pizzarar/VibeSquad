@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
-import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { browserSkipReason, findBrowser, resolvePlaywright, serveDist, withBrowserSession, withStepTimeout } from "../scripts/ui-overlap/env.mjs";
 import { resolveManagedScratchRoot } from "../server/scratch-paths.mjs";
 
 const pw = resolvePlaywright({ npx: false });
@@ -359,7 +359,58 @@ async function textContrast(page, root) {
   }, root);
 }
 
-async function openDecideSession(t, { theme = "dark", skin = true, plain = false, width = 1920, height = 1040, logsOverride = null, mutate = null, decisionsFail = false, phone = false, session = null }, body) {
+// Share one Chromium browser, dist check, static server, and browser slot across all tests in this file (idea-4688).
+// Each openDecideSession call still creates and closes its own isolated BrowserContext (localStorage, routes, viewport, colorScheme).
+let sharedSession = null;
+let sharedSessionPromise = null;
+let releaseSharedSession = null;
+let sharedSessionDone = null;
+let sharedSessionAbort = null;
+
+async function closeSharedDecideSession() {
+  const release = releaseSharedSession;
+  const done = sharedSessionDone;
+  sharedSession = null;
+  sharedSessionPromise = null;
+  releaseSharedSession = null;
+  sharedSessionDone = null;
+  sharedSessionAbort = null;
+  release?.();
+  await done?.catch(() => {});
+}
+
+async function getSharedDecideSession() {
+  if (sharedSession && !sharedSession.browser?.isConnected?.()) {
+    await closeSharedDecideSession();
+  }
+  if (!sharedSessionPromise) {
+    sharedSessionAbort = new AbortController();
+    sharedSessionPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      const done = withBrowserSession(
+        { signal: sharedSessionAbort.signal, workTimeoutMs: 0, chromium: pw.chromium, exe, serve: serveDist },
+        async (session) => {
+          sharedSession = session;
+          settled = true;
+          resolve(session);
+          await new Promise((r) => { releaseSharedSession = r; });
+        },
+      );
+      sharedSessionDone = done;
+      done.catch((err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+    });
+  }
+  return sharedSessionPromise;
+}
+
+test.after(closeSharedDecideSession);
+
+async function openDecideSession(t, { theme = "dark", skin = true, plain = false, width = 1920, height = 1040, logsOverride = null, mutate = null, decisionsFail = false, phone = false }, body) {
   const now = Date.now();
   const fx = makeFixture(now);
   if (logsOverride) fx.logsProjA = logsOverride(now);
@@ -468,14 +519,12 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
     }
   };
 
-  if (session) {
-    await runWith(session);
-    return;
-  }
-  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, runWith);
+  const session = await getSharedDecideSession();
+  // Start per-test deadline only after the shared browser session and slot are ready (idea-4522 / idea-4688).
+  await withStepTimeout(t.name, () => runWith(session), 120_000, { signal: t.signal });
 }
 
-test("Decide final-mock: layout, lean box, See it, The feature, Go with all N picks, contrast, and shots", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: layout, lean box, See it, The feature, Go with all N picks, contrast, and shots", { skip }, async (t) => {
   fs.mkdirSync(SHOTS_DIR, { recursive: true });
 
   await openDecideSession(t, { theme: "dark", skin: true, width: 1920, height: 1040 }, async ({ page, postedAnswers, postedPermissions }) => {
@@ -690,76 +739,73 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
   });
 });
 
-// withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522 / idea-4688).
-// Reuse one browser session across isolated contexts in multi-scenario tests instead of launching Chromium 2-3x inside one timeout.
+// Per-test deadlines run inside openDecideSession after the shared browser session is ready (idea-4522 / idea-4688).
 test("Decide final-mock: light theme contrast & screenshot, plain fallback, skin-off unchanged", { skip }, async (t) => {
   fs.mkdirSync(SHOTS_DIR, { recursive: true });
 
-  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async (session) => {
-    // Light theme
-    await openDecideSession(t, { session, theme: "light", skin: true, width: 1920, height: 1040 }, async ({ page }) => {
-      await page.getByTestId("decide-mock-win").waitFor();
-      await page.getByTestId("decide-mock-lean-box-ny-att-1").waitFor();
-      await page.getByTestId("decide-mock-feature").waitFor();
-      await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
-      assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light", "light theme must actually be active");
+  // Light theme
+  await openDecideSession(t, { theme: "light", skin: true, width: 1920, height: 1040 }, async ({ page }) => {
+    await page.getByTestId("decide-mock-win").waitFor();
+    await page.getByTestId("decide-mock-lean-box-ny-att-1").waitFor();
+    await page.getByTestId("decide-mock-feature").waitFor();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light", "light theme must actually be active");
 
-      const lightShot = path.join(SHOTS_DIR, "decide-light-1920x1040.png");
-      await page.screenshot({ path: lightShot, fullPage: false });
+    const lightShot = path.join(SHOTS_DIR, "decide-light-1920x1040.png");
+    await page.screenshot({ path: lightShot, fullPage: false });
 
-      const lightContrast = await measureContrast(page, [
-        ".shell-v2-station-ramp-title",
-        ".bdd-mock-toolbar-note",
-        ".bdd-mock-q-title",
-        ".bdd-mock-q-sub",
-        ".bdd-mock-focus-title",
-        ".bdd-mock-decides",
-        ".bdd-mock-lean-kicker",
-        ".bdd-mock-lean-title",
-        ".bdd-mock-stage-label",
-        ".bdd-mock-section-title",
-      ]);
-      for (const c of lightContrast) {
-        assert.ok(c.ratio >= 4.5, `Light contrast ${c.sel} = ${c.ratio}:1 (${c.fg} on ${c.bg})`);
-      }
+    const lightContrast = await measureContrast(page, [
+      ".shell-v2-station-ramp-title",
+      ".bdd-mock-toolbar-note",
+      ".bdd-mock-q-title",
+      ".bdd-mock-q-sub",
+      ".bdd-mock-focus-title",
+      ".bdd-mock-decides",
+      ".bdd-mock-lean-kicker",
+      ".bdd-mock-lean-title",
+      ".bdd-mock-stage-label",
+      ".bdd-mock-section-title",
+    ]);
+    for (const c of lightContrast) {
+      assert.ok(c.ratio >= 4.5, `Light contrast ${c.sel} = ${c.ratio}:1 (${c.fg} on ${c.bg})`);
+    }
+  });
+
+  // Plain fallback
+  await openDecideSession(t, { theme: "dark", skin: true, plain: true, width: 1920, height: 1040 }, async ({ page }) => {
+    await page.getByTestId("decide-mock-win").waitFor();
+    await page.waitForFunction(() => (
+      document.documentElement.dataset.plain === "1"
+      && !!document.querySelector(".bdd-mock-frame")
+      && !!document.querySelector(".mock-rule")
+      && !!document.querySelector(".shell-v2-station-ramp-title")
+    ));
+    const plainCheck = await page.evaluate(() => {
+      const win = document.querySelector(".bdd-mock-frame");
+      const rule = document.querySelector(".mock-rule");
+      const title = document.querySelector(".shell-v2-station-ramp-title");
+      return {
+        dataPlain: document.documentElement.dataset.plain,
+        winBorderImage: win ? getComputedStyle(win).borderImageSource : "",
+        ruleHeight: rule ? getComputedStyle(rule).height : "",
+        titleShadow: title ? getComputedStyle(title).textShadow : "",
+      };
     });
+    assert.equal(plainCheck.dataPlain, "1");
+    assert.equal(plainCheck.winBorderImage, "none");
+    assert.equal(plainCheck.ruleHeight, "1px");
+    assert.equal(plainCheck.titleShadow, "none");
+    await page.screenshot({ path: path.join(SHOTS_DIR, "decide-plain-1920x1040.png"), fullPage: false });
+  });
 
-    // Plain fallback
-    await openDecideSession(t, { session, theme: "dark", skin: true, plain: true, width: 1920, height: 1040 }, async ({ page }) => {
-      await page.getByTestId("decide-mock-win").waitFor();
-      await page.waitForFunction(() => (
-        document.documentElement.dataset.plain === "1"
-        && !!document.querySelector(".bdd-mock-frame")
-        && !!document.querySelector(".mock-rule")
-        && !!document.querySelector(".shell-v2-station-ramp-title")
-      ));
-      const plainCheck = await page.evaluate(() => {
-        const win = document.querySelector(".bdd-mock-frame");
-        const rule = document.querySelector(".mock-rule");
-        const title = document.querySelector(".shell-v2-station-ramp-title");
-        return {
-          dataPlain: document.documentElement.dataset.plain,
-          winBorderImage: win ? getComputedStyle(win).borderImageSource : "",
-          ruleHeight: rule ? getComputedStyle(rule).height : "",
-          titleShadow: title ? getComputedStyle(title).textShadow : "",
-        };
-      });
-      assert.equal(plainCheck.dataPlain, "1");
-      assert.equal(plainCheck.winBorderImage, "none");
-      assert.equal(plainCheck.ruleHeight, "1px");
-      assert.equal(plainCheck.titleShadow, "none");
-      await page.screenshot({ path: path.join(SHOTS_DIR, "decide-plain-1920x1040.png"), fullPage: false });
-    });
-
-    // Skin OFF: classic Decide DOM unchanged
-    await openDecideSession(t, { session, theme: "dark", skin: false, width: 1440, height: 900 }, async ({ page }) => {
-      assert.equal(await page.getByTestId("decide-mock-win").count(), 0, "mock window absent when skin is off");
-      assert.equal(await page.getByTestId("boring-decision-feed").count(), 1, "classic decision feed renders when skin is off");
-    });
+  // Skin OFF: classic Decide DOM unchanged
+  await openDecideSession(t, { theme: "dark", skin: false, width: 1440, height: 900 }, async ({ page }) => {
+    assert.equal(await page.getByTestId("decide-mock-win").count(), 0, "mock window absent when skin is off");
+    assert.equal(await page.getByTestId("boring-decision-feed").count(), 1, "classic decision feed renders when skin is off");
   });
 });
 
-test("Decide final-mock: empty Already answered shows plain line while Finished work stays in More", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: empty Already answered shows plain line while Finished work stays in More", { skip }, async (t) => {
   await openDecideSession(
     t,
     {
@@ -823,33 +869,31 @@ test("Decide final-mock: filter counts match the title, name asleep projects, an
       { ...plainAsk("ny-sleep-2", "proj-c", "hub", "Sleeping question two?", now - 120_000), squadName: "Gamma Kit" },
     );
   };
-  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async (session) => {
-    await openDecideSession(t, { session, mutate: withSleeper }, async ({ page }) => {
-      await page.getByTestId("decide-mock-q-ny-att-1").waitFor();
-      await page.getByTestId("decide-mock-proposals-group").waitFor();
-      // Alpha: 4 questions + 1 proposal. Beta: 2 questions. Gamma is asleep, so the title and All projects leave its 2 out.
-      assert.deepEqual((await filterOptions(page)).map((o) => o.trim()), [
-        "All projects (7)", "Alpha App (5)", "Beta Tools (2)", "Gamma Kit (2, asleep)",
-      ]);
-      assert.match(await page.locator(".shell-v2-station-ramp-title").first().innerText(), /Decide: 7 waiting/);
-    });
+  await openDecideSession(t, { mutate: withSleeper }, async ({ page }) => {
+    await page.getByTestId("decide-mock-q-ny-att-1").waitFor();
+    await page.getByTestId("decide-mock-proposals-group").waitFor();
+    // Alpha: 4 questions + 1 proposal. Beta: 2 questions. Gamma is asleep, so the title and All projects leave its 2 out.
+    assert.deepEqual((await filterOptions(page)).map((o) => o.trim()), [
+      "All projects (7)", "Alpha App (5)", "Beta Tools (2)", "Gamma Kit (2, asleep)",
+    ]);
+    assert.match(await page.locator(".shell-v2-station-ramp-title").first().innerText(), /Decide: 7 waiting/);
+  });
 
-    await openDecideSession(t, { session, mutate: withSleeper, decisionsFail: true }, async ({ page }) => {
-      await page.getByTestId("decide-mock-project-filter").waitFor();
-      await page.waitForFunction(() => {
-        const opt = document.querySelector('[data-testid="decide-mock-project-filter"] option')?.textContent?.trim() ?? "";
-        const title = document.querySelector(".shell-v2-station-ramp-title")?.textContent ?? "";
-        return opt.includes("—") && /unknown/i.test(title);
-      });
-      const options = (await filterOptions(page)).map((o) => o.trim());
-      assert.equal(options[0], "All projects (—)");
-      for (const o of options) assert.match(o, /\(—(?:, asleep)?\)$/, `no number may be claimed while the list is unknown: ${o}`);
-      assert.match(await page.locator(".shell-v2-station-ramp-title").first().innerText(), /unknown/);
+  await openDecideSession(t, { mutate: withSleeper, decisionsFail: true }, async ({ page }) => {
+    await page.getByTestId("decide-mock-project-filter").waitFor();
+    await page.waitForFunction(() => {
+      const opt = document.querySelector('[data-testid="decide-mock-project-filter"] option')?.textContent?.trim() ?? "";
+      const title = document.querySelector(".shell-v2-station-ramp-title")?.textContent ?? "";
+      return opt.includes("—") && /unknown/i.test(title);
     });
+    const options = (await filterOptions(page)).map((o) => o.trim());
+    assert.equal(options[0], "All projects (—)");
+    for (const o of options) assert.match(o, /\(—(?:, asleep)?\)$/, `no number may be claimed while the list is unknown: ${o}`);
+    assert.match(await page.locator(".shell-v2-station-ramp-title").first().innerText(), /unknown/);
   });
 });
 
-test("Decide final-mock: every group is reachable at 1920x1040 and no question is listed twice", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: every group is reachable at 1920x1040 and no question is listed twice", { skip }, async (t) => {
   await openDecideSession(t, {
     mutate: (fx, now) => {
       crowd(fx, now);
@@ -900,7 +944,7 @@ test("Decide final-mock: every group is reachable at 1920x1040 and no question i
   });
 });
 
-test("Decide final-mock: blocked rows name the project once, in plain words, and none is dropped", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: blocked rows name the project once, in plain words, and none is dropped", { skip }, async (t) => {
   await openDecideSession(t, {
     mutate: (fx) => {
       fx.teams.teams[0].lanes.push({ id: "alpha-main", name: "Alpha App" });
@@ -923,7 +967,7 @@ test("Decide final-mock: blocked rows name the project once, in plain words, and
   });
 });
 
-test("Decide final-mock: agent rows keep mark and name on one line; Resume confirmation fits", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: agent rows keep mark and name on one line; Resume confirmation fits", { skip }, async (t) => {
   fs.mkdirSync(SHOTS_DIR, { recursive: true });
   await openDecideSession(t, {}, async ({ page }) => {
     const row = page.getByTestId("decide-waiting-in-chat-ag-perm");
@@ -955,7 +999,7 @@ test("Decide final-mock: agent rows keep mark and name on one line; Resume confi
   });
 });
 
-test("Decide final-mock: a feature in the same lane is not linked without a recorded id", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: a feature in the same lane is not linked without a recorded id", { skip }, async (t) => {
   await openDecideSession(t, {
     mutate: (fx, now) => fx.decisions.push(plainAsk("ny-lane-only", "proj-a", "combat", "Same lane, different feature?", now - 60_000)),
   }, async ({ page }) => {
@@ -967,7 +1011,7 @@ test("Decide final-mock: a feature in the same lane is not linked without a reco
   });
 });
 
-test("Decide final-mock: Go with all N sends exactly those N when N is more than 2", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: Go with all N sends exactly those N when N is more than 2", { skip }, async (t) => {
   await openDecideSession(t, {
     mutate: (fx, now) => {
       for (let i = 1; i <= 3; i++) fx.decisions.push(plainAsk(`ny-go-${i}`, i === 2 ? "proj-b" : "proj-a", i === 2 ? "panel" : "ui", `Extra pick ${i}?`, now - i * 60_000));
@@ -985,7 +1029,7 @@ test("Decide final-mock: Go with all N sends exactly those N when N is more than
 });
 
 for (const theme of ["dark", "light"]) {
-  test(`Decide final-mock: 320px fits and selected row, jump line and pick box stay readable (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+  test(`Decide final-mock: 320px fits and selected row, jump line and pick box stay readable (${theme})`, { skip }, async (t) => {
     fs.mkdirSync(SHOTS_DIR, { recursive: true });
     const sels = [
       ".bdd-mock-q-row.is-selected .bdd-mock-q-title", ".bdd-mock-q-row.is-selected .bdd-mock-q-sub", ".bdd-mock-q-row.is-selected .bdd-mock-q-age",
@@ -1043,7 +1087,7 @@ for (const theme of ["dark", "light"]) {
 }
 
 for (const theme of ["dark", "light"]) {
-  test(`Decide final-mock: every piece of text on the Plain page reads at 4.5:1 or better (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+  test(`Decide final-mock: every piece of text on the Plain page reads at 4.5:1 or better (${theme})`, { skip }, async (t) => {
     await openDecideSession(t, { theme, plain: true }, async ({ page }) => {
       await page.getByTestId("decide-mock-lean-box-ny-att-1").waitFor();
       await page.getByTestId("decide-mock-feature").waitFor();
@@ -1059,7 +1103,7 @@ for (const theme of ["dark", "light"]) {
 
 const shotsDir = () => { fs.mkdirSync(SHOTS_DIR, { recursive: true }); return SHOTS_DIR; };
 
-test("Decide final-mock: one tap answers, says who got it, and moves to the next question", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: one tap answers, says who got it, and moves to the next question", { skip }, async (t) => {
   await openDecideSession(t, {
     width: 1440, height: 900,
     mutate: (fx, now) => {
@@ -1090,7 +1134,7 @@ test("Decide final-mock: one tap answers, says who got it, and moves to the next
   });
 });
 
-test("Decide final-mock: Undo sends nothing; two quick answers go out once each and one can be taken back", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: Undo sends nothing; two quick answers go out once each and one can be taken back", { skip }, async (t) => {
   await openDecideSession(t, { mutate: (fx) => { fx.closeAnswered = true; } }, async ({ page, postedAnswers }) => {
     await page.getByTestId("boring-decision-alt-ny-att-1-1").dblclick({ delay: 5 }).catch(() => {});
     await page.getByTestId("decide-mock-undo-ny-att-1").click();
@@ -1112,7 +1156,7 @@ test("Decide final-mock: Undo sends nothing; two quick answers go out once each 
   });
 });
 
-test("Decide final-mock: an answer nobody could take stays open and says why", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: an answer nobody could take stays open and says why", { skip }, async (t) => {
   await openDecideSession(t, {
     mutate: (fx) => { fx.answerWith = (answers) => answers.map((a) => ({ id: a.id, choice: a.choice, status: "failed", error: "no live asker, lead or Buddy in that lane" })); },
   }, async ({ page, postedAnswers }) => {
@@ -1127,7 +1171,7 @@ test("Decide final-mock: an answer nobody could take stays open and says why", {
   });
 });
 
-test("Decide final-mock: questions that are probably settled are folded, uncounted and dismissed in one tap", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: questions that are probably settled are folded, uncounted and dismissed in one tap", { skip }, async (t) => {
   const HOUR = 3_600_000;
   await openDecideSession(t, {
     mutate: (fx, now) => {
@@ -1180,7 +1224,7 @@ const grantsFixture = (now) => [
 const TECHNICAL = /waiver|\blane\b|tier a|cross-family|revoke|roster|scratch ·|worktree ·|uses left \/|director/i;
 
 for (const theme of ["dark", "light"]) {
-  test(`Decide final-mock: More reads in plain words, nothing is cut off, a skip can be taken back (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+  test(`Decide final-mock: More reads in plain words, nothing is cut off, a skip can be taken back (${theme})`, { skip }, async (t) => {
     await openDecideSession(t, {
       theme,
       mutate: (fx, now) => {
@@ -1233,7 +1277,7 @@ for (const theme of ["dark", "light"]) {
     });
   });
 
-  test(`Decide final-mock: "Go with the 1 pick" fits and reads clearly (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+  test(`Decide final-mock: "Go with the 1 pick" fits and reads clearly (${theme})`, { skip }, async (t) => {
     await openDecideSession(t, { theme, mutate: (fx) => { fx.decisions = fx.decisions.filter((d) => d.id !== "ny-plain-2" && d.id !== "ny-override-4"); } }, async ({ page }) => {
       const go = page.getByTestId("decide-mock-go-all-picks");
       await go.waitFor();
@@ -1247,7 +1291,7 @@ for (const theme of ["dark", "light"]) {
     });
   });
 
-  test(`Decide final-mock: the sweep shows every folder before anything is deleted (${theme})`, { skip, timeout: 120_000 }, async (t) => {
+  test(`Decide final-mock: the sweep shows every folder before anything is deleted (${theme})`, { skip }, async (t) => {
     await openDecideSession(t, { theme, mutate: (fx) => { fx.ownerAction = () => ({ json: { ok: true, preview: sweepPreview(9) } }); } }, async ({ page, ownerCalls }) => {
       await page.getByTestId("decide-mock-q-ny-action-5").click();
       const card = page.locator(".bdd-mock-focus .boring-owner-action").first();
@@ -1273,7 +1317,7 @@ for (const theme of ["dark", "light"]) {
   });
 }
 
-test("Decide final-mock: a sweep preview that fails says so, and trying again works", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: a sweep preview that fails says so, and trying again works", { skip }, async (t) => {
   let answer;
   await openDecideSession(t, { mutate: (fx) => { fx.ownerAction = () => answer; } }, async ({ page }) => {
     await page.getByTestId("decide-mock-q-ny-action-5").click();
@@ -1304,7 +1348,7 @@ test("Decide final-mock: a sweep preview that fails says so, and trying again wo
   });
 });
 
-test("Decide final-mock: the sweep result says in plain words what was kept and why", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: the sweep result says in plain words what was kept and why", { skip }, async (t) => {
   const preview = sweepPreview(3);
   await openDecideSession(t, {
     mutate: (fx) => {
@@ -1330,7 +1374,7 @@ test("Decide final-mock: the sweep result says in plain words what was kept and 
   });
 });
 
-test("Decide final-mock: review skips say when they are empty, cannot load, or cannot be taken back", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: review skips say when they are empty, cannot load, or cannot be taken back", { skip }, async (t) => {
   await openDecideSession(t, { mutate: (fx) => { fx.grantsFail = true; fx.takeBackFails = true; } }, async ({ page, fx }) => {
     await page.getByTestId("decide-more-fold").locator(":scope > summary").click();
     const skips = page.locator(".boring-waiver-panel");
@@ -1349,7 +1393,7 @@ test("Decide final-mock: review skips say when they are empty, cannot load, or c
   });
 });
 
-test("Decide final-mock: a question that asks for a review skip reads in plain words", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: a question that asks for a review skip reads in plain words", { skip }, async (t) => {
   const target = { team: "proj-a", lane: "ui", reason: "Only one AI is up", branch: "toolbar-bevel" };
   const reply = (existingGrants) => ({ json: { ok: true, preview: { cardId: "ny-action-5", verb: "review-waiver", previewHash: "w1", targets: [target], reviewerGate: "Tier A reviewer independence", expiresAfterMs: DAY, maxUses: 1, existingGrants } } });
   await openDecideSession(t, {
@@ -1371,7 +1415,7 @@ test("Decide final-mock: a question that asks for a review skip reads in plain w
   });
 });
 
-test("Decide final-mock: See it > Open opens a real web picture in a new tab", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: See it > Open opens a real web picture in a new tab", { skip }, async (t) => {
   const url = "http://pictures.test/shot.png";
   await openDecideSession(t, {
     mutate: (fx) => {
@@ -1391,7 +1435,7 @@ test("Decide final-mock: See it > Open opens a real web picture in a new tab", {
 });
 
 for (const phone of [false, true]) {
-  test(`Decide final-mock: proposal rows give their limits in ${phone ? "the phone's own" : "plain"} words`, { skip, timeout: 120_000 }, async (t) => {
+  test(`Decide final-mock: proposal rows give their limits in ${phone ? "the phone's own" : "plain"} words`, { skip }, async (t) => {
     const mutate = (fx) => { fx.proposals.items[0].proposal.promise.spendingLimit = { maxUnits: 11, maxTokens: 2e6, maxMinutes: 30 }; };
     await openDecideSession(t, { mutate, ...(phone ? { width: 390, height: 800, phone } : {}) }, async ({ page }) => {
       const row = page.getByTestId("decide-mock-proposals-group").getByTestId("decide-mock-proposals-btn");
@@ -1403,7 +1447,7 @@ for (const phone of [false, true]) {
   });
 }
 
-test("Decide final-mock: a phone with the new look on keeps its own words and the skip form", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: a phone with the new look on keeps its own words and the skip form", { skip }, async (t) => {
   await openDecideSession(t, { width: 390, height: 800, phone: true, mutate: (fx, now) => { fx.grants = grantsFixture(now); } }, async ({ page }) => {
     await page.getByTestId("decide-more-fold").locator(":scope > summary").click();
     const skips = page.locator(".boring-waiver-panel");
