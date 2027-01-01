@@ -67,6 +67,32 @@ test("laneMenuItems computes handles and filters by handle, code or name", () =>
   assert.deepEqual(C.laneMenuItems(lanes, "nope").map((i) => i.laneId), []);
 });
 
+test("laneMenuItems survives partial roster data across @, @b, and @bug queries", () => {
+  const partial = [
+    { id: "art", code: "Art" }, // missing name
+    { code: "UIP" }, // missing id and name
+    { id: "no-code-no-name" }, // missing name and code
+    { name: "Orphan Only Name" }, // missing id and code -> skipped (no bare "@")
+    { id: "ws-code", code: "   ", name: "Whitespace Code" },
+    { id: "bug-chaser", name: "Bug Chaser", code: "Bug" },
+    null,
+    undefined,
+  ];
+  assert.deepEqual(
+    C.laneMenuItems(partial, "").map((i) => i.handle),
+    ["@art", "@uip", "@no-", "@ws-", "@bug"],
+  );
+  assert.equal(C.laneMenuItems(partial, "")[0].hint, "art");
+  assert.equal(C.laneMenuItems(partial, "")[1].hint, "@uip");
+  assert.deepEqual(C.laneMenuItems(partial, "b").map((i) => i.handle), ["@bug"]);
+  assert.deepEqual(C.laneMenuItems(partial, "bug").map((i) => i.handle), ["@bug"]);
+  assert.deepEqual(C.laneMenuItems(partial, "@b").map((i) => i.handle), ["@bug"]);
+  assert.deepEqual(C.laneMenuItems(partial, "zzz"), []);
+  assert.deepEqual(C.laneMenuItems(partial, null).map((i) => i.handle), ["@art", "@uip", "@no-", "@ws-", "@bug"]);
+  assert.deepEqual(C.laneMenuItems(null, "b"), []);
+  assert.deepEqual(C.laneMenuItems(undefined, "b"), []);
+});
+
 // ---------------------------------------------------------------------------
 // CLI: vs spec / vs task resolve `@bug` -> bug-chaser
 // ---------------------------------------------------------------------------

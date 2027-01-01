@@ -123,22 +123,30 @@ export type LaneMenuItem = { handle: string; laneId: string; name: string; hint:
 
 /** `@<code>` handles for the Composer `@` autocomplete: one item per lane, filtered by handle / id / name. */
 export function laneMenuItems(
-  lanes: Array<{ id: string; name: string; code?: string }>,
+  lanes: Array<{ id?: string | null; name?: string | null; code?: string | null } | null | undefined>,
   query = "",
 ): LaneMenuItem[] {
-  const q = query.trim().toLowerCase();
-  return lanes
-    .map((lane) => {
-      const handle = "@" + String(lane.code || lane.id.slice(0, 3)).toLowerCase();
-      return { handle, laneId: lane.id, name: lane.name, hint: `${lane.name} (${lane.id})` };
-    })
-    .filter(
-      (item) =>
-        !q ||
-        item.handle.toLowerCase().includes(q) ||
-        item.laneId.toLowerCase().includes(q) ||
-        item.name.toLowerCase().includes(q),
-    );
+  if (!Array.isArray(lanes)) return [];
+  const q = String(query ?? "").trim().toLowerCase();
+  const out: LaneMenuItem[] = [];
+  for (const lane of lanes) {
+    if (!lane || typeof lane !== "object") continue;
+    const laneId = typeof lane.id === "string" ? lane.id.trim() : "";
+    const name = typeof lane.name === "string" ? lane.name.trim() : "";
+    const code = typeof lane.code === "string" ? lane.code.trim() : "";
+    const stem = code || laneId.slice(0, 3);
+    if (!stem) continue;
+    const handle = "@" + stem.toLowerCase();
+    const hint = name && laneId ? `${name} (${laneId})` : name || laneId || handle;
+    if (
+      q &&
+      !handle.toLowerCase().includes(q) &&
+      !laneId.toLowerCase().includes(q) &&
+      !name.toLowerCase().includes(q)
+    ) continue;
+    out.push({ handle, laneId, name, hint });
+  }
+  return out;
 }
 
 // ── Project tab: rules discovery ────────────────────────────────────────────

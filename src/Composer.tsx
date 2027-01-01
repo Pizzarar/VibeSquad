@@ -335,7 +335,7 @@ export function Composer({
   const ctxGroups = mention && !urlItem ? ctxGroupsFor(mention.query) : [];
   const myLabels = (agent.labels ?? {}) as Record<string, string>;
   const lane = myLabels.lane;
-  const mySquad = getTeams().find((t) => t.id === myLabels.team);
+  const mySquad = getTeams().find((t) => t?.id === myLabels.team);
   const laneEntries: MentionEntry[] = mention && !urlItem && mySquad
     ? laneMenuItems(mySquad.lanes ?? [], mention.query).slice(0, 6).map((l) => ({ path: l.handle.slice(1), kind: "file" as const }))
     : [];
@@ -371,10 +371,10 @@ export function Composer({
       return;
     }
     let cancelled = false;
-    const toEntry = (e: { path?: string; kind?: string } | string): MentionEntry =>
+    const toEntry = (e: { path?: string; kind?: string } | string | null | undefined): MentionEntry =>
       typeof e === "string"
         ? { path: e.replace(/\/+$/, ""), kind: e.endsWith("/") ? "directory" : "file" }
-        : { path: e.path ?? "", kind: e.kind === "directory" ? "directory" : "file" };
+        : { path: typeof e?.path === "string" ? e.path : "", kind: e?.kind === "directory" ? "directory" : "file" };
     const cwd = agent.cwd ?? "";
     // Fuzzy suggestions can take 15s+ on a big repo with a busy daemon, so list the query's parent
     // folder in parallel (cached per folder) and use it when suggestions miss the deadline.
@@ -382,7 +382,7 @@ export function Composer({
     const key = `${cwd}\n${dir}`;
     let listing = listingCache.get(key);
     if (!listing) {
-      listing = vsListDirectory(cwd, dir).then((r) => r.entries.map(toEntry));
+      listing = vsListDirectory(cwd, dir).then((r) => (Array.isArray(r?.entries) ? r.entries.map(toEntry).filter((e) => e.path) : []));
       listingCache.set(key, listing);
       listing.catch(() => listingCache.delete(key));
       setTimeout(() => listingCache.delete(key), 30_000);

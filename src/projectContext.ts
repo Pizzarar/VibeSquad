@@ -83,8 +83,8 @@ export function mentionLabel(e: MentionEntry): string {
 
 /** Entries matching the @ query, folders first so `@docs` offers `docs/` before files inside it. */
 export function filterMentionEntries(entries: MentionEntry[], query: string): MentionEntry[] {
-  const q = query.toLowerCase().replace(/\/+$/, "");
-  const hit = entries.filter((e) => e.path.toLowerCase().includes(q));
+  const q = String(query ?? "").toLowerCase().replace(/\/+$/, "");
+  const hit = (Array.isArray(entries) ? entries : []).filter((e) => typeof e?.path === "string" && e.path.toLowerCase().includes(q));
   return [...hit.filter((e) => e.kind === "directory"), ...hit.filter((e) => e.kind !== "directory")].slice(0, 8);
 }
 
@@ -106,9 +106,9 @@ export function parentDirOf(query: string): string {
 
 /** Filter one folder's listing by the last segment of the @ query (prefix matches first). */
 export function filterListing(entries: MentionEntry[], query: string): MentionEntry[] {
-  const leaf = query.replace(/\\/g, "/").split("/").pop()!.toLowerCase();
-  const name = (e: MentionEntry) => (e.path.split("/").pop() ?? "").toLowerCase();
-  const hits = entries.filter((e) => name(e).includes(leaf) && name(e) !== ".git");
+  const leaf = String(query ?? "").replace(/\\/g, "/").split("/").pop()!.toLowerCase();
+  const name = (e: MentionEntry) => (typeof e?.path === "string" ? e.path.split("/").pop() ?? "" : "").toLowerCase();
+  const hits = (Array.isArray(entries) ? entries : []).filter((e) => typeof e?.path === "string" && name(e).includes(leaf) && name(e) !== ".git");
   const pre = hits.filter((e) => name(e).startsWith(leaf));
   return filterMentionEntries([...pre, ...hits.filter((e) => !pre.includes(e))], "");
 }

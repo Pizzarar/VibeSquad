@@ -177,3 +177,21 @@ test("resolveMentionEntries: one shared deadline, failed flag, hung listing evic
   assert.equal((await C.resolveMentionEntries(Promise.resolve(e), hang(), 60)).failed, false);
   assert.equal((await C.resolveMentionEntries(Promise.resolve([]), Promise.resolve([]), 60)).failed, false);
 });
+
+test("filterMentionEntries and filterListing survive partial or malformed entries", () => {
+  const entries = [
+    { kind: "file" },
+    null,
+    undefined,
+    { path: "src/bug.ts", kind: "file" },
+    { path: "bugs", kind: "directory" },
+  ];
+  assert.deepEqual(C.filterMentionEntries(entries, "b").map((e) => e.path), ["bugs", "src/bug.ts"]);
+  assert.deepEqual(C.filterMentionEntries(entries, "bug").map((e) => e.path), ["bugs", "src/bug.ts"]);
+  assert.deepEqual(C.filterMentionEntries(entries, null).map((e) => e.path), ["bugs", "src/bug.ts"]);
+  assert.deepEqual(C.filterMentionEntries(null, "b"), []);
+  assert.deepEqual(C.filterListing(entries, "b").map((e) => e.path), ["bugs", "src/bug.ts"]);
+  assert.deepEqual(C.filterListing(entries, "bug").map((e) => e.path), ["bugs", "src/bug.ts"]);
+  assert.deepEqual(C.filterListing(entries, null).map((e) => e.path), ["bugs", "src/bug.ts"]);
+  assert.deepEqual(C.filterListing(null, "b"), []);
+});
