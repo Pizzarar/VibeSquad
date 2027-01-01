@@ -7,10 +7,11 @@ import test from "node:test";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { buildContextChips } from "../server/context-chips.mjs";
 import { CAPPED_HANDOFF_LABEL, createLeadHandoffCoordinator, pilotLaneChipsFor, pilotWork } from "../server/lead-handoff.mjs";
-import { createOneChatContinuity, findUnattendedActiveWork, selectLiveLead } from "../server/one-chat-continuity.mjs";
+import { createOneChatContinuity, findUnattendedActiveWork, selectLiveLead, startOneChatContinuity } from "../server/one-chat-continuity.mjs";
 import { withReplyLane } from "../server/owner-replies.mjs";
 import {
   allocateSlots,
+  checkpointWork,
   createWork,
   getWork,
   holdHere,
@@ -483,20 +484,25 @@ test("M2 (P2): real needs-you & permission hard gates scope to affected work wit
   assert.equal(sent.length, 2);
 });
 
-test("M3 (P1): bounded rearm with exponential backoff after no-progress idle and single visible escalation (no endless wakes)", async (t) => {
-  const { opts, sent, logs, setAgents, makeLoop } = setup(t);
+test("M3 (P1): bounded rearm with exponential backoff after no-progress idle and single Overlord escalation (no endless wakes)", async (t) => {
+  const { opts, sent, logs, setAgents, makeLoop } = setup(t, {
+    lanes: [
+      { id: "site", isHub: true, controller: "one-chat" },
+      { id: "art", controller: "one-chat" },
+      { id: "web", controller: "classic" },
+    ],
+  });
   let clock = 1_700_000_000_000;
-  const escalations = [];
 
   const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "stalled job" }, opts);
-  setAgents([mkLead("lead-1", { status: "idle" })]);
+  const hubLead = mkLead("lead-hub", { lane: "site", status: "idle" });
+  setAgents([hubLead, mkLead("lead-1", { status: "idle" })]);
 
   const loop = makeLoop({
     now: () => clock,
     rearmBaseMs: 5 * 60_000,
     rearmMaxMs: 30 * 60_000,
     maxWakeAttempts: 3,
-    onEscalate: (info) => escalations.push(info),
   });
 
   // Attempt 1 (initial wake).
@@ -504,15 +510,15 @@ test("M3 (P1): bounded rearm with exponential backoff after no-progress idle and
   assert.equal(r1.length, 1);
   assert.equal(r1[0].action, "continue");
   assert.equal(r1[0].attempt, 1);
-  assert.equal(sent.length, 1);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 1);
 
   // Lead turns busy then idle again without changing jobA -> before 5m backoff, no wake.
-  setAgents([mkLead("lead-1", { status: "running" })]);
+  setAgents([hubLead, mkLead("lead-1", { status: "running" })]);
   assert.deepEqual(await loop.tick(), []);
-  setAgents([mkLead("lead-1", { status: "idle" })]);
+  setAgents([hubLead, mkLead("lead-1", { status: "idle" })]);
   clock += 4 * 60_000;
   assert.deepEqual(await loop.tick(), []);
-  assert.equal(sent.length, 1);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 1);
 
   // At +5m: attempt 2 (rearm 1).
   clock += 1 * 60_000;
@@ -520,7 +526,7 @@ test("M3 (P1): bounded rearm with exponential backoff after no-progress idle and
   assert.equal(r2.length, 1);
   assert.equal(r2[0].action, "rearm");
   assert.equal(r2[0].attempt, 2);
-  assert.equal(sent.length, 2);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 2);
   assert.match(sent[1].text, /re-arm 2\/3/);
 
   // Backoff doubles to 10m -> at +9m, no wake; at +10m, attempt 3 (rearm 2).
@@ -531,24 +537,28 @@ test("M3 (P1): bounded rearm with exponential backoff after no-progress idle and
   assert.equal(r3.length, 1);
   assert.equal(r3[0].action, "rearm");
   assert.equal(r3[0].attempt, 3);
-  assert.equal(sent.length, 3);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 3);
 
-  // After maxWakeAttempts (3), backoff doubles to 20m -> emits visible escalation ONCE, no 4th wake.
+  // After maxWakeAttempts (3), backoff doubles to 20m -> delivers escalation ONCE to hub/Overlord, no 4th wake.
   clock += 20 * 60_000;
   const r4 = await loop.tick();
   assert.equal(r4.length, 1);
   assert.equal(r4[0].action, "escalate");
+  assert.equal(r4[0].delivered, true);
+  assert.equal(r4[0].recipientId, "lead-hub");
   assert.equal(r4[0].attempts, 3);
   assert.deepEqual(r4[0].workIds, [jobA.workId]);
-  assert.equal(sent.length, 3, "escalation must not send an endless wake");
-  assert.equal(escalations.length, 1);
-  assert.ok(logs.some((l) => l.type === "blocker" && l.text.includes("one-chat-stalled")));
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 3, "escalation must not send an endless wake to stalled lead");
+  const hubAlerts = sent.filter((s) => s.id === "lead-hub");
+  assert.equal(hubAlerts.length, 1, "escalation must be delivered once to hub/Overlord");
+  assert.match(hubAlerts[0].text, new RegExp(jobA.workId));
+  assert.ok(logs.some((l) => l.type === "blocker" && l.text.includes("one-chat-stalled") && l.refs?.includes(jobA.workId)));
 
   // 6 hours later: still 0 additional wakes and 0 duplicate escalations.
   clock += 6 * 60 * 60_000;
   assert.deepEqual(await loop.tick(), []);
-  assert.equal(sent.length, 3);
-  assert.equal(escalations.length, 1);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 3);
+  assert.equal(sent.filter((s) => s.id === "lead-hub").length, 1);
 });
 
 test("M4 (P5): routes project work without feature leads to single project lead preserving scope without persistent lane conversion", async (t) => {
@@ -634,12 +644,18 @@ test("L1 (P3): pre-send fresh snapshot aborts duplicate dispatch and includes ne
   assert.match(sent[0].text, /- worker w-b-mid/, "freshly started worker must appear in context chips");
 });
 
-test("H1 (rn-8174ce595372): tagged idle finished worker cannot hide job forever (bounded grace, backoff rearm, single escalation over 10h fake clock, no live duplication, preserves holds)", async (t) => {
-  const { opts, sent, logs, setAgents, makeLoop } = setup(t);
+test("H1 (rn-8174ce595372): tagged idle finished worker cannot hide job forever (bounded grace, backoff rearm, single Overlord escalation over 10h fake clock, no live duplication, preserves holds)", async (t) => {
+  const { opts, sent, logs, setAgents, makeLoop } = setup(t, {
+    lanes: [
+      { id: "site", isHub: true, controller: "one-chat" },
+      { id: "art", controller: "one-chat" },
+      { id: "web", controller: "classic" },
+    ],
+  });
   let clock = 1_700_000_000_000;
-  const escalations = [];
 
   const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "job A" }, opts);
+  const hubLead = mkLead("lead-hub", { lane: "site", status: "idle" });
   const lead = mkLead("lead-1");
   const loop = makeLoop({
     now: () => clock,
@@ -647,12 +663,11 @@ test("H1 (rn-8174ce595372): tagged idle finished worker cannot hide job forever 
     rearmMaxMs: 30 * 60_000,
     maxWakeAttempts: 3,
     workerIdleGraceMs: 2 * 60_000,
-    onEscalate: (info) => escalations.push(info),
   });
 
   // 1) Actively running/working/waiting/compacting tagged worker covers its job (never duplicates live work).
   for (const status of ["running", "working", "waiting", "compacting"]) {
-    setAgents([lead, mkWorker(`w-${status}`, { status, workId: jobA.workId })]);
+    setAgents([hubLead, lead, mkWorker(`w-${status}`, { status, workId: jobA.workId })]);
     assert.deepEqual(await loop.tick(), [], `active tagged worker in status=${status} must cover its job`);
   }
   assert.equal(sent.length, 0);
@@ -678,7 +693,7 @@ test("H1 (rn-8174ce595372): tagged idle finished worker cannot hide job forever 
 
   // 2) Tagged worker finishes turn -> status=idle: bounded 2m grace prevents immediate wake, then wakes/rearms/escalates.
   const idleWorker = { ...mkWorker("w-idle-a", { status: "idle", workId: jobA.workId }), lastProgressAt: new Date(clock).toISOString() };
-  setAgents([lead, idleWorker]);
+  setAgents([hubLead, lead, idleWorker]);
 
   // Within 2m grace -> no premature wake.
   assert.deepEqual(await loop.tick(), [], "within bounded idle grace, tagged worker temporarily covers job");
@@ -693,7 +708,7 @@ test("H1 (rn-8174ce595372): tagged idle finished worker cannot hide job forever 
   assert.equal(r1[0].action, "continue");
   assert.equal(r1[0].attempt, 1);
   assert.deepEqual(r1[0].workIds, [jobA.workId]);
-  assert.equal(sent.length, 1);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 1);
 
   // Backoff 5m -> attempt 2 (rearm 2/3).
   clock += 5 * 60_000;
@@ -701,7 +716,7 @@ test("H1 (rn-8174ce595372): tagged idle finished worker cannot hide job forever 
   assert.equal(r2.length, 1);
   assert.equal(r2[0].action, "rearm");
   assert.equal(r2[0].attempt, 2);
-  assert.equal(sent.length, 2);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 2);
 
   // Backoff 10m -> attempt 3 (rearm 3/3).
   clock += 10 * 60_000;
@@ -709,41 +724,43 @@ test("H1 (rn-8174ce595372): tagged idle finished worker cannot hide job forever 
   assert.equal(r3.length, 1);
   assert.equal(r3[0].action, "rearm");
   assert.equal(r3[0].attempt, 3);
-  assert.equal(sent.length, 3);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 3);
 
-  // Backoff 20m -> single visible escalation, no 4th wake.
+  // Backoff 20m -> single delivered Overlord escalation, no 4th wake.
   clock += 20 * 60_000;
   const r4 = await loop.tick();
   assert.equal(r4.length, 1);
   assert.equal(r4[0].action, "escalate");
+  assert.equal(r4[0].delivered, true);
+  assert.equal(r4[0].recipientId, "lead-hub");
   assert.equal(r4[0].attempts, 3);
   assert.deepEqual(r4[0].workIds, [jobA.workId]);
-  assert.equal(sent.length, 3);
-  assert.equal(escalations.length, 1);
-  assert.ok(logs.some((l) => l.type === "blocker" && l.text.includes("one-chat-stalled")));
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 3);
+  assert.equal(sent.filter((s) => s.id === "lead-hub").length, 1);
+  assert.ok(logs.some((l) => l.type === "blocker" && l.text.includes("one-chat-stalled") && l.refs?.includes(jobA.workId)));
 
   // Advance 10h fake clock in 30m steps -> 0 extra wakes and 0 duplicate escalations.
   for (let i = 0; i < 20; i += 1) {
     clock += 30 * 60_000;
     assert.deepEqual(await loop.tick(), [], `no extra wake/escalation during 10h window (step ${i + 1})`);
   }
-  assert.equal(sent.length, 3);
-  assert.equal(escalations.length, 1);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 3);
+  assert.equal(sent.filter((s) => s.id === "lead-hub").length, 1);
 
   // 3) Project hold is NEVER overridden even when tagged worker has been idle past grace.
   const jobHeld = await createWork({ ...scope, kind: "explore", state: "active", nextAction: "held job" }, opts);
   await holdHere({ project: "site" }, opts);
   const oldIdleWorker = { ...mkWorker("w-old-idle", { status: "idle", workId: jobHeld.workId }), lastProgressAt: new Date(clock - 10 * 60_000).toISOString() };
-  setAgents([lead, oldIdleWorker]);
+  setAgents([hubLead, lead, oldIdleWorker]);
   const holdLoop = makeLoop({ now: () => clock, stateFile: null });
   assert.deepEqual(await holdLoop.tick(), [], "project hold must never be overridden by idle worker expiry");
-  assert.equal(sent.length, 3);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 3);
   await unhold({ project: "site" }, opts);
 
   // 4) If tagged worker resumes running, live work is never duplicated.
-  setAgents([lead, mkWorker("w-old-idle", { status: "running", workId: jobHeld.workId }), mkWorker("w-idle-a", { status: "running", workId: jobA.workId })]);
+  setAgents([hubLead, lead, mkWorker("w-old-idle", { status: "running", workId: jobHeld.workId }), mkWorker("w-idle-a", { status: "running", workId: jobA.workId })]);
   assert.deepEqual(await holdLoop.tick(), [], "resumed running workers must never be duplicated");
-  assert.equal(sent.length, 3);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 3);
 });
 
 test("M1 (rn-8174ce595372): stale lead vs.work-id must never narrow lane-wide owner question on A+B; only explicit refs or trusted worker tags scope", async (t) => {
@@ -817,13 +834,14 @@ test("M1 (rn-8174ce595372): stale lead vs.work-id must never narrow lane-wide ow
   assert.equal(sent.length, 2);
 });
 
-test("L1 (rn-8174ce595372): failed send for first destination is isolated so second destination still wakes cleanly without duplicate", async (t) => {
+test("L1 (rn-8174ce595372): failed send for first destination is isolated and backed off so second destination still wakes cleanly without duplicate", async (t) => {
   const { opts, sent, setAgents, makeLoop } = setup(t, {
     lanes: [
       { id: "art", controller: "one-chat" },
       { id: "ops", controller: "one-chat" },
     ],
   });
+  let clock = 1_700_000_000_000;
 
   const jobArt = await createWork({ project: "site", lane: "art", kind: "deliver", state: "active", nextAction: "art task" }, opts);
   const jobOps = await createWork({ project: "site", lane: "ops", kind: "explore", state: "active", nextAction: "ops task" }, opts);
@@ -833,6 +851,8 @@ test("L1 (rn-8174ce595372): failed send for first destination is isolated so sec
 
   let failFirst = true;
   const loop = makeLoop({
+    now: () => clock,
+    sendFailBaseMs: 60_000,
     send: async (id, text, sendOpts) => {
       if (id === "lead-art" && failFirst) {
         throw new Error("transient runner transport error");
@@ -850,8 +870,14 @@ test("L1 (rn-8174ce595372): failed send for first destination is isolated so sec
   assert.equal(sent.length, 1);
   assert.equal(sent[0].id, "lead-ops");
 
-  // Tick 2: transport recovers -> lead-art wakes cleanly, lead-ops is NOT duplicated.
+  // Immediate tick within backoff: lead-art is backed off (not spammed every 15s), lead-ops not duplicated.
   failFirst = false;
+  clock += 15_000;
+  assert.deepEqual(await loop.tick(), []);
+  assert.equal(sent.length, 1);
+
+  // After backoff elapses (60s) and transport recovered -> lead-art wakes cleanly, lead-ops is NOT duplicated.
+  clock += 45_000;
   const r2 = await loop.tick();
   assert.equal(r2.length, 1);
   assert.equal(r2[0].leadId, "lead-art");
@@ -861,11 +887,18 @@ test("L1 (rn-8174ce595372): failed send for first destination is isolated so sec
 });
 
 test("L2 (rn-8174ce595372): empty boot roster after restart cannot wipe durable retry/escalation history", async (t) => {
-  const { homeDir, opts, sent, setAgents, makeLoop } = setup(t);
+  const { homeDir, opts, sent, setAgents, makeLoop } = setup(t, {
+    lanes: [
+      { id: "site", isHub: true, controller: "one-chat" },
+      { id: "art", controller: "one-chat" },
+      { id: "web", controller: "classic" },
+    ],
+  });
   let clock = 1_700_000_000_000;
   const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "durable job" }, opts);
+  const hubLead = mkLead("lead-hub", { lane: "site" });
   const lead = mkLead("lead-1");
-  setAgents([lead]);
+  setAgents([hubLead, lead]);
 
   const loop1 = makeLoop({
     now: () => clock,
@@ -874,13 +907,17 @@ test("L2 (rn-8174ce595372): empty boot roster after restart cannot wipe durable 
     maxWakeAttempts: 2,
   });
 
-  // Reach attempt 2 and escalation before restart.
+  // Reach attempt 2 and Overlord escalation before restart.
   assert.equal((await loop1.tick())[0].attempt, 1);
   clock += 5 * 60_000;
   assert.equal((await loop1.tick())[0].attempt, 2);
   clock += 10 * 60_000;
-  assert.equal((await loop1.tick())[0].action, "escalate");
-  assert.equal(sent.length, 2);
+  const esc = await loop1.tick();
+  assert.equal(esc[0].action, "escalate");
+  assert.equal(esc[0].delivered, true);
+  assert.equal(esc[0].recipientId, "lead-hub");
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 2);
+  assert.equal(sent.filter((s) => s.id === "lead-hub").length, 1);
 
   // Server restarts -> new continuity instance boots while runner roster is temporarily empty [].
   clock += 5_000;
@@ -893,16 +930,18 @@ test("L2 (rn-8174ce595372): empty boot roster after restart cannot wipe durable 
   });
   assert.deepEqual(await loop2.tick(), []);
 
-  // Durable state file MUST still preserve site/art retry/escalation record.
+  // Durable state file MUST still preserve per-work retry/escalation record.
   const persisted = JSON.parse(readFileSync(join(homeDir, "runner", "one-chat-continuity.json"), "utf8"));
-  assert.ok(persisted.notified["site/art"], "empty boot roster must not wipe durable retry history");
-  assert.ok(persisted.notified["site/art"].escalatedAt != null, "escalatedAt must survive empty boot roster");
+  const keyA = `site::${jobA.workId}`;
+  assert.ok(persisted.workNotified?.[keyA], "empty boot roster must not wipe durable per-work retry history");
+  assert.ok(persisted.workNotified[keyA].escalatedAt != null, "escalatedAt must survive empty boot roster");
 
   // Roster populates after boot -> must NOT re-wake or duplicate escalation.
   clock += 15_000;
-  setAgents([lead]);
+  setAgents([hubLead, lead]);
   assert.deepEqual(await loop2.tick(), [], "populated roster after empty boot must preserve escalation and not re-wake");
-  assert.equal(sent.length, 2);
+  assert.equal(sent.filter((s) => s.id === "lead-1").length, 2);
+  assert.equal(sent.filter((s) => s.id === "lead-hub").length, 1);
   assert.equal(getWork(jobA.workId, opts).state, "active");
 });
 
@@ -974,4 +1013,424 @@ test("L3 (P6 + allocate churn + leader selection): persists wake state across re
   const instance2 = makeLoop({ now: () => nowMs + 10_000 });
   assert.deepEqual(await instance2.tick(), [], "post-restart instance must restore persisted wake state and not repeat wake");
   assert.equal(sent.length, 1);
+});
+
+test("H1 + L2 (rn-f6f89ae681c2): S3 10h 15s-tick ping-pong (no timestamps) stays <=3 normal wakes + 1 delivered Overlord escalation across coverage, restart, unrelated work churn, and resets on fresh progress", async (t) => {
+  const { homeDir, opts, sent, logs, setAgents, makeLoop } = setup(t, {
+    lanes: [
+      { id: "site", isHub: true, controller: "one-chat" },
+      { id: "art", controller: "one-chat" },
+    ],
+  });
+  let clock = 1_700_000_000_000;
+  const startClock = clock;
+  const TICK_MS = 15_000;
+  const TEN_HOURS_TICKS = (10 * 60 * 60_000) / TICK_MS; // 2400 ticks
+
+  const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "blocked on capped reviewer" }, opts);
+  const hubLead = mkLead("lead-hub", { lane: "site", status: "idle" });
+  const artLead = mkLead("lead-art", { lane: "art", status: "idle" });
+
+  // Tagged worker with NO timestamps (mirrors real runner listAgents for idle workers).
+  let workerRunningUntil = 0;
+  const makeRoster = () => {
+    const wStatus = clock < workerRunningUntil ? "running" : "idle";
+    return [hubLead, artLead, mkWorker("w-s3", { status: wStatus, workId: jobA.workId, parentId: "lead-art" })];
+  };
+  setAgents(makeRoster());
+
+  const makeS3Loop = () =>
+    makeLoop({
+      now: () => clock,
+      rearmBaseMs: 5 * 60_000,
+      rearmMaxMs: 30 * 60_000,
+      maxWakeAttempts: 3,
+      workerIdleGraceMs: 2 * 60_000,
+      send: async (id, text, sendOpts) => {
+        sent.push({ id, text, opts: sendOpts, at: clock });
+        // Each normal wake to lead-art causes the worker to run for ~2 minutes then go idle again (no work progress).
+        if (id === "lead-art") {
+          workerRunningUntil = clock + 2 * 60_000;
+        }
+        return { delivered: true };
+      },
+    });
+
+  let loop = makeS3Loop();
+  let churnJob = null;
+
+  for (let i = 0; i <= TEN_HOURS_TICKS; i += 1) {
+    const elapsedMin = (clock - startClock) / 60_000;
+
+    // Unrelated work churn at 12 min (during retry window) and 120 min (after escalation):
+    // queued deliver jobs churn the queued set without changing jobA's progress.
+    if (i === 48) {
+      churnJob = await createWork({ ...scope, kind: "deliver", state: "queued", nextAction: "unrelated queued churn" }, opts);
+    } else if (i === 52 && churnJob) {
+      await retireWork(churnJob.workId, { outcome: "merged" }, opts);
+    } else if (i === 480) {
+      const churn2 = await createWork({ ...scope, kind: "deliver", state: "queued", nextAction: "post-esc queued churn" }, opts);
+      await retireWork(churn2.workId, { outcome: "merged" }, opts);
+    }
+
+    // Server restarts at 10 min (mid-backoff) and 60 min (post-escalation) with empty boot roster on first tick.
+    if (elapsedMin === 10 || elapsedMin === 60) {
+      loop = makeS3Loop();
+      setAgents([]);
+      assert.deepEqual(await loop.tick(), []);
+    }
+
+    setAgents(makeRoster());
+    await loop.tick();
+    clock += TICK_MS;
+  }
+
+  const normalWakes = sent.filter((s) => s.id === "lead-art");
+  const escalations = sent.filter((s) => s.id === "lead-hub");
+  assert.ok(normalWakes.length <= 3, `expected <=3 normal wakes in 10h S3 ping-pong, got ${normalWakes.length}`);
+  assert.equal(normalWakes.length, 3, "expected exactly 3 bounded normal wakes (1 continue + 2 rearms)");
+  assert.match(normalWakes[1].text, /re-arm 2\/3/);
+  assert.match(normalWakes[2].text, /re-arm 3\/3/);
+  assert.equal(escalations.length, 1, "expected exactly 1 delivered Overlord escalation");
+  assert.match(escalations[0].text, new RegExp(jobA.workId));
+  assert.match(escalations[0].text, /blocked on capped reviewer/);
+  assert.ok(
+    logs.some((l) => l.type === "blocker" && l.text.includes("one-chat-stalled") && l.refs?.includes(jobA.workId)),
+    "blocker log must carry actionable workId ref",
+  );
+
+  // Verify persisted state retains escalatedAt across restarts.
+  const persisted = JSON.parse(readFileSync(join(homeDir, "runner", "one-chat-continuity.json"), "utf8"));
+  assert.ok(persisted.workNotified?.[`site::${jobA.workId}`]?.escalatedAt != null);
+
+  // Fresh meaningful progress on jobA resets retry budget cleanly -> lead-art wakes as fresh attempt 1.
+  await checkpointWork(jobA.workId, { summary: "reviewer unblocked", nextAction: "land reviewed patch" }, opts);
+  workerRunningUntil = 0;
+  setAgents(makeRoster());
+  // Advance past 2m idle grace for w-s3 (w-s3 has been idle for hours, so already past grace).
+  const rFresh = await loop.tick();
+  assert.equal(rFresh.length, 1);
+  assert.equal(rFresh[0].action, "continue");
+  assert.equal(rFresh[0].attempt, 1);
+  assert.deepEqual(rFresh[0].workIds, [jobA.workId]);
+  assert.equal(sent.filter((s) => s.id === "lead-art").length, 4);
+  assert.match(sent.at(-1).text, /land reviewed patch/);
+});
+
+test("H1 + L2 (rn-f6f89ae681c2): S3 10h 15s-tick ping-pong with stale lastProgressAt stays <=3 normal wakes + 1 delivered Overlord escalation (including restart)", async (t) => {
+  const { opts, sent, setAgents, makeLoop } = setup(t, {
+    lanes: [
+      { id: "site", isHub: true, controller: "one-chat" },
+      { id: "art", controller: "one-chat" },
+    ],
+  });
+  let clock = 1_700_000_000_000;
+  const startClock = clock;
+  const staleProgressIso = new Date(clock - 60 * 60_000).toISOString();
+  const TICK_MS = 15_000;
+  const TEN_HOURS_TICKS = (10 * 60 * 60_000) / TICK_MS;
+
+  const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "stale progress job" }, opts);
+  const hubLead = mkLead("lead-hub", { lane: "site", status: "idle" });
+  const artLead = mkLead("lead-art", { lane: "art", status: "idle" });
+
+  let workerRunningUntil = 0;
+  const makeRoster = () => {
+    const wStatus = clock < workerRunningUntil ? "running" : "idle";
+    return [
+      hubLead,
+      artLead,
+      {
+        ...mkWorker("w-stale-ts", { status: wStatus, workId: jobA.workId, parentId: "lead-art" }),
+        lastProgressAt: staleProgressIso,
+      },
+    ];
+  };
+
+  const makeStaleLoop = () =>
+    makeLoop({
+      now: () => clock,
+      rearmBaseMs: 5 * 60_000,
+      rearmMaxMs: 30 * 60_000,
+      maxWakeAttempts: 3,
+      workerIdleGraceMs: 2 * 60_000,
+      send: async (id, text, sendOpts) => {
+        sent.push({ id, text, opts: sendOpts, at: clock });
+        if (id === "lead-art") {
+          workerRunningUntil = clock + 2 * 60_000;
+        }
+        return { delivered: true };
+      },
+    });
+
+  let loop = makeStaleLoop();
+  for (let i = 0; i <= TEN_HOURS_TICKS; i += 1) {
+    if ((clock - startClock) / 60_000 === 25) {
+      loop = makeStaleLoop();
+    }
+    setAgents(makeRoster());
+    await loop.tick();
+    clock += TICK_MS;
+  }
+
+  const normalWakes = sent.filter((s) => s.id === "lead-art");
+  const escalations = sent.filter((s) => s.id === "lead-hub");
+  assert.ok(normalWakes.length <= 3, `stale lastProgressAt must stay <=3 normal wakes, got ${normalWakes.length}`);
+  assert.equal(normalWakes.length, 3);
+  assert.equal(escalations.length, 1);
+  assert.match(escalations[0].text, new RegExp(jobA.workId));
+});
+
+test("M1 (rn-f6f89ae681c2): hub-is-target avoids self-retrigger loop; unavailable/drained Overlord and failed alerts (502 / delivered:false) back off and deliver on recovery; production startOneChatContinuity path verified", async (t) => {
+  // 1) Hub IS target: never self-sends escalation alert, marks terminal hub-is-target, no retrigger loop.
+  {
+    const { opts, sent, logs, setAgents, makeLoop } = setup(t, {
+      lanes: [{ id: "site", isHub: true, controller: "one-chat" }],
+    });
+    let clock = 1_700_000_000_000;
+    const jobHub = await createWork({ project: "site", lane: "site", kind: "deliver", state: "active", nextAction: "hub stalled job" }, opts);
+    setAgents([mkLead("lead-hub", { lane: "site", status: "idle" })]);
+    const loop = makeLoop({ now: () => clock, rearmBaseMs: 5 * 60_000, maxWakeAttempts: 2 });
+
+    assert.equal((await loop.tick())[0].attempt, 1);
+    clock += 5 * 60_000;
+    assert.equal((await loop.tick())[0].attempt, 2);
+    clock += 10 * 60_000;
+    const esc = await loop.tick();
+    assert.equal(esc.length, 1);
+    assert.equal(esc[0].action, "escalate");
+    assert.equal(esc[0].delivered, false);
+    assert.equal(esc[0].reason, "hub-is-target");
+    assert.equal(esc[0].recipientId, null);
+    assert.equal(sent.length, 2, "must NEVER self-send escalation to stalled hub lead");
+    assert.ok(logs.some((l) => l.type === "blocker" && l.text.includes("hub-is-target") && l.refs?.includes(jobHub.workId)));
+
+    // Subsequent ticks over 2h must not self-retrigger.
+    for (let i = 0; i < 8; i += 1) {
+      clock += 15 * 60_000;
+      assert.deepEqual(await loop.tick(), []);
+    }
+    assert.equal(sent.length, 2);
+  }
+
+  // 2) Unavailable Overlord -> deferred with bounded backoff, no 4th normal wake -> delivers once Overlord returns.
+  {
+    const { opts, sent, logs, setAgents, makeLoop } = setup(t, {
+      lanes: [
+        { id: "site", isHub: true, controller: "one-chat" },
+        { id: "art", controller: "one-chat" },
+      ],
+    });
+    let clock = 1_700_000_000_000;
+    const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "wait for hub" }, opts);
+    const artLead = mkLead("lead-art", { lane: "art", status: "idle" });
+    setAgents([artLead]); // No live hub lead!
+    const loop = makeLoop({ now: () => clock, rearmBaseMs: 5 * 60_000, maxWakeAttempts: 2, sendFailBaseMs: 60_000 });
+
+    assert.equal((await loop.tick())[0].attempt, 1);
+    clock += 5 * 60_000;
+    assert.equal((await loop.tick())[0].attempt, 2);
+    clock += 10 * 60_000;
+    const def1 = await loop.tick();
+    assert.equal(def1.length, 1);
+    assert.equal(def1[0].action, "escalate-deferred");
+    assert.equal(def1[0].delivered, false);
+    assert.equal(def1[0].reason, "recipient-unavailable");
+    assert.equal(sent.filter((s) => s.id === "lead-art").length, 2, "must not send 3rd normal wake when Overlord unavailable");
+    assert.equal(logs.filter((l) => l.type === "blocker").length, 1);
+
+    // Within 60s backoff: no retry spam.
+    clock += 15_000;
+    assert.deepEqual(await loop.tick(), []);
+
+    // Overlord comes back online -> after backoff elapses, escalation delivers ONCE.
+    setAgents([mkLead("lead-hub", { lane: "site", status: "idle" }), artLead]);
+    clock += 45_000;
+    const deliv = await loop.tick();
+    assert.equal(deliv.length, 1);
+    assert.equal(deliv[0].action, "escalate");
+    assert.equal(deliv[0].delivered, true);
+    assert.equal(deliv[0].recipientId, "lead-hub");
+    assert.equal(sent.filter((s) => s.id === "lead-hub").length, 1);
+    assert.match(sent.find((s) => s.id === "lead-hub").text, new RegExp(jobA.workId));
+  }
+
+  // 3) Failed alert to Overlord (502 throw then delivered:false) -> backs off without marking escalatedAt -> succeeds on recovery.
+  {
+    const { opts, sent, setAgents, makeLoop } = setup(t, {
+      lanes: [
+        { id: "site", isHub: true, controller: "one-chat" },
+        { id: "art", controller: "one-chat" },
+      ],
+    });
+    let clock = 1_700_000_000_000;
+    const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "flaky alert" }, opts);
+    const hubLead = mkLead("lead-hub", { lane: "site", status: "idle" });
+    const artLead = mkLead("lead-art", { lane: "art", status: "idle" });
+    setAgents([hubLead, artLead]);
+
+    let hubMode = "throw";
+    let hubSendAttempts = 0;
+    const loop = makeLoop({
+      now: () => clock,
+      rearmBaseMs: 5 * 60_000,
+      maxWakeAttempts: 1,
+      sendFailBaseMs: 60_000,
+      send: async (id, text, sendOpts) => {
+        if (id === "lead-hub") {
+          hubSendAttempts += 1;
+          if (hubMode === "throw") throw new Error("runner 502");
+          if (hubMode === "false") return { delivered: false };
+        }
+        sent.push({ id, text, opts: sendOpts });
+        return { delivered: true };
+      },
+    });
+
+    assert.equal((await loop.tick())[0].attempt, 1);
+    clock += 5 * 60_000;
+    const fail1 = await loop.tick();
+    assert.equal(fail1[0].action, "escalate-failed");
+    assert.equal(fail1[0].reason, "send-error");
+    assert.equal(hubSendAttempts, 1);
+
+    // Backed off for 60s -> 15s tick does NOT retry.
+    clock += 15_000;
+    assert.deepEqual(await loop.tick(), []);
+    assert.equal(hubSendAttempts, 1);
+
+    // At +60s, returns delivered:false -> backs off for 120s.
+    hubMode = "false";
+    clock += 45_000;
+    const fail2 = await loop.tick();
+    assert.equal(fail2[0].action, "escalate-failed");
+    assert.equal(fail2[0].reason, "not-delivered");
+    assert.equal(hubSendAttempts, 2);
+
+    // At +60s (within 120s backoff), still skipped.
+    hubMode = "ok";
+    clock += 60_000;
+    assert.deepEqual(await loop.tick(), []);
+    assert.equal(hubSendAttempts, 2);
+
+    // At +120s, succeeds ONCE and stops.
+    clock += 60_000;
+    const okEsc = await loop.tick();
+    assert.equal(okEsc[0].action, "escalate");
+    assert.equal(okEsc[0].delivered, true);
+    assert.equal(okEsc[0].recipientId, "lead-hub");
+    assert.equal(hubSendAttempts, 3);
+    assert.equal(sent.filter((s) => s.id === "lead-art").length, 1);
+    assert.equal(sent.filter((s) => s.id === "lead-hub").length, 1);
+    assert.match(sent.find((s) => s.id === "lead-hub").text, new RegExp(jobA.workId));
+  }
+
+  // 4) Production startOneChatContinuity wiring: uses runner.sendAgentPrompt + real appendVsLogEntry with refs (no test-only callback).
+  {
+    const { homeDir, opts, setAgents } = setup(t, {
+      lanes: [
+        { id: "site", isHub: true, controller: "one-chat" },
+        { id: "art", controller: "one-chat" },
+      ],
+    });
+    let clock = 1_700_000_000_000;
+    const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "prod path check" }, opts);
+    const roster = [mkLead("lead-hub", { lane: "site", status: "idle" }), mkLead("lead-art", { lane: "art", status: "idle" })];
+    setAgents(roster);
+
+    const runnerSends = [];
+    const runner = {
+      listAgents: async () => roster,
+      fetchAgent: async (id) => ({ agent: roster.find((a) => a.id === id) ?? null }),
+      sendAgentPrompt: async (id, text, sendOpts) => {
+        runnerSends.push({ id, text, opts: sendOpts });
+        return { delivered: true };
+      },
+    };
+    const svc = startOneChatContinuity({
+      runner,
+      rootDir: homeDir,
+      baseHome: homeDir,
+      bootDelayMs: 60 * 60_000,
+      tickMs: 60 * 60_000,
+      now: () => clock,
+      rearmBaseMs: 5 * 60_000,
+      maxWakeAttempts: 1,
+      openNeedsYou: async () => false,
+    });
+    t.after(() => svc.stop());
+
+    await svc.tick();
+    clock += 5 * 60_000;
+    const res = await svc.tick();
+    assert.equal(res[0].action, "escalate");
+    assert.equal(res[0].delivered, true);
+    assert.equal(res[0].recipientId, "lead-hub");
+    assert.equal(runnerSends.filter((s) => s.id === "lead-hub").length, 1);
+    assert.match(runnerSends.find((s) => s.id === "lead-hub").text, new RegExp(jobA.workId));
+
+    // Verify real lane log on disk contains blocker entry with refs=[jobA.workId].
+    const logLines = readFileSync(join(homeDir, "logs", "site--art.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const blockerEntry = logLines.find((e) => e.type === "blocker" && e.text.includes("one-chat-stalled"));
+    assert.ok(blockerEntry, "real lane log must contain blocker entry");
+    assert.ok(Array.isArray(blockerEntry.refs) && blockerEntry.refs.includes(jobA.workId), "real lane log blocker must include workId in refs");
+  }
+});
+
+test("L1 + L2 (rn-f6f89ae681c2): S4 10m 15s-tick send failures (502 throws and delivered:false) apply bounded backoff and isolate other destinations", async (t) => {
+  for (const mode of ["throw-502", "delivered-false"]) {
+    const { opts, sent, logs, setAgents, makeLoop } = setup(t, {
+      lanes: [
+        { id: "art", controller: "one-chat" },
+        { id: "gfx", controller: "one-chat" },
+      ],
+    });
+    let clock = 1_700_000_000_000;
+    const jobArt = await createWork({ project: "site", lane: "art", kind: "deliver", state: "active", nextAction: "art failing" }, opts);
+    const jobGfx = await createWork({ project: "site", lane: "gfx", kind: "explore", state: "active", nextAction: "gfx healthy" }, opts);
+    setAgents([mkLead("lead-art", { lane: "art" }), mkLead("lead-gfx", { lane: "gfx" })]);
+
+    let artAttempts = 0;
+    let artFailing = true;
+    const loop = makeLoop({
+      now: () => clock,
+      rearmBaseMs: 5 * 60_000,
+      sendFailBaseMs: 60_000,
+      sendFailMaxMs: 30 * 60_000,
+      send: async (id, text, sendOpts) => {
+        if (id === "lead-art" && artFailing) {
+          artAttempts += 1;
+          if (mode === "throw-502") throw new Error("runner 502");
+          return { delivered: false };
+        }
+        sent.push({ id, text, opts: sendOpts, at: clock });
+        return { delivered: true };
+      },
+    });
+
+    // 10 minutes at 15-second ticks = 41 ticks (0:00 through 10:00 inclusive).
+    // With 1m -> 2m -> 4m -> 8m backoff: attempts occur at 0:00, 1:00, 3:00, 7:00 => 4 attempts (NOT 41).
+    for (let i = 0; i <= 40; i += 1) {
+      await loop.tick();
+      clock += 15_000;
+    }
+
+    assert.equal(artAttempts, 4, `${mode}: expected 4 backed-off attempts in 10m (not 41), got ${artAttempts}`);
+    const failLogs = logs.filter((l) => l.type === "metric" && l.text.includes("one-chat-send-failed") && l.refs?.includes(jobArt.workId));
+    assert.equal(failLogs.length, 4, `${mode}: expected bounded failure metric logs matching backed-off attempts`);
+
+    // Destination isolation: gfx woke cleanly on schedule (0:00 and 5:00 rearm) despite art failing.
+    const gfxSends = sent.filter((s) => s.id === "lead-gfx");
+    assert.equal(gfxSends.length, 2, `${mode}: gfx must be isolated and wake cleanly`);
+    assert.match(gfxSends[0].text, new RegExp(jobGfx.workId));
+
+    // Once art recovers and its 8m backoff (from 7:00 -> 15:00) elapses, art wakes cleanly once.
+    artFailing = false;
+    clock = 1_700_000_000_000 + 15 * 60_000;
+    const recovered = await loop.tick();
+    assert.ok(recovered.some((r) => r.leadId === "lead-art" && r.workIds.includes(jobArt.workId)), `${mode}: art must recover after backoff`);
+  }
 });

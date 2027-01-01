@@ -43,6 +43,8 @@ export const ONE_CHAT_REARM_BASE_MS = 5 * 60_000;
 export const ONE_CHAT_REARM_MAX_MS = 30 * 60_000;
 export const ONE_CHAT_MAX_WAKE_ATTEMPTS = 3;
 export const ONE_CHAT_WORKER_IDLE_GRACE_MS = 2 * 60_000;
+export const ONE_CHAT_SEND_FAIL_BASE_MS = 60_000;
+export const ONE_CHAT_SEND_FAIL_MAX_MS = 30 * 60_000;
 
 const ALLOCATE_PROMISE_RECHECK_MS = 60_000;
 const BG_HELD_MAX_MS = 60 * 60_000;
@@ -65,12 +67,21 @@ const PROPOSAL_RE = /\bproposal:[\w.-]+\b/gi;
 const IDEA_RE = /\bidea-\d+\b/gi;
 
 const keyOf = (teamId, laneId) => `${String(teamId).toLowerCase()}/${String(laneId).toLowerCase()}`;
+const workKeyOf = (teamId, workId) => `${String(teamId).toLowerCase()}::${String(workId)}`;
 const homeOf = (baseHome) => baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 
 function isWakeableLead(agent) {
   if (!agent) return false;
   const st = String(agent.status ?? "").trim().toLowerCase();
   return st === "idle" || (st === "closed" && agent.resumable === true);
+}
+
+function isDeliverableRecipient(agent) {
+  if (!agent || !agent.id) return false;
+  if (!isLiveAgent(agent) || ownerGone(agent)) return false;
+  const st = String(agent.status ?? "").trim().toLowerCase();
+  if (st === "closed" && agent.resumable !== true) return false;
+  return true;
 }
 
 function depsSatisfied(work, state) {
@@ -218,16 +229,47 @@ export function selectLiveLead(laneLeadAgents, allAgents) {
   })[0];
 }
 
-function continuationFingerprint(unattendedActive, queuedItems) {
-  const activePart = [...unattendedActive]
-    .sort((a, b) => String(a.workId).localeCompare(String(b.workId)))
-    .map((w) => `${w.lane ?? ""}:${w.workId}:${w.checkpoints?.at(-1)?.id ?? "-"}:${w.updatedAt ?? "-"}`)
-    .join(",");
-  const queuedPart = [...queuedItems]
-    .map((w) => `${w.lane ?? ""}:${String(w.workId)}`)
-    .sort()
-    .join(",");
-  return `${activePart}|q:${queuedPart}`;
+function workProgressFingerprint(w) {
+  const ckpt = w?.checkpoints?.at(-1);
+  const ckptId = ckpt?.id ?? "-";
+  const ckptCount = Array.isArray(w?.checkpoints) ? w.checkpoints.length : 0;
+  const sha = w?.verificationSha ?? "-";
+  const updatedAt = w?.updatedAt ?? "-";
+  const nextAction = w?.nextAction ?? "-";
+  const authRev = w?.authRevision ?? "-";
+  return `${w?.lane ?? ""}|${ckptCount}:${ckptId}|${sha}|${updatedAt}|${nextAction}|${authRev}`;
+}
+
+function findHubLead(allAgents, teamId, reg) {
+  const team = reg.find((t) => t?.id && same(t.id, teamId));
+  if (!team) return { hubLaneId: null, hubLead: null };
+  const hubDef = (team.lanes ?? []).find((l) => isHubLane(team, l));
+  if (!hubDef) return { hubLaneId: null, hubLead: null };
+  const hubLaneLeads = [];
+  for (const a of allAgents) {
+    if (!a || effectiveAgentRole(a) !== "lead") continue;
+    const id = resolveAgentIdentity(a, { teams: reg, cwd: a.cwd });
+    if (id.isOrphan || !same(id.teamId, team.id) || !same(id.laneId, hubDef.id)) continue;
+    hubLaneLeads.push(a);
+  }
+  return { hubLaneId: hubDef.id, hubLead: selectLiveLead(hubLaneLeads, allAgents) };
+}
+
+function formatEscalationPrompt({ teamId, laneId, leadId, attempts, stalledWork, queuedItems }) {
+  const workDetails = stalledWork
+    .slice(0, 6)
+    .map((w) => {
+      const parts = [same(w.lane, laneId) ? w.workId : `[lane=${w.lane}] ${w.workId}`];
+      if (w.nextAction) parts.push(`next="${String(w.nextAction).replace(/\s+/g, " ").trim().slice(0, 100)}"`);
+      if (w.promiseRef) parts.push(`promise=${w.promiseRef}`);
+      if (w.directionRef) parts.push(`dir=${w.directionRef}`);
+      if (w.verificationSha) parts.push(`sha=${String(w.verificationSha).slice(0, 12)}`);
+      return parts.join(" ");
+    })
+    .join("; ");
+  const more = stalledWork.length > 6 ? ` (+${stalledWork.length - 6} more)` : "";
+  const queuedNote = queuedItems.length ? ` ${queuedItems.length} queued job(s) remain.` : "";
+  return `One Chat stall escalation (${teamId}/${laneId}): lead ${leadId} made no progress after ${attempts} bounded wake(s) on ${stalledWork.length} active work item(s): ${workDetails}${more}.${queuedNote} Normal wakes are paused until meaningful work progress; inspect, unblock, re-route, or hold/close.`;
 }
 
 function formatContinuationPrompt(unattendedActive, queuedItems, chips, { leadLaneId, attempt = 1, maxAttempts = ONE_CHAT_MAX_WAKE_ATTEMPTS } = {}) {
@@ -442,18 +484,20 @@ export function createOneChatContinuity({
   isDrained,
   allocate = (input, opts) => allocateSlots(input, opts),
   readState = (opts) => readSchedulerState(opts),
-  log = ({ teamId, laneId, type = "metric", text }) =>
-    appendVsLogEntry({ teamId, laneId, agent: "vibesquad-server", type, text }, { homeDir: homeOf(baseHome) }),
-  onEscalate,
+  log = ({ teamId, laneId, type = "metric", text, refs = [] }) =>
+    appendVsLogEntry({ teamId, laneId, agent: "vibesquad-server", type, text, refs }, { homeDir: homeOf(baseHome) }),
   rearmBaseMs = ONE_CHAT_REARM_BASE_MS,
   rearmMaxMs = ONE_CHAT_REARM_MAX_MS,
   maxWakeAttempts = ONE_CHAT_MAX_WAKE_ATTEMPTS,
   workerIdleGraceMs = ONE_CHAT_WORKER_IDLE_GRACE_MS,
+  sendFailBaseMs = ONE_CHAT_SEND_FAIL_BASE_MS,
+  sendFailMaxMs = ONE_CHAT_SEND_FAIL_MAX_MS,
   stateFile,
 } = {}) {
   const resolvedStateFile = stateFile === undefined ? join(homeOf(baseHome), "runner", "one-chat-continuity.json") : stateFile;
-  const notified = new Map(); // targetKey -> { leadId, fingerprint, firstAt, lastAt, attempts, escalatedAt }
+  const workNotified = new Map(); // workKey (teamId::workId) -> { targetKey, workId, leadId, fingerprint, firstAt, lastAt, attempts, escalatedAt, escalationStatus, escalationRecipientId, escalationLoggedAt }
   const workerIdleSince = new Map(); // workerId -> ms first seen non-active (or real activity ts)
+  const sendFailures = new Map(); // failKey -> { count, firstAt, lastAt, nextRetryAt, lastError }
   const unroutedLogged = new Map(); // laneKey -> { fingerprint, at }
   const restartRecordCache = new Map();
   const lastNoopAllocate = new Map(); // teamKey -> { sig, at }
@@ -462,8 +506,10 @@ export function createOneChatContinuity({
 
   function serializeState() {
     return JSON.stringify({
-      notified: Object.fromEntries(notified),
+      version: 2,
+      workNotified: Object.fromEntries(workNotified),
       workerIdleSince: Object.fromEntries(workerIdleSince),
+      sendFailures: Object.fromEntries(sendFailures),
     });
   }
 
@@ -473,22 +519,37 @@ export function createOneChatContinuity({
       const doc = JSON.parse(readFileSync(resolvedStateFile, "utf8"));
       const past = (x) => Number.isFinite(x) && x > 0;
       const clamp = (x) => Math.min(x, startedAt);
-      for (const [k, rec] of Object.entries(doc?.notified ?? {})) {
-        if (!rec || typeof rec.leadId !== "string" || typeof rec.fingerprint !== "string") continue;
+      for (const [wk, rec] of Object.entries(doc?.workNotified ?? {})) {
+        if (!rec || typeof rec.leadId !== "string" || typeof rec.fingerprint !== "string" || typeof rec.workId !== "string") continue;
         if (!past(rec.lastAt) || !Number.isInteger(rec.attempts) || rec.attempts < 1) continue;
-        notified.set(k, {
+        workNotified.set(wk, {
+          targetKey: typeof rec.targetKey === "string" ? rec.targetKey : "",
+          workId: rec.workId,
           leadId: rec.leadId,
           fingerprint: rec.fingerprint,
           firstAt: past(rec.firstAt) ? clamp(rec.firstAt) : clamp(rec.lastAt),
           lastAt: clamp(rec.lastAt),
           attempts: rec.attempts,
           escalatedAt: past(rec.escalatedAt) ? clamp(rec.escalatedAt) : null,
+          escalationStatus: typeof rec.escalationStatus === "string" ? rec.escalationStatus : null,
+          escalationRecipientId: typeof rec.escalationRecipientId === "string" ? rec.escalationRecipientId : null,
+          escalationLoggedAt: past(rec.escalationLoggedAt) ? clamp(rec.escalationLoggedAt) : null,
         });
       }
       for (const [wid, ts] of Object.entries(doc?.workerIdleSince ?? {})) {
         if (typeof wid === "string" && wid && past(ts)) {
           workerIdleSince.set(wid, clamp(ts));
         }
+      }
+      for (const [fk, rec] of Object.entries(doc?.sendFailures ?? {})) {
+        if (!rec || !Number.isInteger(rec.count) || rec.count < 1 || !past(rec.lastAt) || !past(rec.nextRetryAt)) continue;
+        sendFailures.set(fk, {
+          count: rec.count,
+          firstAt: past(rec.firstAt) ? clamp(rec.firstAt) : clamp(rec.lastAt),
+          lastAt: clamp(rec.lastAt),
+          nextRetryAt: Math.min(rec.nextRetryAt, startedAt + sendFailMaxMs),
+          lastError: typeof rec.lastError === "string" ? rec.lastError : "",
+        });
       }
       savedJson = serializeState();
     } catch {}
@@ -503,6 +564,56 @@ export function createOneChatContinuity({
       writeFileAtomic(resolvedStateFile, text);
       savedJson = text;
     } catch {}
+  }
+
+  function isSendBackedOff(failKey, nowMs) {
+    const rec = sendFailures.get(failKey);
+    if (!rec) return false;
+    if (nowMs < rec.lastAt) {
+      const span = Math.max(0, rec.nextRetryAt - rec.lastAt);
+      rec.lastAt = nowMs;
+      rec.nextRetryAt = nowMs + span;
+    }
+    return nowMs < rec.nextRetryAt;
+  }
+
+  function recordSendFailure(failKey, nowMs, errText) {
+    const prev = sendFailures.get(failKey);
+    const count = (prev?.count ?? 0) + 1;
+    const delayMs = Math.min(sendFailBaseMs * (2 ** Math.max(0, count - 1)), sendFailMaxMs);
+    const next = {
+      count,
+      firstAt: prev?.firstAt ?? nowMs,
+      lastAt: nowMs,
+      nextRetryAt: nowMs + delayMs,
+      lastError: String(errText ?? "").slice(0, 200),
+    };
+    sendFailures.set(failKey, next);
+    return { ...next, delayMs };
+  }
+
+  function classifyUnattendedWork(items, teamId, leadId, nowMs) {
+    const readyToWake = [];
+    const readyToEscalate = [];
+    for (const w of items) {
+      const wk = workKeyOf(teamId, w.workId);
+      const fp = workProgressFingerprint(w);
+      const rec = workNotified.get(wk);
+      if (rec && rec.leadId === leadId && rec.fingerprint === fp) {
+        if (nowMs < rec.lastAt) rec.lastAt = nowMs;
+        if (rec.escalatedAt != null) continue;
+        const delayMs = Math.min(rearmBaseMs * (2 ** Math.max(0, rec.attempts - 1)), rearmMaxMs);
+        if (nowMs - rec.lastAt < delayMs) continue;
+        if (rec.attempts >= maxWakeAttempts) {
+          readyToEscalate.push({ work: w, wk, fp, rec });
+        } else {
+          readyToWake.push({ work: w, wk, fp, rec, nextAttempt: rec.attempts + 1 });
+        }
+      } else {
+        readyToWake.push({ work: w, wk, fp, rec: null, nextAttempt: 1 });
+      }
+    }
+    return { readyToWake, readyToEscalate };
   }
 
   function syncWorkerIdleTracking(allAgents, nowMs) {
@@ -694,15 +805,32 @@ export function createOneChatContinuity({
 
     syncWorkerIdleTracking(allAgents, t0);
 
-    // Prune notified entries only when the roster is populated and the lane is no longer active in One Chat.
-    // An empty boot roster (or transient missing lead while eligible One Chat work remains) must never wipe durable retry history.
+    // Prune per-work retry history ONLY when the work item is no longer active/queued in scheduler state,
+    // or (when roster is populated) no longer eligible for One Chat.
+    // Temporary worker coverage, holds/drains, brief runs/idle, unrelated work churn, or an empty boot roster
+    // must NEVER wipe durable per-work retry/escalation history.
+    const teamById = new Map(reg.filter((t) => t?.id).map((t) => [t.id.toLowerCase(), t]));
+    for (const [wk, rec] of [...workNotified.entries()]) {
+      const w = state?.work?.[rec.workId];
+      if (!w || w.superseded === true || (w.state !== "active" && w.state !== "queued")) {
+        workNotified.delete(wk);
+        continue;
+      }
+      if (allAgents.length > 0) {
+        const team = teamById.get(String(w.project ?? "").toLowerCase());
+        if (!team || !isOneChatWorkEligible(w, team, reg)) {
+          workNotified.delete(wk);
+        }
+      }
+    }
     if (allAgents.length > 0) {
-      for (const k of [...notified.keys()]) {
-        if (targets.has(k)) continue;
-        const [tKey, lKey] = k.split("/");
-        const team = reg.find((t) => t?.id && t.id.toLowerCase() === tKey);
+      for (const fk of [...sendFailures.keys()]) {
+        const targetKey = fk.replace(/^(?:wake|escalate):/, "");
+        if (targets.has(targetKey)) continue;
+        const [tKey, lKey] = targetKey.split("/");
+        const team = teamById.get(tKey);
         const stillOneChat = Boolean(team && laneControllerOf(team.id, lKey, { teams: reg }) === "one-chat");
-        if (!stillOneChat || !activeOneChatTeams.has(tKey)) notified.delete(k);
+        if (!stillOneChat || !activeOneChatTeams.has(tKey)) sendFailures.delete(fk);
       }
     }
 
@@ -750,7 +878,6 @@ export function createOneChatContinuity({
       const { teamId, laneId, lead, laneAgents } = target;
       if (!isWakeableLead(lead)) continue;
       if (asleep.has(teamId.toLowerCase())) {
-        notified.delete(k);
         continue;
       }
       if (quietHoursRefusal({ squad: teamId, nowMs: t0, env, processEnv: env, file: baseHome ? join(baseHome, "settings.json") : undefined })) {
@@ -760,7 +887,6 @@ export function createOneChatContinuity({
       if (checkDrained(lead.id, teamId, homeDir, t0, drain)) continue;
 
       if (projectPause(state, teamsCfg, teamId).paused || isWorkWakeBlocked({ project: teamId, lane: laneId }, { ...storage, state })) {
-        notified.delete(k);
         continue;
       }
 
@@ -840,7 +966,6 @@ export function createOneChatContinuity({
       const queuedItems = target.work.filter((w) => w.state === "queued" && w.superseded !== true);
 
       if (!activeItems.length) {
-        notified.delete(k);
         continue;
       }
 
@@ -866,25 +991,15 @@ export function createOneChatContinuity({
       });
 
       if (!unattendedActive.length) {
-        notified.delete(k);
         continue;
       }
 
-      const fingerprint = continuationFingerprint(unattendedActive, queuedItems);
-      const prev = notified.get(k);
-      let nextAttempt = 1;
-      let shouldEscalate = false;
-      if (prev && prev.leadId === lead.id && prev.fingerprint === fingerprint) {
-        if (t0 < prev.lastAt) prev.lastAt = t0;
-        if (prev.escalatedAt != null) continue;
-        const delayMs = Math.min(rearmBaseMs * (2 ** Math.max(0, prev.attempts - 1)), rearmMaxMs);
-        if (t0 - prev.lastAt < delayMs) continue;
-        if (prev.attempts >= maxWakeAttempts) {
-          shouldEscalate = true;
-        } else {
-          nextAttempt = prev.attempts + 1;
-        }
-      }
+      const wakeFailKey = `wake:${k}`;
+      const escFailKey = `escalate:${k}`;
+      const initialPlan = classifyUnattendedWork(unattendedActive, teamId, lead.id, t0);
+      const canAttemptWake = initialPlan.readyToWake.length > 0 && !isSendBackedOff(wakeFailKey, t0);
+      const canAttemptEscalate = initialPlan.readyToEscalate.length > 0 && !isSendBackedOff(escFailKey, t0);
+      if (!canAttemptWake && !canAttemptEscalate) continue;
 
       // 3) Final race re-check right before sending/escalating: re-read roster, lead, config, state, drain, and hard gates.
       const tNow = now();
@@ -930,7 +1045,6 @@ export function createOneChatContinuity({
         projectPause(freshState, freshTeamsCfg, teamId).paused ||
         isWorkWakeBlocked({ project: teamId, lane: laneId }, { ...storage, teamsConfig: freshTeamsCfg, state: freshState })
       ) {
-        notified.delete(k);
         continue;
       }
 
@@ -967,88 +1081,262 @@ export function createOneChatContinuity({
         workerIdleGraceMs,
       });
       if (!freshUnattended.length) {
-        notified.delete(k);
         continue;
       }
 
-      const freshFingerprint = continuationFingerprint(freshUnattended, freshQueued);
-      if (shouldEscalate && freshFingerprint === fingerprint) {
-        const workList = freshUnattended.map((w) => (same(w.lane, laneId) ? w.workId : `${w.lane}:${w.workId}`)).join(",");
-        const escText = `one-chat-stalled lead=${fresh.id} attempts=${prev.attempts} work=${workList} (no progress after bounded re-arms; manual check needed)`;
-        notified.set(k, {
-          leadId: fresh.id,
-          fingerprint: freshFingerprint,
-          firstAt: prev.firstAt,
-          lastAt: tNow,
-          attempts: prev.attempts,
-          escalatedAt: tNow,
+      const freshPlan = classifyUnattendedWork(freshUnattended, teamId, fresh.id, tNow);
+      const queuedIds = freshQueued.map((w) => w.workId);
+
+      // 4) Escalate stalled work items that exhausted bounded normal wakes to the Squad Hub / Overlord.
+      if (freshPlan.readyToEscalate.length > 0 && !isSendBackedOff(escFailKey, tNow)) {
+        const stalledItems = freshPlan.readyToEscalate;
+        const stalledWork = stalledItems.map((x) => x.work);
+        const escWorkIds = stalledWork.map((w) => w.workId);
+        const maxAttemptsUsed = Math.max(...stalledItems.map((x) => x.rec.attempts));
+        const workList = stalledWork.map((w) => (same(w.lane, laneId) ? w.workId : `${w.lane}:${w.workId}`)).join(",");
+        const { hubLaneId, hubLead } = findHubLead(freshAllAgents, teamId, freshReg);
+        const hubIsTarget = Boolean((hubLaneId && same(laneId, hubLaneId)) || (hubLead && hubLead.id === fresh.id));
+
+        if (hubIsTarget) {
+          // Never self-send to the stalled hub lead (avoids self-retrigger loops).
+          for (const item of stalledItems) {
+            workNotified.set(item.wk, {
+              targetKey: k,
+              workId: item.work.workId,
+              leadId: fresh.id,
+              fingerprint: item.fp,
+              firstAt: item.rec.firstAt,
+              lastAt: tNow,
+              attempts: item.rec.attempts,
+              escalatedAt: tNow,
+              escalationStatus: "hub-is-target",
+              escalationRecipientId: null,
+              escalationLoggedAt: tNow,
+            });
+          }
+          sendFailures.delete(escFailKey);
+          const escText = `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} delivery=skipped(hub-is-target) (no progress after bounded re-arms; manual check needed)`;
+          try {
+            await log({ teamId, laneId, type: "blocker", text: escText, refs: escWorkIds });
+          } catch {}
+          results.push({
+            teamId,
+            laneId,
+            leadId: fresh.id,
+            action: "escalate",
+            delivered: false,
+            reason: "hub-is-target",
+            recipientId: null,
+            attempts: maxAttemptsUsed,
+            workIds: escWorkIds,
+            queuedIds,
+          });
+        } else {
+          let freshHubLead = null;
+          if (hubLead) {
+            try {
+              freshHubLead = (await freshAgent(hubLead.id)) ?? hubLead;
+            } catch {
+              freshHubLead = hubLead;
+            }
+          }
+          const hubDrained = Boolean(freshHubLead && checkDrained(freshHubLead.id, teamId, homeDir, tNow));
+          const hubDeliverable = Boolean(freshHubLead && isDeliverableRecipient(freshHubLead) && !hubDrained);
+
+          if (!hubDeliverable) {
+            const reason = hubDrained ? "recipient-drained" : "recipient-unavailable";
+            const failInfo = recordSendFailure(escFailKey, tNow, reason);
+            const needsInitialLog = stalledItems.some((item) => item.rec.escalationLoggedAt == null);
+            if (needsInitialLog) {
+              for (const item of stalledItems) {
+                workNotified.set(item.wk, {
+                  ...item.rec,
+                  targetKey: k,
+                  escalationStatus: reason,
+                  escalationRecipientId: freshHubLead?.id ?? null,
+                  escalationLoggedAt: tNow,
+                });
+              }
+              const escText = `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} delivery=deferred(${reason}) retryIn=${Math.round(failInfo.delayMs / 1000)}s`;
+              try {
+                await log({ teamId, laneId, type: "blocker", text: escText, refs: escWorkIds });
+              } catch {}
+            }
+            results.push({
+              teamId,
+              laneId,
+              leadId: fresh.id,
+              action: "escalate-deferred",
+              delivered: false,
+              reason,
+              recipientId: freshHubLead?.id ?? null,
+              attempts: maxAttemptsUsed,
+              workIds: escWorkIds,
+              queuedIds,
+            });
+          } else {
+            const escMessage = formatEscalationPrompt({
+              teamId,
+              laneId,
+              leadId: fresh.id,
+              attempts: maxAttemptsUsed,
+              stalledWork,
+              queuedItems: freshQueued,
+            });
+            let escDelivery = null;
+            let escErr = null;
+            try {
+              escDelivery = await send(freshHubLead.id, escMessage, { serverPing: true });
+            } catch (err) {
+              escErr = err;
+            }
+            if (escErr || escDelivery?.delivered === false) {
+              const reason = escErr ? "send-error" : "not-delivered";
+              const errDetail = escErr ? (escErr?.message ?? String(escErr)) : "delivered:false";
+              const failInfo = recordSendFailure(escFailKey, tNow, errDetail);
+              console.warn(
+                `[vibesquad] one-chat-continuity: escalation send failed for ${teamId}/${laneId} -> ${freshHubLead.id} (attempt ${failInfo.count}, retry in ${Math.round(failInfo.delayMs / 1000)}s): ${errDetail}`,
+              );
+              try {
+                await log({
+                  teamId,
+                  laneId,
+                  type: "blocker",
+                  text: `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} recipient=${freshHubLead.id} delivery=failed(${reason}) failCount=${failInfo.count} retryIn=${Math.round(failInfo.delayMs / 1000)}s`,
+                  refs: escWorkIds,
+                });
+              } catch {}
+              results.push({
+                teamId,
+                laneId,
+                leadId: fresh.id,
+                action: "escalate-failed",
+                delivered: false,
+                reason,
+                recipientId: freshHubLead.id,
+                attempts: maxAttemptsUsed,
+                workIds: escWorkIds,
+                queuedIds,
+              });
+            } else {
+              sendFailures.delete(escFailKey);
+              for (const item of stalledItems) {
+                workNotified.set(item.wk, {
+                  targetKey: k,
+                  workId: item.work.workId,
+                  leadId: fresh.id,
+                  fingerprint: item.fp,
+                  firstAt: item.rec.firstAt,
+                  lastAt: tNow,
+                  attempts: item.rec.attempts,
+                  escalatedAt: tNow,
+                  escalationStatus: "delivered",
+                  escalationRecipientId: freshHubLead.id,
+                  escalationLoggedAt: tNow,
+                });
+              }
+              const escText = `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} recipient=${freshHubLead.id} delivery=delivered`;
+              try {
+                await log({ teamId, laneId, type: "blocker", text: escText, refs: escWorkIds });
+              } catch {}
+              results.push({
+                teamId,
+                laneId,
+                leadId: fresh.id,
+                action: "escalate",
+                delivered: true,
+                recipientId: freshHubLead.id,
+                attempts: maxAttemptsUsed,
+                workIds: escWorkIds,
+                queuedIds,
+              });
+            }
+          }
+        }
+      }
+
+      // 5) Wake the target lead for unattended active work items that still have retry budget.
+      if (freshPlan.readyToWake.length > 0 && !isSendBackedOff(wakeFailKey, tNow)) {
+        const wakeItems = freshPlan.readyToWake;
+        const wakeWork = wakeItems.map((x) => x.work);
+        const wakeWorkIds = wakeWork.map((w) => w.workId);
+        const maxAttempt = Math.max(...wakeItems.map((x) => x.nextAttempt));
+        const isRearm = maxAttempt > 1;
+        const chips = laneChipsContext({
+          teamId,
+          laneId,
+          lead: fresh,
+          baseHome,
+          work: workRecordsForChips(freshTarget.work),
+          openWorkers: freshOpenWorkers,
         });
+        const message = formatContinuationPrompt(wakeWork, freshQueued, chips, {
+          leadLaneId: laneId,
+          attempt: maxAttempt,
+          maxAttempts: maxWakeAttempts,
+        });
+        let delivery = null;
+        let sendErr = null;
         try {
-          await log({ teamId, laneId, type: "blocker", text: escText });
-        } catch {}
+          delivery = await send(fresh.id, message, { serverPing: true });
+        } catch (err) {
+          sendErr = err;
+        }
+        if (sendErr || delivery?.delivered === false) {
+          const reason = sendErr ? "send-error" : "not-delivered";
+          const errDetail = sendErr ? (sendErr?.message ?? String(sendErr)) : "delivered:false";
+          const failInfo = recordSendFailure(wakeFailKey, tNow, errDetail);
+          console.warn(
+            `[vibesquad] one-chat-continuity: send failed for ${teamId}/${laneId} (${fresh.id}, attempt ${failInfo.count}, retry in ${Math.round(failInfo.delayMs / 1000)}s): ${errDetail}`,
+          );
+          try {
+            await log({
+              teamId,
+              laneId,
+              type: "metric",
+              text: `one-chat-send-failed lead=${fresh.id} reason=${reason} failCount=${failInfo.count} retryIn=${Math.round(failInfo.delayMs / 1000)}s active=${wakeWorkIds.join(",")}`,
+              refs: wakeWorkIds,
+            });
+          } catch {}
+          continue;
+        }
+
+        sendFailures.delete(wakeFailKey);
+        for (const item of wakeItems) {
+          const sameStreak = Boolean(item.rec && item.rec.leadId === fresh.id && item.rec.fingerprint === item.fp);
+          workNotified.set(item.wk, {
+            targetKey: k,
+            workId: item.work.workId,
+            leadId: fresh.id,
+            fingerprint: item.fp,
+            firstAt: sameStreak ? item.rec.firstAt : tNow,
+            lastAt: tNow,
+            attempts: item.nextAttempt,
+            escalatedAt: null,
+            escalationStatus: null,
+            escalationRecipientId: null,
+            escalationLoggedAt: null,
+          });
+        }
         try {
-          await onEscalate?.({ teamId, laneId, leadId: fresh.id, attempts: prev.attempts, workIds: freshUnattended.map((w) => w.workId), text: escText });
+          await log({
+            teamId,
+            laneId,
+            type: "metric",
+            text: `one-chat-${isRearm ? "rearm" : "continue"} lead=${fresh.id} attempt=${maxAttempt} active=${wakeWorkIds.join(",")} queued=${freshQueued.length}`,
+            refs: wakeWorkIds,
+          });
         } catch {}
         results.push({
           teamId,
           laneId,
           leadId: fresh.id,
-          action: "escalate",
-          attempts: prev.attempts,
-          workIds: freshUnattended.map((w) => w.workId),
-          queuedIds: freshQueued.map((w) => w.workId),
+          action: isRearm ? "rearm" : "continue",
+          attempt: maxAttempt,
+          workIds: wakeWorkIds,
+          queuedIds,
         });
-        continue;
       }
-
-      const chips = laneChipsContext({
-        teamId,
-        laneId,
-        lead: fresh,
-        baseHome,
-        work: workRecordsForChips(freshTarget.work),
-        openWorkers: freshOpenWorkers,
-      });
-      const message = formatContinuationPrompt(freshUnattended, freshQueued, chips, {
-        leadLaneId: laneId,
-        attempt: nextAttempt,
-        maxAttempts: maxWakeAttempts,
-      });
-      let delivery;
-      try {
-        delivery = await send(fresh.id, message, { serverPing: true });
-      } catch (err) {
-        console.warn(`[vibesquad] one-chat-continuity: send failed for ${teamId}/${laneId} (${fresh.id}): ${err?.message ?? err}`);
-        continue;
-      }
-      if (delivery?.delivered === false) continue;
-
-      const isRearm = nextAttempt > 1 && prev && prev.leadId === fresh.id && prev.fingerprint === freshFingerprint;
-      notified.set(k, {
-        leadId: fresh.id,
-        fingerprint: freshFingerprint,
-        firstAt: isRearm ? prev.firstAt : tNow,
-        lastAt: tNow,
-        attempts: isRearm ? nextAttempt : 1,
-        escalatedAt: null,
-      });
-      try {
-        await log({
-          teamId,
-          laneId,
-          type: "metric",
-          text: `one-chat-${isRearm ? "rearm" : "continue"} lead=${fresh.id} attempt=${isRearm ? nextAttempt : 1} active=${freshUnattended.map((w) => w.workId).join(",")} queued=${freshQueued.length}`,
-        });
-      } catch {}
-      results.push({
-        teamId,
-        laneId,
-        leadId: fresh.id,
-        action: isRearm ? "rearm" : "continue",
-        attempt: isRearm ? nextAttempt : 1,
-        workIds: freshUnattended.map((w) => w.workId),
-        queuedIds: freshQueued.map((w) => w.workId),
-      });
     }
 
     return results;
