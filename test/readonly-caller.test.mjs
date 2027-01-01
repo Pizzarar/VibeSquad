@@ -370,7 +370,12 @@ test("admin send, spawn, unarchive and resume check agent authority after async 
     await withWakeOrigins(actor ? agentWakeFields(actor) : {}, () => backend.sendAgentPrompt(id, "wake", { serverPing: true }));
   }
   await backend.sendAgentPrompt(id, "owner", { owner: true });
-  assert.deepEqual(requests, Array(5).fill([`/agents/${id}`, `/agents/${id}/input`]).flat());
+  assert.deepEqual(requests, [
+    ...Array(4).fill([`/agents/${id}`, `/agents/${id}/input`]).flat(),
+    `/agents/${id}`,
+    `/agents/${id}`,
+    `/agents/${id}/input`,
+  ]);
 });
 
 test("stored origins guard trusted respawn, forced unarchive and admin sends inside redirect hooks", async () => {

@@ -243,7 +243,10 @@ test("vs stop <id> and vs archive <id> hit POST /agents/:id/cancel and /archive 
   });
   assert.equal(stopCode, 0);
   assert.deepEqual(JSON.parse(stopOut), { id: "rn-w1", cancelled: true });
-  assert.deepEqual(srv.calls, [{ method: "POST", route: "/agents/rn-w1/cancel", body: {} }]);
+  assert.deepEqual(srv.calls, [
+    { method: "GET", route: "/agents/rn-w1", body: undefined },
+    { method: "POST", route: "/agents/rn-w1/cancel", body: {} },
+  ]);
 
   srv.calls.length = 0;
   let archOut = "";
