@@ -2994,11 +2994,22 @@ export class RunnerBackend {
 
   async _beginOwnerAction(id, kind) {
     if (typeof this.rc?.beginOwnerAction === "function") {
+      const minExpectedSeq = Math.max(
+        this._ownerActionSeq?.get(id) ?? 0,
+        this._latestOwnerStopSeq?.get(id) ?? 0,
+        this._latestOwnerResumeSeq?.get(id) ?? 0,
+      );
       const res = await this.rc.beginOwnerAction(id, kind);
       if (!res || !Number.isSafeInteger(res.seq) || res.seq <= 0) {
         throw Object.assign(
           new Error(`invalid runner owner-action response for ${id}`),
           { status: 503, code: "OWNER_ORDER_UNAVAILABLE" },
+        );
+      }
+      if (res.seq <= minExpectedSeq) {
+        throw Object.assign(
+          new Error(`non-monotonic runner owner-action sequence for ${id}: got ${res.seq}, expected > ${minExpectedSeq}`),
+          { status: 503, code: "OWNER_ORDER_REGRESSED" },
         );
       }
       this._syncOwnerOrder(id, res);
@@ -3329,13 +3340,13 @@ export class RunnerBackend {
             continue;
           }
         }
-        if (this._hasLaterOwnerResume(id, stopSeq)) {
+        if (stopSeq > 0 && this._hasLaterOwnerResume(id, stopSeq)) {
           supersededByLaterOwnerAction = true;
           return;
         }
         if (attempt > 0 && lastWasTransportErr && retryDelayMs > 0) {
           await delay(retryDelayMs);
-          if (this._hasLaterOwnerResume(id, stopSeq)) {
+          if (stopSeq > 0 && this._hasLaterOwnerResume(id, stopSeq)) {
             supersededByLaterOwnerAction = true;
             return;
           }
@@ -3370,7 +3381,7 @@ export class RunnerBackend {
         }
         const newerStopAlreadyLanded = Boolean(currentStopped && sawPrevStopped !== currentStopped && (attempt > 0 || !stopOnTransportError));
         if (!sawPrevStopped && currentStopped) sawPrevStopped = currentStopped;
-        if (this._hasLaterOwnerResume(id, stopSeq)) {
+        if (stopSeq > 0 && this._hasLaterOwnerResume(id, stopSeq)) {
           supersededByLaterOwnerAction = true;
           return;
         }
@@ -3427,7 +3438,7 @@ export class RunnerBackend {
       await persistOwnerStop({ maxAttempts: preMax, retryDelayMs: 0, stopOnTransportError: true });
       // L1 (rn-3a9547136e68): if a later owner resume started (or was detected) while persisting Stop,
       // never send a delayed /cancel that would kill the newer resumed turn.
-      if (supersededByLaterOwnerAction || this._hasLaterOwnerResume(id, stopSeq)) {
+      if (supersededByLaterOwnerAction || (stopSeq > 0 && this._hasLaterOwnerResume(id, stopSeq))) {
         return;
       }
     } else {
@@ -3457,7 +3468,7 @@ export class RunnerBackend {
       await persistOwnerStop({ maxAttempts: postMax, retryDelayMs, stopOnTransportError: false });
     }
 
-    if (isOwnerStop && !ownerStopRecorded && !confirmedNonLead && !supersededByLaterOwnerAction && !this._hasLaterOwnerResume(id, stopSeq) && (!cancelErr || notRunning)) {
+    if (isOwnerStop && !ownerStopRecorded && !confirmedNonLead && !supersededByLaterOwnerAction && !(stopSeq > 0 && this._hasLaterOwnerResume(id, stopSeq)) && (!cancelErr || notRunning)) {
       const detail = lastPersistErr?.message ?? "compare-and-set did not apply";
       const err = new Error(
         cancelErr
@@ -3708,9 +3719,10 @@ export class RunnerBackend {
     if (ownerResumeSeq && this._hasLaterOwnerStop(id, ownerResumeSeq)) {
       return agent;
     }
+    let resumeRes = null;
     try {
       const resumeBody = sharedOwnerOrder && ownerResumeSeq > 0 ? { ownerActionSeq: ownerResumeSeq } : {};
-      await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, resumeBody, asCaller(opts)), this.busyRetryMs); // idea-3484b
+      resumeRes = await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/resume`, resumeBody, asCaller(opts)), this.busyRetryMs); // idea-3484b
     } catch (err) {
       // idea-3525 (Bug176 M1): the worktree sweep still holding the lock after the retry budget is retryable (503), never
       // "not resumable": the agent may well be resumable, and a caller reading 409 would replace a resumable Buddy.
@@ -3718,7 +3730,8 @@ export class RunnerBackend {
       if (err?.status === 409) return agent; // not resumable (exited, no session) or superseded by newer Stop
       throw err; // runner down / agent cap / IPC failure: surface it, don't replace a resumable Buddy
     }
-    if (ownerResumeSeq) this._noteOwnerResumeAction(id, ownerResumeSeq);
+    this._syncOwnerOrder(id, resumeRes);
+    if (ownerResumeSeq && !this._hasLaterOwnerStop(id, ownerResumeSeq)) this._noteOwnerResumeAction(id, ownerResumeSeq);
     if (isOwnerResume && prevStopped && !this._hasLaterOwnerStop(id, ownerResumeSeq)) {
       const cleared = await this.updateLabelsIf(id, {
         labels: { [OWNER_STOPPED_LABEL]: "" },

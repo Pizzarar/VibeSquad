@@ -72,7 +72,7 @@ export function newFold() {
 //     finds own inputs no job carries re-queues them on the agent's next resume or send (_owedOwn), so each is delivered once
 //     and none is left to replay on a later queued restart (recoverQueued replays `pending` whole when the log ends queued).
 function newSpecFold() {
-  return { seqMono: true, archived: false, park: null, refused: null, stopped: null, lastStatus: null, lastState: null, pending: [], ownerInputs: new Map(), ownerStopEventSeq: 0 };
+  return { seqMono: true, archived: false, park: null, refused: null, stopped: null, lastStatus: null, lastState: null, pending: [], ownerInputs: new Map(), ownerStopEventSeq: 0, ownerOrderSeq: 0, ownerStopSeq: 0, ownerResumeSeq: 0 };
 }
 
 /**
@@ -195,6 +195,11 @@ export function foldEvent(st, e) {
     }
     Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
   }
+  else if (e.type === 'owner-action') {
+    if (Number.isSafeInteger(e.actionSeq) && e.actionSeq > (st.ownerOrderSeq ?? 0)) st.ownerOrderSeq = e.actionSeq;
+    if (Number.isSafeInteger(e.latestStopSeq) && e.latestStopSeq > (st.ownerStopSeq ?? 0)) st.ownerStopSeq = e.latestStopSeq;
+    if (Number.isSafeInteger(e.latestResumeSeq) && e.latestResumeSeq > (st.ownerResumeSeq ?? 0)) st.ownerResumeSeq = e.latestResumeSeq;
+  }
   else if (e.type === 'session') {
     if (e.sessionId) {
       st.sessionId = e.sessionId;
@@ -219,7 +224,7 @@ export function saveFold(st) {
     perms: [...st.perms], tools: [...st.tools], meta: st.meta, sessionId: st.sessionId, offered: st.offered,
     ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}),
     archivedAt: st.archivedAt, exit: st.exit, offset: st.offset,
-    seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending, ownerInputs: [...st.ownerInputs], ownerStopEventSeq: st.ownerStopEventSeq ?? 0,
+    seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending, ownerInputs: [...st.ownerInputs], ownerStopEventSeq: st.ownerStopEventSeq ?? 0, ownerOrderSeq: st.ownerOrderSeq ?? 0, ownerStopSeq: st.ownerStopSeq ?? 0, ownerResumeSeq: st.ownerResumeSeq ?? 0,
   };
 }
 
@@ -275,6 +280,12 @@ export function loadFold(o) {
   st.ownerInputs = new Map(o.ownerInputs);
   if (!Number.isSafeInteger(o.ownerStopEventSeq) || o.ownerStopEventSeq < 0) throw new Error('bad spec fold');
   st.ownerStopEventSeq = o.ownerStopEventSeq;
+  if (!Number.isSafeInteger(o.ownerOrderSeq) || o.ownerOrderSeq < 0) throw new Error('bad spec fold');
+  if (!Number.isSafeInteger(o.ownerStopSeq) || o.ownerStopSeq < 0) throw new Error('bad spec fold');
+  if (!Number.isSafeInteger(o.ownerResumeSeq) || o.ownerResumeSeq < 0) throw new Error('bad spec fold');
+  st.ownerOrderSeq = o.ownerOrderSeq;
+  st.ownerStopSeq = o.ownerStopSeq;
+  st.ownerResumeSeq = o.ownerResumeSeq;
   return st;
 }
 

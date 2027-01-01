@@ -2205,7 +2205,7 @@ export class Runner {
     this.store.append(id, 'park-forced', { heldMs, work, reason });
     entry.heldWork = null;
     const wakeGen = this._bgWakeGen.get(id) ?? 0;
-    const stopped = this._isOwnerStopped(id);
+    const stopped = this._isOwnerStopped(id, { failClosed: true });
     this.park(id);
     if (!stopped) setImmediate(() => this._forcedWake(id, work, heldMs, reason, null, wakeGen));
   }
@@ -2234,7 +2234,9 @@ export class Runner {
   // lock; nothing was written) is retried every 250ms for bgWakeRetryMs, as the server retries its own wakes. A swept tree
   // (410), an exhausted retry or any other refusal logs why the notice was not delivered, never drops it silently.
   _forcedWake(id, work, heldMs, reason, deadline, wakeGen = this._bgWakeGen.get(id) ?? 0) {
-    if (this._shutDown || this.live.has(id) || this.queue.some((j) => j.id === id) || (this._bgWakeGen.get(id) ?? 0) !== wakeGen || this._fold(id)?.archived || this._isOwnerStopped(id)) {
+    let archived = false;
+    try { archived = Boolean(this._fold(id)?.archived); } catch { this._clearBgWake(id); return; }
+    if (this._shutDown || this.live.has(id) || this.queue.some((j) => j.id === id) || (this._bgWakeGen.get(id) ?? 0) !== wakeGen || archived || this._isOwnerStopped(id, { failClosed: true })) {
       this._clearBgWake(id);
       return; // a send, restart, archive, or durable owner Stop superseded this wake
     }
@@ -2244,7 +2246,7 @@ export class Runner {
     }
     const fail = (message, extra = {}) => { try { this.store.append(id, 'error', { message: `bg-wake: ${message}`, ...extra }); } catch { /* log gone */ } };
     try { this.send(id, bgForcedText(work, heldMs, reason), { origin: 'bg-wake', yieldHolds: false }); } catch (err) {
-      if (err?.code === 'OWNER_STOPPED' || err?.ownerStopped === true) {
+      if (err?.code === 'OWNER_STOPPED' || err?.ownerStopped === true || err?.code === 'OWNER_STOP_STATE_UNREADABLE') {
         this._clearBgWake(id);
         return;
       }
@@ -2625,7 +2627,7 @@ export class Runner {
     // successor instead of only logging RETIRED_BG_WAKE and dropping it. Degrade safely if no live successor exists.
     if (resolved.retired) {
       if (resolved.targetId) {
-        if (this._isOwnerStopped(resolved.targetId)) {
+        if (this._isOwnerStopped(resolved.targetId, { failClosed: true })) {
           if (this.live.get(id) === entry && this._parkable(entry)) this.park(id);
           this._pump();
           return;
@@ -2636,7 +2638,7 @@ export class Runner {
         try {
           this.send(resolved.targetId, bgWakeRelayText(id, work, predTitle), { origin: 'bg-wake', backgroundFrom: id });
         } catch (err) {
-          if (err?.code !== 'OWNER_STOPPED' && err?.ownerStopped !== true) {
+          if (err?.code !== 'OWNER_STOPPED' && err?.ownerStopped !== true && err?.code !== 'OWNER_STOP_STATE_UNREADABLE') {
             try { this.store.append(id, 'error', { message: `bg-wake relay to ${resolved.targetId}: ${err.message}` }); } catch { /* log gone */ }
           }
         }
@@ -2647,14 +2649,14 @@ export class Runner {
       this._pump();
       return;
     }
-    if (this._isOwnerStopped(id)) {
+    if (this._isOwnerStopped(id, { failClosed: true })) {
       if (this.live.get(id) === entry && this._parkable(entry)) this.park(id);
       this._pump();
       return;
     }
     this.store.append(id, 'bg-wake', { work });
     try { this.send(id, bgWakeText(work), { origin: 'bg-wake' }); this._pump(); } catch (err) { // pump: a wake queued behind a turn cap leaves this agent idle-parkable, so a job waiting for room may now fit
-      if (err?.code !== 'OWNER_STOPPED' && err?.ownerStopped !== true) {
+      if (err?.code !== 'OWNER_STOPPED' && err?.ownerStopped !== true && err?.code !== 'OWNER_STOP_STATE_UNREADABLE') {
         try { this.store.append(id, 'error', { message: `bg-wake: ${err.message}` }); } catch { /* log gone */ }
       }
       if (this.live.get(id) === entry && this._parkable(entry)) { this.park(id); this._pump(); }
@@ -3115,9 +3117,17 @@ export class Runner {
     for (const { id, plan } of plans) {
       // idea-869: one job per turn group, in input order (a queued /compact stays its own turn after the restart too).
       // A cut turn's continue (g.resume, first: _pendingTexts) keeps _continueJob's unwedge retry, as resume() queued it.
-      const admittedStopSeq = this._getOwnerOrder(id).latestStopSeq;
-      const stopEventSeq = this._fold(id)?.ownerStopEventSeq ?? 0;
-      const stoppedNow = this._isOwnerStopped(id);
+      let admittedStopSeq = 0;
+      let stopEventSeq = 0;
+      let stoppedNow = false;
+      try {
+        admittedStopSeq = this._getOwnerOrder(id).latestStopSeq;
+        stopEventSeq = this._fold(id)?.ownerStopEventSeq ?? 0;
+        stoppedNow = this._isOwnerStopped(id, { failClosed: true });
+      } catch (err) {
+        console.error('queue recovery stop-state read failed', id, err);
+        continue;
+      }
       let admittedIdx = 0;
       turnGroups(this._pendingTexts(id, plan)).forEach((g) => {
         const isAutoWake = g.serverPing === true || g.bgWake === true;
@@ -3170,14 +3180,37 @@ export class Runner {
       if (this.store.exists(id)) {
         const st = this._getOwnerOrder(id);
         if (st.latestStopSeq > opts.ownerActionSeq) throw ownerStoppedSupersedeError(id, 'resume');
-        if (opts.ownerActionSeq > st.seq) st.seq = opts.ownerActionSeq;
+        if (opts.ownerActionSeq > st.seq) {
+          this._persistOwnerOrder(id, { seq: opts.ownerActionSeq, latestStopSeq: st.latestStopSeq, latestResumeSeq: st.latestResumeSeq }, 'resume');
+          st.seq = opts.ownerActionSeq;
+        }
       }
     }
     return this._withBudget(id, undefined, () => {
+      if (Number.isSafeInteger(opts.ownerActionSeq) && this.store.exists(id)) {
+        const st = this._getOwnerOrder(id);
+        if (st.latestStopSeq > opts.ownerActionSeq) throw ownerStoppedSupersedeError(id, 'resume');
+      }
       const ok = this._resumeAgent(id, origin);
       if (ok && Number.isSafeInteger(opts.ownerActionSeq) && this.store.exists(id)) {
         const st = this._getOwnerOrder(id);
-        if (opts.ownerActionSeq > st.latestResumeSeq) st.latestResumeSeq = opts.ownerActionSeq;
+        if (st.latestStopSeq > opts.ownerActionSeq) throw ownerStoppedSupersedeError(id, 'resume');
+        const nextSeq = Math.max(st.seq, opts.ownerActionSeq);
+        const nextResumeSeq = Math.max(st.latestResumeSeq, opts.ownerActionSeq);
+        if (nextSeq > st.seq || nextResumeSeq > st.latestResumeSeq) {
+          this._persistOwnerOrder(id, { seq: nextSeq, latestStopSeq: st.latestStopSeq, latestResumeSeq: nextResumeSeq }, 'resume-commit');
+          st.seq = nextSeq;
+          st.latestResumeSeq = nextResumeSeq;
+        }
+        const cur = projectedLabels(this._fold(id)?.meta);
+        const prevStopped = String(cur[OWNER_STOPPED_LABEL] ?? '').trim();
+        const prevSeq = parseOwnerActionSeq(cur[OWNER_ACTION_SEQ_LABEL]);
+        const nextLabelSeq = Math.max(opts.ownerActionSeq, prevSeq);
+        if (!prevStopped && nextLabelSeq > prevSeq) {
+          this.store.append(id, 'meta', {
+            patch: { labels: { [OWNER_ACTION_SEQ_LABEL]: String(nextLabelSeq) } },
+          });
+        }
       }
       return ok;
     });
@@ -3244,7 +3277,7 @@ export class Runner {
     const last = fold?.lastStatus ?? null; // the log's last status event (fold, idea-307)
     if (!last || last.reviewTimedOut || !(last.status === 'running' || (last.status === 'starting' && last.resume !== true))) return false;
     if (this.queueMaxAgeMs > 0 && Date.now() - (last.ts ?? 0) > this.queueMaxAgeMs) return false;
-    if (this._isOwnerStopped(id)) return false;
+    if (this._isOwnerStopped(id, { failClosed: true })) return false;
     const stopEventSeq = fold?.ownerStopEventSeq ?? 0;
     if (stopEventSeq > 0 && (!Number.isSafeInteger(last.seq) || last.seq <= stopEventSeq)) return false;
     return !isRetiredMeta(meta) && !this._successorOf(id, meta);
@@ -3290,7 +3323,7 @@ export class Runner {
     this._releaseOverCap(e, Infinity);
     this.live.delete(id);
     try { e.handle?.kill(); } catch { /* already gone */ }
-    if (retry && cont && !this._isOwnerStopped(id) && !this._isPreStopAutoWake(cont)) {
+    if (retry && cont && !this._isOwnerStopped(id, { failClosed: true }) && !this._isPreStopAutoWake(cont, { failClosed: true })) {
       this._admit(this._continueJob(id, cont.spec, cont.text, cont.owner === true, { inputSeq: cont.inputSeq, admittedStopSeq: cont.admittedStopSeq }));
       this._pump();
       return { action: 'retried' };
@@ -3654,13 +3687,23 @@ export class Runner {
         opts = { ...opts, activeTurnBehavior: "steer" };
       }
     }
-    // rn-0cb7ae916d6a H1 + idea-4781: enforce durable vs.owner-stopped for automated wakes (serverPing & bg-wake)
-    // at runner admission BEFORE clientMsgId receipt reuse, steerOnly, or queueing.
-    if ((opts.serverPing === true || opts.origin === 'bg-wake') && this._isOwnerStopped(targetId)) {
-      throw Object.assign(
-        new Error(`cannot wake ${targetId}: lead is explicitly stopped by owner (${OWNER_STOPPED_LABEL})`),
-        { status: 409, code: 'OWNER_STOPPED', ownerStopped: true },
-      );
+    // rn-0cb7ae916d6a H1 + idea-4781 + rn-f439358d9cea M2: enforce durable vs.owner-stopped for automated wakes
+    // (serverPing & bg-wake) at runner admission BEFORE clientMsgId receipt reuse, steerOnly, or queueing; fail closed
+    // when the target fold is unreadable.
+    if (opts.serverPing === true || opts.origin === 'bg-wake') {
+      const stopCheck = this._checkOwnerStoppedState(targetId);
+      if (stopCheck.unreadable) {
+        throw Object.assign(
+          new Error(`cannot wake ${targetId}: unable to verify ${OWNER_STOPPED_LABEL} state: ${stopCheck.error?.message ?? stopCheck.error}`),
+          { status: 503, code: 'OWNER_STOP_STATE_UNREADABLE', cause: stopCheck.error },
+        );
+      }
+      if (stopCheck.stopped) {
+        throw Object.assign(
+          new Error(`cannot wake ${targetId}: lead is explicitly stopped by owner (${OWNER_STOPPED_LABEL})`),
+          { status: 409, code: 'OWNER_STOPPED', ownerStopped: true },
+        );
+      }
     }
     // idea-4778 M2 + rn-0cb7ae916d6a M1 + rn-2f620f2cf8e9 H1/M1: enforce runner-authoritative owner Stop ordering BEFORE
     // clientMsgId receipt reuse or input admission; latestResumeSeq is confirmed ONLY in _deliverWithOwnerConfirm after
@@ -3669,7 +3712,10 @@ export class Runner {
     if (isOrderedOwnerSend && this.store.exists(targetId)) {
       const st = this._getOwnerOrder(targetId);
       if (st.latestStopSeq > opts.ownerActionSeq) throw ownerStoppedSupersedeError(targetId);
-      if (opts.ownerActionSeq > st.seq) st.seq = opts.ownerActionSeq;
+      if (opts.ownerActionSeq > st.seq) {
+        this._persistOwnerOrder(targetId, { seq: opts.ownerActionSeq, latestStopSeq: st.latestStopSeq, latestResumeSeq: st.latestResumeSeq }, 'resume');
+        st.seq = opts.ownerActionSeq;
+      }
     }
     const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
     const sendInput = () => {
@@ -3772,7 +3818,7 @@ export class Runner {
     const mine = this.queue.filter((j) => j.id === id);
     const tail = mine.at(-1);
     const slash = isSlashText(text);
-    const staleResumeTail = tail?.resume === true && (this._isOwnerStopped(id) || this._isPreStopAutoWake(tail));
+    const staleResumeTail = tail?.resume === true && (this._isOwnerStopped(id, { failClosed: true }) || this._isPreStopAutoWake(tail, { failClosed: true }));
     const queued = tail && !staleResumeTail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash && !tracked && tail.ownerInput === undefined && Boolean(tail.serverPing) === Boolean(opts.serverPing === true) && Boolean(tail.bgWake) === Boolean(opts.origin === 'bg-wake') ? tail : null;
     let spec = null;
     let pending = null; // inputs queued before a runner restart that this send must carry along (they never ran)
@@ -4006,14 +4052,26 @@ export class Runner {
       settle: (delivered) => this._settleOwnerInput(job.id, job.ownerInput, delivered),
     };
     if (ownerReceipt && !ownerReceipt.pending()) { job.deliveryResult = 'dropped'; return; }
-    if ((job.serverPing === true || job.bgWake === true || job.resume === true) && (this._isOwnerStopped(job.id) || this._isPreStopAutoWake(job))) {
-      if (job.upTo !== undefined) this._consumed(job, 'dropped');
-      else if (Number.isSafeInteger(job.inputSeq)) {
-        try { this.store.append(job.id, 'inputs-consumed', { upTo: job.inputSeq, seqs: [job.inputSeq], how: 'dropped', ...wakeRecord(job) }); } catch { /* log gone */ }
+    if (job.serverPing === true || job.bgWake === true || job.resume === true) {
+      const stopCheck = this._checkOwnerStoppedState(job.id);
+      const preStopCheck = stopCheck.stopped || stopCheck.unreadable
+        ? { stale: false, unreadable: false }
+        : this._checkPreStopAutoWakeState(job);
+      if (stopCheck.unreadable || preStopCheck.unreadable) {
+        // rn-f439358d9cea M2: fail closed on unreadable fold at dispatch (never deliver the automated wake),
+        // while preserving queued log work (do not mark inputs-consumed as dropped/failed).
+        job.deliveryResult = 'dropped';
+        return;
       }
-      this._restoreStatusAfterDrop(job.id);
-      job.deliveryResult = 'dropped';
-      return;
+      if (stopCheck.stopped || preStopCheck.stale) {
+        if (job.upTo !== undefined) this._consumed(job, 'dropped');
+        else if (Number.isSafeInteger(job.inputSeq)) {
+          try { this.store.append(job.id, 'inputs-consumed', { upTo: job.inputSeq, seqs: [job.inputSeq], how: 'dropped', ...wakeRecord(job) }); } catch { /* log gone */ }
+        }
+        this._restoreStatusAfterDrop(job.id);
+        job.deliveryResult = 'dropped';
+        return;
+      }
     }
     if (this._isQueuedOwnerJobSupersededByStop(job)) {
       if (ownerReceipt) ownerReceipt.settle(false);
@@ -4092,7 +4150,13 @@ export class Runner {
     if (!Number.isSafeInteger(orderedOwnerSeq) || !this.store.exists(id)) return false;
     const st = this._getOwnerOrder(id);
     if (st.latestStopSeq > orderedOwnerSeq) return false;
-    if (orderedOwnerSeq > st.latestResumeSeq) st.latestResumeSeq = orderedOwnerSeq;
+    const nextOrderSeq = Math.max(st.seq, orderedOwnerSeq);
+    const nextResumeSeq = Math.max(st.latestResumeSeq, orderedOwnerSeq);
+    if (nextOrderSeq > st.seq || nextResumeSeq > st.latestResumeSeq) {
+      this._persistOwnerOrder(id, { seq: nextOrderSeq, latestStopSeq: st.latestStopSeq, latestResumeSeq: nextResumeSeq }, 'resume-commit');
+      st.seq = nextOrderSeq;
+      st.latestResumeSeq = nextResumeSeq;
+    }
     const cur = projectedLabels(this._fold(id)?.meta);
     const prevStopped = String(cur[OWNER_STOPPED_LABEL] ?? '').trim();
     const prevSeqRaw = String(cur[OWNER_ACTION_SEQ_LABEL] ?? '').trim();
@@ -4158,19 +4222,33 @@ export class Runner {
     return true;
   }
 
-  _isPreStopAutoWake(job) {
-    if (!job || (job.serverPing !== true && job.bgWake !== true && job.resume !== true)) return false;
-    if (!this.store.exists(job.id)) return false;
+  _checkPreStopAutoWakeState(job) {
+    if (!job || (job.serverPing !== true && job.bgWake !== true && job.resume !== true)) {
+      return { stale: false, unreadable: false };
+    }
+    if (!this.store.exists(job.id)) return { stale: false, unreadable: false };
     let fold = null;
-    try { fold = this._fold(job.id); } catch { return false; }
+    let st = null;
+    try {
+      fold = this._fold(job.id);
+      st = this._getOwnerOrder(job.id);
+    } catch (error) {
+      return { stale: false, unreadable: true, error };
+    }
     const stopEventSeq = fold?.ownerStopEventSeq ?? 0;
     if (stopEventSeq > 0) {
       const wakeSeq = Number.isSafeInteger(job.inputSeq) ? job.inputSeq : (Number.isSafeInteger(job.upTo) ? job.upTo : null);
-      if (wakeSeq === null || wakeSeq <= stopEventSeq) return true;
+      if (wakeSeq === null || wakeSeq <= stopEventSeq) return { stale: true, unreadable: false };
     }
-    const st = this._getOwnerOrder(job.id);
-    if (Number.isSafeInteger(job.admittedStopSeq) && st.latestStopSeq > job.admittedStopSeq) return true;
-    return false;
+    if (Number.isSafeInteger(job.admittedStopSeq) && st.latestStopSeq > job.admittedStopSeq) {
+      return { stale: true, unreadable: false };
+    }
+    return { stale: false, unreadable: false };
+  }
+
+  _isPreStopAutoWake(job, { failClosed = false } = {}) {
+    const state = this._checkPreStopAutoWakeState(job);
+    return state.unreadable ? Boolean(failClosed) : state.stale;
   }
 
   _discardPreStopAutoWakes(id) {
@@ -4295,11 +4373,33 @@ export class Runner {
   // Live tail of every log append: fn(id, event). Returns the unsubscribe.
   subscribe(fn) { return this.store.onAppend(fn); }
 
-  _isOwnerStopped(id) {
-    if (!this.store.exists(id)) return false;
+  _checkOwnerStoppedState(id) {
+    if (!this.store.exists(id)) return { stopped: false, unreadable: false };
     let fold = null;
-    try { fold = this._fold(id); } catch { return false; }
-    return Boolean(String(projectedLabels(fold?.meta)?.[OWNER_STOPPED_LABEL] ?? '').trim());
+    try {
+      fold = this._fold(id);
+    } catch (error) {
+      return { stopped: false, unreadable: true, error };
+    }
+    return {
+      stopped: Boolean(String(projectedLabels(fold?.meta)?.[OWNER_STOPPED_LABEL] ?? '').trim()),
+      unreadable: false,
+    };
+  }
+
+  _isOwnerStopped(id, { failClosed = false } = {}) {
+    const state = this._checkOwnerStoppedState(id);
+    return state.unreadable ? Boolean(failClosed) : state.stopped;
+  }
+
+  _persistOwnerOrder(id, next, kind) {
+    if (!this.store.exists(id)) return;
+    this.store.append(id, 'owner-action', {
+      kind,
+      actionSeq: next.seq,
+      latestStopSeq: next.latestStopSeq,
+      latestResumeSeq: next.latestResumeSeq,
+    });
   }
 
   _getOwnerOrder(id) {
@@ -4309,10 +4409,16 @@ export class Runner {
     const labels = projectedLabels(fold?.meta);
     const persistedSeq = parseOwnerActionSeq(labels[OWNER_ACTION_SEQ_LABEL]);
     const stopped = Boolean(String(labels[OWNER_STOPPED_LABEL] ?? '').trim());
+    const foldSeq = Number.isSafeInteger(fold?.ownerOrderSeq) ? fold.ownerOrderSeq : 0;
+    const foldStopSeq = Number.isSafeInteger(fold?.ownerStopSeq) ? fold.ownerStopSeq : 0;
+    const foldResumeSeq = Number.isSafeInteger(fold?.ownerResumeSeq) ? fold.ownerResumeSeq : 0;
+    const latestStopSeq = Math.max(foldStopSeq, stopped ? persistedSeq : 0);
+    const latestResumeSeq = Math.max(foldResumeSeq, !stopped && persistedSeq > 0 ? persistedSeq : 0);
+    const seq = Math.max(foldSeq, persistedSeq, latestStopSeq, latestResumeSeq);
     st = {
-      seq: persistedSeq,
-      latestStopSeq: stopped ? persistedSeq : 0,
-      latestResumeSeq: !stopped && persistedSeq > 0 ? persistedSeq : 0,
+      seq,
+      latestStopSeq,
+      latestResumeSeq,
       lastClear: null,
     };
     this._ownerOrder.set(id, st);
@@ -4324,12 +4430,12 @@ export class Runner {
     if (kind !== 'stop' && kind !== 'resume') throw Object.assign(new Error('invalid owner action kind'), { status: 400 });
     const st = this._getOwnerOrder(id);
     const seq = st.seq + 1;
-    st.seq = seq;
     // Stops immediately advance latestStopSeq (fail-safe). Resumes only advance latestResumeSeq when
     // delivery/resume actually commits (rn-0cb7ae916d6a M1: a failed owner send must never supersede Stop).
-    if (kind === 'stop' && seq > st.latestStopSeq) {
-      st.latestStopSeq = seq;
-    }
+    const nextStopSeq = kind === 'stop' ? Math.max(st.latestStopSeq, seq) : st.latestStopSeq;
+    this._persistOwnerOrder(id, { seq, latestStopSeq: nextStopSeq, latestResumeSeq: st.latestResumeSeq }, kind);
+    st.seq = seq;
+    st.latestStopSeq = nextStopSeq;
     return {
       seq,
       latestStopSeq: st.latestStopSeq,
@@ -4370,8 +4476,13 @@ export class Runner {
         if (st.latestResumeSeq > opts.ownerActionSeq) {
           return { superseded: true, cancelledRunning: false, droppedQueued: 0 };
         }
-        if (opts.ownerActionSeq > st.seq) st.seq = opts.ownerActionSeq;
-        if (opts.ownerActionSeq > st.latestStopSeq) st.latestStopSeq = opts.ownerActionSeq;
+        if (opts.ownerActionSeq > st.seq || opts.ownerActionSeq > st.latestStopSeq) {
+          const nextSeq = Math.max(st.seq, opts.ownerActionSeq);
+          const nextStopSeq = Math.max(st.latestStopSeq, opts.ownerActionSeq);
+          this._persistOwnerOrder(id, { seq: nextSeq, latestStopSeq: nextStopSeq, latestResumeSeq: st.latestResumeSeq }, 'stop');
+          st.seq = nextSeq;
+          st.latestStopSeq = nextStopSeq;
+        }
       }
     }
     const isOwnerStopCancel = opts.owner === true || opts.ownerActionSeq !== undefined || this._isOwnerStopped(id);
@@ -4520,8 +4631,13 @@ export class Runner {
         || (ownerAction.kind === 'restore-stop' && st.latestResumeSeq >= ownerAction.seq)) {
         return { applied: false, superseded: true, ...ownerMeta() };
       }
-      if (ownerAction.seq > st.seq) st.seq = ownerAction.seq;
-      if (ownerAction.kind === 'stop' && ownerAction.seq > st.latestStopSeq) st.latestStopSeq = ownerAction.seq;
+      const nextSeq = Math.max(st.seq, ownerAction.seq);
+      const nextStopSeq = ownerAction.kind === 'stop' ? Math.max(st.latestStopSeq, ownerAction.seq) : st.latestStopSeq;
+      if (nextSeq > st.seq || nextStopSeq > st.latestStopSeq) {
+        this._persistOwnerOrder(id, { seq: nextSeq, latestStopSeq: nextStopSeq, latestResumeSeq: st.latestResumeSeq }, ownerAction.kind);
+        st.seq = nextSeq;
+        st.latestStopSeq = nextStopSeq;
+      }
     }
     const fold = this._fold(id);
     if (ifArchived !== undefined && Boolean(fold?.archivedAt) !== ifArchived) return { applied: false, ...(ownerAction ? { superseded: false, ...ownerMeta() } : {}) };
@@ -4549,6 +4665,7 @@ export class Runner {
       nextPatchLabels[OWNER_ACTION_SEQ_LABEL] = String(nextSeq);
       if (ownerAction.kind === 'resume') {
         if (ownerAction.confirm === true && ownerAction.seq > st.latestResumeSeq) {
+          this._persistOwnerOrder(id, { seq: Math.max(st.seq, ownerAction.seq), latestStopSeq: st.latestStopSeq, latestResumeSeq: ownerAction.seq }, 'resume-commit');
           st.latestResumeSeq = ownerAction.seq;
         }
         if (Object.hasOwn(labels, OWNER_STOPPED_LABEL) && String(labels[OWNER_STOPPED_LABEL] ?? '').trim() === '') {

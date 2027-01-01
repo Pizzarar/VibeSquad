@@ -550,7 +550,13 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           resumeOpts.ownerActionSeq = b.ownerActionSeq;
         }
         if (!await runner.resume(id, origin, resumeOpts)) return json(res, 409, { error: 'agent cannot be resumed' });
-        return json(res, 202, { ok: true });
+        const ownerMeta = resumeOpts.ownerActionSeq !== undefined && runner.store.exists(id)
+          ? runner._getOwnerOrder(id)
+          : null;
+        return json(res, 202, {
+          ok: true,
+          ...(ownerMeta ? { seq: ownerMeta.seq, latestStopSeq: ownerMeta.latestStopSeq, latestResumeSeq: ownerMeta.latestResumeSeq } : {}),
+        });
       }
       if (parts[2] === 'unwedge' && req.method === 'POST') {
         if (isAgent) return forbid(res, 'unwedge is admin only');
