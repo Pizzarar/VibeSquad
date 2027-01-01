@@ -310,17 +310,17 @@ function empty(laneId) {
   return { schemaVersion: PROPOSAL_SCHEMA_VERSION, laneId, updatedAt: "", proposals: [] };
 }
 
-function hasCheckoutMarker(checkoutDir) {
+function checkoutMarkerState(checkoutDir) {
   try {
     const checkoutStat = statSync(checkoutDir, { throwIfNoEntry: false });
-    if (!checkoutStat || !checkoutStat.isDirectory()) return false;
+    if (!checkoutStat || !checkoutStat.isDirectory()) return "missing";
     let dir = checkoutDir;
     while (true) {
       const gitStat = lstatSync(join(dir, ".git"), { throwIfNoEntry: false });
       // Do not walk past a symlink or non-file/non-dir .git entry to an ancestor repo.
-      if (gitStat) return gitStat.isDirectory() || gitStat.isFile();
+      if (gitStat) return gitStat.isDirectory() || gitStat.isFile() ? "git" : "invalid-git";
       const parent = dirname(dir);
-      if (parent === dir) return false;
+      if (parent === dir) return "non-git";
       dir = parent;
     }
   } catch {
@@ -328,30 +328,45 @@ function hasCheckoutMarker(checkoutDir) {
   }
 }
 
-function readProposalDoc(teamId, lane, rootDir, baseDir, { requireCheckoutMarker = false } = {}) {
+function canonicalDir(dir) {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return null;
+  }
+}
+
+function readProposalDoc(teamId, lane, rootDir, baseDir, { requireCheckoutMarker = false, allowRealDocWithoutGit = false } = {}) {
   const { laneId, file } = proposalLocation(teamId, lane, rootDir, baseDir);
   const checkoutDir = dirname(dirname(dirname(dirname(file))));
-  const missingResult = (marker) => marker === false
+  const missingResult = (state) => state !== null
     ? { ...empty(laneId), unreadable: true, missingBase: true, error: UNREADABLE_MESSAGE }
     : { ...empty(laneId), unreadable: true, error: UNREADABLE_MESSAGE };
+  let before = null;
   if (requireCheckoutMarker) {
-    const before = hasCheckoutMarker(checkoutDir);
-    if (before !== true) return missingResult(before);
+    before = checkoutMarkerState(checkoutDir);
+    if (before !== "git" && !(allowRealDocWithoutGit && before === "non-git")) {
+      return missingResult(before);
+    }
   }
   try {
     checkArtifactPath(file);
     const doc = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
     checkDocument(doc, laneId);
     if (requireCheckoutMarker) {
-      const after = hasCheckoutMarker(checkoutDir);
-      if (after !== true) return missingResult(after);
+      const after = checkoutMarkerState(checkoutDir);
+      if (after !== before) return missingResult(after);
     }
-    return doc;
+    return before === "non-git" ? { ...doc, nonGitDoc: true, checkoutDir } : doc;
   } catch (error) {
     if (error.code === "ENOENT") {
       if (requireCheckoutMarker) {
-        const after = hasCheckoutMarker(checkoutDir);
-        if (after !== true) return missingResult(after);
+        const after = checkoutMarkerState(checkoutDir);
+        if (before === "non-git") {
+          if (after !== "non-git") return missingResult(after);
+          return { ...empty(laneId), unreadable: true, missingBase: true, nonGitMissingDoc: true, checkoutDir, error: UNREADABLE_MESSAGE };
+        }
+        if (after !== "git") return missingResult(after);
       }
       return empty(laneId);
     }
@@ -369,15 +384,29 @@ export function findProposals(teamId, lanes, proposalId, rootDir, { skipMissingB
   const seen = new Set();
   const items = [];
   const skippedLanes = [];
+  const verifiedNonGitRoots = new Set();
+  const pendingNonGitMissing = [];
   const allowSkip = skipMissingBase && proposalId === null;
+  const allowRealDocWithoutGit = proposalId !== null;
   for (const { laneId, baseDir } of lanes) {
-    const doc = readProposalDoc(teamId, laneId, rootDir, baseDir, { requireCheckoutMarker: true });
+    const doc = readProposalDoc(teamId, laneId, rootDir, baseDir, {
+      requireCheckoutMarker: true,
+      allowRealDocWithoutGit,
+    });
     if (doc.unreadable) {
       if (allowSkip && doc.missingBase) {
         skippedLanes.push(laneId);
         continue;
       }
+      if (allowRealDocWithoutGit && doc.nonGitMissingDoc) {
+        pendingNonGitMissing.push(doc.checkoutDir);
+        continue;
+      }
       fail(UNREADABLE_MESSAGE, "PROPOSALS_UNREADABLE", 409);
+    }
+    if (doc.nonGitDoc) {
+      const realRoot = canonicalDir(doc.checkoutDir);
+      if (realRoot) verifiedNonGitRoots.add(realRoot);
     }
     for (const proposal of doc.proposals) {
       if (seen.has(proposal.id)) fail("Duplicate proposal id across lanes", "PROPOSAL_AMBIGUOUS", 409);
@@ -387,6 +416,12 @@ export function findProposals(teamId, lanes, proposalId, rootDir, { skipMissingB
         ? proposal.id === proposalId
         : proposal.status === "open" && proposal.promise && authorizationState !== "authorized";
       if (include) items.push({ laneId, proposal, authorizationState });
+    }
+  }
+  for (const dir of pendingNonGitMissing) {
+    const realRoot = canonicalDir(dir);
+    if (!realRoot || !verifiedNonGitRoots.has(realRoot)) {
+      fail(UNREADABLE_MESSAGE, "PROPOSALS_UNREADABLE", 409);
     }
   }
   if (allowSkip && skippedLanes.length && skippedLanes.length === lanes.length) {

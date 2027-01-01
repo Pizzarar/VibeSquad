@@ -214,3 +214,269 @@ test("normal Apply and authorize succeed on a non-git checkout via readLanePropo
   assert.equal(auth.promiseId, id);
   assert.equal(laneHasAuthorizedPromise(readLaneProposals("alpha", "art", root)), true);
 });
+
+test("M1 (idea-4924): lookup by ID permits real proposals in registered non-Git projects while preserving auth, path checks, and missing-checkout fail-closed", async (t) => {
+  const root = mkdtempSync(join(home, "marker-nongit-id-"));
+  const nonGitDir = join(root, "non-git-proj");
+  const otherEmptyDir = join(root, "other-empty-mount");
+  const gitDir = join(root, "git-proj");
+  mkdirSync(nonGitDir, { recursive: true });
+  mkdirSync(otherEmptyDir, { recursive: true });
+  mkdirSync(join(gitDir, ".git"), { recursive: true });
+
+  const authId = seedAuthorized(root, nonGitDir, "alpha", "art", "Non-git authorized");
+  upsertProposal("alpha", "gitlane", { id: "prop-git-1", title: "Git pending", status: "open", promise }, owner, root, gitDir);
+
+  // Direct lookup by ID succeeds on single-lane and multi-lane non-Git projects (regardless of lane order).
+  const single = findProposals("alpha", [{ laneId: "art", baseDir: nonGitDir }], authId, root);
+  assert.equal(single.laneId, "art");
+  assert.equal(single.proposal.id, authId);
+  assert.equal(single.authorizationState, "authorized");
+
+  for (const laneOrder of [
+    [{ laneId: "empty", baseDir: nonGitDir }, { laneId: "art", baseDir: nonGitDir }],
+    [{ laneId: "art", baseDir: nonGitDir }, { laneId: "empty", baseDir: nonGitDir }],
+  ]) {
+    const multi = findProposals("alpha", laneOrder, authId, root);
+    assert.equal(multi.laneId, "art");
+    assert.equal(multi.proposal.id, authId);
+    assert.equal(multi.authorizationState, "authorized");
+    assert.throws(
+      () => findProposals("alpha", laneOrder, "prop-missing", root),
+      (err) => err.statusCode === 404 && err.code === "PROPOSAL_NOT_FOUND",
+    );
+  }
+
+  // Empty non-Git directory (no PROPOSALS.json in any lane) NEVER counts as empty complete or 404.
+  assert.throws(
+    () => findProposals("alpha", [{ laneId: "empty", baseDir: otherEmptyDir }], "prop-missing", root),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+  // Real non-Git lane paired with a separate empty mount-point directory fails closed on lookup by ID.
+  assert.throws(
+    () => findProposals("alpha", [
+      { laneId: "art", baseDir: nonGitDir },
+      { laneId: "mount", baseDir: otherEmptyDir },
+    ], authId, root),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+  // Pending list still does NOT count non-Git checkout as complete; keeps partial reporting when mixed with Git lane.
+  const partialPending = findProposals("alpha", [
+    { laneId: "gitlane", baseDir: gitDir },
+    { laneId: "art", baseDir: nonGitDir },
+  ], null, root, { skipMissingBase: true });
+  assert.deepEqual(partialPending.items.map((i) => [i.laneId, i.proposal.id]), [["gitlane", "prop-git-1"]]);
+  assert.deepEqual(partialPending.skippedLanes, ["art"]);
+  assert.throws(
+    () => findProposals("alpha", [{ laneId: "art", baseDir: nonGitDir }], null, root, { skipMissingBase: true }),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+
+  // HTTP /__vibesquad/proposals/find enforces owner/agent authorization on registered non-Git projects.
+  const devices = [
+    { id: "owner", role: "owner", allowedTeams: ["alpha"], tokenHash: createHash("sha256").update("fixture-m1-owner").digest("hex") },
+    { id: "tester", role: "bug-tester", allowedTeams: ["alpha"], tokenHash: createHash("sha256").update("fixture-m1-tester").digest("hex") },
+  ];
+  writeFileSync(join(home, "devices.json"), JSON.stringify({ devices }));
+  const teamsFile = join(root, "teams.json");
+  const prevTeamsFile = process.env.VIBESQUAD_TEAMS_FILE;
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  t.after(() => {
+    if (prevTeamsFile === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
+    else process.env.VIBESQUAD_TEAMS_FILE = prevTeamsFile;
+  });
+  writeFileSync(teamsFile, JSON.stringify({
+    teams: [{
+      id: "alpha",
+      name: "Alpha",
+      paths: [nonGitDir],
+      lanes: [{ id: "empty" }, { id: "art" }],
+    }],
+  }));
+  const agents = {
+    "art-lead": { team: "alpha", lane: "art", role: "lead" },
+    "empty-lead": { team: "alpha", lane: "empty", role: "lead" },
+    "art-worker": { team: "alpha", lane: "art", role: "worker" },
+    "beta-lead": { team: "beta", lane: "art", role: "lead" },
+  };
+  const api = createVibesquadMiddleware(root, {
+    verifyAgent: async ({ id, token }) => token === "good" && agents[id] ? { id, ...agents[id] } : null,
+  });
+  const get = async (query, headers) => {
+    const req = {
+      url: "/__vibesquad/proposals/find?" + query,
+      method: "GET",
+      headers: { host: "localhost", ...headers },
+      socket: { localAddress: "127.0.0.1" },
+    };
+    const res = { setHeader() {}, end(body) { this.body = JSON.parse(body); } };
+    await api(req, res, () => assert.fail("route fell through"));
+    return res;
+  };
+  const ownerHeaders = { "x-vs-device-token": "fixture-m1-owner" };
+  const testerHeaders = { "x-vs-device-token": "fixture-m1-tester" };
+  const agentHeaders = (id) => ({ "x-vs-agent-id": id, "x-vs-agent-token": "good" });
+
+  const ownerRes = await get(`teamId=alpha&proposalId=${authId}`, ownerHeaders);
+  assert.equal(ownerRes.statusCode, 200);
+  assert.equal(ownerRes.body.ok, true);
+  assert.equal(ownerRes.body.laneId, "art");
+  assert.equal(ownerRes.body.proposal.id, authId);
+  assert.equal(ownerRes.body.authorizationState, "authorized");
+
+  const leadRes = await get(`teamId=alpha&proposalId=${authId}`, agentHeaders("art-lead"));
+  assert.equal(leadRes.statusCode, 200);
+  assert.equal(leadRes.body.laneId, "art");
+  assert.equal(leadRes.body.proposal.id, authId);
+
+  // Unauthorized callers are rejected (403); wrong-lane lead cannot see art's proposal (409 because empty lane has no doc).
+  for (const headers of [{}, testerHeaders, agentHeaders("art-worker"), agentHeaders("beta-lead")]) {
+    const forbidden = await get(`teamId=alpha&proposalId=${authId}`, headers);
+    assert.equal(forbidden.statusCode, 403);
+  }
+  const wrongLane = await get(`teamId=alpha&proposalId=${authId}`, agentHeaders("empty-lead"));
+  assert.equal(wrongLane.statusCode, 409);
+  assert.equal(wrongLane.body.code, "PROPOSALS_UNREADABLE");
+
+  // Duplicate ID across lanes in a non-Git project fails closed with 409 PROPOSAL_AMBIGUOUS.
+  upsertProposal("alpha", "dup", { id: authId, title: "Dup", status: "open", promise }, owner, root, nonGitDir);
+  assert.throws(
+    () => findProposals("alpha", [
+      { laneId: "art", baseDir: nonGitDir },
+      { laneId: "dup", baseDir: nonGitDir },
+    ], authId, root),
+    (err) => err.statusCode === 409 && err.code === "PROPOSAL_AMBIGUOUS",
+  );
+});
+
+test("M1 (idea-4924): non-Git lookup by ID fails closed on symlink paths, symlink .git, corrupt/unreadable files, non-file artifacts, and TOCTOU removal", async (t) => {
+  const root = mkdtempSync(join(home, "marker-nongit-neg-"));
+
+  // 1. Symlink PROPOSALS.json fails closed.
+  const symFileProj = join(root, "sym-file-proj");
+  const outsideFile = join(root, "outside-proposals.json");
+  const symLaneDir = join(symFileProj, "docs", "lanes", "art");
+  mkdirSync(symLaneDir, { recursive: true });
+  writeFileSync(outsideFile, JSON.stringify({
+    schemaVersion: 1,
+    laneId: "art",
+    updatedAt: "2027-01-01T00:00:00.000Z",
+    proposals: [{
+      id: "prop-sym1",
+      title: "Symlinked",
+      summary: "",
+      status: "open",
+      revision: 1,
+      author: owner,
+      createdAt: "2027-01-01T00:00:00.000Z",
+      updatedAt: "2027-01-01T00:00:00.000Z",
+      comparisons: [],
+      assumptions: [],
+      dissents: [],
+      choices: [],
+      refs: [],
+    }],
+  }));
+  symlinkSync(outsideFile, join(symLaneDir, "PROPOSALS.json"));
+  assert.throws(
+    () => findProposals("alpha", [{ laneId: "art", baseDir: symFileProj }], "prop-sym1", root),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+
+  // 2. Symlink lane directory (even with no PROPOSALS.json inside) fails closed alongside a valid non-Git lane.
+  const symDirProj = join(root, "sym-dir-proj");
+  const outsideDir = join(root, "outside-lane");
+  mkdirSync(symDirProj, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  const validId = seedAuthorized(root, symDirProj, "alpha", "art", "Valid non-git");
+  symlinkSync(outsideDir, join(symDirProj, "docs", "lanes", "sneaky"));
+  assert.throws(
+    () => findProposals("alpha", [
+      { laneId: "art", baseDir: symDirProj },
+      { laneId: "sneaky", baseDir: symDirProj },
+    ], validId, root),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+
+  // 3. Symlink .git fails closed even when PROPOSALS.json is valid.
+  const symGitProj = join(root, "sym-git-proj");
+  const realGit = join(root, "real-git");
+  mkdirSync(symGitProj, { recursive: true });
+  mkdirSync(realGit, { recursive: true });
+  const symGitId = seedAuthorized(root, symGitProj, "alpha", "art", "Symlink git");
+  symlinkSync(realGit, join(symGitProj, ".git"));
+  assert.throws(
+    () => findProposals("alpha", [{ laneId: "art", baseDir: symGitProj }], symGitId, root),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+
+  // 4. Non-file (directory) PROPOSALS.json and corrupt JSON in another lane fail closed.
+  const badProj = join(root, "bad-proj");
+  mkdirSync(badProj, { recursive: true });
+  const badOkId = seedAuthorized(root, badProj, "alpha", "art", "Healthy lane");
+  mkdirSync(join(badProj, "docs", "lanes", "dirfile", "PROPOSALS.json"), { recursive: true });
+  assert.throws(
+    () => findProposals("alpha", [
+      { laneId: "art", baseDir: badProj },
+      { laneId: "dirfile", baseDir: badProj },
+    ], badOkId, root),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+  mkdirSync(join(badProj, "docs", "lanes", "corrupt"), { recursive: true });
+  writeFileSync(join(badProj, "docs", "lanes", "corrupt", "PROPOSALS.json"), "{bad-json");
+  assert.throws(
+    () => findProposals("alpha", [
+      { laneId: "art", baseDir: badProj },
+      { laneId: "corrupt", baseDir: badProj },
+    ], badOkId, root),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+
+  // 5. Permission error on a non-Git lane fails closed.
+  if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+    const eaccesFile = join(badProj, "docs", "lanes", "corrupt", "PROPOSALS.json");
+    writeFileSync(eaccesFile, JSON.stringify({
+      schemaVersion: 1,
+      laneId: "corrupt",
+      updatedAt: "2027-01-01T00:00:00.000Z",
+      proposals: [],
+    }));
+    chmodSync(eaccesFile, 0o000);
+    t.after(() => chmodSync(eaccesFile, 0o600));
+    assert.throws(
+      () => findProposals("alpha", [
+        { laneId: "art", baseDir: badProj },
+        { laneId: "corrupt", baseDir: badProj },
+      ], badOkId, root),
+      (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+    );
+  }
+
+  // 6. TOCTOU: symlink .git appearing during read of a non-Git proposal fails closed.
+  const raceProj = join(root, "race-proj");
+  mkdirSync(raceProj, { recursive: true });
+  const raceId = seedAuthorized(root, raceProj, "alpha", "art", "Race non-git");
+  const fsMod = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const origReadFileSync = fsMod.default.readFileSync;
+  let racedOnce = false;
+  fsMod.default.readFileSync = (path, ...args) => {
+    const out = origReadFileSync(path, ...args);
+    if (!racedOnce && String(path).endsWith(join("race-proj", "docs", "lanes", "art", "PROPOSALS.json"))) {
+      racedOnce = true;
+      symlinkSync(realGit, join(raceProj, ".git"));
+    }
+    return out;
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(
+      () => findProposals("alpha", [{ laneId: "art", baseDir: raceProj }], raceId, root),
+      (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+    );
+    assert.equal(racedOnce, true);
+  } finally {
+    fsMod.default.readFileSync = origReadFileSync;
+    syncBuiltinESMExports();
+  }
+});
