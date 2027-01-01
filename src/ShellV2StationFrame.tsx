@@ -61,7 +61,7 @@ export function StationSubbar({ children, ownActions = false }: { children: Reac
   if (!frame.subbarSlot) return null;
   return createPortal(children, frame.subbarSlot);
 }
-const LANE_ASK = "Review this part of the station and draft a Promise for owner approval before building.";
+const LANE_ASK = "Review this part of the station and build the fix on your lean; ask the owner only at a hard gate (money, public/outward, irreversible).";
 function useStationFrameState() {
   const [titleOverrides, setTitleOverrides] = useState<{ id: symbol; text: string }[]>([]);
   const [subbarSlot, setSubbarSlot] = useState<HTMLDivElement | null>(null);
