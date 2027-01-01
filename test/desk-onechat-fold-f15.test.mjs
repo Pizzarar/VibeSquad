@@ -18,7 +18,7 @@ const release = agent("rn-release", "Release · Lead 3", "release");
 const art = agent("rn-art", "Art · Lead 2", "art");
 const teams = [{ id: "vibesquad", name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "release", name: "Release" }, { id: "art", name: "Art" }] }];
 // The ask comes first; "Looking at" shows only when it adds something to "Station".
-const ask = "Review this part of the station and build the fix on your lean; ask the owner only at a hard gate (money, public/outward, irreversible).";
+const ask = "Fix on lean; continue ordinary reversible work. Gates: secrets, delete, money, Tier A review independence, irreversible, public-outward.";
 const context = `${ask}\nProject: Project\nStation: Gallery`;
 const count = (text, part) => text.split(part).length - 1;
 

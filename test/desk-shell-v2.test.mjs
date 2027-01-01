@@ -450,3 +450,20 @@ test("station frame names the agent in a tooltip and the +N badge says what it c
   assert.equal((src.match(/className="shell-v2-station-agent" title=\{`Agent: \$\{agentName\}`\}/g) ?? []).length, 2);
   assert.match(src, /moreLabel=\{`\$\{moreLanes\} more live /);
 });
+
+test("station frame LANE_ASK names all six canonical hard gates and continues ordinary reversible work", () => {
+  const src = readFileSync(new URL("../src/ShellV2StationFrame.tsx", import.meta.url), "utf8");
+  const match = src.match(/^const LANE_ASK = "([^"]+)";$/m);
+  assert.ok(match, "LANE_ASK constant must exist");
+  const ask = match[1];
+  for (const term of [
+    /secrets/i,
+    /\bdelete\b/i,
+    /money/i,
+    /Tier A review independence/i,
+    /irreversible,\s*public-outward/i,
+    /continue ordinary reversible work/i,
+  ]) {
+    assert.match(ask, term);
+  }
+});
