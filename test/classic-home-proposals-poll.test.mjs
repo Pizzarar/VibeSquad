@@ -192,3 +192,92 @@ test("usePendingProposalsPoll: fetches, avoids reorder churn, handles zero/parti
     globalThis.window = prevWin;
   }
 });
+
+test("usePendingProposalsPoll: malformed partial items keep usable counts and mark Squad incomplete (idea-4924)", async (t) => {
+  const dir = makeDir("classic-poll-malformed-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { hooks, pc, bpw } = await loadWaitingModule(dir);
+
+  const prevFetch = globalThis.fetch;
+  const prevWin = globalThis.window;
+  let intervalCb = null;
+  let intervals = 0;
+  globalThis.window = {
+    setInterval: (fn) => { intervals++; intervalCb = fn; return intervals; },
+    clearInterval: () => { intervalCb = null; },
+  };
+  const render = (ids, enabled) => {
+    hooks.__resetRender();
+    bpw.usePendingProposalsPoll(ids, enabled);
+  };
+  try {
+    let responder = () => ({ ok: true, status: 200, json: async () => ({ ok: true, items: [], complete: true }) });
+    globalThis.fetch = async () => responder();
+
+    // 1. Healthy empty -> ready, count empty, lastCompleteAt recorded.
+    pc.resetProposalStoreForTest();
+    render(["alpha"], true);
+    await flush();
+    assert.equal(pc.getProposalStatusForTeams(["alpha"]), "ready");
+    assert.deepEqual(pc.useProposalCounts(), {});
+    const emptyCompleteAt = pc.getProposalLastCompleteAt(["alpha"]);
+    assert.ok(emptyCompleteAt !== null);
+
+    // 2. All-valid -> ready, exact count 2.
+    responder = () => ({ ok: true, status: 200, json: async () => ({ ok: true, items: [WAITING_ITEM("p1"), WAITING_ITEM("p2")], complete: true }) });
+    intervalCb();
+    await flush();
+    assert.equal(pc.getProposalStatusForTeams(["alpha"]), "ready");
+    assert.deepEqual(pc.useProposalCounts(), { alpha: 2 });
+    const allValidCompleteAt = pc.getProposalLastCompleteAt(["alpha"]);
+    assert.ok(allValidCompleteAt !== null && allValidCompleteAt >= emptyCompleteAt);
+
+    // 3. Mixed (valid + malformed with lane + malformed without lane) -> keeps usable count 1, marks incomplete, does NOT advance lastCompleteAt.
+    responder = () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        items: [WAITING_ITEM("p3"), { laneId: "bad-lane", proposal: null }, null],
+        complete: true,
+      }),
+    });
+    intervalCb();
+    await flush();
+    assert.equal(pc.getProposalStatusForTeams(["alpha"]), "incomplete");
+    assert.deepEqual(pc.useProposalCounts(), { alpha: 1 });
+    assert.deepEqual(pc.getUnreadyTeamIds(["alpha"]), ["alpha"]);
+    assert.deepEqual(pc.getProposalIncompleteForTeams(["alpha"])?.skippedLanes, ["bad-lane", "some lanes"]);
+    assert.equal(pc.getProposalLastCompleteAt(["alpha"]), allValidCompleteAt);
+
+    // 4. All-invalid -> keeps 0 items, marks incomplete (never false ready 0), does NOT advance lastCompleteAt.
+    responder = () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        items: [null, {}, "bad", { laneId: "ui", proposal: { id: "missing-status" }, authorizationState: "none" }],
+        complete: true,
+      }),
+    });
+    intervalCb();
+    await flush();
+    assert.equal(pc.getProposalStatusForTeams(["alpha"]), "incomplete");
+    assert.deepEqual(pc.useProposalCounts(), {});
+    assert.deepEqual(pc.getUnreadyTeamIds(["alpha"]), ["alpha"]);
+    assert.deepEqual(pc.getProposalIncompleteForTeams(["alpha"])?.skippedLanes, ["ui", "some lanes"]);
+    assert.equal(pc.getProposalLastCompleteAt(["alpha"]), allValidCompleteAt);
+
+    // 5. Recovery to healthy empty restores ready cleanly.
+    responder = () => ({ ok: true, status: 200, json: async () => ({ ok: true, items: [], complete: true }) });
+    intervalCb();
+    await flush();
+    assert.equal(pc.getProposalStatusForTeams(["alpha"]), "ready");
+    assert.deepEqual(pc.useProposalCounts(), {});
+    assert.equal(pc.getProposalIncompleteForTeams(["alpha"]), null);
+  } finally {
+    hooks.__cleanupAll();
+    globalThis.fetch = prevFetch;
+    globalThis.window = prevWin;
+  }
+});

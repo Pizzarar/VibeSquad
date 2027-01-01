@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 import react from "@vitejs/plugin-react";
 import {
+  UNKNOWN_PROPOSALS_LANE,
   formatCompleteAge,
   formatIncompleteProposalsNote,
   formatProposalsErrorNote,
@@ -229,6 +230,121 @@ test("pure helpers: plain copy, lane titles, skipped lookup, lower bounds, share
   assert.equal(legacy.complete, true);
   assert.deepEqual(legacy.skippedLanes, []);
   assert.equal(legacy.items.length, 1);
+
+  // idea-4924 L3: healthy empty, all-valid, mixed, and all-invalid item lists
+  const emptyHealthy = parsePendingProposalsReply({ ok: true, items: [], complete: true });
+  assert.equal(emptyHealthy.complete, true);
+  assert.deepEqual(emptyHealthy.skippedLanes, []);
+  assert.deepEqual(emptyHealthy.items, []);
+
+  const secondValid = {
+    ...PENDING_ITEM,
+    proposal: { ...PENDING_ITEM.proposal, id: "prop-alpha-2" },
+  };
+  const allValid = parsePendingProposalsReply({ ok: true, items: [PENDING_ITEM, secondValid], complete: true });
+  assert.equal(allValid.complete, true);
+  assert.deepEqual(allValid.skippedLanes, []);
+  assert.equal(allValid.items.length, 2);
+
+  // Stray non-waiting but structurally valid ApplyItem stays valid (filtered later by isWaiting)
+  const strayClosed = { laneId: "ui-core", authorizationState: "authorized", proposal: { id: "prop-done", status: "accepted" } };
+  const validWithStray = parsePendingProposalsReply({ ok: true, items: [PENDING_ITEM, strayClosed], complete: true });
+  assert.equal(validWithStray.complete, true);
+  assert.deepEqual(validWithStray.skippedLanes, []);
+  assert.equal(validWithStray.items.length, 2);
+
+  // Mixed: usable items kept, malformed entries mark reply incomplete (never exact counts)
+  const mixedWithLane = parsePendingProposalsReply({
+    ok: true,
+    items: [
+      PENDING_ITEM,
+      { laneId: "missing-lane", proposal: null, authorizationState: "none" },
+      { laneId: "missing-lane", proposal: { id: "no-status" }, authorizationState: "none" },
+      { laneId: "missing-lane", proposal: { id: "bad-auth", status: "open" }, authorizationState: "bogus" },
+    ],
+    complete: true,
+  });
+  assert.equal(mixedWithLane.complete, false);
+  assert.deepEqual(mixedWithLane.items, [PENDING_ITEM]);
+  assert.deepEqual(mixedWithLane.skippedLanes, ["missing-lane"]);
+  assert.equal(formatDecideCount(mixedWithLane.items.length, 0, !mixedWithLane.complete), "1+");
+
+  const mixedUnknownLane = parsePendingProposalsReply({
+    ok: true,
+    items: [
+      PENDING_ITEM,
+      null,
+      {},
+      { laneId: "../bad", proposal: { id: "x", status: "open" }, authorizationState: "none" },
+      { laneId: "   ", proposal: { id: "y", status: "open" }, authorizationState: "none" },
+    ],
+    complete: true,
+  });
+  assert.equal(mixedUnknownLane.complete, false);
+  assert.deepEqual(mixedUnknownLane.items, [PENDING_ITEM]);
+  assert.deepEqual(mixedUnknownLane.skippedLanes, [UNKNOWN_PROPOSALS_LANE]);
+  assert.equal(formatDecideCount(mixedUnknownLane.items.length, 0, !mixedUnknownLane.complete), "1+");
+
+  const mixedPartialWithUnknown = parsePendingProposalsReply({
+    ok: true,
+    items: [PENDING_ITEM, null],
+    complete: false,
+    skippedLanes: ["missing-lane"],
+  });
+  assert.equal(mixedPartialWithUnknown.complete, false);
+  assert.deepEqual(mixedPartialWithUnknown.items, [PENDING_ITEM]);
+  assert.deepEqual(mixedPartialWithUnknown.skippedLanes, ["missing-lane", UNKNOWN_PROPOSALS_LANE]);
+
+  // All-invalid: no usable items, marked incomplete with non-empty skippedLanes (never false ready 0)
+  const allInvalid = parsePendingProposalsReply({
+    ok: true,
+    items: [
+      null,
+      "bad",
+      [],
+      { laneId: "ui-core", proposal: [] },
+      { laneId: "ui-core", proposal: { id: "   ", status: "open" }, authorizationState: "none" },
+      { laneId: "ui-core", proposal: { id: "p-no-auth", status: "open" } },
+    ],
+    complete: true,
+  });
+  assert.equal(allInvalid.complete, false);
+  assert.deepEqual(allInvalid.items, []);
+  assert.deepEqual(allInvalid.skippedLanes, ["ui-core", UNKNOWN_PROPOSALS_LANE]);
+  assert.equal(formatDecideCount(allInvalid.items.length, 0, !allInvalid.complete), "—");
+  assert.equal(isDecideCountDash(allInvalid.items.length, 0, !allInvalid.complete), true);
+
+  // Server-supplied skippedLanes sentinel string is still rejected as invalid completeness metadata
+  assert.throws(() => parsePendingProposalsReply({ ok: true, items: [], skippedLanes: [UNKNOWN_PROPOSALS_LANE] }), /completeness metadata/);
+
+  // Consumer helpers handle UNKNOWN_PROPOSALS_LANE without leaking raw ids or dropping deep-link guards
+  const noteUnknown = formatIncompleteProposalsNote(
+    resolveSkippedLaneLabels([UNKNOWN_PROPOSALS_LANE], [{ team: TEAMS_FIXTURE.teams[0] }]),
+    null,
+    NOW,
+    { knownCount: 1 },
+  );
+  assert.equal(noteUnknown, "Couldn't check proposals in some lanes. At least 1 proposal is waiting. No complete refresh yet.");
+  assert.deepEqual(
+    resolveSkippedLaneLabels([`alpha/${UNKNOWN_PROPOSALS_LANE}`], [{ team: TEAMS_FIXTURE.teams[0] }, { team: { id: "beta", name: "Beta Lab", lanes: [] } }]),
+    ["Alpha Studio (some lanes)"],
+  );
+  assert.equal(
+    isProposalLaneSkipped("proposal:alpha:ui-core:prop-alpha-1", { skippedLanes: [UNKNOWN_PROPOSALS_LANE], skippedByTeam: { alpha: [UNKNOWN_PROPOSALS_LANE] } }),
+    true,
+  );
+  assert.equal(
+    isProposalLaneSkipped("proposal:beta:core:prop-beta-1", { skippedLanes: [UNKNOWN_PROPOSALS_LANE], skippedByTeam: { alpha: [UNKNOWN_PROPOSALS_LANE] } }),
+    false,
+  );
+  assert.equal(
+    isProposalLaneSkipped("proposal:alpha:ui-core:prop-alpha-1", { skippedLanes: [`alpha/${UNKNOWN_PROPOSALS_LANE}`] }),
+    true,
+  );
+  assert.equal(
+    isProposalLaneSkipped("proposal:beta:core:prop-beta-1", { skippedLanes: [`alpha/${UNKNOWN_PROPOSALS_LANE}`] }),
+    false,
+  );
 
   assert.equal(formatCompleteAge(null, NOW), "no complete refresh yet");
   assert.equal(formatCompleteAge(NOW - 2_000, NOW), "just now");
