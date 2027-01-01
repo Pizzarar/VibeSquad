@@ -29,13 +29,18 @@ export function DeskControllerFlip({
   const entryBtn = useRef<HTMLButtonElement | null>(null);
   const dismissBtn = useRef<HTMLButtonElement | null>(null);
   const refocusAfterRevert = useRef(false);
+  const wasOneChat = useRef(oneChat);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [revertFeedback, setRevertFeedback] = useState("");
+  const [revertFeedback, setRevertFeedback] = useState<{ text: string; error: boolean } | null>(null);
   const showRevertFeedback = !revertMounted && !!revertFeedback;
 
   useEffect(() => {
-    if (oneChat && revertFeedback) setRevertFeedback("");
+    if (oneChat && !wasOneChat.current && revertFeedback) {
+      setRevertFeedback(null);
+      refocusAfterRevert.current = false;
+    }
+    wasOneChat.current = oneChat;
   }, [oneChat, revertFeedback]);
 
   useEffect(() => {
@@ -46,14 +51,19 @@ export function DeskControllerFlip({
     else dismissBtn.current?.focus();
   }, [showRevertFeedback]);
 
+  const handleNoteChange = (next: { text: string; error: boolean } | null) => {
+    setRevertFeedback(next);
+    refocusAfterRevert.current = next !== null;
+  };
+
   const handleReverted = (note: string) => {
-    setRevertFeedback(note);
+    setRevertFeedback({ text: note, error: false });
     refocusAfterRevert.current = true;
     onFlipped?.("classic");
   };
 
   const closeRevertFeedback = () => {
-    setRevertFeedback("");
+    setRevertFeedback(null);
     refocusAfterRevert.current = false;
     if (entryBtn.current && !entryBtn.current.disabled) entryBtn.current.focus();
   };
@@ -67,6 +77,7 @@ export function DeskControllerFlip({
         testId="project-controller-flip-btn"
         className="shell-v2-revert desk-controller-flip"
         discloseOverrides
+        onNoteChange={handleNoteChange}
         onReverted={handleReverted}
       />
     );
@@ -82,7 +93,7 @@ export function DeskControllerFlip({
     refocusAfterRevert.current = false;
     setBusy(true);
     setError("");
-    setRevertFeedback("");
+    setRevertFeedback(null);
     try {
       await saveController(team.id, undefined, "one-chat");
       onFlipped?.("one-chat");
@@ -120,12 +131,15 @@ export function DeskControllerFlip({
           buttonClassName={buttonClassName}
           testId="legacy-revert-one-chat-btn"
           className="shell-v2-revert desk-controller-flip"
+          onNoteChange={handleNoteChange}
           onReverted={handleReverted}
         />
       )}
       {showRevertFeedback && (
-        <div className="shell-v2-revert-note" data-testid="shell-v2-revert-note">
-          <span role="status">{revertFeedback}</span>
+        <div className={revertFeedback.error ? "shell-v2-revert-note shell-v2-revert-error" : "shell-v2-revert-note"} data-testid="shell-v2-revert-note">
+          <span role={revertFeedback.error ? "alert" : "status"}>
+            {revertFeedback.error ? `${revertFeedback.text} (current view now shows Classic)` : revertFeedback.text}
+          </span>
           <button type="button" ref={dismissBtn} className="shell-v2-revert-dismiss"
             data-testid="shell-v2-revert-dismiss" aria-label="Dismiss"
             onClick={closeRevertFeedback}>×</button>
