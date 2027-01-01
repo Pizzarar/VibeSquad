@@ -4837,6 +4837,71 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     };
 
+    const recordSpecialistSweepDone = async (
+      paseo: Paseo,
+      worker: AgentSnap,
+      entry: LogEntry,
+      getSnap: (id: string) => Promise<AgentSnap | null>,
+    ) => {
+      const workerId = String(worker?.id ?? "").trim();
+      if (!workerId || entry.type !== "done" || entry.silent === true || entryReportsFailure(entry)) return;
+      const labels = worker.labels ?? {};
+      if (isDigestAgent(labels) || effectiveAgentRole({ labels }) !== "worker") return;
+      if (String(labels["vs.scheduler-attempt"] ?? "").trim()) return;
+      const spScope = specialistScopeFor(labels, worker.cwd);
+      if (!spScope) return;
+      const entryLane = String(entry.lane ?? "").trim().toLowerCase();
+      if (!entryLane || entryLane !== spScope.laneId.trim().toLowerCase()) return;
+      const entryAuthor = String(entry.agent ?? "").trim();
+      const targetsWorker = entryAuthor === workerId
+        || (Array.isArray(entry.refs) && entry.refs.some((r) => String(r ?? "").trim() === workerId));
+      if (!targetsWorker) return;
+      if (!await authorizeEntry(paseo, entry)) return;
+      const reportTs = String(entry.completedAt ?? entry.ts ?? "").trim();
+      const reportMs = parseStrictReportTsMs(reportTs);
+      if (!Number.isFinite(reportMs)) return;
+      if (isPromptEvidenceUnavailable(worker) || isReportStaleOrUnverifiedAgainstPrompt(worker, reportMs)) return;
+      const team = (labels.specialistTeam ? getSpecialistTeam(spScope, labels.specialistTeam, { homeDir: baseDir() }) : null)
+        ?? findOpenSpecialistTeamForAgent(spScope, workerId, { homeDir: baseDir() });
+      if (!team || team.state !== "open") return;
+      if (!await isPureChatOwnedTeam(team, getSnap, { id: workerId, snap: worker })) return;
+      const member = team.members.find((m: any) => m.agentId === workerId || m.memberId === workerId);
+      if (!member || member.status === "done" || member.final === true) return;
+      const startedMs = member.startedAt ? parseStrictReportTsMs(member.startedAt) : NaN;
+      if (member.startedAt && (!Number.isFinite(startedMs) || reportMs < startedMs)) return;
+      if (member.status !== "running") {
+        const completedMs = parseStrictReportTsMs(member.completedAt);
+        if (!Number.isFinite(completedMs)) return;
+        const baselineMs = Number.isFinite(startedMs) ? Math.max(completedMs, startedMs) : completedMs;
+        if (!(reportMs > baselineMs)) return;
+      }
+      const st = String(worker.status ?? "").trim().toLowerCase();
+      if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") return;
+      const summary = String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+      const res = await trackSpecialistWork(
+        recordChatDelegationOutcome(
+          spScope,
+          workerId,
+          {
+            status: "done",
+            summary: summary || `${workerId} completed`,
+            ts: reportTs,
+          },
+          {
+            homeDir: baseDir(),
+            specialistTeamId: team.id,
+            // Sweep owns worker archiving through its own guarded batch loop; never archive early here.
+            archiveWorkers: false,
+            appendLog: specialistLogAppend,
+          },
+        ),
+      );
+      const rejected = !res || ("stale" in res && res.stale) || ("error" in res && Boolean(res.error)) || ("skipped" in res && res.skipped);
+      if (!rejected) {
+        doneReported.add(workerId);
+      }
+    };
+
     const reconcileAllOneChatSpecialists = async (paseo: Paseo) => {
       if (!paseo || lifetime.signal.aborted) return;
       const teams = currentTeams();
@@ -11444,7 +11509,7 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
      * B3: `sweepDoneWorkersReport` is the same predicate with `apply: false` (dry run: no marker, no archive) and a per-Squad/lane
      * breakdown of what it would archive and why the rest is kept; `apply: true` archives through the identical path in yielding batches.
      */
-    type SweepKeepReason = "unverified-snapshot" | "dirty" | "recent-turn" | "fail" | "unmerged" | "unknown-branch" | "in-grace" | "not-worker" | "no-done-report" | "not-idle" | "needs-attention" | "no-squad" | "duet-partner" | "watched";
+    type SweepKeepReason = "unverified-snapshot" | "dirty" | "recent-turn" | "fail" | "unmerged" | "unknown-branch" | "in-grace" | "not-worker" | "no-done-report" | "not-idle" | "needs-attention" | "no-squad" | "duet-partner" | "watched" | "specialist-open";
     interface SweepItem { id: string; team: string; lane: string }
     interface SweepReport {
       dryRun: boolean;
@@ -11486,7 +11551,7 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
         archive: [],
         count: 0,
         byLane: {},
-        kept: { "unverified-snapshot": [], dirty: [], "recent-turn": [], fail: [], unmerged: [], "unknown-branch": [], "in-grace": [], "not-worker": [], "no-done-report": [], "not-idle": [], "needs-attention": [], "no-squad": [], "duet-partner": [], watched: [] },
+        kept: { "unverified-snapshot": [], dirty: [], "recent-turn": [], fail: [], unmerged: [], "unknown-branch": [], "in-grace": [], "not-worker": [], "no-done-report": [], "not-idle": [], "needs-attention": [], "no-squad": [], "duet-partner": [], watched: [], "specialist-open": [] },
       };
       const paseo = paseoApi;
       if (!paseo) return report;
@@ -12198,9 +12263,19 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
                 continue;
               }
               if (lifetime.signal.aborted) break;
-              if (c.doneEntry?.silent === true && !entryReportsFailure(c.doneEntry)) {
-                await recordSpecialistSilentDone(paseo, fresh, c.doneEntry, getAuthorSnap)
-                  .catch((e: unknown) => log(`specialist-team silent done settle failed for ${c.a.id}: ${e}`));
+              if (c.doneEntry && !entryReportsFailure(c.doneEntry)) {
+                if (c.doneEntry.silent === true) {
+                  await recordSpecialistSilentDone(paseo, fresh, c.doneEntry, getAuthorSnap)
+                    .catch((e: unknown) => log(`specialist-team silent done settle failed for ${c.a.id}: ${e}`));
+                } else if (isUnsettledSpecialistMember(c.a.id, fresh)) {
+                  await recordSpecialistSweepDone(paseo, fresh, c.doneEntry, getAuthorSnap)
+                    .catch((e: unknown) => log(`specialist-team done settle failed for ${c.a.id}: ${e}`));
+                }
+              }
+              if (lifetime.signal.aborted) break;
+              if (c.doneEntry && isUnsettledSpecialistMember(c.a.id, fresh)) {
+                report.kept["specialist-open"].push(c.item);
+                continue;
               }
               if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {
                 try {
