@@ -1,14 +1,49 @@
 import { useRef, useState } from "react";
-import { saveController, type LaneDef, type TeamDef } from "./teams";
+import { RevertToClassic } from "./BoringShellV2";
+import { oneChatLaneIds } from "./shellV2Logic";
+import { saveController, type TeamDef } from "./teams";
 
-export function DeskControllerFlip({ team, lane, phone = false }: { team: TeamDef; lane?: LaneDef; phone?: boolean }) {
-  const oneChat = (lane?.controller ?? team.controller) === "one-chat";
-  const laneName = lane?.name || lane?.id;
-  const label = oneChat ? "Back to Classic" : lane ? "Flip to One Chat" : "Flip project to One Chat";
-  const phoneLaneLabel = oneChat ? `Back to Classic · ${laneName}` : `Flip ${laneName} to One Chat`;
+export const ONE_CHAT_ENTRY_LABEL = "Try One Chat";
+export const ONE_CHAT_LEAVE_LABEL = "Leave One Chat (back to lanes)";
+
+export function DeskControllerFlip({
+  team,
+  phone = false,
+  showLegacyRevert = false,
+  onFlipped,
+}: {
+  team: TeamDef;
+  phone?: boolean;
+  showLegacyRevert?: boolean;
+  onFlipped?: (next: "classic" | "one-chat") => void;
+}) {
+  const oneChat = team.controller === "one-chat";
+  const classicOverrides = !oneChat
+    ? (team.lanes ?? []).filter(l => l && l.controller === "classic").length
+    : 0;
+  const legacyOneChatCount = !oneChat ? oneChatLaneIds(team).length : 0;
+  const buttonClassName = phone ? "btn ghost phone-usage-btn" : "boring-switch-pill";
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  if (oneChat) {
+    return (
+      <RevertToClassic
+        project={{ id: team.id, name: team.name || team.id }}
+        label={ONE_CHAT_LEAVE_LABEL}
+        buttonClassName={buttonClassName}
+        testId="project-controller-flip-btn"
+        className="shell-v2-revert desk-controller-flip"
+        discloseOverrides
+        onReverted={() => onFlipped?.("classic")}
+      />
+    );
+  }
+
+  const title = classicOverrides > 0
+    ? `Switch this project to One Chat (single project conversation). ${classicOverrides} lane ${classicOverrides === 1 ? "override stays" : "overrides stay"} Classic.`
+    : "Switch this project to One Chat (single project conversation).";
 
   async function flip() {
     if (pending.current) return;
@@ -16,7 +51,8 @@ export function DeskControllerFlip({ team, lane, phone = false }: { team: TeamDe
     setBusy(true);
     setError("");
     try {
-      await saveController(team.id, lane?.id, oneChat ? "classic" : "one-chat");
+      await saveController(team.id, undefined, "one-chat");
+      onFlipped?.("one-chat");
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not change the controller.");
     } finally {
@@ -26,13 +62,27 @@ export function DeskControllerFlip({ team, lane, phone = false }: { team: TeamDe
   }
 
   return (
-    <span>
-      <button type="button" className={phone ? "btn ghost phone-usage-btn" : "boring-switch-pill"} disabled={busy}
-        data-testid={lane ? "lane-controller-flip-btn" : "project-controller-flip-btn"}
-        title={lane ? `${lane.name} controller` : "Project default controller. Lane overrides stay in effect."}
+    <span className="desk-controller-flip-wrap">
+      <button type="button" className={buttonClassName} disabled={busy}
+        data-testid="project-controller-flip-btn"
+        title={title}
         onClick={() => void flip()}>
-        {busy ? "Saving…" : phone && lane ? phoneLaneLabel : label}
+        {busy ? "Saving…" : ONE_CHAT_ENTRY_LABEL}
       </button>
+      {classicOverrides > 0 && (
+        <span className="desk-controller-overrides" data-testid="controller-overrides-note">
+          {`${classicOverrides} lane ${classicOverrides === 1 ? "override" : "overrides"} pinned Classic`}
+        </span>
+      )}
+      {showLegacyRevert && legacyOneChatCount > 0 && (
+        <RevertToClassic
+          project={{ id: team.id, name: team.name || team.id }}
+          buttonClassName={buttonClassName}
+          testId="legacy-revert-one-chat-btn"
+          className="shell-v2-revert desk-controller-flip"
+          onReverted={() => onFlipped?.("classic")}
+        />
+      )}
       {error && <span role="alert">{error}</span>}
     </span>
   );

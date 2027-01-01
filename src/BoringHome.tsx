@@ -1196,22 +1196,26 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
             data-status={projectErr ? "error" : "needs you"} aria-label={`${projectDecideCount} ${projectDecideCount === 1 ? "needs" : "need"} you in ${team.name}`}
             onClick={onOpenAttention}>{projectDecideCount} {projectDecideCount === 1 ? "needs" : "need"} you</button>}
         </div>
-        <ul className="home-list" aria-label={`${team.name} lanes`}>
-          {(expanded ? sortedLanes : sortedLanes.slice(0, laneLimit)).map(lane => {
-            const status = lane.err ? "Error" : lane.needsYou ? "Needs you" : !runnerKnown ? "Status unknown" : lane.running ? "Running"
-              : lane.brainstormStatus === "none" && lane.leadStatus === "none" ? "Ready to start" : "Idle";
-            return <li className="home-row" key={lane.laneId}>
-              <button type="button" className="home-row-main home-lane-link" onClick={() => onOpenLane(view, lane.laneId, model)}>
-                <span>{lane.name}</span>
-                <span className="home-badge" data-status={status.toLowerCase()}>{status}</span>
-              </button>
-            </li>;
-          })}
-        </ul>
-        {moreLanes > 0 && <button type="button" className="home-action" aria-expanded={expanded}
-          onClick={() => setExpandedLanes(current => ({ ...current, [team.id]: !expanded }))}>
-          {expanded ? "▾ Show fewer" : `▸ ${moreLanes} more`}
-        </button>}
+        {team.controller !== "one-chat" && (
+          <>
+            <ul className="home-list" aria-label={`${team.name} lanes`}>
+              {(expanded ? sortedLanes : sortedLanes.slice(0, laneLimit)).map(lane => {
+                const status = lane.err ? "Error" : lane.needsYou ? "Needs you" : !runnerKnown ? "Status unknown" : lane.running ? "Running"
+                  : lane.brainstormStatus === "none" && lane.leadStatus === "none" ? "Ready to start" : "Idle";
+                return <li className="home-row" key={lane.laneId}>
+                  <button type="button" className="home-row-main home-lane-link" onClick={() => onOpenLane(view, lane.laneId, model)}>
+                    <span>{lane.name}</span>
+                    <span className="home-badge" data-status={status.toLowerCase()}>{status}</span>
+                  </button>
+                </li>;
+              })}
+            </ul>
+            {moreLanes > 0 && <button type="button" className="home-action" aria-expanded={expanded}
+              onClick={() => setExpandedLanes(current => ({ ...current, [team.id]: !expanded }))}>
+              {expanded ? "▾ Show fewer" : `▸ ${moreLanes} more`}
+            </button>}
+          </>
+        )}
         <button type="button" className="home-action home-sleep-action" disabled={pending}
           aria-label={`${sleepAction} ${team.name}`} onClick={() => void toggleProjectSleep(team, folder)}>{sleepAction}</button>
       </article>
