@@ -433,11 +433,12 @@ test("no mock sample strings shipped in FeatureDetailView or featureDetail.css",
   }
 });
 
-test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake sections, dark/light/plain contrast, back to Timeline, skin-off unchanged", { skip, timeout: 120_000 }, async t => {
+// withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4959).
+test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake sections, dark/light/plain contrast, back to Timeline, skin-off unchanged", { skip }, async t => {
   const fixture = makeFixture();
   const errors = [];
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
       initScript: `
@@ -599,11 +600,11 @@ test("B3 Feature page browser: open from Timeline, Ask Overlord prefill, no fake
   }
 });
 
-test("B3 Feature page browser: spreads sections across two columns when no plan data", { skip, timeout: 120_000 }, async t => {
+test("B3 Feature page browser: spreads sections across two columns when no plan data", { skip }, async t => {
   const fixture = makeFixture();
   const noPlanWork = fixture.work.map(w => w.workId === "w-layout" ? { ...w, nextAction: "" } : w);
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
       initScript: `
@@ -678,7 +679,7 @@ test("B3 Feature page browser: spreads sections across two columns when no plan 
   });
 });
 
-test("B3 Feature page browser: renders The plan on the left when distinct plan data exists", { skip, timeout: 120_000 }, async t => {
+test("B3 Feature page browser: renders The plan on the left when distinct plan data exists", { skip }, async t => {
   const fixture = makeFixture();
   const withPlanWork = [
     ...fixture.work.map(w => w.workId === "w-layout" ? { ...w, promiseRef: "prop-layout" } : w),
@@ -694,7 +695,7 @@ test("B3 Feature page browser: renders The plan on the left when distinct plan d
   ];
   const withPlanPromises = [{ project: "vibesquad", lane: "ui", proposalId: "prop-layout", title: "Project shell header", workIds: ["w-layout", "w-layout-2"] }];
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
       initScript: `
@@ -765,7 +766,7 @@ test("B3 Feature page browser: renders The plan on the left when distinct plan d
   });
 });
 
-test("B3 Feature page browser: recorded plan and Done when show; Park asks, reports a failure, then parks; Resume lifts the same hold", { skip, timeout: 120_000 }, async t => {
+test("B3 Feature page browser: recorded plan and Done when show; Park asks, reports a failure, then parks; Resume lifts the same hold", { skip }, async t => {
   const fixture = makeFixture();
   const live = fixture.work.map(w => ({ ...w }));
   const row = live.find(w => w.workId === "w-layout");
@@ -775,7 +776,7 @@ test("B3 Feature page browser: recorded plan and Done when show; Park asks, repo
   const promise = { kind: "deliver", direction: "One header per project, with every tool one click away.", accountableLead: "lead",
     completionCondition: "Every tool opens from the header.\nThe header fits a 1440 wide window.", acceptanceScene: "Open any project and reach every tool in one click.", spendingLimit: { maxUsd: 5 } };
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1920, height: 1040 }, colorScheme: "dark", reducedMotion: "reduce" },
       initScript: `
@@ -963,8 +964,8 @@ async function openFixture({ openPage, baseUrl }, { search, scheduler, health, p
 }
 const FEATURE_SEARCH = "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:work:w-layout");
 
-test("Feature page: ready-to-try work keeps its Try it button with no build yet", { skip, timeout: 60_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+test("Feature page: ready-to-try work keeps its Try it button with no build yet", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async session => {
     const { page } = await openFixture(session, {
       search: FEATURE_SEARCH,
       scheduler: (r, status) => r.fulfill({ json: {
@@ -988,8 +989,8 @@ test("Feature page: ready-to-try work keeps its Try it button with no build yet"
   });
 });
 
-test("Feature page: a failed load says so and Retry loads it at once", { skip, timeout: 60_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+test("Feature page: a failed load says so and Retry loads it at once", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async session => {
     let down = true;
     const { page } = await openFixture(session, {
       search: FEATURE_SEARCH,
@@ -1009,8 +1010,8 @@ test("Feature page: a failed load says so and Retry loads it at once", { skip, t
   });
 });
 
-test("Feature page: a device that turns out not to be the owner's stops reading and says unavailable", { skip, timeout: 60_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+test("Feature page: a device that turns out not to be the owner's stops reading and says unavailable", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async session => {
     let answerHealth;
     const role = new Promise(resolve => { answerHealth = resolve; });
     const { page, hits } = await openFixture(session, {
@@ -1036,8 +1037,8 @@ for (const [how, openTimeline] of [
   ["its tab", page => page.locator("#station-tab-timeline").click()],
   ["the open-station event", page => page.evaluate(() => window.dispatchEvent(new CustomEvent("vs:shell-open-station", { detail: { stationId: "timeline" } })))],
 ]) {
-  test(`Back from a Feature page returns to the Timeline when it was opened by ${how}`, { skip, timeout: 60_000 }, async t => {
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+  test(`Back from a Feature page returns to the Timeline when it was opened by ${how}`, { skip }, async t => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async session => {
       const { page } = await openFixture(session, { search: "/?team=vibesquad&focus=1" });
       const depth = () => page.evaluate(() => history.length);
       await page.locator("#station-tab-timeline").waitFor();
@@ -1092,8 +1093,8 @@ for (const [how, openTimeline] of [
   });
 }
 
-test("Back past a Timeline opened after Decide or Home keeps the bare address on reload (idea-3615)", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+test("Back past a Timeline opened after Decide or Home keeps the bare address on reload (idea-3615)", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async session => {
     const { page } = await openFixture(session, { search: "/?team=vibesquad&focus=1" });
     const agentInUrl = () => page.evaluate(() => new URLSearchParams(location.search).get("agent"));
     const viewInUrl = () => page.evaluate(() => new URLSearchParams(location.search).get("view"));
@@ -1168,8 +1169,8 @@ test("Back past a Timeline opened after Decide or Home keeps the bare address on
   });
 });
 
-test("Feature page: hold-up links and actions work, Esc goes back, a failed refresh says so, and it fits a narrow window", { skip, timeout: 90_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+test("Feature page: hold-up links and actions work, Esc goes back, a failed refresh says so, and it fits a narrow window", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async session => {
     let down = false;
     const { page } = await openFixture(session, {
       search: "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:work:w-blocked-dep"),
@@ -1222,8 +1223,8 @@ test("Feature page: hold-up links and actions work, Esc goes back, a failed refr
   });
 });
 
-test("Feature page: Go to Decide opens Decide, and Back returns to the feature", { skip, timeout: 60_000 }, async t => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+test("Feature page: Go to Decide opens Decide, and Back returns to the feature", { skip }, async t => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async session => {
     const { page } = await openFixture(session, {
       search: "/?team=vibesquad&focus=1&agent=" + encodeURIComponent("feature:proposal:vibesquad:ui:p-density"),
       decisions: [{ id: "ny-1", squad: "vibesquad", squadName: "VibeSquad", lane: "ui", ask: "Keep the header compact?", decides: "The header height.", lean: "Yes", alts: ["Yes", "No"], kind: "yesno", ts: DEMO_NOW - 5 * MIN, payload: { workId: "w-layout" } }],
@@ -1827,7 +1828,7 @@ async function checkPhoneCssSnapshot(context, sourcePage, { label, theme, savePa
   await phonePage.close();
 }
 
-test("Feature page plan picture browser: too-few (1 piece), linked 5-piece click-to-line, and 20-piece grid at 1440x900 and 390x844 in dark and light", { skip, timeout: 180_000 }, async t => {
+test("Feature page plan picture browser: too-few (1 piece), linked 5-piece click-to-line, and 20-piece grid at 1440x900 and 390x844 in dark and light", { skip }, async t => {
   const { fixture, baseWork, promise } = makePlanPictureFixture();
   const fixture5 = {
     ...fixture,
@@ -1851,7 +1852,7 @@ test("Feature page plan picture browser: too-few (1 piece), linked 5-piece click
     await page.screenshot({ path: path.join(SHOTS, name) });
   };
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const errors = [];
 
     // 1) Too few (1 piece) — leaves text plan + one short line, no picture
