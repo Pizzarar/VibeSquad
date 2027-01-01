@@ -24,11 +24,15 @@ import { BUSY, openLaneNeedsYou, readRestartDrainState } from "./idle-lane-kick.
 import {
   CAPPED_HANDOFF_LABEL,
   findOpenWorkersForLead,
+  hasCappedRetryIntent,
   laneChipsContext,
+  leadProviderCapped,
   resumePilotLead,
   safeSegment,
 } from "./lead-handoff.mjs";
+import { liveQuotaUsage } from "./limits-read.mjs";
 import { liveReplyLead, readReplyReceipt, withReplyLane } from "./owner-replies.mjs";
+import { resolveCappedProvidersPath } from "./provider-failover.mjs";
 import { quietHoursRefusal } from "./quiet-hours.mjs";
 import { ownerGone } from "./restart-records.mjs";
 import { allocateSlots, studioConfigWithEnv } from "./studio-allocator.mjs";
@@ -40,6 +44,7 @@ import {
   same,
 } from "./studio-scheduler.mjs";
 import { laneControllerOf, projectControllerOf } from "./teams-file.mjs";
+import { isForbiddenRealHome } from "./test-guard.mjs";
 import { mayWake } from "./wake-origin.mjs";
 
 export const ONE_CHAT_CONTINUITY_TICK_MS = 15_000;
@@ -87,9 +92,26 @@ export function isOwnerStopped(agent) {
   return Boolean(agentLabel(agent, OWNER_STOPPED_LABEL));
 }
 
-function isWakeableLead(agent) {
+export function isCappedLead(agent, { capOpts, profilesPath } = {}) {
+  if (!agent) return false;
+  if (hasCappedRetryIntent(agent.labels) || hasCappedRetryIntent(agent.config?.labels)) {
+    return true;
+  }
+  const provider = agent.provider ?? agent.config?.provider;
+  const model = agent.model ?? agent.config?.model;
+  if (!provider && !model) return false;
+  try {
+    return leadProviderCapped({ provider, model }, capOpts, profilesPath)?.capped === true;
+  } catch {
+    return false;
+  }
+}
+
+function isWakeableLead(agent, { isCapped } = {}) {
   if (!agent) return false;
   if (isOwnerStopped(agent)) return false;
+  if (hasCappedRetryIntent(agent.labels) || hasCappedRetryIntent(agent.config?.labels)) return false;
+  if (isCapped?.(agent)) return false;
   const st = String(agent.status ?? "").trim().toLowerCase();
   return st === "idle" || (st === "closed" && agent.resumable === true);
 }
@@ -623,6 +645,7 @@ export function createOneChatContinuity({
   asleepTeams,
   openNeedsYou,
   isDrained,
+  isLeadCapped,
   allocate = (input, opts) => allocateSlots(input, opts),
   readState = (opts) => readSchedulerState(opts),
   log = ({ teamId, laneId, type = "metric", text, refs = [] }) =>
@@ -822,6 +845,33 @@ export function createOneChatContinuity({
     return Boolean(drain?.isDrained(leadId, teamId));
   };
 
+  const buildCapOptions = (nowMs) => {
+    const homeDir = homeOf(baseHome);
+    const envCapsPath = env?.VIBESQUAD_CAPPED_PROVIDERS_PATH;
+    const capsPath = envCapsPath || (baseHome ? join(homeDir, "capped-providers.json") : resolveCappedProvidersPath({}));
+    const realCapFile = isForbiddenRealHome(capsPath);
+    let usageProviders = null;
+    try {
+      const liveQuota = liveQuotaUsage({ home: homeDir, now: nowMs });
+      if (Array.isArray(liveQuota)) usageProviders = liveQuota;
+    } catch { /* live quota optional */ }
+    return {
+      now: nowMs,
+      ...(capsPath && !realCapFile ? { cappedProvidersPath: capsPath } : {}),
+      ...(realCapFile ? { ignoreDiskCaps: true } : {}),
+      ...(usageProviders ? { usageProviders } : {}),
+    };
+  };
+
+  const checkLeadCapped = (agent, nowMs, cachedCapOpts) => {
+    if (!agent) return false;
+    if (isLeadCapped) return Boolean(isLeadCapped(agent, nowMs));
+    const homeDir = homeOf(baseHome);
+    const profilesPath = !isForbiddenRealHome(homeDir) ? join(homeDir, "profiles.json") : undefined;
+    const capOpts = cachedCapOpts !== undefined ? cachedCapOpts : buildCapOptions(nowMs);
+    return isCappedLead(agent, { capOpts, profilesPath });
+  };
+
   async function evaluateHardGates({ teamId, leadLaneId, lead, laneAgents, openWorkers, targetWork, workLanes, byLane, nowMs }) {
     // 1) Lead or non-worker lane agent permission/attention gates are always target-wide.
     if ((lead.pendingPermissions?.length ?? 0) > 0 || lead.requiresAttention === true) {
@@ -967,6 +1017,7 @@ export function createOneChatContinuity({
     }
 
     const drain = isDrained ? undefined : readDrain(homeDir, t0);
+    const tickCapOpts = isLeadCapped ? undefined : buildCapOptions(t0);
     const { targets, byLane, unrouted, activeOneChatTeams, conflictedLanes } = buildTargets(allAgents, reg, state);
 
     syncWorkerIdleTracking(allAgents, t0);
@@ -1052,7 +1103,7 @@ export function createOneChatContinuity({
 
     for (const [k, target] of targets) {
       const { teamId, laneId, lead, laneAgents } = target;
-      if (!isWakeableLead(lead)) continue;
+      if (!isWakeableLead(lead, { isCapped: (a) => checkLeadCapped(a, t0, tickCapOpts) })) continue;
       if (asleep.has(teamId.toLowerCase())) {
         continue;
       }
@@ -1112,7 +1163,7 @@ export function createOneChatContinuity({
               return null;
             }
             if (!f || f.id !== id) return null;
-            if (isOwnerStopped(f)) return null;
+            if (isOwnerStopped(f) || checkLeadCapped(f, now())) return null;
             const freshReg = readFreshReg();
             if (!isEligibleOneChatTargetScope(teamId, laneId, freshReg)) return null;
             if (!isLiveContinuityLead(f, { teamId, laneId }, freshReg)) return null;
@@ -1304,10 +1355,11 @@ export function createOneChatContinuity({
       const freshReg = Array.isArray(freshFullConfig) ? freshFullConfig : (freshFullConfig.teams ?? []);
       const freshTeamsCfg = Array.isArray(freshFullConfig) ? { teams: freshFullConfig, folders: [] } : freshFullConfig;
 
+      const freshCapOpts = isLeadCapped ? undefined : buildCapOptions(tNow);
       if (
         !isEligibleOneChatTargetScope(teamId, laneId, freshReg) ||
         !isLiveContinuityLead(fresh, { teamId, laneId }, freshReg) ||
-        !isWakeableLead(fresh) ||
+        !isWakeableLead(fresh, { isCapped: (a) => checkLeadCapped(a, tNow, freshCapOpts) }) ||
         (fresh.pendingPermissions?.length ?? 0) > 0 ||
         fresh.requiresAttention === true ||
         checkDrained(fresh.id, teamId, homeDir, tNow)
@@ -1409,12 +1461,14 @@ export function createOneChatContinuity({
           }
         }
         const hubDrained = Boolean(freshHubLead && checkDrained(freshHubLead.id, recipientTeamId, homeDir, tNow));
+        const hubCapped = Boolean(freshHubLead && checkLeadCapped(freshHubLead, tNow, freshCapOpts));
         const hubDeliverable = Boolean(
           freshHubLead &&
             freshHubLead.id !== fresh.id &&
             effectiveAgentRole(freshHubLead) === "lead" &&
             isDeliverableRecipient(freshHubLead) &&
-            !hubDrained,
+            !hubDrained &&
+            !hubCapped,
         );
 
         if (hubIsTarget && !hubDeliverable) {
@@ -1516,7 +1570,7 @@ export function createOneChatContinuity({
             });
           } else if (freshHubLead || recipientCandidate || recipientAmbiguous) {
             // A distinct global Overlord exists but is temporarily unavailable/drained/ambiguous -> defer and retry when back.
-            const reason = recipientAmbiguous ? "recipient-ambiguous" : (hubDrained ? "recipient-drained" : "recipient-unavailable");
+            const reason = recipientAmbiguous ? "recipient-ambiguous" : (hubDrained ? "recipient-drained" : (hubCapped ? "recipient-capped" : "recipient-unavailable"));
             const deferredRecipientId = freshHubLead?.id ?? recipientCandidate?.id ?? null;
             const failInfo = recordSendFailure(escFailKey, tNow, reason);
             const needsInitialLog = stalledItems.some((item) => item.rec.escalationLoggedAt == null);
@@ -1586,7 +1640,7 @@ export function createOneChatContinuity({
           }
         } else {
           if (!hubDeliverable) {
-            const reason = recipientAmbiguous ? "recipient-ambiguous" : (hubDrained ? "recipient-drained" : "recipient-unavailable");
+            const reason = recipientAmbiguous ? "recipient-ambiguous" : (hubDrained ? "recipient-drained" : (hubCapped ? "recipient-capped" : "recipient-unavailable"));
             const deferredRecipientId = freshHubLead?.id ?? recipientCandidate?.id ?? null;
             const failInfo = recordSendFailure(escFailKey, tNow, reason);
             const needsInitialLog = stalledItems.some((item) => item.rec.escalationLoggedAt == null);
