@@ -16,7 +16,7 @@ import {
   handoffTriggerFact,
   resetLeadHandoffState,
 } from "../server/lead-handoff.mjs";
-import { inputSender } from "../server/input-provenance.mjs";
+import { inputSender, isOwnerInputRow } from "../server/input-provenance.mjs";
 import * as workerContextGuard from "../server/worker-context-guard.mjs";
 import { unansweredOwnerMessages } from "../server/brainstorm.mjs";
 import { openCommitmentLedger } from "../server/commitments.mjs";
@@ -744,53 +744,213 @@ test("r9 H2: scheduled prompt starting with old notice wording queued over runne
   }
 });
 
-test("r9 M1: queued automatic reminder followed by owner hold delivers base text and keeps separate sender marks", async () => {
-  const dir = mkTmp("runner-r9-m1-");
-  const delivered = [];
-  const adapter = {
-    canPark: false,
-    start({ id, emit }) {
-      return {
-        pid: 1234,
-        kill() {},
-        send(text) {
-          delivered.push({ id, text });
-          emit("status", { status: "running" });
-        },
-      };
-    },
-  };
-  const runner = new Runner({ dir: join(dir, "agents"), adapters: { fake: adapter }, maxLive: 1, maxTurns: 1 });
-  try {
-    // Occupy the single live/turn slot so the next agent's sends coalesce in the queue.
-    runner.create({ provider: "fake", model: "m", cwd: dir, prompt: "blocker" });
-    const id = runner.create({ provider: "fake", model: "m", cwd: dir, prompt: "" });
-    const reminder = "Automatic packet reminder: keep the packet updated.";
-    const hold = "Hold this lane until I return.";
-    runner.send(id, reminder, { serverPing: true });
-    runner.send(id, hold, { owner: true });
-    await new Promise((r) => setTimeout(r, 20));
+test("r9 M1: queued automatic reminder followed by owner hold delivers separately in order with distinct attribution, while same-class sends still coalesce", async (t) => {
+  const { toTimeline } = await import("../server/backend/runner-backend.mjs");
 
-    const job = runner.queue.find((j) => j.id === id);
-    const got = delivered.find((d) => d.id === id)?.text ?? job?.text;
-    assert.equal(got, `${reminder}\n\n${hold}`, "coalesced model text must equal base text without prefix");
+  function makeDeterministicAdapter() {
+    const delivered = [];
+    const activeTurns = new Map();
+    const deliveryWaiters = [];
 
-    const inputs = readFileSync(join(dir, "agents", `${id}.jsonl`), "utf8")
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l))
-      .filter((e) => e.type === "input");
-    assert.equal(inputs.length, 2);
-    assert.equal(inputs[0].text, reminder);
-    assert.equal(inputs[0].serverPing, true);
-    assert.notEqual(inputs[0].owner, true);
-    assert.equal(inputs[1].text, hold);
-    assert.equal(inputs[1].owner, true);
-    assert.notEqual(inputs[1].serverPing, true);
-  } finally {
-    runner.shutdown?.();
-    rmSync(dir, { recursive: true, force: true });
+    const countFor = (id) => delivered.filter((d) => d.id === id).length;
+    const flushWaiters = () => {
+      for (let i = deliveryWaiters.length - 1; i >= 0; i--) {
+        const w = deliveryWaiters[i];
+        if (countFor(w.id) >= w.count) {
+          deliveryWaiters.splice(i, 1);
+          w.resolve();
+        }
+      }
+    };
+    const waitForDeliveries = (id, count) => {
+      if (countFor(id) >= count) return Promise.resolve();
+      return new Promise((resolve) => deliveryWaiters.push({ id, count, resolve }));
+    };
+    const finishTurn = (id) => {
+      const turn = activeTurns.get(id);
+      assert.ok(turn, `expected an open turn for ${id}`);
+      turn.finish();
+    };
+
+    const adapter = {
+      canPark: true,
+      start({ id, emit, resume }) {
+        emit("session", { sessionId: resume ?? `sess-${id}` });
+        return {
+          pid: 1234,
+          kill() {
+            activeTurns.delete(id);
+          },
+          send(text) {
+            delivered.push({ id, text });
+            emit("status", { status: "running" });
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              if (activeTurns.get(id)?.finish === finish) activeTurns.delete(id);
+              emit("turn_done", {});
+              emit("status", { status: "idle" });
+            };
+            activeTurns.set(id, { text, finish });
+            flushWaiters();
+          },
+        };
+      },
+    };
+
+    return {
+      adapter,
+      deliveredTexts: (id) => delivered.filter((d) => d.id === id).map((d) => d.text),
+      waitForDeliveries,
+      finishTurn,
+    };
   }
+
+  await t.test("cross-class: serverPing reminder followed by owner hold stays separate and drains in order", async () => {
+    const dir = mkTmp("runner-r9-m1-sep-");
+    const ctl = makeDeterministicAdapter();
+    const runner = new Runner({ dir: join(dir, "agents"), adapters: { fake: ctl.adapter }, maxLive: 1, maxTurns: 1 });
+    try {
+      // Occupy the single live/turn slot so both sends queue before draining.
+      const blockerId = runner.create({ provider: "fake", model: "m", cwd: dir, prompt: "blocker" });
+      await ctl.waitForDeliveries(blockerId, 1);
+
+      const id = runner.create({ provider: "fake", model: "m", cwd: dir, prompt: "" });
+      const reminder = "Automatic packet reminder: keep the packet updated.";
+      const hold = "Hold this lane until I return.";
+      runner.send(id, reminder, { serverPing: true });
+      runner.send(id, hold, { owner: true });
+
+      const queuedSends = runner.queue.filter((j) => j.id === id && j.kind === "send");
+      assert.equal(queuedSends.length, 2, "serverPing and owner sends must stay separate in the queue");
+      assert.equal(queuedSends[0].text, reminder);
+      assert.equal(queuedSends[0].serverPing, true);
+      assert.equal(queuedSends[1].text, hold);
+      assert.equal(queuedSends[1].owner, true);
+      assert.notEqual(queuedSends[1].serverPing, true);
+      assert.deepEqual(ctl.deliveredTexts(id), [], "queued agent must not receive deliveries while blocker holds the slot");
+
+      // Drain turn 1: automatic reminder only, exact text without prefix.
+      ctl.finishTurn(blockerId);
+      await ctl.waitForDeliveries(id, 1);
+      assert.deepEqual(ctl.deliveredTexts(id), [reminder], "first delivery must be exact reminder without prefix");
+      assert.equal(runner.queue.filter((j) => j.id === id).length, 1, "owner hold waits for reminder turn to finish");
+
+      // Drain turn 2: owner hold only, exact text without prefix.
+      ctl.finishTurn(id);
+      await ctl.waitForDeliveries(id, 2);
+      assert.deepEqual(ctl.deliveredTexts(id), [reminder, hold], "second delivery must be exact owner hold without prefix");
+      ctl.finishTurn(id);
+      assert.equal(runner.queue.filter((j) => j.id === id).length, 0, "queue must drain completely");
+
+      const inputs = readFileSync(join(dir, "agents", `${id}.jsonl`), "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l))
+        .filter((e) => e.type === "input");
+      assert.equal(inputs.length, 2);
+      assert.equal(inputs[0].text, reminder);
+      assert.equal(inputs[0].serverPing, true);
+      assert.notEqual(inputs[0].owner, true);
+      assert.equal(inputSender(inputs[0]), "server");
+      assert.equal(isOwnerInputRow(inputs[0]), false);
+
+      assert.equal(inputs[1].text, hold);
+      assert.equal(inputs[1].owner, true);
+      assert.notEqual(inputs[1].serverPing, true);
+      assert.equal(inputSender(inputs[1]), "owner");
+      assert.equal(isOwnerInputRow(inputs[1]), true);
+
+      // Reminder alone is not an owner hold; owner hold is recognized without reminder text.
+      assert.equal(unansweredOwnerMessages([inputs[0]]).text, "", "reminder alone must not be recognized as an owner hold");
+      assert.equal(unansweredOwnerMessages(inputs).text, hold, "owner hold must be recognized distinctly");
+
+      const tl = toTimeline(inputs).filter((x) => x.item.type === "user_message");
+      assert.deepEqual(tl.map((x) => x.turnOwner), ["server", "owner"]);
+      assert.equal(agentTrafficSender(tl[0]), "server");
+      assert.equal(agentTrafficSender(tl[1]), undefined);
+    } finally {
+      runner.shutdown?.();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("same-class: queued serverPing sends coalesce and queued owner sends coalesce in order without prefix", async () => {
+    const dir = mkTmp("runner-r9-m1-coal-");
+    const ctl = makeDeterministicAdapter();
+    const runner = new Runner({ dir: join(dir, "agents"), adapters: { fake: ctl.adapter }, maxLive: 1, maxTurns: 1 });
+    try {
+      const blockerId = runner.create({ provider: "fake", model: "m", cwd: dir, prompt: "blocker" });
+      await ctl.waitForDeliveries(blockerId, 1);
+
+      const id = runner.create({ provider: "fake", model: "m", cwd: dir, prompt: "" });
+      const reminder1 = "Automatic packet reminder 1.";
+      const reminder2 = "Automatic packet reminder 2.";
+      runner.send(id, reminder1, { serverPing: true });
+      runner.send(id, reminder2, { serverPing: true });
+      assert.equal(
+        runner.queue.filter((j) => j.id === id && j.kind === "send").length,
+        1,
+        "same-class serverPing sends must coalesce in the queue",
+      );
+
+      ctl.finishTurn(blockerId);
+      await ctl.waitForDeliveries(id, 1);
+      assert.deepEqual(
+        ctl.deliveredTexts(id),
+        [`${reminder1}\n\n${reminder2}`],
+        "coalesced serverPing delivery must equal base text without prefix",
+      );
+
+      // While reminder turn is open, queue two same-class owner sends behind it; they must coalesce.
+      const owner1 = "First owner note.";
+      const owner2 = "Hold this lane until I return.";
+      runner.send(id, owner1, { owner: true, queueAfterTurn: true });
+      runner.send(id, owner2, { owner: true });
+      assert.equal(
+        runner.queue.filter((j) => j.id === id && j.kind === "send").length,
+        1,
+        "same-class owner sends must coalesce in the queue",
+      );
+
+      ctl.finishTurn(id);
+      await ctl.waitForDeliveries(id, 2);
+      assert.deepEqual(
+        ctl.deliveredTexts(id),
+        [`${reminder1}\n\n${reminder2}`, `${owner1}\n\n${owner2}`],
+        "coalesced owner delivery must equal base text without prefix",
+      );
+      ctl.finishTurn(id);
+      assert.equal(runner.queue.filter((j) => j.id === id).length, 0, "queue must drain completely");
+
+      const inputs = readFileSync(join(dir, "agents", `${id}.jsonl`), "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l))
+        .filter((e) => e.type === "input");
+      assert.equal(inputs.length, 4);
+      for (const row of inputs.slice(0, 2)) {
+        assert.equal(row.serverPing, true);
+        assert.notEqual(row.owner, true);
+        assert.equal(inputSender(row), "server");
+        assert.equal(isOwnerInputRow(row), false);
+      }
+      assert.equal(unansweredOwnerMessages(inputs.slice(0, 2)).text, "", "coalesced reminders alone are not an owner hold");
+
+      for (const row of inputs.slice(2, 4)) {
+        assert.equal(row.owner, true);
+        assert.notEqual(row.serverPing, true);
+        assert.equal(inputSender(row), "owner");
+        assert.equal(isOwnerInputRow(row), true);
+      }
+      const ownerMsg = unansweredOwnerMessages(inputs.slice(2, 4)).text;
+      assert.ok(ownerMsg.includes(owner1) && ownerMsg.includes(owner2), "both coalesced owner inputs recognized as owner");
+    } finally {
+      runner.shutdown?.();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 test("r9 M2: first-prompt redelivery sends the owner's draft word for word even with serverPing: true", async () => {
