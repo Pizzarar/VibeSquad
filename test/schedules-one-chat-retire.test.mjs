@@ -467,3 +467,329 @@ test("no forwarding private prompts to other identities through RunnerBackend re
     else process.env.VIBESQUAD_TEAMS_FILE = prevTeams;
   }
 });
+
+test("hub roles under One Chat: suppresses hub Buddy/brainstorm, former roles, archived hub lead, and project-only/no-lane while preserving live project lead, valid specialists, digest, new-agent, manual action, pending one-off and rollback", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const agents = new Map([
+    ["rn-hub-lead", { id: "rn-hub-lead", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "app", role: "lead" } }],
+    ["rn-hub-lead-resumable", { id: "rn-hub-lead-resumable", status: "closed", resumable: true, cwd: "/projects/app", labels: { team: "app", lane: "app", role: "lead" } }],
+    ["rn-hub-lead-archived", { id: "rn-hub-lead-archived", status: "closed", archivedAt: Date.UTC(2026, 4, 1), cwd: "/projects/app", labels: { team: "app", lane: "app", role: "lead" } }],
+    ["rn-hub-buddy", { id: "rn-hub-buddy", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "app", role: "brainstorm" } }],
+    ["rn-hub-buddy-alias", { id: "rn-hub-buddy-alias", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "app", role: "buddy" } }],
+    ["rn-hub-former-lead", { id: "rn-hub-former-lead", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "app", role: "former-lead" } }],
+    ["rn-hub-former-buddy", { id: "rn-hub-former-buddy", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "app", role: "former-brainstorm" } }],
+    ["rn-hub-old-lead", { id: "rn-hub-old-lead", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "app", role: "old-lead" } }],
+    ["rn-hub-stray-spec", { id: "rn-hub-stray-spec", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "app", role: "brainstorm", specialistTeam: "stm_1_abcdef" } }],
+    ["rn-nolane-buddy", { id: "rn-nolane-buddy", status: "idle", cwd: "/projects/app", labels: { team: "app", role: "brainstorm" } }],
+    ["rn-nolane-former", { id: "rn-nolane-former", status: "idle", cwd: "/projects/app", labels: { team: "app", role: "former-lead" } }],
+    ["rn-nolane-lead", { id: "rn-nolane-lead", status: "idle", cwd: "/projects/app", labels: { team: "app", role: "lead" } }],
+    ["rn-hub-spec", { id: "rn-hub-spec", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "app", role: "worker", specialistTeam: "stm_1_abcdef", specialistRole: "reviewer" } }],
+    ["rn-hub-digest", { id: "rn-hub-digest", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "app", role: "digest", digestFor: "rn-hub-lead" } }],
+  ]);
+  const backend = makeFixtureBackend(agents);
+  let cfg = makeTeams({ controller: "one-chat" });
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+
+  const sHubLead = store.create({ prompt: "hub lead", cadence: every, target: { type: "agent", agentId: "rn-hub-lead" } });
+  const sHubResumable = store.create({ prompt: "hub resumable", cadence: every, target: { type: "agent", agentId: "rn-hub-lead-resumable" } });
+  const sHubArchived = store.create({ prompt: "private archived hub lead", cadence: every, target: { type: "agent", agentId: "rn-hub-lead-archived" } });
+  const sHubBuddy = store.create({ prompt: "private hub buddy", cadence: every, maxRuns: 1, target: { type: "self", agentId: "rn-hub-buddy" } });
+  const sHubBuddyAlias = store.create({ prompt: "private hub buddy alias", cadence: every, target: { type: "agent", agentId: "rn-hub-buddy-alias" } });
+  const sHubFormerLead = store.create({ prompt: "private former lead", cadence: every, target: { type: "agent", agentId: "rn-hub-former-lead" } });
+  const sHubFormerBuddy = store.create({ prompt: "private former buddy", cadence: every, target: { type: "agent", agentId: "rn-hub-former-buddy" } });
+  const sHubOldLead = store.create({ prompt: "private old lead", cadence: every, target: { type: "agent", agentId: "rn-hub-old-lead" } });
+  const sHubStraySpec = store.create({ prompt: "private stray spec", cadence: every, target: { type: "agent", agentId: "rn-hub-stray-spec" } });
+  const sNoLaneBuddy = store.create({ prompt: "private nolane buddy", cadence: every, target: { type: "self", agentId: "rn-nolane-buddy" } });
+  const sNoLaneFormer = store.create({ prompt: "private nolane former", cadence: every, target: { type: "agent", agentId: "rn-nolane-former" } });
+  const sNoLaneLead = store.create({ prompt: "nolane lead", cadence: every, target: { type: "agent", agentId: "rn-nolane-lead" } });
+  const sHubSpec = store.create({ prompt: "hub spec", cadence: every, target: { type: "agent", agentId: "rn-hub-spec" } });
+  const sHubDigest = store.create({ prompt: "hub digest", cadence: every, target: { type: "agent", agentId: "rn-hub-digest" } });
+  const sNewAgent = store.create({ prompt: "new job", cadence: every, target: { type: "new-agent", config: { provider: "claude", cwd: "/projects/app" } } });
+
+  clock.t += 60_000;
+  await store.tick();
+
+  const sentIds = backend.calls.filter((c) => c[0] === "send").map((c) => c[1]).sort();
+  assert.deepEqual(sentIds, ["rn-hub-digest", "rn-hub-lead", "rn-hub-lead-resumable", "rn-hub-spec", "rn-nolane-lead"]);
+  assert.equal(backend.calls.filter((c) => c[0] === "create").length, 1, "new-agent job preserved");
+  for (const call of backend.calls) {
+    const text = call[0] === "send" ? call[2] : call[1]?.initialPrompt ?? "";
+    assert.doesNotMatch(text, /^private /);
+  }
+
+  for (const sup of [sHubArchived, sHubBuddy, sHubBuddyAlias, sHubFormerLead, sHubFormerBuddy, sHubOldLead, sHubStraySpec, sNoLaneBuddy, sNoLaneFormer]) {
+    assert.equal(store.get(sup.id).runCount, 0, `${sup.id} suppressed without consuming runCount`);
+    assert.equal(store.get(sup.id).status, "active");
+    assert.equal(store.logs(sup.id)[0].skipped, "legacy-one-chat");
+    assert.equal(store.logs(sup.id)[0].reason, "legacy-one-chat-hub-seat");
+  }
+  assert.equal(store.get(sHubBuddy.id).maxRuns, 1, "pending one-off preserved");
+
+  // Project-only One Chat (lanes: []): hub Buddy & former roles with lane===team.id or no lane are also suppressed.
+  backend.calls.length = 0;
+  cfg = makeTeams({ controller: "one-chat", lanes: [] });
+  clock.t += 60_000;
+  await store.tick();
+  const projOnlySent = backend.calls.filter((c) => c[0] === "send").map((c) => c[1]).sort();
+  assert.deepEqual(projOnlySent, ["rn-hub-digest", "rn-hub-lead", "rn-hub-lead-resumable", "rn-hub-spec", "rn-nolane-lead"]);
+
+  // Manual owner action on suppressed hub Buddy still goes through.
+  backend.calls.length = 0;
+  await store.runOnce(sHubBuddy.id);
+  assert.deepEqual(backend.calls, [["send", "rn-hub-buddy", "private hub buddy", { serverPing: true, skipRedirect: true }]]);
+
+  // Rollback to Classic: pending one-off hub Buddy resumes and completes.
+  backend.calls.length = 0;
+  cfg = makeTeams({ controller: "classic" });
+  clock.t += 60_000;
+  await store.tick();
+  const afterRollback = backend.calls.filter((c) => c[0] === "send").map((c) => c[1]);
+  assert.ok(afterRollback.includes("rn-hub-buddy"), "hub Buddy pending one-off resumes after rollback");
+  assert.equal(store.get(sHubBuddy.id).runCount, 1);
+  assert.equal(store.get(sHubBuddy.id).status, "completed");
+});
+
+test("two projects sharing lane IDs: isolates One Chat vs Classic by team, cwd fallback, ambiguity guard, and teamMismatch", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = {
+    teams: [
+      {
+        id: "alpha",
+        name: "Alpha",
+        controller: "one-chat",
+        paths: ["/projects/alpha"],
+        lanes: [
+          { id: "alpha", name: "Alpha Hub", hub: true },
+          { id: "ui", name: "UI" },
+          { id: "only-alpha", name: "Only Alpha" },
+        ],
+      },
+      {
+        id: "beta",
+        name: "Beta",
+        controller: "classic",
+        paths: ["/projects/beta"],
+        lanes: [
+          { id: "beta", name: "Beta Hub", hub: true },
+          { id: "ui", name: "UI" },
+        ],
+      },
+    ],
+    folders: [{ name: "Sleep", asleep: true }],
+  };
+  const agents = new Map([
+    ["rn-alpha-ui", { id: "rn-alpha-ui", status: "idle", cwd: "/projects/alpha", labels: { team: "alpha", lane: "ui", role: "lead" } }],
+    ["rn-beta-ui", { id: "rn-beta-ui", status: "idle", cwd: "/projects/beta", labels: { team: "beta", lane: "ui", role: "lead" } }],
+    // Missing labels.team: cwd disambiguates shared lane "ui" to beta (Classic) vs alpha (One Chat).
+    ["rn-beta-ui-cwd", { id: "rn-beta-ui-cwd", status: "idle", cwd: "/projects/beta", labels: { lane: "ui", role: "lead" } }],
+    ["rn-alpha-ui-cwd", { id: "rn-alpha-ui-cwd", status: "idle", cwd: "/projects/alpha", labels: { lane: "ui", role: "lead" } }],
+    // Missing labels.team AND unmatched cwd: shared lane "ui" is ambiguous across projects -> fail closed (do not suppress).
+    ["rn-ambig-ui", { id: "rn-ambig-ui", status: "idle", cwd: "/other/place", labels: { lane: "ui", role: "lead" } }],
+    // Explicit team="beta" with a lane name that only exists in alpha: must NOT cross-attribute to alpha.
+    ["rn-beta-mismatch", { id: "rn-beta-mismatch", status: "idle", cwd: "/projects/beta", labels: { team: "beta", lane: "only-alpha", role: "lead" } }],
+  ]);
+  const backend = makeFixtureBackend(agents);
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+
+  const sAlpha = store.create({ prompt: "alpha ui", cadence: every, target: { type: "agent", agentId: "rn-alpha-ui" } });
+  const sBeta = store.create({ prompt: "beta ui", cadence: every, target: { type: "agent", agentId: "rn-beta-ui" } });
+  const sBetaCwd = store.create({ prompt: "beta ui cwd", cadence: every, target: { type: "agent", agentId: "rn-beta-ui-cwd" } });
+  const sAlphaCwd = store.create({ prompt: "alpha ui cwd", cadence: every, target: { type: "agent", agentId: "rn-alpha-ui-cwd" } });
+  const sAmbig = store.create({ prompt: "ambig ui", cadence: every, target: { type: "agent", agentId: "rn-ambig-ui" } });
+  const sMismatch = store.create({ prompt: "beta mismatch", cadence: every, target: { type: "agent", agentId: "rn-beta-mismatch" } });
+
+  clock.t += 60_000;
+  await store.tick();
+
+  const sentIds = backend.calls.map((c) => c[1]).sort();
+  assert.deepEqual(sentIds, ["rn-ambig-ui", "rn-beta-mismatch", "rn-beta-ui", "rn-beta-ui-cwd"]);
+  assert.equal(store.logs(sAlpha.id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(sAlphaCwd.id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.get(sBeta.id).runCount, 1);
+  assert.equal(store.get(sBetaCwd.id).runCount, 1);
+  assert.equal(store.get(sAmbig.id).runCount, 1);
+  assert.equal(store.get(sMismatch.id).runCount, 1);
+});
+
+test("both mixed override directions: One Chat project with Classic lane/hub override (including alias) AND Classic project with One Chat lane/hub override", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = {
+    teams: [
+      {
+        // Direction A: project One Chat, explicit Classic overrides on hub and feature lane "art" (with alias).
+        id: "proj-a",
+        name: "Proj A",
+        controller: "one-chat",
+        lanes: [
+          { id: "proj-a", name: "Proj A Hub", hub: true, controller: "classic" },
+          { id: "ui", name: "UI" },
+          { id: "art", name: "Art", aliases: ["artwork"], controller: "classic" },
+        ],
+      },
+      {
+        // Direction B: project Classic, explicit One Chat overrides on hub and feature lane "ui".
+        id: "proj-b",
+        name: "Proj B",
+        controller: "classic",
+        lanes: [
+          { id: "proj-b", name: "Proj B Hub", hub: true, controller: "one-chat" },
+          { id: "ui", name: "UI", controller: "one-chat" },
+          { id: "art", name: "Art" },
+        ],
+      },
+    ],
+    folders: [{ name: "Sleep", asleep: true }],
+  };
+  const agents = new Map([
+    // Direction A
+    ["rn-a-hub-buddy", { id: "rn-a-hub-buddy", status: "idle", labels: { team: "proj-a", lane: "proj-a", role: "brainstorm" } }],
+    ["rn-a-ui-lead", { id: "rn-a-ui-lead", status: "idle", labels: { team: "proj-a", lane: "ui", role: "lead" } }],
+    ["rn-a-art-alias", { id: "rn-a-art-alias", status: "idle", labels: { team: "proj-a", lane: "artwork", role: "lead" } }],
+    // Direction B
+    ["rn-b-hub-lead", { id: "rn-b-hub-lead", status: "idle", labels: { team: "proj-b", lane: "proj-b", role: "lead" } }],
+    ["rn-b-hub-buddy", { id: "rn-b-hub-buddy", status: "idle", labels: { team: "proj-b", lane: "proj-b", role: "brainstorm" } }],
+    ["rn-b-hub-former", { id: "rn-b-hub-former", status: "idle", labels: { team: "proj-b", lane: "proj-b", role: "former-lead" } }],
+    ["rn-b-ui-lead", { id: "rn-b-ui-lead", status: "idle", labels: { team: "proj-b", lane: "ui", role: "lead" } }],
+    ["rn-b-ui-spec", { id: "rn-b-ui-spec", status: "idle", labels: { team: "proj-b", lane: "ui", role: "worker", specialistTeam: "stm_2_123456", specialistRole: "implementer" } }],
+    ["rn-b-art-lead", { id: "rn-b-art-lead", status: "idle", labels: { team: "proj-b", lane: "art", role: "lead" } }],
+    ["rn-b-art-buddy", { id: "rn-b-art-buddy", status: "idle", labels: { team: "proj-b", lane: "art", role: "brainstorm" } }],
+  ]);
+  const backend = makeFixtureBackend(agents);
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+
+  const ids = {};
+  for (const agentId of agents.keys()) {
+    ids[agentId] = store.create({ prompt: `ping ${agentId}`, cadence: every, target: { type: "agent", agentId } });
+  }
+
+  clock.t += 60_000;
+  await store.tick();
+
+  const sentIds = backend.calls.map((c) => c[1]).sort();
+  assert.deepEqual(sentIds, [
+    "rn-a-art-alias",
+    "rn-a-hub-buddy",
+    "rn-b-art-buddy",
+    "rn-b-art-lead",
+    "rn-b-hub-lead",
+    "rn-b-ui-spec",
+  ]);
+  assert.equal(store.logs(ids["rn-a-ui-lead"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-hub-buddy"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-hub-former"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-ui-lead"].id)[0].skipped, "legacy-one-chat");
+});
+
+test("fallback identity: cwd-only lane path, cwd-only team root, parent chain, and listAgents meta.labels fallback", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = {
+    teams: [
+      {
+        id: "app",
+        name: "App",
+        controller: "one-chat",
+        paths: ["/projects/app"],
+        lanes: [
+          { id: "app", name: "App Hub", hub: true },
+          { id: "ui", name: "UI", paths: ["/projects/app/ui"] },
+        ],
+      },
+    ],
+    folders: [{ name: "Sleep", asleep: true }],
+  };
+  const agents = new Map([
+    // Cwd-only matching lane path (no team/lane labels)
+    ["rn-cwd-lane-lead", { id: "rn-cwd-lane-lead", status: "idle", cwd: "/projects/app/ui", labels: { role: "lead" } }],
+    // Cwd-only matching team root on multi-lane One Chat project (no team/lane labels)
+    ["rn-cwd-root-buddy", { id: "rn-cwd-root-buddy", status: "idle", cwd: "/projects/app", labels: { role: "brainstorm" } }],
+    // Parent-chain fallback (no team/lane/cwd on child)
+    ["rn-parent-ui", { id: "rn-parent-ui", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "ui", role: "worker" } }],
+    ["rn-child-buddy", { id: "rn-child-buddy", status: "idle", labels: { role: "brainstorm", "vs.parent": "rn-parent-ui" } }],
+    // Hub lead via meta.labels (listAgents-only backend)
+    ["rn-meta-hub-lead", { id: "rn-meta-hub-lead", status: "idle", meta: { labels: { team: "app", lane: "app", role: "lead" } } }],
+    ["rn-meta-hub-buddy", { id: "rn-meta-hub-buddy", status: "idle", meta: { labels: { team: "app", lane: "app", role: "brainstorm" } } }],
+  ]);
+
+  const calls = [];
+  const listOnlyBackend = {
+    calls,
+    async listAgents() {
+      return [...agents.values()];
+    },
+    async createAgent(a) {
+      calls.push(["create", a]);
+      return { id: "rn-new" };
+    },
+    async sendAgentPrompt(id, text, opts) {
+      calls.push(["send", id, text, opts]);
+      return { ok: true };
+    },
+  };
+
+  const store = createSchedulesStore({ home, backend: listOnlyBackend, now: () => clock.t, teamsConfig: () => cfg });
+  const sCwdLane = store.create({ prompt: "cwd lane", cadence: every, target: { type: "agent", agentId: "rn-cwd-lane-lead" } });
+  const sCwdRoot = store.create({ prompt: "cwd root", cadence: every, target: { type: "self", agentId: "rn-cwd-root-buddy" } });
+  const sChild = store.create({ prompt: "child buddy", cadence: every, target: { type: "agent", agentId: "rn-child-buddy" } });
+  const sMetaLead = store.create({ prompt: "meta hub lead", cadence: every, target: { type: "agent", agentId: "rn-meta-hub-lead" } });
+  const sMetaBuddy = store.create({ prompt: "meta hub buddy", cadence: every, target: { type: "agent", agentId: "rn-meta-hub-buddy" } });
+
+  clock.t += 60_000;
+  await store.tick();
+
+  assert.deepEqual(calls.map((c) => c[1]), ["rn-meta-hub-lead"]);
+  for (const sup of [sCwdLane, sCwdRoot, sChild, sMetaBuddy]) {
+    assert.equal(store.get(sup.id).runCount, 0);
+    assert.equal(store.logs(sup.id)[0].skipped, "legacy-one-chat");
+  }
+});
+
+test("faulted registry (case-colliding team or lane IDs) fails closed to Classic and resumes One Chat once fixed", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const agents = new Map([
+    ["rn-ui-lead", { id: "rn-ui-lead", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "ui", role: "lead" } }],
+    ["rn-hub-buddy", { id: "rn-hub-buddy", status: "idle", cwd: "/projects/app", labels: { team: "app", lane: "app", role: "brainstorm" } }],
+  ]);
+  const backend = makeFixtureBackend(agents);
+
+  // 1) Case-colliding team IDs: "app" and "APP"
+  let cfg = {
+    teams: [
+      { id: "app", name: "App", controller: "one-chat", lanes: [{ id: "app", hub: true }, { id: "ui" }] },
+      { id: "APP", name: "App Dup", controller: "one-chat", lanes: [] },
+    ],
+    folders: [{ name: "Sleep", asleep: true }],
+  };
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+  const sLead = store.create({ prompt: "ui lead", cadence: every, target: { type: "agent", agentId: "rn-ui-lead" } });
+  const sHubBuddy = store.create({ prompt: "hub buddy", cadence: every, target: { type: "self", agentId: "rn-hub-buddy" } });
+
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(backend.calls.map((c) => c[1]).sort(), ["rn-hub-buddy", "rn-ui-lead"], "team collision fails closed to Classic");
+
+  // 2) Case-colliding lane IDs within a team: "ui" and "UI"
+  backend.calls.length = 0;
+  cfg = {
+    teams: [
+      { id: "app", name: "App", controller: "one-chat", lanes: [{ id: "app", hub: true }, { id: "ui" }, { id: "UI" }] },
+    ],
+    folders: [{ name: "Sleep", asleep: true }],
+  };
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(backend.calls.map((c) => c[1]).sort(), ["rn-hub-buddy", "rn-ui-lead"], "lane collision fails closed to Classic");
+
+  // 3) Fix collision: One Chat suppression takes effect immediately on next tick.
+  backend.calls.length = 0;
+  cfg = makeTeams({ controller: "one-chat" });
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(backend.calls, []);
+  assert.equal(store.logs(sLead.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.logs(sHubBuddy.id).at(-1).skipped, "legacy-one-chat");
+});
