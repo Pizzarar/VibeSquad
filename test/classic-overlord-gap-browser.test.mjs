@@ -676,3 +676,426 @@ test("Classic desktop ~830x1290: cold mount of long session opens at tail, keeps
       `expected strict chronological order across predecessor and pages, got ${JSON.stringify({ iOld, iBridge, i553, i556, i627 })}`);
   });
 });
+
+// Build exact metadata shape: 303 projected rows strictly before 5:53 PM ET + 60 projected rows from
+// 5:53 PM ET through 6:27 PM ET = 363 total rows (within last 500, tail(60) starts right at 5:53 PM ET
+// with hasOlder: true).
+function buildMetadataShape303() {
+  const events = [];
+  const push = (ev, ts) => events.push({ ...ev, seq: events.length, ts });
+  let clock = PICKUP_MS;
+  const tick = (ms = 5_000) => (clock += ms);
+
+  // 1) Boot prompt (becomes handoff pickup row #1 of the 303 earlier rows).
+  push(
+    {
+      type: "input",
+      text: "You are ★ HUB ord2, the successor lead for lane `vibesquad` (handoff trigger=cap from rn-lead-1).",
+    },
+    clock,
+  );
+  push({ type: "turn_done" }, tick(2_000));
+
+  // 2) 151 input+output pairs (= 302 rows), total 1 + 302 = 303 earlier rows before 5:53 PM ET.
+  for (let i = 1; i <= 151; i++) {
+    const label = String(i).padStart(3, "0");
+    push({ type: "input", senderId: `rn-e-${label}`, text: `EARLY_IN_${label}: overnight check-in ${label}` }, tick(30_000));
+    push({ type: "output", text: `EARLY_OUT_${label}: ack ${label}.` }, tick(2_000));
+    push({ type: "turn_done" }, tick(1_000));
+  }
+
+  // 3) 60 rows from 5:53 PM ET through 6:27 PM ET so tail(limit=60) starts exactly at CUR_MSG_553.
+  push({ type: "output", text: CUR_MSG_553 }, CUR_553_MS);
+  push({ type: "turn_done" }, CUR_553_MS + 1_000);
+  push({ type: "input", owner: true, text: CUR_MSG_556 }, CUR_556_MS);
+  push({ type: "turn_done" }, CUR_556_MS + 1_000);
+  // 28 agent update pairs (56 rows) -> 1 + 1 + 56 = 58 rows so far.
+  for (let i = 1; i <= 28; i++) {
+    const label = String(i).padStart(2, "0");
+    push({ type: "input", senderId: `rn-late-${label}`, text: `LATE_UPD_${label}: update ${label}` }, CUR_556_MS + i * 20_000);
+    push({ type: "output", text: `LATE_ACK_${label}: ack ${label}.` }, CUR_556_MS + i * 20_000 + 2_000);
+    push({ type: "turn_done" }, CUR_556_MS + i * 20_000 + 3_000);
+  }
+  // 1 extra owner nudge + 6:27 PM reply = 60 rows total.
+  push({ type: "input", owner: true, text: "CUR_625_OWNER: final check before 6:27 PM ET." }, CUR_627_MS - 120_000);
+  push({ type: "turn_done" }, CUR_627_MS - 119_000);
+  push({ type: "output", text: CUR_MSG_627 }, CUR_627_MS);
+  push({ type: "turn_done" }, CUR_627_MS + 1_000);
+
+  const all = toTimeline(events);
+  const idx553 = all.findIndex((e) => typeof e.item?.text === "string" && e.item.text.includes(CUR_MSG_553));
+  assert.equal(idx553, 303, `expected exactly 303 earlier rows before 5:53 PM ET, got ${idx553}`);
+  const tail60 = all.slice(idx553);
+  assert.equal(tail60.length, 60, `expected exactly 60 rows from 5:53 PM ET through 6:27 PM ET, got ${tail60.length}`);
+  assert.ok(all.length <= 500, `expected total rows within last 500, got ${all.length}`);
+  const earlyOnly = all.slice(0, idx553);
+  return { all, earlyOnly, tail60, idx553 };
+}
+
+function assert303ChronologicalOrderAndNoDupes(fullText) {
+  const markers = [
+    OLD_OWNER_1001,
+    "EARLY_OUT_001: ack 001.",
+    "EARLY_OUT_030: ack 030.",
+    "EARLY_OUT_060: ack 060.",
+    "EARLY_OUT_090: ack 090.",
+    "EARLY_OUT_120: ack 120.",
+    "EARLY_OUT_151: ack 151.",
+    CUR_MSG_553,
+    CUR_MSG_556,
+    CUR_MSG_627,
+  ];
+  let prevIdx = -1;
+  for (const m of markers) {
+    const count = fullText.split(m).length - 1;
+    assert.equal(count, 1, `expected marker "${m}" exactly once, got ${count}`);
+    const idx = fullText.indexOf(m);
+    assert.ok(idx > prevIdx, `marker "${m}" out of chronological order (idx=${idx}, prevIdx=${prevIdx})`);
+    prevIdx = idx;
+  }
+}
+
+async function pageBackAllOlder(chatCol, tl, expectedBeforeMin = 6) {
+  const loadOlder = chatCol.getByTestId("tl-load-older-btn");
+  let clicks = 0;
+  for (; clicks < 10 && (await loadOlder.count()) > 0; clicks++) {
+    await loadOlder.click();
+    await chatCol.page().waitForTimeout(200);
+  }
+  assert.ok(clicks >= expectedBeforeMin, `expected at least ${expectedBeforeMin} Load older clicks for 303 rows at limit 60, got ${clicks}`);
+  // Wait for Load older button to disappear and predecessor to attach.
+  await chatCol.getByText(OLD_OWNER_1001).waitFor({ state: "attached", timeout: 10_000 });
+  assert.equal(await tl.locator('[data-testid="tl-load-older-btn"]').count(), 0, "Load older must disappear once start is reached");
+  return clicks;
+}
+
+test("Classic desktop ~830x1290: 303 earlier rows before 5:53 PM ET (hasOlder:true) cold mount pages cleanly to predecessor with zero dupes or false gap", { skip, timeout: 120_000 }, async (t) => {
+  const predEntries = toTimeline(buildPredEvents());
+  const { all } = buildMetadataShape303();
+  const beforeSeqs = [];
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const active = [LEAD_2];
+    const archived = [LEAD_1];
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 830, height: 1290 }, colorScheme: "dark" },
+      defaultTimeout: 12_000,
+      initScript: classicInit(active),
+      routeHandlers: baseRoutes({
+        activeAgentsRef: () => active,
+        archivedAgentsRef: () => archived,
+        timelineHandler: (route, id, url) => {
+          const direction = url.searchParams.get("direction") || "tail";
+          const cursorSeq = parseCursorSeq(url);
+          const limit = Number(url.searchParams.get("limit") || 60);
+          if (id === LEAD_2.id && direction === "before") beforeSeqs.push(cursorSeq);
+          const src = id === LEAD_1.id ? predEntries : all;
+          return route.fulfill({ json: pageEntries(src, { direction, cursorSeq, limit }) });
+        },
+      }),
+    });
+
+    const { chatCol, tl } = await openClassicOverlord(page, baseUrl);
+    await chatCol.getByText(CUR_MSG_627).waitFor({ state: "visible", timeout: 10_000 });
+    await page.waitForTimeout(200);
+
+    const init = await tl.evaluate((el) => ({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      text: el.innerText,
+      hasGap: Boolean(el.querySelector('[data-testid="tl-gap-banner"]')),
+      hasLoadOlder: Boolean(el.querySelector('[data-testid="tl-load-older-btn"]')),
+      hasPickup: Boolean(el.querySelector('[data-testid="tl-handoff-pickup"]')),
+    }));
+    assert.ok(init.scrollHeight - init.scrollTop - init.clientHeight < 80, "must open at current tail (6:27 PM ET)");
+    assert.equal(init.hasGap, false, "no gap banner on valid partial tail");
+    assert.equal(init.hasLoadOlder, true, "Load older must be available for 303 earlier rows");
+    assert.equal(init.hasPickup, false, "must NOT show handoff pickup above 5:53 PM ET");
+    assert.equal(init.text.includes(OLD_OWNER_1001), false, "must NOT splice predecessor above 5:53 PM ET");
+    assert.ok(init.text.includes(CUR_MSG_553), "5:53 PM ET row should be present at top of tail(60)");
+
+    // Expand all backstage runs if needed only after paging back.
+    const clicks = await pageBackAllOlder(chatCol, tl, 6);
+    assert.equal(beforeSeqs.length, 6, `expected 6 before fetches (303 rows @ limit 60), got ${beforeSeqs.length} (${clicks} clicks)`);
+    assert.equal(await tl.locator('[data-testid="tl-gap-banner"]').count(), 0, "no false gap banner while paging back");
+    await chatCol.getByTestId("tl-handoff-pickup").waitFor({ state: "attached", timeout: 10_000 });
+
+    // Expand collapsed backstage update groups so all EARLY_OUT_* markers are measurable in innerText.
+    const toggles = tl.locator(".tl-backstage-toggle");
+    const toggleCount = await toggles.count();
+    for (let i = 0; i < toggleCount; i++) {
+      const txt = await toggles.nth(i).textContent();
+      if (txt && txt.includes("Show")) await toggles.nth(i).click();
+    }
+    const fullText = await tl.evaluate((el) => el.innerText);
+    assert303ChronologicalOrderAndNoDupes(fullText);
+  });
+});
+
+test("Classic desktop ~830x1290: same-agent saved predSegments followed by partial tail refresh (303 earlier rows, hasOlder:true) does NOT splice predecessor above 5:53 PM ET and pages cleanly", { skip, timeout: 120_000 }, async (t) => {
+  const predEntries = toTimeline(buildPredEvents());
+  const { all } = buildMetadataShape303();
+  let phase = "empty"; // empty hasOlder:false populates predSegments -> partial_303 hasOlder:true
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const active = [LEAD_2];
+    const archived = [LEAD_1];
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 830, height: 1290 }, colorScheme: "dark" },
+      defaultTimeout: 12_000,
+      initScript: classicInit(active),
+      routeHandlers: baseRoutes({
+        activeAgentsRef: () => active,
+        archivedAgentsRef: () => archived,
+        timelineHandler: (route, id, url) => {
+          const direction = url.searchParams.get("direction") || "tail";
+          const cursorSeq = parseCursorSeq(url);
+          const limit = Number(url.searchParams.get("limit") || 60);
+          if (id === LEAD_1.id) {
+            return route.fulfill({ json: pageEntries(predEntries, { direction, cursorSeq, limit }) });
+          }
+          if (direction === "tail" && phase === "empty") {
+            return route.fulfill({ json: { entries: [], hasOlder: false, lastSeq: -1, startCursor: null } });
+          }
+          return route.fulfill({ json: pageEntries(all, { direction, cursorSeq, limit }) });
+        },
+      }),
+    });
+
+    const { chatCol, tl } = await openClassicOverlord(page, baseUrl);
+    // Saved predSegments now populated on LEAD_2 from initial empty hasOlder:false load.
+    await chatCol.getByText(OLD_OWNER_1001).waitFor({ state: "visible", timeout: 10_000 });
+
+    // Status refresh delivers partial current tail (303 earlier rows before 5:53 PM ET, hasOlder: true).
+    phase = "partial_303";
+    await page.evaluate((updated) => {
+      window.__emitRunner({ kind: "roster", agents: [updated] });
+    }, { ...LEAD_2, status: "running" });
+
+    await chatCol.getByText(CUR_MSG_627).waitFor({ state: "attached", timeout: 10_000 });
+    await page.waitForTimeout(250);
+
+    const afterRefresh = await tl.evaluate((el) => ({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      text: el.innerText,
+      hasGap: Boolean(el.querySelector('[data-testid="tl-gap-banner"]')),
+      hasPickup: Boolean(el.querySelector('[data-testid="tl-handoff-pickup"]')),
+      hasLoadOlder: Boolean(el.querySelector('[data-testid="tl-load-older-btn"]')),
+    }));
+    assert.ok(afterRefresh.scrollHeight - afterRefresh.scrollTop - afterRefresh.clientHeight < 80, "must stay at tail after partial refresh");
+    assert.equal(afterRefresh.text.includes(OLD_OWNER_1001), false, "saved predSegments MUST NOT splice above partial tail (5:53 PM ET)");
+    assert.equal(afterRefresh.hasPickup, false, "handoff pickup MUST NOT show above partial tail (5:53 PM ET)");
+    assert.equal(afterRefresh.hasGap, false, "no false gap banner on empty->partial tail replace");
+    assert.equal(afterRefresh.hasLoadOlder, true, "Load older must remain available");
+
+    // Page back through all 303 earlier rows; saved predecessor reappears only once start is reached.
+    await pageBackAllOlder(chatCol, tl, 6);
+    await chatCol.getByTestId("tl-handoff-pickup").waitFor({ state: "attached", timeout: 10_000 });
+    assert.equal(await tl.locator('[data-testid="tl-gap-banner"]').count(), 0, "no false gap banner after paging back");
+
+    const toggles = tl.locator(".tl-backstage-toggle");
+    const toggleCount = await toggles.count();
+    for (let i = 0; i < toggleCount; i++) {
+      const txt = await toggles.nth(i).textContent();
+      if (txt && txt.includes("Show")) await toggles.nth(i).click();
+    }
+    const fullText = await tl.evaluate((el) => el.innerText);
+    assert303ChronologicalOrderAndNoDupes(fullText);
+  });
+});
+
+test("Classic desktop ~830x1290: saved predSegments + loaded early rows jumping past 301 intervening rows (>300 bridge cap) keeps gap banner and never splices predecessor above 5:53 PM ET", { skip, timeout: 120_000 }, async (t) => {
+  const predEntries = toTimeline(buildPredEvents());
+  const { all, earlyOnly, tail60 } = buildMetadataShape303();
+  const earlySlice = earlyOnly.slice(0, 2); // pickup + EARLY_IN_001; leaves 301 intervening rows (> 5 * 60 cap)
+  let phase = "early";
+  let beforeCalls = 0;
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const active = [LEAD_2];
+    const archived = [LEAD_1];
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 830, height: 1290 }, colorScheme: "dark" },
+      defaultTimeout: 12_000,
+      initScript: classicInit(active),
+      routeHandlers: baseRoutes({
+        activeAgentsRef: () => active,
+        archivedAgentsRef: () => archived,
+        timelineHandler: (route, id, url) => {
+          const direction = url.searchParams.get("direction") || "tail";
+          const cursorSeq = parseCursorSeq(url);
+          const limit = Number(url.searchParams.get("limit") || 60);
+          if (id === LEAD_1.id) {
+            return route.fulfill({ json: pageEntries(predEntries, { direction, cursorSeq, limit }) });
+          }
+          if (direction === "before") {
+            beforeCalls++;
+            return route.fulfill({ json: pageEntries(all, { direction, cursorSeq, limit }) });
+          }
+          if (phase === "early") {
+            return route.fulfill({
+              json: {
+                entries: earlySlice,
+                hasOlder: false,
+                lastSeq: earlySlice.at(-1).seqEnd,
+                startCursor: { epoch: "runner", seq: earlySlice[0].seqStart },
+              },
+            });
+          }
+          return route.fulfill({
+            json: {
+              entries: tail60,
+              hasOlder: true,
+              lastSeq: tail60.at(-1).seqEnd,
+              startCursor: { epoch: "runner", seq: tail60[0].seqStart },
+            },
+          });
+        },
+      }),
+    });
+
+    const { chatCol, tl } = await openClassicOverlord(page, baseUrl);
+    await chatCol.getByText(OLD_OWNER_1001).waitFor({ state: "visible", timeout: 10_000 });
+
+    phase = "tail";
+    await page.evaluate((updated) => {
+      window.__emitRunner({ kind: "roster", agents: [updated] });
+    }, { ...LEAD_2, status: "running" });
+
+    await chatCol.getByText(CUR_MSG_627).waitFor({ state: "attached", timeout: 10_000 });
+    await page.waitForTimeout(300);
+
+    // 301 intervening rows exceed MAX_GAP_FILL_PAGES * 60 (300): gap banner MUST stay visible above post-gap tail.
+    assert.equal(beforeCalls, 5, `expected 5 bounded bridge fetches before stopping at cap, got ${beforeCalls}`);
+    assert.equal(await tl.locator('[data-testid="tl-gap-banner"]').count(), 1, "301 intervening rows (>300 cap) must keep explicit gap banner");
+    const gappedText = await tl.evaluate((el) => el.innerText);
+    const iOldGap = gappedText.indexOf(OLD_OWNER_1001);
+    const iBannerGap = gappedText.indexOf("Gap in chat");
+    const i553Gap = gappedText.indexOf(CUR_MSG_553);
+    assert.ok(iOldGap >= 0 && iBannerGap > iOldGap && i553Gap > iBannerGap,
+      `gap banner must sit between old predecessor/early rows and 5:53 PM ET tail: ${JSON.stringify({ iOldGap, iBannerGap, i553Gap })}`);
+
+    // Clicking Load missed messages fetches the remaining intervening rows and closes the gap cleanly.
+    await chatCol.getByTestId("tl-gap-fill-btn").click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="tl-gap-banner"]').length === 0, null, { timeout: 5000 });
+    const toggles = tl.locator(".tl-backstage-toggle");
+    const toggleCount = await toggles.count();
+    for (let i = 0; i < toggleCount; i++) {
+      const txt = await toggles.nth(i).textContent();
+      if (txt && txt.includes("Show")) await toggles.nth(i).click();
+    }
+    const fullText = await tl.evaluate((el) => el.innerText);
+    assert303ChronologicalOrderAndNoDupes(fullText);
+  });
+});
+
+test("ShellV2 live handoff (handoffMountKey): preserved predSegments onto 303-earlier-row partial tail (hasOlder:true) does NOT splice predecessor above 5:53 PM ET and pages cleanly", { skip, timeout: 120_000 }, async (t) => {
+  const predEntries = toTimeline(buildPredEvents());
+  const { all } = buildMetadataShape303();
+  const liveLead1 = { ...LEAD_1, status: "idle", archivedAt: undefined, labels: { ...LEAD_1.labels, role: "lead" } };
+  const beforeSeqs = [];
+
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    let activeAgents = [liveLead1];
+    let archivedAgents = [];
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport: { width: 1280, height: 900 }, colorScheme: "dark" },
+      defaultTimeout: 12_000,
+      initScript: `
+        for (const [k, v] of [["vs.vibePicked", "1"], ["vs.shell", "v2"], ["vs.firstRunDone", "1"], ["vs.skin", "final-mock"]]) localStorage.setItem(k, v);
+        window.EventSource = class {
+          constructor() {
+            window.__emitRunner = ev => this.onmessage?.({ data: JSON.stringify(ev) });
+            setTimeout(() => {
+              this.onopen?.();
+              window.__emitRunner({ kind: "roster", agents: [${JSON.stringify(liveLead1)}] });
+            }, 0);
+          }
+          close() {}
+        };
+      `,
+      routeHandlers: [
+        ["**/api/teams*", (route) => route.fulfill({ json: { revision: "4952-v2-303", teams, folders: [] } })],
+        [/\/__vibesquad\//, async (route) => {
+          const url = new URL(route.request().url());
+          const { pathname } = url;
+          const tlMatch = pathname.match(/\/runner\/agents\/([^/]+)\/timeline$/);
+          if (tlMatch) {
+            const id = decodeURIComponent(tlMatch[1]);
+            const direction = url.searchParams.get("direction") || "tail";
+            const limit = Number(url.searchParams.get("limit") || 60);
+            const cursorSeq = parseCursorSeq(url);
+            if (id === LEAD_2.id && direction === "before") beforeSeqs.push(cursorSeq);
+            const src = id === LEAD_1.id ? predEntries : id === LEAD_2.id ? all : [];
+            return route.fulfill({ json: pageEntries(src, { direction, cursorSeq, limit }) });
+          }
+          const agMatch = pathname.match(/\/runner\/agents\/([^/]+)$/);
+          if (agMatch) {
+            const id = decodeURIComponent(agMatch[1]);
+            const ag = id === LEAD_1.id ? (archivedAgents[0] ?? liveLead1) : id === LEAD_2.id ? LEAD_2 : null;
+            return ag ? route.fulfill({ json: { agent: ag, project: null } }) : route.fulfill({ status: 404, json: { error: "no such agent" } });
+          }
+          if (pathname.endsWith("/runner/agents")) {
+            const archived = url.searchParams.get("archived") === "1";
+            return route.fulfill({ json: { enabled: true, agents: archived ? archivedAgents : activeAgents } });
+          }
+          if (pathname.endsWith("/health")) return route.fulfill({ json: { ok: true, role: "owner", lanEnabled: false, exposedIps: [] } });
+          if (pathname.endsWith("/runner/status")) return route.fulfill({ json: { enabled: true } });
+          if (pathname.endsWith("/first-run/status")) return route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } });
+          if (pathname.endsWith("/log")) return route.fulfill({ json: [] });
+          if (pathname.endsWith("/decisions") || pathname.endsWith("/proposals/find")) return route.fulfill({ json: { ok: true, items: [] } });
+          if (pathname.endsWith("/proposals/stages")) return route.fulfill({ json: { ok: true, stages: {} } });
+          if (pathname.includes("/scheduler/")) return route.fulfill({ json: { ok: true, projects: {}, work: [], events: [], pending: {} } });
+          if (pathname.endsWith("/leave")) return route.fulfill({ json: { ok: true, projects: [] } });
+          if (pathname.includes("/conference/")) return route.fulfill({ json: { ok: true, rooms: [] } });
+          if (pathname.includes("/council/")) return route.fulfill({ json: { ok: true, preamble: "", limits: {}, seats: [], asks: [] } });
+          return route.fulfill({ json: { ok: true } });
+        }],
+      ],
+    });
+
+    await page.goto(`${baseUrl}/?team=vibesquad`);
+    const chat = page.locator("#shell-v2-overlord-chat");
+    const tl = chat.locator(".timeline");
+    await chat.getByText(OLD_OWNER_1001).waitFor({ state: "visible", timeout: 10_000 });
+
+    // Live handoff onto LEAD_2 (same handoffMountKey): predSegments carried from LEAD_1, while LEAD_2 tail has 303 earlier rows.
+    activeAgents = [LEAD_2];
+    archivedAgents = [LEAD_1];
+    await page.evaluate((next) => window.__emitRunner({ kind: "roster", agents: next }), [LEAD_2]);
+    await chat.getByText(CUR_MSG_627).waitFor({ state: "attached", timeout: 10_000 });
+    await page.waitForTimeout(250);
+
+    const afterHandoff = await tl.evaluate((el) => ({
+      text: el.innerText,
+      hasGap: Boolean(el.querySelector('[data-testid="tl-gap-banner"]')),
+      hasLoadOlder: Boolean(el.querySelector('[data-testid="tl-load-older-btn"]')),
+      hasPickup: Boolean(el.querySelector('[data-testid="tl-handoff-pickup"]')),
+    }));
+    assert.equal(afterHandoff.text.includes(OLD_OWNER_1001), false, "live 168bd0b44 regression: preserved predSegments MUST NOT splice above 5:53 PM ET");
+    assert.equal(afterHandoff.hasPickup, false, "handoff pickup MUST NOT appear above incomplete tail");
+    assert.equal(afterHandoff.hasGap, false, "no false gap banner on live handoff to partial tail");
+    assert.equal(afterHandoff.hasLoadOlder, true, "Load older must remain available");
+
+    const clicks = await pageBackAllOlder(chat, tl, 6);
+    assert.equal(beforeSeqs.length, 6, `expected 6 before fetches (303 rows @ limit 60), got ${beforeSeqs.length} (${clicks} clicks)`);
+    assert.equal(await tl.locator('[data-testid="tl-gap-banner"]').count(), 0, "no false gap banner while paging back");
+    await chat.getByTestId("tl-handoff-pickup").waitFor({ state: "attached", timeout: 10_000 });
+
+    const toggles = tl.locator(".tl-backstage-toggle");
+    const toggleCount = await toggles.count();
+    for (let i = 0; i < toggleCount; i++) {
+      const txt = await toggles.nth(i).textContent();
+      if (txt && txt.includes("Show")) await toggles.nth(i).click();
+    }
+    const fullText = await tl.evaluate((el) => el.innerText);
+    assert303ChronologicalOrderAndNoDupes(fullText);
+  });
+});
