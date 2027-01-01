@@ -787,7 +787,7 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders, raw 
     prevTeams: cur.teams,
     body: {
       ok: true,
-      revision: teamsRevision(resolveTeamsFilePath(rootDir)),
+      revision: teamsRevision(file),
       teams: next.teams,
       leadFlagTokens: next.leadFlagTokens,
       leadAutoHandoffTokens: next.leadAutoHandoffTokens,
