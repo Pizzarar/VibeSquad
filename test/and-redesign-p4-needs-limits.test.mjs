@@ -222,14 +222,17 @@ async function mountRoutes(page, { agents, decisions, limitsPayload, postedAnswe
   void agents;
 }
 
-test("phone browser: Needs you undo (real taps + late-timer undo), queue layout, window buttons, limits, and pairing layout", { skip, timeout: 120_000 }, async () => {
+test("phone browser: Needs you undo (real taps + late-timer undo), queue layout, window buttons, limits, and pairing layout", { skip }, async (t) => {
   const now = Date.now();
   const { agents, decisions, freshLimits, staleLimits } = makeFixtures(now);
   const qrSvg = await QRCode.toString("https://100.64.0.10:4180/pair?code=123456", { type: "svg", margin: 1, width: 220 });
   const esStub = `window.EventSource = class { constructor(){this.readyState=1;setTimeout(()=>{this.onopen?.();this.onmessage?.({data:JSON.stringify({kind:"connected"})});this.onmessage?.({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(agents)}})});},20);} close(){this.readyState=2;} };`;
   const initStorage = `localStorage.setItem("vs.skin","final-mock");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.team","alpha");localStorage.setItem("vs.prefs.v1",JSON.stringify({"app.theme":"dark","app.vibe":"boring"}));${esStub}`;
 
+  // withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522 / idea-4688).
   const sessionOpts = {
+    signal: t.signal,
+    workTimeoutMs: 120_000,
     chromium: pw.chromium,
     exe,
     ...(CUSTOM_DIST ? { ensure: async () => {}, serve: () => serveDir(CUSTOM_DIST) } : {}),
