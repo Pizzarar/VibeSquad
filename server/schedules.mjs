@@ -32,6 +32,7 @@ import { DEFAULT_TIER_LADDER, PROVIDERS, ROLE_PROVIDER_CHAINS } from "./provider
 import { readRoutingModes, isProfileDisabled } from "./provider-failover.mjs";
 import { runnerProviderOf } from "./spawn-route.mjs";
 import { readJsonFileStrict } from "./user-settings.mjs";
+import { OWNER_STOPPED_LABEL } from "../runner/runner.mjs";
 
 export const vsHome = (env = process.env) => env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
 
@@ -39,6 +40,7 @@ const MIN_EVERY_MS = 10_000;
 const MAX_LOG_LINES = 200;
 const MAX_SUCCESSOR_HOPS = 8;
 const MAX_DEAD_TARGET_FAILURES = 3;
+const COALESCED_SKIPS = new Set(["legacy-one-chat", "owner-stopped", "target-lookup-unavailable"]);
 const ID_RE = /^sch-[A-Za-z0-9_-]{1,64}$/;
 const FIELDS = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]];
 
@@ -192,6 +194,12 @@ function findHubLane(team) {
 
 function extractAgentLabels(agent) {
   return agent?.labels ?? agent?.config?.labels ?? agent?.meta?.labels ?? {};
+}
+
+// Reuses OWNER_STOPPED_LABEL directly (matches token-watch.mjs / lead-handoff.mjs / one-chat-continuity.mjs)
+// without creating a schedules -> one-chat-continuity -> lead-handoff -> schedules import cycle.
+function isOwnerStopped(agent) {
+  return Boolean(String(extractAgentLabels(agent)[OWNER_STOPPED_LABEL] ?? "").trim());
 }
 
 function matchTeamByCwd(cwd, teams) {
@@ -670,17 +678,18 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       fs.mkdirSync(logDir, { recursive: true });
       const f = path.join(logDir, `${id}.jsonl`);
       const ts = new Date(now()).toISOString();
-      // Coalesce consecutive identical legacy-one-chat skip entries in place so repeated cadences stay
+      // Coalesce consecutive identical skip entries in place so repeated cadences stay
       // bounded and never evict pre-switch run history when the log is trimmed.
-      if (entry?.skipped === "legacy-one-chat" && fs.existsSync(f)) {
+      if (COALESCED_SKIPS.has(entry?.skipped) && fs.existsSync(f)) {
         const lines = fs.readFileSync(f, "utf8").split("\n").filter(Boolean);
         if (lines.length > 0) {
           try {
             const last = JSON.parse(lines[lines.length - 1]);
             if (
-              last?.skipped === "legacy-one-chat" &&
+              last?.skipped === entry.skipped &&
               last?.reason === entry.reason &&
               last?.agentId === entry.agentId &&
+              last?.redirectedTo === entry.redirectedTo &&
               last?.team === entry.team &&
               last?.lane === entry.lane &&
               last?.role === entry.role
@@ -909,6 +918,24 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
           return { skipped: "asleep" };
         }
 
+        if ((resolved.type === "agent" || resolved.type === "self") && resolved.agent && isOwnerStopped(resolved.agent)) {
+          log(id, {
+            ok: true,
+            trigger,
+            skipped: "owner-stopped",
+            reason: "owner-stopped-target",
+            agentId: cur.target?.agentId,
+            team,
+            lane,
+            role,
+            message: `${trigger}: skipped: target ${cur.target?.agentId} is owner-stopped`,
+          });
+          if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+          finishIfDone(cur, t);
+          save(fresh);
+          return { skipped: "owner-stopped", reason: "owner-stopped-target" };
+        }
+
         const targetInfo = {
           type: cur.target?.type,
           agentId: cur.target?.agentId,
@@ -941,6 +968,27 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         if (!allowClassicRedirect) {
           redirectedTargetId = resolveFormerLeadSuccessor(targetInfo, cfg, resolved.successorAgentsById, resolved.allAgents);
         }
+        if (redirectedTargetId) {
+          const succAgent = resolved.successorAgentsById?.get(redirectedTargetId);
+          if (succAgent && isOwnerStopped(succAgent)) {
+            log(id, {
+              ok: true,
+              trigger,
+              skipped: "owner-stopped",
+              reason: "owner-stopped-successor",
+              agentId: cur.target?.agentId,
+              redirectedTo: redirectedTargetId,
+              team,
+              lane,
+              role,
+              message: `${trigger}: skipped: redirected successor ${redirectedTargetId} is owner-stopped`,
+            });
+            if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+            finishIfDone(cur, t);
+            save(fresh);
+            return { skipped: "owner-stopped", reason: "owner-stopped-successor", redirectedTo: redirectedTargetId };
+          }
+        }
         s = cur;
       } else if (s.target?.type === "agent") {
         const resolved = await resolveTarget(s);
@@ -967,6 +1015,52 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         result = await execute(s, trigger, { allowClassicRedirect, redirectedTargetId });
         entry = { ok: true, trigger, ...result };
       } catch (e) {
+        if (trigger === "schedule" && e?.code === "OWNER_STOPPED") {
+          const skipRes = {
+            skipped: "owner-stopped",
+            reason: "owner-stopped-successor",
+            ...(e.redirectedTo ? { redirectedTo: e.redirectedTo } : {}),
+          };
+          const fresh = load();
+          const cur = fresh.find((x) => x.id === id);
+          if (cur) {
+            const t = now();
+            log(id, {
+              ok: true,
+              trigger,
+              ...skipRes,
+              agentId: cur.target?.agentId,
+              message: `${trigger}: skipped: redirected successor ${e.redirectedTo ?? "?"} is owner-stopped`,
+            });
+            if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+            finishIfDone(cur, t);
+            save(fresh);
+          }
+          return skipRes;
+        }
+        if (trigger === "schedule" && e?.code === "TARGET_LOOKUP_UNAVAILABLE") {
+          const skipRes = {
+            skipped: "target-lookup-unavailable",
+            reason: "target-lookup-unavailable",
+            ...(e.redirectedTo ? { redirectedTo: e.redirectedTo } : {}),
+          };
+          const fresh = load();
+          const cur = fresh.find((x) => x.id === id);
+          if (cur) {
+            const t = now();
+            log(id, {
+              ok: true,
+              trigger,
+              ...skipRes,
+              agentId: cur.target?.agentId,
+              message: `${trigger}: skipped: target-lookup-unavailable (${e.redirectedTo ?? cur.target?.agentId ?? "?"})`,
+            });
+            if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+            finishIfDone(cur, t);
+            save(fresh);
+          }
+          return skipRes;
+        }
         result = { error: String(e?.message ?? e) };
         entry = { ok: false, trigger, message: `${trigger}: failed: ${result.error}`, error: result.error };
       }
