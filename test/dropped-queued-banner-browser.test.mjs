@@ -234,7 +234,7 @@ for (const vp of [
 }
 
 for (const viewport of [{ width: 1920, height: 1080 }, { width: 320, height: 844 }]) {
-  test(`One Chat at ${viewport.width}px resends to the current coordinator and dismisses without sending`, { skip, timeout: 60_000 }, async (t) => {
+  test(`One Chat at ${viewport.width}px resends to the current coordinator and dismisses without sending`, { skip }, async (t) => {
     const old = { id: "rn-old", provider: "claude", cwd: "/workspace/project", status: "idle", title: "Old Overlord", labels: { team: "vibesquad", lane: "hub", role: "lead" } };
     const current = { ...old, id: "rn-current", title: "Overlord" };
     const teams = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "hub", name: "Hub", hub: true }] }];
@@ -245,7 +245,8 @@ for (const viewport of [{ width: 1920, height: 1080 }, { width: 320, height: 844
       { agentId: old.id, seq: 4, team: "vibesquad", lane: "hub", text: LONG_MSG, ts: 1 },
       { agentId: old.id, seq: 6, team: "vibesquad", lane: "hub", text: SECOND_MSG, ts: 2 },
     ];
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    // Start the 60s work budget after browser-slot acquisition so queue waits never consume it (idea-4939).
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
         contextOptions: { viewport, ...(viewport.width === 320 ? { isMobile: true, hasTouch: true } : {}) },
         initScript: makeInitScript([]) + `

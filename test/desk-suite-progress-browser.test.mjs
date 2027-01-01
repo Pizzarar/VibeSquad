@@ -1037,8 +1037,9 @@ function makeBrowserFixture({ suiteItems, suiteAvailable = true, suiteStatus = 2
   return { routeHandlers, initScript, setSuite: next => { currentSuite = next; } };
 }
 
+// withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522 / idea-4688 / idea-4939).
 for (const width of [1440, 390, 320]) {
-  test(`browser (${width}px): default Normal Gantt, Agent Traffic (0 history + keyboard), matching text, multi-piece switch, no overflow`, { skip, timeout: 90_000 }, async t => {
+  test(`browser (${width}px): default Normal Gantt, Agent Traffic (0 history + keyboard), matching text, multi-piece switch, no overflow`, { skip }, async t => {
     const runningItem = {
       key: KEY_R1,
       phase: "running",
@@ -1069,7 +1070,7 @@ for (const width of [1440, 390, 320]) {
     };
     const fixture = makeBrowserFixture({ suiteItems: [runningItem, otherProjectItem], skin: "final-mock" });
     const narrowPane = width <= 600;
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
       const { page } = await openPage({
         // Windows <= 600px render the phone shell (which has no Timeline Gantt); test narrow Gantt in a matching pane width
         // (same pattern as test/timeline-mock-gantt-browser.test.mjs) and verify the actual phone shell viewport separately below.
@@ -1223,7 +1224,7 @@ for (const width of [1440, 390, 320]) {
   });
 }
 
-test("browser (1440px): Gantt pre-selection solo + sibling isolation, suite expiry recovers Frozen, and feed loss shows Last known", { skip, timeout: 90_000 }, async t => {
+test("browser (1440px): Gantt pre-selection solo + sibling isolation, suite expiry recovers Frozen, and feed loss shows Last known", { skip }, async t => {
   const runningItemA = {
     key: KEY_R1,
     phase: "running",
@@ -1301,7 +1302,7 @@ test("browser (1440px): Gantt pre-selection solo + sibling isolation, suite expi
     extraAgents,
     extraWork,
   });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
       initScript: fixture.initScript,
@@ -1384,7 +1385,7 @@ test("browser (1440px): Gantt pre-selection solo + sibling isolation, suite expi
   });
 });
 
-test("browser (1440px, 320px): skin-off FeatureTimelineView + FeatureDetailView + feed loss + stale holder", { skip, timeout: 90_000 }, async t => {
+test("browser (1440px, 320px): skin-off FeatureTimelineView + FeatureDetailView + feed loss + stale holder", { skip }, async t => {
   const runningItem = {
     key: KEY_R1,
     phase: "running",
@@ -1400,7 +1401,7 @@ test("browser (1440px, 320px): skin-off FeatureTimelineView + FeatureDetailView 
     filesSeenIncomplete: false,
   };
   const fixture = makeBrowserFixture({ suiteItems: [runningItem], skin: "off" });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
       initScript: fixture.initScript,
@@ -1439,7 +1440,7 @@ test("browser (1440px, 320px): skin-off FeatureTimelineView + FeatureDetailView 
   });
 });
 
-test("browser (1440px, 320px): FeatureDetailView opened from Gantt + feed loss marks Last known", { skip, timeout: 90_000 }, async t => {
+test("browser (1440px, 320px): FeatureDetailView opened from Gantt + feed loss marks Last known", { skip }, async t => {
   const runningItem = {
     key: KEY_R1,
     phase: "running",
@@ -1455,7 +1456,7 @@ test("browser (1440px, 320px): FeatureDetailView opened from Gantt + feed loss m
     filesSeenIncomplete: false,
   };
   const fixture = makeBrowserFixture({ suiteItems: [runningItem], skin: "final-mock" });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
       initScript: fixture.initScript,
@@ -1503,7 +1504,7 @@ test("browser (1440px, 320px): FeatureDetailView opened from Gantt + feed loss m
 
 // ─── M2: Browser Feature Plan diagram/list/count ──────────────────────────────
 
-test("browser (1440px): FeatureDetailView plan diagram/list/count updates exact piece and preserves sibling error", { skip, timeout: 90_000 }, async t => {
+test("browser (1440px): FeatureDetailView plan diagram/list/count updates exact piece and preserves sibling error", { skip }, async t => {
   const runningItem = {
     key: KEY_R1,
     phase: "running",
@@ -1543,7 +1544,7 @@ test("browser (1440px): FeatureDetailView plan diagram/list/count updates exact 
     extraAgents: [errSibling],
     extraWork: [errSiblingWork],
   });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
       initScript: fixture.initScript,
@@ -1575,7 +1576,7 @@ test("browser (1440px): FeatureDetailView plan diagram/list/count updates exact 
 // ─── M3: Native PhoneCockpit Timeline/Floor (390px, 320px) + Feature Route ───
 
 for (const width of [390, 320]) {
-  test(`browser phone (${width}px): native PhoneCockpit Floor inspector shows suite readout, clears false Stalled, routes Open feature, and handles negatives`, { skip, timeout: 90_000 }, async t => {
+  test(`browser phone (${width}px): native PhoneCockpit Floor inspector shows suite readout, clears false Stalled, routes Open feature, and handles negatives`, { skip }, async t => {
     const height = width === 390 ? 844 : 700;
     const runningItem = {
       key: KEY_R1,
@@ -1596,7 +1597,7 @@ for (const width of [390, 320]) {
       'localStorage.setItem("vs.timeline.promiseView.v2", "timeline");',
       'localStorage.setItem("vs.timeline.promiseView.v2", "floor");\n    sessionStorage.setItem("vs.phone.shellTab", "Timeline");',
     );
-    await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
       const { page } = await openPage({
         contextOptions: { viewport: { width, height }, colorScheme: "dark" },
         initScript: phoneInit,
@@ -1733,7 +1734,7 @@ for (const width of [390, 320]) {
 
 // ─── L2: Stable polite announcer node across waiting -> running ───────────────
 
-test("browser (1440px): stable polite live announcer persists across waiting -> running and elapsed stays silent", { skip, timeout: 90_000 }, async t => {
+test("browser (1440px): stable polite live announcer persists across waiting -> running and elapsed stays silent", { skip }, async t => {
   const waitingItem = {
     key: KEY_W1,
     phase: "waiting",
@@ -1763,7 +1764,7 @@ test("browser (1440px): stable polite live announcer persists across waiting -> 
     filesSeenIncomplete: false,
   };
   const fixture = makeBrowserFixture({ suiteItems: [waitingItem], skin: "final-mock" });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
       initScript: fixture.initScript,
@@ -1811,9 +1812,9 @@ test("browser (1440px): stable polite live announcer persists across waiting -> 
 
 // ─── M3 Part B cold deep link check ───────────────────────────────────────────
 
-test("browser phone (390px): cold ?agent=feature:... link opens FeatureDetailView instead of Overlord finished note", { skip, timeout: 60_000 }, async t => {
+test("browser phone (390px): cold ?agent=feature:... link opens FeatureDetailView instead of Overlord finished note", { skip }, async t => {
   const fixture = makeBrowserFixture({ suiteItems: [], skin: "final-mock" });
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 390, height: 844 }, colorScheme: "dark" },
       initScript: fixture.initScript,
@@ -1830,7 +1831,7 @@ test("browser phone (390px): cold ?agent=feature:... link opens FeatureDetailVie
 
 // ─── idea-4521: Phone FeatureDetail subbar overlap, stage labels & Timeline tab highlight ─
 
-test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDetail subbar targets, stage labels, Timeline tab highlight, reload/Back/Forward, and shipped fonts", { skip, timeout: 180_000 }, async t => {
+test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDetail subbar targets, stage labels, Timeline tab highlight, reload/Back/Forward, and shipped fonts", { skip }, async t => {
   const heldWork = {
     workId: "work-resume-wide",
     project: "vibesquad",
@@ -1937,7 +1938,7 @@ test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDeta
     };
   });
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 180_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     for (const width of [320, 390]) {
       for (const theme of ["dark", "light"]) {
         const { page } = await openPage({
@@ -2132,7 +2133,7 @@ test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDeta
 
 // ─── M2 rn-b8babd58154d: Gated old error body must not override newer live poll ─
 
-test("browser (1440px): late gated 503 body resolution or rejection does not override newer live snapshot, while real in-order 503 shows Last known", { skip, timeout: 60_000 }, async t => {
+test("browser (1440px): late gated 503 body resolution or rejection does not override newer live snapshot, while real in-order 503 shows Last known", { skip }, async t => {
   const item127 = {
     key: KEY_R1,
     phase: "running",
@@ -2213,7 +2214,7 @@ test("browser (1440px): late gated 503 body resolution or rejection does not ove
     })();
   `;
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
       initScript: pollGateInit,
