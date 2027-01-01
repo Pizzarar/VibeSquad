@@ -1544,6 +1544,23 @@ export class Runner {
     return t;
   }
 
+  // Stamp pre-deploy logs (no wakeVersion/wakeOrigins anywhere in their fold) at boot so
+  // snapshotWake accepts normal agents immediately instead of dropping wakes until the next
+  // lifecycle event, while preserving readOnlySpawn on restricted agents.
+  stampLegacyWake() {
+    const stamped = [];
+    for (const id of this.store.ids()) {
+      let f = null;
+      try { f = this.folds.get(id) ?? this._fold(id); } catch { continue; }
+      if (!f?.created || f.wake) continue;
+      const restricted = restrictedSpawnMeta(f.created.meta) || restrictedSpawnMeta(f.meta);
+      f.wake = restricted ? wakeRecord(agentWakeFields({ id, readOnlySpawn: true })) : wakeRecord();
+      f.rec = foldRecord(id, f);
+      stamped.push(id);
+    }
+    return stamped;
+  }
+
   // Boot: a token for every agent that may still act (non-exited, non-archived), so agents alive across a runner restart
   // verify from the first request (their shells pick the token up on their next turn's fresh child; see the plan's migration note).
   mintBootTokens() {
@@ -3002,6 +3019,7 @@ export class Runner {
     if (shouldAdmit && !shouldAdmit()) return [];
     const seats = this._recoverSeats(); // before tokens and plans: a seat is never replayed, re-tokened or resumed by a restart
     this.mintBootTokens(); // from the same pass: every agent that may still act verifies from the first request after a restart
+    this.stampLegacyWake();
     lap('tokens');
     for (const id of this.store.ids()) {
       let plan = null;

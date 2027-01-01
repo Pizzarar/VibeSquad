@@ -53,6 +53,27 @@ export function snapshotWake(id, snapshot) {
   return snapshot;
 }
 
+export function formatWakeOrigin(source) {
+  const list = wakeFields(source).wakeOrigins;
+  if (!list) return "none";
+  if (!list.length) return "empty";
+  return list.map(o => {
+    if (!o || typeof o !== "object") return String(o);
+    const id = String(o.id ?? "?").slice(0, 64);
+    const tag = o.kind === "owner" ? "owner" : o.readOnlySpawn ? "readOnly" : String(o.role ?? "agent").slice(0, 32);
+    return `${id}(${tag})`;
+  }).join(",");
+}
+
+function snapshotRefusalReason(id, snapshot) {
+  if (!snapshot) return "missing-snapshot";
+  if (snapshot.id !== id) return "id-mismatch";
+  if (snapshot.wakeVersion == null) return "missing-wake-version";
+  if (snapshot.wakeVersion !== 1) return `wake-version=${String(snapshot.wakeVersion).slice(0, 16)}`;
+  if (!Array.isArray(snapshot.wakeOrigins)) return "missing-wake-origins";
+  return "origin-denied";
+}
+
 // Only source references require a current runner snapshot. Recipients,
 // quoted reports and previously verified wake stamps are not live sources.
 export function runnerWakeRefs(entry) {
@@ -88,16 +109,30 @@ export function runnerWakeRefs(entry) {
   return [...ids];
 }
 
-export async function resolveWakeSources(entry, lookup) {
-  if (!mayWake(entry) || (entry?.refs != null && !Array.isArray(entry.refs))) return null;
+export async function resolveWakeSources(entry, lookup, onRefuse) {
+  if (!mayWake(entry)) {
+    onRefuse?.({ agentId: String(entry?.agent ?? ""), reason: "origin-denied", origin: formatWakeOrigin(entry) });
+    return null;
+  }
+  if (entry?.refs != null && !Array.isArray(entry.refs)) {
+    onRefuse?.({ agentId: String(entry?.agent ?? ""), reason: "invalid-refs", origin: formatWakeOrigin(entry) });
+    return null;
+  }
   const ids = runnerWakeRefs(entry);
   const sources = [entry];
   for (const id of ids) {
-    try {
-      const source = snapshotWake(id, await lookup(id));
-      if (!mayWake(source)) return null;
-      sources.push(source);
-    } catch { return null; }
+    let snap;
+    try { snap = await lookup(id); } catch {
+      onRefuse?.({ agentId: id, reason: "lookup-error", origin: formatWakeOrigin(entry) });
+      return null;
+    }
+    const source = snapshotWake(id, snap);
+    if (!mayWake(source)) {
+      const reason = source !== snap ? snapshotRefusalReason(id, snap) : "origin-denied";
+      onRefuse?.({ agentId: id, reason, origin: formatWakeOrigin(source !== snap ? entry : source) });
+      return null;
+    }
+    sources.push(source);
   }
   return wakeFields(...sources);
 }

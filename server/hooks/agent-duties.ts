@@ -186,7 +186,7 @@ import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextF
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
 import { attestedVerdict, BLOCKED_ENV_TAG, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewEnvStopReason, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
-import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins, withExactWakeOrigins, resolveWakeSources, runnerWakeRefs, snapshotWake } from "../wake-origin.mjs";
+import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins, withExactWakeOrigins, resolveWakeSources, runnerWakeRefs, snapshotWake, formatWakeOrigin } from "../wake-origin.mjs";
 import { findCompletedTurnAssistant } from "../backend/runner-backend.mjs";
 import {
   buildFindingEvidenceV1,
@@ -8622,16 +8622,41 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     /** B11a: the owner's own lines (`you` / legacy user) are the only wakes that reach an asleep Squad's lead. */
     const isOwnerWake = (e: LogEntry): boolean => e.type === "you" || e.type === LEGACY_USER_TYPE;
 
+    const wakeRefusalLogged = new Map<string, number>();
+    const WAKE_REFUSAL_LOG_TTL_MS = 60_000;
+    function logWakeRefused(agentId: string, reason: string, origin: string) {
+      const id = String(agentId || "unknown").slice(0, 80);
+      const r = String(reason || "refused").slice(0, 80);
+      const o = String(origin || "none").slice(0, 120);
+      const key = `${id}\n${r}\n${o}`;
+      const now = Date.now();
+      const prev = wakeRefusalLogged.get(key) ?? 0;
+      if (now - prev < WAKE_REFUSAL_LOG_TTL_MS) return;
+      wakeRefusalLogged.set(key, now);
+      if (wakeRefusalLogged.size > 500) {
+        for (const [k, at] of wakeRefusalLogged) if (now - at >= WAKE_REFUSAL_LOG_TTL_MS) wakeRefusalLogged.delete(k);
+        if (wakeRefusalLogged.size > 500) wakeRefusalLogged.delete(wakeRefusalLogged.keys().next().value!);
+      }
+      log(`wake refused: agent=${id} reason=${r} origin=${o}`);
+    }
+
     /** Queue a wakeup for the current lead in (team, lane) after the debounce window. */
     async function authorizeEntry(paseo: Paseo, entry: LogEntry) {
-      const origin = await resolveWakeSources(entry, (id: string) => snap(paseo, id));
+      const origin = await resolveWakeSources(
+        entry,
+        (id: string) => snap(paseo, id),
+        (info: { agentId: string; reason: string; origin: string }) => logWakeRefused(info.agentId, info.reason, info.origin),
+      );
       if (!origin) return false;
       Object.assign(entry, origin);
       return true;
     }
 
     function queueWake(team: string, entry: LogEntry) {
-      if (!mayWake(entry)) return;
+      if (!mayWake(entry)) {
+        logWakeRefused(String(entry.agent ?? ""), "origin-denied", formatWakeOrigin(entry));
+        return;
+      }
       Object.assign(entry, wakeFields(entry));
       wakeQueue.push({ team, entry });
       scheduleWake();
@@ -9076,8 +9101,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // Only snapshot lookups yield. Later lines (including plain ones) must
     // stay behind any outstanding lookup for watch and relay deduplication.
     function acceptLine(team: string, entry: LogEntry): boolean {
-      if (!WAKE_TYPES.has(entry.type) || !mayWake(entry) ||
-          (entry.refs != null && !Array.isArray(entry.refs))) return true;
+      if (!WAKE_TYPES.has(entry.type)) return true;
+      if (!mayWake(entry)) {
+        logWakeRefused(String(entry.agent ?? ""), "origin-denied", formatWakeOrigin(entry));
+        return true;
+      }
+      if (entry.refs != null && !Array.isArray(entry.refs)) {
+        logWakeRefused(String(entry.agent ?? ""), "invalid-refs", formatWakeOrigin(entry));
+        return true;
+      }
       const lookup = runnerWakeRefs(entry).length > 0;
       const api = paseoApi;
       if (lookup && !api) return false;

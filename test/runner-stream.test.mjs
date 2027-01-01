@@ -485,3 +485,29 @@ test('idea-3453: an unarchive (follow-up revives an auto-archived worker) re-ope
   assert.equal(input?.ts, 2100, 'timeline events carry the log timestamp');
   off();
 });
+
+test('idea-4649 L1: subscribeEvents opens rc.stream outside the first subscriber wake context', async () => {
+  const { withWakeOrigins, mayWake } = await import('../server/wake-origin.mjs');
+  const seen = [];
+  let streamHandlers = null;
+  const backend = new RunnerBackend({
+    client: {
+      stream: (h) => {
+        seen.push(['create', mayWake()]);
+        streamHandlers = h;
+        return { close() {} };
+      },
+    },
+  });
+  backend.listAgents = async () => [];
+  const restricted = { wakeOrigins: [{ id: 'rn-review', role: 'worker', profile: 'Review', readOnlySpawn: true }] };
+  const off = withWakeOrigins(restricted, () => backend.subscribeEvents(() => {}));
+  try {
+    streamHandlers.onOpen();
+    streamHandlers.onClose();
+    seen.push(['outside', mayWake()]);
+    assert.deepEqual(seen, [['create', true], ['outside', true]]);
+  } finally {
+    off();
+  }
+});

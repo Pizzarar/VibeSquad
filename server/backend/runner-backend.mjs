@@ -1,4 +1,4 @@
-import { requireWake, wakeFields, withWakeOrigins } from "../wake-origin.mjs";
+import { requireWake, wakeFields, withWakeOrigins, withoutWakeOrigins } from "../wake-origin.mjs";
 import { foldWake, mergeWakeFields, wakeRecord } from "../../runner/wake-record.mjs";
 import { restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 // RunnerBackend: the AgentBackend seam over the VS agent runner's HTTP API (docs/PLAN_OWN_DAEMON.md Block 3).
@@ -3089,7 +3089,7 @@ export class RunnerBackend {
   subscribeEvents(listener) {
     this.listeners.add(listener);
     if (!this.live.stream) {
-      this.live.stream = this.rc.stream({
+      this.live.stream = withoutWakeOrigins(() => this.rc.stream({
         onOpen: () => {
           clearTimeout(this.live.retry.timer); // a fresh open seeds at once and restarts the backoff
           this.live.retry.n = 0;
@@ -3101,7 +3101,7 @@ export class RunnerBackend {
           this.emitTimeline(m);
           this.enqueue((gen) => this.handleLogEvent(m, gen));
         },
-      });
+      }));
     }
     // The first roster a listener sees comes through the same chain as live events, so a slow listAgents() can never
     // land after a newer agent event. Runner unreachable = "disconnected", never an empty roster (clients keep their agents).

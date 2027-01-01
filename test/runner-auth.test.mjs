@@ -1792,6 +1792,50 @@ test("versioned turns and snapshots keep explicit authority and reject an incomp
   } finally { await s.stop(); }
 });
 
+test("idea-4649: recoverQueued stamps pre-deploy agents without wakeVersion and keeps restricted/malformed agents refused", async () => {
+  const { toAgent } = await import("../server/backend/runner-backend.mjs");
+  const { mayWake, snapshotWake, resolveWakeSources } = await import("../server/wake-origin.mjs");
+  const dir = tmp();
+  const writeRaw = (id, events) => {
+    writeFileSync(path.join(dir, `${id}.jsonl`), events.map((e, i) => JSON.stringify({ seq: i + 1, ts: Date.now(), ...e })).join("\n") + "\n");
+  };
+  writeRaw("rn-legacy-ok", [
+    { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" } },
+    { type: "status", status: "idle" },
+  ]);
+  writeRaw("rn-legacy-exited", [
+    { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" } },
+    { type: "exit", code: 0 },
+  ]);
+  writeRaw("rn-legacy-plan", [
+    { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "lead", permissionMode: "plan" } },
+    { type: "meta", patch: { permissionMode: "auto" } },
+    { type: "status", status: "idle" },
+  ]);
+  writeRaw("rn-legacy-v2", [
+    { type: "created", provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "bug", role: "worker", profile: "Implement" }, wakeVersion: 2, wakeOrigins: [] },
+    { type: "status", status: "idle" },
+  ]);
+  const runner = new Runner({ dir, adapters: { claude: fakeAdapter().adapter }, bgProbe: null });
+  try {
+    runner.recoverQueued();
+    for (const id of ["rn-legacy-ok", "rn-legacy-exited"]) {
+      const st = runner.status(id);
+      assert.equal(st.wakeVersion, 1);
+      assert.deepEqual(st.wakeOrigins, []);
+      const snap = toAgent(st);
+      assert.equal(mayWake(snapshotWake(id, snap)), true);
+      assert.deepEqual(await resolveWakeSources({ agent: id, refs: [id] }, () => snap), {});
+    }
+    const planSnap = toAgent(runner.status("rn-legacy-plan"));
+    assert.equal(planSnap.wakeVersion, 1);
+    assert.equal(planSnap.wakeOrigins[0]?.readOnlySpawn, true);
+    assert.equal(mayWake(snapshotWake("rn-legacy-plan", planSnap)), false);
+    const v2Snap = toAgent(runner.status("rn-legacy-v2"));
+    assert.equal(mayWake(snapshotWake("rn-legacy-v2", v2Snap)), false);
+  } finally { runner.shutdown(); }
+});
+
 const reviewWake = { wakeVersion: 1, wakeOrigins: [{ id: "rn-review", role: "worker", profile: "Review", readOnlySpawn: true }] };
 
 test("E3 queued Review timeout retains completed and pending origins", async t => {
