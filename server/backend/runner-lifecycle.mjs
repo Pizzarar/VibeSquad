@@ -44,7 +44,14 @@ export async function startRunnerLifecycle({ runner = sharedRunnerBackend(), sta
     if (!hook || !isRunnerId(ev.agentId)) return;
     const payload = { agent: ev.agent, agentId: ev.agentId };
     if (ev.kind === "closed") payload.failed = ev.failed;
-    if (ev.kind === "turn_ended") Object.assign(payload, { turnId: ev.turnId, outcome: ev.outcome });
+    if (ev.kind === "turn_ended") {
+      Object.assign(payload, {
+        turnId: ev.turnId,
+        outcome: ev.outcome,
+        ...(ev.ts !== undefined ? { ts: ev.ts } : {}),
+      });
+    }
+    if (ev.kind === "abandoned" && ev.ts !== undefined) payload.ts = ev.ts;
     if (ev.kind === "upstream_exit") Object.assign(payload, { error: ev.error, ts: ev.ts });
     if (ev.kind === "upstream_exit" && (ev.quota || ev.quotaExhausted)) return; // W4: turn_ended owns the scheduler hand-off
     // Archive/close events may carry only an event stamp. A snapshot-only
