@@ -2421,6 +2421,91 @@ export class RunnerBackend {
     const scopedCaller = "caller" in opts ? opts.caller : this.selfAgentCaller?.();
     if (opts.serverPing || !scopedCaller) requireWake(opts);
     const as = asCaller(opts);
+    const isAutoWake = opts.serverPing === true;
+    const isOwnerSend = opts.owner === true && !isAutoWake && (!scopedCaller || scopedCaller.kind === "owner");
+    const assertNotOwnerStopped = async (targetId, { redirectedTo } = {}) => {
+      if (!isAutoWake) return;
+      if (scopedCaller && scopedCaller.kind !== "owner" && scopedCaller.kind !== "admin") {
+        // Preserve runner denial rules: verify caller and agentMay before checking or disclosing owner-stopped state.
+        const [verified, targetRes] = await Promise.all([
+          this.rc.request("GET", "/verify-agent", undefined, { caller: scopedCaller }),
+          this.fetchAgent(targetId).catch(() => null),
+        ]);
+        const target = targetRes && typeof targetRes === "object" ? ("agent" in targetRes ? targetRes.agent : targetRes) : null;
+        const targetMeta = target
+          ? {
+              id: target.id,
+              status: target.status,
+              exit: target.exit,
+              archivedAt: target.archivedAt,
+              meta: {
+                labels: target.labels ?? {},
+                team: target.labels?.team,
+                squad: target.labels?.squad,
+                lane: target.labels?.lane,
+                role: target.labels?.role,
+                profile: target.labels?.profile,
+              },
+            }
+          : null;
+        if (!verified || !targetMeta || !agentMay(verified, "input", targetMeta)) {
+          throw new RunnerHttpError(403, `${verified?.id ?? scopedCaller.id ?? "agent"} may not send input to ${targetId}`);
+        }
+        if (String(target?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) {
+          throw Object.assign(
+            new Error(
+              redirectedTo
+                ? `cannot redirect serverPing to ${redirectedTo}: target is owner-stopped`
+                : `cannot deliver serverPing to ${targetId}: target is owner-stopped`,
+            ),
+            {
+              code: "OWNER_STOPPED",
+              status: 409,
+              ...(redirectedTo ? { redirectedTo } : {}),
+            },
+          );
+        }
+        return;
+      }
+      let targetAgent = null;
+      let lookupCause = null;
+      try {
+        const r = await this.fetchAgent(targetId);
+        targetAgent = r && typeof r === "object" ? ("agent" in r ? r.agent : r) : null;
+      } catch (err) {
+        lookupCause = err;
+      }
+      if (!targetAgent || typeof targetAgent !== "object") {
+        if (!redirectedTo && lookupCause?.status === 404) throw lookupCause;
+        throw Object.assign(
+          new Error(
+            redirectedTo
+              ? `cannot redirect serverPing to ${redirectedTo}: target lookup unavailable`
+              : `cannot deliver serverPing to ${targetId}: target lookup unavailable`,
+          ),
+          {
+            code: "TARGET_LOOKUP_UNAVAILABLE",
+            status: 503,
+            ...(redirectedTo ? { redirectedTo } : {}),
+            ...(lookupCause ? { cause: lookupCause } : {}),
+          },
+        );
+      }
+      if (String(targetAgent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) {
+        throw Object.assign(
+          new Error(
+            redirectedTo
+              ? `cannot redirect serverPing to ${redirectedTo}: target is owner-stopped`
+              : `cannot deliver serverPing to ${targetId}: target is owner-stopped`,
+          ),
+          {
+            code: "OWNER_STOPPED",
+            status: 409,
+            ...(redirectedTo ? { redirectedTo } : {}),
+          },
+        );
+      }
+    };
     // An agent (opts.senderId) writing to a retired Lead/Buddy is redirected to the live one (plugin handleSendAgentPrompt).
     if (opts.senderId && !opts.skipRedirect) {
       const host = await this.hookHost();
@@ -2465,8 +2550,8 @@ export class RunnerBackend {
             ...(verified ? { verifiedCaller: verified } : {}),
             ...(opts.caller ? { caller: opts.caller } : {}),
           })).catch((err) => {
-            // Preserve both "no live lead" and scope refusals (403): never fall through to deliver to the original target.
-            if (err?.status === 403 || /is retired and no live/.test(String(err?.message ?? err))) throw err;
+            // Preserve "no live lead", scope refusals (403), and owner-stopped/lookup-unavailable guards: never fall through to deliver to the original target.
+            if (err?.status === 403 || err?.code === "OWNER_STOPPED" || err?.code === "TARGET_LOOKUP_UNAVAILABLE" || /is retired and no live/.test(String(err?.message ?? err))) throw err;
           });
           if (res?.redirected) return { redirectedTo: res.targetAgentId ?? res.agentId }; // the sender must learn the message went to the successor
         }
@@ -2489,6 +2574,7 @@ export class RunnerBackend {
     if (validatedGuard) body.compactGuard = validatedGuard;
     if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
+      await assertNotOwnerStopped(id);
       body.steerOnly = true;
       // No revive (an archived worker is not in a turn) and no retry: a steer-only input never brings an agent back.
       return await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, body, as);
@@ -2624,29 +2710,16 @@ export class RunnerBackend {
         } catch (revErr) {
           const redirectedTo = revErr?.successorId ?? revErr?.winnerId;
           if (REDIRECT_REVIVE_CODES.has(revErr?.code) && redirectedTo && !opts.senderId && !opts.caller && !opts.skipRedirect) {
-            if (opts.serverPing === true) {
-              let redirTarget = null;
-              try {
-                const r = await this.fetchAgent(redirectedTo);
-                redirTarget = r && typeof r === "object" ? ("agent" in r ? r.agent : r) : null;
-              } catch {
-                redirTarget = null;
+            if (isAutoWake) await assertNotOwnerStopped(redirectedTo, { redirectedTo });
+            try {
+              const delivered = await this.sendAgentPrompt(redirectedTo, text, { ...opts, skipRedirect: true });
+              return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo };
+            } catch (redirErr) {
+              if (isAutoWake && (redirErr?.code === "OWNER_STOPPED" || redirErr?.code === "TARGET_LOOKUP_UNAVAILABLE") && !redirErr.redirectedTo) {
+                redirErr.redirectedTo = redirectedTo;
               }
-              if (!redirTarget || typeof redirTarget !== "object") {
-                const lookupErr = new Error(`cannot redirect serverPing to ${redirectedTo}: target lookup unavailable`);
-                lookupErr.code = "TARGET_LOOKUP_UNAVAILABLE";
-                lookupErr.redirectedTo = redirectedTo;
-                throw lookupErr;
-              }
-              if (String(redirTarget?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) {
-                const stopErr = new Error(`cannot redirect serverPing to ${redirectedTo}: target is owner-stopped`);
-                stopErr.code = "OWNER_STOPPED";
-                stopErr.redirectedTo = redirectedTo;
-                throw stopErr;
-              }
+              throw redirErr;
             }
-            const delivered = await this.sendAgentPrompt(redirectedTo, text, { ...opts, skipRedirect: true });
-            return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo };
           }
           throw revErr;
         }
@@ -2655,6 +2728,7 @@ export class RunnerBackend {
       }
     };
     const sendWithRulesRefresh = async () => {
+      await assertNotOwnerStopped(id);
       const refresh = await this._prepareRulesRefresh(id, text, opts);
       const originalDisplayText = typeof body.ownerText === "string" ? body.ownerText : text;
       const bodyToSend = refresh.inject
@@ -2686,7 +2760,7 @@ export class RunnerBackend {
       return result;
     };
     let prevOwnerStopped = "";
-    if (opts.owner === true && !opts.steerOnly) {
+    if (isOwnerSend && !opts.steerOnly) {
       const cached = this.live?.known?.get?.(id);
       prevOwnerStopped = String(cached?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim();
       if (!prevOwnerStopped && (!cached || this._ownerStoppedIds?.has(id))) {
@@ -2709,6 +2783,7 @@ export class RunnerBackend {
       return result;
     };
     if (opts.steerOnly || opts.resendOwnerInput || !shouldRefreshRules({ labels: { role: "lead" } }, text, opts)) {
+      await assertNotOwnerStopped(id);
       return await clearOwnerStoppedIfDelivered(await postOrRevive(post));
     }
     return await clearOwnerStoppedIfDelivered(await this._withRulesRefreshLock(id, sendWithRulesRefresh));
