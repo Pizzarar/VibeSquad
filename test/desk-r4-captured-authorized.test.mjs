@@ -13,6 +13,12 @@ import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const stagePath = "/__vibesquad/proposals/stages";
 const findPath = "/__vibesquad/proposals/find";
+const exampleTeamsDoc = JSON.parse(readFileSync(join(import.meta.dirname, "..", "teams.example.json"), "utf8"));
+const exampleTeamIds = new Set(exampleTeamsDoc.teams.map(t => t.id.toLowerCase()));
+const polledTeamIds = calls => calls
+  .filter(([, path]) => path === findPath)
+  .map(([, , query]) => new URLSearchParams(query).get("teamId")?.toLowerCase())
+  .filter(Boolean);
 const owner = { kind: "owner", id: "owner" };
 const promise = {
   kind: "explore", curiosity: "Is a smaller menu quicker?", experiment: "Profile it", spendingLimit: { maxUnits: 1 },
@@ -203,10 +209,6 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
     scope: "UI", status: "parked", createdAt: new Date().toISOString(),
     ...(laneId === "revoked" ? { parkedAt: new Date().toISOString() } : {}),
   }))));
-  const teamsResponse = await fetch(base + "/api/teams", { headers: ownerHeaders() });
-  assert.equal(teamsResponse.status, 200);
-  const { teams, revision } = await teamsResponse.json();
-  const cachedTeams = JSON.stringify({ revision, teams });
   const { chromium } = resolvePlaywright({ npx: false });
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
@@ -228,9 +230,7 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
         routes: null,
         routeHandlers: [[/\/(api|__vibesquad)\//, api]],
         contextOptions: { viewport: { width: 1024, height: 768 }, colorScheme: theme },
-        // Seed the revisioned registry cache so Classic's usePendingProposalsPoll does not poll
-        // bundled teams.example.json ids before GET /api/teams settles (separate product issue).
-        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"})); localStorage.setItem("vibesquad.teams", ${JSON.stringify(cachedTeams)})`,
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 8_000,
       });
       await page.getByRole("button", { name: "Projects", exact: true }).click();
@@ -289,10 +289,226 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
       const unexpectedCalls = proposalCalls.filter(([method, path, query]) =>
         !(method === "GET" && ((path === stagePath && query === "") || (path === findPath && query === `?teamId=${team.id}&pending=1`))));
       assert.deepEqual(unexpectedCalls, []);
+      assert.deepEqual(polledTeamIds(proposalCalls).filter(id => exampleTeamIds.has(id)), []);
       assert.ok(stageCalls.length >= 3);
       assert.ok(pollCalls.length >= 1);
       await context.close();
       writeFileSync(join(specDir, "SPEC.md"), "");
+    }
+  });
+});
+
+test("Classic usePendingProposalsPoll waits for authoritative teams across delayed, failed, example, and cached cold starts", { timeout: 120_000 + BROWSER_SLOT_WAIT_MS }, async (t) => {
+  const { base } = await seedStudio(t);
+  const authTeamsResponse = await fetch(base + "/api/teams", { headers: ownerHeaders() });
+  assert.equal(authTeamsResponse.status, 200);
+  const authTeamsBody = await authTeamsResponse.text();
+  const baseInit = `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"dark"}))`;
+  const waitForStudioPoll = async (proposalCalls) => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (proposalCalls.some(([m, p, q]) => m === "GET" && p === findPath && q === `?teamId=${team.id}&pending=1`)) return;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    throw new Error(`Timed out waiting for GET ${findPath}?teamId=${team.id}&pending=1; saw ${JSON.stringify(proposalCalls)}`);
+  };
+  const assertNoFixtureOrBadCalls = (proposalCalls) => {
+    const unexpected = proposalCalls.filter(([method, path, query]) =>
+      !(method === "GET" && ((path === stagePath && query === "") || (path === findPath && query === `?teamId=${team.id}&pending=1`))));
+    assert.deepEqual(unexpected, []);
+    assert.deepEqual(polledTeamIds(proposalCalls).filter(id => exampleTeamIds.has(id)), []);
+  };
+  const { chromium } = resolvePlaywright({ npx: false });
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+    // 1. Cold start with delayed /api/teams: zero proposals/find calls until /api/teams resolves.
+    {
+      const proposalCalls = [];
+      let releaseTeams;
+      let teamsHits = 0;
+      const teamsRequested = new Promise(resolve => {
+        releaseTeams = resolve;
+      });
+      let fulfillTeams;
+      const gate = new Promise(resolve => { fulfillTeams = resolve; });
+      const api = async route => {
+        const req = route.request();
+        const { pathname, search } = new URL(req.url());
+        if (pathname.startsWith("/__vibesquad/proposals")) {
+          proposalCalls.push([req.method(), pathname, search]);
+          if (pathname === findPath) return route.fulfill({ json: { ok: true, items: [], complete: true } });
+        }
+        if (pathname === "/__vibesquad/health") return route.fulfill({ json: { localAccess: "owner" } });
+        if (pathname === "/api/teams") {
+          teamsHits++;
+          releaseTeams();
+          await gate;
+          return route.fulfill({ status: 200, contentType: "application/json", body: authTeamsBody });
+        }
+        if (["/__vibesquad/inbox", stagePath].includes(pathname)) {
+          const response = await fetch(base + pathname + search, { method: req.method(), headers: ownerHeaders() });
+          return route.fulfill({ status: response.status, contentType: "application/json", body: await response.text() });
+        }
+        return route.fulfill({ status: 404, json: {} });
+      };
+      const { page, context } = await openPage({
+        label: "delayed",
+        url: baseUrl + "/",
+        routes: null,
+        routeHandlers: [[/\/(api|__vibesquad)\//, api]],
+        contextOptions: { viewport: { width: 1024, height: 768 }, colorScheme: "dark" },
+        initScript: baseInit,
+        defaultTimeout: 8_000,
+      });
+      await teamsRequested;
+      await page.getByRole("button", { name: "Projects", exact: true }).waitFor();
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.waitForTimeout(400);
+      assert.ok(teamsHits >= 1);
+      assert.deepEqual(proposalCalls.filter(([, path]) => path === findPath), [], "delayed cold start must not poll proposals/find");
+      assertNoFixtureOrBadCalls(proposalCalls);
+      fulfillTeams();
+      await waitForStudioPoll(proposalCalls);
+      assertNoFixtureOrBadCalls(proposalCalls);
+      await context.close();
+    }
+
+    // 2. Cold start with failing /api/teams (500): zero proposals/find calls until retry succeeds.
+    {
+      const proposalCalls = [];
+      let failTeams = true;
+      let failedHits = 0;
+      const api = async route => {
+        const req = route.request();
+        const { pathname, search } = new URL(req.url());
+        if (pathname.startsWith("/__vibesquad/proposals")) {
+          proposalCalls.push([req.method(), pathname, search]);
+          if (pathname === findPath) return route.fulfill({ json: { ok: true, items: [], complete: true } });
+        }
+        if (pathname === "/__vibesquad/health") return route.fulfill({ json: { localAccess: "owner" } });
+        if (pathname === "/api/teams") {
+          if (failTeams) {
+            failedHits++;
+            return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "unavailable" }) });
+          }
+          return route.fulfill({ status: 200, contentType: "application/json", body: authTeamsBody });
+        }
+        if (["/__vibesquad/inbox", stagePath].includes(pathname)) {
+          const response = await fetch(base + pathname + search, { method: req.method(), headers: ownerHeaders() });
+          return route.fulfill({ status: response.status, contentType: "application/json", body: await response.text() });
+        }
+        return route.fulfill({ status: 404, json: {} });
+      };
+      const { page, context } = await openPage({
+        label: "failed",
+        url: baseUrl + "/",
+        routes: null,
+        routeHandlers: [[/\/(api|__vibesquad)\//, api]],
+        contextOptions: { viewport: { width: 1024, height: 768 }, colorScheme: "dark" },
+        initScript: baseInit,
+        defaultTimeout: 8_000,
+      });
+      await page.getByRole("button", { name: "Projects", exact: true }).waitFor();
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.waitForTimeout(400);
+      assert.ok(failedHits >= 1);
+      assert.deepEqual(proposalCalls.filter(([, path]) => path === findPath), [], "failed /api/teams must not poll proposals/find");
+      assertNoFixtureOrBadCalls(proposalCalls);
+      failTeams = false;
+      await waitForStudioPoll(proposalCalls);
+      assertNoFixtureOrBadCalls(proposalCalls);
+      await context.close();
+    }
+
+    // 3. Server returning teams.example.json fallback (example: true): zero proposals/find calls.
+    {
+      const proposalCalls = [];
+      let exampleHits = 0;
+      const api = async route => {
+        const req = route.request();
+        const { pathname, search } = new URL(req.url());
+        if (pathname.startsWith("/__vibesquad/proposals")) {
+          proposalCalls.push([req.method(), pathname, search]);
+          if (pathname === findPath) return route.fulfill({ json: { ok: true, items: [], complete: true } });
+        }
+        if (pathname === "/__vibesquad/health") return route.fulfill({ json: { localAccess: "owner" } });
+        if (pathname === "/api/teams") {
+          exampleHits++;
+          return route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ ...exampleTeamsDoc, revision: "ex-rev-1", example: true }),
+          });
+        }
+        if (["/__vibesquad/inbox", stagePath].includes(pathname)) {
+          const response = await fetch(base + pathname + search, { method: req.method(), headers: ownerHeaders() });
+          return route.fulfill({ status: response.status, contentType: "application/json", body: await response.text() });
+        }
+        return route.fulfill({ status: 404, json: {} });
+      };
+      const { page, context } = await openPage({
+        label: "example",
+        url: baseUrl + "/",
+        routes: null,
+        routeHandlers: [[/\/(api|__vibesquad)\//, api]],
+        contextOptions: { viewport: { width: 1024, height: 768 }, colorScheme: "dark" },
+        initScript: baseInit,
+        defaultTimeout: 8_000,
+      });
+      await page.getByRole("button", { name: "Projects", exact: true }).waitFor();
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.waitForTimeout(400);
+      assert.ok(exampleHits >= 1);
+      assert.deepEqual(proposalCalls.filter(([, path]) => path === findPath), [], "example:true registry must not poll proposals/find");
+      assertNoFixtureOrBadCalls(proposalCalls);
+      await context.close();
+    }
+
+    // 4. Stale revisioned localStorage cache with example IDs while /api/teams is delayed: waits for server.
+    {
+      const proposalCalls = [];
+      let releaseTeams;
+      const teamsRequested = new Promise(resolve => { releaseTeams = resolve; });
+      let fulfillTeams;
+      const gate = new Promise(resolve => { fulfillTeams = resolve; });
+      const staleCache = JSON.stringify({ revision: "ex-rev-1", teams: exampleTeamsDoc.teams });
+      const api = async route => {
+        const req = route.request();
+        const { pathname, search } = new URL(req.url());
+        if (pathname.startsWith("/__vibesquad/proposals")) {
+          proposalCalls.push([req.method(), pathname, search]);
+          if (pathname === findPath) return route.fulfill({ json: { ok: true, items: [], complete: true } });
+        }
+        if (pathname === "/__vibesquad/health") return route.fulfill({ json: { localAccess: "owner" } });
+        if (pathname === "/api/teams") {
+          releaseTeams();
+          await gate;
+          return route.fulfill({ status: 200, contentType: "application/json", body: authTeamsBody });
+        }
+        if (["/__vibesquad/inbox", stagePath].includes(pathname)) {
+          const response = await fetch(base + pathname + search, { method: req.method(), headers: ownerHeaders() });
+          return route.fulfill({ status: response.status, contentType: "application/json", body: await response.text() });
+        }
+        return route.fulfill({ status: 404, json: {} });
+      };
+      const { page, context } = await openPage({
+        label: "cached-example",
+        url: baseUrl + "/",
+        routes: null,
+        routeHandlers: [[/\/(api|__vibesquad)\//, api]],
+        contextOptions: { viewport: { width: 1024, height: 768 }, colorScheme: "dark" },
+        initScript: `${baseInit}; localStorage.setItem("vibesquad.teams", ${JSON.stringify(staleCache)})`,
+        defaultTimeout: 8_000,
+      });
+      await teamsRequested;
+      await page.getByRole("button", { name: "Projects", exact: true }).waitFor();
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.waitForTimeout(400);
+      assert.deepEqual(proposalCalls.filter(([, path]) => path === findPath), [], "unconfirmed cached example teams must not poll proposals/find");
+      assertNoFixtureOrBadCalls(proposalCalls);
+      fulfillTeams();
+      await waitForStudioPoll(proposalCalls);
+      assertNoFixtureOrBadCalls(proposalCalls);
+      await context.close();
     }
   });
 });

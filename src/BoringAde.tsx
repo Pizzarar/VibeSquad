@@ -27,7 +27,7 @@ import { isHubPin, isLive, liveBuddyId, perfectionPin, pinsForSquad, quickBugsCh
 import { formatTimestamp, setPref } from "./prefs";
 import { runCheckin } from "./railCheckin";
 import { skyZonesFor } from "./skyZonesLogic";
-import { countsAsNeedsYou, isHubLane, saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
+import { countsAsNeedsYou, hasServerTeamsSnapshot, isExampleTeams, isHubLane, saveTeamDirection, UNASSIGNED, useTeams, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
 import { DeskControllerFlip } from "./DeskControllerFlip";
 import { BoringDirectionMenu, directionHoldLabel } from "./BoringDirectionMenu";
 import { UtilityIcon } from "./utilityIcons";
@@ -1541,9 +1541,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const chatAsksUnreadable = useChatAsksUnreadable();
   const rememberedChatAsks = useRememberedChatAsks();
   const dismissedRev = useSyncExternalStore(subscribeDismissed, dismissedVersion, dismissedVersion);
+  useTeams();
+  const teamsAuthoritative = hasServerTeamsSnapshot() && !isExampleTeams();
   const allTeamIdsKey = allViews.map((v) => v.team.id).join("|");
   const allTeamIds = useMemo(() => (allTeamIdsKey ? allTeamIdsKey.split("|") : []), [allTeamIdsKey]);
-  usePendingProposalsPoll(allTeamIds, !shellV2 && owner && !readOnly);
+  usePendingProposalsPoll(allTeamIds, !shellV2 && owner && !readOnly && teamsAuthoritative);
   const logsByTeam = useTeamLogs(allTeamIds, { enabled: !shellV2 && allTeamIds.length > 0, demoFallback: DEMO ? demoLog : undefined });
   const closedMirrorRefsByProject = useClosedMirrorRefs(decisionsKnown, allOpenDecisions, logsByTeam);
   const publishedAttention = usePublishedAttention();

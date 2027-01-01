@@ -75,6 +75,9 @@ export const countsAsNeedsYou = (member) =>
   Boolean(member.attention) && member.attention.tone !== "finished" && member.kind !== "old-lead"
   && !member.agent.archivedAt && member.agent.status !== "closed";
 export const isHiddenLane = (_team, lane) => lane.hidden === true;
+export const hasServerTeamsSnapshot = () => true;
+export const isExampleTeams = () => false;
+export const useTeams = () => 0;
 export const saveTeamDirection = () => { throw new Error("Unexpected direction write"); };`);
 writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "boringLocation.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
 writeFileSync(join(dir, "condenseReason.mjs"), transformSync("condenseReason.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "condenseReason.ts"), "utf8"), { lang: "ts" }).code);
