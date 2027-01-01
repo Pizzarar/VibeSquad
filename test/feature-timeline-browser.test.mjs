@@ -49,7 +49,7 @@ async function visit(t, { link = "connected", sched = "up", width = 1440, height
           { id: "i5", status: "parked", parkedAt: new Date(NOW).toISOString(), text: "e", laneId: "desk", ts: NOW }] } })],
         ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
         [/\/__vibesquad\/proposals(?:\/pending)?(?:\?|$)/, r => r.fulfill({ json: { ok: true, items: PROPOSALS, proposals: PROPOSALS } })],
-        ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: { ok: true, items: find } })],
+        ["**/__vibesquad/proposals/find?*", r => r.fulfill({ json: { ok: true, items: find, complete: true } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
       ],
       url: baseUrl + "/?team=vibesquad&focus=1&agent=station%3Atimeline",
@@ -184,7 +184,7 @@ test("Coming known and empty: says nothing is recorded as next, tile 0", { skip 
 });
 
 // A pending proposal (open, has a promise, not authorized) as /proposals/find returns it.
-const FIND = [{ laneId: "desk", proposal: { id: "prop-ok", title: "Phone layout for the Timeline", status: "open", promise: { goal: "Phone layout" } }, authorizationState: "pending" }];
+const FIND = [{ laneId: "desk", proposal: { id: "prop-ok", title: "Phone layout for the Timeline", status: "open", promise: { goal: "Phone layout" } }, authorizationState: "none" }];
 const PROMISES = [
   { project: "vibesquad", lane: "desk", proposalId: "pa-1", title: "Approved but not started", state: "awaiting-start" },
   { project: "vibesquad", lane: "desk", proposalId: "pa-2", title: "Marked in progress, nothing running", state: "in-progress" },
@@ -196,6 +196,7 @@ test("Coming: a proposal waits for your OK; approved promises sit below, unnumbe
     const fx = page.getByTestId("feature-timeline");
     await fx.getByTestId("fx-tile-coming").click();
     const prop = fx.getByTestId("fx-coming-row").filter({ hasText: "Phone layout for the Timeline" });
+    await prop.first().waitFor({ timeout: 5_000 });
     assert.equal(await prop.count(), 1, "the pending proposal is a Coming row");
     assert.equal((await prop.getByTestId("fx-await").innerText()).trim(), "waiting for your OK");
     assert.equal(await prop.getAttribute("data-await"), "true");
