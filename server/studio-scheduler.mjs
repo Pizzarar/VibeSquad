@@ -2784,25 +2784,29 @@ export async function dispatchUnit(workId, input, opts) {
         throw settleRefusal;
       }
       step.agentId = created.id;
+      const scope = specialistScopeOf(work);
+      const dispatchKey = specialistDispatchKey(workId, d);
+      const memberSpec = {
+        memberId: step.id,
+        role: step.profile.toLowerCase(),
+        profile: step.profile,
+        title: args.title,
+        agentId: created.id,
+      };
+      const teamSpec = {
+        name: `${work.project}/${d.branch}`,
+        goal: d.nextAction || work.nextAction || "",
+        dispatchKey,
+        commitmentIds: work.promiseRef ? [work.promiseRef] : [],
+      };
       try {
         const spOpts = await specialistLifecycleOpts(opts);
-        const scope = specialistScopeOf(work);
-        const memberSpec = {
-          memberId: step.id,
-          role: step.profile.toLowerCase(),
-          profile: step.profile,
-          title: args.title,
-          agentId: created.id,
-        };
         let spTeamId = resolveSpecialistTeamId(scope, d, workId, spOpts);
         if (!spTeamId) {
           const opened = await dispatchSpecialistTeam(
             scope,
             {
-              name: `${work.project}/${d.branch}`,
-              goal: d.nextAction || work.nextAction || "",
-              dispatchKey: specialistDispatchKey(workId, d),
-              commitmentIds: work.promiseRef ? [work.promiseRef] : [],
+              ...teamSpec,
               members: [memberSpec],
             },
             spOpts,
@@ -2818,17 +2822,31 @@ export async function dispatchUnit(workId, input, opts) {
           });
         }
       } catch (spErr) {
-        const scope = specialistScopeOf(work);
-        const spOpts = await specialistLifecycleOpts(opts).catch(() => ({ homeDir: home(opts) }));
+        const spOpts = await specialistLifecycleOpts(opts).catch(() => ({
+          homeDir: home(opts),
+          ...(opts.now !== undefined ? { now: opts.now } : {}),
+        }));
         await recordSpecialistSyncFailure(
           scope,
           {
             op: "scheduler-spawn",
+            dedupeKey: `scheduler-spawn:${dispatchKey}:${step?.id ?? step?.agentId ?? "-"}`,
             specialistTeamId: d?.specialistTeamId ?? null,
             agentId: step?.agentId ?? null,
             error: spErr?.message ?? String(spErr),
             code: spErr?.code,
-            payload: { workId, stepId: step?.id, agentId: step?.agentId ?? null },
+            payload: {
+              workId,
+              stepId: step?.id ?? null,
+              agentId: step?.agentId ?? null,
+              specialistTeamId: d?.specialistTeamId ?? null,
+              dispatchKey,
+              name: teamSpec.name,
+              goal: teamSpec.goal,
+              commitmentIds: teamSpec.commitmentIds,
+              member: memberSpec,
+              ts: step?.ts ?? null,
+            },
           },
           spOpts,
         ).catch(() => {});
@@ -2876,55 +2894,102 @@ export async function dispatchUnit(workId, input, opts) {
       if (passed) return { ok: true, workId, branch: d.branch, targetBranch, base: d.base, tip,
         reviewer: agent.id, review: result.review, revision: d.revision };
     });
+    const outcomeScope = specialistScopeOf(work);
+    const outcomeDispatchKey = specialistDispatchKey(workId, d);
+    const outcomeTs = new Date(typeof opts?.now === "function" ? opts.now() : opts?.now ?? Date.now()).toISOString();
+    const outcomeSpec = writer
+      ? {
+          outcomeInput: { status: "done", sha: tip, summary: `Implement ${agent.id} written @ ${tip}`, ts: outcomeTs },
+          autoClose: false,
+          closeInput: null,
+        }
+      : result.outcome === "passed"
+        ? {
+            outcomeInput: { status: "done", sha: tip, verdict: result.review?.line ?? "PASS", summary: `Review ${agent.id} passed @ ${tip}`, ts: outcomeTs },
+            autoClose: true,
+            closeInput: { outcome: "completed", reason: "review-passed" },
+          }
+        : {
+            outcomeInput: { status: "failed", sha: tip, verdict: result.review?.line ?? result.outcome, summary: `Review ${agent.id} ${result.outcome} @ ${tip}`, ts: outcomeTs },
+            autoClose: false,
+            closeInput: hitRetryCap ? { outcome: "failed", reason: "RETRY_CAP" } : null,
+            ...(hitRetryCap ? { archiveWorkers: false } : {}),
+          };
+    let resolvedSpTeamId = d?.specialistTeamId ?? null;
     try {
       const spOpts = await specialistLifecycleOpts(opts);
-      const scope = specialistScopeOf(work);
-      const spTeamId = resolveSpecialistTeamId(scope, d, workId, spOpts);
+      const spTeamId = resolveSpecialistTeamId(outcomeScope, d, workId, spOpts);
       if (spTeamId) {
-        if (writer) {
-          await recordSpecialistMemberOutcome(
-            scope,
+        resolvedSpTeamId = spTeamId;
+        const rec = await recordSpecialistMemberOutcome(
+          outcomeScope,
+          spTeamId,
+          step.id,
+          outcomeSpec.outcomeInput,
+          { ...spOpts, autoClose: outcomeSpec.autoClose },
+        );
+        if (outcomeSpec.closeInput && !rec.autoClosed && rec.team.state !== "closed") {
+          await closeSpecialistTeam(
+            outcomeScope,
             spTeamId,
-            step.id,
-            { status: "done", sha: tip, summary: `Implement ${agent.id} written @ ${tip}` },
-            { ...spOpts, autoClose: false },
+            outcomeSpec.closeInput,
+            outcomeSpec.archiveWorkers !== undefined ? { ...spOpts, archiveWorkers: outcomeSpec.archiveWorkers } : spOpts,
           );
-        } else if (result.outcome === "passed") {
-          const rec = await recordSpecialistMemberOutcome(
-            scope,
-            spTeamId,
-            step.id,
-            { status: "done", sha: tip, verdict: result.review?.line ?? "PASS", summary: `Review ${agent.id} passed @ ${tip}` },
-            { ...spOpts, autoClose: true },
-          );
-          if (!rec.autoClosed && rec.team.state !== "closed") {
-            await closeSpecialistTeam(scope, spTeamId, { outcome: "completed", reason: "review-passed" }, spOpts);
-          }
-        } else {
-          await recordSpecialistMemberOutcome(
-            scope,
-            spTeamId,
-            step.id,
-            { status: "failed", sha: tip, verdict: result.review?.line ?? result.outcome, summary: `Review ${agent.id} ${result.outcome} @ ${tip}` },
-            { ...spOpts, autoClose: false },
-          );
-          if (hitRetryCap) {
-            await closeSpecialistTeam(scope, spTeamId, { outcome: "failed", reason: "RETRY_CAP" }, { ...spOpts, archiveWorkers: false });
-          }
         }
+      } else {
+        await recordSpecialistSyncFailure(
+          outcomeScope,
+          {
+            op: "scheduler-outcome",
+            dedupeKey: `scheduler-outcome:${outcomeDispatchKey}:${step?.id ?? step?.agentId ?? "-"}`,
+            specialistTeamId: resolvedSpTeamId,
+            agentId: step?.agentId ?? null,
+            error: `specialist team not found for dispatchKey ${outcomeDispatchKey}`,
+            code: "SPECIALIST_TEAM_NOT_FOUND",
+            payload: {
+              workId,
+              stepId: step?.id ?? null,
+              agentId: step?.agentId ?? null,
+              specialistTeamId: resolvedSpTeamId,
+              dispatchKey: outcomeDispatchKey,
+              outcome: result?.outcome ?? null,
+              outcomeInput: outcomeSpec.outcomeInput,
+              autoClose: outcomeSpec.autoClose,
+              closeInput: outcomeSpec.closeInput,
+              ...(outcomeSpec.archiveWorkers !== undefined ? { archiveWorkers: outcomeSpec.archiveWorkers } : {}),
+              ts: outcomeTs,
+            },
+          },
+          spOpts,
+        ).catch(() => {});
       }
     } catch (spErr) {
-      const scope = specialistScopeOf(work);
-      const spOpts = await specialistLifecycleOpts(opts).catch(() => ({ homeDir: home(opts) }));
+      const spOpts = await specialistLifecycleOpts(opts).catch(() => ({
+        homeDir: home(opts),
+        ...(opts.now !== undefined ? { now: opts.now } : {}),
+      }));
       await recordSpecialistSyncFailure(
-        scope,
+        outcomeScope,
         {
           op: "scheduler-outcome",
-          specialistTeamId: d?.specialistTeamId ?? null,
+          dedupeKey: `scheduler-outcome:${outcomeDispatchKey}:${step?.id ?? step?.agentId ?? "-"}`,
+          specialistTeamId: resolvedSpTeamId,
           agentId: step?.agentId ?? null,
           error: spErr?.message ?? String(spErr),
           code: spErr?.code,
-          payload: { workId, stepId: step?.id, agentId: step?.agentId ?? null, outcome: result?.outcome ?? null },
+          payload: {
+            workId,
+            stepId: step?.id ?? null,
+            agentId: step?.agentId ?? null,
+            specialistTeamId: resolvedSpTeamId,
+            dispatchKey: outcomeDispatchKey,
+            outcome: result?.outcome ?? null,
+            outcomeInput: outcomeSpec.outcomeInput,
+            autoClose: outcomeSpec.autoClose,
+            closeInput: outcomeSpec.closeInput,
+            ...(outcomeSpec.archiveWorkers !== undefined ? { archiveWorkers: outcomeSpec.archiveWorkers } : {}),
+            ts: outcomeTs,
+          },
         },
         spOpts,
       ).catch(() => {});
