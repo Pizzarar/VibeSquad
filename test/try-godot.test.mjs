@@ -1124,8 +1124,8 @@ test("Hub764: scanSandboxDeletedBytes accounts for deleted /proc/<pid>/maps entr
 
 test("Hub764: unreadable /proc stat, fd, and maps on live processes fail closed; ENOENT/zombie do not", () => {
   const allowedDev = linuxMakeDev(0xfc, 0x00);
-  const makeStatLine = (pid, ppid, starttime, state = "S") =>
-    `${pid} (proc) ${state} ${ppid} ${pid} ${pid} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ${starttime} 0 0`;
+  const makeStatLine = (pid, ppid, starttime, state = "S", flags = 0) =>
+    `${pid} (proc) ${state} ${ppid} ${pid} ${pid} 0 0 ${flags} 0 0 0 0 0 0 0 0 0 0 0 0 ${starttime} 0 0`;
   const procErr = (code) => Object.assign(new Error(code), { code });
   const baseOpts = {
     platform: "linux",
@@ -1270,6 +1270,51 @@ test("Hub764: unreadable /proc stat, fd, and maps on live processes fail closed;
   // 10) Missing rootStartTime while rootPid is alive -> error
   assert.equal(
     scanSandboxDeletedBytes(process.pid, null, new Set([allowedDev]), baseOpts).unreadable > 0,
+    true,
+  );
+
+  // 11) EACCES on /proc/<pid>/{fd,maps} while process is in do_exit() (PF_EXITING set, state still R)
+  // or dead (state X) -> NOT an error; live children of that exiting parent are still scanned.
+  const pfExiting = 0x0040000c; // PF_RANDOMIZE | PF_EXITING (0x4) | 0x8
+  const exitingParentRes = scanSandboxDeletedBytes(100, "1000", new Set([allowedDev]), {
+    ...baseOpts,
+    readdir: (p) => {
+      if (p === "/proc") return ["100", "200", "300"];
+      if (p === "/proc/100/fd") return [];
+      if (p === "/proc/200/fd") throw procErr("EACCES");
+      if (p === "/proc/300/fd") return ["3"];
+      return [];
+    },
+    readFile: (p) => {
+      if (p === "/proc/100/stat") return makeStatLine(100, 1, "1000", "S");
+      if (p === "/proc/200/stat") return makeStatLine(200, 100, "1010", "R", pfExiting);
+      if (p === "/proc/300/stat") return makeStatLine(300, 200, "1020", "S", 0x00400000);
+      if (p === "/proc/200/maps") throw procErr("EACCES");
+      return "";
+    },
+    readlink: (p) => {
+      if (p === "/proc/300/fd/3") return "/work/child-del.bin (deleted)";
+      throw procErr("ENOENT");
+    },
+    stat: (p) => {
+      if (p === "/proc/300/fd/3") return { isFile: () => true, nlink: 0, dev: allowedDev, ino: 888, size: 4096, blocks: 8 };
+      throw procErr("ENOENT");
+    },
+  });
+  assert.equal(exitingParentRes.unreadable, 0);
+  assert.equal(exitingParentRes.bytes, 4096);
+
+  // 12) EACCES on /proc/<pid>/fd for a live non-exiting process (PF_RANDOMIZE without PF_EXITING) -> still fails closed
+  assert.equal(
+    scanSandboxDeletedBytes(100, "1000", new Set([allowedDev]), {
+      ...baseOpts,
+      readdir: (p) => (p === "/proc" ? ["100", "200"] : p === "/proc/200/fd" ? (() => { throw procErr("EACCES"); })() : []),
+      readFile: (p) => {
+        if (p === "/proc/100/stat") return makeStatLine(100, 1, "1000", "S");
+        if (p === "/proc/200/stat") return makeStatLine(200, 100, "1010", "R", 0x00400000);
+        return "";
+      },
+    }).unreadable > 0,
     true,
   );
 });
