@@ -352,6 +352,14 @@ export async function addSpecialistMember(scope, teamRecordId, memberInput, opts
   });
 
   const m = normalizeMemberInput(memberInput, precheck.count);
+  const existingPre = await withFileLock(file, () => {
+    const store = readStoreRaw(file, teamId, laneId);
+    const team = store.teams.find((t) => t.id === id);
+    if (!team) return null;
+    const hit = team.members.find((row) => row.memberId === m.memberId || (m.agentId && row.agentId === m.agentId));
+    return hit ? { team: clone(team), member: clone(hit) } : null;
+  });
+  if (existingPre) return { ...existingPre, added: false };
   let agentId = m.agentId;
   if (!agentId && typeof opts.spawnWorker === "function") {
     const res = await opts.spawnWorker({
@@ -395,18 +403,27 @@ export async function addSpecialistMember(scope, teamRecordId, memberInput, opts
   };
 
   let savedTeam;
+  let savedMember = nextMember;
+  let added = true;
   await withFileLock(file, () => {
     const store = readStoreRaw(file, teamId, laneId);
     const team = store.teams.find((t) => t.id === id);
     if (!team) fail(`specialist team "${id}" not found`, SPECIALIST_TEAM_ERROR_CODES.NOT_FOUND, 404);
     if (team.state === "closed") fail(`specialist team "${id}" is already closed`, SPECIALIST_TEAM_ERROR_CODES.CLOSED, 409);
+    const existing = team.members.find((row) => row.memberId === nextMember.memberId || (nextMember.agentId && row.agentId === nextMember.agentId));
+    if (existing) {
+      savedTeam = clone(team);
+      savedMember = clone(existing);
+      added = false;
+      return;
+    }
     team.members.push(nextMember);
     team.updatedAt = ts;
     writeStoreAtomic(file, store);
     savedTeam = clone(team);
   });
 
-  return { team: savedTeam, member: clone(nextMember) };
+  return { team: savedTeam, member: clone(savedMember), added };
 }
 
 /**
@@ -456,7 +473,7 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
     if (!member.completedAt) member.completedAt = ts;
     team.updatedAt = ts;
 
-    if (allMembersDone(team)) {
+    if (opts.autoClose !== false && allMembersDone(team)) {
       team.state = "closed";
       team.outcome = "completed";
       team.closeReason = "all-members-done";

@@ -26,14 +26,28 @@ import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
 import { getJudgingSession, isValidProjectSlug, parkJudgingSession, resumeJudgingSession } from "./playable-versions.mjs";
 import { effectiveAgentRole, findLaneInRegistry, isLiveAgent, isRemovedLane } from "./identity.mjs";
-import { directionOf, foldersOf, isTeamAsleep, laneControllerOf, readTeamsConfig, resolveTeamsFilePath, vibesquadHome } from "./teams-file.mjs";
+import { directionOf, foldersOf, isTeamAsleep, laneControllerOf, projectControllerOf, readTeamsConfig, resolveTeamsFilePath, vibesquadHome } from "./teams-file.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
+import { addSpecialistMember, closeSpecialistTeam, dispatchSpecialistTeam, listSpecialistTeams, recordSpecialistMemberOutcome } from "./specialist-teams.mjs";
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const stateFile = opts => join(home(opts), "studio-scheduler", "state.json");
 export const privateTeamsFile = opts => home(opts) !== vibesquadHome() ? join(home(opts), "teams.json") : undefined;
 export const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+
+/**
+ * True when (teamId, laneId) is controlled by One Chat — either via an explicit lane controller or
+ * project-only One Chat scope (controller="one-chat" with no manual lanes configured, laneId===teamId).
+ */
+export function isOneChatWorkScope(teamId, laneId, cfg) {
+  if (laneControllerOf(teamId, laneId, cfg) === "one-chat") return true;
+  const reg = loadRegistry(cfg);
+  if (reg.faulted) return false;
+  const hit = resolveTeam(reg, teamId);
+  if (hit.kind !== "found" || hit.team.controller !== "one-chat") return false;
+  return same(laneId, hit.team.id) && resolveLane(reg, hit.team.id, laneId).kind === "missing";
+}
 const hex = () => randomBytes(3).toString("hex");
 export const createWorkId = () => `wrk_${Date.now().toString(36)}_${hex()}`;
 const promiseId = w => w.promiseRef?.slice("proposal:".length) ?? "-";
@@ -1676,8 +1690,14 @@ export function emit(state, event, ts, project, w) {
 }
 
 function createWorkInState(state, cfg, ts, input, opts) {
-  const { project, lane, kind, promiseRef = null, dependencies = [], state: initial = "queued" } = input;
+  const { project, kind, promiseRef = null, dependencies = [], state: initial = "queued" } = input;
   const p = projectInfo(project, state, cfg);
+  let lane = input.lane;
+  if ((lane == null || lane === "") && projectControllerOf(p.project, cfg) === "one-chat") {
+    const hit = resolveTeam(cfg, p.project);
+    const hub = hit.kind === "found" ? (hit.team.lanes ?? []).find(l => l?.hub && typeof l.id === "string") : null;
+    lane = hub?.id ?? p.project;
+  }
   if (typeof lane !== "string" || !/^[\w-]+$/.test(lane)) fail("invalid lane");
   if (!["deliver", "explore"].includes(kind)) fail("invalid kind");
   if (promiseRef !== null && (typeof promiseRef !== "string" || !/^proposal:[\w.-]+$/.test(promiseRef))) fail("invalid promiseRef");
@@ -1829,11 +1849,15 @@ export function resetWaveUnitEpoch(project, unitId, input = {}, opts = {}) {
  * Server-only (no route); the dispatch record and checkpoints stay for audit.
  */
 const RETIRE_REASON_CODE_RE = /^([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?::\s|$)/;
-export function retireWork(workId, { outcome, verificationSha = null, reason = null } = {}, opts = {}) {
+export async function retireWork(workId, { outcome, verificationSha = null, reason = null } = {}, opts = {}) {
   if (!["merged", "parked", "needs-owner"].includes(outcome)) fail("invalid retire outcome");
-  return mutate("retire", { workId }, opts, (state, cfg, ts) => {
+  let closingTeam = null;
+  const res = await mutate("retire", { workId }, opts, (state, cfg, ts) => {
     const w = findWork(state, workId);
     if (w.state === "done") return w;
+    if (w.dispatch?.specialistTeamId) {
+      closingTeam = { scope: specialistScopeOf(w), id: w.dispatch.specialistTeamId };
+    }
     checkpoint(w, { actor: "wave-loop", summary: `wave unit ${outcome}${reason ? " " + reason : ""}`,
       ...(outcome === "merged" && { verificationSha }) }, ts);
     w.state = outcome === "merged" ? "done" : "parked";
@@ -1843,6 +1867,11 @@ export function retireWork(workId, { outcome, verificationSha = null, reason = n
     emit(state, "retire", ts, w.project, w);
     return w;
   });
+  if (closingTeam) {
+    const spOutcome = outcome === "merged" ? "completed" : outcome === "needs-owner" ? "failed" : "cancelled";
+    await closeSpecialistTeamSafe(closingTeam.scope, closingTeam.id, { outcome: spOutcome, reason: reason || `work-${outcome}` }, opts);
+  }
+  return res;
 }
 
 // Active statuses toAgent() actually returns (server/backend/runner-backend.mjs:48). An archived agent whose turn
@@ -1916,14 +1945,22 @@ export async function closeWork(workId, { reason = "superseded", idempotencyKey 
       fail(`cannot verify running agents before closing work: ${e?.message ?? e}`, 503, "WORK_RUNNING_CHECK_FAILED");
     }
   }
-  return mutate("close", { workId, reason: cleanReason, ...(idempotencyKey != null ? { idempotencyKey } : {}) }, opts, (state, _cfg, ts) => {
+  let closingTeam = null;
+  const closed = await mutate("close", { workId, reason: cleanReason, ...(idempotencyKey != null ? { idempotencyKey } : {}) }, opts, (state, _cfg, ts) => {
     const w = findWork(state, workId);
     if (w.state === "done") return w;
     const running = workRunningReason(w, state, agents);
     if (running) fail(`work ${running}`, 409, "WORK_RUNNING");
+    if (w.dispatch?.specialistTeamId) {
+      closingTeam = { scope: specialistScopeOf(w), id: w.dispatch.specialistTeamId };
+    }
     applyWorkClose(state, w, ts, { reason: cleanReason, actor: "owner" });
     return w;
   });
+  if (closingTeam) {
+    await closeSpecialistTeamSafe(closingTeam.scope, closingTeam.id, { outcome: "cancelled", reason: cleanReason }, opts);
+  }
+  return closed;
 }
 
 export function assertWaveWorkNotRunning(state, wave, agents = null) {
@@ -2253,7 +2290,7 @@ function dispatchGrant(w, cfg, opts, profile, stakes, targetBranch, state, runId
     role: "worker", profile, tier: profile ? routeTierOf(profile, stakes) : undefined,
     kind: w.kind, promiseRef: w.promiseRef, action: "merge", targetBranch });
   if (!gate.allowed) refuseDispatch(gate.code);
-  if (laneControllerOf(w.project, w.lane, cfg) !== "one-chat") refuseDispatch("CONTROLLER_CHANGED");
+  if (!isOneChatWorkScope(w.project, w.lane, cfg)) refuseDispatch("CONTROLLER_CHANGED");
   const auth = syncPromise(w, cfg, opts);
   if (!auth?.authorized || !w.authRevision || w.authRevision !== auth.revision ||
       !isTargetSha(auth.targetSha) || auth.targetSha !== w.targetSha) refuseDispatch("PROMISE_STALE");
@@ -2359,6 +2396,57 @@ function needsOwner(w, reason) {
   w.verificationSha = null;
 }
 
+const specialistScopeOf = w => ({ teamId: w.project, laneId: w.lane });
+const specialistDispatchKey = (workId, d) => `work:${workId}:${d?.attempts?.[0]?.id ?? "0"}`;
+
+async function specialistLifecycleOpts(opts) {
+  const rawAppendLog = opts.appendLog ?? (await import("./brainstorm.mjs")).appendVsLogEntry;
+  const homeDir = home(opts);
+  const backend = opts.backend;
+  return {
+    homeDir,
+    ...(opts.now !== undefined ? { now: opts.now } : {}),
+    archiveAgent: typeof backend?.archiveAgent === "function"
+      ? (agentId) => backend.archiveAgent(agentId)
+      : undefined,
+    appendLog: async (entry) => {
+      try {
+        await rawAppendLog(
+          {
+            teamId: entry.team,
+            laneId: entry.lane,
+            agent: "scheduler",
+            type: entry.type === "specialist-team-opened" ? "metric" : entry.type,
+            text: entry.text,
+            refs: entry.refs ?? [],
+          },
+          { homeDir },
+        );
+      } catch (err) {
+        console.warn("specialist-team log failed", err?.message ?? err);
+      }
+    },
+  };
+}
+
+function resolveSpecialistTeamId(scope, d, workId, spOpts) {
+  if (d?.specialistTeamId) return d.specialistTeamId;
+  const key = specialistDispatchKey(workId, d);
+  const hit = listSpecialistTeams(scope, {}, spOpts).find(t => t.dispatchKey === key);
+  return hit?.id ?? null;
+}
+
+async function closeSpecialistTeamSafe(scope, teamRecordId, closeInput, opts) {
+  if (!teamRecordId) return null;
+  try {
+    const spOpts = await specialistLifecycleOpts(opts);
+    return await closeSpecialistTeam(scope, teamRecordId, closeInput, spOpts);
+  } catch (err) {
+    console.warn(`specialist-team close failed (${teamRecordId}): ${err?.message ?? err}`);
+    return null;
+  }
+}
+
 // Owner-only, under the original checkout slot. Abandon the reservation, never
 // replay a lost spawn or edit the checkout. A fresh dispatch starts at the base.
 export async function resetDispatch(workId, attempt, opts) {
@@ -2366,7 +2454,8 @@ export async function resetDispatch(workId, attempt, opts) {
   if (attempt && !work.dispatch && work.dispatchReset?.attempt === attempt) return { workId, attempt };
   const roster = await opts.backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
   const agents = Array.isArray(roster) ? roster : roster.entries.map(e => e.agent ?? e);
-  return mutate("dispatch", { workId }, opts, (state, cfg, ts) => {
+  let closingTeam = null;
+  const res = await mutate("dispatch", { workId }, opts, (state, cfg, ts) => {
     const w = findWork(state, workId);
     const d = w.dispatch, last = d?.attempts.at(-1);
     if (attempt && !d && w.dispatchReset?.attempt === attempt) return { workId, attempt };
@@ -2374,6 +2463,9 @@ export async function resetDispatch(workId, attempt, opts) {
     if (agents.some(a => (a.id === last.agentId || a.labels?.["vs.scheduler-attempt"] === attempt) &&
         !["idle", "closed", "archived", "error", "cancelled"].includes(a.status))) refuseDispatch("DISPATCH_BUSY");
     if (w.publish?.state === "in-flight") refuseDispatch("RELEASE_PENDING");
+    if (d.specialistTeamId) {
+      closingTeam = { scope: specialistScopeOf(w), id: d.specialistTeamId };
+    }
     const { revision, targetSha, retryCap, stakes, stakesReason } = d;
     w.dispatchReset = { attempt, revision, targetSha, retryCap, stakes, stakesReason,
       spent: (d.priorRetries ?? 0) + reviewRetries(d) + (costsRetry(last) ? 0 : 1) };
@@ -2383,6 +2475,10 @@ export async function resetDispatch(workId, attempt, opts) {
     state.events.at(-1).text += ` attempt=${attempt} spent=${w.dispatchReset.spent} cap=${retryCap}`;
     return { workId, attempt };
   });
+  if (closingTeam) {
+    await closeSpecialistTeamSafe(closingTeam.scope, closingTeam.id, { outcome: "cancelled", reason: "dispatch-reset" }, opts);
+  }
+  return res;
 }
 
 export async function dispatchUnit(workId, input, opts) {
@@ -2497,6 +2593,8 @@ export async function dispatchUnit(workId, input, opts) {
     } catch (error) {
       // Only a caller that acquired this step can retire it. A concurrent
       // observer cannot abandon an in-progress launch or a newer attempt.
+      let markedNeedsOwner = false;
+      let needsOwnerReason = null;
       if (!step.outcome && !["WAVE_WORK_SUPERSEDED", "WAVE_EPOCH_STALE", "WAVE_EPOCH_MISSING"].includes(error.code) &&
           (!step.agentId || resetRequired.has(error.code))) {
         await withMutex(projectKey, () => update((w, state, cfg, ts) => {
@@ -2504,9 +2602,34 @@ export async function dispatchUnit(workId, input, opts) {
           const last = w.dispatch?.attempts.at(-1);
           if (last?.id !== step.id || last.outcome || last.agentId !== step.agentId ||
               w.dispatch.status === "needs-owner") return;
-          needsOwner(w, last.agentId ? error.code : "SPAWN_UNCONFIRMED");
+          needsOwnerReason = last.agentId ? error.code : "SPAWN_UNCONFIRMED";
+          needsOwner(w, needsOwnerReason);
           emit(state, "dispatch-needs-owner", ts, w.project, w);
+          markedNeedsOwner = true;
         }));
+      }
+      if (markedNeedsOwner) {
+        try {
+          const spOpts = await specialistLifecycleOpts(opts);
+          const scope = specialistScopeOf(work);
+          const spTeamId = resolveSpecialistTeamId(scope, d, workId, spOpts);
+          if (spTeamId) {
+            if (step.agentId) {
+              try {
+                await recordSpecialistMemberOutcome(
+                  scope,
+                  spTeamId,
+                  step.id,
+                  { status: "failed", summary: `${step.profile} failed (${needsOwnerReason || error.code || "error"})` },
+                  { ...spOpts, autoClose: false },
+                );
+              } catch {}
+            }
+            await closeSpecialistTeam(scope, spTeamId, { outcome: "failed", reason: needsOwnerReason || error.code || "dispatch-failed" }, spOpts);
+          }
+        } catch (spErr) {
+          console.warn(`specialist-team failure close failed (${workId}): ${spErr?.message ?? spErr}`);
+        }
       }
       throw error;
     }
@@ -2608,6 +2731,42 @@ export async function dispatchUnit(workId, input, opts) {
         throw settleRefusal;
       }
       step.agentId = created.id;
+      try {
+        const spOpts = await specialistLifecycleOpts(opts);
+        const scope = specialistScopeOf(work);
+        const memberSpec = {
+          memberId: step.id,
+          role: step.profile.toLowerCase(),
+          profile: step.profile,
+          title: args.title,
+          agentId: created.id,
+        };
+        let spTeamId = resolveSpecialistTeamId(scope, d, workId, spOpts);
+        if (!spTeamId) {
+          const opened = await dispatchSpecialistTeam(
+            scope,
+            {
+              name: `${work.project}/${d.branch}`,
+              goal: d.nextAction || work.nextAction || "",
+              dispatchKey: specialistDispatchKey(workId, d),
+              commitmentIds: work.promiseRef ? [work.promiseRef] : [],
+              members: [memberSpec],
+            },
+            spOpts,
+          );
+          spTeamId = opened.team.id;
+        } else {
+          await addSpecialistMember(scope, spTeamId, memberSpec, spOpts);
+        }
+        if (spTeamId && d.specialistTeamId !== spTeamId) {
+          d.specialistTeamId = spTeamId;
+          await update((w) => {
+            if (w.dispatch && !w.dispatch.specialistTeamId) w.dispatch.specialistTeamId = spTeamId;
+          });
+        }
+      } catch (spErr) {
+        console.warn(`specialist-team spawn sync failed (${workId}): ${spErr?.message ?? spErr}`);
+      }
     }
     const { status, agent } = await backend.waitForFinish(step.agentId);
     if (status !== "idle" || agent?.id !== step.agentId || agent.labels?.respawnedAs ||
@@ -2625,6 +2784,7 @@ export async function dispatchUnit(workId, input, opts) {
     const result = writer ? { outcome: "written" } : await unitReview(d, step, agent, backend);
     const tip = verifyUnitRefs(d, writer ? null : step.tip, projectRoot);
     if (writer && resolveInRepo({ cwd })(tip, step.tip) !== tip) refuseDispatch("NO_UNIT_COMMIT");
+    let hitRetryCap = false;
     const receipt = await update((w, state, cfg, ts) => {
       const active = current(w);
       dispatchGrant(w, cfg, opts, null, stakes, targetBranch, state, input.runId);
@@ -2644,11 +2804,52 @@ export async function dispatchUnit(workId, input, opts) {
         if (costsRetry(result) && (d.priorRetries ?? 0) + reviewRetries(w.dispatch) > d.retryCap) {
           needsOwner(w, "RETRY_CAP");
           emit(state, "dispatch-needs-owner", ts, w.project, w);
+          hitRetryCap = true;
         }
       }
       if (passed) return { ok: true, workId, branch: d.branch, targetBranch, base: d.base, tip,
         reviewer: agent.id, review: result.review, revision: d.revision };
     });
+    try {
+      const spOpts = await specialistLifecycleOpts(opts);
+      const scope = specialistScopeOf(work);
+      const spTeamId = resolveSpecialistTeamId(scope, d, workId, spOpts);
+      if (spTeamId) {
+        if (writer) {
+          await recordSpecialistMemberOutcome(
+            scope,
+            spTeamId,
+            step.id,
+            { status: "done", sha: tip, summary: `Implement ${agent.id} written @ ${tip}` },
+            { ...spOpts, autoClose: false },
+          );
+        } else if (result.outcome === "passed") {
+          const rec = await recordSpecialistMemberOutcome(
+            scope,
+            spTeamId,
+            step.id,
+            { status: "done", sha: tip, verdict: result.review?.line ?? "PASS", summary: `Review ${agent.id} passed @ ${tip}` },
+            { ...spOpts, autoClose: true },
+          );
+          if (!rec.autoClosed && rec.team.state !== "closed") {
+            await closeSpecialistTeam(scope, spTeamId, { outcome: "completed", reason: "review-passed" }, spOpts);
+          }
+        } else {
+          await recordSpecialistMemberOutcome(
+            scope,
+            spTeamId,
+            step.id,
+            { status: "failed", sha: tip, verdict: result.review?.line ?? result.outcome, summary: `Review ${agent.id} ${result.outcome} @ ${tip}` },
+            { ...spOpts, autoClose: false },
+          );
+          if (hitRetryCap) {
+            await closeSpecialistTeam(scope, spTeamId, { outcome: "failed", reason: "RETRY_CAP" }, spOpts);
+          }
+        }
+      }
+    } catch (spErr) {
+      console.warn(`specialist-team outcome sync failed (${workId}): ${spErr?.message ?? spErr}`);
+    }
     if (receipt) {
       verifyUnitRefs(d, tip, projectRoot);
       return receipt;
