@@ -803,6 +803,21 @@ export async function closeSpecialistTeam(scope, teamRecordId, closeInput = {}, 
   const file = specialistTeamsStorePath(scope, opts);
   const ts = nowIso(opts);
 
+  if (opts._skipSchedulerFlush !== true) {
+    const existing = getSpecialistTeam(scope, id, opts);
+    if (existing && existing.state === "open" && classifySpecialistTeamOwner(existing) === "scheduler") {
+      await flushPendingSchedulerSyncFailures(
+        scope,
+        {
+          specialistTeamId: existing.id,
+          dispatchKey: existing.dispatchKey,
+          workId: parseWorkIdFromDispatchKey(existing.dispatchKey),
+        },
+        { ...opts, _skipSchedulerFlush: true },
+      ).catch(() => {});
+    }
+  }
+
   let closedNow = false;
   let snapshot = null;
 
@@ -814,9 +829,34 @@ export async function closeSpecialistTeam(scope, teamRecordId, closeInput = {}, 
       snapshot = clone(team);
       return;
     }
+    let pendingFailedRefs = null;
+    if (outcome === "completed" && classifySpecialistTeamOwner(team) === "scheduler") {
+      const pendingFails = listSpecialistSyncFailures(scope, { pending: true }, opts).filter(
+        (item) => item.op === "scheduler-outcome"
+          && schedulerFailureMatchesTarget(item, {
+            specialistTeamId: team.id,
+            dispatchKey: team.dispatchKey,
+            workId: parseWorkIdFromDispatchKey(team.dispatchKey),
+          })
+          && isPendingSchedulerFailOutcome(item),
+      );
+      if (pendingFails.length > 0) {
+        pendingFailedRefs = new Set();
+        for (const pf of pendingFails) {
+          const p = pf.payload && typeof pf.payload === "object" ? pf.payload : {};
+          const sId = clean(p.stepId || p.memberId);
+          const aId = clean(p.agentId || pf.agentId);
+          if (sId) pendingFailedRefs.add(sId);
+          if (aId) pendingFailedRefs.add(aId);
+        }
+      }
+    }
     for (const m of team.members) {
       if (m.status === "running") {
-        m.status = outcome === "completed" ? "done" : "cancelled";
+        const hasPendingFail = Boolean(
+          pendingFailedRefs && (pendingFailedRefs.has(m.memberId) || (m.agentId && pendingFailedRefs.has(m.agentId))),
+        );
+        m.status = outcome === "completed" && !hasPendingFail ? "done" : "cancelled";
         m.completedAt = ts;
       }
     }
@@ -1515,6 +1555,158 @@ function isValidSchedulerDispatchKey(value) {
   return key.startsWith("work:") && key.length > 5;
 }
 
+function parseWorkIdFromDispatchKey(dispatchKey) {
+  const key = clean(dispatchKey);
+  if (!key.startsWith("work:")) return "";
+  const rest = key.slice(5);
+  const sep = rest.lastIndexOf(":");
+  return sep > 0 ? rest.slice(0, sep) : "";
+}
+
+function readPersistedSchedulerState(rootDir) {
+  const file = join(rootDir, "studio-scheduler", "state.json");
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    if (!parsed || typeof parsed !== "object" || !parsed.work || typeof parsed.work !== "object") {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function lookupVerifiedSchedulerAttempt(scope, query = {}, opts = {}) {
+  const { teamId, laneId, rootDir } = resolveScope(scope, opts);
+  const workId = clean(query.workId);
+  if (!workId) {
+    return { ok: false, reason: "missing workId for persisted scheduler attempt verification" };
+  }
+  const state = readPersistedSchedulerState(rootDir);
+  if (!state) {
+    return { ok: false, reason: `persisted scheduler state unavailable for work "${workId}"` };
+  }
+  const work = Object.hasOwn(state.work, workId) ? state.work[workId] : null;
+  if (!work || typeof work !== "object") {
+    return { ok: false, reason: `persisted scheduler work "${workId}" not found` };
+  }
+  const workProject = lower(work.project);
+  const workLane = lower(work.lane) || workProject;
+  if (!workProject || workProject !== teamId || workLane !== laneId) {
+    return { ok: false, reason: `persisted scheduler work "${workId}" scope mismatch` };
+  }
+  const dispatch = work.dispatch && typeof work.dispatch === "object" ? work.dispatch : null;
+  const attempts = Array.isArray(dispatch?.attempts) ? dispatch.attempts : [];
+  const firstAttemptId = clean(attempts[0]?.id);
+  if (!dispatch || !firstAttemptId) {
+    return { ok: false, reason: `persisted scheduler work "${workId}" has no active dispatch attempts` };
+  }
+
+  const verifiedDispatchKey = `work:${workId}:${firstAttemptId}`;
+  const wantDispatchKey = clean(query.dispatchKey);
+  if (wantDispatchKey && wantDispatchKey !== verifiedDispatchKey) {
+    return { ok: false, reason: `dispatchKey mismatch against persisted scheduler work "${workId}"` };
+  }
+  const persistedTeamId = clean(dispatch.specialistTeamId) || null;
+  const wantExplicitTeamId = clean(query.explicitTeamId);
+  if (wantExplicitTeamId && persistedTeamId && wantExplicitTeamId !== persistedTeamId) {
+    return { ok: false, reason: `specialistTeamId mismatch against persisted scheduler work "${workId}"` };
+  }
+
+  const wantStepId = clean(query.stepId);
+  const wantAgentId = clean(query.agentId);
+  if (!wantStepId && !wantAgentId) {
+    return { ok: false, reason: "missing attempt identity (stepId/agentId) for persisted scheduler verification" };
+  }
+
+  let attempt = null;
+  if (wantStepId) {
+    attempt = attempts.find((a) => clean(a?.id) === wantStepId) ?? null;
+    if (!attempt) {
+      return { ok: false, reason: `persisted scheduler attempt "${wantStepId}" not found on work "${workId}"` };
+    }
+    const attAgentId = clean(attempt.agentId);
+    if (!attAgentId) {
+      return { ok: false, reason: `persisted scheduler attempt "${wantStepId}" missing agentId` };
+    }
+    if (wantAgentId && attAgentId !== wantAgentId) {
+      return { ok: false, reason: `persisted scheduler attempt "${wantStepId}" agentId mismatch` };
+    }
+  } else {
+    const matches = attempts.filter((a) => clean(a?.agentId) === wantAgentId);
+    if (matches.length !== 1) {
+      return { ok: false, reason: `persisted scheduler attempt for agent "${wantAgentId}" not uniquely verified` };
+    }
+    attempt = matches[0];
+    if (!clean(attempt.id)) {
+      return { ok: false, reason: `persisted scheduler attempt for agent "${wantAgentId}" missing id` };
+    }
+  }
+
+  const expectedOutcome = clean(query.expectedOutcome);
+  const persistedOutcome = clean(attempt.outcome);
+  if (expectedOutcome && persistedOutcome && expectedOutcome !== persistedOutcome) {
+    return { ok: false, reason: `persisted scheduler attempt "${attempt.id}" outcome mismatch` };
+  }
+
+  const profile = clean(attempt.profile);
+  const role = profile ? lower(profile) : "";
+  const branch = clean(dispatch.branch);
+  const name = branch ? `${clean(work.project)}/${branch}` : clean(work.project);
+  const goal = clean(dispatch.nextAction || work.nextAction);
+  const commitmentIds = clean(work.promiseRef) ? [clean(work.promiseRef)] : [];
+  const hitRetryCap = dispatch.status === "needs-owner"
+    && dispatch.reason === "RETRY_CAP"
+    && clean(attempts.at(-1)?.id) === clean(attempt.id);
+
+  return {
+    ok: true,
+    dispatchKey: verifiedDispatchKey,
+    persistedTeamId,
+    name,
+    goal,
+    commitmentIds,
+    branch,
+    hitRetryCap,
+    attempt: {
+      id: clean(attempt.id),
+      agentId: clean(attempt.agentId),
+      profile,
+      role,
+      ts: attempt.ts ?? null,
+      tip: clean(attempt.tip) || null,
+      outcome: persistedOutcome || null,
+      reviewLine: clean(attempt.review?.line) || null,
+    },
+  };
+}
+
+function isPendingSchedulerFailOutcome(item) {
+  const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
+  const outcomeInput = payload.outcomeInput && typeof payload.outcomeInput === "object" ? payload.outcomeInput : null;
+  if (outcomeInput) {
+    return clean(outcomeInput.status) === "failed";
+  }
+  const rawOutcome = clean(payload.outcome);
+  return rawOutcome === "failed" || rawOutcome === "unparseable";
+}
+
+function schedulerFailureMatchesTarget(item, target = {}) {
+  if (!item || (item.op !== "scheduler-spawn" && item.op !== "scheduler-outcome")) return false;
+  const payload = item.payload && typeof item.payload === "object" ? item.payload : {};
+  const itemTeamId = clean(payload.specialistTeamId || item.specialistTeamId);
+  const itemKey = clean(payload.dispatchKey);
+  const itemWorkId = clean(payload.workId);
+  const targetTeamId = clean(target.specialistTeamId);
+  const targetKey = clean(target.dispatchKey);
+  const targetWorkId = clean(target.workId) || parseWorkIdFromDispatchKey(targetKey);
+  if (targetTeamId && itemTeamId && itemTeamId === targetTeamId) return true;
+  if (targetKey && itemKey && itemKey === targetKey) return true;
+  if (targetWorkId && !itemKey && !itemTeamId && itemWorkId === targetWorkId) return true;
+  return false;
+}
+
 function resolveSchedulerReplayTeam(scope, specialistTeamId, dispatchKey, opts) {
   const explicitId = clean(specialistTeamId) || null;
   const key = clean(dispatchKey) || null;
@@ -1549,7 +1741,10 @@ function resolveSchedulerReplayTeam(scope, specialistTeamId, dispatchKey, opts) 
 
 function schedulerReplayTeamKey(item) {
   const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
-  return clean(payload.dispatchKey) || clean(payload.specialistTeamId || item?.specialistTeamId) || "";
+  const explicit = clean(payload.dispatchKey) || clean(payload.specialistTeamId || item?.specialistTeamId);
+  if (explicit) return explicit;
+  const workId = clean(payload.workId);
+  return workId ? `work-id:${workId}` : "";
 }
 
 function schedulerReplayStepKey(item) {
@@ -1566,6 +1761,12 @@ function schedulerReplayEventTsMs(item) {
     if (outTs.state === "valid") return outTs.ms;
   }
   return parseStrictTimestampMs(payload.ts) ?? parseStrictTimestampMs(item?.firstFailedAt);
+}
+
+function schedulerOutcomeClosePriority(item) {
+  if (item?.op !== "scheduler-outcome") return 0;
+  const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
+  return Boolean(payload.closeInput) || payload.autoClose === true || clean(payload.outcome) === "passed" ? 1 : 0;
 }
 
 function orderPendingSyncFailuresForReplay(pending) {
@@ -1594,6 +1795,7 @@ function orderPendingSyncFailuresForReplay(pending) {
   const decorated = schedIndices.map((origIdx) => {
     const item = pending[origIdx];
     const opPriority = item.op === "scheduler-spawn" ? 0 : 1;
+    const closePriority = schedulerOutcomeClosePriority(item);
     let tsMs = schedulerReplayEventTsMs(item);
     if (item.op === "scheduler-spawn") {
       const teamKey = schedulerReplayTeamKey(item);
@@ -1609,11 +1811,17 @@ function orderPendingSyncFailuresForReplay(pending) {
       item,
       origIdx,
       opPriority,
+      closePriority,
       sortTs: tsMs === null ? Number.MAX_SAFE_INTEGER : tsMs,
     };
   });
 
-  decorated.sort((a, b) => (a.sortTs - b.sortTs) || (a.opPriority - b.opPriority) || (a.origIdx - b.origIdx));
+  decorated.sort(
+    (a, b) => (a.sortTs - b.sortTs)
+      || (a.opPriority - b.opPriority)
+      || (a.closePriority - b.closePriority)
+      || (a.origIdx - b.origIdx),
+  );
 
   const out = pending.slice();
   for (let i = 0; i < schedIndices.length; i += 1) {
@@ -1622,7 +1830,7 @@ function orderPendingSyncFailuresForReplay(pending) {
   return out;
 }
 
-function buildSchedulerReplayOutcome(payload) {
+function buildSchedulerReplayOutcome(payload, verified = null) {
   if (payload.outcomeInput && typeof payload.outcomeInput === "object") {
     const status = clean(payload.outcomeInput.status);
     if (!SPECIALIST_MEMBER_STATES.includes(status) || status === "running") {
@@ -1636,9 +1844,16 @@ function buildSchedulerReplayOutcome(payload) {
     };
   }
   const rawOutcome = clean(payload.outcome);
+  const agentLabel = clean(payload.agentId || verified?.attempt?.agentId) || "worker";
+  const verifiedTip = verified?.attempt?.tip && SHA_RE.test(verified.attempt.tip) ? verified.attempt.tip : null;
+  const verifiedVerdict = clean(verified?.attempt?.reviewLine) || null;
   if (rawOutcome === "written") {
     return {
-      outcomeInput: { status: "done", summary: `Implement ${clean(payload.agentId) || "worker"} written` },
+      outcomeInput: {
+        status: "done",
+        ...(verifiedTip ? { sha: verifiedTip } : {}),
+        summary: `Implement ${agentLabel} written${verifiedTip ? ` @ ${verifiedTip}` : ""}`,
+      },
       autoClose: false,
       closeInput: null,
       archiveWorkers: undefined,
@@ -1646,18 +1861,29 @@ function buildSchedulerReplayOutcome(payload) {
   }
   if (rawOutcome === "passed") {
     return {
-      outcomeInput: { status: "done", verdict: "PASS", summary: `Review ${clean(payload.agentId) || "worker"} passed` },
+      outcomeInput: {
+        status: "done",
+        ...(verifiedTip ? { sha: verifiedTip } : {}),
+        verdict: verifiedVerdict || "PASS",
+        summary: `Review ${agentLabel} passed${verifiedTip ? ` @ ${verifiedTip}` : ""}`,
+      },
       autoClose: true,
       closeInput: { outcome: "completed", reason: "review-passed" },
       archiveWorkers: undefined,
     };
   }
   if (rawOutcome === "failed" || rawOutcome === "unparseable") {
+    const hitRetryCap = Boolean(verified?.hitRetryCap);
     return {
-      outcomeInput: { status: "failed", verdict: rawOutcome, summary: `Review ${clean(payload.agentId) || "worker"} ${rawOutcome}` },
+      outcomeInput: {
+        status: "failed",
+        ...(verifiedTip ? { sha: verifiedTip } : {}),
+        verdict: verifiedVerdict || rawOutcome,
+        summary: `Review ${agentLabel} ${rawOutcome}${verifiedTip ? ` @ ${verifiedTip}` : ""}`,
+      },
       autoClose: false,
-      closeInput: null,
-      archiveWorkers: undefined,
+      closeInput: hitRetryCap ? { outcome: "failed", reason: "RETRY_CAP" } : null,
+      archiveWorkers: hitRetryCap ? false : undefined,
     };
   }
   return null;
@@ -1668,17 +1894,58 @@ async function replaySchedulerSpawn(scope, item, opts) {
   if (!payload) return { ok: false, error: new Error("scheduler-spawn missing payload") };
 
   const explicitTeamId = clean(payload.specialistTeamId || item.specialistTeamId) || null;
-  const dispatchKey = clean(payload.dispatchKey) || null;
+  let dispatchKey = clean(payload.dispatchKey) || null;
+  if (dispatchKey && !isValidSchedulerDispatchKey(dispatchKey)) {
+    return { ok: false, error: new Error(`invalid scheduler dispatchKey "${dispatchKey}"`) };
+  }
   const rawMember = payload.member && typeof payload.member === "object" ? payload.member : null;
   const memberId = clean(rawMember?.memberId || payload.stepId);
   const agentId = clean(rawMember?.agentId || payload.agentId || item.agentId);
-  const profile = clean(rawMember?.profile || payload.profile);
-  const role = clean(rawMember?.role || (profile ? lower(profile) : ""));
-  const title = clean(rawMember?.title || payload.title) || (profile && agentId ? `${profile} (${agentId})` : "");
+  let profile = clean(rawMember?.profile || payload.profile);
+  let role = clean(rawMember?.role || (profile ? lower(profile) : ""));
+  let title = clean(rawMember?.title || payload.title);
+  let name = clean(payload.name);
+  let goal = clean(payload.goal);
+  let commitmentIds = Array.isArray(payload.commitmentIds) ? payload.commitmentIds : null;
+  let verifiedAttemptTs = null;
 
-  if (!memberId || !agentId || !profile || !role) {
+  if (!memberId || !agentId) {
+    return { ok: false, error: new Error("scheduler-spawn missing required member identity (stepId, agentId)") };
+  }
+
+  const needsPersistedVerification = !profile || !role || (!explicitTeamId && !dispatchKey) || (!name && !explicitTeamId);
+  if (needsPersistedVerification) {
+    const verified = lookupVerifiedSchedulerAttempt(
+      scope,
+      { workId: payload.workId, stepId: memberId, agentId, explicitTeamId, dispatchKey },
+      opts,
+    );
+    if (verified.ok) {
+      if (profile && verified.attempt.profile && profile !== verified.attempt.profile) {
+        return { ok: false, error: new Error(`scheduler-spawn profile mismatch against persisted attempt "${memberId}"`) };
+      }
+      if (role && verified.attempt.role && lower(role) !== verified.attempt.role) {
+        return { ok: false, error: new Error(`scheduler-spawn role mismatch against persisted attempt "${memberId}"`) };
+      }
+      if (!profile) profile = verified.attempt.profile;
+      if (!role) role = verified.attempt.role;
+      if (!dispatchKey) dispatchKey = verified.dispatchKey;
+      if (!name) name = verified.name;
+      if (!goal) goal = verified.goal;
+      if (!commitmentIds) commitmentIds = verified.commitmentIds;
+      if (!title && profile) {
+        title = verified.branch ? `${profile} · ${verified.branch}` : `${profile} (${agentId})`;
+      }
+      verifiedAttemptTs = verified.attempt.ts;
+    } else if (!profile || !role || (!explicitTeamId && !dispatchKey)) {
+      return { ok: false, error: new Error(verified.reason) };
+    }
+  }
+
+  if (!profile || !role) {
     return { ok: false, error: new Error("scheduler-spawn missing required member identity (stepId, agentId, profile)") };
   }
+  if (!title) title = `${profile} (${agentId})`;
 
   const resolved = resolveSchedulerReplayTeam(scope, explicitTeamId, dispatchKey, opts);
   if (resolved.status === "invalid" || resolved.status === "missing") {
@@ -1689,11 +1956,13 @@ async function replaySchedulerSpawn(scope, item, opts) {
     memberId,
     role,
     profile,
-    title: title || `${profile} (${agentId})`,
+    title,
     agentId,
   };
 
-  const spawnTsMs = parseStrictTimestampMs(payload.ts) ?? parseStrictTimestampMs(item.firstFailedAt);
+  const spawnTsMs = parseStrictTimestampMs(payload.ts)
+    ?? parseStrictTimestampMs(verifiedAttemptTs)
+    ?? parseStrictTimestampMs(item.firstFailedAt);
   const replayOpts = {
     ...opts,
     spawnWorker: undefined, // Never spawn a duplicate worker during replay.
@@ -1710,6 +1979,14 @@ async function replaySchedulerSpawn(scope, item, opts) {
       return { ok: true };
     }
     if (team.state === "closed") {
+      const closedMs = parseStrictTimestampMs(team.closedAt);
+      const isPostClosureLate = spawnTsMs !== null && closedMs !== null && spawnTsMs > closedMs;
+      if (!isPostClosureLate) {
+        return {
+          ok: false,
+          error: new Error(`scheduler-spawn earlier member "${memberId}" missing from closed team "${team.id}"`),
+        };
+      }
       // Stale terminal protection: never mutate or reopen an already-closed scheduler team.
       return { ok: true, staleTerminal: true };
     }
@@ -1717,19 +1994,17 @@ async function replaySchedulerSpawn(scope, item, opts) {
     return { ok: true };
   }
 
-  const name = clean(payload.name) || clean(payload.workId);
-  if (!name) {
+  const finalName = name || clean(payload.workId);
+  if (!finalName) {
     return { ok: false, error: new Error("scheduler-spawn missing team name for initial team creation") };
   }
-  const goal = clean(payload.goal);
-  const commitmentIds = Array.isArray(payload.commitmentIds) ? payload.commitmentIds : [];
   await dispatchSpecialistTeam(
     scope,
     {
-      name,
+      name: finalName,
       goal,
       dispatchKey,
-      commitmentIds,
+      commitmentIds: commitmentIds ?? [],
       members: [memberSpec],
     },
     replayOpts,
@@ -1742,14 +2017,39 @@ async function replaySchedulerOutcome(scope, item, opts) {
   if (!payload) return { ok: false, error: new Error("scheduler-outcome missing payload") };
 
   const explicitTeamId = clean(payload.specialistTeamId || item.specialistTeamId) || null;
-  const dispatchKey = clean(payload.dispatchKey) || null;
-  const stepId = clean(payload.stepId || payload.memberId) || null;
-  const agentId = clean(payload.agentId || item.agentId) || null;
+  let dispatchKey = clean(payload.dispatchKey) || null;
+  if (dispatchKey && !isValidSchedulerDispatchKey(dispatchKey)) {
+    return { ok: false, error: new Error(`invalid scheduler dispatchKey "${dispatchKey}"`) };
+  }
+  let stepId = clean(payload.stepId || payload.memberId) || null;
+  let agentId = clean(payload.agentId || item.agentId) || null;
   if (!stepId && !agentId) {
     return { ok: false, error: new Error("scheduler-outcome missing member identity (stepId/agentId)") };
   }
 
-  const spec = buildSchedulerReplayOutcome(payload);
+  let verified = null;
+  if (!explicitTeamId && !dispatchKey) {
+    verified = lookupVerifiedSchedulerAttempt(
+      scope,
+      {
+        workId: payload.workId,
+        stepId,
+        agentId,
+        explicitTeamId,
+        dispatchKey,
+        expectedOutcome: payload.outcome,
+      },
+      opts,
+    );
+    if (!verified.ok) {
+      return { ok: false, error: new Error(verified.reason) };
+    }
+    dispatchKey = verified.dispatchKey;
+    if (!stepId) stepId = verified.attempt.id;
+    if (!agentId) agentId = verified.attempt.agentId;
+  }
+
+  const spec = buildSchedulerReplayOutcome(payload, verified);
   if (!spec) {
     return { ok: false, error: new Error("scheduler-outcome missing valid outcomeInput") };
   }
@@ -1760,7 +2060,36 @@ async function replaySchedulerOutcome(scope, item, opts) {
   }
 
   const team = resolved.team;
+  const outcomeInput = spec.outcomeInput;
+  const hasOwnTs = ["ts", "reportedAt", "completedAt", "timestamp"].some(
+    (k) => k in outcomeInput && outcomeInput[k] !== undefined && outcomeInput[k] !== null,
+  );
+  const replayReport = hasOwnTs
+    ? outcomeInput
+    : { ...outcomeInput, ts: payload.ts ?? item.firstFailedAt };
+  const replayTs = extractReportTimestamp(replayReport);
+
   if (team.state === "closed") {
+    if (clean(outcomeInput.status) === "failed") {
+      const closedMs = parseStrictTimestampMs(team.closedAt);
+      const isPostClosureLate = replayTs.state === "valid" && closedMs !== null && replayTs.ms > closedMs;
+      if (!isPostClosureLate) {
+        const memberRef = stepId || agentId;
+        const existingMember = findMember(team, memberRef);
+        const alreadyRecordedFail = Boolean(
+          existingMember
+          && existingMember.status === "failed"
+          && (!stepId || existingMember.memberId === stepId)
+          && (!agentId || !existingMember.agentId || existingMember.agentId === agentId),
+        );
+        if (!alreadyRecordedFail) {
+          return {
+            ok: false,
+            error: new Error(`scheduler-outcome earlier FAIL for "${memberRef}" not recorded in closed team "${team.id}"`),
+          };
+        }
+      }
+    }
     // Stale terminal protection: never mutate or reopen an already-closed scheduler team.
     return { ok: true, staleTerminal: true };
   }
@@ -1777,14 +2106,6 @@ async function replaySchedulerOutcome(scope, item, opts) {
     return { ok: false, error: new Error(`scheduler-outcome agentId mismatch on team "${team.id}"`) };
   }
 
-  const outcomeInput = spec.outcomeInput;
-  const hasOwnTs = ["ts", "reportedAt", "completedAt", "timestamp"].some(
-    (k) => k in outcomeInput && outcomeInput[k] !== undefined && outcomeInput[k] !== null,
-  );
-  const replayReport = hasOwnTs
-    ? outcomeInput
-    : { ...outcomeInput, ts: payload.ts ?? item.firstFailedAt };
-  const replayTs = extractReportTimestamp(replayReport);
   if (!isFreshOutcomeReplay(targetMember, replayReport)) {
     const existingCompletedMs = parseStrictTimestampMs(targetMember.completedAt);
     const sameExactOutcomeNeedsClose = Boolean(spec.closeInput)
@@ -1829,6 +2150,77 @@ async function replaySchedulerOutcome(scope, item, opts) {
     );
   }
   return { ok: true };
+}
+
+/**
+ * Flush pending scheduler-spawn and scheduler-outcome sync failures for a single scheduler
+ * team/dispatch before recording a subsequent spawn, outcome, or team closure so earlier
+ * journaled history (especially earlier FAIL outcomes) is preserved in causal order.
+ */
+export async function flushPendingSchedulerSyncFailures(scope, target = {}, opts = {}) {
+  const { teamId, laneId } = resolveScope(scope, opts);
+  const matching = orderPendingSyncFailuresForReplay(
+    listSpecialistSyncFailures(scope, { pending: true }, opts).filter((item) =>
+      schedulerFailureMatchesTarget(item, target),
+    ),
+  );
+  if (!matching.length) {
+    return { recovered: [], stillPending: [] };
+  }
+
+  const recoveryFile = specialistTeamsRecoveryPath(scope, opts);
+  const ts = nowIso(opts);
+  const recovered = [];
+  const stillPending = [];
+
+  for (const item of matching) {
+    let ok = false;
+    let lastErr = null;
+    try {
+      const res = item.op === "scheduler-spawn"
+        ? await replaySchedulerSpawn(scope, item, opts)
+        : await replaySchedulerOutcome(scope, item, opts);
+      if (res.ok) ok = true;
+      else lastErr = res.error ?? new Error(`${item.op} replay unresolved`);
+    } catch (err) {
+      lastErr = err;
+    }
+
+    await withFileLock(recoveryFile, () => {
+      const store = readRecoveryRaw(recoveryFile, teamId, laneId);
+      const row = store.failures.find((f) => f.id === item.id);
+      if (!row || row.status === "recovered") return;
+      if (ok) {
+        row.status = "recovered";
+        row.recoveredAt = ts;
+        recovered.push(clone(row));
+      } else {
+        row.attempts = (row.attempts || 1) + 1;
+        row.lastFailedAt = ts;
+        if (lastErr) row.error = clean(lastErr?.message ?? String(lastErr)).slice(0, MAX_SUMMARY_LEN);
+        stillPending.push(clone(row));
+      }
+      writeStoreAtomic(recoveryFile, store);
+    });
+
+    if (ok && typeof opts.appendLog === "function") {
+      try {
+        await opts.appendLog({
+          ts,
+          team: teamId,
+          lane: laneId,
+          type: "metric",
+          specialistTeamId: item.specialistTeamId,
+          refs: [item.agentId, item.specialistTeamId].filter(Boolean),
+          text: `specialist-team-sync-recovered: op=${item.op} id=${item.id} team=${item.specialistTeamId || "-"} agent=${item.agentId || "-"}`,
+        });
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+
+  return { recovered, stillPending };
 }
 
 /**

@@ -29,7 +29,7 @@ import { effectiveAgentRole, findLaneInRegistry, isLiveAgent, isRemovedLane } fr
 import { directionOf, foldersOf, isTeamAsleep, laneControllerOf, projectControllerOf, readTeamsConfig, resolveTeamsFilePath, vibesquadHome } from "./teams-file.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
-import { addSpecialistMember, closeSpecialistTeam, dispatchSpecialistTeam, listSpecialistTeams, recordSpecialistMemberOutcome, recordSpecialistSyncFailure } from "./specialist-teams.mjs";
+import { addSpecialistMember, closeSpecialistTeam, dispatchSpecialistTeam, flushPendingSchedulerSyncFailures, listSpecialistTeams, recordSpecialistMemberOutcome, recordSpecialistSyncFailure } from "./specialist-teams.mjs";
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const stateFile = opts => join(home(opts), "studio-scheduler", "state.json");
@@ -2801,6 +2801,11 @@ export async function dispatchUnit(workId, input, opts) {
       };
       try {
         const spOpts = await specialistLifecycleOpts(opts);
+        await flushPendingSchedulerSyncFailures(
+          scope,
+          { specialistTeamId: d?.specialistTeamId ?? null, dispatchKey, workId },
+          spOpts,
+        ).catch(() => {});
         let spTeamId = resolveSpecialistTeamId(scope, d, workId, spOpts);
         if (!spTeamId) {
           const opened = await dispatchSpecialistTeam(
@@ -2918,6 +2923,11 @@ export async function dispatchUnit(workId, input, opts) {
     let resolvedSpTeamId = d?.specialistTeamId ?? null;
     try {
       const spOpts = await specialistLifecycleOpts(opts);
+      await flushPendingSchedulerSyncFailures(
+        outcomeScope,
+        { specialistTeamId: d?.specialistTeamId ?? null, dispatchKey: outcomeDispatchKey, workId },
+        spOpts,
+      ).catch(() => {});
       const spTeamId = resolveSpecialistTeamId(outcomeScope, d, workId, spOpts);
       if (spTeamId) {
         resolvedSpTeamId = spTeamId;
