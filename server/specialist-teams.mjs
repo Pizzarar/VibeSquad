@@ -648,6 +648,7 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
   const ts = nowIso(opts);
   const outcomeTs = inputTs.state === "valid" ? new Date(inputTs.ms).toISOString() : ts;
   let shouldAutoClose = false;
+  let pendingSettled = null;
   let alreadyClosed = false;
   let stale = false;
   let snapshot = null;
@@ -700,12 +701,16 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
       const blockedByPendingFail = settled?.outcome === "completed"
         && checkPendingSchedulerFailForTeam(scope, team, opts).blocked;
       if (settled && !blockedByPendingFail) {
-        team.state = "closed";
-        team.outcome = settled.outcome;
-        team.closeReason = settled.closeReason;
-        team.closedAt = ts;
-        team.summary = buildCloseSummary(team, settled.outcome, null);
-        shouldAutoClose = true;
+        if (typeof opts.getAgent === "function") {
+          pendingSettled = settled;
+        } else {
+          team.state = "closed";
+          team.outcome = settled.outcome;
+          team.closeReason = settled.closeReason;
+          team.closedAt = ts;
+          team.summary = buildCloseSummary(team, settled.outcome, null);
+          shouldAutoClose = true;
+        }
       }
     }
 
@@ -718,6 +723,47 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
   }
   if (stale) {
     return { team: snapshot, autoClosed: false, stale: true, archivedAgents: [], archiveErrors: [] };
+  }
+
+  if (pendingSettled) {
+    const reworkCheck = await checkActiveDoneMembersForClosure(snapshot, opts);
+    if (!reworkCheck.blocked) {
+      await withFileLock(file, () => {
+        const store = readStoreRaw(file, teamId, laneId);
+        const team = store.teams.find((t) => t.id === id);
+        if (!team || team.state === "closed") {
+          if (team) snapshot = clone(team);
+          return;
+        }
+        const latestSettled = opts.settleTerminal !== false
+          ? terminalTeamOutcome(team)
+          : (allMembersDone(team) ? { outcome: "completed", closeReason: "all-members-done" } : null);
+        const latestBlockedByPendingFail = latestSettled?.outcome === "completed"
+          && checkPendingSchedulerFailForTeam(scope, team, opts).blocked;
+        if (!latestSettled || latestBlockedByPendingFail) {
+          snapshot = clone(team);
+          return;
+        }
+        const verified = reworkCheck.verified;
+        const allVerified = activeTeamMembers(team).every((m) => {
+          if (m.status !== "done" || !m.agentId) return true;
+          return verified.has(doneMemberVerificationKey(m));
+        });
+        if (!allVerified) {
+          snapshot = clone(team);
+          return;
+        }
+        team.state = "closed";
+        team.outcome = latestSettled.outcome;
+        team.closeReason = latestSettled.closeReason;
+        team.closedAt = ts;
+        team.updatedAt = ts;
+        team.summary = buildCloseSummary(team, latestSettled.outcome, null);
+        shouldAutoClose = true;
+        writeStoreAtomic(file, store);
+        snapshot = clone(team);
+      });
+    }
   }
 
   let archivedAgents = [];
@@ -1289,7 +1335,9 @@ export async function recordChatDelegationOutcome(scope, agentId, outcomeInput =
     const wantFinal = outcomeInput.final === true;
     const sameStatus = member.status === outcomeInput.status && member.status !== "running";
     const sameFinal = Boolean(member.final) === wantFinal;
-    if (sameStatus && sameFinal && !hasStrictlyNewerTs && !(opts.settleTerminal !== false && terminalTeamOutcome(team))) {
+    const canAutoSettle = opts.autoClose !== false
+      && (opts.settleTerminal !== false ? Boolean(terminalTeamOutcome(team)) : allMembersDone(team));
+    if (sameStatus && sameFinal && !hasStrictlyNewerTs && !canAutoSettle) {
       return { team, autoClosed: false, idempotent: true };
     }
     if (isStaleLiveOutcome(member, outcomeInput)) {
@@ -1493,6 +1541,91 @@ function isUnresolvedAgentSnapshot(agent) {
 
 function isPromptEvidenceUnavailable(agent) {
   return Boolean(agent && typeof agent === "object" && agent.promptLogUnavailable === true);
+}
+
+const ACTIVE_OR_NON_DONE_AGENT_STATUSES = new Set([
+  "running",
+  "initializing",
+  "starting",
+  "working",
+  "busy",
+  "error",
+  "failed",
+  "abandoned",
+  "cancelled",
+  "canceled",
+]);
+
+function doneMemberVerificationKey(member) {
+  return `${clean(member?.memberId)}\0${clean(member?.agentId)}\0${clean(member?.completedAt)}`;
+}
+
+/**
+ * Guard team auto-closure against a previously "done" active member that has been sent back
+ * for rework (`lastPromptAt > completedAt`), is currently active/non-done on the runner, or
+ * has unknown/unverifiable live state (unresolved snapshot, missing/malformed prompt evidence).
+ * Real runner absence (`agent === null`) is treated as not blocked so already-removed done
+ * workers do not wedge closure.
+ */
+function checkDoneMemberReworkBlock(member, agent) {
+  if (agent === null) return { blocked: false };
+  if (agent === undefined || typeof agent !== "object" || Array.isArray(agent)) {
+    return { blocked: true, reason: "unresolved" };
+  }
+  if (isUnresolvedAgentSnapshot(agent)) return { blocked: true, reason: "unresolved" };
+  if (isPromptEvidenceUnavailable(agent)) return { blocked: true, reason: "prompt-log-unavailable" };
+  if (hasMalformedPromptTimestamp(agent)) return { blocked: true, reason: "malformed-prompt-ts" };
+  const st = lower(agent.status);
+  if (st && ACTIVE_OR_NON_DONE_AGENT_STATUSES.has(st)) {
+    return { blocked: true, reason: `agent-status:${st}` };
+  }
+  const promptMs = parseStrictTimestampMs(agent.lastPromptAt);
+  if (promptMs !== null) {
+    const completedMs = parseStrictTimestampMs(member?.completedAt);
+    if (completedMs === null) {
+      return { blocked: true, reason: "unverified-completed-at" };
+    }
+    if (promptMs > completedMs) {
+      return { blocked: true, reason: "fresh-rework" };
+    }
+  }
+  return { blocked: false };
+}
+
+async function checkActiveDoneMembersForClosure(team, opts = {}) {
+  const verified = new Set();
+  if (!team || typeof opts.getAgent !== "function") {
+    return { blocked: false, verified };
+  }
+  const activeMembers = activeTeamMembers(team);
+  for (const m of activeMembers) {
+    if (m.status !== "done" || !m.agentId) continue;
+    let agent;
+    try {
+      agent = await opts.getAgent(m.agentId);
+    } catch (err) {
+      return {
+        blocked: true,
+        reason: "lookup-failed",
+        memberId: m.memberId,
+        agentId: m.agentId,
+        error: String(err?.message ?? err),
+        verified,
+      };
+    }
+    const check = checkDoneMemberReworkBlock(m, agent);
+    if (check.blocked) {
+      return {
+        blocked: true,
+        reason: check.reason,
+        memberId: m.memberId,
+        agentId: m.agentId,
+        verified,
+      };
+    }
+    verified.add(doneMemberVerificationKey(m));
+  }
+  return { blocked: false, verified };
 }
 
 function isStaleAgainstPrompt(report, agent) {
@@ -2899,7 +3032,15 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
       const inspection = await inspectTeamForBootReconcile(team, opts);
       if (!inspection.eligible) continue;
       for (const m of team.members) {
-        if (!m.agentId || m.status === "done" || m.final === true) continue;
+        if (!m.agentId || m.final === true) continue;
+
+        const cachedSnap = inspection.snapshots.get(m.agentId);
+        const agent = cachedSnap ? cachedSnap.agent : null;
+        const agentLookupSucceeded = Boolean(cachedSnap?.ok);
+        if (m.status === "done") {
+          const reworkCheck = agentLookupSucceeded ? checkDoneMemberReworkBlock(m, agent) : { blocked: false };
+          if (!reworkCheck.blocked) continue;
+        }
 
         let report = null;
         if (typeof opts.getDoneReport === "function") {
@@ -2909,9 +3050,6 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
             report = null;
           }
         }
-        const cachedSnap = inspection.snapshots.get(m.agentId);
-        const agent = cachedSnap ? cachedSnap.agent : null;
-        const agentLookupSucceeded = Boolean(cachedSnap?.ok);
         if (isPromptEvidenceUnavailable(agent)) continue;
 
         if (report && report.status === "done" && isFreshDoneReplay(m, report, agent)) {
@@ -3030,7 +3168,8 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
       const latest = getSpecialistTeam(scope, team.id, opts);
       if (latest && latest.state === "open") {
         const settled = terminalTeamOutcome(latest);
-        if (settled) {
+        const reworkBlock = settled ? await checkActiveDoneMembersForClosure(latest, opts) : { blocked: false };
+        if (settled && !reworkBlock.blocked) {
           const closed = await closeSpecialistTeam(
             scope,
             latest.id,
