@@ -182,17 +182,40 @@ function findMember(team, memberRef) {
   return team.members.find((m) => m.memberId === ref || (m.agentId && m.agentId === ref)) ?? null;
 }
 
-function allMembersDone(team) {
-  if (!Array.isArray(team.members) || team.members.length === 0) return false;
+const TERMINAL_MEMBER_STATES = new Set(["done", "failed", "cancelled"]);
+
+function activeTeamMembers(team) {
+  if (!Array.isArray(team.members) || team.members.length === 0) return [];
   const superseded = new Set();
   for (const m of team.members) {
     if (m.supersedesAgentId) superseded.add(m.supersedesAgentId);
     if (m.supersedesMemberId) superseded.add(m.supersedesMemberId);
   }
-  const activeMembers = team.members.filter(
+  return team.members.filter(
     (m) => !superseded.has(m.memberId) && !(m.agentId && superseded.has(m.agentId)),
   );
+}
+
+function allMembersDone(team) {
+  const activeMembers = activeTeamMembers(team);
   return activeMembers.length > 0 && activeMembers.every((m) => m.status === "done");
+}
+
+/**
+ * When every active (non-superseded) member has reached a terminal state (done/failed/cancelled),
+ * returns the settled team outcome and closeReason; otherwise null (team remains open).
+ */
+function terminalTeamOutcome(team) {
+  const activeMembers = activeTeamMembers(team);
+  if (activeMembers.length === 0) return null;
+  if (!activeMembers.every((m) => TERMINAL_MEMBER_STATES.has(m.status))) return null;
+  if (activeMembers.every((m) => m.status === "done")) {
+    return { outcome: "completed", closeReason: "all-members-done" };
+  }
+  if (activeMembers.some((m) => m.status === "failed")) {
+    return { outcome: "failed", closeReason: "all-members-terminal-failed" };
+  }
+  return { outcome: "cancelled", closeReason: "all-members-cancelled" };
 }
 
 function buildCloseSummary(team, outcome, reason) {
@@ -249,6 +272,7 @@ export async function dispatchSpecialistTeam(scope, input, opts = {}) {
   if (!name || name.length > MAX_NAME_LEN) fail(`name is required (1..${MAX_NAME_LEN} chars)`);
   const goal = clean(input.goal).slice(0, MAX_SUMMARY_LEN);
   const dispatchKey = clean(input.dispatchKey) || null;
+  const supersedesTeamId = clean(input.supersedesTeamId) || null;
   const commitmentIds = normalizeStringList(input.commitmentIds, { field: "commitmentIds" });
   if (!Array.isArray(input.members) || input.members.length === 0) {
     fail("members must be a non-empty array");
@@ -338,6 +362,7 @@ export async function dispatchSpecialistTeam(scope, input, opts = {}) {
     name,
     goal,
     dispatchKey,
+    ...(supersedesTeamId ? { supersedesTeamId } : {}),
     commitmentIds,
     state: "open",
     outcome: null,
@@ -530,13 +555,18 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
     if (!member.completedAt) member.completedAt = ts;
     team.updatedAt = ts;
 
-    if (opts.autoClose !== false && allMembersDone(team)) {
-      team.state = "closed";
-      team.outcome = "completed";
-      team.closeReason = "all-members-done";
-      team.closedAt = ts;
-      team.summary = buildCloseSummary(team, "completed", null);
-      shouldAutoClose = true;
+    if (opts.autoClose !== false) {
+      const settled = opts.settleTerminal === true
+        ? terminalTeamOutcome(team)
+        : (allMembersDone(team) ? { outcome: "completed", closeReason: "all-members-done" } : null);
+      if (settled) {
+        team.state = "closed";
+        team.outcome = settled.outcome;
+        team.closeReason = settled.closeReason;
+        team.closedAt = ts;
+        team.summary = buildCloseSummary(team, settled.outcome, null);
+        shouldAutoClose = true;
+      }
     }
 
     writeStoreAtomic(file, store);
@@ -550,7 +580,10 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
   let archivedAgents = [];
   let archiveErrors = [];
   if (shouldAutoClose) {
-    const arch = await archiveTeamWorkers(snapshot, { ...opts, onlyDoneMembers: true });
+    const autoArchiveWorkers = snapshot.outcome === "failed"
+      ? opts.archiveWorkers === true
+      : opts.archiveWorkers !== false;
+    const arch = await archiveTeamWorkers(snapshot, { ...opts, archiveWorkers: autoArchiveWorkers, onlyDoneMembers: true });
     archivedAgents = arch.archived;
     archiveErrors = arch.errors;
     if (archivedAgents.length || archiveErrors.length) {
@@ -582,12 +615,13 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
         opts,
       ).catch(() => {});
     }
+    const historyType = snapshot.outcome === "completed" ? "done" : "decision";
     try {
       await emitHistoryLog(opts, {
         ts,
         team: teamId,
         lane: laneId,
-        type: "done",
+        type: historyType,
         specialistTeamId: snapshot.id,
         name: snapshot.name,
         outcome: snapshot.outcome,
@@ -604,7 +638,7 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
           specialistTeamId: snapshot.id,
           error: logErr?.message ?? String(logErr),
           code: logErr?.code,
-          payload: { specialistTeamId: snapshot.id, type: "done", text: snapshot.summary },
+          payload: { specialistTeamId: snapshot.id, type: historyType, text: snapshot.summary },
         },
         { ...opts, appendLog: undefined },
       ).catch(() => {});
@@ -772,6 +806,16 @@ export function findOpenSpecialistTeamForAgent(scope, agentId, opts = {}) {
   if (!id) return null;
   const open = listSpecialistTeams(scope, { open: true }, opts);
   return open.find((t) => t.members.some((m) => m.agentId === id)) ?? null;
+}
+
+function findLatestSpecialistTeamForAgent(scope, agentId, opts = {}) {
+  const id = clean(agentId);
+  if (!id) return null;
+  const all = listSpecialistTeams(scope, {}, opts);
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    if (all[i].members.some((m) => m.agentId === id)) return all[i];
+  }
+  return null;
 }
 
 // ---- Durable, observable failure recovery journal ---------------------------
@@ -962,6 +1006,12 @@ export async function recordChatDelegationSpawn(scope, input = {}, opts = {}) {
     }
 
     // 3. Otherwise open a new temporary specialist team for this delegation.
+    //    If respawning a worker whose prior team already settled closed, preserve linkage + commitments
+    //    without mutating or deleting the closed team's durable failed/cancelled history.
+    const prevClosedTeam = respawnOf ? findLatestSpecialistTeamForAgent(scope, respawnOf, opts) : null;
+    const inheritedCommitments = prevClosedTeam?.commitmentIds?.length
+      ? normalizeStringList([...commitmentIds, ...prevClosedTeam.commitmentIds], { field: "commitmentIds" })
+      : commitmentIds;
     const name = (clean(input.name || labels.specialistTeamName || labels.job) || title).slice(0, MAX_NAME_LEN);
     const goal = (clean(input.goal || labels.doing || labels.feature) || title).slice(0, MAX_SUMMARY_LEN);
     const opened = await dispatchSpecialistTeam(
@@ -970,7 +1020,8 @@ export async function recordChatDelegationSpawn(scope, input = {}, opts = {}) {
         name,
         goal,
         dispatchKey: `chat:${agentId}`,
-        commitmentIds,
+        ...(prevClosedTeam ? { supersedesTeamId: prevClosedTeam.id } : {}),
+        commitmentIds: inheritedCommitments,
         members: [memberSpec],
       },
       {
@@ -1028,12 +1079,13 @@ export async function recordChatDelegationOutcome(scope, agentId, outcomeInput =
     if (team.state === "closed") return { team, autoClosed: false, alreadyClosed: true };
     const member = findMember(team, id);
     if (!member) return { skipped: true, reason: "member-not-found", team };
-    if (member.status === outcomeInput.status && member.status !== "running") {
+    if (member.status === outcomeInput.status && member.status !== "running" && !(opts.settleTerminal !== false && terminalTeamOutcome(team))) {
       return { team, autoClosed: false, idempotent: true };
     }
     return await recordSpecialistMemberOutcome(scope, team.id, id, outcomeInput, {
       ...opts,
       autoClose: opts.autoClose !== false,
+      settleTerminal: opts.settleTerminal !== false,
     });
   } catch (err) {
     const failure = await recordSpecialistSyncFailure(
@@ -1211,6 +1263,7 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
         const st = lower(agent.status);
         const archived = Boolean(agent.archivedAt);
         const failed = st === "error" || st === "failed";
+        const cancelled = st === "cancelled" || st === "canceled";
         if (failed) {
           const res = await recordChatDelegationOutcome(
             scope,
@@ -1219,6 +1272,14 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
             { ...opts, specialistTeamId: team.id, archiveWorkers: false },
           );
           if (res?.team) reconciled.push({ teamId: team.id, agentId: m.agentId, status: "failed", autoClosed: Boolean(res.autoClosed) });
+        } else if (cancelled) {
+          const res = await recordChatDelegationOutcome(
+            scope,
+            m.agentId,
+            { status: "cancelled", summary: "agent cancelled before restart" },
+            { ...opts, specialistTeamId: team.id, archiveWorkers: false },
+          );
+          if (res?.team) reconciled.push({ teamId: team.id, agentId: m.agentId, status: "cancelled", autoClosed: Boolean(res.autoClosed) });
         } else if (archived) {
           // An archived worker without an authoritative done report cannot be marked "done" (success).
           const res = await recordChatDelegationOutcome(
@@ -1228,6 +1289,26 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
             { ...opts, specialistTeamId: team.id, archiveWorkers: false },
           );
           if (res?.team) reconciled.push({ teamId: team.id, agentId: m.agentId, status: "cancelled", autoClosed: Boolean(res.autoClosed) });
+        }
+      }
+      // Settle any still-open team whose active members are all already terminal (e.g. pre-fix failed/cancelled open teams).
+      const latest = getSpecialistTeam(scope, team.id, opts);
+      if (latest && latest.state === "open") {
+        const settled = terminalTeamOutcome(latest);
+        if (settled) {
+          const closed = await closeSpecialistTeam(
+            scope,
+            latest.id,
+            { outcome: settled.outcome, reason: settled.closeReason },
+            {
+              ...opts,
+              archiveWorkers: settled.outcome === "completed" ? opts.archiveWorkers !== false : false,
+              onlyDoneMembers: true,
+            },
+          );
+          if (closed?.closed) {
+            reconciled.push({ teamId: latest.id, agentId: null, status: settled.outcome, autoClosed: true });
+          }
         }
       }
     }

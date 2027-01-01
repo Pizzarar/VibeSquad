@@ -12,6 +12,7 @@ export function appendVsLogEntry(opts: {
   refs?: string[];
   plan?: string;
   pass?: boolean;
+  silent?: boolean;
   verdict?: { reviewer: string; line: string } & Partial<import("./verdict.mjs").AttestedVerdict> | null;
   summary?: string;
   decides?: string;

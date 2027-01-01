@@ -232,7 +232,7 @@ function recentPlanHandoff(laneLogPath, entry) {
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
 // G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
 // caller; only a `decision` entry keeps it.
-export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, gate, action, slot, askNonce, closes, duplicateOf, supersededBy, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
+export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, silent = false, verdict = null, summary, decides, do: leanDo, alt, kind, gate, action, slot, askNonce, closes, duplicateOf, supersededBy, actionAudit, actionRefusal, reviewOverrideAuthority }, { homeDir } = {}) {
   const baseHome = homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const safeTeam = safeSegment(teamId || "vibesquad");
   const safeLane = safeSegment(laneId || safeTeam || "vibesquad");
@@ -256,6 +256,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
     refs: Array.isArray(refs) ? refs.map(String) : [],
     ...(pf.plan ? { plan: pf.plan } : {}),
     ...(pf.plan && pf.pass ? { pass: true } : {}),
+    ...(logType === "done" && silent === true ? { silent: true } : {}),
     ...(ny ?? {}),
     ...(slotKey ? { slot: slotKey } : {}),
     ...(logType === "needs-you" && askNonce ? { askNonce } : {}),

@@ -2418,14 +2418,18 @@ async function specialistLifecycleOpts(opts) {
     ...(guardedArchive ? { archiveAgent: guardedArchive } : {}),
     appendLog: async (entry) => {
       try {
+        const type = entry.type === "specialist-team-opened" ? "metric" : entry.type;
         await rawAppendLog(
           {
             teamId: entry.team,
             laneId: entry.lane,
             agent: "scheduler",
-            type: entry.type === "specialist-team-opened" ? "metric" : entry.type,
+            type,
             text: entry.text,
             refs: entry.refs ?? [],
+            // Mark specialist-team close history [done] lines silent so noteEntry never emits
+            // duplicate wakes / noteWorkerDone / closeFinishedWorker events on the team summary line.
+            ...(type === "done" ? { silent: true } : {}),
           },
           { homeDir },
         );
