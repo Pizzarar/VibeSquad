@@ -604,6 +604,7 @@ export function RevertToClassic({
   testId = "shell-v2-revert-classic",
   className = "shell-v2-revert",
   onReverted,
+  onNoteChange,
   discloseOverrides = false,
 }: {
   project: { id: string; name: string };
@@ -611,7 +612,8 @@ export function RevertToClassic({
   buttonClassName?: string;
   testId?: string;
   className?: string;
-  onReverted?: () => void;
+  onReverted?: (note: string) => void;
+  onNoteChange?: (note: { text: string; error: boolean } | null) => void;
   discloseOverrides?: boolean;
 }) {
   useTeams();
@@ -642,7 +644,11 @@ export function RevertToClassic({
     if (trigger.current && !trigger.current.disabled) trigger.current.focus();
     else dismiss.current?.focus();
   }, [busy]);
-  const closeNote = () => { setNote(null); if (trigger.current && !trigger.current.disabled) trigger.current.focus(); };
+  const closeNote = () => {
+    setNote(null);
+    onNoteChange?.(null);
+    if (trigger.current && !trigger.current.disabled) trigger.current.focus();
+  };
   // The confirmation is about the count it showed: if the count changes under it, it closes rather than act on a stale number.
   useEffect(() => { if (confirming && confirming.count !== count) { setConfirming(null); trigger.current?.focus(); } }, [confirming, count]);
   const close = () => { setConfirming(null); trigger.current?.focus(); };
@@ -650,14 +656,21 @@ export function RevertToClassic({
     setConfirming(null);
     setBusy(true);
     setNote(null);
+    onNoteChange?.(null);
     refocus.current = true;
     try {
       const result = await revertProjectToClassic(project.id, { revision: () => snapshotTeams().revision, refresh: refreshTeams });
       if (result.ok) {
         if (result.revision) applyControllerRevert(project.id, result.revision);
-        setNote({ text: revertNote(result), error: false });
-        onReverted?.();
-      } else setNote({ text: `Revert failed: ${result.error}`, error: true });
+        const text = revertNote(result);
+        setNote({ text, error: false });
+        onNoteChange?.({ text, error: false });
+        onReverted?.(text);
+      } else {
+        const text = `Revert failed: ${result.error}`;
+        setNote({ text, error: true });
+        onNoteChange?.({ text, error: true });
+      }
       // Best effort: a failed re-read keeps the note above (e.g. "changed, check the latest") and sends nothing.
       try { await refreshTeams(); } catch { /* the note already says what happened */ }
     } finally {
@@ -670,13 +683,15 @@ export function RevertToClassic({
     : revertConfirmText(project.name, confirming?.count ?? count);
   return (
     <div className={className} data-testid="shell-v2-revert" aria-busy={busy || undefined}
+      data-owns-escape={confirming || note ? "" : undefined}
       onKeyDown={event => {
         if (event.key !== "Escape") return;
-        if (confirming) { event.stopPropagation(); close(); } else if (note) { event.stopPropagation(); closeNote(); }
+        if (confirming) { event.preventDefault(); event.stopPropagation(); close(); }
+        else if (note) { event.preventDefault(); event.stopPropagation(); closeNote(); }
       }}>
       <button type="button" ref={trigger} className={buttonClassName} data-testid={testId} data-count={count}
         disabled={busy || !enabled} aria-expanded={confirming ? true : false} aria-haspopup="dialog" title={fullTitle}
-        onClick={() => { setNote(null); setConfirming(confirming ? null : { count }); }}>
+        onClick={() => { setNote(null); onNoteChange?.(null); setConfirming(confirming ? null : { count }); }}>
         {busy ? "Reverting…" : buttonLabel}
       </button>
       {discloseOverrides && classicOverrides > 0 && (

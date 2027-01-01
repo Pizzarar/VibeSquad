@@ -56,6 +56,7 @@ async function desk(t, run) {
       }
       const patches = [];
       let failure;
+      let onPatch;
       const { page } = await openPage({
         url: baseUrl + "/?demo=1&riff=1&team=vibesquad" + (lane ? "&agent=demo-lead-ui-bois" : (width === 320 || width === 390) ? "&focus=needs-you" : "") + urlExtra,
         defaultTimeout: 10_000,
@@ -76,6 +77,7 @@ async function desk(t, run) {
             if (route.request().method() !== "PATCH") return route.fulfill({ json: registry });
             const op = route.request().postDataJSON();
             patches.push(op);
+            if (onPatch && await onPatch(op, route, registry)) return;
             if (failure) return route.fulfill({ status: failure, json: { error: "Registry unavailable" } });
             if (op.revision !== registry.revision) return route.fulfill({ status: 409, json: registry });
             const team = registry.teams.find(t => t.id === op.teamId);
@@ -100,7 +102,7 @@ async function desk(t, run) {
         await page.getByTestId("boring-station-bar").getByRole("button", { name: "Projects", exact: true }).click();
         await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
       }
-      return { page, patches, registry, fail: status => { failure = status; } };
+      return { page, patches, registry, fail: status => { failure = status; }, setOnPatch: fn => { onPatch = fn; } };
     });
   });
 }
@@ -140,7 +142,7 @@ async function assertOneProjectFlipControl(page, scope, expectedText, label, { e
 
 test("Shell v2 project flip enters single chat with verified recipient, unclipped Navigate menu, Earlier work/Inbox without direction, missing Overlord safety, and full revert-all", { skip }, async t => {
   await desk(t, async open => {
-    const { page, patches, registry } = await open({
+    const { page, patches, registry, fail } = await open({
       width: 1920,
       height: 1080,
       shell: "v2",
@@ -202,6 +204,14 @@ test("Shell v2 project flip enters single chat with verified recipient, unclippe
     await snap(page, "classic-1920-revert-confirm.png");
     await page.getByTestId("shell-v2-revert-yes").click();
     await navMenu.getByTestId("project-controller-flip-btn").filter({ hasText: "Try One Chat" }).waitFor();
+    const note = navMenu.getByTestId("shell-v2-revert-note");
+    await note.waitFor();
+    assert.match(await note.locator('[role="status"]').innerText(), /back to classic|lane override.*cleared/i);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    await page.keyboard.press("Escape");
+    await note.waitFor({ state: "detached" });
+    assert.equal(await navMenu.isVisible(), true, "Escape dismisses revert note without closing Navigate menu");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
     assert.deepEqual(patches[1], { op: "revertAllControllers", teamId: "vibesquad", revision });
     assert.equal(registry.teams[0].controller, "classic");
     assert.equal(registry.teams[0].lanes.every(l => l.controller === undefined), true);
@@ -241,7 +251,7 @@ test("Shell v2 switching to a One Chat project with no Overlord never silently k
 
 test("Classic desktop project flip without direction gives direct Earlier work/Inbox access, removes lane wording, preserves overrides until confirmed revert-all", { skip }, async t => {
   await desk(t, async open => {
-    const { page, patches, registry } = await open({
+    const { page, patches, registry, fail } = await open({
       width: 1920,
       clearDirection: true,
       laneOverrides: { "vibesquad/old-work": "classic" },
@@ -312,6 +322,13 @@ test("Classic desktop project flip without direction gives direct Earlier work/I
     await snap(page, "classic-1920-revert-confirm.png");
     await page.getByTestId("shell-v2-revert-yes").click();
     await page.getByTestId("boring-topbar").getByTestId("project-controller-flip-btn").filter({ hasText: "Try One Chat" }).waitFor();
+    const revertSuccessNote = page.getByTestId("boring-topbar").getByTestId("shell-v2-revert-note");
+    await revertSuccessNote.waitFor();
+    assert.match(await revertSuccessNote.locator('[role="status"]').innerText(), /back to classic|lane override.*cleared/i);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    await snap(page, "classic-1920-revert-success.png");
+    await page.keyboard.press("Escape");
+    await revertSuccessNote.waitFor({ state: "detached" });
     await assertOneProjectFlipControl(page, page.getByTestId("boring-topbar"), "Try One Chat", "desktop topbar after rollback");
     await page.getByTestId("boring-station-bar").getByRole("button", { name: "Projects", exact: true }).click();
     await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
@@ -327,7 +344,7 @@ test("Classic desktop project flip without direction gives direct Earlier work/I
 
 test("Classic project with legacy lane-level One Chat override offers revert-all without flipping the project", { skip }, async t => {
   await desk(t, async open => {
-    const { page, patches, registry } = await open({
+    const { page, patches, registry, fail } = await open({
       width: 1920,
       clearDirection: true,
       laneOverrides: { "vibesquad/ui-bois": "one-chat" },
@@ -338,6 +355,10 @@ test("Classic project with legacy lane-level One Chat override offers revert-all
     await page.getByTestId("shell-v2-revert-confirm").waitFor();
     await page.getByTestId("shell-v2-revert-yes").click();
     await legacy.waitFor({ state: "detached" });
+    const legacyNote = page.getByTestId("boring-project-view").getByTestId("shell-v2-revert-note");
+    await legacyNote.waitFor();
+    assert.match(await legacyNote.locator('[role="status"]').innerText(), /1 lane back to classic; 1 lane override cleared/);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
     assert.equal(patches.length, 1);
     assert.equal(patches[0].op, "revertAllControllers");
     assert.equal(registry.teams[0].lanes.every(l => l.controller === undefined), true);
@@ -391,24 +412,42 @@ test("phone project flip at 320px keeps single chat, distinct labels, Earlier wo
     await flip.filter({ hasText: "Leave One Chat (back to lanes)" }).waitFor();
     assert.equal(await page.getByTestId("phone-lanes").count(), 0);
 
-    // Rejected writes keep the Leave One Chat label and report the error.
+    // Rejected writes keep the Leave One Chat label, report the error, and keep focus off BODY.
     fail(503);
     await flip.click();
     await page.getByTestId("shell-v2-revert-yes").click();
-    await page.getByText(/Revert failed: Registry unavailable/).waitFor();
+    const errNote503 = page.getByTestId("shell-v2-revert-note");
+    await errNote503.waitFor();
+    assert.match(await errNote503.locator('[role="alert"]').innerText(), /Revert failed: Registry unavailable/);
     assert.equal(await flip.innerText(), "Leave One Chat (back to lanes)");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    await page.keyboard.press("Escape");
+    await errNote503.waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("phone-drawer").isVisible(), true, "Escape dismisses failure note without closing phone drawer");
     fail(409);
     await flip.click();
     await page.getByTestId("shell-v2-revert-yes").click();
-    await page.getByText(/Project settings changed/).waitFor();
+    const errNote409 = page.getByTestId("shell-v2-revert-note");
+    await errNote409.waitFor();
+    assert.match(await errNote409.locator('[role="alert"]').innerText(), /Project settings changed/);
     assert.equal(await flip.innerText(), "Leave One Chat (back to lanes)");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
 
-    // Full rollback via revertAllControllers restores Classic lanes in the drawer and clears overrides.
+    // Full rollback via revertAllControllers restores Classic lanes in the drawer, preserves success feedback and focus, and clears overrides.
     fail(undefined);
     await flip.click();
     await page.getByTestId("shell-v2-revert-yes").click();
     await flip.filter({ hasText: "Try One Chat" }).waitFor();
     await page.getByTestId("phone-lanes").waitFor();
+    const phoneSuccess = page.getByTestId("shell-v2-revert-note");
+    await phoneSuccess.waitFor();
+    assert.match(await phoneSuccess.locator('[role="status"]').innerText(), /back to classic|lane override.*cleared/i);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    await snap(page, "phone-320-revert-success.png");
+    await page.keyboard.press("Escape");
+    await phoneSuccess.waitFor({ state: "detached" });
+    assert.equal(await page.getByTestId("phone-drawer").isVisible(), true, "Escape dismisses success note without closing phone drawer");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
     assert.equal(registry.teams[0].controller, "classic");
     assert.equal(registry.teams[0].lanes.every(l => l.controller === undefined), true);
   });
@@ -526,6 +565,8 @@ test("phone Hub1924 regression at 320px and 390x844: exactly one current project
       await page.getByTestId("shell-v2-revert-yes").click();
       await drawer.getByTestId("phone-lanes").waitFor();
       await assertOneProjectFlipControl(page, drawer, "Try One Chat", `${tag} after rollback 1`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
+      await drawer.getByTestId("shell-v2-revert-note").locator('[role="status"]').waitFor();
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
       if (width === 390) await snap(page, "phone-390-drawer-after-rollback.png");
 
       // 6. Repeated flip -> One Chat again, then reload -> still exactly 1 Leave One Chat & demo-hub-overlord.
@@ -568,7 +609,7 @@ test("phone Hub1924 regression at 320px and 390x844: exactly one current project
 
 test("default final-mock desktop Floor exposes One Chat flip at top of More menu with unclipped confirm, Overlord reload persistence, Earlier work/Inbox, and full rollback", { skip }, async t => {
   await desk(t, async open => {
-    const { page, patches, registry } = await open({
+    const { page, patches, registry, fail } = await open({
       width: 1440,
       height: 900,
       skin: null,
@@ -656,12 +697,36 @@ test("default final-mock desktop Floor exposes One Chat flip at top of More menu
       await confirm.waitFor({ state: "detached" });
     }
 
-    // Confirm rollback restores Classic and clears the lane override.
+    // Failure on desktop keeps Leave One Chat, shows alert, and restores focus off BODY.
+    fail(503);
+    await moreMenu.getByTestId("project-controller-flip-btn").click();
+    await moreMenu.getByTestId("shell-v2-revert-yes").click();
+    const mockErr = moreMenu.getByTestId("shell-v2-revert-note");
+    await mockErr.waitFor();
+    assert.match(await mockErr.locator('[role="alert"]').innerText(), /Revert failed: Registry unavailable/);
+    assert.equal(await moreMenu.getByTestId("project-controller-flip-btn").innerText(), "Leave One Chat (back to lanes)");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    await snap(page, "default-mock-desktop-1280-revert-error.png");
+    await page.keyboard.press("Escape");
+    await mockErr.waitFor({ state: "detached" });
+    assert.equal(await moreMenu.isVisible(), true, "Escape dismisses failure note without closing More menu");
+
+    // Confirm rollback restores Classic, clears the lane override, preserves success note and focus.
+    fail(undefined);
     const revision = registry.revision;
     await moreMenu.getByTestId("project-controller-flip-btn").click();
     await moreMenu.getByTestId("shell-v2-revert-yes").click();
     await moreMenu.getByTestId("project-controller-flip-btn").filter({ hasText: "Try One Chat" }).waitFor();
-    assert.deepEqual(patches[1], { op: "revertAllControllers", teamId: "vibesquad", revision });
+    const mockSuccess = moreMenu.getByTestId("shell-v2-revert-note");
+    await mockSuccess.waitFor();
+    assert.match(await mockSuccess.locator('[role="status"]').innerText(), /back to classic|lane override.*cleared/i);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    await snap(page, "default-mock-desktop-1280-revert-success.png");
+    await page.keyboard.press("Escape");
+    await mockSuccess.waitFor({ state: "detached" });
+    assert.equal(await moreMenu.isVisible(), true, "Escape dismisses success note without closing More menu");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    assert.deepEqual(patches[2], { op: "revertAllControllers", teamId: "vibesquad", revision });
     assert.equal(registry.teams[0].controller, "classic");
     assert.equal(registry.teams[0].lanes.every(l => l.controller === undefined), true);
   });
@@ -720,6 +785,151 @@ test("default final-mock phone at 390x844 and 320x800 keeps One Chat entry, Over
       assert.deepEqual(patches[1], { op: "revertAllControllers", teamId: "vibesquad", revision });
       assert.equal(registry.teams[0].controller, "classic");
       assert.equal(registry.teams[0].lanes.every(l => l.controller === undefined), true);
+    }
+  });
+});
+
+test("revert 409 or failed write with concurrent refresh to Classic preserves alert feedback and focus, and mouse dismiss works on desktop and phone", { skip }, async t => {
+  await desk(t, async open => {
+    // 1. Desktop (final-mock): 409 while another device already reverted the project to Classic.
+    {
+      const { page, setOnPatch } = await open({
+        width: 1440,
+        height: 900,
+        skin: null,
+        shell: null,
+        colorScheme: "dark",
+        oneChatTeams: ["vibesquad"],
+        clearDirection: true,
+        laneOverrides: { "vibesquad/old-work": "classic" },
+      });
+      await page.getByTestId("shell-v2-cockpit-grid").waitFor();
+      await page.getByTestId("shell-v2-mock-more-trigger").click();
+      const moreMenu = page.getByTestId("shell-v2-mock-more-menu");
+      await moreMenu.waitFor();
+      setOnPatch(async (op, route, reg) => {
+        if (op.op !== "revertAllControllers") return false;
+        reg.teams[0].controller = "classic";
+        for (const l of reg.teams[0].lanes ?? []) delete l.controller;
+        reg.revision = "b".repeat(40);
+        await route.fulfill({ status: 409, json: reg });
+        return true;
+      });
+      await moreMenu.getByTestId("project-controller-flip-btn").click();
+      await moreMenu.getByTestId("shell-v2-revert-yes").click();
+      await moreMenu.getByTestId("project-controller-flip-btn").filter({ hasText: "Try One Chat" }).waitFor();
+      const note = moreMenu.getByTestId("shell-v2-revert-note");
+      await note.waitFor();
+      assert.match(await note.getAttribute("class") ?? "", /shell-v2-revert-error/);
+      const alertText = await note.locator('[role="alert"]').innerText();
+      assert.match(alertText, /Revert failed: Project settings changed/i);
+      assert.match(alertText, /current view now shows Classic/i);
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+      await note.getByTestId("shell-v2-revert-dismiss").click();
+      await note.waitFor({ state: "detached" });
+      assert.equal(await moreMenu.isVisible(), true, "mouse dismiss keeps desktop More menu open");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    }
+
+    // 2. Desktop (final-mock): success note stays readable until mouse-dismissed and recovers focus (idea-4707).
+    {
+      const { page } = await open({
+        width: 1440,
+        height: 900,
+        skin: null,
+        shell: null,
+        colorScheme: "dark",
+        oneChatTeams: ["vibesquad"],
+        clearDirection: true,
+        laneOverrides: { "vibesquad/old-work": "classic" },
+      });
+      await page.getByTestId("shell-v2-cockpit-grid").waitFor();
+      await page.getByTestId("shell-v2-mock-more-trigger").click();
+      const moreMenu = page.getByTestId("shell-v2-mock-more-menu");
+      await moreMenu.waitFor();
+      await moreMenu.getByTestId("project-controller-flip-btn").click();
+      await moreMenu.getByTestId("shell-v2-revert-yes").click();
+      await moreMenu.getByTestId("project-controller-flip-btn").filter({ hasText: "Try One Chat" }).waitFor();
+      const note = moreMenu.getByTestId("shell-v2-revert-note");
+      await note.waitFor();
+      assert.match(await note.locator('[role="status"]').innerText(), /back to classic|lane override.*cleared/i);
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+      // Still visible before explicit dismiss.
+      assert.equal(await note.isVisible(), true);
+      await note.getByTestId("shell-v2-revert-dismiss").click();
+      await note.waitFor({ state: "detached" });
+      assert.equal(await moreMenu.isVisible(), true, "mouse dismiss keeps desktop More menu open");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    }
+
+    // 3. Phone (320x800): 503 failure while another device already reverted the project to Classic.
+    {
+      const { page, setOnPatch } = await open({
+        width: 320,
+        height: 800,
+        skin: null,
+        shell: null,
+        colorScheme: "dark",
+        oneChatTeams: ["vibesquad"],
+        clearDirection: true,
+        laneOverrides: { "vibesquad/old-work": "classic" },
+      });
+      await page.getByTestId("phone-more").click();
+      const drawer = page.getByTestId("phone-drawer");
+      await drawer.waitFor();
+      setOnPatch(async (op, route, reg) => {
+        if (op.op !== "revertAllControllers") return false;
+        reg.teams[0].controller = "classic";
+        for (const l of reg.teams[0].lanes ?? []) delete l.controller;
+        reg.revision = "c".repeat(40);
+        await route.fulfill({ status: 503, json: { error: "Registry unavailable" } });
+        return true;
+      });
+      await drawer.getByTestId("project-controller-flip-btn").click();
+      await drawer.getByTestId("shell-v2-revert-yes").click();
+      await drawer.getByTestId("project-controller-flip-btn").filter({ hasText: "Try One Chat" }).waitFor();
+      await drawer.getByTestId("phone-lanes").waitFor();
+      const note = drawer.getByTestId("shell-v2-revert-note");
+      await note.waitFor();
+      assert.match(await note.getAttribute("class") ?? "", /shell-v2-revert-error/);
+      const alertText = await note.locator('[role="alert"]').innerText();
+      assert.match(alertText, /Revert failed: Registry unavailable/i);
+      assert.match(alertText, /current view now shows Classic/i);
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+      await note.getByTestId("shell-v2-revert-dismiss").click();
+      await note.waitFor({ state: "detached" });
+      assert.equal(await drawer.isVisible(), true, "mouse dismiss keeps phone drawer open");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+    }
+
+    // 4. Phone (320x800): success note stays readable until mouse-dismissed and recovers focus (idea-4707).
+    {
+      const { page } = await open({
+        width: 320,
+        height: 800,
+        skin: null,
+        shell: null,
+        colorScheme: "dark",
+        oneChatTeams: ["vibesquad"],
+        clearDirection: true,
+        laneOverrides: { "vibesquad/old-work": "classic" },
+      });
+      await page.getByTestId("phone-more").click();
+      const drawer = page.getByTestId("phone-drawer");
+      await drawer.waitFor();
+      await drawer.getByTestId("project-controller-flip-btn").click();
+      await drawer.getByTestId("shell-v2-revert-yes").click();
+      await drawer.getByTestId("project-controller-flip-btn").filter({ hasText: "Try One Chat" }).waitFor();
+      await drawer.getByTestId("phone-lanes").waitFor();
+      const note = drawer.getByTestId("shell-v2-revert-note");
+      await note.waitFor();
+      assert.match(await note.locator('[role="status"]').innerText(), /back to classic|lane override.*cleared/i);
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
+      assert.equal(await note.isVisible(), true);
+      await note.getByTestId("shell-v2-revert-dismiss").click();
+      await note.waitFor({ state: "detached" });
+      assert.equal(await drawer.isVisible(), true, "mouse dismiss keeps phone drawer open");
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "project-controller-flip-btn");
     }
   });
 });
