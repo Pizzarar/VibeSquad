@@ -580,14 +580,28 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       const aborted = [];
       const timeoutHook = `
         const __origSetTimeout = window.setTimeout.bind(window);
-        window.__firstLoadTimers = [];
-        window.setTimeout = (fn, ms, ...args) => {
-          if (ms === 20000) {
-            const id = __origSetTimeout(fn, ms, ...args);
-            window.__firstLoadTimers.push({ id, fn: () => fn(...args) });
-            return id;
+        const __origClearTimeout = window.clearTimeout.bind(window);
+        const __origFetch = window.fetch.bind(window);
+        window.__firstLoadTimers = new Map();
+        window.__promiseAbortSignals = new Set();
+        window.fetch = (input, init) => {
+          const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
+          const signal = (init && init.signal) || (input && input.signal);
+          if (reqUrl.includes("/__vibesquad/timeline-promises") && signal) {
+            window.__promiseAbortSignals.add(signal);
           }
-          return __origSetTimeout(fn, ms, ...args);
+          return __origFetch(input, init);
+        };
+        window.setTimeout = (fn, ms, ...args) => {
+          const id = __origSetTimeout(fn, ms, ...args);
+          if (ms === 20000) {
+            window.__firstLoadTimers.set(id, { id, fn: () => fn(...args) });
+          }
+          return id;
+        };
+        window.clearTimeout = (id) => {
+          window.__firstLoadTimers.delete(id);
+          return __origClearTimeout(id);
         };
       `;
       const { page, context } = await openPage({
@@ -615,14 +629,29 @@ test("Timeline promise views switch, select, keep map stationary, remember choic
       await openOtherAndSelect(page, "timeline");
       await page.getByTestId("feature-gantt").waitFor({ state: "visible", timeout: 20_000 });
 
-      // Trigger the FIRST_LOAD_MS abort timer registered by useTimelinePromises
+      // Trigger the active FIRST_LOAD_MS abort timer registered by useTimelinePromises.
+      // Ignore cleared timers and unrelated 20_000ms UI clock timers (e.g. ShellV2Timeline's cold-deadline
+      // setNow timer, whose delay Math.max(0, start + FIRST_LOAD_MS - Date.now()) + 50 equals 20000 at 50ms elapsed).
       const firedCount = await page.evaluate(() => {
-        const list = window.__firstLoadTimers ?? [];
+        const list = Array.from(window.__firstLoadTimers?.values() ?? []);
+        const signals = window.__promiseAbortSignals ?? new Set();
+        const origAbort = AbortController.prototype.abort;
+        let abortTimerCount = 0;
         for (const t of list) {
-          window.clearTimeout(t.id);
-          t.fn();
+          let abortedPromiseSignal = false;
+          AbortController.prototype.abort = function (...abortArgs) {
+            if (signals.has(this.signal)) abortedPromiseSignal = true;
+            return origAbort.apply(this, abortArgs);
+          };
+          try {
+            window.clearTimeout(t.id);
+            t.fn();
+          } finally {
+            AbortController.prototype.abort = origAbort;
+          }
+          if (abortedPromiseSignal) abortTimerCount += 1;
         }
-        return list.length;
+        return abortTimerCount;
       });
       assert.equal(firedCount, 1, "Expected exactly one FIRST_LOAD_MS timeout timer for timeline-promises");
 
