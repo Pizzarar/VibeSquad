@@ -229,15 +229,21 @@ export function selectLiveLead(laneLeadAgents, allAgents) {
   })[0];
 }
 
+function normProgressField(val) {
+  if (val == null || val === "") return "";
+  return String(val).replace(/\s+/g, " ").trim();
+}
+
 function workProgressFingerprint(w) {
-  const ckpt = w?.checkpoints?.at(-1);
-  const ckptId = ckpt?.id ?? "-";
-  const ckptCount = Array.isArray(w?.checkpoints) ? w.checkpoints.length : 0;
-  const sha = w?.verificationSha ?? "-";
-  const updatedAt = w?.updatedAt ?? "-";
-  const nextAction = w?.nextAction ?? "-";
-  const authRev = w?.authRevision ?? "-";
-  return `${w?.lane ?? ""}|${ckptCount}:${ckptId}|${sha}|${updatedAt}|${nextAction}|${authRev}`;
+  const ckpt = Array.isArray(w?.checkpoints) && w.checkpoints.length ? w.checkpoints.at(-1) : null;
+  return JSON.stringify([
+    normProgressField(w?.lane),
+    normProgressField(w?.state),
+    normProgressField(w?.nextAction),
+    normProgressField(w?.verificationSha),
+    normProgressField(w?.authRevision),
+    normProgressField(ckpt?.summary),
+  ]);
 }
 
 function findHubLead(allAgents, teamId, reg) {
