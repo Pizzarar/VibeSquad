@@ -98,7 +98,7 @@ test("M2 repro & terminal transitions: done T1 -> failed/blocked/cancelled T3 re
     const r3 = await recordChatDelegationOutcome(
       scope,
       tr.a,
-      { status: tr.second, summary: `T3 ${tr.second}`, ...(tr.final ? { final: true } : {}) },
+      { status: tr.second, summary: `T3 ${tr.second}`, ts: T3, ...(tr.final ? { final: true } : {}) },
       { homeDir, specialistTeamId: teamId, now: () => Date.parse(T3) },
     );
     const mAfterT3 = r3.team?.members.find((m) => m.agentId === tr.a);

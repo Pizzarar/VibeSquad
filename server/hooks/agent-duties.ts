@@ -64,6 +64,7 @@ import {
   getSpecialistTeam,
   isFreshDoneReplay,
   isOneChatSpecialistScope,
+  parseStrictTimestampMs,
   recordChatDelegationOutcome,
   recordChatDelegationSpawn,
   reconcileSpecialistTeams,
@@ -4657,8 +4658,36 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const parseStrictReportTsMs = (value: unknown): number => {
       const s = String(value ?? "").trim();
       if (!s || !STRICT_REPORT_TS_RE.test(s)) return NaN;
-      const ms = Date.parse(s);
-      return Number.isFinite(ms) ? ms : NaN;
+      const ms = parseStrictTimestampMs(s);
+      return ms === null ? NaN : ms;
+    };
+
+    const extractTrustworthyEventTimestamp = (
+      payload: Record<string, unknown> | null | undefined,
+      outcome?: Record<string, unknown> | null,
+    ): { state: "valid"; iso: string; ms: number } | { state: "missing" } | { state: "invalid" } => {
+      const candidates: unknown[] = [];
+      const collect = (obj: Record<string, unknown> | null | undefined, keys: readonly string[]) => {
+        if (!obj || typeof obj !== "object") return;
+        for (const k of keys) {
+          if (k in obj && obj[k] !== undefined && obj[k] !== null) {
+            candidates.push(obj[k]);
+          }
+        }
+      };
+      collect(payload, ["ts", "timestamp", "completedAt", "endedAt", "abandonedAt"]);
+      collect(outcome, ["ts", "timestamp", "completedAt", "endedAt"]);
+      if (candidates.length === 0) return { state: "missing" };
+      let resolvedMs: number | null = null;
+      for (const raw of candidates) {
+        const ms = parseStrictTimestampMs(raw);
+        if (ms === null) return { state: "invalid" };
+        if (resolvedMs !== null && resolvedMs !== ms) return { state: "invalid" };
+        resolvedMs = ms;
+      }
+      return resolvedMs === null
+        ? { state: "invalid" }
+        : { state: "valid", iso: new Date(resolvedMs).toISOString(), ms: resolvedMs };
     };
 
     const validateSilentSpecialistDone = async (
@@ -8452,9 +8481,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       server.on(
         "agent.turn_ended",
         async (
-          { agent, turnId, outcome }: { agent: any; turnId: string | null; outcome: any },
+          payload: {
+            agent: any;
+            turnId: string | null;
+            outcome: any;
+            ts?: number | string | null;
+            timestamp?: number | string | null;
+            completedAt?: number | string | null;
+            endedAt?: number | string | null;
+          },
           { paseo }: { paseo: any },
         ) => {
+          const { agent, turnId, outcome } = payload;
           bindPaseo(paseo);
           if (logTail) await logTail;
           await slots.finish(agent?.id, outcome.kind === "failed").catch(e => log(`dispatch release failed: ${e}`));
@@ -8484,16 +8522,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
                   const spScope = specialistScopeFor(labels, agent.cwd);
                   if (spScope) {
-                    await recordChatDelegationOutcome(
-                      spScope,
-                      agent.id,
-                      { status: "failed", summary: String(error?.message ?? "worker turn failed") },
-                      {
-                        homeDir: baseDir(),
-                        specialistTeamId: labels.specialistTeam,
-                        appendLog: specialistLogAppend,
-                      },
-                    );
+                    const eventTs = extractTrustworthyEventTimestamp(payload, outcome);
+                    if (eventTs.state !== "invalid") {
+                      await recordChatDelegationOutcome(
+                        spScope,
+                        agent.id,
+                        {
+                          status: "failed",
+                          summary: String(error?.message ?? "worker turn failed"),
+                          ...(eventTs.state === "valid" ? { ts: eventTs.iso } : {}),
+                        },
+                        {
+                          homeDir: baseDir(),
+                          specialistTeamId: labels.specialistTeam,
+                          appendLog: specialistLogAppend,
+                        },
+                      );
+                    }
                   }
                 }
               }
@@ -8511,16 +8556,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
                   const spScope = specialistScopeFor(labels, agent.cwd);
                   if (spScope) {
-                    await recordChatDelegationOutcome(
-                      spScope,
-                      agent.id,
-                      { status: "cancelled", summary: `worker turn ${outcome.kind}` },
-                      {
-                        homeDir: baseDir(),
-                        specialistTeamId: labels.specialistTeam,
-                        appendLog: specialistLogAppend,
-                      },
-                    );
+                    const eventTs = extractTrustworthyEventTimestamp(payload, outcome);
+                    if (eventTs.state !== "invalid") {
+                      await recordChatDelegationOutcome(
+                        spScope,
+                        agent.id,
+                        {
+                          status: "cancelled",
+                          summary: `worker turn ${outcome.kind}`,
+                          ...(eventTs.state === "valid" ? { ts: eventTs.iso } : {}),
+                        },
+                        {
+                          homeDir: baseDir(),
+                          specialistTeamId: labels.specialistTeam,
+                          appendLog: specialistLogAppend,
+                        },
+                      );
+                    }
                   }
                 }
               }
@@ -8752,9 +8804,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }),
       );
-      stops.push(server.on("agent.abandoned" as any, async ({ agentId }: { agentId: string }) => {
+      stops.push(server.on("agent.abandoned" as any, async (payload: {
+        agentId: string;
+        ts?: number | string | null;
+        timestamp?: number | string | null;
+        completedAt?: number | string | null;
+        abandonedAt?: number | string | null;
+      }) => {
+        const agentId = payload?.agentId;
         await slots.finish(agentId, true).catch(e => log(`dispatch release failed: ${e}`));
         if (paseoApi && agentId) {
+          const eventTs = extractTrustworthyEventTimestamp(payload);
+          if (eventTs.state === "invalid") return;
           await trackSpecialistWork((async () => {
             const s = await snap(paseoApi!, agentId).catch(() => null);
             const labels = s?.labels ?? {};
@@ -8764,7 +8825,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 await recordChatDelegationOutcome(
                   spScope,
                   agentId,
-                  { status: "failed", summary: "worker abandoned", final: true },
+                  {
+                    status: "failed",
+                    summary: "worker abandoned",
+                    final: true,
+                    ...(eventTs.state === "valid" ? { ts: eventTs.iso } : {}),
+                  },
                   {
                     homeDir: baseDir(),
                     specialistTeamId: labels.specialistTeam,

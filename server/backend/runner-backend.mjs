@@ -3843,7 +3843,12 @@ export class RunnerBackend {
       const closing = t0 ? reduceTurn(t0, e) : null;
       if (closing) {
         this.live.turn.delete(id);
-        this.emitEvent({ ...closing, agentId: id, agent: await this.snapshotFor(id, e) });
+        this.emitEvent({
+          ...closing,
+          agentId: id,
+          agent: await this.snapshotFor(id, e),
+          ...(Number.isFinite(e.ts) && e.ts > 0 ? { ts: e.ts } : {}),
+        });
       }
       return;
     }
@@ -3931,6 +3936,7 @@ export class RunnerBackend {
         agent: shown,
         ...(Number.isSafeInteger(e.seq) ? { seq: e.seq } : {}),
         ...(Number.isSafeInteger(e.compactInputSeq) ? { compactInputSeq: e.compactInputSeq } : {}),
+        ...(Number.isFinite(e.ts) && e.ts > 0 ? { ts: e.ts } : {}),
       });
     }
     // Retain the diagnostic event for subscribers. The lifecycle bridge only

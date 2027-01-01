@@ -664,11 +664,16 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
       return;
     }
 
-    if (inputTs.state === "valid" && isStaleLiveOutcome(member, outcomeInput)) {
+    if (isStaleLiveOutcome(member, outcomeInput)) {
       stale = true;
       snapshot = clone(team);
       return;
     }
+
+    const preserveCompletedAt = inputTs.state === "missing"
+      && member.status === status
+      && member.status !== "running"
+      && parseStrictTimestampMs(member.completedAt) !== null;
 
     member.status = status;
     if (summary !== undefined) member.summary = summary;
@@ -682,7 +687,9 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
     } else {
       if ("final" in member) delete member.final;
     }
-    member.completedAt = outcomeTs;
+    if (!preserveCompletedAt) {
+      member.completedAt = outcomeTs;
+    }
     team.updatedAt = ts;
 
     if (opts.autoClose !== false) {
@@ -1250,7 +1257,7 @@ export async function recordChatDelegationOutcome(scope, agentId, outcomeInput =
     if (sameStatus && sameFinal && !hasStrictlyNewerTs && !(opts.settleTerminal !== false && terminalTeamOutcome(team))) {
       return { team, autoClosed: false, idempotent: true };
     }
-    if (outcomeTs.state === "valid" && isStaleLiveOutcome(member, outcomeInput)) {
+    if (isStaleLiveOutcome(member, outcomeInput)) {
       return { team, autoClosed: false, stale: true };
     }
     return await recordSpecialistMemberOutcome(scope, team.id, id, outcomeInput, {
@@ -1317,7 +1324,7 @@ async function inspectTeamForBootReconcile(team, opts) {
 
 const STRICT_ISO_TS_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/i;
 
-function parseStrictTimestampMs(value) {
+export function parseStrictTimestampMs(value) {
   if (typeof value === "number") {
     return Number.isFinite(value) && value > 0 ? value : null;
   }
@@ -1374,17 +1381,63 @@ function extractReportTimestamp(report) {
  * - When the member is still running, reject replays with a valid timestamp predating
  *   member.startedAt while preserving legacy untimestamped running-member replays.
  */
+/**
+ * Guard live outcome updates against stale or undated regressions:
+ * - Fail closed on ambiguous/invalid timestamps.
+ * - When a member is already "done" and the incoming status is not "done"
+ *   (failed/cancelled/blocked), require a valid timestamp strictly newer than
+ *   the recorded baseline (completedAt / startedAt); undated events never invent
+ *   freshness to regress "done".
+ * - When a member already has a non-running outcome (failed/cancelled/blocked)
+ *   and the incoming status is "done", require a valid timestamp at or after
+ *   the recorded baseline (undated "done" never overwrites failure).
+ * - When a member has any non-running outcome and a valid timestamp is supplied,
+ *   reject timestamps older than the recorded baseline.
+ * - When a member is still running, reject valid timestamps predating startedAt
+ *   while preserving legacy undated running-member transitions.
+ */
 function isStaleLiveOutcome(member, outcomeInput) {
   const reportTs = extractReportTimestamp(outcomeInput);
-  if (reportTs.state !== "valid") return false;
+  if (reportTs.state === "ambiguous") return true;
+
+  const nextStatus = clean(outcomeInput?.status);
   const startedMs = member.startedAt ? parseStrictTimestampMs(member.startedAt) : null;
-  if (member.startedAt && startedMs === null) return true;
-  if (startedMs !== null && reportTs.ms < startedMs) return true;
+  if (member.startedAt && startedMs === null) {
+    return reportTs.state === "valid" || member.status === "done" || (member.status !== "running" && nextStatus === "done");
+  }
+
+  if (member.status === "done") {
+    if (nextStatus && nextStatus !== "done") {
+      if (reportTs.state !== "valid") return true;
+      const completedMs = parseStrictTimestampMs(member.completedAt);
+      if (completedMs === null) return true;
+      const baselineMs = startedMs !== null ? Math.max(completedMs, startedMs) : completedMs;
+      return reportTs.ms <= baselineMs;
+    }
+    if (reportTs.state === "valid") {
+      const completedMs = parseStrictTimestampMs(member.completedAt);
+      if (completedMs === null) return true;
+      const baselineMs = startedMs !== null ? Math.max(completedMs, startedMs) : completedMs;
+      return reportTs.ms < baselineMs;
+    }
+    return false;
+  }
+
   if (member.status !== "running") {
-    const completedMs = parseStrictTimestampMs(member.completedAt);
-    if (completedMs === null) return true;
-    const baselineMs = startedMs !== null ? Math.max(completedMs, startedMs) : completedMs;
-    return reportTs.ms < baselineMs;
+    if (nextStatus === "done" && reportTs.state !== "valid") {
+      return true;
+    }
+    if (reportTs.state === "valid") {
+      const completedMs = parseStrictTimestampMs(member.completedAt);
+      if (completedMs === null) return true;
+      const baselineMs = startedMs !== null ? Math.max(completedMs, startedMs) : completedMs;
+      return reportTs.ms < baselineMs;
+    }
+    return false;
+  }
+
+  if (reportTs.state === "valid" && startedMs !== null && reportTs.ms < startedMs) {
+    return true;
   }
   return false;
 }
