@@ -5483,7 +5483,29 @@ test("watch polls merge persisted origins and ignore the tick caller", async () 
   }
 });
 
-import { resolveWakeSources } from "../server/wake-origin.mjs";
+import { resolveWakeSources, formatWakeOrigin } from "../server/wake-origin.mjs";
+
+test("idea-4649: resolveWakeSources reports concise refusal details without leaking tokens or labels", async () => {
+  const refusals = [];
+  const onRefuse = (info) => refusals.push(info);
+  const deniedEntry = { agent: "rn-w", wakeOrigins: [{ id: "rn-rev", role: "worker", readOnlySpawn: true, token: "SECRET", labels: { bad: "x" } }] };
+  assert.equal(await resolveWakeSources(deniedEntry, () => null, onRefuse), null);
+  assert.equal(await resolveWakeSources({ agent: "rn-w", refs: "not-an-array" }, () => null, onRefuse), null);
+  assert.equal(await resolveWakeSources({ agent: "plugin", refs: ["rn-miss"] }, () => null, onRefuse), null);
+  assert.equal(await resolveWakeSources({ agent: "plugin", refs: ["rn-nov"] }, (id) => ({ id, status: "idle" }), onRefuse), null);
+  assert.equal(await resolveWakeSources({ agent: "plugin", refs: ["rn-bad"] }, () => ({ id: "rn-other", wakeVersion: 1, wakeOrigins: [] }), onRefuse), null);
+  assert.equal(await resolveWakeSources({ agent: "plugin", refs: ["rn-err"] }, () => { throw new Error("boom"); }, onRefuse), null);
+  assert.deepEqual(refusals, [
+    { agentId: "rn-w", reason: "origin-denied", origin: "rn-rev(readOnly)" },
+    { agentId: "rn-w", reason: "invalid-refs", origin: "none" },
+    { agentId: "rn-miss", reason: "missing-snapshot", origin: "none" },
+    { agentId: "rn-nov", reason: "missing-wake-version", origin: "none" },
+    { agentId: "rn-bad", reason: "id-mismatch", origin: "none" },
+    { agentId: "rn-err", reason: "lookup-error", origin: "none" },
+  ]);
+  const formatted = formatWakeOrigin(deniedEntry);
+  assert.doesNotMatch(formatted, /SECRET|labels|bad/);
+});
 
 for (const state of ["missing", "incomplete", "clean", "missing owner", "steered owner", "restricted"]) {
   test(`r10 A3 watch verifies ${state} snapshots before pinging a Lead`, async t => {

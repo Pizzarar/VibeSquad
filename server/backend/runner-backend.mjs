@@ -1,5 +1,5 @@
-import { requireWake, wakeFields, withWakeOrigins } from "../wake-origin.mjs";
-import { foldWake, mergeWakeFields, wakeRecord } from "../../runner/wake-record.mjs";
+import { requireWake, wakeFields, withWakeOrigins, withoutWakeOrigins } from "../wake-origin.mjs";
+import { foldWake, mergeWakeFields, resolveFoldWake, wakeRecord } from "../../runner/wake-record.mjs";
 import { restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 // RunnerBackend: the AgentBackend seam over the VS agent runner's HTTP API (docs/PLAN_OWN_DAEMON.md Block 3).
 // squad/team/lane/role/ord/profile are first-class fields on the runner record; this class maps them (and the
@@ -512,8 +512,9 @@ export function finishFold(id, st, home, env, liveness) {
     st.sessionId !== "" &&
     !st.sessionId.startsWith("-");
   const { created, meta } = st;
+  const restricted = Boolean(created.readOnlySpawn || restrictedSpawnMeta(meta));
   return toAgent({
-    ...st.wake, readOnlySpawn: created.readOnlySpawn, id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === "string" && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === "boolean" ? { compactSupported: st.compactSupported } : {}),
+    ...resolveFoldWake(id, st, restricted), readOnlySpawn: restricted, id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === "string" && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === "boolean" ? { compactSupported: st.compactSupported } : {}),
     status: st.exited ? "exited" : status, createdAt: created.ts, updatedAt: st.hasLast ? st.lastTs : undefined, archivedAt: st.archivedAt,
     lastSeq: st.lastSeq,
     lastPromptAt: st.lastPromptTs ?? null, lastProgressAt: st.lastProgressTs ?? null,
@@ -3110,7 +3111,7 @@ export class RunnerBackend {
   subscribeEvents(listener) {
     this.listeners.add(listener);
     if (!this.live.stream) {
-      this.live.stream = this.rc.stream({
+      this.live.stream = withoutWakeOrigins(() => this.rc.stream({
         onOpen: () => {
           clearTimeout(this.live.retry.timer); // a fresh open seeds at once and restarts the backoff
           this.live.retry.n = 0;
@@ -3122,7 +3123,7 @@ export class RunnerBackend {
           this.emitTimeline(m);
           this.enqueue((gen) => this.handleLogEvent(m, gen));
         },
-      });
+      }));
     }
     // The first roster a listener sees comes through the same chain as live events, so a slow listAgents() can never
     // land after a newer agent event. Runner unreachable = "disconnected", never an empty roster (clients keep their agents).

@@ -1,4 +1,4 @@
-import { mergeWakeFields, stampWakeEvent, wakeRecord } from "./wake-record.mjs";
+import { mergeWakeFields, resolveFoldWake, stampWakeEvent, wakeRecord } from "./wake-record.mjs";
 import { agentWakeFields, mayWake } from "../server/wake-origin.mjs";
 import { painterDirectorKey, profileKey, restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
@@ -928,7 +928,7 @@ function projectUsage(u) {
 function foldRecord(id, st) {
   // Match agentCallerRecord even if a later config change replaced plan mode.
   const restricted = restrictedSpawnMeta(st.created.meta) || restrictedSpawnMeta(st.meta);
-  return { ...st.wake, ...(restricted ? { readOnlySpawn: true } : {}), id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === 'string' && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
+  return { ...resolveFoldWake(id, st, restricted), ...(restricted ? { readOnlySpawn: true } : {}), id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === 'string' && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
 }
 
 // idea-1144: watch-open errors that are transient (inotify instance/watch budget exhausted): retried with a capped backoff.
@@ -986,7 +986,12 @@ export class Runner {
     this._sealedSeats = new Set();
     this.store.transform = (id, ev) => {
       const row = this._sealedSeats.has(id) ? redactSeatEvent(ev) : ev;
-      return stampWakeEvent(id, row, key => this._fold(key));
+      return stampWakeEvent(id, row, key => {
+        const f = this._fold(key);
+        if (!f) return null;
+        const restricted = restrictedSpawnMeta(f.created?.meta) || restrictedSpawnMeta(f.meta);
+        return { wake: resolveFoldWake(key, f, restricted) };
+      });
     };
     this.hubLane = hubLane;
     this.folds = new Map(); // id -> log-derived status (no liveness), valid while the log file's size + mtime are unchanged
