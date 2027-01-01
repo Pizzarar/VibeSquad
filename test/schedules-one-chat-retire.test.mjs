@@ -1783,7 +1783,7 @@ test("H1 regression: runner-down and transient lookup errors never pause live se
       return [liveLead];
     },
     async sendAgentPrompt(id, text) {
-      if (mode === "runner-down") throw new RunnerHttpError(0, "runner is not running");
+      if (mode === "runner-down" || mode === "send-runner-down") throw new RunnerHttpError(0, "runner is not running");
       if (mode === "cannot-revive-transient") {
         throw new Error(`cannot revive ${id}: could not check for a successor`, {
           cause: new RunnerHttpError(0, "runner is not running"),
@@ -1801,13 +1801,26 @@ test("H1 regression: runner-down and transient lookup errors never pause live se
   const sSelf = store.create({ prompt: "self heartbeat", cadence: every, target: { type: "self", agentId: liveLead.id } });
   const sAgent = store.create({ prompt: "agent ping", cadence: every, target: { type: "agent", agentId: liveLead.id } });
 
-  // 4 ticks (> 3 bound) with runner down (status 0 / "runner is not running").
+  // 4 ticks (> 3 bound) with runner down during lookup: M4 skips before sendAgentPrompt, stays active.
   for (let i = 0; i < 4; i += 1) {
     clock.t += 60_000;
     await store.tick();
   }
   assert.equal(store.get(sSelf.id).status, "active", "self heartbeat stays active through runner outage");
   assert.equal(store.get(sAgent.id).status, "active", "agent schedule stays active through runner outage");
+  assert.equal(store.get(sSelf.id).consecutiveDeadTargetFailures, undefined);
+  assert.equal(store.get(sAgent.id).consecutiveDeadTargetFailures, undefined);
+  assert.equal(store.logs(sSelf.id).at(-1).skipped, "target-lookup-unavailable");
+  assert.equal(store.logs(sAgent.id).at(-1).skipped, "target-lookup-unavailable");
+
+  // 4 ticks (> 3 bound) with lookup succeeding and sendAgentPrompt throwing runner-down (status 0): stays active with lastError.
+  mode = "send-runner-down";
+  for (let i = 0; i < 4; i += 1) {
+    clock.t += 60_000;
+    await store.tick();
+  }
+  assert.equal(store.get(sSelf.id).status, "active", "self heartbeat stays active through send runner-down");
+  assert.equal(store.get(sAgent.id).status, "active", "agent schedule stays active through send runner-down");
   assert.equal(store.get(sSelf.id).consecutiveDeadTargetFailures, undefined);
   assert.equal(store.get(sAgent.id).consecutiveDeadTargetFailures, undefined);
   assert.match(String(store.get(sSelf.id).lastError), /runner is not running/i);
@@ -2106,4 +2119,256 @@ test("Hub (3): owner-stopped label, unknown target, failed lookup, and empty loo
   }
   assert.equal(sEmptyLookup.get(schEmptyLookup.id).status, "active", "empty lookup (returned nothing) never pauses");
   assert.equal(sEmptyLookup.get(schEmptyLookup.id).consecutiveDeadTargetFailures, undefined);
+});
+
+test("M3 (idea-4737): vs.owner-stopped skips direct target (coalesced, no R2 pause), resumes once cleared", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = makeTeams({ controller: "classic" });
+  const agents = new Map([
+    [
+      "rn-art-lead",
+      {
+        id: "rn-art-lead",
+        status: "idle",
+        cwd: "/projects/app",
+        labels: { team: "app", lane: "art", role: "lead", "vs.owner-stopped": "2026-06-01T11:55:00.000Z" },
+      },
+    ],
+    [
+      "rn-healthy-lead",
+      {
+        id: "rn-healthy-lead",
+        status: "idle",
+        cwd: "/projects/app",
+        labels: { team: "app", lane: "ui", role: "lead" },
+      },
+    ],
+  ]);
+  const backend = makeFixtureBackend(agents);
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+
+  const sStopped = store.create({ prompt: "art ping", cadence: every, maxRuns: 1, target: { type: "agent", agentId: "rn-art-lead" } });
+  const sHealthy = store.create({ prompt: "ui ping", cadence: every, target: { type: "agent", agentId: "rn-healthy-lead" } });
+
+  // 5 consecutive due ticks: stopped target gets zero sends, 1 coalesced skip entry, stays active (no R2 pause),
+  // preserves maxRuns: 1; healthy target delivers every tick.
+  for (let i = 0; i < 5; i += 1) {
+    clock.t += 60_000;
+    await store.tick();
+  }
+  assert.equal(backend.calls.filter((c) => c[1] === "rn-art-lead").length, 0);
+  assert.equal(backend.calls.filter((c) => c[1] === "rn-healthy-lead").length, 5);
+
+  const stoppedAfter = store.get(sStopped.id);
+  assert.equal(stoppedAfter.status, "active", "owner-stopped does not trigger R2 pause");
+  assert.equal(stoppedAfter.runCount, 0, "owner-stopped does not consume maxRuns");
+  assert.equal(stoppedAfter.lastError, undefined, "no error loop");
+  assert.equal(stoppedAfter.consecutiveDeadTargetFailures, undefined);
+  const skipLogs = store.logs(sStopped.id);
+  assert.equal(skipLogs.length, 1, "consecutive owner-stopped skips coalesce into one entry");
+  assert.equal(skipLogs[0].skipped, "owner-stopped");
+  assert.equal(skipLogs[0].reason, "owner-stopped-target");
+  assert.equal(skipLogs[0].skipCount, 5);
+  assert.ok(skipLogs[0].lastSkippedAt);
+
+  // Clear vs.owner-stopped -> delivery resumes and pending one-off completes.
+  delete agents.get("rn-art-lead").labels["vs.owner-stopped"];
+  clock.t += 60_000;
+  await store.tick();
+  assert.equal(backend.calls.filter((c) => c[1] === "rn-art-lead").length, 1);
+  assert.equal(store.get(sStopped.id).runCount, 1);
+  assert.equal(store.get(sStopped.id).status, "completed");
+});
+
+test("M3 (idea-4737): vs.owner-stopped skips redirected successors on BOTH R1 former-lead and 78cd7402d classic-successor paths, resumes once cleared", async () => {
+  const home = mkHome();
+  const teamsFile = path.join(home, "teams.json");
+  const cfg = makeTeams({ controller: "classic" });
+  fs.writeFileSync(teamsFile, JSON.stringify(cfg), "utf8");
+  const prevTeams = process.env.VIBESQUAD_TEAMS_FILE;
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  try {
+    const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+    const sentTo = [];
+    const r1Former = {
+      id: "rn-r1-former",
+      status: "closed",
+      archivedAt: Date.UTC(2026, 4, 1),
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "art", role: "former-lead", "handoff-successor": "rn-r1-live" },
+    };
+    const r1Live = {
+      id: "rn-r1-live",
+      status: "idle",
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "art", role: "lead", "vs.owner-stopped": "2026-06-01T11:55:00.000Z" },
+    };
+    const classicArchived = {
+      id: "rn-cl-archived",
+      status: "closed",
+      archivedAt: Date.UTC(2026, 4, 1),
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "ui", role: "lead", "vs.auto-archived": "1" },
+    };
+    const classicLive = {
+      id: "rn-cl-live",
+      status: "idle",
+      cwd: "/projects/app",
+      labels: { team: "app", lane: "ui", role: "lead", "vs.owner-stopped": "2026-06-01T11:55:00.000Z" },
+    };
+    const byId = new Map([r1Former, r1Live, classicArchived, classicLive].map((a) => [a.id, a]));
+
+    const fakeClient = {
+      async requireRunning() {},
+      async startOwned() {},
+      async request(method, reqPath, body) {
+        if (method === "GET" && (reqPath === "/agents" || reqPath.startsWith("/agents?"))) {
+          return { agents: [...byId.values()].map((a) => ({ ...a, meta: { labels: a.labels } })) };
+        }
+        if (method === "GET" && reqPath.startsWith("/agents/")) {
+          const id = decodeURIComponent(reqPath.slice("/agents/".length).split("?")[0]);
+          const a = byId.get(id);
+          return a ? { ...a, meta: { labels: a.labels } } : null;
+        }
+        if (method === "POST" && reqPath.endsWith("/input")) {
+          const id = decodeURIComponent(reqPath.slice("/agents/".length, -"/input".length));
+          const a = byId.get(id);
+          if (!a || a.status === "closed" || a.archivedAt) {
+            throw Object.assign(new Error("agent is not running"), { status: 409 });
+          }
+          sentTo.push({ id, text: body?.displayText ?? body?.text });
+          return { ok: true };
+        }
+        return {};
+      },
+    };
+
+    const backend = new RunnerBackend({ client: fakeClient });
+    const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+
+    const sR1 = store.create({ prompt: "r1 check", cadence: every, target: { type: "agent", agentId: r1Former.id } });
+    const sClassic = store.create({ prompt: "classic check", cadence: every, target: { type: "agent", agentId: classicArchived.id } });
+
+    // 4 ticks: neither redirected successor receives a send; both coalesce into one skip entry; neither pauses.
+    for (let i = 0; i < 4; i += 1) {
+      clock.t += 60_000;
+      await store.tick();
+    }
+    assert.deepEqual(sentTo, []);
+    for (const [sch, expectedSucc] of [[sR1, r1Live.id], [sClassic, classicLive.id]]) {
+      const cur = store.get(sch.id);
+      assert.equal(cur.status, "active");
+      assert.equal(cur.lastError, undefined);
+      assert.equal(cur.consecutiveDeadTargetFailures, undefined);
+      const logs = store.logs(sch.id);
+      assert.equal(logs.length, 1, `${sch.id} skips coalesce`);
+      assert.equal(logs[0].skipped, "owner-stopped");
+      assert.equal(logs[0].reason, "owner-stopped-successor");
+      assert.equal(logs[0].redirectedTo, expectedSucc);
+      assert.equal(logs[0].skipCount, 4);
+    }
+
+    // Clear vs.owner-stopped on both live successors -> delivery resumes cleanly through both paths.
+    delete r1Live.labels["vs.owner-stopped"];
+    delete classicLive.labels["vs.owner-stopped"];
+    clock.t += 60_000;
+    await store.tick();
+    assert.deepEqual(
+      sentTo.sort((a, b) => a.id.localeCompare(b.id)),
+      [
+        { id: classicLive.id, text: "classic check" },
+        { id: r1Live.id, text: "r1 check" },
+      ],
+    );
+    assert.equal(store.get(sR1.id).runCount, 1);
+    assert.equal(store.get(sClassic.id).runCount, 1);
+  } finally {
+    if (prevTeams === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
+    else process.env.VIBESQUAD_TEAMS_FILE = prevTeams;
+  }
+});
+
+test("M4 (idea-4737): when all target lookups fail or return nothing, retired Buddy/lead never wake, reason is logged (coalesced, no R2 pause), healthy target resumes after recovery", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  const cfg = makeTeams({ controller: "one-chat" });
+  const agents = makeAgents();
+  let mode = "throw"; // "throw" | "empty" | "null-wrap" | "ok"
+  const calls = [];
+  const backend = {
+    async fetchAgent(id) {
+      if (mode === "throw") throw new Error("fetch down");
+      if (mode === "empty") return null;
+      if (mode === "null-wrap") return { agent: null };
+      const a = agents.get(id);
+      return a ? { agent: a } : null;
+    },
+    async getAgent(id) {
+      if (mode === "throw") throw new Error("get down");
+      if (mode === "empty") return {};
+      if (mode === "null-wrap") return { agent: null };
+      return agents.get(id) ?? null;
+    },
+    async listAgents() {
+      if (mode === "throw") throw new Error("list down");
+      if (mode === "empty" || mode === "null-wrap") return [];
+      return [...agents.values()];
+    },
+    async sendAgentPrompt(id, text, opts) {
+      calls.push({ id, text, opts });
+      return { ok: true };
+    },
+  };
+
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+  const sRetiredBuddy = store.create({ prompt: "retired buddy ping", cadence: every, maxRuns: 1, target: { type: "agent", agentId: "rn-ui-buddy" } });
+  const sRetiredBuddySelf = store.create({ prompt: "retired buddy self ping", cadence: every, target: { type: "self", agentId: "rn-ui-buddy" } });
+  const sRetiredLead = store.create({ prompt: "retired lead ping", cadence: every, target: { type: "agent", agentId: "rn-ui-lead" } });
+  const sHealthyHub = store.create({ prompt: "hub lead ping", cadence: every, target: { type: "agent", agentId: "rn-hub-lead" } });
+
+  // First 2 ticks: all lookups throw -> zero sends for agent AND self targets (pruneDead also skips on throw).
+  for (let i = 0; i < 2; i += 1) {
+    mode = "throw";
+    clock.t += 60_000;
+    await store.tick();
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(store.get(sRetiredBuddySelf.id).status, "active");
+  assert.equal(store.logs(sRetiredBuddySelf.id)[0].skipped, "target-lookup-unavailable");
+  assert.equal(store.logs(sRetiredBuddySelf.id)[0].skipCount, 2);
+
+  // Next 2 ticks: empty ({}/null/[]) and { agent: null } -> agent targets stay active with coalesced skip.
+  // (pruneDead legitimately removes self heartbeats when listAgents() succeeds without the agent.)
+  for (const m of ["empty", "null-wrap"]) {
+    mode = m;
+    clock.t += 60_000;
+    await store.tick();
+  }
+  assert.deepEqual(calls, []);
+  for (const sch of [sRetiredBuddy, sRetiredLead, sHealthyHub]) {
+    const cur = store.get(sch.id);
+    assert.equal(cur.status, "active", `${sch.target.agentId} must not permanently pause on transient lookup outage`);
+    assert.equal(cur.runCount, 0);
+    assert.equal(cur.consecutiveDeadTargetFailures, undefined);
+    assert.equal(cur.lastError, undefined);
+    const logs = store.logs(sch.id);
+    assert.equal(logs.length, 1, `${sch.target.agentId} lookup-unavailable skips coalesce`);
+    assert.equal(logs[0].skipped, "target-lookup-unavailable");
+    assert.equal(logs[0].reason, "target-lookup-unavailable");
+    assert.equal(logs[0].skipCount, 4);
+    assert.ok(logs[0].lastSkippedAt);
+  }
+
+  // Lookups recover: retired Buddy and retired lead are suppressed by legacy-one-chat; healthy hub lead delivers.
+  mode = "ok";
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(calls.map((c) => c.id), ["rn-hub-lead"]);
+  assert.equal(store.get(sHealthyHub.id).runCount, 1);
+  assert.equal(store.get(sRetiredBuddy.id).runCount, 0);
+  assert.equal(store.get(sRetiredLead.id).runCount, 0);
+  assert.equal(store.logs(sRetiredBuddy.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.logs(sRetiredLead.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.logs(sHealthyHub.id).at(-1).ok, true);
 });

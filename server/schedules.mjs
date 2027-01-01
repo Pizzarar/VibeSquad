@@ -43,6 +43,7 @@ const MAX_SUCCESSOR_HOPS = 8;
 const MAX_DEAD_TARGET_FAILURES = 3;
 // Local literal keeps schedules.mjs light (avoids importing runner/runner.mjs at module load).
 const OWNER_STOPPED_LABEL = "vs.owner-stopped";
+const COALESCED_SKIPS = new Set(["legacy-one-chat", "owner-stopped", "target-lookup-unavailable"]);
 const ID_RE = /^sch-[A-Za-z0-9_-]{1,64}$/;
 const FIELDS = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]];
 
@@ -243,6 +244,14 @@ function findHubLane(team) {
 
 function extractAgentLabels(agent) {
   return agent?.labels ?? agent?.config?.labels ?? agent?.meta?.labels ?? {};
+}
+
+function unwrapAgent(r) {
+  if (!r || typeof r !== "object" || Array.isArray(r)) return null;
+  const a = "agent" in r ? r.agent : r;
+  if (!a || typeof a !== "object" || Array.isArray(a)) return null;
+  if (!a.id && !a.status && !a.labels && !a.meta?.labels && !a.config?.labels) return null;
+  return a;
 }
 
 function matchTeamByCwd(cwd, teams) {
@@ -721,17 +730,18 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       fs.mkdirSync(logDir, { recursive: true });
       const f = path.join(logDir, `${id}.jsonl`);
       const ts = new Date(now()).toISOString();
-      // Coalesce consecutive identical legacy-one-chat skip entries in place so repeated cadences stay
+      // Coalesce consecutive identical skip entries in place so repeated cadences stay
       // bounded and never evict pre-switch run history when the log is trimmed.
-      if (entry?.skipped === "legacy-one-chat" && fs.existsSync(f)) {
+      if (COALESCED_SKIPS.has(entry?.skipped) && fs.existsSync(f)) {
         const lines = fs.readFileSync(f, "utf8").split("\n").filter(Boolean);
         if (lines.length > 0) {
           try {
             const last = JSON.parse(lines[lines.length - 1]);
             if (
-              last?.skipped === "legacy-one-chat" &&
+              last?.skipped === entry.skipped &&
               last?.reason === entry.reason &&
               last?.agentId === entry.agentId &&
+              last?.redirectedTo === entry.redirectedTo &&
               last?.team === entry.team &&
               last?.lane === entry.lane &&
               last?.role === entry.role
@@ -857,11 +867,11 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       let found = null;
       if (typeof backend?.fetchAgent === "function") {
         const r = await attempt(() => backend.fetchAgent(agentId));
-        if (r !== undefined) found = r?.agent ?? r ?? null;
+        if (r !== undefined) found = unwrapAgent(r);
       }
       if (!found && typeof backend?.getAgent === "function") {
         const r = await attempt(() => backend.getAgent(agentId));
-        if (r !== undefined) found = r?.agent ?? r ?? null;
+        if (r !== undefined) found = unwrapAgent(r);
       }
       if (!found && typeof backend?.listAgents === "function") {
         const list = await attempt(() => backend.listAgents({ filter: { includeArchived: true } }));
@@ -984,6 +994,42 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
           return { skipped: "asleep" };
         }
 
+        if ((resolved.type === "agent" || resolved.type === "self") && !resolved.agent) {
+          log(id, {
+            ok: true,
+            trigger,
+            skipped: "target-lookup-unavailable",
+            reason: "target-lookup-unavailable",
+            agentId: cur.target?.agentId,
+            team,
+            lane,
+            role,
+            message: `${trigger}: skipped: target-lookup-unavailable (${cur.target?.agentId})`,
+          });
+          if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+          finishIfDone(cur, t);
+          save(fresh);
+          return { skipped: "target-lookup-unavailable", reason: "target-lookup-unavailable" };
+        }
+
+        if ((resolved.type === "agent" || resolved.type === "self") && isOwnerStoppedAgent(resolved.agent)) {
+          log(id, {
+            ok: true,
+            trigger,
+            skipped: "owner-stopped",
+            reason: "owner-stopped-target",
+            agentId: cur.target?.agentId,
+            team,
+            lane,
+            role,
+            message: `${trigger}: skipped: target ${cur.target?.agentId} is owner-stopped`,
+          });
+          if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+          finishIfDone(cur, t);
+          save(fresh);
+          return { skipped: "owner-stopped", reason: "owner-stopped-target" };
+        }
+
         const targetInfo = {
           type: cur.target?.type,
           agentId: cur.target?.agentId,
@@ -1022,6 +1068,27 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
             skipFormerLead = resolved.rosterFailed
               ? { skipped: "former-lead-roster-unavailable", msg: `${trigger}: skipped: former-lead ${cur.target.agentId} successor lookup failed (roster unavailable)`, deadTarget: false }
               : { skipped: "former-lead-no-successor", msg: `${trigger}: skipped: former-lead ${cur.target.agentId} has no unambiguous live successor`, deadTarget: isDeadTargetState(resolved.agent) };
+          }
+        }
+        if (redirectedTargetId) {
+          const succAgent = resolved.successorAgentsById?.get(redirectedTargetId);
+          if (succAgent && isOwnerStoppedAgent(succAgent)) {
+            log(id, {
+              ok: true,
+              trigger,
+              skipped: "owner-stopped",
+              reason: "owner-stopped-successor",
+              agentId: cur.target?.agentId,
+              redirectedTo: redirectedTargetId,
+              team,
+              lane,
+              role,
+              message: `${trigger}: skipped: redirected successor ${redirectedTargetId} is owner-stopped`,
+            });
+            if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+            finishIfDone(cur, t);
+            save(fresh);
+            return { skipped: "owner-stopped", reason: "owner-stopped-successor", redirectedTo: redirectedTargetId };
           }
         }
         s = cur;
@@ -1063,6 +1130,52 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
           result = await execute(s, trigger, { allowClassicRedirect, redirectedTargetId });
           entry = { ok: true, trigger, ...result };
         } catch (e) {
+          if (trigger === "schedule" && e?.code === "OWNER_STOPPED") {
+            const skipRes = {
+              skipped: "owner-stopped",
+              reason: "owner-stopped-successor",
+              ...(e.redirectedTo ? { redirectedTo: e.redirectedTo } : {}),
+            };
+            const fresh = load();
+            const cur = fresh.find((x) => x.id === id);
+            if (cur) {
+              const t = now();
+              log(id, {
+                ok: true,
+                trigger,
+                ...skipRes,
+                agentId: cur.target?.agentId,
+                message: `${trigger}: skipped: redirected successor ${e.redirectedTo ?? "?"} is owner-stopped`,
+              });
+              if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+              finishIfDone(cur, t);
+              save(fresh);
+            }
+            return skipRes;
+          }
+          if (trigger === "schedule" && e?.code === "TARGET_LOOKUP_UNAVAILABLE") {
+            const skipRes = {
+              skipped: "target-lookup-unavailable",
+              reason: "target-lookup-unavailable",
+              ...(e.redirectedTo ? { redirectedTo: e.redirectedTo } : {}),
+            };
+            const fresh = load();
+            const cur = fresh.find((x) => x.id === id);
+            if (cur) {
+              const t = now();
+              log(id, {
+                ok: true,
+                trigger,
+                ...skipRes,
+                agentId: cur.target?.agentId,
+                message: `${trigger}: skipped: target-lookup-unavailable (${e.redirectedTo ?? cur.target?.agentId ?? "?"})`,
+              });
+              if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+              finishIfDone(cur, t);
+              save(fresh);
+            }
+            return skipRes;
+          }
           result = { error: String(e?.message ?? e) };
           entry = { ok: false, trigger, message: `${trigger}: failed: ${result.error}`, error: result.error };
           if (isTransientError(e) || isOwnerStoppedAgent(resolved?.agent)) {
