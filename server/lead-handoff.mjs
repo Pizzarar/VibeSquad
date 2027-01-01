@@ -1,3 +1,4 @@
+import { OWNER_STOPPED_LABEL } from "../runner/runner.mjs";
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } from "./studio-scheduler.mjs";
 // idea-3893: from the leaf restart-records.mjs, not restart-coord.mjs, so a broken restart-coord.mjs cannot crash `vs` before `vs restart` reports coord-load-failed.
 import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-records.mjs";
@@ -1656,6 +1657,7 @@ export async function resumePilotLead(agent, roster, refresh, send, { rootDir = 
   return withReplyLane({ ...scope, baseHome }, async lane => {
     const fresh = await refresh(agent.id);
     if (fresh?.id !== agent.id || !liveReplyLead(fresh, scope, loadTeamsRegistry(rootDir))) return;
+    if (String(fresh?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) return;
     if (!lane.targetFor(agent.id).block) return;
     const chips = pilotLaneChipsFor(fresh, roster, { rootDir, baseHome });
     if (!chips) return;
@@ -4038,15 +4040,21 @@ export function createLeadHandoffCoordinator(deps = {}) {
           } catch (err) {
             cappedHandedOff.delete(lead.id);
             const failNow = nowMs();
-            cappedFailedAt.set(lead.id, failNow);
-            const allCappedErr = isAllCappedSpawnError(err);
-            const transportErr = !allCappedErr && isRunnerTransportError(err);
-            const nonQuotaRefusal = !allCappedErr && err?.spawnRefused === true;
+            const deauthorized = /no longer authorized/i.test(String(err?.message ?? ""));
+            if (deauthorized) {
+              cappedFailedAt.delete(lead.id);
+              cappedNextDueAt.delete(lead.id);
+            } else {
+              cappedFailedAt.set(lead.id, failNow);
+            }
+            const allCappedErr = !deauthorized && isAllCappedSpawnError(err);
+            const transportErr = !deauthorized && !allCappedErr && isRunnerTransportError(err);
+            const nonQuotaRefusal = !deauthorized && !allCappedErr && err?.spawnRefused === true;
             const retainRetry = (quotaExit || effectiveRetryIntent) && (allCappedErr || transportErr);
             const nextCount = (activeRetryState?.count ?? 0) + 1;
             const schedule = computeCappedRetryDelayMs(failNow, nextCount, allCappedErr ? (err?.nextResetAt ?? null) : null);
             const nextDueMs = failNow + schedule.delayMs;
-            cappedNextDueAt.set(lead.id, nextDueMs);
+            if (!deauthorized) cappedNextDueAt.set(lead.id, nextDueMs);
             const retryIso = new Date(failNow).toISOString();
             const nextIso = new Date(nextDueMs).toISOString();
             const retryPatch = retainRetry

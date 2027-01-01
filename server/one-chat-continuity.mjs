@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { OWNER_STOPPED_LABEL } from "../runner/runner.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { broadcastWebPush, readPushSubscriptions } from "./push.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
@@ -73,15 +74,22 @@ const keyOf = (teamId, laneId) => `${String(teamId).toLowerCase()}/${String(lane
 const workKeyOf = (teamId, workId) => `${String(teamId).toLowerCase()}::${String(workId)}`;
 const homeOf = (baseHome) => baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 
+export { OWNER_STOPPED_LABEL };
+
+export function isOwnerStopped(agent) {
+  return Boolean(String(agent?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim());
+}
+
 function isWakeableLead(agent) {
   if (!agent) return false;
+  if (isOwnerStopped(agent)) return false;
   const st = String(agent.status ?? "").trim().toLowerCase();
   return st === "idle" || (st === "closed" && agent.resumable === true);
 }
 
 function isDeliverableRecipient(agent) {
   if (!agent || !agent.id) return false;
-  if (!isLiveAgent(agent) || ownerGone(agent)) return false;
+  if (!isLiveAgent(agent) || ownerGone(agent) || isOwnerStopped(agent)) return false;
   const st = String(agent.status ?? "").trim().toLowerCase();
   if (st === "closed" && agent.resumable !== true) return false;
   return true;
@@ -953,7 +961,9 @@ export function createOneChatContinuity({
             allAgents,
             async (id) => {
               if (checkDrained(id, teamId, homeDir, now())) return null;
-              return (await freshAgent(id)) ?? lead;
+              const f = (await freshAgent(id)) ?? lead;
+              if (isOwnerStopped(f)) return null;
+              return f;
             },
             async (msg, sendOpts) => {
               restartSendCalled = true;

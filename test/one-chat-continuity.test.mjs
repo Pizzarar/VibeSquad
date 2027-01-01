@@ -4,10 +4,12 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { OWNER_STOPPED_LABEL, protectedMetaIn } from "../runner/runner.mjs";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { buildContextChips } from "../server/context-chips.mjs";
 import { CAPPED_HANDOFF_LABEL, createLeadHandoffCoordinator, pilotLaneChipsFor, pilotWork } from "../server/lead-handoff.mjs";
-import { createOneChatContinuity, findUnattendedActiveWork, selectLiveLead, startOneChatContinuity } from "../server/one-chat-continuity.mjs";
+import { createOneChatContinuity, findUnattendedActiveWork, isOwnerStopped, selectLiveLead, startOneChatContinuity } from "../server/one-chat-continuity.mjs";
 import { readReplyReceipt, withReplyLane } from "../server/owner-replies.mjs";
 import {
   allocateSlots,
@@ -1974,4 +1976,183 @@ test("M1 (rn-02dab92628f7): resumePilotLead recovers immediately on genuine chan
     assert.equal(sent.length, 1);
     assert.match(sent[0].text, /resumable block/);
   }
+});
+
+test("M1 (rn-610e29c3485f): real owner Stop is durably respected by continuity across pending work, retries, and restarts; explicit resume, routine interrupt, and independent jobs preserved", async (t) => {
+  // Protected label check: agents can never forge or clear vs.owner-stopped.
+  assert.ok(protectedMetaIn({ labels: { [OWNER_STOPPED_LABEL]: "" } })?.some((k) => k.includes(OWNER_STOPPED_LABEL)));
+  assert.ok(protectedMetaIn({ labels: { [OWNER_STOPPED_LABEL]: "2027-01-01T00:00:00.000Z" } })?.some((k) => k.includes(OWNER_STOPPED_LABEL)));
+
+  const { rootDir, homeDir, opts, sent, setAgents, makeLoop } = setup(t, {
+    lanes: [
+      { id: "art", controller: "one-chat" },
+      { id: "code", controller: "one-chat" },
+    ],
+  });
+  let clock = 1_700_000_000_000;
+
+  // Create active + queued work on BOTH lanes, plus a pending owner reply receipt on site/art.
+  const artWork = await createWork({ project: "site", lane: "art", kind: "deliver", state: "active", nextAction: "finish art slice" }, opts);
+  const artQueued = await createWork({ project: "site", lane: "art", kind: "deliver", state: "queued", nextAction: "queued art follow-on" }, opts);
+  const codeWork = await createWork({ project: "site", lane: "code", kind: "explore", state: "active", nextAction: "finish code slice" }, opts);
+  assert.equal(getWork(artWork.workId, opts).state, "active");
+  assert.equal(getWork(artQueued.workId, opts).state, "queued");
+  assert.equal(getWork(codeWork.workId, opts).state, "active");
+
+  const leadArt = mkLead("lead-art", { lane: "art", status: "running", extraLabels: { "vs.handoff-from": "lead-art-0" } });
+  const leadCode = mkLead("lead-code", { lane: "code", status: "idle" });
+  const store = new Map([
+    [leadArt.id, leadArt],
+    [leadCode.id, leadCode],
+  ]);
+
+  await withReplyLane({ teamId: "site", laneId: "art", baseHome: homeDir }, async (lane) => {
+    await lane.deliver({
+      kind: "adopt",
+      agent: leadArt,
+      chips: "# Context chips (art)\n- pending restart reply",
+      text: "Adopted.\n",
+      send: async () => { throw new Error("interrupted"); },
+    }).catch(() => {});
+  });
+
+  // Wire a realistic RunnerBackend for cancelAgent / sendAgentPrompt / refreshAgent.
+  const backend = Object.create(RunnerBackend.prototype);
+  backend.live = { known: store };
+  backend.hooksState = { off: true };
+  backend._rulesRefreshLocks = new Map();
+  backend._rulesHashFallback = new Map();
+  backend._rulesCompactInvalidatedSeq = new Map();
+  backend.fetchAgent = async (id) => {
+    const a = store.get(id);
+    return a ? { agent: { ...a, labels: { ...a.labels } } } : null;
+  };
+  backend.updateLabelsIf = async (id, { labels, ifLabels }) => {
+    const a = store.get(id);
+    if (!a) return { applied: false };
+    for (const [k, allowed] of Object.entries(ifLabels)) {
+      if (!allowed.includes(String(a.labels[k] ?? "").trim())) return { applied: false };
+    }
+    a.labels = { ...a.labels, ...labels };
+    return { applied: true };
+  };
+  backend.rc = {
+    async request(method, path, body, headers) {
+      const m = /^\/agents\/([^/]+)\/(cancel|input|resume)$/.exec(path);
+      assert.ok(m, `unexpected runner path ${method} ${path}`);
+      const [, rawId, action] = m;
+      const id = decodeURIComponent(rawId);
+      const a = store.get(id);
+      if (action === "cancel") {
+        if (headers?.caller?.kind === "agent") throw Object.assign(new Error("forbidden"), { status: 403 });
+        if (a.status !== "running") throw new Error(`agent ${id} is not running`);
+        a.status = "idle";
+        return { ok: true };
+      }
+      if (action === "input") {
+        if (body?.activeTurnBehavior === "interrupt" && a.status === "running") {
+          // Routine interruption cancels active turn and immediately starts the new turn; never sets vs.owner-stopped.
+          a.status = "running";
+        }
+        return { ok: true, delivered: true };
+      }
+      if (action === "resume") {
+        a.status = "idle";
+        return { ok: true };
+      }
+      throw new Error(`unhandled ${action}`);
+    },
+  };
+
+  // 1) Owner clicks Stop on running lead-art -> stamps vs.owner-stopped and transitions to idle.
+  await backend.cancelAgent(leadArt.id, { caller: { kind: "owner" } });
+  assert.equal(leadArt.status, "idle");
+  assert.equal(isOwnerStopped(leadArt), true, "owner Stop durably stamps vs.owner-stopped");
+
+  // Repeated Stop on already-idle lead-art succeeds cleanly (does not throw 'is not running').
+  await backend.cancelAgent(leadArt.id, { caller: { kind: "owner" } });
+  assert.equal(isOwnerStopped(leadArt), true);
+
+  // Sync roster snapshot and run multiple ticks across re-arm windows + simulated restart.
+  const syncAgents = () => setAgents([...store.values()].map((a) => ({ ...a, labels: { ...a.labels } })));
+  syncAgents();
+  const loop1 = makeLoop({ now: () => clock, rearmBaseMs: 60_000, maxWakeAttempts: 2 });
+
+  // First tick: independent lane lead-code wakes normally; stopped lead-art gets ZERO wakes / restart replies.
+  const r1 = await loop1.tick();
+  assert.equal(r1.length, 1);
+  assert.equal(r1[0].leadId, leadCode.id);
+  assert.equal(r1[0].action, "continue");
+  assert.equal(sent.filter((s) => s.id === leadArt.id).length, 0, "stopped lead-art must not wake or receive restart-reply");
+
+  // Advance across multiple retry windows -> lead-art still gets ZERO wakes and ZERO stall escalations.
+  for (let i = 0; i < 6; i++) {
+    clock += 120_000;
+    const res = await loop1.tick();
+    assert.equal(res.filter((r) => r.leadId === leadArt.id).length, 0, `tick ${i}: stopped lead-art stays quiet`);
+  }
+
+  // Simulate server / continuity restart (new loop instance, same state file & durable runner labels).
+  const loop2 = makeLoop({ now: () => clock, rearmBaseMs: 60_000, maxWakeAttempts: 2 });
+  clock += 300_000;
+  const rRestart = await loop2.tick();
+  assert.equal(rRestart.filter((r) => r.leadId === leadArt.id).length, 0, "stopped lead-art stays quiet after restart");
+  assert.equal(sent.filter((s) => s.id === leadArt.id).length, 0);
+
+  // 2) Non-owner agent send must NOT clear vs.owner-stopped.
+  await backend.sendAgentPrompt(leadArt.id, "agent ping", { senderId: "rn-worker-1", owner: false });
+  assert.equal(isOwnerStopped(leadArt), true, "agent send must not clear owner stop");
+
+  // 3) Routine interruption (owner message with activeTurnBehavior='interrupt') on lead-code does NOT set vs.owner-stopped.
+  leadCode.status = "running";
+  await backend.sendAgentPrompt(leadCode.id, "pivot slightly", { owner: true, activeTurnBehavior: "interrupt" });
+  assert.equal(isOwnerStopped(leadCode), false, "routine interruption must not mark owner-stopped");
+
+  // 4) Mid-tick race: owner Stop lands after initial roster read, before final send -> freshAgent check aborts wake!
+  leadCode.status = "idle";
+  syncAgents();
+  const raceLoop = makeLoop({
+    now: () => clock + 600_000,
+    rearmBaseMs: 60_000,
+    freshAgent: async (id) => {
+      if (id === leadCode.id) {
+        return { ...leadCode, labels: { ...leadCode.labels, [OWNER_STOPPED_LABEL]: "2027-01-01T05:30:00.000Z" } };
+      }
+      return store.get(id);
+    },
+  });
+  const sentBeforeRace = sent.length;
+  const rRace = await raceLoop.tick();
+  assert.equal(rRace.filter((r) => r.leadId === leadCode.id).length, 0, "mid-tick owner Stop aborts wake");
+  assert.equal(sent.length, sentBeforeRace);
+
+  // 5) Explicit owner resume via chat message clears vs.owner-stopped -> continuity resumes normally!
+  await backend.sendAgentPrompt(leadArt.id, "resume and continue", { owner: true });
+  assert.equal(isOwnerStopped(leadArt), false, "explicit owner chat clears vs.owner-stopped");
+  syncAgents();
+  clock += 15_000;
+  const rResumed = await loop2.tick();
+  assert.ok(rResumed.some((r) => r.leadId === leadArt.id), "lead-art resumes automatic continuity after explicit owner resume");
+
+  // 6) Explicit owner resume via refreshAgent (Resume button) also clears vs.owner-stopped on closed+resumable lead.
+  leadArt.status = "closed";
+  leadArt.resumable = true;
+  await backend.cancelAgent(leadArt.id, { caller: { kind: "owner" } });
+  assert.equal(isOwnerStopped(leadArt), true);
+  await backend.refreshAgent(leadArt.id, { owner: true });
+  assert.equal(leadArt.status, "idle");
+  assert.equal(isOwnerStopped(leadArt), false, "explicit owner refreshAgent clears vs.owner-stopped");
+
+  // 7) CAS race protection: a newer Stop landing while owner send is in-flight is NOT clobbered.
+  leadArt.labels[OWNER_STOPPED_LABEL] = "2027-01-01T05:00:00.000Z";
+  const origRequest = backend.rc.request;
+  backend.rc.request = async (method, path, body, headers) => {
+    if (path.endsWith("/input")) {
+      // Simulate owner clicking Stop again while input is in-flight.
+      leadArt.labels[OWNER_STOPPED_LABEL] = "2027-01-01T05:01:00.000Z";
+    }
+    return origRequest(method, path, body, headers);
+  };
+  await backend.sendAgentPrompt(leadArt.id, "race msg", { owner: true });
+  assert.equal(leadArt.labels[OWNER_STOPPED_LABEL], "2027-01-01T05:01:00.000Z", "newer concurrent Stop preserved by CAS");
 });

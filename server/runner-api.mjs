@@ -808,7 +808,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             } : {}),
           });
         }
-        else if (action === "cancel") await backend.cancelAgent(id, as);
+        else if (action === "cancel") await backend.cancelAgent(id, caller?.kind === "owner" ? { ...as, owner: true } : as);
         else if (action === "archive") await backend.archiveAgent(id, as);
         else if (action === "unarchive") {
           const force = caller?.kind === "owner" && body?.force === true;
@@ -823,7 +823,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             if (targetTeam && targetTeam !== caller.team) assertTeamCanStart(targetTeam, rootDir);
           }
           // Reopens a lost/parked agent in place (same id and history); status stays "closed" when it is not resumable.
-          const resumeAs = agent ? { caller: { ...as.caller, viaServer: true } } : as;
+          const resumeAs = agent ? { caller: { ...as.caller, viaServer: true } } : (caller?.kind === "owner" ? { ...as, owner: true } : as);
           return sendJson(res, 200, { ok: true, agent: await backend.refreshAgent(id, resumeAs) });
         }
         else if (action === "meta") {

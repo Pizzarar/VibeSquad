@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, watch as fsWatch } from "node:fs";
+import { OWNER_STOPPED_LABEL } from "../runner/runner.mjs";
 import { mergeWakeFields } from "../runner/wake-record.mjs";
 import { restrictedSpawnMeta } from "./spawn-caller.mjs";
 import { mayWake, withoutWakeOrigins, snapshotWake, withWakeOrigins, withExactWakeOrigins } from "./wake-origin.mjs";
@@ -132,9 +133,10 @@ export function startTokenWatcher({
   const runCompact = (agent, opts) => compact.run(agent, opts);
   const buddyCrossing = createCrossingTracker({ lifeCap: Infinity });
 
-  const hasPendingCappedRetry = (a) => Boolean(a && (hasCappedRetryIntent(a.labels) || transportRetryLeads.has(a.id)));
+  const isOwnerStopped = (a) => Boolean(String(a?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim());
+  const hasPendingCappedRetry = (a) => Boolean(a && !isOwnerStopped(a) && (hasCappedRetryIntent(a.labels) || transportRetryLeads.has(a.id)));
   const isClosedQuotaLead = (a, quota = null) =>
-    Boolean(a && !a.archivedAt && a.status === "closed" && effectiveAgentRole({ labels: a.labels ?? {} }) === "lead" &&
+    Boolean(a && !a.archivedAt && !isOwnerStopped(a) && a.status === "closed" && effectiveAgentRole({ labels: a.labels ?? {} }) === "lead" &&
       (Boolean(quota) || hasPendingCappedRetry(a)));
 
   // A handoff can message a successor or a worker. Recheck the initiating
@@ -145,9 +147,9 @@ export function startTokenWatcher({
     if (distinguishTransient && fetched === undefined && id.startsWith("rn-")) return undefined;
     const fresh = fetched ?? (id.startsWith("rn-") ? null : fallback);
     const cached = live.get(id);
-    if (stopped || !canAutomate(id, fresh) || fresh.archivedAt || (!allowClosed && fresh.status === "closed") ||
+    if (stopped || !canAutomate(id, fresh) || fresh.archivedAt || isOwnerStopped(fresh) || (!allowClosed && fresh.status === "closed") ||
         (allowClosed && (isRetiredRole(fresh.labels?.role) || (fresh.status === "closed" && !quotaExit && !hasPendingCappedRetry(fresh)))) ||
-        (cached && !canAutomate(id, cached))) return null;
+        (cached && (!canAutomate(id, cached) || isOwnerStopped(cached)))) return null;
     return fresh;
   }
 
@@ -1064,6 +1066,12 @@ export function startTokenWatcher({
         clearRetryTimer(agent.id);
       }
       reviveCappedPredecessor(agent, false);
+      if (isOwnerStopped(agent)) {
+        cancelLeadCappedRetry(agent.id, agent, "capped retry clear (owner-stopped)").catch((e) =>
+          console.warn(`[vibesquad] owner-stopped capped-retry ${agent.id}: ${e?.message ?? e}`),
+        );
+        continue;
+      }
       const isLeadQuota = Boolean(leadQuotaExit && isLeadEventAgent(agent));
       let cancelledLeadRetry = false;
       if (ev.kind === "turn_ended" && !isLeadQuota) {
