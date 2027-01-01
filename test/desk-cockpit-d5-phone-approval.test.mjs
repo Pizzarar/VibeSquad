@@ -148,11 +148,30 @@ test("320px Android Shell v2 approval slides, survives real tab switch to Try, u
     await card.getByText("Authorized r3 ✓", { exact: true }).first().waitFor();
     assert.deepEqual(writes.map(body => [body.revision, body.targetSha]), [[2, "a".repeat(40)], [3, "b".repeat(40)]]);
     await page.getByTestId("phone-more").click();
-    await page.getByRole("button", { name: "Back to Classic" }).click();
-    await page.getByRole("tablist", { name: "Cockpit surfaces" }).waitFor();
+    const oldLook = page.getByRole("button", { name: "Old look", exact: true });
+    await oldLook.waitFor();
+    assert.equal(await oldLook.getAttribute("data-testid"), "phone-shell-toggle");
+    await oldLook.click();
+    const classicTabs = page.getByRole("tablist", { name: "Cockpit surfaces", exact: true });
+    await classicTabs.waitFor();
+    await tabs.waitFor({ state: "detached" });
+    assert.deepEqual(await page.evaluate(() => ({
+      shell: localStorage.getItem("vs.shell"),
+      skin: localStorage.getItem("vs.skin"),
+      dataSkin: document.documentElement.dataset.skin ?? null,
+    })), { shell: "classic", skin: "off", dataSkin: null });
     await page.getByTestId("phone-more").click();
-    await page.getByRole("button", { name: "Try Shell v2" }).click();
+    const tryShellV2 = page.getByRole("button", { name: "Try Shell v2", exact: true });
+    await tryShellV2.waitFor();
+    assert.equal(await tryShellV2.getAttribute("data-testid"), "phone-shell-toggle");
+    await tryShellV2.click();
     await tabs.waitFor();
+    await classicTabs.waitFor({ state: "detached" });
+    assert.deepEqual(await page.evaluate(() => ({
+      shell: localStorage.getItem("vs.shell"),
+      skin: localStorage.getItem("vs.skin"),
+      dataSkin: document.documentElement.dataset.skin ?? null,
+    })), { shell: "v2", skin: "final-mock", dataSkin: "final-mock" });
   });
 });
 
