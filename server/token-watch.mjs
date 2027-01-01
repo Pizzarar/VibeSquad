@@ -6,7 +6,7 @@ import { mayWake, withoutWakeOrigins, snapshotWake, withWakeOrigins, withExactWa
 // with 250k/300k successor handoff, and Buddy compact-first at 150k with automatic restart at 250k (no lead wrap-up nudge
 // or Buddy 80k warning), from the runner's usage-bearing "agent" upserts. Idempotent through labels across restarts/replays.
 import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
-import { effectiveAgentRole, isRetiredAgent } from "./identity.mjs";
+import { effectiveAgentRole, isRetiredAgent, isRetiredRole } from "./identity.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -115,20 +115,26 @@ export function startTokenWatcher({
   const runCompact = (agent, opts) => compact.run(agent, opts);
   const buddyCrossing = createCrossingTracker({ lifeCap: Infinity });
 
+  const isClosedQuotaLead = (a, quota = null) =>
+    Boolean(a && !a.archivedAt && a.status === "closed" && effectiveAgentRole({ labels: a.labels ?? {} }) === "lead" &&
+      (Boolean(quota) || a.labels?.[CAPPED_HANDOFF_LABEL] === "1"));
+
   // A handoff can message a successor or a worker. Recheck the initiating
   // Lead across coordinator awaits, independently of the destination.
   const leadSource = new AsyncLocalStorage();
-  async function automationSnapshot(id, fallback) {
+  async function automationSnapshot(id, fallback, { allowClosed = false } = {}) {
     const fresh = await readFreshAgent(id) ?? (id.startsWith("rn-") ? null : fallback);
     const cached = live.get(id);
-    if (stopped || !canAutomate(id, fresh) || fresh.archivedAt || fresh.status === "closed" ||
-        (cached && !canAutomate(id, cached))) return null;
+    if (stopped || !canAutomate(id, fresh) || fresh.archivedAt || (!allowClosed && fresh.status === "closed") ||
+        (allowClosed && isRetiredRole(fresh.labels?.role)) || (cached && !canAutomate(id, cached))) return null;
     return fresh;
   }
 
   async function leadAction(run) {
-    const source = leadSource.getStore();
-    const fresh = source && await automationSnapshot(source.id, source);
+    const store = leadSource.getStore();
+    const source = store?.agent ?? store;
+    const allowClosed = Boolean(store?.allowClosed);
+    const fresh = source && await automationSnapshot(source.id, source, { allowClosed });
     if (!fresh) throw new Error("Lead automation source no longer authorized");
     return withWakeOrigins(snapshotWake(source.id, fresh), run);
   }
@@ -362,20 +368,23 @@ export function startTokenWatcher({
     return withExactWakeOrigins(snapshotWake(agent?.id, agent), () => evaluateSnapshot(agent, opts));
   }
 
-  async function evaluateSnapshot(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false } = {}) {
-    if (!agent?.id || agent.archivedAt || agent.status === "closed") return { role: "skip" };
+  async function evaluateSnapshot(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false, quotaExhausted = null } = {}) {
+    if (!agent?.id || agent.archivedAt) return { role: "skip" };
+    const allowClosedLeadQuota = isClosedQuotaLead(agent, quotaExhausted);
+    if (agent.status === "closed" && !allowClosedLeadQuota) return { role: "skip" };
+    const role = allowClosedLeadQuota ? "lead" : effectiveAgentRole(agent);
     // B11a: an asleep Squad gets no automated nudge, handoff, compaction or Buddy restart (nothing is killed); the next usage
     // event after a wake evaluates it as usual.
     if (isAsleep(agent)) return { role: "skip", asleep: true };
-    const role = effectiveAgentRole(agent);
     // The worker guard records metrics only, including for Review workers.
     if ((role === "lead" || role === "brainstorm") && !canAutomate(agent.id, agent)) return { role: "skip" };
     if (role === "lead") {
       // Includes hard-cap and claim timers, and orphaned predecessor retries.
-      const fresh = await automationSnapshot(agent.id, agent);
+      const fresh = await automationSnapshot(agent.id, agent, { allowClosed: allowClosedLeadQuota });
       if (!fresh) return { role: "skip" };
-      const result = await leadSource.run(agent, () =>
-        withWakeOrigins(snapshotWake(agent.id, fresh), () => coord.evaluateLead(agent)));
+      const evalOpts = quotaExhausted ? { quotaExit: true, quotaExhausted } : undefined;
+      const result = await leadSource.run({ agent, allowClosed: allowClosedLeadQuota }, () =>
+        withWakeOrigins(snapshotWake(agent.id, fresh), () => coord.evaluateLead(agent, evalOpts)));
       // idea-2910 r3 (H1): a capped stamp claimed elsewhere (another process, or this one before a restart) is kept while its spawn
       // may still create. A capped lead sends no upserts of its own, so it is re-checked once that claim window is up.
       if (result?.claimPending && Number.isFinite(result.recheckInMs)) armClaimTimer(agent.id, result.recheckInMs);
@@ -395,6 +404,7 @@ export function startTokenWatcher({
   // r16: runner read inside evaluateBuddy decides; live is only for busy state and presence.
   const recheck = new Set();
   const leadRecheck = new Set(); // idea-2910 r2: leads to re-run once their busy evaluation ends (lost capped successor)
+  const pendingLeadQuota = new Map(); // agentId -> quotaExhausted payload queued while an earlier evaluation is in flight
   function runEvaluate(agent, source, opts) {
     if (stopped) return;
     busy.add(agent.id);
@@ -415,8 +425,13 @@ export function startTokenWatcher({
         if (stopped) return;
         const retry = leadRecheck.delete(agent.id);
         const cur = recheck.delete(agent.id) ? live.get(agent.id) : null;
-        if (!cur) return;
-        if (retry) { runEvaluate(cur, "agent", { planRetry }); return; }
+        if (!cur) { pendingLeadQuota.delete(agent.id); return; }
+        if (retry) {
+          const queuedQuota = pendingLeadQuota.get(agent.id);
+          pendingLeadQuota.delete(agent.id);
+          runEvaluate(cur, "agent", { planRetry, ...(queuedQuota ? { quotaExhausted: queuedQuota } : {}) });
+          return;
+        }
         if (isLiveBuddy(cur) && !restarted.has(cur.id) && !cooldownTimers.has(cur.id) && !retryTimers.has(cur.id)) {
           // Only a newer Buddy upsert may stand in for a failed plan refresh.
           runEvaluate(cur, "agent", { planRetry, recheck: !planRetry || cur !== agent, afterCompactBelowCap: compactedBelowCap });
@@ -432,7 +447,7 @@ export function startTokenWatcher({
     if (!fromId || fromId === succ.id || !canAutomate(succ.id, succ)) return;
     if (!removed && !succ.archivedAt && !isRetiredAgent(succ) && effectiveAgentRole(succ) === "lead") return;
     const pred = live.get(fromId);
-    if (!pred || pred.archivedAt || effectiveAgentRole(pred) !== "lead" || pred.labels?.[CAPPED_HANDOFF_LABEL] !== "1") return;
+    if (!pred || pred.archivedAt || (effectiveAgentRole(pred) !== "lead" && !isClosedQuotaLead(pred)) || pred.labels?.[CAPPED_HANDOFF_LABEL] !== "1") return;
     if (busy.has(fromId)) { recheck.add(fromId); leadRecheck.add(fromId); return; }
     runEvaluate(pred, "agent");
   }
@@ -594,20 +609,26 @@ export function startTokenWatcher({
   }
 
   const stop = runner.subscribeEvents((ev) => {
+    const leadQuotaExit =
+      ev.kind === "turn_ended" && ev.outcome?.kind === "failed"
+        ? (ev.outcome.error?.quotaExhausted || (ev.outcome.error?.quota === true ? true : null))
+        : null;
+    const isLeadEventAgent = (a) => effectiveAgentRole(a) === "lead" || isClosedQuotaLead(a, leadQuotaExit);
     const agents =
       ev.kind === "roster"
         ? ev.agents ?? []
         : ev.kind === "agent" && ev.agent
           ? [ev.agent]
-          : ev.kind === "turn_ended" && ev.agent?.id && (restartWaiting.has(ev.agent.id) || effectiveAgentRole(ev.agent) === "lead")
+          : ev.kind === "turn_ended" && ev.agent?.id && (restartWaiting.has(ev.agent.id) || isLeadEventAgent(ev.agent))
             ? [ev.agent]
-            : ev.kind === "turn_ended" && ev.agentId && effectiveAgentRole(live.get(ev.agentId)) === "lead"
+            : ev.kind === "turn_ended" && ev.agentId && isLeadEventAgent(live.get(ev.agentId))
               ? [live.get(ev.agentId)]
             : [];
     if (ev.kind === "remove") {
       const gone = live.get(ev.agentId);
       live.delete(ev.agentId);
       restartWaiting.delete(ev.agentId);
+      pendingLeadQuota.delete(ev.agentId);
       autoCompactPending.delete(ev.agentId);
       recordedBuddyAutoCompactSeq.delete(ev.agentId);
       if (typeof coord.clearLeadAutoCompactState === "function") coord.clearLeadAutoCompactState(ev.agentId);
@@ -679,8 +700,16 @@ export function startTokenWatcher({
         clearRetryTimer(agent.id);
       }
       reviveCappedPredecessor(agent, false);
+      const isLeadQuota = Boolean(leadQuotaExit && isLeadEventAgent(agent));
+      if (ev.kind === "turn_ended" && !isLeadQuota) pendingLeadQuota.delete(agent.id);
       if (busy.has(agent.id)) {
         if (source === "roster") workers.observeWorker(agent); // still baseline a worker whose upsert is mid-evaluation (sync, never sends)
+        // A quota-exhausted turn_ended often lands right behind its agent upsert while that evaluation is still in flight.
+        if (isLeadQuota) {
+          pendingLeadQuota.set(agent.id, leadQuotaExit);
+          recheck.add(agent.id);
+          leadRecheck.add(agent.id);
+        }
         // An idle edge or token jump can arrive while the previous snapshot
         // is being evaluated. Replay the latest once, ignoring label-only echoes.
         if (effectiveAgentRole(agent) === "lead" && isIdleForCompact(agent) &&
@@ -698,13 +727,14 @@ export function startTokenWatcher({
         }
         continue; // one evaluation per agent at a time; the next usage event re-checks
       }
-      runEvaluate(agent, source);
+      runEvaluate(agent, source, isLeadQuota ? { quotaExhausted: leadQuotaExit } : undefined);
     }
   });
   const stopAll = () => {
     stopped = true;
     recheck.clear();
     leadRecheck.clear();
+    pendingLeadQuota.clear();
     for (const t of claimTimers.values()) clearTimeout(t);
     claimTimers.clear();
     for (const { timer } of compactWaitTimers.values()) clearTimeout(timer);
