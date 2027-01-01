@@ -3663,8 +3663,36 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
       return options.quotaExit === true || qe === true;
     })();
+    const ownerStopped = Boolean(String(labels[OWNER_STOPPED_LABEL] ?? "").trim());
     const retryState = parseCappedRetryState(labels);
     const hasQuotaRetryIntent = retryState !== null;
+    const clearCappedRetry = async (what = "capped retry clear") => {
+      if (!retryState) return false;
+      const clearPatch = { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "", [CAPPED_RETRY_NEXT_LABEL]: "" };
+      const pin = {
+        [CAPPED_RETRY_AT_LABEL]: [retryState.at],
+        [CAPPED_RETRY_COUNT_LABEL]: [String(labels[CAPPED_RETRY_COUNT_LABEL] ?? "").trim()],
+        [CAPPED_RETRY_NEXT_LABEL]: [String(labels[CAPPED_RETRY_NEXT_LABEL] ?? "").trim()],
+      };
+      const cleared = await patchLeadLabels(lead, clearPatch, { pin, what })
+        .catch((e) => { console.warn(`[vibesquad] ${what} ${lead.id}: ${e?.message ?? e}`); return false; });
+      if (cleared) labels = { ...labels, ...clearPatch };
+      return cleared;
+    };
+    if (ownerStopped && !lead.archivedAt && !isRetiredRole(labels.role)) {
+      postCompactWaitSince.delete(lead.id);
+      cappedFailedAt.delete(lead.id);
+      cappedNextDueAt.delete(lead.id);
+      let clearedRetryLabels = null;
+      if (hasQuotaRetryIntent) {
+        const cleared = await clearCappedRetry("capped retry clear (owner-stopped)");
+        if (cleared) {
+          clearedRetryLabels = { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "", [CAPPED_RETRY_NEXT_LABEL]: "" };
+          retryClearBox.labels = clearedRetryLabels;
+        }
+      }
+      return { stage: "stopped", triggered: false, ...(clearedRetryLabels ? { retryLabels: clearedRetryLabels } : {}) };
+    }
     const closedQuotaLead = isRetiredAgent(lead) && !lead.archivedAt && !isRetiredRole(labels.role) &&
       lead.status === "closed" && (quotaExit || hasQuotaRetryIntent);
     if (isRetiredAgent(lead) && !closedQuotaLead) {
@@ -3775,23 +3803,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // verified quota exit or durable recovery intent (handoff-capped-retry-at), never for an idle lead or an orphan stamp on a
     // closed lead. When all routes are capped on a verified quota failure, durable recovery intent is retained and re-evaluated
     // boundedly after cappedRetryMs.
-    const clearCappedRetry = async (what = "capped retry clear") => {
-      if (!retryState) return false;
-      const clearPatch = { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "", [CAPPED_RETRY_NEXT_LABEL]: "" };
-      const pin = {
-        [CAPPED_RETRY_AT_LABEL]: [retryState.at],
-        [CAPPED_RETRY_COUNT_LABEL]: [String(labels[CAPPED_RETRY_COUNT_LABEL] ?? "").trim()],
-        [CAPPED_RETRY_NEXT_LABEL]: [String(labels[CAPPED_RETRY_NEXT_LABEL] ?? "").trim()],
-      };
-      const cleared = await patchLeadLabels(lead, clearPatch, { pin, what })
-        .catch((e) => { console.warn(`[vibesquad] ${what} ${lead.id}: ${e?.message ?? e}`); return false; });
-      if (cleared) labels = { ...labels, ...clearPatch };
-      return cleared;
-    };
-    // L4: a resumed live lead (no longer closed/error, and not currently failing on quota) that still carries
-    // stale capped-retry intent clears it promptly and continues through normal compaction/handoff checks in the
-    // same evaluation instead of waiting out cooldown or skipping a cycle.
-    const resumedWithRetryIntent = hasQuotaRetryIntent && !quotaExit && status !== "closed" && status !== "error";
+    // L4 / idea-4729 M1: only an actively running/queued turn (midTurn) proves a lead resumed on its own;
+    // a persistent lead whose turn failed on quota rests in status="idle" and MUST preserve durable capped-retry
+    // intent until an eligible retry runs or a legitimate cancellation (owner Stop, completed/cancelled turn,
+    // successor/superseded, retired/archived) clears it.
+    const resumedWithRetryIntent = hasQuotaRetryIntent && !quotaExit && midTurn;
     let clearedRetryLabels = null;
     if (resumedWithRetryIntent) {
       cappedFailedAt.delete(lead.id);
@@ -3971,7 +3987,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         ? (typeof deps.leadCapped === "function" ? deps.leadCapped(lead) : leadProviderCapped(lead, capOptions(), deps.profilesPath))
         : null;
       const shouldSpawnCapped = Boolean(
-        cap?.capped || (effectiveRetryIntent && !otherSpawn && !inCooldown && (lead.status === "closed" || lead.status === "error")),
+        cap?.capped || (effectiveRetryIntent && !otherSpawn && !inCooldown),
       );
       if (shouldSpawnCapped && (!handoffAsked || (await cappedSuccessorOf(lead, slotKey)) === null)) {
         // r3 (H1): the process-wide claim, taken synchronously (no await since the checks above) and before the stamp is visible:

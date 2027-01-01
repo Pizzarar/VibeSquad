@@ -1330,7 +1330,7 @@ test("idea-4692 L4: resumed lead clears stale retry intent promptly during coold
   });
   const coordinator = h.makeCoordinator();
   const lead = h.addLead("rn-lead-l4-resumed", {
-    status: "idle",
+    status: "running",
     labels: {
       [CAPPED_RETRY_AT_LABEL]: new Date(startMs).toISOString(),
       [CAPPED_RETRY_COUNT_LABEL]: "3",
@@ -1338,15 +1338,14 @@ test("idea-4692 L4: resumed lead clears stale retry intent promptly during coold
     },
   });
 
-  // Still inside cooldown (only 5s elapsed of 10m), lead has resumed (status=idle) and is at flagTokens:
-  // must clear retry intent IMMEDIATELY and run compaction in the SAME evaluation (no cooldown wait, no skipped cycle).
+  // Still inside cooldown (only 5s elapsed of 10m), lead has actively resumed (status=running):
+  // must clear retry intent IMMEDIATELY without remaining in capped-retry cooldown.
   clock += 5_000;
   const res = await coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 5_000 });
   assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "", "retry-at cleared immediately on resumed lead");
   assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "", "retry-count cleared immediately on resumed lead");
   assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_NEXT_LABEL], "", "retry-next cleared immediately on resumed lead");
   assert.equal(res.cappedRetryPending, undefined, "must not remain in capped-retry cooldown");
-  assert.equal(h.compactCalls.length, 1, "normal compaction ran in the SAME evaluation without skipping a cycle");
 
   // Also test resumed lead at >= hardCapTokens during cooldown -> Stage 4 hard-300 runs immediately in the SAME evaluation.
   const leadHard = h.addLead("rn-lead-l4-resumed-hard", {
@@ -1363,7 +1362,7 @@ test("idea-4692 L4: resumed lead clears stale retry intent promptly during coold
   assert.equal(resHard.triggered, true);
   assert.equal(h.created.length, 1);
 
-  // And via token-watch: turn_ended completed clears durable retry intent promptly.
+  // And via token-watch: turn_ended completed on idle lead at flagTokens clears durable retry intent promptly and runs compaction.
   const runner = makeMockRunner(h);
   const leadDone = h.addLead("rn-lead-l4-completed", {
     status: "idle",
@@ -1373,11 +1372,26 @@ test("idea-4692 L4: resumed lead clears stale retry intent promptly during coold
       [CAPPED_RETRY_NEXT_LABEL]: new Date(startMs + CAPPED_RETRY_MS).toISOString(),
     },
   });
-  const w = startTokenWatcher({ runner, rootDir: h.dir, baseHome: h.vsHome, profilesPath: h.profilesPath, readEvents: () => [] });
+  leadDone.lastUsage = { contextWindowUsedTokens: LEAD_FLAG_DEFAULT + 5_000, inputTokens: LEAD_FLAG_DEFAULT + 5_000 };
+  const compactRan = [];
+  const w = startTokenWatcher({
+    runner,
+    rootDir: h.dir,
+    baseHome: h.vsHome,
+    profilesPath: h.profilesPath,
+    readEvents: () => [],
+    compactor: {
+      run: async (agent, opts) => {
+        compactRan.push({ id: agent.id, cap: opts.cap });
+        return { outcome: "ok", before: opts.cap, after: 40_000 };
+      },
+    },
+  });
   t.after(() => w.stop());
   runner.emit({ kind: "turn_ended", agentId: leadDone.id, agent: leadDone, outcome: { kind: "completed" } });
-  await waitUntil(() => h.agents.get(leadDone.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
+  await waitUntil(() => h.agents.get(leadDone.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "" && compactRan.length >= 1);
   assert.equal(h.agents.get(leadDone.id).labels[CAPPED_RETRY_AT_LABEL], "", "turn completed cleared durable retry intent");
+  assert.equal(compactRan.length, 1, "normal compaction ran after completed turn cleared retry intent");
 });
 
 test("rn-610e29c3485f L1 + L3: owner Stop cancels in-memory transportRetryLeads on closed lead and aborts mid-spawn quota-exit handoff, preserving normal quota fallback after resume", async (t) => {
@@ -1519,5 +1533,151 @@ test("rn-610e29c3485f L1 + L3: owner Stop cancels in-memory transportRetryLeads 
     });
     await waitUntil(() => h.created.length >= 1);
     assert.equal(h.created.length, 1, "quota fallback works normally after explicit owner resume");
+  });
+});
+
+test("idea-4729 rn-f1cf1d1644db M1: idle lead preserves durable capped retry until eligible retry or legitimate cancellation (owner Stop, successor, sleep)", async (t) => {
+  await t.test("idle lead preserves durable retry across upserts and recovers once when another provider OR its own provider clears", async (st) => {
+    for (const clearedProvider of ["codex", "claude"]) {
+      await st.test(`cleared=${clearedProvider}`, async (sst) => {
+        sst.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2027-01-02T00:00:00.000Z") });
+        const h = makeHarness(sst, { oneChat: true });
+        writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED, Date.now()), "utf8");
+        const lead = h.addLead(`rn-lead-idle-retry-${clearedProvider}`, { status: "idle" });
+        const runner = makeMockRunner(h);
+
+        const w = startTokenWatcher({
+          runner,
+          rootDir: h.dir,
+          baseHome: h.vsHome,
+          profilesPath: h.profilesPath,
+          readEvents: () => [],
+          watchCapSignals: false,
+        });
+        sst.after(() => w.stop());
+
+        // Quota-failed turn on persistent idle lead when all providers are capped -> writes durable retry intent.
+        runner.emit({
+          kind: "turn_ended",
+          agentId: lead.id,
+          agent: lead,
+          outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(lead) } },
+        });
+        await waitUntil(() => h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_COUNT_LABEL] === "1");
+        const savedAt = h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL];
+        assert.ok(savedAt, "durable retry-at persisted on idle lead");
+        assert.equal(h.created.length, 0);
+
+        // Subsequent idle agent upserts during cooldown MUST NOT wipe durable retry intent.
+        sst.mock.timers.tick(5_000);
+        runner.emit({ kind: "agent", agent: h.agents.get(lead.id) });
+        await flush();
+        assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], savedAt, "idle upsert preserves retry-at");
+        assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "1", "idle upsert preserves retry-count");
+        assert.equal(h.created.length, 0);
+
+        // Clear one provider (either alternate codex or lead's own claude) and advance past cooldown -> recovers ONCE.
+        writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED.filter((p) => p !== clearedProvider), Date.now()), "utf8");
+        sst.mock.timers.tick(CAPPED_RETRY_MS + 1_000);
+        await waitUntil(() => h.created.length >= 1 && h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
+        assert.equal(h.created.length, 1, `idle lead recovered once when ${clearedProvider} became eligible`);
+        assert.equal(h.agents.get(h.created[0].id).provider, clearedProvider);
+        assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "", "retry-at cleared after eligible recovery");
+        assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "");
+        assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_NEXT_LABEL], "");
+      });
+    }
+  });
+
+  await t.test("idle lead with durable capped retry respects owner Stop, existing successor, and Squad sleep", async (st) => {
+    // 1) Owner Stop (both direct evaluateLead and token-watch) clears durable retry and never revives.
+    const startMs = Date.parse("2027-01-02T01:00:00.000Z");
+    const hStop = makeHarness(st, {
+      oneChat: true,
+      extraDeps: { now: () => startMs + CAPPED_RETRY_MS + 5_000, cappedProviders: [] },
+    });
+    const coordStop = hStop.makeCoordinator();
+    const stoppedIdle = hStop.addLead("rn-lead-idle-owner-stop", {
+      status: "idle",
+      labels: {
+        [OWNER_STOPPED_LABEL]: new Date(startMs + 1_000).toISOString(),
+        [CAPPED_RETRY_AT_LABEL]: new Date(startMs).toISOString(),
+        [CAPPED_RETRY_COUNT_LABEL]: "2",
+        [CAPPED_RETRY_NEXT_LABEL]: new Date(startMs + CAPPED_RETRY_MS).toISOString(),
+      },
+    });
+    const stopRes = await coordStop.evaluateLead(stoppedIdle, { usedTokens: EARLY_TOKENS });
+    assert.equal(stopRes.stage, "stopped");
+    assert.equal(stopRes.triggered, false);
+    assert.equal(hStop.created.length, 0, "owner-stopped idle lead must never spawn");
+    assert.equal(hStop.agents.get(stoppedIdle.id).labels[CAPPED_RETRY_AT_LABEL], "", "owner Stop cleared durable retry-at");
+    assert.equal(hStop.agents.get(stoppedIdle.id).labels[CAPPED_RETRY_COUNT_LABEL], "");
+    assert.equal(hStop.agents.get(stoppedIdle.id).labels[CAPPED_RETRY_NEXT_LABEL], "");
+
+    // 2) Existing live successor / superseded lane lead clears durable retry on idle lead without spawning.
+    const hSucc = makeHarness(st, {
+      oneChat: true,
+      extraDeps: { now: () => startMs + CAPPED_RETRY_MS + 5_000, cappedProviders: [] },
+    });
+    const coordSucc = hSucc.makeCoordinator();
+    const supersededIdle = hSucc.addLead("rn-lead-idle-superseded", {
+      status: "idle",
+      labels: {
+        [CAPPED_RETRY_AT_LABEL]: new Date(startMs).toISOString(),
+        [CAPPED_RETRY_COUNT_LABEL]: "2",
+        [CAPPED_RETRY_NEXT_LABEL]: new Date(startMs + CAPPED_RETRY_MS).toISOString(),
+      },
+    });
+    const succLead = hSucc.addLead("rn-lead-idle-successor", {
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      status: "idle",
+      labels: { ord: "2", "vs.handoff-from": supersededIdle.id },
+    });
+    const succRes = await coordSucc.evaluateLead(supersededIdle, { usedTokens: EARLY_TOKENS });
+    assert.equal(succRes.stage, "capped");
+    assert.equal(succRes.triggered, false);
+    assert.equal(succRes.supersededBy, succLead.id);
+    assert.equal(hSucc.created.length, 0, "idle lead with existing successor must never spawn duplicate");
+    assert.equal(hSucc.agents.get(supersededIdle.id).labels[CAPPED_RETRY_AT_LABEL], "", "superseded idle lead cleared durable retry");
+
+    // 3) Squad sleep pauses idle lead retry without spawning, preserves durable retry, and recovers once on wake.
+    st.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2027-01-02T02:00:00.000Z") });
+    const hSleep = makeHarness(st, { oneChat: true });
+    writeFileSync(hSleep.capsPath, makeCapsFile(ALL_CAPPED, Date.now()), "utf8");
+    const sleepIdle = hSleep.addLead("rn-lead-idle-sleep", { status: "idle" });
+    let asleep = false;
+    const runner = makeMockRunner(hSleep);
+    const w = startTokenWatcher({
+      runner,
+      rootDir: hSleep.dir,
+      baseHome: hSleep.vsHome,
+      profilesPath: hSleep.profilesPath,
+      readEvents: () => [],
+      isAsleep: () => asleep,
+      watchCapSignals: false,
+    });
+    st.after(() => w.stop());
+
+    runner.emit({
+      kind: "turn_ended",
+      agentId: sleepIdle.id,
+      agent: sleepIdle,
+      outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(sleepIdle) } },
+    });
+    await waitUntil(() => hSleep.agents.get(sleepIdle.id)?.labels?.[CAPPED_RETRY_COUNT_LABEL] === "1");
+
+    asleep = true;
+    writeFileSync(hSleep.capsPath, makeCapsFile([], Date.now()), "utf8");
+    st.mock.timers.tick(CAPPED_RETRY_MS * 3);
+    await flush();
+    assert.equal(hSleep.created.length, 0, "idle lead must not spawn while Squad is asleep");
+    assert.ok(hSleep.agents.get(sleepIdle.id).labels[CAPPED_RETRY_AT_LABEL], "durable retry preserved across sleep on idle lead");
+
+    asleep = false;
+    st.mock.timers.tick(CAPPED_RETRY_MS + 1_000);
+    await waitUntil(() => hSleep.created.length >= 1 && hSleep.agents.get(sleepIdle.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
+    assert.equal(hSleep.created.length, 1, "idle lead recovered once after Squad woke");
+    assert.equal(hSleep.agents.get(sleepIdle.id).labels[CAPPED_RETRY_AT_LABEL], "");
   });
 });
