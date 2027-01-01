@@ -7,7 +7,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
-import { findAuditLane, readTeamsConfig } from "./identity.mjs";
+import { findAuditLane, isDigestAgent, isHubLane, readTeamsConfig, resolveAgentIdentity } from "./identity.mjs";
+import { loadRegistry, resolveLane, resolveTeam } from "./registry-resolve.mjs";
+import { effectiveLaneController, projectControllerOf } from "./teams-file.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL, ROLE_TABLE } from "./role-route.mjs";
 import crypto from "node:crypto";
@@ -155,6 +157,72 @@ const isValidSchedulesDoc = (data) =>
   Array.isArray(data.schedules) &&
   (data.deletedSeeds === undefined || Array.isArray(data.deletedSeeds));
 
+const LEGACY_PERSISTENT_ROLES = new Set([
+  "lead",
+  "brainstorm",
+  "buddy",
+  "former-lead",
+  "former-brainstorm",
+  "former-buddy",
+]);
+
+/**
+ * Determine whether an automatic (`trigger === "schedule"`) wake for an existing `agent` or `self`
+ * target points at a stale non-hub persistent lead or Buddy under One Chat.
+ *
+ * Returns `null` when allowed, or `{ reason, team, lane, role, message }` when suppressed.
+ * Preserves actual project leads (hub lane or project-only One Chat scope), temporary specialists,
+ * workers, explicit Classic overrides, and Classic/faulted registries.
+ */
+export function classifyLegacyOneChatScheduleWake(target, teamsCfg) {
+  if (!target || (target.type !== "agent" && target.type !== "self")) return null;
+  const labels = target.labels ?? {};
+  if (labels.specialistTeam || labels.specialistRole) return null;
+  if (isDigestAgent(labels)) return null;
+  const role = String(target.role ?? labels.role ?? "").trim().toLowerCase();
+  if (!LEGACY_PERSISTENT_ROLES.has(role)) return null;
+
+  const reg = loadRegistry(teamsCfg);
+  if (reg.faulted) return null;
+
+  const teamId = String(target.team ?? "").trim();
+  const laneId = String(target.lane ?? "").trim();
+  if (!teamId) return null;
+
+  const teamHit = resolveTeam(reg, teamId);
+  if (teamHit.kind !== "found") return null;
+  const team = teamHit.team;
+
+  if (laneId) {
+    const laneHit = resolveLane(reg, team.id, laneId);
+    if (laneHit.kind === "found") {
+      if (isHubLane(laneHit.team, laneHit.lane)) return null;
+      if (effectiveLaneController(laneHit.team, laneHit.lane) !== "one-chat") return null;
+      return {
+        reason: "legacy-one-chat-non-hub-seat",
+        team: laneHit.team.id,
+        lane: laneHit.lane.id,
+        role,
+        message: `suppressed stale legacy ${role} wake in ${laneHit.team.id}/${laneHit.lane.id} (one-chat active)`,
+      };
+    }
+    // Unregistered / removed legacy lane under project-level One Chat: preserve only the project hub scope.
+    if (projectControllerOf(team.id, reg) !== "one-chat") return null;
+    const hasExplicitHub = (team.lanes ?? []).some((l) => l?.hub === true);
+    const isProjectHubScope = !hasExplicitHub && laneId.toLowerCase() === team.id.toLowerCase();
+    if (isProjectHubScope) return null;
+    return {
+      reason: "legacy-one-chat-non-hub-seat",
+      team: team.id,
+      lane: laneId,
+      role,
+      message: `suppressed stale legacy ${role} wake in ${team.id}/${laneId} (one-chat active)`,
+    };
+  }
+
+  return null;
+}
+
 export const AUDIT_PROMPT = "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.";
 /** Audits make judgment calls and report their findings. Keep them on the mid-tier Implement chain. */
 export function auditSpawnConfig(providerOptions) {
@@ -267,25 +335,46 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       return { agentId: agent?.id ?? null, message: `${trigger}: started agent ${agent?.id ?? "?"}` };
     }
     // Existing-agent schedules deliver server-initiated scheduled prompts. The seeded system audit creates a new agent above.
-    await backend.sendAgentPrompt(tg.agentId, s.prompt, { serverPing: true });
+    // Never redirect/forward a scheduled prompt to a different agent identity.
+    await backend.sendAgentPrompt(tg.agentId, s.prompt, { serverPing: true, skipRedirect: true });
     return { agentId: tg.agentId, message: `${trigger}: sent prompt to ${tg.agentId}` };
   }
 
-  /** B11a: the Squad a schedule wakes: its own `team`, else the target cwd's identity, else the target agent's labels. */
-  async function targetTeam(s) {
-    if (s.team) return String(s.team);
+  /** Resolve target agent metadata (for `agent`/`self`) or cwd identity (for `new-agent`) once per automatic wake. */
+  async function resolveTarget(s) {
     const tg = s.target ?? {};
     if (tg.type === "new-agent") {
-      try { return (await resolveIdentity?.(tg.config?.cwd))?.team ?? null; } catch { return null; }
+      let where = null;
+      try { where = (await resolveIdentity?.(tg.config?.cwd)) ?? null; } catch {}
+      return {
+        type: "new-agent",
+        agent: null,
+        labels: {},
+        team: s.team ? String(s.team) : (where?.team ? String(where.team) : null),
+        lane: s.lane ? String(s.lane) : (where?.lane ? String(where.lane) : null),
+        role: "worker",
+      };
     }
-    if (tg.agentId && typeof backend?.fetchAgent === "function") {
-      try {
-        const r = await backend.fetchAgent(tg.agentId);
-        const a = r?.agent ?? r;
-        return a?.labels?.team ?? a?.config?.labels?.team ?? null;
-      } catch {}
+    let agent = null;
+    if (tg.agentId) {
+      if (typeof backend?.fetchAgent === "function") {
+        try {
+          const r = await backend.fetchAgent(tg.agentId);
+          agent = r?.agent ?? r ?? null;
+        } catch {}
+      } else if (typeof backend?.getAgent === "function") {
+        try {
+          const r = await backend.getAgent(tg.agentId);
+          agent = r?.agent ?? r ?? null;
+        } catch {}
+      }
     }
-    return null;
+    return {
+      type: tg.type,
+      agentId: tg.agentId,
+      agent,
+      labels: agent?.labels ?? agent?.config?.labels ?? {},
+    };
   }
 
   /** Fire a schedule. cadence=true advances runCount/nextRunAt; run-once leaves them alone. */
@@ -296,23 +385,68 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     }
     running.add(id);
     try {
-      const s = getRaw(load(), id);
-      // B11a: a timer fire for an asleep Squad is skipped (not counted as a run) and the cadence moves on. Manual run-once and
-      // run-on-create are the owner's own action and still go through.
+      let s = getRaw(load(), id);
+      // B11a & One Chat retirement: automatic timer fires check live holds/asleep state and stale non-hub
+      // legacy lead/Buddy suppression after resolving the target, re-reading both the schedule and registry
+      // so races while resolving (delete, pause, expire, controller switch) never slip through. Manual
+      // run-once and run-on-create are the owner's own actions and still go through.
       if (trigger === "schedule") {
-        const team = await targetTeam(s);
-        if (team && isWorkWakeBlocked({ project: team, lane: s.lane }, { homeDir: home, teamsConfig: teamsConfig() })) {
-          const fresh = load();
-          const cur = fresh.find((x) => x.id === id);
-          if (cur) {
-            log(id, { ok: true, trigger, skipped: "asleep", message: `${trigger}: skipped: Squad ${team} asleep` });
-            const t = now();
-            if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
-            finishIfDone(cur, t); // past expiresAt while asleep: finish, don't stay active skipping forever
-            save(fresh);
-          }
+        const resolved = await resolveTarget(s);
+        const t = now();
+        const fresh = load();
+        const cur = fresh.find((x) => x.id === id);
+        if (!cur) return { skipped: "deleted" };
+        if (cur.status !== "active") return { skipped: cur.status };
+        if (cur.expiresAt && Date.parse(cur.expiresAt) <= t) {
+          finishIfDone(cur, t);
+          save(fresh);
+          return { skipped: "expired" };
+        }
+
+        const cfg = teamsConfig();
+        const reg = loadRegistry(cfg);
+        let team = resolved.team ?? (cur.team ? String(cur.team) : null);
+        let lane = resolved.lane ?? (cur.lane ? String(cur.lane) : null);
+        let role = resolved.role ?? null;
+        if (resolved.type === "agent" || resolved.type === "self") {
+          const labels = resolved.labels ?? {};
+          const idn = resolved.agent && !reg.faulted ? resolveAgentIdentity(resolved.agent, { teams: reg.teams }) : null;
+          team = String(labels.team || (idn && !idn.isOrphan ? idn.teamId : "") || cur.team || "").trim() || null;
+          lane = String(labels.lane || labels.lead || (idn && !idn.isOrphan ? idn.laneId : "") || cur.lane || "").trim() || null;
+          role = String(labels.role || idn?.role || "").trim().toLowerCase() || null;
+        }
+
+        if (team && isWorkWakeBlocked({ project: team, lane: lane ?? undefined }, { homeDir: home, teamsConfig: cfg })) {
+          log(id, { ok: true, trigger, skipped: "asleep", message: `${trigger}: skipped: Squad ${team} asleep` });
+          if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+          finishIfDone(cur, t); // past expiresAt while asleep: finish, don't stay active skipping forever
+          save(fresh);
           return { skipped: "asleep" };
         }
+
+        const legacySkip = classifyLegacyOneChatScheduleWake(
+          { type: cur.target?.type, agentId: cur.target?.agentId, labels: resolved.labels, team, lane, role },
+          cfg,
+        );
+        if (legacySkip) {
+          log(id, {
+            ok: true,
+            trigger,
+            skipped: "legacy-one-chat",
+            reason: legacySkip.reason,
+            agentId: cur.target?.agentId,
+            team: legacySkip.team,
+            lane: legacySkip.lane,
+            role: legacySkip.role,
+            message: `${trigger}: skipped: ${legacySkip.message}`,
+          });
+          if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+          finishIfDone(cur, t);
+          save(fresh);
+          return { skipped: "legacy-one-chat", reason: legacySkip.reason };
+        }
+
+        s = cur;
       }
       let result;
       let entry;
