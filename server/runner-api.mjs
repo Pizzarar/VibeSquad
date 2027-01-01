@@ -843,7 +843,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
     }
     return sendJson(res, 404, { error: "not found" });
   } catch (err) {
-    return sendJson(res, err?.status && err.status >= 400 ? err.status : 500, { error: String(err?.message ?? err), ...((err?.spawnRefused && err.code) || (err?.status === 409 && err.code === OWNER_RESEND_CONFLICT) ? { code: err.code } : {}) });
+    return sendJson(res, err?.status && err.status >= 400 ? err.status : 500, { error: String(err?.message ?? err), ...((err?.spawnRefused && err.code) || (err?.status === 409 && (err.code === OWNER_RESEND_CONFLICT || err.code === "OWNER_STOPPED")) ? { code: err.code } : {}) });
   }
 }
 

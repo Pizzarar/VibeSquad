@@ -489,11 +489,20 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (resend !== undefined && (typeof resend?.agentId !== 'string' || !/^rn-[A-Za-z0-9_-]{1,64}$/.test(resend.agentId) || !Number.isSafeInteger(resend.seq))) {
           return json(res, 400, { error: 'Invalid owner message reference' });
         }
+        if (isAgent && b.ownerActionSeq !== undefined) return forbid(res, 'ownerActionSeq is owner/admin only');
+        let ownerActionSeq;
+        if (!isAgent && b.ownerActionSeq !== undefined) {
+          if (!Number.isSafeInteger(b.ownerActionSeq) || b.ownerActionSeq <= 0) {
+            return json(res, 400, { error: 'ownerActionSeq must be a positive integer' });
+          }
+          ownerActionSeq = b.ownerActionSeq;
+        }
         const send = pilotReceipt => runner.send(id, b.text, { ...origin, images: b.images, activeTurnBehavior, owner, senderId, serverPing, clientMsgId: b.clientMsgId,
           ...(auditCaller ? { verifiedCaller: auditCaller } : {}),
           ...(!isAgent && typeof b.displayText === 'string' ? { displayText: b.displayText } : {}),
           ...(pilotReceipt ? { pilotReceipt } : {}), ...(b.steerOnly === true ? { steerOnly: true } : {}),
           ...(compactGuard ? { compactGuard } : {}),
+          ...(ownerActionSeq !== undefined ? { ownerActionSeq } : {}),
           ...(owner && b.steerOnly !== true ? {
             includeDeliveryMeta: true,
             ownerText: typeof b.ownerText === 'string' ? b.ownerText : undefined,
@@ -518,6 +527,12 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         }
         return json(res, 202, { ok: true, ...pos, ...(senderId ? { senderId } : {}) });
       }
+      if (parts[2] === 'owner-action' && req.method === 'POST') {
+        if (isAgent) return forbid(res, 'owner-action is admin only');
+        if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
+        const b = await readBody(req);
+        return json(res, 200, { ok: true, ...runner.beginOwnerAction(id, b?.kind) });
+      }
       if (parts[2] === 'resume' && req.method === 'POST') {
         // Agent resumes must pass the VS server's Sleep checks and still run with agent scope here.
         if (isAgent && !(token && tokenMatches(req.headers.authorization, token))) {
@@ -525,7 +540,16 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         }
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
         if (!scoped(res, caller, 'resume', id)) return;
-        if (!await runner.resume(id, origin)) return json(res, 409, { error: 'agent cannot be resumed' });
+        const b = await readBody(req);
+        if (isAgent && b?.ownerActionSeq !== undefined) return forbid(res, 'ownerActionSeq is owner/admin only');
+        const resumeOpts = {};
+        if (!isAgent && b?.ownerActionSeq !== undefined) {
+          if (!Number.isSafeInteger(b.ownerActionSeq) || b.ownerActionSeq <= 0) {
+            return json(res, 400, { error: 'ownerActionSeq must be a positive integer' });
+          }
+          resumeOpts.ownerActionSeq = b.ownerActionSeq;
+        }
+        if (!await runner.resume(id, origin, resumeOpts)) return json(res, 409, { error: 'agent cannot be resumed' });
         return json(res, 202, { ok: true });
       }
       if (parts[2] === 'unwedge' && req.method === 'POST') {
@@ -546,8 +570,23 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       }
       if (parts[2] === 'cancel' && req.method === 'POST') {
         if (!scoped(res, caller, 'cancel', id)) return;
-        runner.cancel(id, "cancel", origin);
-        return json(res, 202, { ok: true });
+        const b = await readBody(req);
+        if (isAgent && (b?.owner !== undefined || b?.ownerActionSeq !== undefined)) {
+          return forbid(res, 'owner cancel ordering is owner/admin only');
+        }
+        const cancelOpts = { dropQueuedOwner: !isAgent };
+        if (!isAgent && b?.ownerActionSeq !== undefined) {
+          if (!Number.isSafeInteger(b.ownerActionSeq) || b.ownerActionSeq <= 0) {
+            return json(res, 400, { error: 'ownerActionSeq must be a positive integer' });
+          }
+          cancelOpts.ownerActionSeq = b.ownerActionSeq;
+        }
+        const r = runner.cancel(id, "cancel", origin, cancelOpts);
+        return json(res, 202, {
+          ok: true,
+          ...(r?.superseded ? { superseded: true } : {}),
+          ...(r?.droppedQueued ? { droppedQueued: r.droppedQueued } : {}),
+        });
       }
       if (parts[2] === 'meta' && req.method === 'POST') {
         const patch = await readBody(req);
@@ -564,7 +603,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (isAgent) return forbid(res, 'labels-if is admin only');
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
         const b = await readBody(req);
-        return json(res, 200, { ok: true, ...runner.updateLabelsIf(id, { labels: b?.labels, ifLabels: b?.ifLabels, ifArchived: b?.ifArchived, ifClosed: b?.ifClosed }) });
+        return json(res, 200, { ok: true, ...runner.updateLabelsIf(id, { labels: b?.labels, ifLabels: b?.ifLabels, ifArchived: b?.ifArchived, ifClosed: b?.ifClosed, ownerAction: b?.ownerAction }) });
       }
       if (parts[2] === 'config' && req.method === 'POST') {
         const b = await readBody(req);
@@ -608,7 +647,9 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       return json(res, 404, { error: 'not found' });
     } catch (err) {
       return json(res, err.status ?? 400, {
-        error: err.message, ...(err.status === 409 && err.code === OWNER_RESEND_CONFLICT ? { code: err.code } : {}),
+        error: err.message,
+        ...(err.status === 409 && (err.code === OWNER_RESEND_CONFLICT || err.code === 'OWNER_STOPPED') ? { code: err.code } : {}),
+        ...(err.supersededByStop ? { supersededByStop: true } : {}),
       });
     }
   };
