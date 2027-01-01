@@ -1178,7 +1178,7 @@ export function reduceTurn(t, e) {
   if (e.type === "input") {
     if (!inTurn) {
       t.errSinceInput = false;
-      t.errorStatus = t.errorSubtype = undefined;
+      t.errorStatus = t.errorSubtype = t.errorDetail = undefined;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
       t.cancelled = false; t.cancelNote = undefined;
     }
@@ -1192,6 +1192,7 @@ export function reduceTurn(t, e) {
       const rawStatus = e.status ?? e.statusCode;
       t.errorStatus = rawStatus !== undefined && rawStatus !== null && rawStatus !== "" && Number.isFinite(Number(rawStatus)) ? Number(rawStatus) : undefined;
       t.errorSubtype = typeof e.subtype === "string" && e.subtype ? e.subtype : undefined;
+      t.errorDetail = typeof e.detail === "string" && e.detail ? e.detail : undefined;
       t.errSinceInput = true;
     }
     return null;
@@ -1208,7 +1209,7 @@ export function reduceTurn(t, e) {
     // turn_started/turn_ended. A turn the restart cut is abandoned here, not reported completed (no digest, no takeover).
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
-    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.errorStatus = t.errorSubtype = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
+    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.errorStatus = t.errorSubtype = t.errorDetail = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
     return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
@@ -1225,7 +1226,7 @@ export function reduceTurn(t, e) {
     if (t.status === "running") {
       t.errored = false; // next turn began
       t.error = undefined;
-      t.errorStatus = t.errorSubtype = undefined;
+      t.errorStatus = t.errorSubtype = t.errorDetail = undefined;
       t.failedTurn = undefined;
       t.cancelled = false; t.cancelNote = undefined;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
@@ -1236,6 +1237,7 @@ export function reduceTurn(t, e) {
       const errMeta = {
         ...(t.errorStatus !== undefined ? { status: t.errorStatus } : {}),
         ...(t.errorSubtype ? { subtype: t.errorSubtype } : {}),
+        ...(t.errorDetail ? { detail: t.errorDetail } : {}),
       };
       const outcome = t.errored ? { kind: "failed", error: { message: String(t.error ?? "turn failed"), ...errMeta } } : t.cancelled ? { kind: "cancelled", ...(t.cancelNote ? { reason: t.cancelNote } : {}) } : { kind: "completed" };
       t.cancelNote = undefined;
@@ -1586,7 +1588,9 @@ export function spawnOutcomeOf(agent, lifecycle, { at = Date.now() } = {}) {
   if (kind === "failed" && !(at - born <= SPAWN_FAIL_WINDOW_MS)) return null; // unknown createdAt: not provably a spawn
   const errObj = lifecycle.outcome?.error;
   const error = String(errObj?.message ?? "");
-  const billing = kind === "failed" ? isBillingError(error, { status: errObj?.status ?? errObj?.statusCode, subtype: errObj?.subtype }) : undefined;
+  const billing = kind === "failed"
+    ? isBillingError(error, { status: errObj?.status ?? errObj?.statusCode, subtype: errObj?.subtype, detail: errObj?.detail })
+    : undefined;
   return {
     team: String(agent.labels?.team ?? ""),
     lane,
