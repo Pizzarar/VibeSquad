@@ -1546,7 +1546,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   );
 
   return (
-    <div className="phone-cockpit" ref={cockpitRef} tabIndex={-1} data-testid="phone-cockpit" data-surface={shown} data-vibe={vibe} data-android={isAndroidUserAgent() ? "true" : undefined}>
+    <div className="phone-cockpit" ref={cockpitRef} tabIndex={-1} data-testid="phone-cockpit" data-surface={shown} data-agent-id={bodyAgentId || undefined} data-vibe={vibe} data-android={isAndroidUserAgent() ? "true" : undefined}>
       <PhoneUsageView />
       {attention.observers}
       <header className="phone-bar" ref={barRef}>
@@ -1609,21 +1609,40 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                     }
                     navigateFromPhoneLayers((replace) => {
                       setFinishedWorkerNote(null);
+                      const targetOverlordId = v.team.controller === "one-chat"
+                        ? (skyZonesFor(v).overlord.member?.agent.id ?? null)
+                        : null;
                       if (v.team.controller === "one-chat") {
                         setBuddyLane(null);
                         pick("overlord");
+                        setBoringShownAgent(targetOverlordId);
                       } else if (workerAgentId) {
                         pick(shown); // an open worker chat would pull the pill back to its own squad
+                      } else {
+                        setBoringShownAgent(null);
                       }
-                      if (replace) {
-                        const nextState = withoutPhoneLayers(history.state);
-                        if (nextState && workerAgentId) {
+                      if (replace || v.team.controller === "one-chat") {
+                        const params = new URLSearchParams(location.search);
+                        if (v.team.controller === "one-chat") {
+                          params.delete("focus");
+                          params.delete("view");
+                          params.delete("slot");
+                          params.delete("lane");
+                          params.delete("tab");
+                        }
+                        params.set("team", v.team.id);
+                        if (targetOverlordId) params.set("agent", targetOverlordId);
+                        else if (v.team.controller === "one-chat" || workerAgentId) params.delete("agent");
+                        const qs = params.toString();
+                        const nextUrl = `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`;
+                        const nextState = replace ? withoutPhoneLayers(history.state) : history.state;
+                        if (replace && nextState && workerAgentId) {
                           delete nextState.phoneWorkerPushed;
                           delete nextState.phoneWorkerFromDecide;
                           delete nextState.phoneFeatureFromTimeline;
                         }
-                        history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", location.href);
-                        armPhoneLayerReplace();
+                        history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", nextUrl);
+                        if (replace) armPhoneLayerReplace();
                       }
                       onSquad(v.team.id);
                       setSquadMenu(false);
@@ -1868,8 +1887,29 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               showLegacyRevert
               onFlipped={(next) => {
                 if (next === "one-chat") {
-                  setBuddyLane(null);
-                  pick("overlord");
+                  const targetOverlordId = zones.overlord.member?.agent.id ?? null;
+                  const targetTeamId = view.team.id;
+                  navigateFromPhoneLayers((replace) => {
+                    setBuddyLane(null);
+                    pick("overlord");
+                    setBoringShownAgent(targetOverlordId);
+                    if (typeof history !== "undefined" && typeof location !== "undefined") {
+                      const params = new URLSearchParams(location.search);
+                      params.delete("focus");
+                      params.delete("view");
+                      params.delete("slot");
+                      params.delete("lane");
+                      params.delete("tab");
+                      params.set("team", targetTeamId);
+                      if (targetOverlordId) params.set("agent", targetOverlordId);
+                      else params.delete("agent");
+                      const qs = params.toString();
+                      const nextUrl = `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`;
+                      const nextState = withoutPhoneLayers(history.state);
+                      history.replaceState(nextState && Object.keys(nextState).length > 0 ? nextState : null, "", nextUrl);
+                      if (replace) armPhoneLayerReplace();
+                    }
+                  });
                 }
               }}
             />

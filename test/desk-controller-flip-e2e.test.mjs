@@ -414,6 +414,13 @@ test("phone project switch in Shell v2 shows distinct Old look vs Leave One Chat
     await page.getByTestId("phone-squad-pill").click();
     await page.getByTestId("phone-squad-row-garden").getByRole("option").click();
     await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"]').waitFor();
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-agent-id"), null, "garden has no Overlord: never keeps previous project recipient");
+    {
+      const u = new URL(page.url());
+      assert.equal(u.searchParams.get("team"), "garden");
+      assert.equal(u.searchParams.get("agent"), null);
+      assert.equal(u.searchParams.get("focus"), null);
+    }
     await page.getByTestId("phone-more").click();
     assert.equal(await page.getByTestId("phone-lanes").count(), 0);
     assert.equal(await page.getByTestId("phone-open-riffbot-btn").count(), 0);
@@ -423,6 +430,20 @@ test("phone project switch in Shell v2 shows distinct Old look vs Leave One Chat
     await page.getByTestId("phone-earlier-work-btn").waitFor();
     await page.getByTestId("phone-inbox-btn").waitFor();
     await snap(page, "phone-320-v2-distinct-labels.png");
+  });
+});
+
+test("phone deliberate deep links (?agent= and ?focus=needs-you) are preserved until explicit One Chat entry", { skip }, async t => {
+  await desk(t, async open => {
+    const { page } = await open({ width: 390, height: 844, shell: "v2", lane: true, clearDirection: true });
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "demo-lead-ui-bois");
+    assert.equal(await page.getByTestId("phone-cockpit").getAttribute("data-agent-id"), "demo-lead-ui-bois");
+
+    // Deliberate ?focus=needs-you stays intact until explicit flip/entry.
+    const { page: p2 } = await open({ width: 390, height: 844, shell: "v2", clearDirection: true });
+    await page.waitForTimeout(0);
+    assert.equal(new URL(p2.url()).searchParams.get("focus"), "needs-you");
+    assert.equal(await p2.getByTestId("phone-cockpit").getAttribute("data-surface"), "decide");
   });
 });
 
@@ -452,10 +473,17 @@ test("phone Hub1924 regression at 320px and 390x844: exactly one current project
       await openDrawer();
       await assertOneProjectFlipControl(page, drawer, "Try One Chat", `${tag} initial`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
 
-      // 2. First flip -> One Chat: exactly one Leave One Chat control.
+      // 2. First flip -> One Chat: exactly one Leave One Chat control, stale focus/agent cleared, real Overlord targeted.
       await drawer.getByTestId("project-controller-flip-btn").click();
       await drawer.waitFor({ state: "detached" });
-      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"]').waitFor();
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"][data-agent-id="demo-hub-overlord"]').waitFor();
+      {
+        const u = new URL(page.url());
+        assert.equal(u.searchParams.get("team"), "vibesquad", `${tag} after flip 1: team param`);
+        assert.equal(u.searchParams.get("agent"), "demo-hub-overlord", `${tag} after flip 1: must target demo-hub-overlord, not demo-bs-vs`);
+        assert.equal(u.searchParams.get("focus"), null, `${tag} after flip 1: stale focus=needs-you cleared`);
+        assert.equal(u.searchParams.get("view"), null, `${tag} after flip 1: stale view cleared`);
+      }
       await openDrawer();
       await assertOneProjectFlipControl(page, drawer, "Leave One Chat (back to lanes)", `${tag} after flip 1`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
       await drawer.getByTestId("phone-earlier-work-btn").waitFor();
@@ -471,10 +499,18 @@ test("phone Hub1924 regression at 320px and 390x844: exactly one current project
 
       // 4. Project switch away to Classic Garden and back to One Chat VibeSquad.
       await switchProject("garden");
+      await page.waitForFunction(() => new URL(location.href).searchParams.get("team") === "garden");
+      assert.notEqual(new URL(page.url()).searchParams.get("agent"), "demo-hub-overlord", `${tag} garden must not keep vibesquad Overlord`);
       await openDrawer();
       await assertOneProjectFlipControl(page, drawer, "Try One Chat", `${tag} switched to garden`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
       await switchProject("vibesquad");
-      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"]').waitFor();
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"][data-agent-id="demo-hub-overlord"]').waitFor();
+      {
+        const u = new URL(page.url());
+        assert.equal(u.searchParams.get("team"), "vibesquad");
+        assert.equal(u.searchParams.get("agent"), "demo-hub-overlord");
+        assert.equal(u.searchParams.get("focus"), null);
+      }
       await openDrawer();
       await assertOneProjectFlipControl(page, drawer, "Leave One Chat (back to lanes)", `${tag} switched back to vibesquad`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
 
@@ -486,14 +522,26 @@ test("phone Hub1924 regression at 320px and 390x844: exactly one current project
       await assertOneProjectFlipControl(page, drawer, "Try One Chat", `${tag} after rollback 1`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
       if (width === 390) await snap(page, "phone-390-drawer-after-rollback.png");
 
-      // 6. Repeated flip -> One Chat again, then reload -> still exactly 1 Leave One Chat.
+      // 6. Repeated flip -> One Chat again, then reload -> still exactly 1 Leave One Chat & demo-hub-overlord.
       await drawer.getByTestId("project-controller-flip-btn").click();
       await drawer.waitFor({ state: "detached" });
-      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"]').waitFor();
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"][data-agent-id="demo-hub-overlord"]').waitFor();
+      {
+        const u = new URL(page.url());
+        assert.equal(u.searchParams.get("agent"), "demo-hub-overlord");
+        assert.equal(u.searchParams.get("focus"), null);
+      }
       await openDrawer();
       await assertOneProjectFlipControl(page, drawer, "Leave One Chat (back to lanes)", `${tag} after flip 2`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
       await page.reload();
-      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"]').waitFor();
+      await page.locator('[data-testid="phone-cockpit"][data-surface="overlord"][data-agent-id="demo-hub-overlord"]').waitFor();
+      {
+        const u = new URL(page.url());
+        assert.equal(u.searchParams.get("team"), "vibesquad");
+        assert.equal(u.searchParams.get("focus"), null);
+        const reloadAgent = u.searchParams.get("agent");
+        assert.ok(reloadAgent === null || reloadAgent === "demo-hub-overlord", `${tag} reload agent must not be stale (got ${reloadAgent})`);
+      }
       await openDrawer();
       await assertOneProjectFlipControl(page, drawer, "Leave One Chat (back to lanes)", `${tag} after reload (one-chat)`, { expectCrunch: 1, expectShellToggle: "Try Shell v2" });
 
