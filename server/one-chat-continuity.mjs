@@ -16,6 +16,7 @@ import {
   isDigestAgent,
   isHubLane,
   isLiveAgent,
+  isRemovedLane,
   readTeamsConfig,
   resolveAgentIdentity,
 } from "./identity.mjs";
@@ -281,8 +282,20 @@ function isProjectOnlyOneChatScope(teamId, laneId, reg) {
   );
 }
 
-function isLiveContinuityLead(agent, { teamId, laneId }, reg) {
+function isEligibleOneChatTargetScope(teamId, laneId, reg) {
   if (!isOneChatWorkScope(teamId, laneId, { teams: reg })) return false;
+  if (projectControllerOf(teamId, { teams: reg }) !== "one-chat") return true;
+  const team = reg.find((t) => t?.id && same(t.id, teamId));
+  if (!team) return false;
+  const lanes = Array.isArray(team.lanes) ? team.lanes : [];
+  if (lanes.length === 0) return same(laneId, team.id);
+  const laneDef = lanes.find((l) => l?.id && same(l.id, laneId));
+  if (!laneDef || isRemovedLane(laneDef)) return false;
+  return isHubLane(team, laneDef);
+}
+
+function isLiveContinuityLead(agent, { teamId, laneId }, reg) {
+  if (!isEligibleOneChatTargetScope(teamId, laneId, reg)) return false;
   if (laneControllerOf(teamId, laneId, { teams: reg }) === "one-chat") {
     return liveReplyLead(agent, { teamId, laneId }, reg);
   }
@@ -332,7 +345,7 @@ async function resumeProjectOnlyLead({
 function findHubLead(allAgents, teamId, reg) {
   const team = reg.find((t) => t?.id && same(t.id, teamId));
   if (!team) return { hubLaneId: null, hubLead: null };
-  const hubDef = (team.lanes ?? []).find((l) => isHubLane(team, l));
+  const hubDef = (team.lanes ?? []).find((l) => !isRemovedLane(l) && isHubLane(team, l));
   const hubLaneId = hubDef?.id ?? (isProjectOnlyOneChatScope(team.id, team.id, reg) ? team.id : null);
   if (!hubLaneId) return { hubLaneId: null, hubLead: null };
   const hubLaneLeads = [];
@@ -503,10 +516,11 @@ function buildTargets(allAgents, reg, state) {
     byLane.get(k).agents.push({ a, role: effectiveAgentRole(a) });
   }
 
-  // 1) Identify live One Chat feature leads per lane (including project-only zero-lanes scope).
+  // 1) Identify live One Chat leads per eligible scope (hub/project-only under project One Chat;
+  //    explicit One Chat lanes under Classic projects).
   const targets = new Map(); // laneKey -> { teamId, laneId, lead, laneAgents, work: [], workLanes: Set }
   for (const [k, lane] of byLane) {
-    if (!isOneChatWorkScope(lane.teamId, lane.laneId, { teams: reg })) continue;
+    if (!isEligibleOneChatTargetScope(lane.teamId, lane.laneId, reg)) continue;
     const lead = selectLiveLead(lane.agents.map((x) => x.a), allAgents);
     if (!lead) continue;
     targets.set(k, {
@@ -520,21 +534,22 @@ function buildTargets(allAgents, reg, state) {
     });
   }
 
-  // 2) Identify single project lead per team-level One Chat project (hub lead preferred, else sole One Chat lead).
+  // 2) Identify single project hub lead per team-level One Chat project (never fall back to a non-hub lead).
   const projectLeadByTeam = new Map();
   for (const team of reg) {
     if (!team?.id || projectControllerOf(team.id, { teams: reg }) !== "one-chat") continue;
-    const hubDef = (team.lanes ?? []).find((l) => isHubLane(team, l));
+    const lanes = Array.isArray(team.lanes) ? team.lanes : [];
+    if (lanes.length === 0) {
+      const projTarget = targets.get(keyOf(team.id, team.id));
+      if (projTarget) projectLeadByTeam.set(team.id.toLowerCase(), projTarget);
+      continue;
+    }
+    const hubDef = lanes.find((l) => !isRemovedLane(l) && isHubLane(team, l));
     if (hubDef) {
       const hubTarget = targets.get(keyOf(team.id, hubDef.id));
       if (hubTarget) {
         projectLeadByTeam.set(team.id.toLowerCase(), hubTarget);
-        continue;
       }
-    }
-    const teamTargets = [...targets.values()].filter((t) => same(t.teamId, team.id));
-    if (teamTargets.length === 1) {
-      projectLeadByTeam.set(team.id.toLowerCase(), teamTargets[0]);
     }
   }
 
@@ -945,7 +960,7 @@ export function createOneChatContinuity({
         if (targets.has(targetKey)) continue;
         const [tKey, lKey] = targetKey.split("/");
         const team = teamById.get(tKey);
-        const stillOneChat = Boolean(team && isOneChatWorkScope(team.id, lKey, { teams: reg }));
+        const stillOneChat = Boolean(team && isEligibleOneChatTargetScope(team.id, lKey, reg));
         if (!stillOneChat || !activeOneChatTeams.has(tKey)) sendFailures.delete(fk);
       }
     }
@@ -1038,10 +1053,17 @@ export function createOneChatContinuity({
         let restartSendResult = null;
         try {
           const isProjectOnly = isProjectOnlyOneChatScope(teamId, laneId, reg);
+          const readFreshReg = () => {
+            const cfg = readConfig() ?? { teams: [], folders: [] };
+            return Array.isArray(cfg) ? cfg : (cfg.teams ?? []);
+          };
           const refreshLead = async (id) => {
             if (checkDrained(id, teamId, homeDir, now())) return null;
             const f = (await freshAgent(id)) ?? lead;
             if (isOwnerStopped(f)) return null;
+            const freshReg = readFreshReg();
+            if (!isEligibleOneChatTargetScope(teamId, laneId, freshReg)) return null;
+            if (!isLiveContinuityLead(f, { teamId, laneId }, freshReg)) return null;
             return f;
           };
           const sendRestart = async (msg, sendOpts) => {
@@ -1059,10 +1081,7 @@ export function createOneChatContinuity({
                     openWorkers: initialOpenWorkers,
                     refresh: refreshLead,
                     sendPrompt: sendRestart,
-                    readFreshReg: () => {
-                      const cfg = readConfig() ?? { teams: [], folders: [] };
-                      return Array.isArray(cfg) ? cfg : (cfg.teams ?? []);
-                    },
+                    readFreshReg,
                     baseHome,
                   })
                 : undefined)
@@ -1216,7 +1235,7 @@ export function createOneChatContinuity({
       const freshTeamsCfg = Array.isArray(freshFullConfig) ? { teams: freshFullConfig, folders: [] } : freshFullConfig;
 
       if (
-        !isOneChatWorkScope(teamId, laneId, { teams: freshReg }) ||
+        !isEligibleOneChatTargetScope(teamId, laneId, freshReg) ||
         !isLiveContinuityLead(fresh, { teamId, laneId }, freshReg) ||
         !isWakeableLead(fresh) ||
         (fresh.pendingPermissions?.length ?? 0) > 0 ||
