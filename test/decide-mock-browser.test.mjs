@@ -359,7 +359,7 @@ async function textContrast(page, root) {
   }, root);
 }
 
-async function openDecideSession(t, { theme = "dark", skin = true, plain = false, width = 1920, height = 1040, logsOverride = null, mutate = null, decisionsFail = false, phone = false }, body) {
+async function openDecideSession(t, { theme = "dark", skin = true, plain = false, width = 1920, height = 1040, logsOverride = null, mutate = null, decisionsFail = false, phone = false, session = null }, body) {
   const now = Date.now();
   const fx = makeFixture(now);
   if (logsOverride) fx.logsProjA = logsOverride(now);
@@ -368,8 +368,8 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
   const postedPermissions = [];
   const ownerCalls = [];
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const { page } = await openPage({
+  const runWith = async ({ openPage, baseUrl }) => {
+    const { context, page } = await openPage({
       routeHandlers: [
         ["**/api/teams", (route) => route.fulfill({ json: fx.teams })],
         ["**/api/auth/status", (route) => route.fulfill({ json: { localAccess: "owner", role: "owner" } })],
@@ -454,15 +454,25 @@ async function openDecideSession(t, { theme = "dark", skin = true, plain = false
         };
       `,
     });
-    if (phone) {
-      await page.locator("#shell-v2-phone-tab-needs").click();
-    } else {
-      await page.getByTestId("shell-v2-frame").waitFor();
-      await page.getByTestId("shell-v2-decide-open").click();
+    try {
+      if (phone) {
+        await page.locator("#shell-v2-phone-tab-needs").click();
+      } else {
+        await page.getByTestId("shell-v2-frame").waitFor();
+        await page.getByTestId("shell-v2-decide-open").click();
+      }
+      await page.getByTestId("boring-decision-desk").waitFor();
+      await body({ page, postedAnswers, postedPermissions, ownerCalls, fx });
+    } finally {
+      await context.close().catch(() => {});
     }
-    await page.getByTestId("boring-decision-desk").waitFor();
-    await body({ page, postedAnswers, postedPermissions, ownerCalls, fx });
-  });
+  };
+
+  if (session) {
+    await runWith(session);
+    return;
+  }
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, runWith);
 }
 
 test("Decide final-mock: layout, lean box, See it, The feature, Go with all N picks, contrast, and shots", { skip, timeout: 120_000 }, async (t) => {
@@ -680,61 +690,72 @@ test("Decide final-mock: layout, lean box, See it, The feature, Go with all N pi
   });
 });
 
-test("Decide final-mock: light theme contrast & screenshot, plain fallback, skin-off unchanged", { skip, timeout: 120_000 }, async (t) => {
+// withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522 / idea-4688).
+// Reuse one browser session across isolated contexts in multi-scenario tests instead of launching Chromium 2-3x inside one timeout.
+test("Decide final-mock: light theme contrast & screenshot, plain fallback, skin-off unchanged", { skip }, async (t) => {
   fs.mkdirSync(SHOTS_DIR, { recursive: true });
 
-  // Light theme
-  await openDecideSession(t, { theme: "light", skin: true, width: 1920, height: 1040 }, async ({ page }) => {
-    await page.getByTestId("decide-mock-win").waitFor();
-    await page.waitForTimeout(300);
-    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light", "light theme must actually be active");
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async (session) => {
+    // Light theme
+    await openDecideSession(t, { session, theme: "light", skin: true, width: 1920, height: 1040 }, async ({ page }) => {
+      await page.getByTestId("decide-mock-win").waitFor();
+      await page.getByTestId("decide-mock-lean-box-ny-att-1").waitFor();
+      await page.getByTestId("decide-mock-feature").waitFor();
+      await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+      assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light", "light theme must actually be active");
 
-    const lightShot = path.join(SHOTS_DIR, "decide-light-1920x1040.png");
-    await page.screenshot({ path: lightShot, fullPage: false });
+      const lightShot = path.join(SHOTS_DIR, "decide-light-1920x1040.png");
+      await page.screenshot({ path: lightShot, fullPage: false });
 
-    const lightContrast = await measureContrast(page, [
-      ".shell-v2-station-ramp-title",
-      ".bdd-mock-toolbar-note",
-      ".bdd-mock-q-title",
-      ".bdd-mock-q-sub",
-      ".bdd-mock-focus-title",
-      ".bdd-mock-decides",
-      ".bdd-mock-lean-kicker",
-      ".bdd-mock-lean-title",
-      ".bdd-mock-stage-label",
-      ".bdd-mock-section-title",
-    ]);
-    for (const c of lightContrast) {
-      assert.ok(c.ratio >= 4.5, `Light contrast ${c.sel} = ${c.ratio}:1 (${c.fg} on ${c.bg})`);
-    }
-  });
-
-  // Plain fallback
-  await openDecideSession(t, { theme: "dark", skin: true, plain: true, width: 1920, height: 1040 }, async ({ page }) => {
-    await page.getByTestId("decide-mock-win").waitFor();
-    await page.waitForTimeout(200);
-    const plainCheck = await page.evaluate(() => {
-      const win = document.querySelector(".bdd-mock-frame");
-      const rule = document.querySelector(".mock-rule");
-      const title = document.querySelector(".shell-v2-station-ramp-title");
-      return {
-        dataPlain: document.documentElement.dataset.plain,
-        winBorderImage: win ? getComputedStyle(win).borderImageSource : "",
-        ruleHeight: rule ? getComputedStyle(rule).height : "",
-        titleShadow: title ? getComputedStyle(title).textShadow : "",
-      };
+      const lightContrast = await measureContrast(page, [
+        ".shell-v2-station-ramp-title",
+        ".bdd-mock-toolbar-note",
+        ".bdd-mock-q-title",
+        ".bdd-mock-q-sub",
+        ".bdd-mock-focus-title",
+        ".bdd-mock-decides",
+        ".bdd-mock-lean-kicker",
+        ".bdd-mock-lean-title",
+        ".bdd-mock-stage-label",
+        ".bdd-mock-section-title",
+      ]);
+      for (const c of lightContrast) {
+        assert.ok(c.ratio >= 4.5, `Light contrast ${c.sel} = ${c.ratio}:1 (${c.fg} on ${c.bg})`);
+      }
     });
-    assert.equal(plainCheck.dataPlain, "1");
-    assert.equal(plainCheck.winBorderImage, "none");
-    assert.equal(plainCheck.ruleHeight, "1px");
-    assert.equal(plainCheck.titleShadow, "none");
-    await page.screenshot({ path: path.join(SHOTS_DIR, "decide-plain-1920x1040.png"), fullPage: false });
-  });
 
-  // Skin OFF: classic Decide DOM unchanged
-  await openDecideSession(t, { theme: "dark", skin: false, width: 1440, height: 900 }, async ({ page }) => {
-    assert.equal(await page.getByTestId("decide-mock-win").count(), 0, "mock window absent when skin is off");
-    assert.equal(await page.getByTestId("boring-decision-feed").count(), 1, "classic decision feed renders when skin is off");
+    // Plain fallback
+    await openDecideSession(t, { session, theme: "dark", skin: true, plain: true, width: 1920, height: 1040 }, async ({ page }) => {
+      await page.getByTestId("decide-mock-win").waitFor();
+      await page.waitForFunction(() => (
+        document.documentElement.dataset.plain === "1"
+        && !!document.querySelector(".bdd-mock-frame")
+        && !!document.querySelector(".mock-rule")
+        && !!document.querySelector(".shell-v2-station-ramp-title")
+      ));
+      const plainCheck = await page.evaluate(() => {
+        const win = document.querySelector(".bdd-mock-frame");
+        const rule = document.querySelector(".mock-rule");
+        const title = document.querySelector(".shell-v2-station-ramp-title");
+        return {
+          dataPlain: document.documentElement.dataset.plain,
+          winBorderImage: win ? getComputedStyle(win).borderImageSource : "",
+          ruleHeight: rule ? getComputedStyle(rule).height : "",
+          titleShadow: title ? getComputedStyle(title).textShadow : "",
+        };
+      });
+      assert.equal(plainCheck.dataPlain, "1");
+      assert.equal(plainCheck.winBorderImage, "none");
+      assert.equal(plainCheck.ruleHeight, "1px");
+      assert.equal(plainCheck.titleShadow, "none");
+      await page.screenshot({ path: path.join(SHOTS_DIR, "decide-plain-1920x1040.png"), fullPage: false });
+    });
+
+    // Skin OFF: classic Decide DOM unchanged
+    await openDecideSession(t, { session, theme: "dark", skin: false, width: 1440, height: 900 }, async ({ page }) => {
+      assert.equal(await page.getByTestId("decide-mock-win").count(), 0, "mock window absent when skin is off");
+      assert.equal(await page.getByTestId("boring-decision-feed").count(), 1, "classic decision feed renders when skin is off");
+    });
   });
 });
 
@@ -793,7 +814,7 @@ function crowd(fx, now) {
 
 const filterOptions = (page) => page.getByTestId("decide-mock-project-filter").locator("option").allInnerTexts();
 
-test("Decide final-mock: filter counts match the title, name asleep projects, and say unknown when the list cannot load", { skip, timeout: 120_000 }, async (t) => {
+test("Decide final-mock: filter counts match the title, name asleep projects, and say unknown when the list cannot load", { skip }, async (t) => {
   const withSleeper = (fx, now) => {
     fx.teams.folders = [{ name: "Sleep", asleep: true }];
     fx.teams.teams.push({ id: "proj-c", name: "Gamma Kit", color: "#556677", folder: "Sleep", paths: [], lanes: [{ id: "hub", name: "Hub", hub: true }] });
@@ -802,23 +823,29 @@ test("Decide final-mock: filter counts match the title, name asleep projects, an
       { ...plainAsk("ny-sleep-2", "proj-c", "hub", "Sleeping question two?", now - 120_000), squadName: "Gamma Kit" },
     );
   };
-  await openDecideSession(t, { mutate: withSleeper }, async ({ page }) => {
-    await page.getByTestId("decide-mock-q-ny-att-1").waitFor();
-    await page.getByTestId("decide-mock-proposals-group").waitFor();
-    // Alpha: 4 questions + 1 proposal. Beta: 2 questions. Gamma is asleep, so the title and All projects leave its 2 out.
-    assert.deepEqual((await filterOptions(page)).map((o) => o.trim()), [
-      "All projects (7)", "Alpha App (5)", "Beta Tools (2)", "Gamma Kit (2, asleep)",
-    ]);
-    assert.match(await page.locator(".shell-v2-station-ramp-title").first().innerText(), /Decide: 7 waiting/);
-  });
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async (session) => {
+    await openDecideSession(t, { session, mutate: withSleeper }, async ({ page }) => {
+      await page.getByTestId("decide-mock-q-ny-att-1").waitFor();
+      await page.getByTestId("decide-mock-proposals-group").waitFor();
+      // Alpha: 4 questions + 1 proposal. Beta: 2 questions. Gamma is asleep, so the title and All projects leave its 2 out.
+      assert.deepEqual((await filterOptions(page)).map((o) => o.trim()), [
+        "All projects (7)", "Alpha App (5)", "Beta Tools (2)", "Gamma Kit (2, asleep)",
+      ]);
+      assert.match(await page.locator(".shell-v2-station-ramp-title").first().innerText(), /Decide: 7 waiting/);
+    });
 
-  await openDecideSession(t, { mutate: withSleeper, decisionsFail: true }, async ({ page }) => {
-    await page.getByTestId("decide-mock-project-filter").waitFor();
-    await page.waitForTimeout(500);
-    const options = (await filterOptions(page)).map((o) => o.trim());
-    assert.equal(options[0], "All projects (—)");
-    for (const o of options) assert.match(o, /\(—(?:, asleep)?\)$/, `no number may be claimed while the list is unknown: ${o}`);
-    assert.match(await page.locator(".shell-v2-station-ramp-title").first().innerText(), /unknown/);
+    await openDecideSession(t, { session, mutate: withSleeper, decisionsFail: true }, async ({ page }) => {
+      await page.getByTestId("decide-mock-project-filter").waitFor();
+      await page.waitForFunction(() => {
+        const opt = document.querySelector('[data-testid="decide-mock-project-filter"] option')?.textContent?.trim() ?? "";
+        const title = document.querySelector(".shell-v2-station-ramp-title")?.textContent ?? "";
+        return opt.includes("—") && /unknown/i.test(title);
+      });
+      const options = (await filterOptions(page)).map((o) => o.trim());
+      assert.equal(options[0], "All projects (—)");
+      for (const o of options) assert.match(o, /\(—(?:, asleep)?\)$/, `no number may be claimed while the list is unknown: ${o}`);
+      assert.match(await page.locator(".shell-v2-station-ramp-title").first().innerText(), /unknown/);
+    });
   });
 });
 
