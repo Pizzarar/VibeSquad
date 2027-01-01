@@ -4622,6 +4622,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       return p;
     };
 
+    const hasMalformedPromptTimestamp = (a: AgentSnap | null | undefined): boolean => {
+      if (!a) return false;
+      const raw = a.lastPromptAt;
+      if (raw === undefined || raw === null) return false;
+      if (typeof raw === "string" && raw.trim() === "") return false;
+      return parseStrictTimestampMs(raw) === null;
+    };
+
+    const isPromptEvidenceUnavailable = (a: AgentSnap | null | undefined): boolean => {
+      return Boolean(a && (a.promptLogUnavailable === true || hasMalformedPromptTimestamp(a)));
+    };
+
+    const isReportStaleOrUnverifiedAgainstPrompt = (a: AgentSnap | null | undefined, reportMs: number): boolean => {
+      if (!a) return false;
+      if (isPromptEvidenceUnavailable(a)) return true;
+      const promptMs = parseStrictTimestampMs(a.lastPromptAt ?? null);
+      if (promptMs === null) return false;
+      return !Number.isFinite(reportMs) || promptMs > reportMs;
+    };
+
     const recordSpecialistReportOutcome = async (
       paseo: Paseo,
       agentId: string,
@@ -4640,14 +4660,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (outcome.status === "done") doneReported.delete(agentId);
         return;
       }
+      if (isReportStaleOrUnverifiedAgainstPrompt(s, reportMs)) {
+        if (outcome.status === "done") doneReported.delete(agentId);
+        return;
+      }
       if (outcome.status === "done") {
         const st = String(s.status ?? "").trim().toLowerCase();
         if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") {
-          doneReported.delete(agentId);
-          return;
-        }
-        const promptMs = Date.parse(s.lastPromptAt ?? "");
-        if (Number.isFinite(promptMs) && Number.isFinite(reportMs) && promptMs > reportMs) {
           doneReported.delete(agentId);
           return;
         }
@@ -4732,8 +4751,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const reportTs = String(entry.completedAt ?? entry.ts ?? "").trim();
       const reportMs = parseStrictReportTsMs(reportTs);
       if (!Number.isFinite(reportMs)) return null;
-      const promptMs = Date.parse(s.lastPromptAt ?? "");
-      if (Number.isFinite(promptMs) && promptMs > reportMs) return null;
+      if (isReportStaleOrUnverifiedAgainstPrompt(s, reportMs)) return null;
       return { agent: s, reportTs, reportMs };
     };
 
@@ -9543,6 +9561,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (ACTIVE_STATUSES.has(status) || s.bgHeld === true) return { archived: false, reason: "active" };
         if (status === "error") return { archived: false, reason: "error-status" }; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
         if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return { archived: false, reason: "needs-attention" };
+        if (isPromptEvidenceUnavailable(s)) return { archived: false, reason: "prompt-log-unavailable" };
         if (isDuetDirector(s.labels)) {
           const painter = await liveDuetPainter(paseo, s, opts.batch);
           if (painter !== null) {
@@ -9562,6 +9581,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const freshStatus = String((fresh as any).status ?? "").toLowerCase();
         if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return { archived: false, reason: "active-or-error" };
         if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return { archived: false, reason: "needs-attention" };
+        if (isPromptEvidenceUnavailable(fresh)) return { archived: false, reason: "prompt-log-unavailable" };
         if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns || fresh.lastSeq !== s.lastSeq) return { archived: false, reason: "follow-up" };
         const hasTurns = Number.isSafeInteger(fresh.turns) && (fresh.turns as number) >= 0;
         const hasLastSeq = Number.isSafeInteger(fresh.lastSeq) && (fresh.lastSeq as number) >= 0;
@@ -11822,7 +11842,7 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
               keep("needs-attention");
               continue;
             }
-            const hasFreshDone = Boolean(done && Number.isFinite(at) && at >= cutoff && !(Date.parse(a.lastPromptAt ?? "") > at));
+            const hasFreshDone = Boolean(done && Number.isFinite(at) && at >= cutoff && !isReportStaleOrUnverifiedAgainstPrompt(a, at));
             if (!isErrRelayed(a) && !hasFreshDone) {
               keep(done ? "recent-turn" : "no-done-report");
               continue;
@@ -11994,7 +12014,11 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
               keep("fail");
               continue;
             }
-            if (at < cutoff || Date.parse(a.lastPromptAt ?? "") > at) {
+            if (isPromptEvidenceUnavailable(a)) {
+              keep("unverified-snapshot");
+              continue;
+            }
+            if (at < cutoff || isReportStaleOrUnverifiedAgainstPrompt(a, at)) {
               keep("recent-turn"); // a stale PASS cannot close a fresh fix round
               continue;
             }
@@ -12109,14 +12133,18 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
                 }
                 if (!c.unit && state.unit) c.unit = state.unit;
               } else if (c.errored) {
-                const freshDoneOk = Number.isFinite(c.at) && c.at >= cutoff && !(Date.parse(fresh.lastPromptAt ?? "") > c.at);
+                const freshDoneOk = Number.isFinite(c.at) && c.at >= cutoff && !isReportStaleOrUnverifiedAgainstPrompt(fresh, c.at);
                 if (!isErrored(fresh) || (!isErrRelayed(fresh) && !freshDoneOk) || hasPendingPermission(fresh)) continue;
                 if (await checkDirty(fresh.cwd)) {
                   report.kept.dirty.push(c.item);
                   continue;
                 }
               } else {
-                if (!idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > c.at) continue;
+                if (isPromptEvidenceUnavailable(fresh)) {
+                  report.kept["unverified-snapshot"].push(c.item);
+                  continue;
+                }
+                if (!idle(fresh) || blocked(fresh) || isReportStaleOrUnverifiedAgainstPrompt(fresh, c.at)) continue;
                 if (await checkDirty(fresh.cwd)) {
                   report.kept.dirty.push(c.item);
                   continue;
