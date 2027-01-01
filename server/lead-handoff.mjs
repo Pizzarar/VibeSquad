@@ -1629,7 +1629,12 @@ export function pilotLaneChipsFor(agent, agents = [], { rootDir = REPO_ROOT, bas
 export function hasPilotLanes({ rootDir = REPO_ROOT } = {}) {
   try {
     const reg = loadRegistry(loadTeamsRegistry(rootDir) ?? []);
-    return reg.teams.some((t) => (t?.lanes ?? []).some((l) => laneControllerOf(t?.id, l?.id, reg) === "one-chat"));
+    if (reg.faulted) return false;
+    return reg.teams.some((t) => {
+      const lanes = Array.isArray(t?.lanes) ? t.lanes : [];
+      if (lanes.length === 0) return usesContextChips(t?.id, t?.id, reg);
+      return lanes.some((l) => laneControllerOf(t?.id, l?.id, reg) === "one-chat");
+    });
   } catch { return false; }
 }
 

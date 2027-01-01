@@ -1,5 +1,6 @@
 // B7 (One Chat W1): a capped, deterministic context block built from `vs` records (scheduler work, lane log,
 // open workers). Used by the lead-handoff read path for one-chat pilot lanes only; classic lanes keep the prose packet.
+import { loadRegistry, resolveTeam } from "./registry-resolve.mjs";
 import { laneControllerOf } from "./teams-file.mjs";
 
 export const CHIPS_MAX_CHARS = 6000;
@@ -17,9 +18,15 @@ const clip = (v, n = LINE_MAX) => {
 };
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
-/** True only for a lane whose controller is "one-chat" (B2). Anything else, including unknown lanes, is classic. */
+/** True for a lane whose controller is "one-chat" (B2), or a zero-lane project-only One Chat scope (laneId === teamId). Anything else, including unknown lanes or faulted registries, is classic. */
 export function usesContextChips(teamId, laneId, teamsConfig) {
-  return laneControllerOf(teamId, laneId, teamsConfig) === "one-chat";
+  if (laneControllerOf(teamId, laneId, teamsConfig) === "one-chat") return true;
+  const reg = loadRegistry(teamsConfig);
+  if (reg.faulted) return false;
+  const hit = resolveTeam(reg, teamId);
+  if (hit.kind !== "found" || hit.team.controller !== "one-chat") return false;
+  const lanes = Array.isArray(hit.team.lanes) ? hit.team.lanes : [];
+  return lanes.length === 0 && String(laneId ?? "").trim().toLowerCase() === hit.team.id.toLowerCase();
 }
 
 function firstOriginStampedAt(commitments) {
