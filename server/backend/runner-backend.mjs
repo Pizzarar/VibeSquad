@@ -2957,8 +2957,9 @@ export class RunnerBackend {
   async unarchiveAgent(id, opts = {}) {
     if (!opts[pairedInputRevive]) requireWake(opts);
     await retryWorktreeCleanup(async () => {
-      const caller = opts.caller !== undefined ? opts.caller : this.selfAgentCaller();
-      const force = opts.force === true && caller == null;
+      const self = this.selfAgentCaller();
+      const caller = opts.caller !== undefined ? opts.caller : self;
+      const force = opts.force === true && caller == null && self == null;
       if (!force) {
         // Match runner scoped() before exposing successor information. Verify first so
         // even a missing target cannot be distinguished with a revoked token.
