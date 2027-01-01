@@ -43,7 +43,7 @@ function setup({ callerId, callerRole = "brainstorm", lane = "site-hub", team = 
   add("rn-oth-hub-buddy", "brainstorm", { team: "oth", lane: "oth-hub" });
   add("rn-lead", "lead", { ord: "3" });
   add("rn-hub-lead", "lead", { lane: "site-hub", ord: "1" });
-  add("rn-worker", "worker", { "vs.parent": "rn-lead" }, { status: "running" });
+  add("rn-worker", "worker", { profile: "Implement", "vs.parent": "rn-lead" }, { status: "running" });
   const calls = { createAgent: [], archive: [], refresh: [] };
   let n = 0;
   const backend = {
@@ -355,7 +355,7 @@ test("tool: feature-lane Buddies, other Squads' hub Buddies and non-live hub Bud
   ]) {
     const t = setup({ callerId, lane, team });
     try {
-      await assert.rejects(callTool(t.ctx, "restart_buddy", { lane: "fresh" }), /is not a live lead|another Squad/, `${callerId}@${lane}`);
+      await assert.rejects(callTool(t.ctx, "restart_buddy", { lane: "fresh" }), callerId === "rn-hub-buddy-former" ? /unrecognized callers/ : /is not a live lead|another Squad/, `${callerId}@${lane}`);
       assert.equal(t.sent.length, 0, callerId);
       assert.equal(t.calls.createAgent.length, 0, callerId);
     } finally { t.cleanup(); }

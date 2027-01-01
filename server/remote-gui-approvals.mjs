@@ -1,3 +1,4 @@
+import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "./spawn-caller.mjs";
 // idea-1395 B4 (tierA-security): owner approval for `vs remote <host> --gui` (a window on the owner's desktop).
 // G gate = ask first. The calling AGENT (never the owner shell, never a body-claimed id) asks the server for a card:
 //   POST /__vibesquad/remote-gui/request { host, argv[], timeoutSec, screenshotSec?, test? } -> { id, expiresAt }
@@ -228,6 +229,7 @@ export async function handleRemoteGui(req, res, ctx) {
   if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   if (caller?.kind !== "agent" || !caller.id) return sendJson(res, 403, { ok: false, error: "forbidden: remote-gui approvals are for a verified agent caller" });
   if (caller.digest) return sendJson(res, 403, { ok: false, error: "forbidden: a digest worker cannot request a gui launch" });
+  if (action === "request" && verifiedReadOnlySpawnCaller(caller)) return sendJson(res, 403, { ok: false, error: READ_ONLY_SPAWN_ERROR });
   if (action === "request" && !caller.team) return sendJson(res, 403, { ok: false, error: `forbidden: ${caller.id} has no Squad to post the card in` });
   if (!/^application\/json\b/i.test(String(req.headers?.["content-type"] ?? ""))) return sendJson(res, 415, { ok: false, error: "content-type must be application/json" });
   try {

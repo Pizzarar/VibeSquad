@@ -18,6 +18,8 @@ async function loadShellTimeline() {
     react: import.meta.resolve("react"),
     "react/jsx-runtime": import.meta.resolve("react/jsx-runtime"),
     "./boringBusts": moduleUrl("export const bustUrl = role => `/ui/busts/${role}.png`;"),
+    "./demoFlag": moduleUrl("export const DEMO = false, isDemoFloorSupervision = () => false;"),
+    "./floorSupervisionDemo": moduleUrl("export const DEMO_FLOOR_SUPERVISION_PROJECT = 'vibesquad', demoFloorSupervisionData = () => ({ status: null, promises: [], agents: [] });"),
     "./prefillOverlordChat": moduleUrl("export const focusOneChat = () => {}; export const prefillOverlordChat = () => {};"),
     "./panes": moduleUrl('export const openAgent = () => {}, featureTabId = (key) => `feature:${key}`;'),
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),

@@ -67,8 +67,7 @@ const DEMO_TEAMS = [
   },
 ];
 
-function makeReachFixtures(movingCount, nextCount = 15, doneCount = 22) {
-  const now = Date.now();
+function makeReachFixtures(movingCount, nextCount = 15, doneCount = 22, now = Date.now()) {
   const min = (m) => new Date(now - m * 60_000).toISOString();
   const msAgo = (m) => now - m * 60_000;
 
@@ -1450,5 +1449,472 @@ test("Floor UX M1: short 1244x450/400 desktop scrolls only .floor-body (1 & 8 ca
     }));
     assert.deepEqual(phoneScroll, { winY: 0, docTop: 0, bodyTop: 0 }, `phone outer page must not scroll (${JSON.stringify(phoneScroll)})`);
     await context.close();
+  });
+});
+
+test("Floor supervision opt-in shows one state per card with One Chat and stacks on phone", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.parse("2026-12-31T17:00:00Z");
+    const fx = makeReachFixtures(8, 12, 21, now);
+    linkMovingSteps(fx, "solid-w42-restart-mutex");
+    fx.agents.find(agent => agent.id === "hw-m-1").labels.part = "prom-crane/p1";
+    fx.promisesPayload.promises.push({
+      id: "prom-harbor",
+      title: "Harbor Safety Pack",
+      detail: "Grouped canonical promise parts for supervision testing.",
+      order: 2,
+      updatedAt: new Date(now - 10 * 60_000).toISOString(),
+      groups: [{ id: "g1", title: "Safety" }],
+      parts: [
+        { id: "p1", title: "Alarm loop", groupId: "g1", image: null, pieces: [{ id: "pc1", text: "Alarm", done: false }], ready: false, working: [] },
+        { id: "p2", title: "Latch check", groupId: "g1", image: null, pieces: [{ id: "pc2", text: "Latch", done: false }], ready: false, working: [] },
+      ],
+    }, {
+      id: "prom-saved-ideas",
+      title: "Work through the saved ideas",
+      detail: "Canonical parts for saved ideas coming queue.",
+      order: 3,
+      updatedAt: new Date(now - 10 * 60_000).toISOString(),
+      groups: [{ id: "g1", title: "Ideas" }],
+      parts: Array.from({ length: 9 }, (_, i) => ({
+        id: `p${i + 1}`, title: `Saved idea ${i + 1}`, groupId: "g1", image: null,
+        pieces: [{ id: `pc${i + 1}`, text: `Idea ${i + 1}`, done: i === 0 }], ready: false, working: [],
+      })),
+    });
+    for (let p = 3; p <= 9; p++) {
+      const at = new Date(now - (20 + p) * 60_000).toISOString();
+      const unitId = `saved-ideas-sweep-p${p}`;
+      const agentId = `hw-si-${p}`;
+      fx.agents.push({
+        id: agentId, provider: "gemini", model: "gemini-pro", title: "Planner", status: "done", archived: true,
+        cwd: `/home/u/.vibesquad/worktrees/${P}/${unitId}`,
+        lastActivityAt: at, updatedAt: at,
+        lastMessage: `Queued plan notes for saved idea ${p}.`,
+        labels: {
+          team: P, lane: "dock", role: "worker", profile: "implement",
+          part: `prom-saved-ideas/p${p}`,
+        },
+      });
+      fx.status.work.push({
+        workId: unitId, project: P, lane: "dock", state: "queued",
+        nextAction: `Part ${p} of Work through the saved ideas`,
+        dispatch: { attempts: [{ ts: at, agentId, profile: "implement" }] },
+      });
+    }
+    const extraMoving = [
+      { id: "mv-extra-1", unit: "beacon-relay-1", feat: "Beacon Relay 1", part: "prom-harbor/p1" },
+      { id: "mv-extra-2", unit: "beacon-relay-2", feat: "Beacon Relay 2", part: "prom-harbor/p2" },
+      { id: "mv-extra-3", unit: "winch-brake-1", feat: "Winch Brake 1" },
+      { id: "mv-extra-4", unit: "winch-brake-2", feat: "Winch Brake 2" },
+      { id: "mv-extra-5", unit: "winch-brake-3", feat: "Winch Brake 3" },
+    ];
+    for (const [idx, spec] of extraMoving.entries()) {
+      const at = new Date(now - (12 + idx) * 60_000).toISOString();
+      const agentId = `hw-mx-${idx + 1}`;
+      fx.agents.push({
+        id: agentId, provider: "gemini", model: "gemini-pro", title: "Builder", status: "running",
+        cwd: `/home/u/.vibesquad/worktrees/${P}/${spec.unit}`,
+        activeTurn: { turnId: `tx-${idx}`, startedAt: at }, lastActivityAt: at, updatedAt: at,
+        openToolName: "Edit module", openToolSince: now - 60_000,
+        lastMessage: `Working on ${spec.feat}.`,
+        labels: {
+          team: P, lane: "dock", role: "worker", profile: "implement",
+          unit: spec.unit, feature: spec.feat, ...(spec.part ? { part: spec.part } : {}),
+        },
+      });
+      fx.status.work.push({
+        workId: spec.unit, project: P, lane: "dock", state: "active", nextAction: spec.feat,
+        dispatch: { attempts: [{ ts: at, agentId }] },
+      });
+    }
+    const work = fx.status.work.find(work => work.workId === "d-item-2");
+    work.publish.sha = "abc0001";
+    const recorded = fx.status.laneNext[`${P}/dock`].find(unit => unit.id === work.workId);
+    const longReason = "Wait for the deployment window and confirmation from the staging operator before starting";
+    fx.status.work.push({
+      workId: "confirm-dock-access", project: P, lane: "dock", state: "parked",
+      nextAction: "Confirm dock access",
+      retired: { outcome: "needs-owner", reason: "AUTHORITY_REQUIRED", ts: new Date(now - 90_000).toISOString() },
+    });
+    for (let i = 1; i <= 8; i++) {
+      fx.status.work.push({
+        workId: `frozen-hold-${i}`, project: P, lane: "dock", state: "blocked",
+        nextAction: `Hold berth gate ${i}`,
+        blockReason: i === 1 ? longReason : `Waiting for berth clearance ${i}`,
+      });
+    }
+    fx.status.laneFeatureUnits = {
+      [`${P}/dock`]: [{
+        ...recorded, status: " DONE ", commit: work.publish.sha,
+        completion: { scope: "milestone", outcomes: [{ title: "Walkthrough", detail: "Open the dock checklist from the berth menu." }] },
+      }],
+    };
+    const base = `${baseUrl}/?team=${P}&focus=1&agent=station%3Atimeline`;
+    const shots = process.env.FLOOR_SUPERVISION_SHOTS_DIR;
+    const previewTestId = "floor-supervision";
+    const mapTestId = "floor-map";
+    const variants = [
+      { width: 1440, height: 900 },
+      { width: 1920, height: 1080 },
+      { width: 412, height: 960 },
+      { width: 320, height: 720 },
+    ];
+
+    for (const { width, height } of variants) {
+      const phone = width <= 412;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width, height }, isMobile: phone, hasTouch: phone, colorScheme: "dark" },
+        initScript: makeInitScript(fx.agents),
+        routeHandlers: makeRoutes(fx),
+      });
+      await page.clock.setFixedTime(now);
+      if (phone) {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 20, right: 8, bottom: 16, left: 8 } });
+      }
+      if (width === 1440) {
+        await page.goto(base);
+        await page.getByTestId(mapTestId).waitFor();
+        assert.equal(await page.getByTestId(previewTestId).count(), 0);
+        assert.equal(await page.getByTestId("floor-supervision-toggle").count(), 0);
+      }
+      await page.goto(`${phone ? `${baseUrl}/?team=${P}` : base}&floor-supervision`);
+      if (phone) await page.getByRole("tab", { name: "Timeline" }).click();
+      const preview = page.getByTestId(previewTestId);
+      const bands = ["Moving", "Frozen", "Coming"].map(label => preview.getByRole("region", { name: label }));
+      const initialRowCounts = [];
+      for (const band of bands) {
+        const directRows = band.locator(":scope > ul.floor-supervision-cards > li");
+        await directRows.first().waitFor();
+        const count = await directRows.count();
+        initialRowCounts.push(count);
+        if (phone) {
+          await band.getByRole("button", { name: /^\d+ more/ }).waitFor();
+          assert.equal(count, 3);
+        } else {
+          assert.ok(count >= 3, `expected at least 3 desktop rows, got ${count}`);
+          if (width === 1440) await band.getByRole("button", { name: /^\d+ more/ }).waitFor();
+        }
+      }
+      const boxes = await Promise.all(bands.map(band => band.boundingBox()));
+      const bounds = await preview.boundingBox();
+      assert.ok(boxes.every(box => box && box.x >= bounds.x && box.x + box.width <= bounds.x + bounds.width + 1));
+      if (phone) {
+        assert.ok(boxes.every(box => box.x >= 8 && box.x + box.width <= width - 8));
+        assert.ok(boxes[0].y + boxes[0].height <= boxes[1].y && boxes[1].y + boxes[1].height <= boxes[2].y);
+      } else {
+        const chat = page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Overlord chat" });
+        await chat.waitFor();
+        const chatBox = await chat.boundingBox();
+        assert.ok(boxes.every(box => box.y === boxes[0].y && box.y + box.height <= height));
+        assert.ok(boxes[0].x < boxes[1].x && boxes[1].x < boxes[2].x && boxes[2].x + boxes[2].width <= chatBox.x);
+        const fit = await preview.evaluate(el => {
+          const body = el.closest(".floor-body");
+          const bodyRect = body.getBoundingClientRect();
+          const landedRect = el.querySelector(".floor-supervision-landed").getBoundingClientRect();
+          const bandChecks = [...el.querySelectorAll(".floor-supervision-band")].map(band => {
+            const bandRect = band.getBoundingClientRect();
+            const more = band.querySelector(".floor-supervision-more");
+            const moreRect = more?.getBoundingClientRect() ?? null;
+            return {
+              state: band.dataset.state,
+              bandBottom: bandRect.bottom,
+              landedTop: landedRect.top,
+              moreBottom: moreRect?.bottom ?? null,
+              fitsFooter: bandRect.bottom <= landedRect.top + 1,
+              fitsMore: !moreRect || moreRect.bottom <= bandRect.bottom + 1,
+            };
+          });
+          return {
+            scrollTop: body.scrollTop,
+            scrollHeight: body.scrollHeight,
+            clientHeight: body.clientHeight,
+            landedBottom: landedRect.bottom,
+            bodyBottom: bodyRect.bottom,
+            bandChecks,
+          };
+        });
+        assert.ok(fit.scrollTop === 0 && fit.scrollHeight <= fit.clientHeight, `closed preview overflows: ${JSON.stringify(fit)}`);
+        assert.ok(fit.landedBottom <= fit.bodyBottom + 1 && fit.landedBottom <= height + 1, `footer clipped: ${JSON.stringify(fit)}`);
+        assert.ok(fit.bandChecks.every(b => b.fitsFooter && b.fitsMore), `band or Show more clipped: ${JSON.stringify(fit.bandChecks)}`);
+      }
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      assert.equal(await page.getByTestId(mapTestId).count(), 0);
+
+      if (shots && (width === 1440 || width === 412)) {
+        await page.screenshot({ path: path.join(shots, `floor-supervision-${width}.png`) });
+      }
+
+      for (const [index, band] of bands.entries()) {
+        const more = band.getByRole("button", { name: /^\d+ more/ });
+        if (await more.count() === 0) continue;
+        const directRows = band.locator(":scope > ul.floor-supervision-cards > li");
+        await more.click();
+        const fewer = band.getByRole("button", { name: /^Show fewer/ });
+        assert.equal(await fewer.getAttribute("aria-expanded"), "true");
+        assert.ok(await directRows.count() > initialRowCounts[index]);
+        if (width === 1440 && index === 2) {
+          const overflow = await preview.evaluate(el => {
+            const body = el.closest(".floor-body");
+            return { scrollHeight: body.scrollHeight, clientHeight: body.clientHeight };
+          });
+          assert.ok(overflow.scrollHeight > overflow.clientHeight, `expanded Coming should exercise scroll overflow: ${JSON.stringify(overflow)}`);
+          const lastCard = directRows.last();
+          await lastCard.scrollIntoViewIfNeeded();
+          await fewer.scrollIntoViewIfNeeded();
+          const reached = await preview.evaluate(el => {
+            const body = el.closest(".floor-body");
+            const bodyRect = body.getBoundingClientRect();
+            const coming = el.querySelector('.floor-supervision-band[data-state="coming"]');
+            const last = coming.querySelector(":scope > ul.floor-supervision-cards > li:last-child").getBoundingClientRect();
+            const btn = coming.querySelector(".floor-supervision-more").getBoundingClientRect();
+            return { scrollTop: body.scrollTop, lastInView: last.top < bodyRect.bottom && last.bottom > bodyRect.top, btnInView: btn.bottom <= bodyRect.bottom + 1 };
+          });
+          assert.ok(reached.scrollTop > 0 && reached.lastInView && reached.btnInView, `cannot reach last expanded card: ${JSON.stringify(reached)}`);
+        }
+        await fewer.click();
+        assert.equal(await directRows.count(), initialRowCounts[index]);
+        if (width === 1440 && index === 2) {
+          const restored = await preview.evaluate(el => {
+            const body = el.closest(".floor-body");
+            return { scrollHeight: body.scrollHeight, clientHeight: body.clientHeight };
+          });
+          assert.ok(restored.scrollHeight <= restored.clientHeight, `collapsing Coming should restore closed fit: ${JSON.stringify(restored)}`);
+        }
+      }
+
+      const moving = bands[0].getByTestId("floor-supervision-card").filter({ hasText: "Tide Lock Controls" });
+      assert.match(await moving.innerText(), /Feature/);
+      assert.match(await moving.innerText(), /Part of Gate loop/);
+      assert.doesNotMatch(await moving.innerText(), /Reviewing tide lock scroll checks/);
+      assert.doesNotMatch(await preview.innerText(), /Scope unrecorded/);
+      assert.equal(await moving.locator("details.floor-supervision-reason").count(), 0, "short reason stays plain text");
+      await moving.getByRole("button", { name: "Inspect Tide Lock Controls" }).click();
+      const inspector = page.getByTestId("floor-inspector");
+      await inspector.waitFor();
+      assert.match(await inspector.innerText(), /Reviewing tide lock scroll checks from an earlier turn\./);
+      await page.getByTestId("floor-inspector-close").click();
+      assert.equal(await inspector.count(), 0);
+
+      const comingGroup = bands[2].locator("details.floor-supervision-group").filter({ hasText: "Work through the saved ideas" });
+      assert.equal(await comingGroup.count(), 1);
+      assert.match(await comingGroup.locator("summary").innerText(), /Parts 3–9 waiting/);
+      assert.equal(await bands[2].locator(":scope > ul.floor-supervision-cards > li")
+        .filter({ hasText: "Part 3 of Beacon Mirror Calibration" }).count(), 1, "unlinked title-similar parts stay separate");
+      await comingGroup.locator("summary").click();
+      const comingParts = comingGroup.getByTestId("floor-supervision-card");
+      assert.equal(await comingParts.count(), 7);
+      const part3 = comingParts.filter({ hasText: "Part 3 of Work through the saved ideas" });
+      assert.match(await part3.innerText(), /Part of Saved idea 3/);
+      await part3.getByRole("button", { name: "Inspect Part 3 of Work through the saved ideas" }).click();
+      await inspector.waitFor();
+      assert.match(await inspector.innerText(), /Part 3 of Work through the saved ideas/);
+      await page.getByTestId("floor-inspector-close").click();
+      await comingGroup.locator("summary").click();
+
+      const frozenMore = bands[1].getByRole("button", { name: /^\d+ more/ });
+      if (await frozenMore.count() > 0) await frozenMore.click();
+      const longCard = bands[1].getByTestId("floor-supervision-card").filter({ hasText: "Hold berth gate 1" });
+      const reasonDetails = longCard.locator("details.floor-supervision-reason");
+      const reasonBox = await reasonDetails.locator("summary").boundingBox();
+      const cardBox = await longCard.boundingBox();
+      assert.ok(reasonBox && cardBox && reasonBox.x + reasonBox.width <= cardBox.x + cardBox.width - 7,
+        `truncated reason summary overflows card (${JSON.stringify({ reasonBox, cardBox })})`);
+      await reasonDetails.locator("summary").click();
+      assert.match(await reasonDetails.locator("p").innerText(), /staging operator before starting/);
+      if (await bands[1].getByRole("button", { name: /^Show fewer/ }).count() > 0) {
+        await bands[1].getByRole("button", { name: /^Show fewer/ }).click();
+      }
+
+      const movingMore = bands[0].getByRole("button", { name: /^\d+ more/ });
+      if (await movingMore.count() > 0) await movingMore.click();
+      const group = bands[0].locator("details.floor-supervision-group").filter({ hasText: "Harbor Safety Pack" });
+      assert.equal(await group.count(), 1);
+      assert.match(await group.locator("summary").innerText(), /Parts 1–2 moving/);
+      await group.locator("summary").click();
+      assert.equal(await group.getByTestId("floor-supervision-card").count(), 2);
+      await group.locator("summary").click();
+      if (await bands[0].getByRole("button", { name: /^Show fewer/ }).count() > 0) {
+        await bands[0].getByRole("button", { name: /^Show fewer/ }).click();
+      }
+
+      const summary = preview.locator(".floor-supervision-landed summary");
+      const landed = preview.locator(".floor-supervision-landed").getByTestId("floor-supervision-card");
+      await summary.click();
+      const outcome = landed.filter({ hasText: "Open the dock checklist from the berth menu." });
+      assert.equal(await outcome.count(), 1, (await landed.allTextContents()).join("\n"));
+      assert.match(await outcome.innerText(), /Milestone/);
+      const count = await landed.count();
+      assert.ok(count > 0);
+      assert.equal(await summary.innerText(), `${count} landed today`);
+      await summary.click();
+
+      const map = page.getByTestId("floor-supervision-map");
+      await map.click();
+      await page.getByTestId(mapTestId).waitFor();
+      assert.match(await map.innerText(), /Back to Floor/);
+      assert.equal(await preview.count(), 0);
+      await map.click();
+      await preview.waitFor();
+      const toggle = page.getByTestId("floor-supervision-toggle");
+      await toggle.click();
+      await page.getByTestId(mapTestId).waitFor();
+      assert.equal(await preview.count(), 0);
+      await toggle.click();
+      await preview.waitFor();
+      await context.close();
+    }
+  });
+});
+
+test("Floor supervision fits dense variable-height cards at 1440 chat-open and reaches overflow rows", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const now = Date.parse("2026-12-31T17:00:00Z");
+    const fx = makeReachFixtures(8, 12, 21, now);
+    fx.status.laneFeatureUnits = { [`${P}/dock`]: [] };
+    for (let i = 1; i <= 8; i++) {
+      const id = `dense-restart-${i}`;
+      const at = new Date(now - (10 + i) * 60_000).toISOString();
+      fx.status.work.push({
+        workId: id, project: P, lane: "dock", state: "done",
+        nextAction: `Dense restart ${i}`,
+        publish: { state: "published", sha: `def000${i}`, finishedAt: at },
+      });
+      fx.status.history.units.push({
+        unit: id, feature: `Dense restart ${i}`, kind: "milestone",
+        writerStartAt: now - 30 * 60_000, lastEventAt: now - 10 * 60_000,
+        landedAt: now - 10 * 60_000, landedSha: `def000${i}`, inRunningVersion: false,
+      });
+      fx.status.laneFeatureUnits[`${P}/dock`].push({
+        id, goal: `Dense restart ${i}`, status: "done", feature: `Dense restart ${i}`, commit: `def000${i}`,
+        completion: {
+          scope: "milestone",
+          outcomes: [{ title: "Result", detail: "A long two-line recorded completion outcome explaining what changed for the operator after restart lands." }],
+        },
+      });
+    }
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents),
+      routeHandlers: makeRoutes(fx),
+    });
+    await page.clock.setFixedTime(now);
+    await page.goto(`${baseUrl}/?team=${P}&focus=1&agent=station%3Atimeline&floor-supervision`);
+    const preview = page.getByTestId("floor-supervision");
+    const frozen = preview.getByRole("region", { name: "Frozen" });
+    await frozen.getByRole("button", { name: /^\d+ more/ }).waitFor();
+    await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Overlord chat" }).waitFor();
+
+    const closed = await preview.evaluate(el => {
+      const body = el.closest(".floor-body");
+      const bodyRect = body.getBoundingClientRect();
+      const landedRect = el.querySelector(".floor-supervision-landed").getBoundingClientRect();
+      const bands = [...el.querySelectorAll(".floor-supervision-band")].map(band => {
+        const bandRect = band.getBoundingClientRect();
+        const moreRect = band.querySelector(".floor-supervision-more")?.getBoundingClientRect() ?? null;
+        const heights = [...band.querySelectorAll(":scope > ul.floor-supervision-cards > li")].map(li => Math.round(li.getBoundingClientRect().height));
+        return {
+          state: band.dataset.state, heights,
+          fitsFooter: bandRect.bottom <= landedRect.top + 1,
+          fitsMore: !moreRect || moreRect.bottom <= bandRect.bottom + 1,
+        };
+      });
+      return {
+        scrollTop: body.scrollTop, scrollHeight: body.scrollHeight, clientHeight: body.clientHeight,
+        landedBottom: landedRect.bottom, bodyBottom: bodyRect.bottom, bands,
+      };
+    });
+    const frozenMetrics = closed.bands.find(b => b.state === "frozen");
+    assert.ok(Math.max(...frozenMetrics.heights) > 100, `expected tall dense cards, got ${JSON.stringify(frozenMetrics.heights)}`);
+    assert.ok(closed.scrollTop === 0 && closed.scrollHeight <= closed.clientHeight, `dense closed preview overflows: ${JSON.stringify(closed)}`);
+    assert.ok(closed.landedBottom <= closed.bodyBottom + 1 && closed.landedBottom <= 901, `dense footer clipped: ${JSON.stringify(closed)}`);
+    assert.ok(closed.bands.every(b => b.fitsFooter && b.fitsMore), `dense band/more clipped: ${JSON.stringify(closed.bands)}`);
+
+    const shots = process.env.FLOOR_SUPERVISION_SHOTS_DIR;
+    if (shots) await page.screenshot({ path: path.join(shots, "floor-supervision-dense-1440.png") });
+
+    const initialCount = frozenMetrics.heights.length;
+    await frozen.getByRole("button", { name: /^\d+ more/ }).click();
+    const directRows = frozen.locator(":scope > ul.floor-supervision-cards > li");
+    assert.ok(await directRows.count() > initialCount);
+    const expanded = await preview.evaluate(el => {
+      const body = el.closest(".floor-body");
+      return { scrollHeight: body.scrollHeight, clientHeight: body.clientHeight };
+    });
+    assert.ok(expanded.scrollHeight > expanded.clientHeight, `expanded dense Frozen should overflow: ${JSON.stringify(expanded)}`);
+    const lastRow = directRows.last();
+    await lastRow.scrollIntoViewIfNeeded();
+    const fewer = frozen.getByRole("button", { name: /^Show fewer/ });
+    await fewer.scrollIntoViewIfNeeded();
+    assert.equal(await fewer.getAttribute("aria-expanded"), "true");
+    await fewer.click();
+    assert.equal(await directRows.count(), initialCount);
+    const restored = await preview.evaluate(el => {
+      const body = el.closest(".floor-body");
+      return { scrollHeight: body.scrollHeight, clientHeight: body.clientHeight };
+    });
+    assert.ok(restored.scrollHeight <= restored.clientHeight, `collapsed dense Frozen should fit: ${JSON.stringify(restored)}`);
+    await context.close();
+  });
+});
+
+test("Supervision Project Map uses the Floor body height and scrolls to the last phone tile", { skip, timeout: 60_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const fx = makeReachFixtures(6, 44, 0);
+    for (const { width, height, theme } of [
+      { width: 1440, height: 900, theme: "dark" },
+      { width: 1440, height: 900, theme: "light" },
+      { width: 412, height: 915, theme: "dark" },
+    ]) {
+      const phone = width === 412;
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width, height }, isMobile: phone, hasTouch: phone, colorScheme: theme },
+        initScript: makeInitScript(fx.agents, theme),
+        routeHandlers: makeRoutes(fx),
+      });
+      if (phone) {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 20, right: 8, bottom: 16, left: 8 } });
+      }
+      const station = phone ? "" : "&focus=1&agent=station%3Atimeline";
+      await page.goto(`${baseUrl}/?team=${P}${station}&floor-supervision`);
+      if (phone) await page.getByRole("tab", { name: "Timeline" }).click();
+      await page.getByTestId("floor-supervision").getByRole("region", { name: "Coming" })
+        .getByRole("button", { name: /^\d+ more/ }).waitFor();
+
+      const map = page.getByTestId("floor-map");
+      const mapButton = page.getByTestId("floor-supervision-map");
+      await mapButton.click();
+      const geometry = await map.evaluate(el => {
+        const body = el.closest(".floor-body");
+        const scroll = el.querySelector(".floor-map-scroll");
+        const tiles = el.querySelectorAll(".is-active-grid .floor-tile");
+        const bottom = scroll.getBoundingClientRect().bottom;
+        const rows = new Set([...tiles].map(tile => tile.getBoundingClientRect()).filter(rect => rect.bottom <= bottom).map(rect => rect.top));
+        return { mapHeight: el.clientHeight, bodyHeight: body.clientHeight, fullRows: rows.size };
+      });
+      const label = `${width}x${height} ${theme} ${JSON.stringify(geometry)}`;
+      assert.ok(geometry.mapHeight > geometry.bodyHeight * 0.9, label);
+      assert.ok(geometry.fullRows >= 3, label);
+      await maybeShot(page, `supervision-map-${width}-${theme}.png`);
+
+      if (phone) {
+        const scroller = map.locator(".floor-map-scroll");
+        const lastTile = map.getByTestId("floor-active-map-grid").getByRole("button").last();
+        const start = await scroller.boundingBox();
+        assert.ok((await lastTile.boundingBox()).y >= start.y + start.height, "last tile starts below the phone scrollport");
+        await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
+        assert.ok(await scroller.evaluate(el => el.scrollTop > 0 && el.closest(".floor-body").scrollTop === 0));
+        const last = await lastTile.boundingBox();
+        assert.ok(last.y >= start.y && last.y + last.height <= start.y + start.height + 1);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      } else {
+        await page.getByTestId("shell-v2-right-stack").getByRole("region", { name: "Overlord chat" }).waitFor();
+        await mapButton.click();
+        await page.getByTestId("floor-supervision-toggle").click();
+        assert.equal(Math.round((await map.boundingBox()).height), 216, "Classic Floor retains its 24vh cap");
+      }
+      await context.close();
+    }
   });
 });

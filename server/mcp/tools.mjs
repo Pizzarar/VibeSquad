@@ -1,3 +1,5 @@
+import { agentWakeFields, withWakeOrigins } from "../wake-origin.mjs";
+import { verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../spawn-caller.mjs";
 import { PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../dispatch-guidance.mjs";
 import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../provider-failover.mjs";
 // VS agent tools, shared by the VS MCP server (server/mcp/server.mjs) and the vs CLI (spawn/send/status/wait).
@@ -40,6 +42,7 @@ import { MAX_ART_SPRITES, renderArtGallery } from "../art-gallery.mjs";
 import { resolveCanonicalFeature } from "../feature-aliases.mjs";
 import { checkTimelinePromisePartLabel } from "../timeline-promises.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields, validateNeedsYouSlot } from "../needs-you-fields.mjs";
+import { NEEDS_YOU_LABEL_KEYS } from "../token-flag.mjs";
 
 export const MAX_LAST_MESSAGE = 2000;
 /** G2: status/wait return a compact lastMessage by default (a lead polling 26x paid ~20k tokens); `full: true` returns the whole message up to a hard 64KB cap (idea-466 M1). */
@@ -649,7 +652,7 @@ async function requestedSpawnRole(name, profiles) {
 }
 
 async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
-  await verifyCaller(ctx); // X1b: role/lane/team below are the runner's record, not the env claim (403 propagates)
+  if (verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
   const prompt = need(args, "prompt", "initialPrompt");
   const profileName = clean(pick(args, "profile", "profileId") ?? args.labels?.profile);
   const given = { provider: clean(args.provider), model: clean(args.model), modeId: clean(pick(args, "modeId", "mode")) };
@@ -662,8 +665,8 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const requestedRole = clean(labels.role).toLowerCase();
   const requestedTeam = clean(labels.team);
   const requestedLane = clean(labels.lane);
-  // Identity-affecting labels (everything effectiveAgentRole / resolveAgentIdentity read) are never caller-supplied.
-  for (const k of ["role", "digestFor", "lead", "orphan", "topic", "ord", "schedule", "scheduleName", "vs.err-relayed"]) delete labels[k]; // idea-629: schedule marks are the server's
+  // Identity-affecting labels (everything effectiveAgentRole / resolveAgentIdentity read) and owner/server-only needs-you labels (idea-4629) are never caller-supplied.
+  for (const k of ["role", "digestFor", "lead", "orphan", "topic", "ord", "schedule", "scheduleName", "vs.err-relayed", ...NEEDS_YOU_LABEL_KEYS]) delete labels[k]; // idea-629: schedule marks are the server's
   // Handoff and restart bookkeeping are written only by the lead-handoff / Buddy-restart / owner flows; a caller-supplied one could forge a takeover or adopt another agent's open Decide questions.
   for (const k of Object.keys(labels)) if (/^(vs\.handoff|handoff-|vs\.restarted-|vs\.restart-)/i.test(k)) delete labels[k];
   // A Buddy or hub lead may start a lane's lead. Any failed condition is an error, never a downgrade.
@@ -1262,7 +1265,7 @@ async function isCrossLaneRequest(ctx, askedId, askedLane, callerId) {
  * nobody else. Idempotent: a second call returns the existing successor.
  */
 async function handoffLead(ctx, args = {}) {
-  await verifyCaller(ctx); // X1b: callerRole/lane/team below come from the runner's record (403 propagates)
+  if (verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
   const callerRole = clean(ctx.identity.role).toLowerCase();
   const callerId = clean(ctx.identity.agentId);
   const askedId = clean(pick(args, "id", "agentId"));
@@ -1528,7 +1531,7 @@ const httpRefusal = (e) => {
  * (idea-1592): the Squad's live hub Buddy (RiffBot) may START the first Buddy of a Buddy-less lane in its own Squad, never restart one.
  */
 async function restartBuddy(ctx, args = {}) {
-  await verifyCaller(ctx); // X1b: a wrong/missing token is a 403 here; the owner path below needs owner proof
+  if (verifiedReadOnlySpawnCaller(await verifyCaller(ctx))) throw forbidden(READ_ONLY_SPAWN_ERROR);
   const callerId = clean(ctx.identity.agentId);
   const askedLane = clean(pick(args, "lane", "laneId"));
   const teams = ctx.teams ?? loadTeamsRegistry();
@@ -1629,7 +1632,7 @@ async function getWatchSets(ctx) {
 async function watchTool(ctx, args = {}) {
   const action = clean(args.action);
   if (!["add", "list", "cancel"].includes(action)) throw new Error("watch action must be one of: add, list, cancel");
-  await verifyCaller(ctx); // X1b: the gate is the verified caller; a wrong/missing token is a 403 before any lookup
+  const verified = await verifyCaller(ctx);
   const callerId = clean(ctx.identity.agentId);
   const callerRole = clean(ctx.identity.role).toLowerCase();
   const teams = ctx.teams ?? loadTeamsRegistry();
@@ -1650,6 +1653,7 @@ async function watchTool(ctx, args = {}) {
   if (!caller || !isLiveAgent(caller) || (recRole !== "lead" && recRole !== "brainstorm")) {
     throw new Error("only a live lead or Buddy may use the watch verb");
   }
+  if (action === "add" && verifiedReadOnlySpawnCaller(verified)) throw forbidden(READ_ONLY_SPAWN_ERROR);
   // Lane and Squad come from the caller's own record, never from env (VS_LANE/VS_TEAM are spoofable).
   const callerTeam = findTeamInRegistry(clean(caller.labels?.team), teams);
   const callerLane = findLaneInRegistry(clean(caller.labels?.lane || caller.labels?.lead), teams, callerTeam?.id);
@@ -1903,14 +1907,18 @@ export async function callTool(ctx, name, args = {}) {
   const target = ALIASES[name] ?? name;
   const def = VS_TOOLS[target];
   if (!def) throw new Error(`unknown tool "${name}"`);
-  if (!ALIASES[name]) return def.run(ctx, args ?? {});
+  const run = async () => {
+    const fn = () => def.run(ctx, args ?? {});
+    return agentCallerOf(ctx) ? await withWakeOrigins(agentWakeFields(await verifyCaller(ctx)), fn) : await fn();
+  };
+  if (!ALIASES[name]) return run();
   await verifyCaller(ctx); // R1 M2: the metric is logged as the verified caller (a bad token is a 403 before any log)
-  const status = target === "status" ? await def.run(ctx, args ?? {}) : null;
+  const status = target === "status" ? await run() : null;
   if (!status?.hint) {
     const { agentId, lane } = ctx.identity;
     try {
       await ctx.writeLog({ type: "metric", text: `mcp-alias: tool=${name} caller=${agentId || "unknown"} lane=${lane || "unknown"}` });
     } catch { /* metrics are best effort */ }
   }
-  return aliasResult(name, status ?? await def.run(ctx, args ?? {}));
+  return aliasResult(name, status ?? await run());
 }

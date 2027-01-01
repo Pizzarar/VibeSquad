@@ -1,3 +1,5 @@
+import { mayWake, resolveWakeSources, wakeFields, withWakeOrigins } from "./wake-origin.mjs";
+import { briefOriginPath } from "./brief-origin.mjs";
 // K1 (PLAN_INBOX_TOP3_1121, idea-416): idle-lane kick. A lane whose live lead (or its Buddy, when the lane has no lead) has sat idle past
 // idleMs with NO running workers, NO armed watch, NO lane-wide needs-you / permission prompt, but OPEN work, gets ONE steer naming the top item.
 // A second idle episode on the same item within escalateMs goes to the Squad Overlord instead; at most 1 kick + 1 escalation per item. Reuses the watch-sets
@@ -841,7 +843,7 @@ async function cardsWaitingForEvidence(file, cards, nowMs) {
 
 export async function laneOpenWork(options) {
   const items = await laneOpenWorkItems(options);
-  return items.map(({ text }) => text);
+  return items.filter(item => mayWake(item, item.unit)).map(({ text }) => text);
 }
 
 /** Open work in priority order: TASKS.json live units, then plan blocks not PASS in the brief.
@@ -922,17 +924,22 @@ async function laneOpenWorkItems({
     items.push({
       text: `${c.id} ${String(c.title ?? c.text ?? "").slice(0, 80)}`.trim(),
       inboxCardId: c.id,
+      ...wakeFields(c),
       evidenceWaitAt: c.evidenceWaitAt,
     });
   }
   if (squadInboxOnly) return items;
   try {
-    const brief = await readFile(join(root, "docs", "brainstorm", `${laneId}.md`), "utf8");
+    const file = join(root, "docs", "brainstorm", `${laneId}.md`);
+    const brief = await readFile(file, "utf8");
+    // Local, owner and legacy briefs have no agent stamp.
+    const origin = await readFile(briefOriginPath(file, brief, homeOf(baseHome)), "utf8")
+      .then(JSON.parse, e => { if (e.code !== "ENOENT") throw e; return {}; });
     // idea-569: a plan that is finished (done plan=<path> PASS in the lane log, or the plan file says COMPLETE) has no open blocks,
     // so a stale non-PASS block line in the brief must not keep kicking/escalating a lane. A logged owner hold has no structured
     // form yet (decision entries are free text); the done-plan signal is the only one honoured.
     if (!(await planIsComplete({ teamId, laneId, brief, root, baseHome, logText: await logText() }))) {
-      items.push(...openPlanBlocks(brief, onHeldBlock).map((text) => ({ text })));
+      items.push(...openPlanBlocks(brief, onHeldBlock).map((text) => ({ text, ...wakeFields(origin) })));
     }
   } catch {}
   if (includeSpec) {
@@ -1085,7 +1092,7 @@ export function createIdleLaneKick({
   heldUnits = async (teamId, laneId, agents, units) => unitsHeldByQuestion(
     await tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`)), units, now(), agents),
   cappedFamilies = () => readCapFamilies({ baseHome }),
-  openWork = (teamId, laneId, opts) => laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, nowMs: now(), cappedFamilies, ...opts }),
+  openWork: readWork = (teamId, laneId, opts) => laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, nowMs: now(), cappedFamilies, ...opts }),
   workTtlMs = IDLE_KICK_WORK_TTL_MS,
   capacityNudgeMs = IDLE_CAPACITY_NUDGE_MIN * 60_000,
   log = ({ teamId, laneId, text }) => appendVsLogEntry({ teamId, laneId, agent: "vibesquad-server", type: "metric", text }),
@@ -1206,6 +1213,11 @@ export function createIdleLaneKick({
     return units.filter((i) => checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick", kickItem: i.unit, ...storage, state: readTickState() }).allowed);
   }
 
+  // Apply the same gate to cached and fresh work, including no-lead and unit escalations.
+  const openWork = async (...args) => (await readWork(...args)).filter(item => mayWake(item, item?.unit));
+
+  const unitOrigins = units => wakeFields(...units, ...units.map(item => item.unit));
+
   const cardWorkKey = (id, evidenceWaitAt) => `card:${id}:${evidenceWaitAt ?? ""}`;
   const workKey = (i) => i.unit ? `unit:${idOf(i)}` : i.inboxCardId ? cardWorkKey(i.inboxCardId, i.evidenceWaitAt) : i.text;
 
@@ -1290,7 +1302,7 @@ export function createIdleLaneKick({
     if (activeScope.laneWide) return;
     const units = await freeUnits(lane, freshWc.items.filter((i) => i.unit), readTickState, undefined, activeScope);
     if (!units.length || paused(k, lane, teams()) || isWorkWakeBlocked({ project: lane.teamId, lane: lane.laneId, role: "kick" }, storage)) return;
-    const sent = await send(ov.id, noLeadText(lane.laneId, units.map((i) => i.text)), { serverPing: true });
+    const sent = await withWakeOrigins(unitOrigins(units), () => send(ov.id, noLeadText(lane.laneId, units.map((i) => i.text)), { serverPing: true }));
     if (sent?.delivered === false) return;
     noLeadTold.set(k, list);
     log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-no-lead lane=${lane.laneId} open=${units.length}` });
@@ -1358,7 +1370,7 @@ export function createIdleLaneKick({
       } else {
         const ov = hubLeadOf(agents, team, lane.teamId, reg);
         if (ov !== "one-chat") {
-          if (ov) await send(ov.id, unitEscalateText(lane.laneId, item, run.count), { serverPing: true });
+          if (ov) await withWakeOrigins(unitOrigins(units), () => send(ov.id, unitEscalateText(lane.laneId, item, run.count), { serverPing: true }));
           log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-escalate lane=${lane.laneId} item=${item}` });
           results.push({ lane: lane.laneId, action: "escalate", item });
         }
@@ -1374,7 +1386,7 @@ export function createIdleLaneKick({
     if (blocked()) return true;
     if (!run) unitRuns.set(k, (run = { since, count: 0, escalated: false, busyAt: null, reply: false, all }));
     run.lastAt = t0;
-    const sent = await send(target.id, unitNudgeText(units.map((i) => i.text), lane.laneId), { serverPing: true });
+    const sent = await withWakeOrigins(unitOrigins(units), () => send(target.id, unitNudgeText(units.map((i) => i.text), lane.laneId), { serverPing: true }));
     if (sent?.delivered === false) return true; // not counted; tried again after the shortest gap
     run.count += 1;
     log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-kick lane=${lane.laneId} item=${item} nudge=${run.count} open=${units.length}` });
@@ -1549,6 +1561,7 @@ export function createIdleLaneKick({
   }
 
   async function tick() {
+    if (!mayWake()) return [];
     try {
       return await runTick();
     } finally {
@@ -1710,12 +1723,12 @@ export function createIdleLaneKick({
       if (resume) {
         if (await hasOpenNeedsYou(lane.teamId, lane.laneId, mates)) continue;
         if (paused(k, lane, teams()) || isWorkWakeBlocked(scope, storage)) continue;
-        const active = listWakeWork({ ...storage, ...scope }).filter(w => w.state === "active");
+        const active = listWakeWork({ ...storage, ...scope }).filter(w => w.state === "active" && mayWake(w, w.checkpoints?.at(-1)));
         const context = classicResumeContext(active, storage, readTickState);
         const replyScope = { teamId: lane.teamId, laneId: lane.laneId, baseHome };
         const sent = await withReplyLane(replyScope, async store => {
           const reply = store.savedFor(target, { restore: true });
-          const needed = reply && store.targetFor(target.id).rejected !== reply.seq;
+          const needed = reply && mayWake(reply) && store.targetFor(target.id).rejected !== reply.seq;
           if (!context.length && !needed) return null;
           const current = await freshAgent(target.id) ?? target;
           const registry = teams();
@@ -1795,6 +1808,12 @@ export function createIdleLaneKick({
           await refreshWork(k, lane.teamId, lane.laneId, t0, { hubLaneId });
           break;
         }
+        if (!mayWake(candidate, card)) continue;
+        if (card) {
+          const origin = await resolveWakeSources(card, freshAgent);
+          if (!origin) continue;
+          Object.assign(card, origin);
+        }
         const kickItem = card ?? candidate.unit ?? candidate;
         const workId = candidate.workId ?? (awaitLand ? kickItem.workId : undefined);
         const gateFor = (laneId) => checkStudioSpawnGate({ team: lane.teamId, lane: laneId, role: "kick",
@@ -1820,7 +1839,7 @@ export function createIdleLaneKick({
             (!top.sourceLane && !current.items.some((candidate) => workKey(candidate) === workKey(top)))) continue;
         if (top.sourceLane && laneControllerOf(lane.teamId, top.sourceLane, { teams: teams() }) === "one-chat") continue;
         const source = top.sourceLane ? `${item} (source lane: ${top.sourceLane})` : item;
-        const sent = await send(target.id, awaitLandText(source), { serverPing: true });
+        const sent = await withWakeOrigins(wakeFields(top, card), () => send(target.id, awaitLandText(source), { serverPing: true }));
         if (sent?.delivered === false) continue;
         awaitLandNudged.set(k, awaitLand);
         episode.set(k, { acted: true, at: t0 });
@@ -1836,14 +1855,14 @@ export function createIdleLaneKick({
         if (ov === "one-chat") continue;
         episode.set(k, { acted: true, at: t0 });
         st.escalated = true;
-        if (ov) await send(ov.id, escalateText(lane.laneId, item, Math.round(escalateMs / 60_000)), { serverPing: true });
+        if (ov) await withWakeOrigins(wakeFields(top, card), () => send(ov.id, escalateText(lane.laneId, item, Math.round(escalateMs / 60_000)), { serverPing: true }));
         log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-escalate lane=${lane.laneId} item=${item}` });
         results.push({ lane: lane.laneId, action: "escalate", item });
         continue;
       }
       episode.set(k, { acted: true, at: t0 });
       itemState.set(`${k}|${item}`, { at: t0, escalated: false });
-      await send(target.id, kickText(item), { serverPing: true });
+      await withWakeOrigins(wakeFields(top, card), () => send(target.id, kickText(item), { serverPing: true }));
       log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-kick lane=${lane.laneId} item=${item}` });
       results.push({ lane: lane.laneId, action: "kick", item });
     }

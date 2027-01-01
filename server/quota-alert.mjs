@@ -1,4 +1,5 @@
-// Quota alert: once per window crossing, when a provider window is nearly exhausted, push to the phone and write a needs-you log entry.
+// Quota alert: once per window crossing, when a provider window is nearly exhausted, push a usage-alert and log a blocker to the hub lane
+// (paid overage/credit spend windows keep needs-you with gate=money).
 // Reads runner/limits.jsonl through readLimits (injected); never runs in the runner process. State: <home>/quota-alerts.json.
 import fs from "node:fs";
 import path from "node:path";
@@ -11,6 +12,12 @@ import {
 } from "./limits-read.mjs";
 
 export const QUOTA_ALERT_LEFT_PCT = 2;
+export const QUOTA_ALERT_LANE = "vibesquad";
+const USAGE_ALERT_PUSH_KIND = "usage-alert";
+// No current limit source emits paid/overage flags or matching window names; kept for future paid-overage rows (prepaid credits use server/credit-guard.mjs).
+const PAID_OVERAGE_WINDOW_RE = /(?:^|[^a-z])(?:overage|extra[-_ ]?usage|paid|credits?|spend|metered|billing)(?:$|[^a-z])/i;
+/** True when a quota limit row represents paid overage or credit spend (owner money hard gate). */
+export const isPaidQuotaAlert = (l) => Boolean(l?.paid || l?.overage || PAID_OVERAGE_WINDOW_RE.test(String(l?.window ?? "")));
 /** provider -> window names ("*" = all windows). */
 export const QUOTA_ALERT_WINDOWS = Object.fromEntries(
   Object.values(PROVIDERS).filter(p => p.quotaAlertWindows).map(p => [p.id, p.quotaAlertWindows]),
@@ -97,15 +104,32 @@ export async function checkQuotaAlerts({ home, readLimits, push, pushEnabled = (
   pruneFired(state, t);
   writeQuotaState(home, state);
   for (const l of fresh) {
-    const label = `${providerName(l.provider)} ${l.window}`;
+    const pName = providerName(l.provider);
+    const label = `${pName} ${l.window}`;
     const left = Math.max(0, Math.round(100 - l.usedPct));
-    if (pushEnabled("needs-you")) {
+    const paid = isPaidQuotaAlert(l);
+    const pushKind = paid ? "needs-you" : USAGE_ALERT_PUSH_KIND;
+    const pushBody = paid
+      ? `resets ${relTime(l.resetsAt, t)}; paid overage or credit spend?`
+      : `resets ${relTime(l.resetsAt, t)}`;
+    if (pushEnabled(pushKind)) {
       try {
-        await push({ title: `${label}: ${left}% left`, body: `resets ${relTime(l.resetsAt, t)}; spend a reset now?`, url: "/?focus=usage", tag: `quota-${l.provider}-${l.window}`, kind: "needs-you" });
+        await push({ title: `${label}: ${left}% left`, body: pushBody, url: "/?focus=usage", tag: `quota-${l.provider}-${l.window}`, kind: pushKind });
       } catch (e) { log(`quota-alert push failed: ${e?.message ?? e}`); }
     }
-    const r = await Promise.resolve(runVs(["log", "needs-you", `${label} ${left}% left, resets ${l.resetsAt}`, "--team", "vibesquad", "--lane", "usage"])).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
-    if (!r?.ok) log(`quota-alert needs-you log failed: ${r?.error}`);
+    const logType = paid ? "needs-you" : "blocker";
+    const logArgs = paid
+      ? [
+          "log", "needs-you", `${label} ${left}% left, resets ${l.resetsAt}`,
+          "--team", "vibesquad", "--lane", "usage", "--gate", "money",
+          "--decides", `Whether to keep ${pName} paid overage off or raise its spend cap`,
+          "--lean", `Keep ${pName} paid overage off until it resets`,
+          "--alt", `Raise ${pName} paid overage cap to keep running`,
+          "--kind", "yesno",
+        ]
+      : ["log", "blocker", `${label} ${left}% left, resets ${l.resetsAt}`, "--team", "vibesquad", "--lane", QUOTA_ALERT_LANE];
+    const r = await Promise.resolve(runVs(logArgs)).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+    if (!r?.ok) log(`quota-alert ${logType} log failed: ${r?.error}`);
     firedNow.push({ provider: l.provider, window: l.window, usedPct: l.usedPct, resetsAt: l.resetsAt, firedAt });
   }
   return firedNow;
@@ -127,7 +151,6 @@ export const WOW_MIN_UNITS = 5;
 /** wow cadence: re-evaluated at most once an hour (it reads only usage-ledger.jsonl, whose day rows change once a day). */
 export const WOW_CHECK_INTERVAL_MS = 3600_000;
 export const WOW_METRICS = ["tokensPerUnit", "runsPerUnit"];
-const TRIPWIRE_PUSH_KIND = "usage-alert";
 export const burnKey = (l) => `${l.provider}|${l.window}|${l.resetsAt}|burn`;
 export const wowKey = (week, metric) => `wow|${week}|${metric}`;
 
@@ -242,8 +265,8 @@ export async function resolveOverlord(runVs) {
 }
 
 async function deliverTripwire({ text, tag, url, extra, push, pushEnabled, runVs, log }) {
-  if (pushEnabled(TRIPWIRE_PUSH_KIND)) {
-    try { await push({ title: text, body: extra, url: url ?? "/?focus=usage", tag, kind: TRIPWIRE_PUSH_KIND }); } catch (e) { log(`tripwire push failed: ${e?.message ?? e}`); }
+  if (pushEnabled(USAGE_ALERT_PUSH_KIND)) {
+    try { await push({ title: text, body: extra, url: url ?? "/?focus=usage", tag, kind: USAGE_ALERT_PUSH_KIND }); } catch (e) { log(`tripwire push failed: ${e?.message ?? e}`); }
   }
   const id = await resolveOverlord(runVs);
   if (id) {

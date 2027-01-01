@@ -1001,3 +1001,21 @@ test("round 20 M2: chmod 000 on warm log file itself returns unavailable and cli
   assert.equal(applied.statusPatch.reviewVerdictsStale, false);
   assert.equal(applied.statusPatch.reviewVerdicts["rv-r20"]?.line, `PASS 0/0/0 ${tip}`);
 });
+
+test("deferred worker release replays its persisted origin on admin calls", async () => {
+  const { agentWakeFields, withWakeOrigins } = await import("../server/wake-origin.mjs");
+  const opts = setup();
+  const w = await scheduler.createWork(input, opts);
+  const params = { workId: w.workId, idempotencyKey: "origin-retry" };
+  const origin = agentWakeFields({ id: "rn-owner-lead", role: "lead", profile: "Lead" });
+  await withWakeOrigins(origin, () => scheduler.holdHere(params, {
+    ...opts, releaseWorkersFn: () => { throw new Error("offline"); },
+  }));
+  const calls = [];
+  const capture = async (_, options) => calls.push(options?.wakeOrigins);
+  await scheduler.holdHere(params, { ...opts, backend: {
+    listAgents: async () => [{ id: "rn-w", labels: { team: "site", lane: "art", role: "worker", "vs.work-id": w.workId } }],
+    cancelAgent: capture, updateAgent: async () => {}, archiveAgent: capture,
+  } });
+  assert.deepEqual(calls, [origin.wakeOrigins, origin.wakeOrigins]);
+});

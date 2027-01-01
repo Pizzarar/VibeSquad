@@ -32,6 +32,7 @@ import {
   type ActionableItem,
   type ComingRow,
   type FeatureRow,
+  type LandedRow,
 } from "./featureTimelineLogic.ts";
 import {
   etParts,
@@ -220,6 +221,7 @@ export type FloorFinishedItem = {
   providerText: string | null;
   partCount: number;
   rowKey: string | null;
+  completionWorkId?: string;
 };
 
 export type FloorStripChip = {
@@ -3536,7 +3538,111 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     });
   };
 
+  const workShasOf = (w: SchedulerWork): string[] => {
+    const extra = w as { landedSha?: string; landing?: { sha?: string } };
+    return [w.publish?.sha, extra.landedSha, extra.landing?.sha]
+      .map(v => low(clean(v)))
+      .filter(Boolean);
+  };
+  const worksBySha7 = new Map<string, Array<{ id: string; sha: string }>>();
+  const shortShaWorks: Array<{ id: string; sha: string }> = [];
+  for (const [id, w] of worksById) {
+    for (const sha of workShasOf(w)) {
+      if (sha.length >= 7) {
+        const key = sha.slice(0, 7);
+        let list = worksBySha7.get(key);
+        if (!list) { list = []; worksBySha7.set(key, list); }
+        list.push({ id, sha });
+      } else {
+        shortShaWorks.push({ id, sha });
+      }
+    }
+  }
+  const hasOtherWorkWithSha = (workIdLow: string, shaLow: string): boolean => {
+    if (shaLow.length >= 7) {
+      for (const rec of worksBySha7.get(shaLow.slice(0, 7)) ?? []) {
+        if (rec.id !== workIdLow && tipsMatch(rec.sha, shaLow)) return true;
+      }
+    } else {
+      for (const [prefix, list] of worksBySha7) {
+        if (!prefix.startsWith(shaLow)) continue;
+        for (const rec of list) {
+          if (rec.id !== workIdLow && tipsMatch(rec.sha, shaLow)) return true;
+        }
+      }
+    }
+    for (const rec of shortShaWorks) {
+      if (rec.id !== workIdLow && tipsMatch(rec.sha, shaLow)) return true;
+    }
+    return false;
+  };
+  const sharedPromiseWorkIds = new Set<string>();
+  for (const p of status?.promises ?? []) {
+    if (projectLow && low(p.project) !== projectLow) continue;
+    const pIds = [...new Set((p.workIds ?? []).map(low).filter(Boolean))];
+    if (pIds.length > 1) {
+      for (const id of pIds) sharedPromiseWorkIds.add(id);
+    }
+  }
+  const landedRows = timing.timeline.landed ?? [];
+  const landedRowsByKey = new Map<string, LandedRow[]>();
+  const landedRowsByUnit = new Map<string, LandedRow[]>();
+  for (const l of landedRows) {
+    const kList = landedRowsByKey.get(l.row.key);
+    if (kList) kList.push(l);
+    else landedRowsByKey.set(l.row.key, [l]);
+    for (const u of l.units) {
+      const uLow = low(u);
+      if (!uLow) continue;
+      const uList = landedRowsByUnit.get(uLow);
+      if (uList) uList.push(l);
+      else landedRowsByUnit.set(uLow, [l]);
+    }
+  }
+  const finishedRowKeys = new Set(timing.finishedRows.map(r => r.key));
+  const resolveCompletionWorkId = (f: FeatureFinishedRow): string | undefined => {
+    if (!finishedRowKeys.has(f.key)) return undefined;
+    const matchedLanded = landedRowsByKey.get(f.key) ?? [];
+    const idSet = new Set<string>();
+    const addId = (raw: string | null | undefined) => {
+      const k = low(clean(raw));
+      if (k && !k.startsWith("promise:")) idSet.add(k);
+    };
+    if (f.key.startsWith("work:")) addId(f.key.slice(5));
+    for (const id of rowByKey.get(f.key)?.workIds ?? []) addId(id);
+    for (const p of f.parts ?? []) addId(p.workId);
+    for (const l of matchedLanded) {
+      for (const id of l.row.workIds ?? []) addId(id);
+      for (const id of l.units) addId(id);
+    }
+    if (idSet.size !== 1) return undefined;
+    const [onlyId] = idSet;
+    const work = worksById.get(onlyId);
+    if (!work?.workId) return undefined;
+    const workIdLow = low(work.workId);
+    if (sharedPromiseWorkIds.has(workIdLow)) return undefined;
+    for (const l of [...matchedLanded, ...(landedRowsByUnit.get(workIdLow) ?? [])]) {
+      if (l.units.some(u => low(u) !== workIdLow)) return undefined;
+      if ((l.row.workIds ?? []).some(id => low(id) !== workIdLow)) return undefined;
+    }
+    const shas = [...new Set([
+      ...workShasOf(work),
+      ...matchedLanded.flatMap(l => l.shas.map(s => low(clean(s))).filter(Boolean)),
+    ])];
+    const emptyIds = new Set<string>();
+    for (const sha of shas) {
+      if (hasOtherWorkWithSha(workIdLow, sha)) return undefined;
+      for (const h of lookupHistoryUnits(historyIndex, historyUnits, emptyIds, sha)) {
+        const hUnit = low(h.unit);
+        const hWork = low(h.workId);
+        if ((hUnit && hUnit !== workIdLow) || (hWork && hWork !== workIdLow)) return undefined;
+      }
+    }
+    return work.workId;
+  };
+
   const finished: FloorFinishedItem[] = finishedRaw.map((f): FloorFinishedItem => {
+    const completionWorkId = resolveCompletionWorkId(f);
     const summary = summarizeUnitTruths(truthsForFinishedRow(f));
     const isLive = summary.isLive;
     const rt = timing.rows[f.key];
@@ -3591,6 +3697,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       providerText,
       partCount: f.parts?.length ?? 0,
       rowKey: f.key,
+      ...(completionWorkId ? { completionWorkId } : {}),
     };
   });
 

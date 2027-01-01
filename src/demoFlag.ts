@@ -6,3 +6,6 @@ export const DEMO = typeof location !== "undefined" && new URLSearchParams(locat
 // ?demo&demoFailSend exercises the failed-send Retry/Dismiss bubble in demo mode without hitting a runner.
 export const isDemoFailSend = (): boolean =>
   DEMO && typeof location !== "undefined" && new URLSearchParams(location.search).has("demoFailSend");
+// ?demo&floor-supervision populates isolated client-side Floor supervision preview data on static branch previews.
+export const isDemoFloorSupervision = (): boolean =>
+  DEMO && typeof location !== "undefined" && new URLSearchParams(location.search).has("floor-supervision");

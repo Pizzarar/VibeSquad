@@ -89,3 +89,32 @@ test("L1: cwd comes from the first line only (async and sync), agentCwdFor / loo
   assert.equal(lookupAgentCwd("rn-head1"), wt);
   assert.equal(await readRunnerCwd("rn-nope"), null);
 });
+
+test("r9 lifecycle hooks require a stamped event or verified snapshot and retain both restrictions", async t => {
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const calls = [];
+  let emit;
+  await startRunnerLifecycle({ runner: {
+    enableCatchUp() {},
+    subscribeEvents(fn) { emit = fn; return () => {}; },
+    attachHooks: async () => ({ emit() { calls.push(mayWake()); } }),
+    detachHooks() {},
+  }, startWatcher: false });
+  t.after(stopRunnerLifecycle);
+  const clean = { wakeVersion: 1, wakeOrigins: [] };
+  const denied = { wakeVersion: 1, wakeOrigins: [{ id: "rn-review", readOnlySpawn: true }] };
+  const agentId = "rn-worker", agent = { id: agentId, ...clean };
+  for (const data of [{}, { agent: { id: agentId } }, { agent: { ...agent, ...denied }, ...clean },
+    { agent, ...denied }, { agent }, { ...clean }]) {
+    emit({ kind: "turn_ended", agentId, ...data });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [false, false, false, false, true, true]);
+});
+
+test("r9 status projection cannot upgrade an unknown wake record version", async () => {
+  const { toAgent } = await import("../server/backend/runner-backend.mjs");
+  const { snapshotWake, mayWake } = await import("../server/wake-origin.mjs");
+  const id = "rn-legacy";
+  assert.equal(mayWake(snapshotWake(id, toAgent({ id, wakeVersion: 2, wakeOrigins: [{ id: "rn-lead", role: "lead" }] }))), false);
+});

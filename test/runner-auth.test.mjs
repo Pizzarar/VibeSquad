@@ -10,7 +10,8 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import { SOURCE_SHIM_DIR } from "../runner/git-guard.mjs";
-import { HOOK_ONLY_SPAWN_LABELS, Runner, agentEnv, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
+import { HOOK_ONLY_SPAWN_LABELS, PROTECTED_LABEL_KEYS, Runner, agentEnv, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
+import { NEEDS_YOU_LABEL_KEYS } from "../server/token-flag.mjs";
 import { createServer as createRunnerServer, hubLaneReader, teamLogWriter, writeDiscovery } from "../runner/server.mjs";
 import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
@@ -18,6 +19,7 @@ import { LogStore, redactSecrets } from "../runner/log.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, authHeadersFor } from "../server/backend/runner-client.mjs";
 import * as runnerClientModule from "../server/backend/runner-client.mjs";
 import { RunnerBackend, VS_SERVER_SPAWN_TIMEOUT_MS, spawnViaVsServer, toTimeline } from "../server/backend/runner-backend.mjs";
+import { runnerPaseoFacade } from "../server/backend/runner-hooks.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
 import { renderSharedRulesForAgent } from "../server/hooks/agent-duties.ts";
 import { RULES_HASH_LABEL, hashRulesBlock } from "../server/rules-refresh.mjs";
@@ -66,7 +68,7 @@ async function squad({ parkGraceMs = 60_000, teamLog } = {}) {
     lead: mk({ team: "sq", lane: "art", role: "lead", labels: {} }),
     other: mk({ team: "sq", lane: "ui", role: "lead", labels: {} }),
   };
-  ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
+  ids.worker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
   ids.worker2 = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.other } }); // spawned by another lead
   ids.uiWorker = mk({ team: "sq", lane: "ui", role: "worker", labels: { "vs.parent": ids.other } });
   ids.foreign = mk({ team: "other-squad", lane: "other-squad", role: "lead", labels: {} });
@@ -122,6 +124,10 @@ test("X1a: every route refuses x-vs-agent-id with a wrong or missing token (403)
   const s = await squad();
   try {
     const { ids } = s;
+    const partial = await fetch(`http://127.0.0.1:${s.port}/health`, {
+      headers: { authorization: `Bearer ${ADMIN}`, "x-vs-agent-token": "unbound" },
+    });
+    assert.equal(partial.status, 403);
     const startsBefore = s.fake.starts.length; // setup starts one child per agent
     const routes = [
       ["GET", "/health"], ["GET", "/verify-agent"], ["POST", "/shutdown", {}], ["GET", "/events"], ["GET", "/agents"], ["POST", "/agents", { provider: "claude", cwd: process.cwd() }],
@@ -182,7 +188,7 @@ test("X1a: GET /verify-agent: a parked agent (> park grace idle) verifies with i
     assert.equal(runner.live.has(ids.worker), false, "parked: no longer live");
     const r = await s.call(s.as(ids.worker), "GET", "/verify-agent");
     assert.equal(r.status, 200, r.text);
-    assert.deepEqual(r.body, { id: ids.worker, role: "worker", lane: "art", team: "sq", profile: null, digest: false, digestFor: null, status: "parked", overlord: false, schedule: null });
+    assert.deepEqual(r.body, { id: ids.worker, role: "worker", lane: "art", team: "sq", profile: "Implement", digest: false, digestFor: null, status: "parked", overlord: false, schedule: null });
     const o = await s.call(s.as(ids.overlord), "GET", "/verify-agent");
     assert.equal(o.body.overlord, true, "a lead on the hub lane (lane id = team id) is the Overlord");
     assert.equal((await s.call(s.as(ids.lead), "GET", "/verify-agent")).body.overlord, false);
@@ -278,7 +284,7 @@ test("X1a: POST /agents from an agent (via the VS server, idea-1214): lead spawn
     runner.updateMeta(ids.lead, { role: "former-lead" }); // the lane is now leadless
     // idea-1046: a digest label is refused (403, never a silent strip); the other server-stamped labels are stripped.
     assert.equal((await spawn(ids.buddy, { role: "lead", lane: "art", labels: { digestFor: "x" } })).status, 403, "digestFor from an agent");
-    const b = await spawn(ids.buddy, { role: "lead", lane: "art", team: "other-squad", labels: { ord: "9", "vs.parent": ids.foreign, "vs.handoff-from": "y", "vs.auto-archived": "1", "vs.err-relayed": "2026-12-22T00:00:00Z", job: "ship" } });
+    const b = await spawn(ids.buddy, { role: "lead", lane: "art", team: "other-squad", labels: { respawnOf: "old", respawnedAs: "new", ord: "9", "vs.parent": ids.foreign, "vs.handoff-from": "y", "vs.auto-archived": "1", "vs.err-relayed": "2026-12-22T00:00:00Z", job: "ship" } });
     assert.equal(b.status, 201, b.text);
     const newLead = runner.status(b.body.id).meta;
     assert.equal(newLead.role, "lead");
@@ -351,7 +357,7 @@ test("X1a: meta {role:lead} / {labels:{digestFor}} / handoff / vs.parent with an
       { labels: { "vs.handoff-from": "rn-x" } }, { labels: { "handoff-flagged": "1" } }, { labels: { orphan: "" } }, { labels: { "vs.auto-archived": "" } }, { labels: { "vs.err-relayed": "2026-12-22T00:00:00Z" } }, { labels: { lead: ids.worker } }, { labels: { topic: "t" } }, { labels: { "paseo.parent-agent-id": "p" } },
       { labels: { "vs.route": "stakes=normal role=implement why=default" } }, { labels: { "vs.spawn-configured": "1" } }, // idea-1205, idea-1381
       { labels: { "vs.claude-cross": "reviewer=opus model=claude-opus-5-5 writers=sonnet scope=branch branch=b tip=abc1234" } }]; // idea-1798
-    for (const key of ["branch", "unit", "vs.model", "vs.writer-family", "vs.writer-source"]) {
+    for (const key of ["respawnOf", "respawnedAs", "branch", "unit", "vs.model", "vs.writer-family", "vs.writer-source"]) {
       patches.push({ labels: { [key]: "forged" } });
     }
     for (const patch of patches) {
@@ -555,7 +561,7 @@ test("X1a: redactSecrets / LogStore.secrets: replaces every occurrence in nested
 
 test("X1a: agentMay / spawnMetaForAgent are pure rule tables", () => {
   const lead = { id: "rn-lead", role: "lead", lane: "art", team: "sq", overlord: false };
-  const worker = { id: "rn-w", role: "worker", lane: "art", team: "sq", overlord: false };
+  const worker = { id: "rn-w", role: "worker", profile: "Implement", lane: "art", team: "sq", overlord: false };
   const overlord = { id: "rn-ov", role: "lead", lane: "sq", team: "sq", overlord: true };
   const t = (id, meta) => ({ id, meta });
   const laneWorker = t("rn-x", { team: "sq", lane: "art", role: "worker", labels: {} });
@@ -638,6 +644,7 @@ test("xsquad: runner HTTP: Overlord input to another Squad's Overlord/lead is 20
     assert.deepEqual(logged.map((e) => [e.team, e.type, e.agent]), [["sq", "decision", ids.overlord], ["sq", "decision", ids.overlord], ["other-squad", "decision", ids.foreign]]);
     assert.equal(logged[0].text, `xsquad input ${ids.overlord} (sq) -> ${ids.foreign} (other-squad)`);
     assert.equal(logged[0].lane, "sq");
+    assert.equal(logged[0].wakeOrigins[0].id, ids.overlord);
     assert.deepEqual(logged[0].refs, [ids.overlord, ids.foreign]);
     for (const to of [fWorker, fBuddy, fFormer, fArchived]) assert.equal((await input(ids.overlord, to)).status, 403, `Overlord -> ${to}`);
     assert.equal((await input(ids.lead, ids.foreign)).status, 403, "a plain lead -> other Squad's Overlord");
@@ -729,7 +736,9 @@ test("X1a: runner-client: VS_AGENT_TOKEN set → agent headers only (no bearer);
   await admin.request("GET", "/verify-agent", undefined, { caller: { id: "rn-them", token: "t2" } });
   assert.deepEqual(fetchImpl.calls.at(-1).headers, { "x-vs-agent-id": "rn-them", "x-vs-agent-token": "t2" }, "the server forwards a verified agent's headers");
   await agent.request("POST", "/agents/rn-x/meta", { title: "t" }, { caller: null });
-  assert.deepEqual(fetchImpl.calls.at(-1).headers, { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, "caller:null forces the admin bearer");
+  const { "x-vs-wake": stamp, ...headers } = fetchImpl.calls.at(-1).headers;
+  assert.deepEqual(JSON.parse(Buffer.from(stamp, "base64url")), { wakeVersion: 1, wakeOrigins: [] });
+  assert.deepEqual(headers, { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, "caller:null forces the admin bearer");
   const pinned = new RunnerClient({ home, fetchImpl, env: { VS_AGENT_ID: "rn-env", VS_AGENT_TOKEN: "e" }, caller: null });
   await pinned.request("GET", "/health");
   assert.deepEqual(fetchImpl.calls.at(-1).headers, { authorization: `Bearer ${ADMIN}` }, "a client pinned to admin ignores the env identity");
@@ -1017,7 +1026,7 @@ test("idea-1214 #6: authHeadersFor viaServer = bearer + agent headers, refused (
   const fetchImpl = recordingFetch();
   const server = new RunnerClient({ home: clientHome(), fetchImpl, env: {} });
   await server.request("POST", "/agents", { provider: "claude" }, { caller: { id: "rn-a", token: "t", viaServer: true } });
-  assert.deepEqual(fetchImpl.calls.at(-1).headers, { authorization: `Bearer ${ADMIN}`, "x-vs-agent-id": "rn-a", "x-vs-agent-token": "t", "content-type": "application/json" });
+  assert.deepEqual(fetchImpl.calls.at(-1).headers, { "x-vs-wake": Buffer.from(JSON.stringify({ wakeVersion: 1, wakeOrigins: [] })).toString("base64url"), authorization: `Bearer ${ADMIN}`, "x-vs-agent-id": "rn-a", "x-vs-agent-token": "t", "content-type": "application/json" });
 });
 
 /** A minimal VS server for the spawn route: resolves the agent caller from its headers (verifyAgent), then handleRunnerApi. */
@@ -1364,11 +1373,11 @@ test("idea-2746: only the spawn hook can mark a Review as a shadow, including th
     const caller = { id: s.ids.lead, token: s.runner.tokensById.get(s.ids.lead) };
     const keys = ["vs.shadow-trial", "vs.shadow", "shadow"];
     // rn-34151678335c H2: vs.err-relayed (server failure-relay stamp) is dropped by the backend before the hook, like the hook-only stamps.
-    const forged = { ...Object.fromEntries(HOOK_ONLY_SPAWN_LABELS.map(key => [key, "forged"])), "vs.err-relayed": "forged" };
+    const forged = { ...Object.fromEntries(HOOK_ONLY_SPAWN_LABELS.map(key => [key, "forged"])), respawnOf: "old", respawnedAs: "new", "vs.err-relayed": "forged" };
     const config = { provider: "claude", cwd: process.cwd(), title: "Review", labels: { profile: "Review", ...forged } };
     const spawn = async (labels, stamps, as) => {
       const hooks = { before: async (_name, { request }) => {
-        for (const key of [...HOOK_ONLY_SPAWN_LABELS, "vs.err-relayed"]) {
+        for (const key of [...HOOK_ONLY_SPAWN_LABELS, "respawnOf", "respawnedAs", "vs.err-relayed"]) {
           assert.equal(request.labels?.[key], undefined, key);
           assert.equal(request.config.labels?.[key], undefined, key);
         }
@@ -1380,6 +1389,12 @@ test("idea-2746: only the spawn hook can mark a Review as a shadow, including th
       const agent = await backend.createAgent({ config, labels, caller: as });
       return s.runner.status(agent.id).meta.labels;
     };
+    const trusted = new RunnerBackend({ client, hooks: { before: async (_, { request }) => request }, whosHere: async () => {} });
+    const facade = runnerPaseoFacade(trusted, { splitProviderModel: provider => ({ provider }) });
+    const replacement = await facade.agents.create({ config, labels: { ...forged, role: "worker" }, trustedRespawnOf: s.ids.worker });
+    const saved = s.runner.status(replacement.id).meta.labels;
+    assert.equal(saved.respawnOf, s.ids.worker);
+    assert.equal(saved.respawnedAs, undefined);
     const ordinary = await spawn({}, {}, caller);
     const owner = await spawn({}, {});
     const shadow = await spawn({ profile: "Review", ...forged }, Object.fromEntries(keys.map(key => [key, "group-id"])), caller);
@@ -1509,7 +1524,7 @@ test("idea-3109 r16 H1: a Buddy-spawned Lead loses vs.route-override / vs.lead-p
   const overlord = spawnMeta({ id: "rn-ov", role: "lead", overlord: true, team: "sq", lane: "vibesquad" }, { role: "lead", lane: "art", labels: { ...routing } });
   for (const k of ["vs.route-override", "vs.profile-auto", "vs.failover-from"]) assert.equal(overlord.labels[k], routing[k], k);
   assert.equal(overlord.labels["vs.lead-model-pick"], undefined, "vs.lead-model-pick stripped for Overlord");
-  const worker = spawnMeta({ id: "rn-w", role: "worker", team: "sq", lane: "art" }, { role: "worker", lane: "art", labels: { ...routing } });
+  const worker = spawnMeta({ id: "rn-w", role: "worker", profile: "Implement", team: "sq", lane: "art" }, { role: "worker", lane: "art", labels: { ...routing } });
   assert.equal(worker.labels["vs.lead-model-pick"], undefined, "vs.lead-model-pick stripped for worker");
   for (const k of Object.keys(routing)) assert.ok(protectedIn({ labels: { [k]: "x" } }), k);
   const s = await squad();
@@ -1523,6 +1538,360 @@ test("idea-3109 r16 H1: a Buddy-spawned Lead loses vs.route-override / vs.lead-p
     assert.equal(pickOff.status, ownerRes.status, "vs.lead-model-pick clear refused");
     assert.equal(s.runner.status(child).meta.labels?.["vs.lead-model-pick"], undefined);
   } finally { await s.stop(); }
+});
+
+test("3795: unarchive HTTP scope hides succession and revoked callers cannot probe even missing ids", async () => {
+  const s = await squad();
+  const { ids, runner } = s;
+  const home = tmp();
+  writeDiscovery(home, { port: s.port, token: ADMIN });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }) });
+  const vs = await miniVsServer(backend);
+  try {
+    const caller = { id: ids.lead, token: runner.tokensById.get(ids.lead) };
+    const post = async (id, as) => {
+      const res = await fetch(`http://127.0.0.1:${vs.port}/__vibesquad/runner/agents/${id}/unarchive`, {
+        method: "POST", headers: { "x-vs-agent-id": as.id, "x-vs-agent-token": as.token },
+      });
+      const body = await res.json();
+      assert.doesNotMatch(JSON.stringify(body), new RegExp(`successorId|code|WORKER_SUPERSEDED|${ids.worker2}`));
+      return res.status;
+    };
+    runner.archive(ids.worker);
+    // A recognized worker reaches the scope check instead of the unknown-profile refusal.
+    const peerId = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+      team: "sq", lane: "ui", role: "worker", profile: "Implement",
+    } });
+    const peer = { id: peerId, token: runner.tokensById.get(peerId) };
+    assert.equal(await post(ids.worker, peer), 403);
+    await backend.updateAgent(ids.worker, { labels: { respawnedAs: ids.worker2 } });
+    assert.equal(await post(ids.worker, peer), 403);
+    assert.equal(await post("rn-missing", peer), 404);
+    runner.archive(caller.id);
+    for (const id of [ids.worker, "rn-missing"]) {
+      await assert.rejects(backend.unarchiveAgent(id, { caller }), e => e.status === 403 && !e.successorId && !e.message.includes(ids.worker2));
+      assert.equal(await post(id, caller), 403);
+    }
+    assert.ok(runner.status(ids.worker).archivedAt);
+  } finally {
+    await close(vs.srv);
+    await s.stop();
+  }
+});
+
+test("retired lead redirects check the final wake for agent and guarded input", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const { runner, ids } = s;
+  const reviewer = runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "art", role: "worker", profile: "Review" } });
+  const old = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "former-lead", labels: { "handoff-successor": ids.lead },
+  } });
+  const status = runner.status.bind(runner);
+  const delivered = [];
+  runner._sendInput = id => { delivered.push(id); return {}; };
+  for (const state of ["parked", "lost"]) {
+    runner.status = id => id === ids.lead ? { ...status(id), status: state } : status(id);
+    for (const senderId of [reviewer, ids.worker, ids.other]) {
+      const expected = senderId === reviewer ? 403 : 202;
+      const route = "/agents/" + old + "/input";
+      assert.equal((await s.call(s.as(senderId), "POST", route, { text: "hi" })).status, expected);
+      const redirectGuard = { senderId, expectedTeam: "sq" };
+      assert.equal((await s.call("admin", "POST", route, { text: "hi", senderId, redirectGuard })).status, expected);
+    }
+  }
+  assert.deepEqual(delivered, Array(8).fill(ids.lead));
+});
+
+test("only admin can change mode and creation restrictions survive a config update", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const id = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "worker", profile: "Implement", permissionMode: "plan",
+  } });
+  const config = who => s.call(who, "POST", "/agents/" + id + "/config", { modeId: "auto" });
+  assert.equal((await config(s.as(id))).status, 403);
+  assert.equal((await config(s.as(s.ids.lead))).status, 403);
+  assert.equal((await config("admin")).status, 202);
+  assert.equal(s.runner.status(id).meta.permissionMode, "auto");
+  assert.equal(s.runner.agentCallerRecord(id).readOnlySpawn, true);
+});
+
+test("owner plan mode survives direct and forwarded agent meta writes", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const { lead, overlord, other: parent } = s.ids;
+  const id = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": parent },
+  } });
+  const path = "/agents/" + id;
+  assert.equal((await s.call("admin", "POST", path + "/config", { modeId: "plan" })).status, 202);
+  for (const actor of [lead, overlord, parent]) {
+    for (const auth of [s.as(actor), s.via(actor)]) {
+      assert.equal((await s.call(auth, "POST", path + "/meta", { title: "ok" })).status, 202);
+      for (const key of ["permissionMode", "acpMode", "modeId", "readOnlyWorker", "readOnlySpawn"]) {
+        const field = { [key]: key.startsWith("readOnly") ? false : "auto" };
+        for (const patch of [field, { labels: field }]) {
+          assert.equal((await s.call(auth, "POST", path + "/meta", patch)).status, 403, JSON.stringify(patch));
+          assert.equal(s.runner.status(id).meta.permissionMode, "plan");
+          assert.equal(s.runner.agentCallerRecord(id).readOnlySpawn, true);
+        }
+      }
+    }
+  }
+});
+
+test("3795 + 4230: superseded worker redirects respect caller wake permissions", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  const { runner, ids } = s;
+  const home = tmp();
+  writeDiscovery(home, { port: s.port, token: ADMIN });
+  const backend = new RunnerBackend({ hooks: false, client: new RunnerClient({ home, env: {} }) });
+  const reviewer = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "worker", profile: "Review",
+  } });
+  const as = id => ({ caller: { id, token: runner.tokensById.get(id) }, senderId: id });
+  await backend.updateAgent(ids.worker, { labels: { "vs.auto-archived": "1", respawnedAs: ids.worker2 } });
+  await backend.archiveAgent(ids.worker);
+  const inputs = () => runner.timeline(ids.worker2).filter(e => e.type === "input");
+
+  await assert.rejects(backend.sendAgentPrompt(ids.worker, "report", as(reviewer)),
+    e => e.status === 403 && !e.successorId && !e.message.includes(ids.worker2));
+  await assert.rejects(backend.sendAgentPrompt(ids.worker, "follow up", as(ids.lead)),
+    { code: "WORKER_SUPERSEDED", successorId: ids.worker2 });
+  assert.equal(inputs().length, 0);
+  const { agentWakeFields } = await import("../server/wake-origin.mjs");
+  const stored = agentWakeFields({ id: ids.lead, role: "lead", profile: "Lead" });
+  await assert.rejects(backend.sendAgentPrompt(ids.worker, "blocked", { ...as(ids.lead), ...agentWakeFields(null) }),
+    e => e.status === 403 && !e.successorId);
+  for (const opts of [{ owner: true }, { serverPing: true, ...stored }]) {
+    const result = await backend.sendAgentPrompt(ids.worker, "HOLD: follow up", opts);
+    if (opts.serverPing) assert.deepEqual(inputs().at(-1).wakeOrigins, stored.wakeOrigins);
+    assert.equal(result.redirectedTo, ids.worker2);
+  }
+  assert.ok(runner.status(ids.worker).archivedAt);
+  await until(() => runner.status(ids.worker2).status === "running");
+  await backend.sendAgentPrompt(ids.worker2, "report", as(reviewer));
+  assert.equal(inputs().length, 3);
+  assert.equal(inputs().at(-1).senderId, reviewer);
+});
+
+test("queued slash origin survives delivery, lifecycle, watch and runner restart", async () => {
+  const { reduceTurn, toAgent } = await import("../server/backend/runner-backend.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const { createWatchEngine, addWatch } = await import("../server/watch-sets.mjs");
+  const { saveFold, loadFold } = await import("../runner/fold-index.mjs");
+  const { dir, runner, fake, ids, call, as, stop } = await squad();
+  const id = ids.worker;
+  const home = tmp();
+  const deliveries = [];
+  const engine = createWatchEngine({ home, deliver: d => deliveries.push(d), retryMs: 0 });
+  let restarted;
+  try {
+    runner.send(id, "HOLD:first");
+    const events = [];
+    const t = { status: "running" };
+    runner.subscribe((agent, e) => { if (agent === id) events.push(e); });
+    const r = await call(as(ids.worker2), "POST", "/agents/" + id + "/input", { text: "/status" });
+    assert.equal(r.status, 202);
+    assert.equal(r.body.queued, true);
+    const pending = loadFold(JSON.parse(JSON.stringify(saveFold(runner._fold(id))))).pending.at(-1);
+    fake.starts.find(x => x.id === id).emit("status", { status: "idle" });
+    await until(() => events.filter(e => e.status === "idle").length === 2);
+    const turns = events.map(e => reduceTurn(t, e)).filter(Boolean);
+    assert.deepEqual(turns.map(e => mayWake(e)), [true, false, false]);
+    assert.equal(mayWake(pending), false);
+    assert.equal(mayWake(events.filter(e => e.status === "idle").at(-1)), false);
+    restarted = new Runner({ dir, adapters: { claude: fake.adapter }, bgProbe: null });
+    const snapshot = toAgent(restarted.status(id));
+    assert.equal(mayWake(snapshot), false);
+    addWatch({ owner: ids.lead, items: [{ kind: "agent", ref: id }] }, { home });
+    engine.start();
+    engine.onRunnerEvent({ kind: "roster", agents: [snapshot] });
+    for (const turn of turns.slice(1)) engine.onRunnerEvent({ ...turn, agentId: id });
+    engine.onRunnerEvent({ kind: "remove", agentId: id });
+    await engine.tick();
+    assert.equal(deliveries.length, 0);
+  } finally { restarted?.shutdown(); await stop(); }
+});
+
+test("archive and cancel origins merge and persist on cold status", async () => {
+  const { agentWakeFields, mayWake } = await import("../server/wake-origin.mjs");
+  const { dir, runner, fake, ids, stop } = await squad();
+  const cold = new Runner({ dir, adapters: { claude: fake.adapter }, bgProbe: null });
+  try {
+    runner.cancel(ids.worker, "cancel", agentWakeFields(null));
+    runner.cancel(ids.worker);
+    runner.archive(ids.worker2, {}, agentWakeFields(null));
+    for (const id of [ids.worker, ids.worker2]) assert.equal(mayWake(cold.status(id)), false);
+  } finally { cold.shutdown(); await stop(); }
+});
+
+test("admin runner writes carry verified HTTP/MCP origin across transport", async () => {
+  const { agentWakeFields, withWakeOrigins } = await import("../server/wake-origin.mjs");
+  const s = await squad();
+  try {
+    const home = tmp();
+    writeDiscovery(home, { port: s.port, token: ADMIN });
+    const rc = new RunnerClient({ home, env: {} });
+    const origin = agentWakeFields({ id: s.ids.lead, role: "lead" });
+    await withWakeOrigins(origin, async () => {
+      await rc.request("POST", "/agents/" + s.ids.worker + "/cancel", {});
+      await rc.request("POST", "/agents/" + s.ids.worker2 + "/archive", {});
+      await rc.request("POST", "/agents/" + s.ids.uiWorker + "/input", { text: "ping" });
+    });
+    for (const id of [s.ids.worker, s.ids.worker2, s.ids.uiWorker]) {
+      assert.deepEqual(s.runner.status(id).wakeOrigins, JSON.parse(JSON.stringify(origin.wakeOrigins)));
+    }
+  } finally { await s.stop(); }
+});
+
+test("restart while a restricted slash is queued keeps it separate from the continued turn", async () => {
+  const { reduceTurn } = await import("../server/backend/runner-backend.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const s = await squad();
+  const id = s.ids.worker;
+  let cold;
+  try {
+    s.runner.send(id, "HOLD:continue me");
+    await until(() => s.runner._fold(id).sessionId);
+    assert.equal((await s.call(s.as(s.ids.worker2), "POST", "/agents/" + id + "/input", { text: "/status" })).body.queued, true);
+    s.runner.shutdown({ keepResumable: true });
+    cold = new Runner({ dir: s.dir, adapters: { claude: fakeAdapter().adapter }, bgProbe: null });
+    cold.recoverQueued();
+    assert.equal(await cold.resume(id), true);
+    await until(() => cold.status(id).status === "idle");
+    const state = {};
+    const turns = cold.timeline(id).map(e => reduceTurn(state, e)).filter(e => e?.kind === "turn_ended");
+    assert.deepEqual(turns.map(e => mayWake(e)), [true, false]);
+    assert.equal(mayWake(cold.status(id)), false);
+  } finally { cold?.shutdown(); await s.stop(); }
+});
+
+test("versioned turns and snapshots keep explicit authority and reject an incomplete fold", async () => {
+  const { reduceTurn, toAgent } = await import("../server/backend/runner-backend.mjs");
+  const { loadFold, saveFold } = await import("../runner/fold-index.mjs");
+  const { mayWake } = await import("../server/wake-origin.mjs");
+  const s = await squad();
+  try {
+    const id = s.ids.worker;
+    s.runner.send(id, "trusted");
+    const t = {};
+    const turns = s.runner.timeline(id).map(e => reduceTurn(t, e)).filter(Boolean);
+    assert.equal(turns.length, 2);
+    for (const row of [...turns, toAgent(s.runner.status(id))]) {
+      assert.deepEqual(row.wakeOrigins, []);
+      assert.equal(mayWake(row), true);
+      delete row.wakeOrigins;
+      assert.equal(mayWake(row), false);
+    }
+    const saved = JSON.parse(JSON.stringify(saveFold(s.runner._fold(id))));
+    delete saved.wake;
+    assert.throws(() => loadFold(saved), /wake/);
+  } finally { await s.stop(); }
+});
+
+const reviewWake = { wakeVersion: 1, wakeOrigins: [{ id: "rn-review", role: "worker", profile: "Review", readOnlySpawn: true }] };
+
+test("E3 queued Review timeout retains completed and pending origins", async t => {
+  const { runner, ids, stop } = await squad();
+  t.after(stop);
+  const id = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "worker", profile: "Review",
+  } });
+  const lead = { id: ids.lead, role: "lead", profile: "Lead", readOnlySpawn: false };
+  runner.send(id, "first", { wakeVersion: 1, wakeOrigins: [lead] });
+  await until(() => runner.status(id).status === "idle");
+  runner.store.append(id, "input", { text: "/status", ownTurn: true, ...reviewWake });
+  runner.store.append(id, "status", { status: "queued" });
+  assert.equal(runner._fold(id).pending.at(-1).own, true);
+  assert.equal(runner._timeoutReview(id, Date.now() + 3601000), true);
+  assert.deepEqual(runner.status(id).wakeOrigins, [lead, ...reviewWake.wakeOrigins]);
+});
+
+for (const forced of [false, true]) test(`E1 background completion retains Review steer (forced=${forced})`, async t => {
+  const { runner, fake, ids, stop } = await squad();
+  t.after(stop);
+  const id = ids.worker;
+  runner.send(id, "HOLD:first");
+  runner.send(id, "HOLD:steer", reviewWake);
+  fake.starts.find(x => x.id === id).emit("status", { status: "idle" });
+  await until(() => runner.status(id).status === "idle" && runner._fold(id).sessionId);
+  assert.deepEqual(runner.status(id).wakeOrigins, reviewWake.wakeOrigins);
+  const work = [{ cmd: "build" }];
+  if (forced) {
+    runner.park(id);
+    runner._forcedWake(id, work, 1000, "room", null);
+  } else {
+    const entry = runner.live.get(id);
+    entry.heldWork = work;
+    runner._wakeAfterBackground(id, entry);
+  }
+  await until(() => runner.status(id).status === "idle" && runner.live.has(id));
+  assert.deepEqual(runner.status(id).wakeOrigins, reviewWake.wakeOrigins);
+});
+
+for (const mode of ["plan", "origin"]) test(`E2 retired lead cannot relay to parked successor (${mode})`, async t => {
+  const { runner, ids, stop } = await squad();
+  t.after(stop);
+  const id = runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "former-lead", labels: { "handoff-successor": ids.lead },
+    ...(mode === "plan" ? { permissionMode: "plan" } : {}),
+  } });
+  runner.send(ids.lead, "ready");
+  runner.send(id, "first", mode === "origin" ? reviewWake : {});
+  await until(() => runner._fold(ids.lead).sessionId && runner.status(id).status === "idle");
+  runner.park(ids.lead);
+  assert.equal(runner.status(ids.lead).status, "parked");
+  assert.equal(runner._resolveRetiredLeadTarget(id).targetId, ids.lead);
+  const entry = runner.live.get(id);
+  entry.heldWork = [{ cmd: "build" }];
+  runner._wakeAfterBackground(id, entry);
+  assert.equal(runner.status(ids.lead).status, "parked");
+});
+
+test("r8 notice before slash merges caller with previous turn", async t => {
+  const { runner, ids, stop } = await squad();
+  t.after(stop);
+  const id = ids.worker;
+  const lead = { id: ids.lead, role: "lead", profile: "Lead", readOnlySpawn: false };
+  runner.send(id, "first", { wakeVersion: 1, wakeOrigins: [lead] });
+  await until(() => runner.status(id).status === "idle");
+  runner.live.get(id).bgStopNotice = "HOLD:background stopped";
+  runner.send(id, "/status", reviewWake);
+  await until(() => runner.status(id).status === "running");
+  assert.deepEqual(runner.status(id).wakeOrigins, [lead, ...reviewWake.wakeOrigins]);
+});
+
+test("r8 unstamped inputs-consumed inherits the current turn", async () => {
+  const { stampWakeEvent } = await import("../runner/wake-record.mjs");
+  const row = stampWakeEvent("worker", { type: "inputs-consumed" }, () => ({ wake: reviewWake }));
+  assert.deepEqual(row.wakeOrigins, reviewWake.wakeOrigins);
+});
+
+test("r9 token watcher respects the original Lead restriction through HTTP and cold roster folds", async t => {
+  const { startTokenWatcher } = await import("../server/token-watch.mjs");
+  const { newFoldState, feedFoldLine, finishFold } = await import("../server/backend/runner-backend.mjs");
+  const s = await squad();
+  t.after(s.stop);
+  const id = s.runner.create({ provider: "claude", cwd: process.cwd(), meta: {
+    team: "sq", lane: "art", role: "lead", permissionMode: "plan",
+  } });
+  const home = tmp();
+  writeDiscovery(home, { port: s.port, token: ADMIN });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), hooks: false });
+  const evaluateLead = t.mock.fn();
+  const watcher = startTokenWatcher({ runner: backend, coordinator: { evaluateLead }, isAsleep: () => false });
+  t.after(() => watcher.stop());
+  assert.equal((await s.call("admin", "POST", "/agents/" + id + "/config", { modeId: "auto" })).status, 202);
+  const cold = newFoldState();
+  for (const row of s.runner.timeline(id)) feedFoldLine(cold, JSON.stringify(row));
+  for (const a of [(await backend.fetchAgent(id)).agent, finishFold(id, cold, home, {}, null)]) {
+    assert.equal(a.modeId, "auto");
+    await watcher.evaluate({ ...a, status: "idle", lastUsage: { contextWindowUsedTokens: 310000 } });
+  }
+  assert.equal(evaluateLead.mock.calls.filter(c => c.arguments[0].id === id).length, 0);
 });
 
 test("owner delivery notices and resend use the existing owner input route", async (t) => {
@@ -1569,4 +1938,40 @@ test("owner delivery notices and resend use the existing owner input route", asy
   assert.equal(sent.status, 200);
   assert.deepEqual(s.runner.timeline(destination).filter(row => row.type === "input").map(row => row.text), [text]);
   assert.deepEqual((await api(owner, "GET", noticePath)).response.items, []);
+});
+
+test("idea-4629: needs-you label (and reason/at/until + legacy siblings) is owner/server-only: agents 403 on meta patch and stripped at spawn, owner/admin still allowed", async () => {
+  for (const key of NEEDS_YOU_LABEL_KEYS) {
+    assert.ok(PROTECTED_LABEL_KEYS.includes(key), `PROTECTED_LABEL_KEYS includes ${key}`);
+    assert.deepEqual(protectedMetaIn({ labels: { [key]: "forged" } }), [`labels.${key}`]);
+    assert.deepEqual(protectedMetaIn({ labels: { [key]: "" } }), [`labels.${key}`]);
+  }
+  const overlord = { id: "rn-ov", role: "lead", lane: "sq", team: "sq", overlord: true };
+  const spawnLabels = Object.fromEntries(NEEDS_YOU_LABEL_KEYS.map((k) => [k, "forged"]));
+  const spawned = spawnMetaForAgent(overlord, { role: "worker", labels: { ...spawnLabels, job: "keep" } });
+  for (const key of NEEDS_YOU_LABEL_KEYS) {
+    assert.equal(key in spawned.labels, false, `spawnMetaForAgent strips ${key}`);
+  }
+  assert.equal(spawned.labels.job, "keep");
+
+  const s = await squad();
+  try {
+    const { ids, runner } = s;
+    const child = runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "sq", role: "worker", labels: { "vs.parent": ids.overlord } } });
+    for (const key of NEEDS_YOU_LABEL_KEYS) {
+      const r = await s.call(s.as(ids.overlord), "POST", `/agents/${child}/meta`, { labels: { [key]: "fake ask" } });
+      assert.equal(r.status, 403, `agent meta patch for ${key} → ${r.status}`);
+    }
+    assert.equal(runner.status(child).meta.labels["needs-you"], undefined);
+
+    // Owner/admin UI flow (set, snooze, clear) stays allowed.
+    const at = new Date().toISOString();
+    const until = new Date(Date.now() + 30 * 60_000).toISOString();
+    assert.equal((await s.call("admin", "POST", `/agents/${child}/meta`, { labels: { "needs-you": "check this", "needs-you-reason": "check this", "needs-you-at": at, "needs-you-until": "" } })).status, 202);
+    assert.equal(runner.status(child).meta.labels["needs-you"], "check this");
+    assert.equal((await s.call("admin", "POST", `/agents/${child}/meta`, { labels: { "needs-you-until": until } })).status, 202);
+    assert.equal(runner.status(child).meta.labels["needs-you-until"], until);
+    assert.equal((await s.call("admin", "POST", `/agents/${child}/meta`, { labels: { "needs-you": "cleared", "needs-you-until": "", "needs-you-at": "" } })).status, 202);
+    assert.equal(runner.status(child).meta.labels["needs-you"], "cleared");
+  } finally { await s.stop(); }
 });

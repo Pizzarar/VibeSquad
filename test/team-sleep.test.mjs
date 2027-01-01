@@ -293,11 +293,11 @@ test("token watch: an asleep Squad's lead gets no nudge or handoff", async () =>
     async sendAgentPrompt(id, text) { sent.push({ id, text }); },
     async createAgent(p) { created.push(p); return { id: "x" }; },
     async updateAgent() {},
-    async fetchAgent() { return { agent: null }; },
+    async fetchAgent(id) { return { agent: id === lead.id ? lead : null }; },
   };
   let asleep = true;
   const w = startTokenWatcher({ runner, coordinator: { evaluateLead: async () => { sent.push({ id: "coord" }); } }, isAsleep: () => asleep });
-  const lead = { id: "rn-lead", status: "idle", labels: { role: "lead", team: "t", lane: "l" }, lastUsage: { contextWindowUsedTokens: 999_999 } };
+  const lead = { wakeVersion: 1, wakeOrigins: [], id: "rn-lead", status: "idle", labels: { role: "lead", team: "t", lane: "l" }, lastUsage: { contextWindowUsedTokens: 999_999 } };
   assert.deepEqual(await w.evaluate(lead), { role: "skip", asleep: true });
   assert.equal(sent.length + created.length, 0);
   asleep = false;
@@ -657,7 +657,7 @@ test("spawn admission refuses an authenticated sleeping agent targeting an awake
 test("runner resume observes Sleep for agents and permits explicit owner resumes", withEnv(async ({ repo, teamsFile }) => {
   writeJson(teamsFile, { teams: [{ id: "garden", folder: "Sleep" }, { id: "vibesquad" }] });
   const id = "rn-worker";
-  const activeCaller = { kind: "agent", id: "rn-lead", team: "vibesquad", token: "fixture" };
+  const activeCaller = { kind: "agent", role: "lead", id: "rn-lead", team: "vibesquad", token: "fixture" };
   const sleepingCaller = { ...activeCaller, team: "garden" };
   const resumes = [];
   const resume = (caller, team) => {

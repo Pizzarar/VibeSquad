@@ -321,3 +321,31 @@ test("F1: repeated park/reopen cycles keep only the latest Reopened line per car
   // Unused import guard check isn't needed; confirm helper is exercised.
   assert.ok(t);
 });
+
+import { mayWake, resolveWakeSources, withWakeOrigins } from "../server/wake-origin.mjs";
+
+for (const action of ["update", "merge"]) test(`r9 inbox ${action} retains restricted origins`, t => {
+  const baseHome = mkHome(t);
+  const sourceId = seedCard(baseHome, BUG_A, { wakeOrigins: [{ id: "rn-review", readOnlySpawn: true }] });
+  const targetId = action === "merge" ? seedCard(baseHome, BUG_B) : sourceId;
+  withWakeOrigins({ wakeOrigins: [{ id: "rn-lead", role: "lead", profile: "Lead", readOnlySpawn: false }] }, () =>
+    triageInboxCards({ action, baseHome, targetId, sourceId, cardId: sourceId, patch: { text: BUG_C } }, ROOT));
+  const card = readInboxCards(baseHome).find(c => c.id === targetId);
+  assert.equal(mayWake(card), false);
+  assert.equal(card.wakeOrigins.length, 2);
+});
+
+test("r9 inbox merges retain all reviewer references across collisions", async t => {
+  const baseHome = mkHome(t);
+  const targetId = seedCard(baseHome, BUG_A, { reviewMediums: { reviewerId: "rn-first" } });
+  const sourceId = seedCard(baseHome, BUG_B, { reviewMediums: { reviewerId: "rn-second" },
+    claudeCross: { reviewerId: "rn-third" }, crossLine: { reviewerId: "rn-fourth" } });
+  triageInboxCards({ action: "merge", baseHome, targetId, sourceId }, ROOT);
+  const card = readInboxCards(baseHome).find(c => c.id === targetId);
+  const seen = new Set();
+  await resolveWakeSources(card, id => {
+    seen.add(id);
+    return { id, wakeVersion: 1, wakeOrigins: [] };
+  });
+  assert.deepEqual(seen, new Set(["rn-first", "rn-second", "rn-third", "rn-fourth"]));
+});

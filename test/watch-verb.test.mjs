@@ -371,3 +371,13 @@ test("@Dra M3b fix5 H1: watch add refuses a mock seat (owner-only transcript: a 
     assert.equal(t.watchCalls.add.length, 1);
   } finally { t.cleanup(); }
 });
+
+test("a restricted Overlord can list watches but cannot arm a wake for another lead", async () => {
+  const ov = setup({ callerRole: "lead", callerId: "rn-hub-lead", lane: "site-hub" });
+  try {
+    ov.ctx.verifyAgent = async ({ id }) => ({ id, role: "lead", team: "site", lane: "site-hub", modeId: "plan" });
+    await assert.rejects(callTool(ov.ctx, "watch", { action: "add", agents: ["rn-a"], owner: "rn-lead" }), /read-only/i);
+    assert.equal(ov.watchCalls.add.length, 0);
+    await callTool(ov.ctx, "watch", { action: "list" });
+  } finally { ov.cleanup(); }
+});

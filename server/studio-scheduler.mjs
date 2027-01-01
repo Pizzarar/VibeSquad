@@ -1,3 +1,5 @@
+import { requireWake, wakeFields, withExactWakeOrigins } from "./wake-origin.mjs";
+import { wakeRecord } from "../runner/wake-record.mjs";
 import { execFileSync } from "node:child_process";
 import { entryVerdict, evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "./verdict.mjs";
 import { repoRoot, resolveInRepo } from "./push-guard.mjs";
@@ -14,6 +16,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { assertAuthorizedPromise, currentLanding, isTargetSha, readLaneProposals } from "./proposals.mjs";
 import { readOpenUnitsSync, timelineUnitsOf, GOAL_MAX } from "./lane-open-units.mjs";
+import { parseTaskCompletion, taskCommit } from "./task-completion.mjs";
 import { getTimelineHistory } from "./timeline-history.mjs";
 import { gitCommonDirOf } from "./stale-runtime.mjs";
 import { applyCodeTruthToHistory, codeTruthUnitKey, getTimelineCodeTruth, resolveRunningScope } from "./timeline-code-truth.mjs";
@@ -754,9 +757,13 @@ function clipGoalAtWord(raw, max = BLOCKED_GOAL_MAX) {
 function laneUnitRow(u, withDeps) {
   const dependsOn = withDeps && Array.isArray(u.dependsOn) ? u.dependsOn.filter(d => typeof d === "string" && d.trim()).map(d => d.trim()) : [];
   const feature = linkText(u.feature), branch = linkText(u.branch);
+  const done = String(u.status ?? "").trim().toLowerCase() === "done";
+  const completion = done ? parseTaskCompletion(u.completion) : undefined;
+  const commit = completion ? taskCommit(u.commit) : undefined;
   return {
     id: String(u.id ?? ""), goal: String(u.goal ?? "").slice(0, GOAL_MAX), status: String(u.status ?? "todo"),
     ...(dependsOn.length ? { dependsOn } : {}), ...(feature ? { feature } : {}), ...(branch ? { branch } : {}),
+    ...(commit ? { commit } : {}), ...(completion ? { completion } : {}),
   };
 }
 function blockedUnitReason(u) {
@@ -1420,9 +1427,10 @@ async function releaseWorkers({ project, workId, event, ...job }, backend, works
       if (l.lane ? !work.lane || !same(l.lane, work.lane) : !writer) continue;
       if (l["vs.work-id"] ? l["vs.work-id"] !== workId : !writer) continue;
     }
-    await backend.cancelAgent(a.id);
-    await backend.updateAgent(a.id, { labels: { "vs.scheduler-release": event } });
-    await backend.archiveAgent(a.id);
+    const origin = wakeRecord(job);
+    await backend.cancelAgent(a.id, origin);
+    await backend.updateAgent(a.id, { labels: { "vs.scheduler-release": event } }, origin);
+    await backend.archiveAgent(a.id, origin);
   }
 }
 
@@ -1470,9 +1478,13 @@ async function finishPending(file, projectKey, jobId, opts) {
       } else if (job.release) {
         try {
           for (const effect of job.effects ?? [job]) {
-            if (opts.releaseWorkersFn) await opts.releaseWorkersFn(effect);
-            else if (opts.backend) await releaseWorkers(effect, opts.backend, state.work);
-            else fail("worker release unavailable", 503);
+            const origin = wakeRecord(job, effect);
+            await withExactWakeOrigins(origin, async () => {
+              requireWake(origin);
+              if (opts.releaseWorkersFn) await opts.releaseWorkersFn(effect);
+              else if (opts.backend) await releaseWorkers({ ...effect, ...origin }, opts.backend, state.work);
+              else fail("worker release unavailable", 503);
+            });
             if (job.effects) await settle((_, pending) => { pending.effects.shift(); });
           }
           await settle((_, pending) => { delete pending.release; delete pending.effects; });
@@ -1600,7 +1612,11 @@ export async function mutate(op, input, opts, change, studio = false) {
       }
     }
     const jobs = Object.entries(state.pending).filter(([, job]) => job.fresh);
-    for (const [, job] of jobs) delete job.fresh;
+    for (const [, job] of jobs) {
+      // Retries can run under a different HTTP caller or after a restart.
+      if (job.release) Object.assign(job, wakeRecord(job, wakeFields()));
+      delete job.fresh;
+    }
     if (key) {
       const entry = { op, fingerprint, result, jobs: jobs.map(([, job]) => job.id) };
       Object.defineProperty(state.opLog, key, { value: entry, enumerable: true, configurable: true });

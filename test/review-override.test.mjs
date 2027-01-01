@@ -27,7 +27,7 @@ const refused = { code: "REVIEW_OVERRIDE_UNAUTHORIZED", status: 403 };
 const reason = "Independent second pass";
 const provider = "claude";
 const model = "claude-sonnet-5-5";
-const worker = { id: "rn-w", role: "worker", lane, team };
+const worker = { id: "rn-w", role: "worker", profile: "Implement", lane, team };
 const hub = { id: "rn-h", role: "lead", lane: team, team, overlord: true };
 const base = { title: "Rev", profile: "Review", prompt: "Check change" };
 const audit = () => readFileSync(file, "utf8").split("\n").filter(Boolean).map(JSON.parse)
@@ -1939,8 +1939,8 @@ test("idea-3614 B4: lane @code/id canonicalization, cross-team fail-closed, remo
     ],
   }));
 
-  const bugCaller = { id: "rn-bug-b4", role: "worker", lane: bugLaneId, team };
-  const bugCodeCaller = { id: "rn-bug-code-b4", role: "worker", lane: "@bug", team };
+  const bugCaller = { id: "rn-bug-b4", role: "worker", profile: "Implement", lane: bugLaneId, team };
+  const bugCodeCaller = { id: "rn-bug-code-b4", role: "worker", profile: "Implement", lane: "@bug", team };
   const bugImpl = { ...implementer, id: "rn-bug-impl", labels: { ...implementer.labels, lane: bugLaneId } };
   const { spawn, posts, setPaseo } = rig(t, bugCaller);
   const { spawn: spawnCode, posts: postsCode, setPaseo: setPaseoCode } = rig(t, bugCodeCaller);
@@ -2028,7 +2028,7 @@ test("idea-3614 B4: lane @code/id canonicalization, cross-team fail-closed, remo
     ["removed-lane", "removed-lane"],
     ["@dup", "@dup"],
   ]) {
-    const uCaller = { id: `rn-u-${callerLane.replace(/[^a-z0-9]/gi, "")}-${recLane.replace(/[^a-z0-9]/gi, "")}`, role: "worker", lane: callerLane, team };
+    const uCaller = { id: `rn-u-${callerLane.replace(/[^a-z0-9]/gi, "")}-${recLane.replace(/[^a-z0-9]/gi, "")}`, role: "worker", profile: "Implement", lane: callerLane, team };
     const { spawn: spawnUnres, posts: postsUnres, setPaseo: setPaseoUnres } = rig(t, uCaller);
     setPaseoUnres(roster(hubAgent, { ...implementer, id: "rn-u-impl", labels: { ...implementer.labels, lane: callerLane } }));
     const uRef = logDecision("owner", `review-override-auth caller=${uCaller.id} lane=${recLane}`);
@@ -2106,7 +2106,7 @@ test("idea-3614 B4 H1: canonicalOverrideLane refuses id/alias, name, and code co
   const runCollisionCase = async (lanes, callerLane, recLane, shouldAllow, label) => {
     writeFileSync(teamsPath, JSON.stringify({ teams: [{ id: team, lanes }] }));
     const cId = `rn-col-${Math.random().toString(36).slice(2, 8)}`;
-    const cCaller = { id: cId, role: "worker", lane: callerLane, team };
+    const cCaller = { id: cId, role: "worker", profile: "Implement", lane: callerLane, team };
     const { spawn: spawnC, posts: postsC, setPaseo: setPaseoC } = rig(t, cCaller);
     setPaseoC(roster(hubAgent, { ...implementer, id: `${cId}-impl`, labels: { ...implementer.labels, lane: callerLane } }));
     const cRef = logDecision(hub.id, `review-override-auth caller=${cId} lane=${recLane}`);

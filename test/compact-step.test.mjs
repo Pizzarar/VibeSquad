@@ -85,8 +85,8 @@ function setup(mode) {
   return { dir, r, compactor, restarts, watch, laneLog };
 }
 
-const buddy = (id, provider = "claude") => ({ id, provider, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
-const lead = (id, provider = "claude") => ({ id, provider, title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
+const buddy = (id, provider = "claude") => ({ wakeVersion: 1, wakeOrigins: [], id, provider, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
+const lead = (id, provider = "claude") => ({ wakeVersion: 1, wakeOrigins: [], id, provider, title: "★ L1", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "1" } });
 const compacts = (r) => r.sent.filter((s) => s.text.startsWith("/compact"));
 
 test("buddy: compaction under the cap -> no restart, same id, outcome in its own lane log", async (t) => {
@@ -195,8 +195,9 @@ test("K2b agy Buddy busy (runner says running): no /compact, no restart, compact
   assert.equal(restarts.length, 0);
   busy = false;
   r.emit({ kind: "turn_ended", agentId: "rn-ab", agent: { ...r.agents.get("rn-ab") } });
-  assert.equal(run.mock.callCount(), 2);
-  assert.equal((await run.mock.calls[1].result).outcome, "ok");
+  await flushEvents();
+  assert.equal(run.mock.callCount(), 1);
+  assert.equal((await run.mock.calls[0].result).outcome, "ok");
   await flushEvents(); // Let the watcher finish handling the compactor result.
   assert.equal(compacts(r).length, 1);
   assert.equal(restarts.length, 0);
@@ -915,6 +916,7 @@ test("K2a fix: a Buddy busy skip defers (no restart) and its turn_ended alone re
   assert.equal(run.mock.callCount(), 1);
   assert.equal(restarts.length, 0);
   r.emit({ kind: "turn_ended", agentId: "rn-bb", agent: { ...r.agents.get("rn-bb") } }); // no idle upsert follows
+  await flushEvents();
   assert.equal(run.mock.callCount(), 2);
   assert.equal((await run.mock.calls[1].result).outcome, "ok");
   await flushEvents();

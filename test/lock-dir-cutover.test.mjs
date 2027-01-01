@@ -367,7 +367,7 @@ test("cutover watcher: a suite result only in the legacy dir (old-code run) sati
   const a = addWatch({ owner: "lead-1", items: [{ kind: "suite", ref: "rn-runner" }] }, { home, now: T0 });
   const delivered = [];
   const mk = (opts) => {
-    const engine = createWatchEngine({ home, now: () => T0 + 3000, alive: () => true, deliver: (d) => { delivered.push(d); engine.markAttempted([d.key], d.owner); }, retryMs: 0, ...opts });
+    const engine = createWatchEngine({ home, getAgent: id => ({ id, wakeVersion: 1, wakeOrigins: [] }), now: () => T0 + 3000, alive: () => true, deliver: (d) => { delivered.push(d); engine.markAttempted([d.key], d.owner); }, retryMs: 0, ...opts });
     engine.start();
     return engine;
   };

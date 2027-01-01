@@ -181,7 +181,7 @@ test('H3: agent-sent revive unarchives auto-archived retired/lead/buddy as serve
   const home = tmp();
   writeDiscovery(home, { port: server.address().port, token: 't' });
   const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), buildPrefix: async () => '' });
-  const mk = (team, lane, role) => backend.createAgent({ config: { provider: 'claude', model: 'm', cwd: process.cwd(), title: `${team}-${lane}-${role}` }, initialPrompt: 'x', labels: { team, lane, role }, env: {} });
+  const mk = (team, lane, role) => backend.createAgent({ config: { provider: 'claude', model: 'm', cwd: process.cwd(), title: `${team}-${lane}-${role}` }, initialPrompt: 'x', labels: { team, lane, role, ...(role === "worker" ? { profile: "Implement" } : {}) }, env: {} });
   try {
     const sender = await mk('vibesquad', 'feat', 'worker');
     const foreign = await mk('other', 'other', 'lead');

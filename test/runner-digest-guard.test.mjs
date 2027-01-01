@@ -17,7 +17,7 @@ const dirs = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
 const lead = { id: "rn-lead", role: "lead", lane: "art", team: "sq", overlord: false };
-const worker = { id: "rn-w", role: "worker", lane: "art", team: "sq", overlord: false };
+const worker = { id: "rn-w", role: "worker", profile: "Implement", lane: "art", team: "sq", overlord: false };
 const buddy = { id: "rn-b", role: "brainstorm", lane: "art", team: "sq", overlord: false };
 const overlord = { id: "rn-ov", role: "lead", lane: "sq", team: "sq", overlord: true };
 const CALLERS = [lead, worker, buddy, overlord];
@@ -52,7 +52,7 @@ test("idea-1046: Pre-check and its legacy names are not admin-only; every Buddy/
   for (const n of ["Pre-check - Flash", "pre-check - flash", "Pre-check  -  Flash", "PRE-CHECK-FLASH"]) assert.equal(isDigestAgent({ profile: n }), true, n);
 });
 
-test("idea-1046: spawnMetaForAgent lets every agent caller spawn Pre-check as a worker", () => {
+test("idea-1046: spawnMetaForAgent lets authorized agent callers spawn Pre-check as a worker", () => {
   for (const caller of CALLERS) {
     for (const profile of PRECHECK_NAMES) {
       for (const meta of [{ profile }, { labels: { profile } }, { profile, labels: { profile } }]) {
@@ -115,7 +115,7 @@ test("idea-1046: runner POST /agents with agent headers (via the VS server, idea
     lead: mk({ team: "sq", lane: "art", role: "lead", labels: {} }),
     buddy: mk({ team: "sq", lane: "art", role: "brainstorm", labels: {} }),
   };
-  ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
+  ids.worker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
   const srv = createRunnerServer(runner, { token: "adm", hash: "h", onShutdown: () => {} });
   const port = await new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
   // idea-1214: the VS server forwards agent spawns with admin bearer + agent headers; agent headers alone ({ via: false }) are 403 at the boundary.
@@ -175,7 +175,7 @@ async function agentSpawnHarness() {
   const runner = new Runner({ dir, adapters: { claude: adapter }, parkGraceMs: 60_000, bgProbe: null });
   const mk = (meta) => runner.create({ provider: "claude", cwd: process.cwd(), meta });
   const ids = { lead: mk({ team: "sq", lane: "art", role: "lead", labels: {} }) };
-  ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
+  ids.worker = mk({ team: "sq", lane: "art", role: "worker", profile: "Implement", labels: { "vs.parent": ids.lead } });
   const srv = createRunnerServer(runner, { token: "adm", hash: "h", onShutdown: () => {} });
   const port = await new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
   // idea-1214: via-server agent spawn = admin bearer + agent headers.

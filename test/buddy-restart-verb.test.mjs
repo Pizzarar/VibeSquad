@@ -35,7 +35,7 @@ function setup({ callerRole, callerId, lane = "site-polish", team = "site" }) {
   const add = (id, role, labels = {}, over = {}) => agents.set(id, { id, title: id, provider: "claude", model: "claude-opus-5-5", cwd: dir, status: "idle", createdAt: "2026-11-01T00:00:00.000Z", labels: { team: "site", lane: "site-polish", role, ...labels }, ...over });
   add("rn-lead", "lead", { ord: "3" });
   add("rn-lead-b", "lead", { lane: "other", ord: "1" });
-  add("rn-worker", "worker", { "vs.parent": "rn-lead" }, { status: "running" });
+  add("rn-worker", "worker", { profile: "Implement", "vs.parent": "rn-lead" }, { status: "running" });
   add("rn-buddy", "brainstorm");
   add("rn-buddy-b", "brainstorm", { lane: "other" });
   add("rn-buddy-topic", "brainstorm", { lane: "other", topic: "t" });
@@ -99,7 +99,7 @@ test("deny: worker, Buddy, retired lead, closed lead", async () => {
   for (const [id, role] of [["rn-worker", "worker"], ["rn-buddy", "brainstorm"], ["rn-old-lead", "lead"], ["rn-closed-lead", "lead"]]) {
     const t = setup({ callerRole: role, callerId: id });
     try {
-      await assert.rejects(callTool(t.ctx, "restart_buddy", {}), /is not a live lead/, id);
+      await assert.rejects(callTool(t.ctx, "restart_buddy", {}), id === "rn-old-lead" ? /Read-only or unrecognized callers/ : /is not a live lead/, id);
       assert.equal(t.sent.length, 0);
     } finally { t.cleanup(); }
   }

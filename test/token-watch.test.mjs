@@ -29,6 +29,9 @@ process.env.VIBESQUAD_HOME = mkTmp();
 
 /** Fake RunnerBackend: stores agents, records writes, and replays events to listeners. Labels persist across watcher instances. */
 function makeRunner() {
+  // Only the fake transport adds the runner envelope. Keep the role fixtures
+  // unchanged and preserve explicit incomplete or restricted test snapshots.
+  const snapshot = a => ({ wakeVersion: 1, wakeOrigins: [], ...a });
   const agents = new Map();
   const sent = [];
   const created = [];
@@ -42,6 +45,8 @@ function makeRunner() {
       return () => listeners.delete(l);
     },
     emit(ev) {
+      if (ev.agent) ev = { ...ev, agent: snapshot(ev.agent) };
+      if (ev.agents) ev = { ...ev, agents: ev.agents.map(snapshot) };
       for (const l of listeners) l(ev);
     },
     async updateAgent(id, { name, labels }) {
@@ -70,6 +75,8 @@ function makeRunner() {
       return { id, labels: p.labels, status: "idle" };
     },
     async fetchAgent(id) {
+      const a = agents.get(id);
+      if (a && !Object.hasOwn(a, "wakeVersion")) return { agent: snapshot(a) };
       return { agent: agents.get(id) };
     },
     async deleteHeartbeat() {},
@@ -154,6 +161,7 @@ test("idea-3867 L1: a shorter compaction recheck replaces the pending timer", as
   const flush = () => new Promise((resolve) => setImmediate(resolve));
   const r = makeRunner();
   const a = { ...lead("rn-shorter-recheck"), status: "running" };
+  r.agents.set(a.id, a);
   const waiting = (recheckInMs) => ({ postCompactWaiting: true, recheckInMs });
   const evaluateLead = t.mock.fn(async () => waiting(120_000));
   evaluateLead.mock.mockImplementationOnce(async () => waiting(500), 1);
@@ -225,6 +233,7 @@ test("lead: hard cap runs one successor handoff, none again after restart", asyn
   const evaluate = t.mock.method(w.coordinator, "evaluateLead");
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 1);
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 2);
+  await new Promise(setImmediate); // allow the fresh Lead read
   assert.equal(evaluate.mock.callCount(), 1);
   await evaluate.mock.calls[0].result;
   assert.equal(r.created.length, 1);
@@ -234,6 +243,7 @@ test("lead: hard cap runs one successor handoff, none again after restart", asyn
   w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home") });
   const evaluateAfterRestart = t.mock.method(w.coordinator, "evaluateLead");
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 3);
+  await new Promise(setImmediate); // allow the fresh Lead read
   await evaluateAfterRestart.mock.calls[0].result;
   assert.equal(r.created.length, 1);
 });
@@ -249,6 +259,7 @@ test("idea-214: the hard-cap handoff re-points a busy worker with a steer-only n
   r.emit({ kind: "agent", agent: { ...w1, labels: { ...w1.labels } } }); // the watcher's live roster sees the busy worker
   const evaluate = t.mock.method(w.coordinator, "evaluateLead");
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 1);
+  await new Promise(setImmediate); // allow the fresh Lead read
   await evaluate.mock.calls[0].result;
   assert.equal(r.created.length, 1);
   const notice = r.sent.filter((s) => s.id === "rn-w1");
@@ -625,6 +636,7 @@ test("G2 review M: the preamble subtraction never delays the 300k hard cap (raw 
   const rootDir = makeRoot();
   const r = makeRunner();
   const agent = { ...lead("rn-agy-hard"), provider: "antigravity-cli" };
+  Object.assign(agent, { wakeVersion: 1, wakeOrigins: [] });
   const tokens = LEAD_HARD_CAP_DEFAULT + 1; // raw over the cap, working tokens (265k) under it
   agent.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens };
   r.agents.set(agent.id, agent);
@@ -642,6 +654,7 @@ test("stale work labels and unreadable scheduler data do not suppress context sa
       { homeDir: baseHome, rootDir, appendLog: () => {} });
     if (state === "corrupt") writeFileSync(join(baseHome, "studio-scheduler", "state.json"), "{");
     const runner = makeRunner(), agent = lead("rn-stale");
+    Object.assign(agent, { wakeVersion: 1, wakeOrigins: [] });
     agent.labels["vs.work-id"] = workId;
     runner.agents.set(agent.id, agent);
     const watcher = startTokenWatcher({ runner, rootDir, baseHome });
@@ -710,6 +723,7 @@ for (const [what, setupCase, expectCreated] of [
     const evaluate = t.mock.method(w.coordinator, "evaluateLead");
     if (setupCase === "roster") r.emit({ kind: "roster", agents: [{ ...r.agents.get("rn-lead") }, { ...r.agents.get("rn-succ") }] });
     else r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
+    await new Promise(setImmediate); // allow the fresh Lead read
     for (const c of evaluate.mock.calls) await c.result;
     await tick();
     assert.equal(r.created.length, expectCreated);
@@ -762,6 +776,7 @@ test("idea-3040: one-chat pilot Claude lead still compacts at 150k and hard-caps
 
   // 1) Idle Claude lead in one-chat lane crossing 150k: must compact, not skip as asleep.
   const mod33 = {
+    wakeVersion: 1, wakeOrigins: [],
     id: "rn-mod33",
     title: "★ Mod33",
     provider: "claude",
@@ -816,6 +831,7 @@ test("r5 M5: turn-count rotation is removed — classic and one-chat leads at 80
   const root = makeRoot();
   const r = makeRunner();
   const lead1 = {
+    wakeVersion: 1, wakeOrigins: [],
     ...lead("rn-classic-lead"),
     status: "idle",
     turns: 120,
@@ -843,6 +859,7 @@ test("idea-3051: workers and Buddies at >= 80 turns with low tokens are NOT rota
   t.after(() => w.stop());
 
   const bud = {
+    wakeVersion: 1, wakeOrigins: [],
     ...buddy("rn-buddy-80"),
     status: "idle",
     turns: 120,
@@ -1161,5 +1178,110 @@ test("w21-restart-lows (1): retry does not duplicate when Buddy is replaced/arch
     r.emit({ kind: "agent", agent: { ...other } });
     await new Promise((res) => setTimeout(res, 120));
     assert.equal(calls.length, 1, "must not retry when another live Buddy already owns the lane");
+  }
+});
+
+for (const [name, fields] of Object.entries({
+  plan: { permissionMode: "plan" },
+  steered: { wakeOrigins: [{ id: "rn-review", role: "worker", profile: "Review", readOnlySpawn: true }] },
+  incomplete: { wakeVersion: undefined },
+})) test(`r9 token watcher refuses ${name} Lead and Buddy automation`, async t => {
+  const runner = makeRunner(), rootDir = makeRoot();
+  const restartBuddy = t.mock.fn(async () => ({ ok: true }));
+  const w = startTokenWatcher({ runner, rootDir, baseHome: join(rootDir, "home"), restartBuddy });
+  t.after(() => w.stop());
+  for (const a of [lead("rn-capped"), buddy("rn-buddy")]) {
+    const agent = { wakeVersion: 1, wakeOrigins: [], ...a, ...fields, provider: "codex", lastUsage: { contextWindowUsedTokens: 310000 } };
+    runner.agents.set(a.id, agent);
+    await w.evaluate(agent);
+  }
+  assert.deepEqual([runner.created.length, restartBuddy.mock.callCount(), runner.sent.length], [0, 0, 0]);
+});
+
+test("r9 token watcher retains a restricted turn edge even with a clean next snapshot", async t => {
+  const runner = makeRunner();
+  const coordinator = { evaluateLead: t.mock.fn(), recordAutoCompact: t.mock.fn() };
+  const watcher = startTokenWatcher({ runner, coordinator, isAsleep: () => false });
+  t.after(watcher.stop);
+  const agent = { ...lead("rn-edge"), wakeVersion: 1, wakeOrigins: [] };
+  runner.emit({ kind: "turn_ended", agentId: agent.id, agent,
+    wakeVersion: 1, wakeOrigins: [{ id: "rn-review", readOnlySpawn: true }] });
+  await tick();
+  runner.emit({ kind: "timeline", type: "compacted", trigger: "auto", agentId: agent.id });
+  await tick();
+  assert.deepEqual([coordinator.evaluateLead.mock.callCount(), coordinator.recordAutoCompact.mock.callCount()], [0, 0]);
+});
+
+test("r9 token watcher refuses missing, mismatched and incomplete Buddy refreshes", async t => {
+  const current = { ...buddy("rn-b"), wakeVersion: 1, wakeOrigins: [] };
+  for (const fresh of [null, { ...current, id: "rn-other" }, { ...current, wakeVersion: undefined }, { ...current, modeId: "plan" }]) {
+    const runner = makeRunner();
+    runner.fetchAgent = async () => ({ agent: fresh });
+    const restartBuddy = t.mock.fn();
+    const watcher = startTokenWatcher({ runner, restartBuddy, isAsleep: () => false });
+    t.after(watcher.stop);
+    await watcher.evaluate({ ...current, provider: "codex", lastUsage: { contextWindowUsedTokens: 310000 } });
+    assert.equal(restartBuddy.mock.callCount(), 0);
+  }
+});
+
+const reviewSteer = { wakeVersion: 1, wakeOrigins: [{ id: "rn-review", role: "worker", profile: "Review", readOnlySpawn: true }] };
+
+for (const edge of ["hard cap", "failed compact", "claim"]) {
+  test(`r10 running ACP Lead rechecks Review steer on ${edge}`, async t => {
+    const runner = makeRunner(), rootDir = makeRoot();
+    const id = "rn-running";
+    const row = { ...lead(id), status: "running", provider: "codex", modeId: "auto",
+      lastUsage: { contextWindowUsedTokens: 310000 } };
+    runner.agents.set(id, row);
+    const claim = edge === "claim";
+    const watcher = startTokenWatcher({ runner, rootDir, baseHome: join(rootDir, "home"),
+      hardCapCompactWaitMs: 100, ...(claim ? { coordinator: {
+        evaluateLead: async () => ({ claimPending: true, recheckInMs: 1 }),
+      } } : {}) });
+    t.after(watcher.stop);
+    const evaluate = t.mock.method(watcher.coordinator, "evaluateLead");
+    const compact = { kind: "timeline", type: "compacting", agentId: id };
+    if (!claim) runner.emit({ ...compact, active: true });
+    runner.emit({ kind: "agent", agent: row });
+    await tick();
+    assert.equal((await evaluate.mock.calls[0].result)[claim ? "claimPending" : "hardCapWaiting"], true);
+    // ACP input changes the runner snapshot without another running upsert.
+    runner.agents.set(id, { ...row, ...reviewSteer });
+    if (edge === "failed compact") runner.emit({ ...compact, active: false, result: "failed" });
+    await new Promise(resolve => setTimeout(resolve, claim ? 1150 : 250));
+    assert.equal(runner.created.length, 0);
+    assert.equal(evaluate.mock.callCount(), 1);
+  });
+}
+
+test("r10 Lead handoff rechecks the source after claiming the hard cap", async t => {
+  const runner = makeRunner(), rootDir = makeRoot();
+  const row = { ...lead("rn-race"), wakeVersion: 1, wakeOrigins: [], lastUsage: { contextWindowUsedTokens: 310000 } };
+  runner.agents.set(row.id, row);
+  const update = runner.updateLabelsIf;
+  runner.updateLabelsIf = async (...args) => {
+    const result = await update(...args);
+    runner.agents.set(row.id, { ...row, ...reviewSteer });
+    return result;
+  };
+  const watcher = startTokenWatcher({ runner, rootDir, baseHome: join(rootDir, "home") });
+  t.after(watcher.stop);
+  await assert.rejects(watcher.evaluate(row), /Lead automation source no longer authorized/);
+  assert.deepEqual(runner.agents.get(row.id).wakeOrigins, reviewSteer.wakeOrigins);
+  assert.equal(runner.created.length, 0);
+});
+
+test("r11 Buddy compaction checks the fresh source below restart cap", async t => {
+  const current = { ...buddy("rn-b"), provider: "claude", wakeVersion: 1, wakeOrigins: [],
+    lastUsage: { contextWindowUsedTokens: 160000 } };
+  for (const fresh of [null, { ...current, modeId: "plan" }, current]) {
+    const runner = makeRunner();
+    runner.fetchAgent = async () => ({ agent: fresh });
+    const compactor = { run: t.mock.fn(async () => ({ outcome: "ok" })) };
+    const watcher = startTokenWatcher({ runner, compactor, isAsleep: () => false });
+    t.after(watcher.stop);
+    await watcher.evaluate(current);
+    assert.equal(compactor.run.mock.callCount(), fresh === current ? 1 : 0);
   }
 });

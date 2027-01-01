@@ -79,7 +79,7 @@ test("idea-2961 H1: worker spawn during an active restart drain is accepted (MCP
       backend: {
         createAgent: async (spec) => { spawned.push(spec); return { id: "rn-w-api", status: "running" }; },
       },
-      caller: { kind: "agent", id: "rn-lead-1" },
+      caller: { kind: "agent", id: "rn-lead-1", role: "lead" },
     });
     assert.equal(handled, true);
     assert.equal(status, 201, `expected 201 from POST /spawn during drain, got ${status}: ${JSON.stringify(body)}`);

@@ -209,7 +209,7 @@ export function readJsonFileStrict(
 
 // Settings › Notifications per-event toggles, mirrored here so the push watcher can honour them.
 // Only explicit booleans are kept; a missing or unknown key means "send" (the old behaviour).
-export const PUSH_EVENT_KEYS = ["permission", "needsYou", "finished", "errored"];
+export const PUSH_EVENT_KEYS = ["permission", "needsYou", "finished", "errored", "usageAlert"];
 export function normalizePushEvents(value) {
   const out = {};
   if (!value || typeof value !== "object" || Array.isArray(value)) return out;

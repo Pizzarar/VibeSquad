@@ -410,7 +410,7 @@ test("a held lane does not block other lanes, lead spawns, or spawns after a suc
 test("a worker caller refused by a hold does not spend the one notice; the lead's refusal logs it", async () => {
   const home = spawnHome();
   await holdLane(home);
-  const w = spawnCtx(home, { agentId: "rn-wk1", team: "mx", lane: "feat", role: "worker" });
+  const w = spawnCtx(home, { agentId: "rn-wk1", team: "mx", lane: "feat", role: "worker", profile: "Implement" });
   assert.match((await callError(spawn(w.ctx))) ?? "", /SPAWN HOLD/);
   assert.equal(w.logs.length, 0);
   const lead = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });

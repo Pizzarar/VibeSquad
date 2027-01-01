@@ -1,3 +1,4 @@
+import { foldWake, mergeWakeFields, wakeRecord } from "./wake-record.mjs";
 // Runner boot fold, persisted: <runner home>/fold-index.json (unit-runner-fold-incr, idea-261). The boot pass (recoverQueued)
 // used to fold EVERY agent log from byte 0 (5035 logs / ~450MB live on 11-16: 12.5s of a 12.6s boot, growing with the logs).
 // The runner now saves each log's fold state with the byte offset it covers, and the next boot resumes from it: an unchanged
@@ -79,6 +80,7 @@ function newSpecFold() {
  * read from the log by the resume paths, never from the fold) and the last event's seq + ts, not the last event itself.
  */
 export function foldEvent(st, e) {
+  foldWake(st, e);
   if (!st.created) {
     if (e.systemPrompt !== undefined) { const { systemPrompt, ...c } = e; st.created = c; } else st.created = e;
     st.meta = { ...e.meta };
@@ -152,6 +154,7 @@ export function foldEvent(st, e) {
         const seq = Number.isSafeInteger(e.seq) ? { seq: e.seq } : {};
         // idea-869: `resume` marks a cut turn's continue (CONTINUE_PROMPT): recovery keeps it first and its own turn (turnGroups).
         st.pending.push({
+          ...(e.wakeVersion ? wakeRecord(e) : mergeWakeFields(e)),
           text: e.text,
           owner: e.owner,
           ts: e.ts,
@@ -208,6 +211,7 @@ export function foldEvent(st, e) {
 /** The fold state as plain JSON (Maps as [key, value] entries, in insertion order). Bookkeeping (stamp, stat, rec) is not state. */
 export function saveFold(st) {
   return {
+    wake: st.wake, wakeClosed: st.wakeClosed,
     created: st.created, lastSeq: st.lastSeq, lastTs: st.lastTs, lastActivityTs: st.lastActivityTs, status: st.status, ahead: st.ahead, turns: st.turns ?? 0, usage: st.usage,
     perms: [...st.perms], tools: [...st.tools], meta: st.meta, sessionId: st.sessionId, offered: st.offered,
     ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}),
@@ -224,6 +228,9 @@ export function loadFold(o) {
   if (!isObj(o) || !isObj(o.created) || !isObj(o.meta) || typeof o.status !== 'string' || !Number.isSafeInteger(o.offset) || o.offset <= 0) throw new Error('bad fold state');
   if (!pairs(o.perms) || !pairs(o.tools)) throw new Error('bad fold maps');
   const st = newFold();
+  if (o.created.wakeVersion && !o.wake?.wakeVersion) throw new Error('bad wake fold');
+  if (o.wake) st.wake = o.wake.wakeVersion ? wakeRecord(o.wake) : mergeWakeFields(o.wake);
+  if (o.wakeClosed !== undefined) st.wakeClosed = o.wakeClosed;
   st.created = o.created;
   st.lastSeq = o.lastSeq;
   st.lastTs = o.lastTs;
@@ -267,6 +274,7 @@ export function loadFold(o) {
 /** Hash of everything that decides what a fold computes: a change to any of it drops every saved state once. */
 export const FOLD_VERSION = (() => {
   const h = createHash('sha256').update(`v${INDEX_VERSION}\n${newFold}\n${newSpecFold}\n${foldEvent}\n${saveFold}\n${loadFold}\n`);
+  h.update(String(foldWake) + String(mergeWakeFields) + String(wakeRecord));
   try { h.update(fs.readFileSync(fileURLToPath(new URL('./open-tools.mjs', import.meta.url)))); } catch { h.update(String(Math.random())); } // unreadable: never trust an old index
   return h.digest('base64').slice(0, 24);
 })();
