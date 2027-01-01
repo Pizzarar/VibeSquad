@@ -2786,6 +2786,10 @@ export class RunnerBackend {
         }
         throw ownerStoppedByNewerStopError();
       }
+      // rn-0cb7ae916d6a M1: confirm resume ordering ONLY after delivery succeeds, so a failed owner send never supersedes an in-flight Stop.
+      if (ownerResumeSeq && isDeliveredResult(result)) {
+        this._noteOwnerResumeAction(id, ownerResumeSeq);
+      }
       return result;
     };
     const detachSupersededResumeEntry = () => {
@@ -2976,7 +2980,7 @@ export class RunnerBackend {
       this._syncOwnerOrder(id, res);
       return { seq: res.seq, shared: true };
     }
-    const localSeq = kind === "stop" ? this._noteOwnerStopAction(id) : this._noteOwnerResumeAction(id);
+    const localSeq = kind === "stop" ? this._noteOwnerStopAction(id) : this._nextOwnerActionSeq(id);
     return { seq: localSeq, shared: false };
   }
 
@@ -3663,13 +3667,14 @@ export class RunnerBackend {
         const cleared = await this.updateLabelsIf(id, {
           labels: { [OWNER_STOPPED_LABEL]: "" },
           ifLabels: { [OWNER_STOPPED_LABEL]: [prevStopped] },
-          ...(sharedOwnerOrder ? { ownerAction: { kind: "resume", seq: ownerResumeSeq } } : {}),
+          ...(sharedOwnerOrder ? { ownerAction: { kind: "resume", seq: ownerResumeSeq, confirm: true } } : {}),
         }).catch((e) => {
           console.warn(`[vibesquad] resume clear owner-stopped ${id}: ${e?.message ?? e}`);
           return null;
         });
         this._syncOwnerOrder(id, cleared);
         if (cleared?.applied) {
+          this._noteOwnerResumeAction(id, ownerResumeSeq);
           this._ownerStoppedIds?.delete(id);
           return (await this.fetchAgent(id)).agent;
         }
@@ -3689,11 +3694,12 @@ export class RunnerBackend {
       if (err?.status === 409) return agent; // not resumable (exited, no session) or superseded by newer Stop
       throw err; // runner down / agent cap / IPC failure: surface it, don't replace a resumable Buddy
     }
+    if (ownerResumeSeq) this._noteOwnerResumeAction(id, ownerResumeSeq);
     if (isOwnerResume && prevStopped && !this._hasLaterOwnerStop(id, ownerResumeSeq)) {
       const cleared = await this.updateLabelsIf(id, {
         labels: { [OWNER_STOPPED_LABEL]: "" },
         ifLabels: { [OWNER_STOPPED_LABEL]: [prevStopped] },
-        ...(sharedOwnerOrder ? { ownerAction: { kind: "resume", seq: ownerResumeSeq } } : {}),
+        ...(sharedOwnerOrder ? { ownerAction: { kind: "resume", seq: ownerResumeSeq, confirm: true } } : {}),
       }).catch((e) => {
         console.warn(`[vibesquad] resume clear owner-stopped ${id}: ${e?.message ?? e}`);
         return null;

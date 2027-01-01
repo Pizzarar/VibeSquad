@@ -574,7 +574,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (isAgent && (b?.owner !== undefined || b?.ownerActionSeq !== undefined)) {
           return forbid(res, 'owner cancel ordering is owner/admin only');
         }
-        const cancelOpts = { dropQueuedOwner: !isAgent };
+        const cancelOpts = { dropQueuedOwner: !isAgent, ...(!isAgent && b?.owner === true ? { owner: true } : {}) };
         if (!isAgent && b?.ownerActionSeq !== undefined) {
           if (!Number.isSafeInteger(b.ownerActionSeq) || b.ownerActionSeq <= 0) {
             return json(res, 400, { error: 'ownerActionSeq must be a positive integer' });

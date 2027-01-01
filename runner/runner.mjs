@@ -3089,10 +3089,16 @@ export class Runner {
         const st = this._getOwnerOrder(id);
         if (st.latestStopSeq > opts.ownerActionSeq) throw ownerStoppedSupersedeError(id, 'resume');
         if (opts.ownerActionSeq > st.seq) st.seq = opts.ownerActionSeq;
-        if (opts.ownerActionSeq > st.latestResumeSeq) st.latestResumeSeq = opts.ownerActionSeq;
       }
     }
-    return this._withBudget(id, undefined, () => this._resumeAgent(id, origin));
+    return this._withBudget(id, undefined, () => {
+      const ok = this._resumeAgent(id, origin);
+      if (ok && Number.isSafeInteger(opts.ownerActionSeq) && this.store.exists(id)) {
+        const st = this._getOwnerOrder(id);
+        if (opts.ownerActionSeq > st.latestResumeSeq) st.latestResumeSeq = opts.ownerActionSeq;
+      }
+      return ok;
+    });
   }
 
   _resumeAgent(id, origin = {}) {
@@ -3548,22 +3554,52 @@ export class Runner {
         opts = { ...opts, activeTurnBehavior: "steer" };
       }
     }
-    // idea-4778 M2: enforce runner-authoritative owner Stop ordering BEFORE clientMsgId receipt reuse or input admission.
-    if (opts.owner === true && !opts.senderId && !opts.serverPing && opts.steerOnly !== true && Number.isSafeInteger(opts.ownerActionSeq)) {
-      if (this.store.exists(targetId)) {
-        const st = this._getOwnerOrder(targetId);
-        if (st.latestStopSeq > opts.ownerActionSeq) throw ownerStoppedSupersedeError(targetId);
-        if (opts.ownerActionSeq > st.seq) st.seq = opts.ownerActionSeq;
-        if (opts.ownerActionSeq > st.latestResumeSeq) st.latestResumeSeq = opts.ownerActionSeq;
-      }
+    // rn-0cb7ae916d6a H1: enforce durable vs.owner-stopped for automated wakes at runner admission
+    // BEFORE clientMsgId receipt reuse, steerOnly, or queueing.
+    if (opts.serverPing === true && this._isOwnerStopped(targetId)) {
+      throw Object.assign(
+        new Error(`cannot wake ${targetId}: lead is explicitly stopped by owner (${OWNER_STOPPED_LABEL})`),
+        { status: 409, code: 'OWNER_STOPPED', ownerStopped: true },
+      );
     }
+    // idea-4778 M2 + rn-0cb7ae916d6a M1: enforce runner-authoritative owner Stop ordering BEFORE clientMsgId receipt reuse or input admission;
+    // latestResumeSeq is confirmed ONLY after input admission succeeds (never on failed/undelivered owner sends).
+    const isOrderedOwnerSend = opts.owner === true && !opts.senderId && !opts.serverPing && opts.steerOnly !== true && Number.isSafeInteger(opts.ownerActionSeq);
+    if (isOrderedOwnerSend && this.store.exists(targetId)) {
+      const st = this._getOwnerOrder(targetId);
+      if (st.latestStopSeq > opts.ownerActionSeq) throw ownerStoppedSupersedeError(targetId);
+      if (opts.ownerActionSeq > st.seq) st.seq = opts.ownerActionSeq;
+    }
+    const confirmOrderedOwnerSend = (ack) => {
+      if (!isOrderedOwnerSend || !ack || ack.ok === false || ack.delivered === false || ack.undelivered === true || ack.redirectedTo) return;
+      if (!this.store.exists(targetId)) return;
+      const st = this._getOwnerOrder(targetId);
+      if (opts.ownerActionSeq > st.latestResumeSeq) st.latestResumeSeq = opts.ownerActionSeq;
+      // Clear any stale Stop marker left by an earlier Stop (<= ownerActionSeq) that landed while this resume was in flight.
+      if (st.latestStopSeq <= opts.ownerActionSeq && this._isOwnerStopped(targetId)) {
+        const cur = projectedLabels(this._fold(targetId)?.meta);
+        const prevStopped = String(cur[OWNER_STOPPED_LABEL] ?? '').trim();
+        if (prevStopped) {
+          const nextSeq = Math.max(opts.ownerActionSeq, parseOwnerActionSeq(cur[OWNER_ACTION_SEQ_LABEL]));
+          this.store.append(targetId, 'meta', {
+            patch: { labels: { [OWNER_STOPPED_LABEL]: '', [OWNER_ACTION_SEQ_LABEL]: String(nextSeq) } },
+          });
+          st.lastClear = { seq: opts.ownerActionSeq, prev: prevStopped };
+        }
+      }
+    };
     const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
     const sendInput = () => {
-      if (!source) return this._sendInput(targetId, text, opts);
+      if (!source) {
+        const ack = this._sendInput(targetId, text, opts);
+        confirmOrderedOwnerSend(ack);
+        return ack;
+      }
       const sourceInput = this._fold(source.agentId)?.ownerInputs.get(source.seq);
       if (sourceInput?.undelivered !== true || sourceInput.text !== (opts.ownerText ?? text) ||
         !this._isCurrentOwnerCoordinator(targetId, sourceInput)) throw resendConflict();
       const ack = this._sendInput(targetId, text, opts);
+      confirmOrderedOwnerSend(ack);
       this.dismissOwnerInput(source.agentId, source.seq);
       return ack;
     };
@@ -3656,7 +3692,7 @@ export class Runner {
     const mine = this.queue.filter((j) => j.id === id);
     const tail = mine.at(-1);
     const slash = isSlashText(text);
-    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash && !tracked && tail.ownerInput === undefined ? tail : null;
+    const queued = tail && (tail.kind === 'send' || tail.kind === 'create') && !tail.slash && !slash && !tracked && tail.ownerInput === undefined && Boolean(tail.serverPing) === Boolean(opts.serverPing === true) ? tail : null;
     let spec = null;
     let pending = null; // inputs queued before a runner restart that this send must carry along (they never ran)
     if (!live && !mine.length) {
@@ -3754,6 +3790,7 @@ export class Runner {
         run: () => this._deliverJob(job),
         ...(g.slash ? { slash: true } : {}),
         ...(ownTurn ? { ownTurn: true } : {}),
+        ...(isServerPing ? { serverPing: true } : {}),
         ...(Number.isSafeInteger(seq) && i === mineAt ? { inputSeq: seq } : {}),
         ...(owner && Number.isSafeInteger(opts.ownerActionSeq) && i === mineAt ? { ownerActionSeq: opts.ownerActionSeq } : {}),
         ...(provenance.ownerInput && i === mineAt ? { ownerInput: seq, ...(opts.resendOwnerInput ? { ownerResend: true } : {}) } : {}),
@@ -3874,6 +3911,14 @@ export class Runner {
       settle: (delivered) => this._settleOwnerInput(job.id, job.ownerInput, delivered),
     };
     if (ownerReceipt && !ownerReceipt.pending()) return;
+    if (job.serverPing === true && this._isOwnerStopped(job.id)) {
+      if (job.upTo !== undefined) this._consumed(job, 'dropped');
+      else if (Number.isSafeInteger(job.inputSeq)) {
+        try { this.store.append(job.id, 'inputs-consumed', { upTo: job.inputSeq, seqs: [job.inputSeq], how: 'dropped', ...wakeRecord(job) }); } catch { /* log gone */ }
+      }
+      this._restoreStatusAfterDrop(job.id);
+      return;
+    }
     if (this._isQueuedOwnerJobSupersededByStop(job)) {
       if (ownerReceipt) ownerReceipt.settle(false);
       if (job.upTo !== undefined) this._consumed(job, 'dropped');
@@ -4039,6 +4084,13 @@ export class Runner {
   // Live tail of every log append: fn(id, event). Returns the unsubscribe.
   subscribe(fn) { return this.store.onAppend(fn); }
 
+  _isOwnerStopped(id) {
+    if (!this.store.exists(id)) return false;
+    let fold = null;
+    try { fold = this._fold(id); } catch { return false; }
+    return Boolean(String(projectedLabels(fold?.meta)?.[OWNER_STOPPED_LABEL] ?? '').trim());
+  }
+
   _getOwnerOrder(id) {
     let st = this._ownerOrder.get(id);
     if (st) return st;
@@ -4062,10 +4114,10 @@ export class Runner {
     const st = this._getOwnerOrder(id);
     const seq = st.seq + 1;
     st.seq = seq;
-    if (kind === 'stop') {
-      if (seq > st.latestStopSeq) st.latestStopSeq = seq;
-    } else if (seq > st.latestResumeSeq) {
-      st.latestResumeSeq = seq;
+    // Stops immediately advance latestStopSeq (fail-safe). Resumes only advance latestResumeSeq when
+    // delivery/resume actually commits (rn-0cb7ae916d6a M1: a failed owner send must never supersede Stop).
+    if (kind === 'stop' && seq > st.latestStopSeq) {
+      st.latestStopSeq = seq;
     }
     return {
       seq,
@@ -4113,13 +4165,18 @@ export class Runner {
     }
     let droppedQueued = 0;
     if (opts.dropQueuedOwner !== false) {
+      const dropQueuedAutoWakes = opts.owner === true || opts.ownerActionSeq !== undefined || this._isOwnerStopped(id);
       const keep = [];
       for (const job of this.queue) {
         const isTargetOwnerSend = job.id === id
           && job.kind === 'send'
           && (job.owner === true || job.ownerInput !== undefined)
           && (opts.ownerActionSeq === undefined || !Number.isSafeInteger(job.ownerActionSeq) || job.ownerActionSeq <= opts.ownerActionSeq);
-        if (!isTargetOwnerSend) {
+        const isTargetAutoWake = dropQueuedAutoWakes
+          && job.id === id
+          && job.kind === 'send'
+          && job.serverPing === true;
+        if (!isTargetOwnerSend && !isTargetAutoWake) {
           keep.push(job);
           continue;
         }
@@ -4251,7 +4308,6 @@ export class Runner {
       }
       if (ownerAction.seq > st.seq) st.seq = ownerAction.seq;
       if (ownerAction.kind === 'stop' && ownerAction.seq > st.latestStopSeq) st.latestStopSeq = ownerAction.seq;
-      if (ownerAction.kind === 'resume' && ownerAction.seq > st.latestResumeSeq) st.latestResumeSeq = ownerAction.seq;
     }
     const fold = this._fold(id);
     if (ifArchived !== undefined && Boolean(fold?.archivedAt) !== ifArchived) return { applied: false, ...(ownerAction ? { superseded: false, ...ownerMeta() } : {}) };
@@ -4277,9 +4333,14 @@ export class Runner {
     if (ownerAction) {
       const nextSeq = Math.max(ownerAction.seq, parseOwnerActionSeq(cur[OWNER_ACTION_SEQ_LABEL]));
       nextPatchLabels[OWNER_ACTION_SEQ_LABEL] = String(nextSeq);
-      if (ownerAction.kind === 'resume' && Object.hasOwn(labels, OWNER_STOPPED_LABEL) && String(labels[OWNER_STOPPED_LABEL] ?? '').trim() === '') {
-        const prevStopped = String(cur[OWNER_STOPPED_LABEL] ?? '').trim();
-        if (prevStopped) st.lastClear = { seq: ownerAction.seq, prev: prevStopped };
+      if (ownerAction.kind === 'resume') {
+        if (ownerAction.confirm === true && ownerAction.seq > st.latestResumeSeq) {
+          st.latestResumeSeq = ownerAction.seq;
+        }
+        if (Object.hasOwn(labels, OWNER_STOPPED_LABEL) && String(labels[OWNER_STOPPED_LABEL] ?? '').trim() === '') {
+          const prevStopped = String(cur[OWNER_STOPPED_LABEL] ?? '').trim();
+          if (prevStopped) st.lastClear = { seq: ownerAction.seq, prev: prevStopped };
+        }
       }
     }
     this.store.append(id, 'meta', {
