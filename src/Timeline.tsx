@@ -2350,16 +2350,37 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     }
 
     // Gap between loaded entries and fetched tail: bridge it with bounded `before` fetches so no silent hole appears.
+    // Even if the tail response claims `hasOlder: false`, probe once when sequence numbers are skipped so a stale
+    // flag or non-timeline gap is resolved accurately instead of producing false adjacency.
     let bridge = newEntries;
     let bridgeCursor = nextCursor;
     let bridgeEpoch = nextEpoch;
     let bridgeHasMore = nextHasMore;
-    for (let step = 0; step < MAX_GAP_FILL_PAGES && bridgeHasMore; step++) {
+    const initialMissed = calcMissedSeqs(entriesRef.current, bridge, bridgeCursor);
+    const commitUnbridgedGap = (gapErr: string | null) => {
+      const missedSeqs = calcMissedSeqs(entriesRef.current, bridge, bridgeCursor);
+      setError(null);
+      setGapError(null);
+      commitGap({
+        entries: bridge,
+        cursor: bridgeCursor,
+        epoch: bridgeEpoch,
+        hasMore: bridgeHasMore,
+        missedSeqs,
+      }, { trimFront: true });
+      if (gapErr) setGapError(gapErr);
+      setLoaded(true);
+    };
+    for (let step = 0; step < MAX_GAP_FILL_PAGES && (bridgeHasMore || (step === 0 && initialMissed > 0 && bridgeCursor != null)); step++) {
       let page: any;
       try {
         page = await runnerFetchTimeline(targetAgentId, { direction: "before", cursor: bridgeCursor ?? undefined, limit: 60 });
       } catch (e) {
         if (isAuthoritative()) {
+          if (!bridgeHasMore && initialMissed > 0) {
+            commitUnbridgedGap(String(e));
+            return;
+          }
           setError(String(e));
           setLoaded(true);
         }
@@ -2369,6 +2390,10 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       const pageAny = page as any;
       const parsedBridge = extractTimelinePageEntries<Entry>(pageAny);
       if (!parsedBridge.ok) {
+        if (!bridgeHasMore && initialMissed > 0) {
+          commitUnbridgedGap(parsedBridge.error);
+          return;
+        }
         setError(parsedBridge.error);
         setLoaded(true);
         return;
@@ -2398,9 +2423,9 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       }
     }
 
-    // Either no timeline entries existed between prev and bridge (!bridgeHasMore), or the gap exceeded the page cap:
-    // keep the loaded older rows and show an explicit gap banner with the bounded post-gap tail.
-    if (!bridgeHasMore) {
+    const missedSeqs = calcMissedSeqs(entriesRef.current, bridge, bridgeCursor);
+    // Only join directly when strictly contiguous (0 skipped sequence numbers).
+    if (!bridgeHasMore && missedSeqs === 0) {
       clearGap();
       commitTailSnapshot(
         targetAgentId,
@@ -2411,15 +2436,9 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       );
       return;
     }
-    setError(null);
-    setGapError(null);
-    commitGap({
-      entries: bridge,
-      cursor: bridgeCursor,
-      epoch: bridgeEpoch,
-      hasMore: true,
-      missedSeqs: calcMissedSeqs(entriesRef.current, bridge, bridgeCursor),
-    }, { trimFront: true });
+    // Missing sequence numbers remain even if the server reported no older pages (or the gap exceeded the page cap):
+    // keep the loaded older rows and show an explicit gap banner with the bounded post-gap tail.
+    commitUnbridgedGap(!bridgeHasMore ? "Missed messages are not available from the server right now." : null);
   }, [clearGap, commitGap, commitTailSnapshot]);
 
   useEffect(() => {
@@ -2929,22 +2948,28 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       });
       if (!isCurrentFill()) return;
       const pageAny = page as any;
-      if (pageAny?.error) {
-        setGapError(String(pageAny.error));
+      const parsedGapPage = extractTimelinePageEntries<Entry>(pageAny);
+      if (!parsedGapPage.ok) {
+        setGapError(parsedGapPage.error);
         return;
       }
       const liveGap = gapRef.current;
       if (!liveGap) return;
-      const olderRaw = (pageAny?.entries ?? pageAny?.payload?.entries ?? []) as Entry[];
+      const olderRaw = parsedGapPage.entries;
       if (olderRaw.length === 0) {
-        clearGap();
-        commitTailSnapshot(
-          targetAgentId,
-          joinPages(entriesRef.current, liveGap.entries),
-          earliestCursor.current,
-          earliestEpochRef.current,
-          hasMoreRef.current,
-        );
+        const missedSeqs = calcMissedSeqs(entriesRef.current, liveGap.entries, liveGap.cursor);
+        if (missedSeqs === 0) {
+          clearGap();
+          commitTailSnapshot(
+            targetAgentId,
+            joinPages(entriesRef.current, liveGap.entries),
+            earliestCursor.current,
+            earliestEpochRef.current,
+            hasMoreRef.current,
+          );
+          return;
+        }
+        setGapError("Missed messages are not available from the server right now.");
         return;
       }
       const nextGapEntries = joinPages(coalesceReplies(olderRaw), liveGap.entries);
@@ -2964,7 +2989,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         commitTailSnapshot(targetAgentId, bridged.entries, bridged.earliestCursor, bridged.earliestEpoch, bridged.hasMore);
         return;
       }
-      if (!nextHasMore) {
+      const missedSeqs = calcMissedSeqs(entriesRef.current, nextGapEntries, nextCursor);
+      if (!nextHasMore && missedSeqs === 0) {
         clearGap();
         commitTailSnapshot(
           targetAgentId,
@@ -2979,9 +3005,12 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         entries: nextGapEntries,
         cursor: nextCursor,
         epoch: nextEpoch,
-        hasMore: true,
-        missedSeqs: calcMissedSeqs(entriesRef.current, nextGapEntries, nextCursor),
+        hasMore: nextHasMore,
+        missedSeqs,
       }, { trimFront: false });
+      if (!nextHasMore) {
+        setGapError("Reached the earliest available reply without closing the gap.");
+      }
     } catch (e) {
       if (isCurrentFill()) {
         setGapError(String(e));
