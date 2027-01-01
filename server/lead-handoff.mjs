@@ -2066,7 +2066,8 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     let failover = null;
     if (roleCfg.route?.reasons?.includes("failover")) {
       const landed = roleCfg.route.provider;
-      const head = ROLE_PROVIDER_CHAINS.lead.slice(0, Math.max(0, ROLE_PROVIDER_CHAINS.lead.indexOf(landed)));
+      const walk = roleCfg.route.walk?.length ? roleCfg.route.walk : ROLE_PROVIDER_CHAINS.lead;
+      const head = walk.slice(0, Math.max(0, walk.indexOf(landed)));
       const exclusions = roleCfg.route.spill?.exclusions ?? {};
       const why = head
         .map((f) => {
