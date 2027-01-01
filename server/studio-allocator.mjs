@@ -5,7 +5,7 @@ import { directionOf, laneControllerOf } from "./teams-file.mjs";
 import { findBugLane, findLaneInRegistry, isHubLane } from "./identity.mjs";
 import { isWriterRole, lookupRole } from "./role-route.mjs";
 import { assertAuthorizedPromise } from "./proposals.mjs";
-import { assertWaveWorkPromise, checkpoint, emit, fail, findWork, isWaveWork, mutate, projectInfo, projectPause, readSchedulerState, same, storedRunId, teams } from "./studio-scheduler.mjs";
+import { assertWaveWorkPromise, checkpoint, emit, fail, findWork, isOneChatWorkScope, isWaveWork, mutate, projectInfo, projectPause, readSchedulerState, same, storedRunId, teams } from "./studio-scheduler.mjs";
 import { loadRegistry, registryFault, resolveLane, resolveTeam } from "./registry-resolve.mjs";
 
 export const AUTONOMY_LIVE = true;
@@ -687,7 +687,7 @@ export function checkStudioSpawnGate(opts = {}) {
           w.targetSha !== d.targetSha ||
           !["Implement", "Review"].includes(step.profile) ||
           lookupRole(opts.profile)?.key !== lookupRole(step.profile)?.key ||
-          laneControllerOf(team, lane, cfg) !== "one-chat") return refuse("DISPATCH_STALE");
+          !isOneChatWorkScope(team, lane, cfg)) return refuse("DISPATCH_STALE");
       if (requiresSeparateAuthority({ action: "merge", targetBranch: d.targetBranch })) return refuse("AUTHORITY_REQUIRED");
       // F2 r1 (H1): the grant ran under the state lock, the spawn runs later outside it. Refuse when the project's
       // controller run moved since the grant (a re-flip minted a new id, or revert-all cleared it), or when the spawn's

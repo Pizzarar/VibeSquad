@@ -1,0 +1,1237 @@
+// Self-closing specialist team lifecycle for One Chat (no persistent lanes).
+// Lets one conversation dispatch multiple concurrent specialist teams under its own
+// (teamId, laneId) scope, track member completions independently, auto-close each team
+// on completion (archiving its workers and recording history), and preserve both history
+// and unrelated/pending work without adding persistent lanes to teams.json.
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { writeFileAtomic } from "./brief-write.mjs";
+import { withFileLock } from "./file-lock.mjs";
+import { loadRegistry, resolveLane, resolveTeam } from "./registry-resolve.mjs";
+import { effectiveLaneController, laneControllerOf, vibesquadHome } from "./teams-file.mjs";
+
+export const SPECIALIST_TEAM_SCHEMA_VERSION = 1;
+export const SPECIALIST_RECOVERY_SCHEMA_VERSION = 1;
+export const SPECIALIST_TEAM_STATES = Object.freeze(["open", "closed"]);
+export const SPECIALIST_TEAM_OUTCOMES = Object.freeze(["completed", "failed", "cancelled"]);
+export const SPECIALIST_MEMBER_STATES = Object.freeze(["running", "done", "failed", "blocked", "cancelled"]);
+export const SPECIALIST_TEAM_ID_RE = /^stm_[0-9a-z]+_[0-9a-f]{6}$/;
+
+/**
+ * True when (teamId, laneId) is governed by One Chat — either via an explicit lane controller
+ * or via project-only One Chat (zero manual lanes, or laneId omitted / equal to project id
+ * with no explicit classic lane override). Fails closed on faulted/unknown registries.
+ */
+export function isOneChatSpecialistScope(teamId, laneId, teamsConfig) {
+  const reg = loadRegistry(teamsConfig);
+  if (reg.faulted) return false;
+  const tId = lower(teamId);
+  const lId = lower(laneId);
+  if (!tId) return false;
+  if (lId && laneControllerOf(tId, lId, reg) === "one-chat") return true;
+  const teamHit = resolveTeam(reg, tId);
+  if (teamHit.kind !== "found" || teamHit.team.controller !== "one-chat") return false;
+  const lanes = Array.isArray(teamHit.team.lanes) ? teamHit.team.lanes : [];
+  // Synthetic project-only scope (omitted laneId or laneId === team.id) is only valid for teams with zero manual lanes.
+  if (lanes.length === 0) return !lId || lId === lower(teamHit.team.id);
+  if (!lId) return false;
+  const laneHit = resolveLane(reg, tId, lId);
+  if (laneHit.kind === "found") return effectiveLaneController(laneHit.team, laneHit.lane) === "one-chat";
+  return false;
+}
+
+const SCOPE_PART_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const SHA_RE = /^[0-9a-f]{7,40}$/i;
+const MAX_NAME_LEN = 120;
+const MAX_SUMMARY_LEN = 500;
+const MAX_MEMBERS = 16;
+
+export const SPECIALIST_TEAM_ERROR_CODES = Object.freeze({
+  INVALID: "SPECIALIST_TEAM_INVALID",
+  NOT_FOUND: "SPECIALIST_TEAM_NOT_FOUND",
+  CLOSED: "SPECIALIST_TEAM_CLOSED",
+  CORRUPT: "SPECIALIST_TEAM_CORRUPT",
+  SPAWN_FAILED: "SPECIALIST_TEAM_SPAWN_FAILED",
+});
+
+export class SpecialistTeamError extends Error {
+  constructor(message, code = SPECIALIST_TEAM_ERROR_CODES.INVALID, statusCode = 400, details = undefined) {
+    super(message);
+    this.name = "SpecialistTeamError";
+    this.code = code;
+    this.statusCode = statusCode;
+    this.status = statusCode;
+    if (details !== undefined) this.details = details;
+  }
+}
+
+function fail(message, code = SPECIALIST_TEAM_ERROR_CODES.INVALID, statusCode = 400, details = undefined) {
+  throw new SpecialistTeamError(message, code, statusCode, details);
+}
+
+const clean = (v) => String(v ?? "").trim();
+const lower = (v) => clean(v).toLowerCase();
+const nowIso = (opts) => new Date(typeof opts?.now === "function" ? opts.now() : opts?.now ?? Date.now()).toISOString();
+const clone = (v) => JSON.parse(JSON.stringify(v));
+
+export function createSpecialistTeamId(nowMs = Date.now()) {
+  const ts = Math.max(0, Math.floor(nowMs)).toString(36);
+  const rand = randomBytes(3).toString("hex");
+  return `stm_${ts}_${rand}`;
+}
+
+function resolveScope(scope, opts = {}) {
+  if (!scope || typeof scope !== "object" || Array.isArray(scope)) {
+    fail("specialist team scope must be an object with teamId");
+  }
+  const teamId = lower(scope.teamId);
+  if (!teamId || !SCOPE_PART_RE.test(teamId)) fail(`invalid teamId "${scope.teamId ?? ""}"`);
+  // Project-level One Chat requires no manual lane setup: omit laneId to scope directly to the project chat.
+  const rawLaneId = clean(scope.laneId);
+  const laneId = rawLaneId ? lower(rawLaneId) : teamId;
+  if (!SCOPE_PART_RE.test(laneId)) fail(`invalid laneId "${scope.laneId ?? ""}"`);
+  const rootDir = resolve(opts.homeDir || opts.rootDir || vibesquadHome());
+  return { teamId, laneId, rootDir };
+}
+
+export function specialistTeamsStorePath(scope, opts = {}) {
+  const { teamId, laneId, rootDir } = resolveScope(scope, opts);
+  return join(rootDir, "specialist-teams", teamId, `${laneId}.json`);
+}
+
+export function specialistTeamsRecoveryPath(scope, opts = {}) {
+  const { teamId, laneId, rootDir } = resolveScope(scope, opts);
+  return join(rootDir, "specialist-teams", teamId, `${laneId}.recovery.json`);
+}
+
+function emptyStore(teamId, laneId) {
+  return {
+    schemaVersion: SPECIALIST_TEAM_SCHEMA_VERSION,
+    teamId,
+    laneId,
+    teams: [],
+  };
+}
+
+function readStoreRaw(file, teamId, laneId) {
+  if (!existsSync(file)) return emptyStore(teamId, laneId);
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  } catch (err) {
+    fail(`corrupt specialist teams store (${file}): ${err?.message ?? err}`, SPECIALIST_TEAM_ERROR_CODES.CORRUPT, 500);
+  }
+  if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== SPECIALIST_TEAM_SCHEMA_VERSION || !Array.isArray(parsed.teams)) {
+    fail(`invalid specialist teams store schema (${file})`, SPECIALIST_TEAM_ERROR_CODES.CORRUPT, 500);
+  }
+  return parsed;
+}
+
+function writeStoreAtomic(file, store) {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileAtomic(file, JSON.stringify(store, null, 2) + "\n");
+}
+
+function normalizeStringList(items, { maxItems = 32, maxLen = 120, field = "list" } = {}) {
+  if (items === undefined || items === null) return [];
+  if (!Array.isArray(items)) fail(`${field} must be an array`);
+  const out = [];
+  const seen = new Set();
+  for (const raw of items) {
+    const s = clean(raw);
+    if (!s) continue;
+    if (s.length > maxLen) fail(`${field} entry exceeds ${maxLen} chars`);
+    if (!seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+    if (out.length > maxItems) fail(`${field} exceeds ${maxItems} entries`);
+  }
+  return out;
+}
+
+function normalizeMemberInput(raw, idx) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    fail(`member[${idx}] must be an object`);
+  }
+  const role = clean(raw.role) || "specialist";
+  const profile = clean(raw.profile);
+  if (!profile) fail(`member[${idx}].profile is required`);
+  const title = clean(raw.title) || `${profile} (${role})`;
+  const prompt = raw.prompt === undefined ? "" : String(raw.prompt);
+  const agentId = clean(raw.agentId) || null;
+  const memberId = clean(raw.memberId) || `m_${idx + 1}_${randomBytes(2).toString("hex")}`;
+  const supersedesAgentId = clean(raw.supersedesAgentId) || null;
+  const supersedesMemberId = clean(raw.supersedesMemberId) || null;
+  return {
+    memberId,
+    role: role.slice(0, 64),
+    profile: profile.slice(0, 80),
+    title: title.slice(0, MAX_NAME_LEN),
+    prompt,
+    agentId,
+    ...(supersedesAgentId ? { supersedesAgentId } : {}),
+    ...(supersedesMemberId ? { supersedesMemberId } : {}),
+  };
+}
+
+function findMember(team, memberRef) {
+  const ref = clean(memberRef);
+  if (!ref) return null;
+  return team.members.find((m) => m.memberId === ref || (m.agentId && m.agentId === ref)) ?? null;
+}
+
+function allMembersDone(team) {
+  if (!Array.isArray(team.members) || team.members.length === 0) return false;
+  const superseded = new Set();
+  for (const m of team.members) {
+    if (m.supersedesAgentId) superseded.add(m.supersedesAgentId);
+    if (m.supersedesMemberId) superseded.add(m.supersedesMemberId);
+  }
+  const activeMembers = team.members.filter(
+    (m) => !superseded.has(m.memberId) && !(m.agentId && superseded.has(m.agentId)),
+  );
+  return activeMembers.length > 0 && activeMembers.every((m) => m.status === "done");
+}
+
+function buildCloseSummary(team, outcome, reason) {
+  const parts = team.members.map((m) => {
+    const sha = m.sha ? `@${m.sha.slice(0, 10)}` : "";
+    return `${m.role}/${m.profile}=${m.status}${sha}`;
+  });
+  const suffix = reason ? ` (${reason})` : "";
+  return `specialist-team ${team.id} "${team.name}" closed [${outcome}]${suffix}: ${parts.join(", ")}`.slice(0, MAX_SUMMARY_LEN);
+}
+
+async function archiveTeamWorkers(team, opts = {}) {
+  if (opts.archiveWorkers === false) return { archived: [], skipped: [], errors: [] };
+  const archiveAgent = typeof opts.archiveAgent === "function" ? opts.archiveAgent : null;
+  const archived = [];
+  const skipped = [];
+  const errors = [];
+  if (!archiveAgent) return { archived, skipped, errors };
+  for (const m of team.members) {
+    if (!m.agentId || m.archivedAt) continue;
+    if (opts.onlyDoneMembers && m.status !== "done") {
+      skipped.push(m.agentId);
+      continue;
+    }
+    try {
+      const res = await archiveAgent(m.agentId, { specialistTeamId: team.id, teamId: team.teamId, laneId: team.laneId, autoArchived: true });
+      if (res === false || (res && typeof res === "object" && res.archived === false)) {
+        skipped.push(m.agentId);
+      } else {
+        archived.push(m.agentId);
+      }
+    } catch (err) {
+      errors.push({ agentId: m.agentId, error: String(err?.message ?? err) });
+    }
+  }
+  return { archived, skipped, errors };
+}
+
+async function emitHistoryLog(opts, entry) {
+  if (typeof opts?.appendLog !== "function") return;
+  await opts.appendLog(entry);
+}
+
+/**
+ * Dispatch a self-closing specialist team under the conversation's (teamId, laneId) scope.
+ * Never creates persistent lanes in teams.json. Idempotent on `input.dispatchKey`.
+ */
+export async function dispatchSpecialistTeam(scope, input, opts = {}) {
+  const { teamId, laneId } = resolveScope(scope, opts);
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    fail("specialist team input must be an object");
+  }
+  const name = clean(input.name);
+  if (!name || name.length > MAX_NAME_LEN) fail(`name is required (1..${MAX_NAME_LEN} chars)`);
+  const goal = clean(input.goal).slice(0, MAX_SUMMARY_LEN);
+  const dispatchKey = clean(input.dispatchKey) || null;
+  const commitmentIds = normalizeStringList(input.commitmentIds, { field: "commitmentIds" });
+  if (!Array.isArray(input.members) || input.members.length === 0) {
+    fail("members must be a non-empty array");
+  }
+  if (input.members.length > MAX_MEMBERS) {
+    fail(`members exceeds max of ${MAX_MEMBERS}`);
+  }
+  const normalizedMembers = input.members.map(normalizeMemberInput);
+  const file = specialistTeamsStorePath(scope, opts);
+
+  // Fast idempotency check under lock before spawning any workers.
+  if (dispatchKey) {
+    const existing = await withFileLock(file, () => {
+      const store = readStoreRaw(file, teamId, laneId);
+      return store.teams.find((t) => t.dispatchKey === dispatchKey) ?? null;
+    });
+    if (existing) return { team: clone(existing), created: false };
+  }
+
+  const ts = nowIso(opts);
+  const specialistTeamId = createSpecialistTeamId(Date.parse(ts));
+  const spawnWorker = typeof opts.spawnWorker === "function" ? opts.spawnWorker : null;
+  const spawnedIds = [];
+  const members = [];
+
+  try {
+    for (const m of normalizedMembers) {
+      let agentId = m.agentId;
+      if (!agentId && spawnWorker) {
+        const res = await spawnWorker({
+          teamId,
+          laneId,
+          specialistTeamId,
+          specialistTeamName: name,
+          memberId: m.memberId,
+          role: m.role,
+          profile: m.profile,
+          title: m.title,
+          prompt: m.prompt,
+          commitmentIds: [...commitmentIds],
+          labels: {
+            team: teamId,
+            lane: laneId,
+            role: "worker",
+            profile: m.profile,
+            specialistTeam: specialistTeamId,
+            specialistRole: m.role,
+          },
+        });
+        agentId = clean(res?.id ?? res?.agentId);
+        if (!agentId) fail(`spawnWorker returned no agent id for member ${m.memberId}`, SPECIALIST_TEAM_ERROR_CODES.SPAWN_FAILED, 502);
+        spawnedIds.push(agentId);
+      }
+      members.push({
+        memberId: m.memberId,
+        role: m.role,
+        profile: m.profile,
+        title: m.title,
+        agentId: agentId || null,
+        ...(m.supersedesAgentId ? { supersedesAgentId: m.supersedesAgentId } : {}),
+        ...(m.supersedesMemberId ? { supersedesMemberId: m.supersedesMemberId } : {}),
+        status: "running",
+        summary: "",
+        sha: null,
+        refs: [],
+        verdict: null,
+        startedAt: ts,
+        completedAt: null,
+        archivedAt: null,
+      });
+    }
+  } catch (err) {
+    // Roll back any workers spawned before the failure so no orphan live workers remain.
+    if (spawnedIds.length && typeof opts.archiveAgent === "function") {
+      await Promise.allSettled(
+        spawnedIds.map((id) => opts.archiveAgent(id, { specialistTeamId, teamId, laneId, autoArchived: true, rollback: true })),
+      );
+    }
+    if (err instanceof SpecialistTeamError) throw err;
+    fail(`specialist team spawn failed: ${err?.message ?? err}`, SPECIALIST_TEAM_ERROR_CODES.SPAWN_FAILED, 502);
+  }
+
+  const record = {
+    id: specialistTeamId,
+    teamId,
+    laneId,
+    name,
+    goal,
+    dispatchKey,
+    commitmentIds,
+    state: "open",
+    outcome: null,
+    closeReason: null,
+    summary: "",
+    members,
+    createdAt: ts,
+    updatedAt: ts,
+    closedAt: null,
+  };
+
+  let created = true;
+  let saved = record;
+  await withFileLock(file, () => {
+    const store = readStoreRaw(file, teamId, laneId);
+    if (dispatchKey) {
+      const hit = store.teams.find((t) => t.dispatchKey === dispatchKey);
+      if (hit) {
+        created = false;
+        saved = hit;
+        return;
+      }
+    }
+    store.teams.push(record);
+    writeStoreAtomic(file, store);
+  });
+
+  if (!created && spawnedIds.length && typeof opts.archiveAgent === "function") {
+    await Promise.allSettled(
+      spawnedIds.map((id) => opts.archiveAgent(id, { specialistTeamId, teamId, laneId, autoArchived: true, duplicateDispatch: true })),
+    );
+  }
+
+  if (created) {
+    await emitHistoryLog(opts, {
+      ts,
+      team: teamId,
+      lane: laneId,
+      type: "specialist-team-opened",
+      specialistTeamId: saved.id,
+      name: saved.name,
+      commitmentIds: [...saved.commitmentIds],
+      refs: saved.members.map((m) => m.agentId).filter(Boolean),
+      text: `specialist-team ${saved.id} "${saved.name}" opened (${saved.members.length} specialist${saved.members.length === 1 ? "" : "s"})`,
+    });
+  }
+
+  return { team: clone(saved), created };
+}
+
+/**
+ * Add an additional specialist member (e.g. rework fixer) to an open specialist team.
+ */
+export async function addSpecialistMember(scope, teamRecordId, memberInput, opts = {}) {
+  const { teamId, laneId } = resolveScope(scope, opts);
+  const id = clean(teamRecordId);
+  const file = specialistTeamsStorePath(scope, opts);
+  const ts = nowIso(opts);
+
+  const precheck = await withFileLock(file, () => {
+    const store = readStoreRaw(file, teamId, laneId);
+    const team = store.teams.find((t) => t.id === id);
+    if (!team) fail(`specialist team "${id}" not found`, SPECIALIST_TEAM_ERROR_CODES.NOT_FOUND, 404);
+    if (team.state === "closed") fail(`specialist team "${id}" is already closed`, SPECIALIST_TEAM_ERROR_CODES.CLOSED, 409);
+    if (team.members.length >= MAX_MEMBERS) fail(`members exceeds max of ${MAX_MEMBERS}`);
+    return { name: team.name, commitmentIds: [...team.commitmentIds], count: team.members.length };
+  });
+
+  const m = normalizeMemberInput(memberInput, precheck.count);
+  const existingPre = await withFileLock(file, () => {
+    const store = readStoreRaw(file, teamId, laneId);
+    const team = store.teams.find((t) => t.id === id);
+    if (!team) return null;
+    const hit = team.members.find((row) => row.memberId === m.memberId || (m.agentId && row.agentId === m.agentId));
+    return hit ? { team: clone(team), member: clone(hit) } : null;
+  });
+  if (existingPre) return { ...existingPre, added: false };
+  let agentId = m.agentId;
+  if (!agentId && typeof opts.spawnWorker === "function") {
+    const res = await opts.spawnWorker({
+      teamId,
+      laneId,
+      specialistTeamId: id,
+      specialistTeamName: precheck.name,
+      memberId: m.memberId,
+      role: m.role,
+      profile: m.profile,
+      title: m.title,
+      prompt: m.prompt,
+      commitmentIds: precheck.commitmentIds,
+      labels: {
+        team: teamId,
+        lane: laneId,
+        role: "worker",
+        profile: m.profile,
+        specialistTeam: id,
+        specialistRole: m.role,
+      },
+    });
+    agentId = clean(res?.id ?? res?.agentId);
+    if (!agentId) fail(`spawnWorker returned no agent id for member ${m.memberId}`, SPECIALIST_TEAM_ERROR_CODES.SPAWN_FAILED, 502);
+  }
+
+  const nextMember = {
+    memberId: m.memberId,
+    role: m.role,
+    profile: m.profile,
+    title: m.title,
+    agentId: agentId || null,
+    ...(m.supersedesAgentId ? { supersedesAgentId: m.supersedesAgentId } : {}),
+    ...(m.supersedesMemberId ? { supersedesMemberId: m.supersedesMemberId } : {}),
+    status: "running",
+    summary: "",
+    sha: null,
+    refs: [],
+    verdict: null,
+    startedAt: ts,
+    completedAt: null,
+    archivedAt: null,
+  };
+
+  let savedTeam;
+  let savedMember = nextMember;
+  let added = true;
+  await withFileLock(file, () => {
+    const store = readStoreRaw(file, teamId, laneId);
+    const team = store.teams.find((t) => t.id === id);
+    if (!team) fail(`specialist team "${id}" not found`, SPECIALIST_TEAM_ERROR_CODES.NOT_FOUND, 404);
+    if (team.state === "closed") fail(`specialist team "${id}" is already closed`, SPECIALIST_TEAM_ERROR_CODES.CLOSED, 409);
+    const existing = team.members.find((row) => row.memberId === nextMember.memberId || (nextMember.agentId && row.agentId === nextMember.agentId));
+    if (existing) {
+      savedTeam = clone(team);
+      savedMember = clone(existing);
+      added = false;
+      return;
+    }
+    team.members.push(nextMember);
+    team.updatedAt = ts;
+    writeStoreAtomic(file, store);
+    savedTeam = clone(team);
+  });
+
+  return { team: savedTeam, member: clone(savedMember), added };
+}
+
+/**
+ * Record a specialist member's outcome. When every member of the specialist team has
+ * status "done", the team automatically closes, archives its workers, and writes a
+ * durable history log entry while preserving other teams and pending commitments.
+ */
+export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberRef, outcomeInput = {}, opts = {}) {
+  const { teamId, laneId } = resolveScope(scope, opts);
+  const id = clean(teamRecordId);
+  const status = clean(outcomeInput.status);
+  if (!SPECIALIST_MEMBER_STATES.includes(status) || status === "running") {
+    fail(`member outcome status must be one of: done, failed, blocked, cancelled (got "${status}")`);
+  }
+  const sha = outcomeInput.sha === undefined || outcomeInput.sha === null ? null : clean(outcomeInput.sha);
+  if (sha !== null && sha !== "" && !SHA_RE.test(sha)) {
+    fail(`invalid sha "${sha}"`);
+  }
+  const summary = outcomeInput.summary === undefined ? undefined : clean(outcomeInput.summary).slice(0, MAX_SUMMARY_LEN);
+  const verdict = outcomeInput.verdict === undefined || outcomeInput.verdict === null ? undefined : clean(outcomeInput.verdict).slice(0, 80);
+  const refs = outcomeInput.refs === undefined ? undefined : normalizeStringList(outcomeInput.refs, { field: "refs" });
+
+  const file = specialistTeamsStorePath(scope, opts);
+  const ts = nowIso(opts);
+  let shouldAutoClose = false;
+  let alreadyClosed = false;
+  let snapshot = null;
+
+  await withFileLock(file, () => {
+    const store = readStoreRaw(file, teamId, laneId);
+    const team = store.teams.find((t) => t.id === id);
+    if (!team) fail(`specialist team "${id}" not found`, SPECIALIST_TEAM_ERROR_CODES.NOT_FOUND, 404);
+    const member = findMember(team, memberRef);
+    if (!member) fail(`member "${memberRef}" not found in specialist team "${id}"`, SPECIALIST_TEAM_ERROR_CODES.NOT_FOUND, 404);
+
+    if (team.state === "closed") {
+      alreadyClosed = true;
+      snapshot = clone(team);
+      return;
+    }
+
+    member.status = status;
+    if (summary !== undefined) member.summary = summary;
+    if (sha) member.sha = sha;
+    if (verdict !== undefined) member.verdict = verdict;
+    if (refs !== undefined) member.refs = refs;
+    if (!member.completedAt) member.completedAt = ts;
+    team.updatedAt = ts;
+
+    if (opts.autoClose !== false && allMembersDone(team)) {
+      team.state = "closed";
+      team.outcome = "completed";
+      team.closeReason = "all-members-done";
+      team.closedAt = ts;
+      team.summary = buildCloseSummary(team, "completed", null);
+      shouldAutoClose = true;
+    }
+
+    writeStoreAtomic(file, store);
+    snapshot = clone(team);
+  });
+
+  if (alreadyClosed) {
+    return { team: snapshot, autoClosed: false, archivedAgents: [], archiveErrors: [] };
+  }
+
+  let archivedAgents = [];
+  let archiveErrors = [];
+  if (shouldAutoClose) {
+    const arch = await archiveTeamWorkers(snapshot, { ...opts, onlyDoneMembers: true });
+    archivedAgents = arch.archived;
+    archiveErrors = arch.errors;
+    if (archivedAgents.length || archiveErrors.length) {
+      const archivedSet = new Set(archivedAgents);
+      await withFileLock(file, () => {
+        const store = readStoreRaw(file, teamId, laneId);
+        const team = store.teams.find((t) => t.id === id);
+        if (!team) return;
+        for (const m of team.members) {
+          if (m.agentId && archivedSet.has(m.agentId) && !m.archivedAt) m.archivedAt = ts;
+        }
+        if (archiveErrors.length) team.archiveErrors = archiveErrors;
+        else if ("archiveErrors" in team) delete team.archiveErrors;
+        team.updatedAt = ts;
+        writeStoreAtomic(file, store);
+        snapshot = clone(team);
+      });
+    }
+    for (const errRow of archiveErrors) {
+      await recordSpecialistSyncFailure(
+        scope,
+        {
+          op: "archive",
+          specialistTeamId: snapshot.id,
+          agentId: errRow.agentId,
+          error: errRow.error,
+          payload: { specialistTeamId: snapshot.id, agentId: errRow.agentId },
+        },
+        opts,
+      ).catch(() => {});
+    }
+    try {
+      await emitHistoryLog(opts, {
+        ts,
+        team: teamId,
+        lane: laneId,
+        type: "done",
+        specialistTeamId: snapshot.id,
+        name: snapshot.name,
+        outcome: snapshot.outcome,
+        commitmentIds: [...snapshot.commitmentIds],
+        refs: snapshot.members.map((m) => m.agentId).filter(Boolean),
+        shas: snapshot.members.map((m) => m.sha).filter(Boolean),
+        text: snapshot.summary,
+      });
+    } catch (logErr) {
+      await recordSpecialistSyncFailure(
+        scope,
+        {
+          op: "history-log",
+          specialistTeamId: snapshot.id,
+          error: logErr?.message ?? String(logErr),
+          code: logErr?.code,
+          payload: { specialistTeamId: snapshot.id, type: "done", text: snapshot.summary },
+        },
+        { ...opts, appendLog: undefined },
+      ).catch(() => {});
+    }
+  }
+
+  return { team: snapshot, autoClosed: shouldAutoClose, archivedAgents, archiveErrors };
+}
+
+/**
+ * Explicitly close an open specialist team (e.g. cancelled or failed after blocker).
+ * Idempotent on already-closed teams. Archives its workers and preserves full history.
+ */
+export async function closeSpecialistTeam(scope, teamRecordId, closeInput = {}, opts = {}) {
+  const { teamId, laneId } = resolveScope(scope, opts);
+  const id = clean(teamRecordId);
+  const outcome = clean(closeInput.outcome) || "cancelled";
+  if (!SPECIALIST_TEAM_OUTCOMES.includes(outcome)) {
+    fail(`close outcome must be one of: ${SPECIALIST_TEAM_OUTCOMES.join(", ")}`);
+  }
+  const reason = clean(closeInput.reason).slice(0, MAX_SUMMARY_LEN) || null;
+  const file = specialistTeamsStorePath(scope, opts);
+  const ts = nowIso(opts);
+
+  let closedNow = false;
+  let snapshot = null;
+
+  await withFileLock(file, () => {
+    const store = readStoreRaw(file, teamId, laneId);
+    const team = store.teams.find((t) => t.id === id);
+    if (!team) fail(`specialist team "${id}" not found`, SPECIALIST_TEAM_ERROR_CODES.NOT_FOUND, 404);
+    if (team.state === "closed") {
+      snapshot = clone(team);
+      return;
+    }
+    for (const m of team.members) {
+      if (m.status === "running") {
+        m.status = outcome === "completed" ? "done" : "cancelled";
+        m.completedAt = ts;
+      }
+    }
+    team.state = "closed";
+    team.outcome = outcome;
+    team.closeReason = reason || `explicit-${outcome}`;
+    team.closedAt = ts;
+    team.updatedAt = ts;
+    team.summary = buildCloseSummary(team, outcome, reason);
+    writeStoreAtomic(file, store);
+    snapshot = clone(team);
+    closedNow = true;
+  });
+
+  if (!closedNow) {
+    return { team: snapshot, closed: false, archivedAgents: [], archiveErrors: [] };
+  }
+
+  // Separate team record closure from worker archiving: failed closures retain workers for inspection
+  // unless archiveWorkers: true is explicitly requested; callers may also pass archiveWorkers: false.
+  const archiveWorkers = opts.archiveWorkers !== undefined
+    ? opts.archiveWorkers
+    : closeInput.archiveWorkers !== undefined
+      ? closeInput.archiveWorkers
+      : outcome !== "failed";
+  const arch = await archiveTeamWorkers(snapshot, { ...opts, archiveWorkers });
+  if (arch.archived.length || arch.errors.length) {
+    const archivedSet = new Set(arch.archived);
+    await withFileLock(file, () => {
+      const store = readStoreRaw(file, teamId, laneId);
+      const team = store.teams.find((t) => t.id === id);
+      if (!team) return;
+      for (const m of team.members) {
+        if (m.agentId && archivedSet.has(m.agentId) && !m.archivedAt) m.archivedAt = ts;
+      }
+      if (arch.errors.length) team.archiveErrors = arch.errors;
+      else if ("archiveErrors" in team) delete team.archiveErrors;
+      team.updatedAt = ts;
+      writeStoreAtomic(file, store);
+      snapshot = clone(team);
+    });
+  }
+  for (const errRow of arch.errors) {
+    await recordSpecialistSyncFailure(
+      scope,
+      {
+        op: "archive",
+        specialistTeamId: snapshot.id,
+        agentId: errRow.agentId,
+        error: errRow.error,
+        payload: { specialistTeamId: snapshot.id, agentId: errRow.agentId },
+      },
+      opts,
+    ).catch(() => {});
+  }
+
+  try {
+    await emitHistoryLog(opts, {
+      ts,
+      team: teamId,
+      lane: laneId,
+      type: outcome === "completed" ? "done" : "decision",
+      specialistTeamId: snapshot.id,
+      name: snapshot.name,
+      outcome: snapshot.outcome,
+      commitmentIds: [...snapshot.commitmentIds],
+      refs: snapshot.members.map((m) => m.agentId).filter(Boolean),
+      shas: snapshot.members.map((m) => m.sha).filter(Boolean),
+      text: snapshot.summary,
+    });
+  } catch (logErr) {
+    await recordSpecialistSyncFailure(
+      scope,
+      {
+        op: "history-log",
+        specialistTeamId: snapshot.id,
+        error: logErr?.message ?? String(logErr),
+        code: logErr?.code,
+        payload: { specialistTeamId: snapshot.id, type: outcome === "completed" ? "done" : "decision", text: snapshot.summary },
+      },
+      { ...opts, appendLog: undefined },
+    ).catch(() => {});
+  }
+
+  return { team: snapshot, closed: true, archivedAgents: arch.archived, archiveErrors: arch.errors };
+}
+
+export function getSpecialistTeam(scope, teamRecordId, opts = {}) {
+  const { teamId, laneId } = resolveScope(scope, opts);
+  const id = clean(teamRecordId);
+  const file = specialistTeamsStorePath(scope, opts);
+  const store = readStoreRaw(file, teamId, laneId);
+  const hit = store.teams.find((t) => t.id === id);
+  return hit ? clone(hit) : null;
+}
+
+export function listSpecialistTeams(scope, filter = {}, opts = {}) {
+  const { teamId, laneId } = resolveScope(scope, opts);
+  const file = specialistTeamsStorePath(scope, opts);
+  const store = readStoreRaw(file, teamId, laneId);
+  let rows = store.teams;
+  if (filter.open === true) rows = rows.filter((t) => t.state === "open");
+  if (filter.open === false) rows = rows.filter((t) => t.state === "closed");
+  if (filter.state) rows = rows.filter((t) => t.state === filter.state);
+  if (filter.commitmentId) {
+    const cid = clean(filter.commitmentId);
+    rows = rows.filter((t) => Array.isArray(t.commitmentIds) && t.commitmentIds.includes(cid));
+  }
+  return rows.map(clone);
+}
+
+export function summarizeSpecialistTeams(scope, opts = {}) {
+  const all = listSpecialistTeams(scope, {}, opts);
+  const openTeams = all.filter((t) => t.state === "open");
+  const closedTeams = all.filter((t) => t.state === "closed");
+  const limit = Number.isInteger(opts.recentLimit) && opts.recentLimit > 0 ? opts.recentLimit : 10;
+  return {
+    openCount: openTeams.length,
+    closedCount: closedTeams.length,
+    openTeams,
+    recentClosed: closedTeams.slice(-limit),
+  };
+}
+
+export function findOpenSpecialistTeamForAgent(scope, agentId, opts = {}) {
+  const id = clean(agentId);
+  if (!id) return null;
+  const open = listSpecialistTeams(scope, { open: true }, opts);
+  return open.find((t) => t.members.some((m) => m.agentId === id)) ?? null;
+}
+
+// ---- Durable, observable failure recovery journal ---------------------------
+
+function emptyRecoveryStore(teamId, laneId) {
+  return {
+    schemaVersion: SPECIALIST_RECOVERY_SCHEMA_VERSION,
+    teamId,
+    laneId,
+    failures: [],
+  };
+}
+
+function readRecoveryRaw(file, teamId, laneId) {
+  if (!existsSync(file)) return emptyRecoveryStore(teamId, laneId);
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  } catch (err) {
+    fail(`corrupt specialist recovery store (${file}): ${err?.message ?? err}`, SPECIALIST_TEAM_ERROR_CODES.CORRUPT, 500);
+  }
+  if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== SPECIALIST_RECOVERY_SCHEMA_VERSION || !Array.isArray(parsed.failures)) {
+    fail(`invalid specialist recovery store schema (${file})`, SPECIALIST_TEAM_ERROR_CODES.CORRUPT, 500);
+  }
+  return parsed;
+}
+
+/**
+ * Durably record a specialist-team lifecycle sync failure (open, add-member, outcome, close, archive, history-log)
+ * so failures survive restarts and are observable via listSpecialistSyncFailures and the team log.
+ */
+export async function recordSpecialistSyncFailure(scope, failure = {}, opts = {}) {
+  const { teamId, laneId } = resolveScope(scope, opts);
+  const file = specialistTeamsRecoveryPath(scope, opts);
+  const ts = nowIso(opts);
+  const op = clean(failure.op) || "sync";
+  const specialistTeamId = clean(failure.specialistTeamId) || null;
+  const agentId = clean(failure.agentId) || null;
+  const error = clean(failure.error || failure.message || "unknown error").slice(0, MAX_SUMMARY_LEN);
+  const code = clean(failure.code) || null;
+  const dedupeKey = clean(failure.dedupeKey) || `${op}:${specialistTeamId || "-"}:${agentId || "-"}`;
+
+  let saved;
+  await withFileLock(file, () => {
+    const store = readRecoveryRaw(file, teamId, laneId);
+    const existing = store.failures.find((f) => f.status === "pending" && f.dedupeKey === dedupeKey);
+    if (existing) {
+      existing.attempts = (existing.attempts || 1) + 1;
+      existing.error = error;
+      if (code) existing.code = code;
+      if (failure.payload !== undefined) existing.payload = clone(failure.payload);
+      existing.lastFailedAt = ts;
+      writeStoreAtomic(file, store);
+      saved = clone(existing);
+      return;
+    }
+    const next = {
+      id: `stf_${Math.max(0, Math.floor(Date.parse(ts))).toString(36)}_${randomBytes(3).toString("hex")}`,
+      dedupeKey,
+      op,
+      specialistTeamId,
+      agentId,
+      error,
+      code,
+      payload: failure.payload === undefined ? null : clone(failure.payload),
+      status: "pending",
+      attempts: 1,
+      firstFailedAt: ts,
+      lastFailedAt: ts,
+      recoveredAt: null,
+    };
+    store.failures.push(next);
+    // Bound historical recovered entries so the file stays compact while keeping all pending records.
+    if (store.failures.length > 200) {
+      const pending = store.failures.filter((f) => f.status === "pending");
+      const recovered = store.failures.filter((f) => f.status !== "pending").slice(-100);
+      store.failures = [...recovered, ...pending];
+    }
+    writeStoreAtomic(file, store);
+    saved = clone(next);
+  });
+
+  if (op !== "history-log" && typeof opts?.appendLog === "function") {
+    try {
+      await opts.appendLog({
+        ts,
+        team: teamId,
+        lane: laneId,
+        type: "metric",
+        specialistTeamId,
+        refs: [agentId, specialistTeamId].filter(Boolean),
+        text: `specialist-team-sync-error: op=${op} team=${specialistTeamId || "-"} agent=${agentId || "-"} attempts=${saved.attempts} err=${error}`.slice(0, MAX_SUMMARY_LEN),
+      });
+    } catch {
+      /* recovery record is already persisted on disk */
+    }
+  }
+
+  return saved;
+}
+
+export function listSpecialistSyncFailures(scope, filter = {}, opts = {}) {
+  const { teamId, laneId } = resolveScope(scope, opts);
+  const file = specialistTeamsRecoveryPath(scope, opts);
+  const store = readRecoveryRaw(file, teamId, laneId);
+  let rows = store.failures;
+  if (filter.status) rows = rows.filter((f) => f.status === filter.status);
+  if (filter.pending === true) rows = rows.filter((f) => f.status === "pending");
+  if (filter.op) rows = rows.filter((f) => f.op === filter.op);
+  return rows.map(clone);
+}
+
+// ---- High-level One Chat lead delegation & restart reconciliation -----------
+
+function inferSpecialistRole(profile, labels = {}) {
+  const explicit = clean(labels.specialistRole);
+  if (explicit) return explicit;
+  const p = lower(profile);
+  if (p.includes("review")) return "reviewer";
+  if (p.includes("pre-check") || p.includes("precheck")) return "pre-check";
+  if (p.includes("test") || p.includes("qa")) return "tester";
+  if (p.includes("implement") || p.includes("fix") || p.includes("rework")) return "implementer";
+  return "specialist";
+}
+
+function collectCommitmentIds(labels = {}, extra = []) {
+  const ids = [];
+  for (const raw of [labels["vs.promise-ref"], labels["vs.commitment-id"], ...(Array.isArray(extra) ? extra : [])]) {
+    const s = clean(raw);
+    if (s && !ids.includes(s)) ids.push(s);
+  }
+  return ids;
+}
+
+/**
+ * Record an already-spawned authorized One Chat lead worker delegation into a temporary specialist team.
+ * Never spawns duplicate workers and skips scheduler-managed spawns (`vs.scheduler-attempt`).
+ * Idempotent on agentId across spawn_worker + agent.created + retries.
+ */
+export async function recordChatDelegationSpawn(scope, input = {}, opts = {}) {
+  const labels = input.labels && typeof input.labels === "object" ? input.labels : {};
+  // Avoid duplicating scheduler-managed jobs: studio-scheduler owns vs.scheduler-attempt dispatches.
+  if (clean(labels["vs.scheduler-attempt"])) {
+    return { skipped: true, reason: "scheduler-managed", team: null };
+  }
+  const agentId = clean(input.agentId);
+  if (!agentId) fail("recordChatDelegationSpawn requires agentId");
+  const profile = clean(input.profile || labels.profile) || "Worker";
+  const title = clean(input.title || labels.job) || `${profile} (${agentId})`;
+  const role = inferSpecialistRole(profile, labels);
+  const respawnOf = clean(input.respawnOf || labels.respawnOf) || null;
+  const explicitTeamId = clean(input.specialistTeamId || labels.specialistTeam) || null;
+  const commitmentIds = collectCommitmentIds(labels, input.commitmentIds);
+
+  try {
+    // 1. Already tracked in an open team? Return idempotently.
+    const existingForAgent = findOpenSpecialistTeamForAgent(scope, agentId, opts);
+    if (existingForAgent) {
+      return { team: existingForAgent, created: false, joined: false };
+    }
+
+    // 2. Join an explicitly named open team or the open team of a failed/respawned worker.
+    let targetTeamId = null;
+    if (explicitTeamId) {
+      const target = getSpecialistTeam(scope, explicitTeamId, opts);
+      if (target && target.state === "open") targetTeamId = target.id;
+    }
+    if (!targetTeamId && respawnOf) {
+      const prevTeam = findOpenSpecialistTeamForAgent(scope, respawnOf, opts);
+      if (prevTeam && prevTeam.state === "open") targetTeamId = prevTeam.id;
+    }
+
+    const memberSpec = {
+      memberId: agentId,
+      role,
+      profile,
+      title,
+      agentId,
+      ...(respawnOf ? { supersedesAgentId: respawnOf } : {}),
+    };
+
+    if (targetTeamId) {
+      const res = await addSpecialistMember(scope, targetTeamId, memberSpec, {
+        ...opts,
+        spawnWorker: undefined, // Never spawn a duplicate worker
+      });
+      return { team: res.team, created: false, joined: res.added !== false };
+    }
+
+    // 3. Otherwise open a new temporary specialist team for this delegation.
+    const name = (clean(input.name || labels.specialistTeamName || labels.job) || title).slice(0, MAX_NAME_LEN);
+    const goal = (clean(input.goal || labels.doing || labels.feature) || title).slice(0, MAX_SUMMARY_LEN);
+    const opened = await dispatchSpecialistTeam(
+      scope,
+      {
+        name,
+        goal,
+        dispatchKey: `chat:${agentId}`,
+        commitmentIds,
+        members: [memberSpec],
+      },
+      {
+        ...opts,
+        spawnWorker: undefined, // Never spawn a duplicate worker
+      },
+    );
+    return { team: opened.team, created: opened.created, joined: false };
+  } catch (err) {
+    const failure = await recordSpecialistSyncFailure(
+      scope,
+      {
+        op: "chat-spawn",
+        specialistTeamId: explicitTeamId,
+        agentId,
+        error: err?.message ?? String(err),
+        code: err?.code,
+        payload: {
+          agentId,
+          profile,
+          title,
+          labels: {
+            job: labels.job,
+            feature: labels.feature,
+            doing: labels.doing,
+            profile: labels.profile,
+            respawnOf: respawnOf || undefined,
+            specialistTeam: explicitTeamId || undefined,
+            specialistTeamName: labels.specialistTeamName,
+            "vs.promise-ref": labels["vs.promise-ref"],
+            "vs.commitment-id": labels["vs.commitment-id"],
+          },
+          commitmentIds,
+        },
+      },
+      opts,
+    ).catch(() => null);
+    return { error: err, failure, team: null };
+  }
+}
+
+/**
+ * Record a durable worker outcome (done / failed / blocked / cancelled) for a One Chat specialist worker.
+ * Auto-closes the temporary team when all active (non-superseded) members are done, archiving workers and
+ * writing durable history. Keeps the team open on failed/blocked for rework or explicit closure.
+ */
+export async function recordChatDelegationOutcome(scope, agentId, outcomeInput = {}, opts = {}) {
+  const id = clean(agentId);
+  if (!id) return { skipped: true, reason: "no-agent-id", team: null };
+  const explicitTeamId = clean(opts.specialistTeamId) || null;
+  try {
+    const team = (explicitTeamId ? getSpecialistTeam(scope, explicitTeamId, opts) : null)
+      ?? findOpenSpecialistTeamForAgent(scope, id, opts);
+    if (!team) return { skipped: true, reason: "not-tracked", team: null };
+    if (team.state === "closed") return { team, autoClosed: false, alreadyClosed: true };
+    const member = findMember(team, id);
+    if (!member) return { skipped: true, reason: "member-not-found", team };
+    if (member.status === outcomeInput.status && member.status !== "running") {
+      return { team, autoClosed: false, idempotent: true };
+    }
+    return await recordSpecialistMemberOutcome(scope, team.id, id, outcomeInput, {
+      ...opts,
+      autoClose: opts.autoClose !== false,
+    });
+  } catch (err) {
+    const failure = await recordSpecialistSyncFailure(
+      scope,
+      {
+        op: "chat-outcome",
+        specialistTeamId: explicitTeamId,
+        agentId: id,
+        error: err?.message ?? String(err),
+        code: err?.code,
+        payload: { agentId: id, specialistTeamId: explicitTeamId, outcomeInput },
+      },
+      opts,
+    ).catch(() => null);
+    return { error: err, failure, team: null };
+  }
+}
+
+/**
+ * Restart & failure recovery for a One Chat scope:
+ * 1. Replays pending durable recovery entries (chat-spawn, chat-outcome, close, archive, history-log).
+ * 2. Reconciles any still-open specialist teams against current agent snapshots (e.g. a worker that
+ *    finished, errored, or was archived while the server was restarting) and auto-closes completed teams.
+ */
+export async function reconcileSpecialistTeams(scope, opts = {}) {
+  const { teamId, laneId } = resolveScope(scope, opts);
+  const recoveryFile = specialistTeamsRecoveryPath(scope, opts);
+  const storeFile = specialistTeamsStorePath(scope, opts);
+  const ts = nowIso(opts);
+  const recovered = [];
+  const stillPending = [];
+  const reconciled = [];
+
+  // 1. Replay pending durable sync failures.
+  const pending = listSpecialistSyncFailures(scope, { pending: true }, opts);
+  for (const item of pending) {
+    let ok = false;
+    let lastErr = null;
+    try {
+      if (item.op === "chat-spawn" && item.payload?.agentId) {
+        const res = await recordChatDelegationSpawn(scope, item.payload, { ...opts, appendLog: opts.appendLog });
+        if (!res.error) ok = true;
+        else lastErr = res.error;
+      } else if (item.op === "chat-outcome" && item.payload?.agentId) {
+        const res = await recordChatDelegationOutcome(
+          scope,
+          item.payload.agentId,
+          item.payload.outcomeInput ?? { status: "done" },
+          { ...opts, specialistTeamId: item.payload.specialistTeamId || item.specialistTeamId },
+        );
+        if (!res.error) ok = true;
+        else lastErr = res.error;
+      } else if (item.op === "close" && item.specialistTeamId) {
+        await closeSpecialistTeam(scope, item.specialistTeamId, item.payload?.closeInput ?? { outcome: "cancelled" }, opts);
+        ok = true;
+      } else if (item.op === "archive" && item.agentId && typeof opts.archiveAgent === "function") {
+        const res = await opts.archiveAgent(item.agentId, {
+          specialistTeamId: item.specialistTeamId,
+          teamId,
+          laneId,
+          autoArchived: true,
+          recovery: true,
+        });
+        const guardedSkip = res === false || (res && typeof res === "object" && res.archived === false);
+        const alreadyArchived = Boolean(res && typeof res === "object" && res.reason === "already-archived");
+        if ((!guardedSkip || alreadyArchived) && item.specialistTeamId) {
+          await withFileLock(storeFile, () => {
+            const store = readStoreRaw(storeFile, teamId, laneId);
+            const team = store.teams.find((t) => t.id === item.specialistTeamId);
+            if (!team) return;
+            for (const m of team.members) {
+              if (m.agentId === item.agentId && !m.archivedAt) m.archivedAt = ts;
+            }
+            if (Array.isArray(team.archiveErrors)) {
+              team.archiveErrors = team.archiveErrors.filter((e) => e.agentId !== item.agentId);
+              if (!team.archiveErrors.length) delete team.archiveErrors;
+            }
+            team.updatedAt = ts;
+            writeStoreAtomic(storeFile, store);
+          });
+        }
+        if (!guardedSkip || alreadyArchived) ok = true;
+      } else if (item.op === "history-log" && typeof opts.appendLog === "function" && item.payload?.text) {
+        await opts.appendLog({
+          ts,
+          team: teamId,
+          lane: laneId,
+          type: item.payload.type || "done",
+          specialistTeamId: item.specialistTeamId,
+          refs: [item.agentId, item.specialistTeamId].filter(Boolean),
+          text: item.payload.text,
+        });
+        ok = true;
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+
+    await withFileLock(recoveryFile, () => {
+      const store = readRecoveryRaw(recoveryFile, teamId, laneId);
+      const row = store.failures.find((f) => f.id === item.id);
+      if (!row) return;
+      if (ok) {
+        row.status = "recovered";
+        row.recoveredAt = ts;
+        recovered.push(clone(row));
+      } else {
+        row.attempts = (row.attempts || 1) + 1;
+        row.lastFailedAt = ts;
+        if (lastErr) row.error = clean(lastErr?.message ?? String(lastErr)).slice(0, MAX_SUMMARY_LEN);
+        stillPending.push(clone(row));
+      }
+      writeStoreAtomic(recoveryFile, store);
+    });
+
+    if (ok && typeof opts.appendLog === "function") {
+      try {
+        await opts.appendLog({
+          ts,
+          team: teamId,
+          lane: laneId,
+          type: "metric",
+          specialistTeamId: item.specialistTeamId,
+          refs: [item.agentId, item.specialistTeamId].filter(Boolean),
+          text: `specialist-team-sync-recovered: op=${item.op} id=${item.id} team=${item.specialistTeamId || "-"} agent=${item.agentId || "-"}`,
+        });
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+
+  // 2. Reconcile open teams against authoritative completion reports and agent snapshots.
+  //    Never infer success ("done") from idle, closed, or archived status without an authoritative done report.
+  if (typeof opts.getDoneReport === "function" || typeof opts.getAgent === "function") {
+    const openTeams = listSpecialistTeams(scope, { open: true }, opts);
+    for (const team of openTeams) {
+      for (const m of team.members) {
+        if (!m.agentId || m.status !== "running") continue;
+
+        let report = null;
+        if (typeof opts.getDoneReport === "function") {
+          try {
+            report = await opts.getDoneReport(m.agentId, { teamId, laneId, team, member: m });
+          } catch {
+            report = null;
+          }
+        }
+        if (report && (report.status === "done" || report.status === "failed")) {
+          const res = await recordChatDelegationOutcome(
+            scope,
+            m.agentId,
+            {
+              status: report.status,
+              summary: clean(report.summary || (report.status === "failed" ? "worker reported failure" : "reconciled completed worker")),
+              ...(report.sha ? { sha: report.sha } : {}),
+              ...(report.verdict ? { verdict: report.verdict } : {}),
+            },
+            { ...opts, specialistTeamId: team.id },
+          );
+          if (res?.team) {
+            reconciled.push({ teamId: team.id, agentId: m.agentId, status: report.status, autoClosed: Boolean(res.autoClosed) });
+          }
+          continue;
+        }
+
+        if (typeof opts.getAgent !== "function") continue;
+        let agent = null;
+        try {
+          agent = await opts.getAgent(m.agentId);
+        } catch {
+          continue;
+        }
+        if (!agent) continue;
+        const st = lower(agent.status);
+        const archived = Boolean(agent.archivedAt);
+        const failed = st === "error" || st === "failed";
+        if (failed) {
+          const res = await recordChatDelegationOutcome(
+            scope,
+            m.agentId,
+            { status: "failed", summary: clean(agent.lastError || "agent failed before restart") },
+            { ...opts, specialistTeamId: team.id, archiveWorkers: false },
+          );
+          if (res?.team) reconciled.push({ teamId: team.id, agentId: m.agentId, status: "failed", autoClosed: Boolean(res.autoClosed) });
+        } else if (archived) {
+          // An archived worker without an authoritative done report cannot be marked "done" (success).
+          const res = await recordChatDelegationOutcome(
+            scope,
+            m.agentId,
+            { status: "cancelled", summary: "reconciled archived worker without done report" },
+            { ...opts, specialistTeamId: team.id, archiveWorkers: false },
+          );
+          if (res?.team) reconciled.push({ teamId: team.id, agentId: m.agentId, status: "cancelled", autoClosed: Boolean(res.autoClosed) });
+        }
+      }
+    }
+  }
+
+  return { recovered, stillPending, reconciled };
+}

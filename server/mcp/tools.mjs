@@ -43,6 +43,7 @@ import { resolveCanonicalFeature } from "../feature-aliases.mjs";
 import { checkTimelinePromisePartLabel } from "../timeline-promises.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields, validateNeedsYouSlot } from "../needs-you-fields.mjs";
 import { NEEDS_YOU_LABEL_KEYS } from "../token-flag.mjs";
+import { isOneChatSpecialistScope, recordChatDelegationSpawn } from "../specialist-teams.mjs";
 
 export const MAX_LAST_MESSAGE = 2000;
 /** G2: status/wait return a compact lastMessage by default (a lead polling 26x paid ~20k tokens); `full: true` returns the whole message up to a hard 64KB cap (idea-466 M1). */
@@ -716,6 +717,13 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   } else {
     if (team || labels.team) labels.team = team || labels.team;
     if (lane || labels.lane) labels.lane = lane || labels.lane;
+    // Project-only One Chat (zero manual lanes) scopes directly to the project without requiring a manual lane.
+    if (labels.team && !labels.lane && clean(ctx.identity.role).toLowerCase() === LEAD_ROLE) {
+      const regForScope = ctx.teams ?? loadTeamsRegistry(ctx.rootDir);
+      if (isOneChatSpecialistScope(labels.team, "", regForScope)) {
+        labels.lane = labels.team;
+      }
+    }
     // Store the canonical feature name when known so new spawns do not create duplicate rows; unknown names pass through.
     if (typeof labels.feature === "string" && labels.feature.trim()) {
       const canonFeature = resolveCanonicalFeature(clean(labels.team), labels.feature);
@@ -993,6 +1001,53 @@ ${NON_CLAUDE_LEAD_CAP_RULES}` : initialPrompt,
     : await ctx.withBackend({ lane: labels.lane, requireRunner: true }, (b) => b.createAgent(spawnBody));
   const agent = agentOf(created);
   const result = { id: agent?.id ?? created?.agentId ?? created?.id, title: agent?.title || title };
+  // Record ordinary One Chat lead worker delegations into self-closing temporary specialist teams.
+  // Skips scheduler-managed spawns (vs.scheduler-attempt) so scheduler jobs are never duplicated,
+  // and passes the already-created agentId so no duplicate worker is ever spawned.
+  if (
+    !asLead
+    && role === WORKER_ROLE
+    && result.id
+    && clean(ctx.identity.role).toLowerCase() === LEAD_ROLE
+    && !clean(labels["vs.scheduler-attempt"])
+    && labels.team
+  ) {
+    const teamsForScope = ctx.teams ?? loadTeamsRegistry(ctx.rootDir);
+    if (isOneChatSpecialistScope(labels.team, labels.lane, teamsForScope)) {
+      const spScope = { teamId: labels.team, laneId: labels.lane || labels.team };
+      const spHome = homeOf(ctx.env) ?? undefined;
+      const spRec = await recordChatDelegationSpawn(
+        spScope,
+        {
+          agentId: result.id,
+          profile: labels.profile || profileName || "Worker",
+          title: result.title,
+          labels,
+          commitmentIds: Array.isArray(args.commitmentIds) ? args.commitmentIds : undefined,
+        },
+        {
+          ...(spHome ? { homeDir: spHome } : {}),
+          appendLog: async (entry) => {
+            const { appendVsLogEntry } = await import("../brainstorm.mjs");
+            await appendVsLogEntry(
+              {
+                teamId: entry.team,
+                laneId: entry.lane,
+                agent: callerAgentId(ctx) || "lead",
+                type: entry.type === "specialist-team-opened" ? "metric" : entry.type,
+                text: entry.text,
+                refs: entry.refs ?? [],
+              },
+              spHome ? { homeDir: spHome } : {},
+            );
+          },
+        },
+      );
+      if (spRec?.team?.id) {
+        result.specialistTeamId = spRec.team.id;
+      }
+    }
+  }
   const spawnWarnings = [featureWarning, doingWarning, partWarning].filter(Boolean);
   if (spawnWarnings.length) result.warning = spawnWarnings.join("; ");
   // R2 (PLAN_PER_ROLES_LADDER_1125): `Role · model · reason`, read back from the created agent (the runner returns it after

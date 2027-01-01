@@ -59,6 +59,12 @@ import {
 } from "../identity.mjs";
 import { assertTeamCanStart } from "../teams-file.mjs";
 import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
+import {
+  isOneChatSpecialistScope,
+  recordChatDelegationOutcome,
+  recordChatDelegationSpawn,
+  reconcileSpecialistTeams,
+} from "../specialist-teams.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { linesFromEndSync, tailLinesSync } from "../log-tail.mjs";
@@ -799,6 +805,7 @@ export const ROLE_PACKS = {
 
 interface TeamDef {
   id: string;
+  controller?: string;
   direction?: {
     polishStopped?: boolean;
     releaseFreeze?: { commit: string; release?: string; items?: string[] };
@@ -807,7 +814,7 @@ interface TeamDef {
   vibeMode?: boolean;
   studioEnabled?: boolean;
   gameProject?: boolean;
-  lanes?: { id: string; name?: string; code?: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
+  lanes?: { id: string; name?: string; code?: string; hub?: boolean; aliases?: string[]; crunch?: boolean; controller?: string }[];
   paths?: string[];
 }
 
@@ -3979,6 +3986,8 @@ export interface Deps {
   doneSweepIntervalMs?: number;
   /** Run one done-worker sweep shortly after server start (when startWatcher is true; default true). */
   doneSweepOnStart?: boolean;
+  /** Reconcile One Chat specialist teams on boot when setPaseo binds (default true). */
+  reconcileSpecialistsOnStart?: boolean;
   /** Delay before the one-shot startup done-worker sweep (default 15s). */
   doneSweepBootDelayMs?: number;
   /** @mod registry R3: model drift check (registry rows vs live lists). 0/unset disables; injected in tests. */
@@ -4557,6 +4566,134 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (labels.team) return { team: teamIdOf(labels.team, currentTeams()), lane: labels.lane || resolveByCwd(cwd, currentTeams())?.lane || "" };
       return resolveByCwd(cwd, currentTeams());
     };
+
+    const specialistScopeFor = (labels: Labels, cwd?: string): { teamId: string; laneId: string } | null => {
+      const where = teamOf(labels, cwd);
+      if (!where?.team) return null;
+      const teams = currentTeams();
+      const teamId = teamIdOf(where.team, teams);
+      const laneId = where.lane || teamId;
+      if (!isOneChatSpecialistScope(teamId, laneId, { teams })) return null;
+      return { teamId, laneId };
+    };
+
+    const specialistLogAppend = (entry: any) => {
+      const teamId = teamIdOf(entry.team, currentTeams());
+      const type = entry.type === "specialist-team-opened" ? "metric" : entry.type;
+      appendLog(teamId, {
+        agent: "plugin",
+        lane: entry.lane || teamId,
+        type,
+        text: entry.text,
+        refs: Array.isArray(entry.refs) ? entry.refs : [],
+        // Mark specialist-team close history [done] lines silent so noteEntry never emits duplicate
+        // noteWorkerDone / closeFinishedWorker / lead-wake events on the team summary line.
+        ...(type === "done" ? { silent: true } : {}),
+      });
+    };
+
+    const specialistInflight = new Set<Promise<unknown>>();
+    const trackSpecialistWork = <T>(p: Promise<T>): Promise<T> => {
+      specialistInflight.add(p);
+      void p.finally(() => specialistInflight.delete(p));
+      return p;
+    };
+
+    const recordSpecialistReportOutcome = async (
+      paseo: Paseo,
+      agentId: string,
+      outcome: { status: "done" | "failed"; summary: string },
+    ) => {
+      const s = await snap(paseo, agentId).catch(() => null);
+      if (!s) return;
+      const labels = s.labels ?? {};
+      if (isDigestAgent(labels) || effectiveAgentRole({ labels }) !== "worker") return;
+      if (String(labels["vs.scheduler-attempt"] ?? "").trim()) return;
+      const spScope = specialistScopeFor(labels, s.cwd);
+      if (!spScope) return;
+      await recordChatDelegationOutcome(
+        spScope,
+        agentId,
+        outcome,
+        {
+          homeDir: baseDir(),
+          specialistTeamId: labels.specialistTeam,
+          // Separate team record closure from archiving: only reuse guarded closeFinishedWorker
+          // (all guards + compare-and-swap) on authoritative non-failing done reports.
+          archiveWorkers: outcome.status === "done",
+          archiveAgent: outcome.status === "done"
+            ? (id: string) => closeFinishedWorker(paseo, id, { rethrowArchiveError: true })
+            : undefined,
+          appendLog: specialistLogAppend,
+        },
+      );
+    };
+
+    const reconcileAllOneChatSpecialists = async (paseo: Paseo) => {
+      if (!paseo || lifetime.signal.aborted) return;
+      const teams = currentTeams();
+      for (const t of teams) {
+        const scopes: Array<{ teamId: string; laneId: string }> = [];
+        const lanes = Array.isArray(t?.lanes) ? t.lanes : [];
+        if (t?.controller === "one-chat" && lanes.length === 0) {
+          scopes.push({ teamId: t.id, laneId: t.id });
+        } else {
+          for (const l of lanes) {
+            if (isOneChatSpecialistScope(t.id, l.id, { teams })) {
+              scopes.push({ teamId: t.id, laneId: l.id });
+            }
+          }
+        }
+        if (!scopes.length) continue;
+        const teamId = teamIdOf(t.id, teams);
+        const authorKinds = new Map<string, Promise<"digest" | "manager" | "other">>();
+        const authorKind = (id: string) => {
+          let k = authorKinds.get(id);
+          if (!k) {
+            k = (async () => {
+              const s = await snap(paseo, id).catch(() => null);
+              const labels = s?.labels ?? {};
+              if (isDigestAgent(labels)) return "digest" as const;
+              const role = String(labels.role ?? "").trim().toLowerCase();
+              return ["lead", "brainstorm", "overlord"].includes(role) || isRetiredRole(role) ? ("manager" as const) : ("other" as const);
+            })().catch(() => "other" as const);
+            authorKinds.set(id, k);
+          }
+          return k;
+        };
+        const doneIndex = await indexDoneEntries(teamId, authorKind).catch(() => new Map<string, LogEntry>());
+        const getDoneReport = async (agentId: string) => {
+          const entry = doneIndex.get(agentId);
+          if (!entry || entry.silent === true) return null;
+          const failed = entryReportsFailure(entry);
+          if (!failed) doneReported.add(agentId);
+          return {
+            status: failed ? ("failed" as const) : ("done" as const),
+            summary: String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300),
+          };
+        };
+        const guardedArchive = async (agentId: string) => {
+          if (!doneReported.has(agentId)) {
+            const entry = doneIndex.get(agentId);
+            if (!entry || entry.silent === true || entryReportsFailure(entry)) {
+              return { archived: false, reason: "no-done-report" };
+            }
+            doneReported.add(agentId);
+          }
+          return await closeFinishedWorker(paseo, agentId, { rethrowArchiveError: true });
+        };
+        for (const scope of scopes) {
+          await reconcileSpecialistTeams(scope, {
+            homeDir: baseDir(),
+            getAgent: (id: string) => snap(paseo, id),
+            getDoneReport,
+            archiveAgent: guardedArchive,
+            appendLog: specialistLogAppend,
+          }).catch((e: unknown) => log(`specialist-team reconcile failed (${scope.teamId}/${scope.laneId}): ${e}`));
+        }
+      }
+    };
+    let specialistsReconciledOnBoot = false;
 
     const recentBeforeMismatches = new Map<string, number>();
     const beforeConfiguredSpawns = new Map<string, number>();
@@ -7838,6 +7975,39 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           st.mark("set-labels");
 
           const finalRole = labels.role || want.role || "";
+          const mergedLabels: Labels = { ...labels, ...want };
+          if (
+            finalRole === "worker"
+            && agent?.id
+            && !isDigestAgent(mergedLabels)
+            && !isSeatTranscript({ labels: mergedLabels })
+            && !String(mergedLabels["vs.scheduler-attempt"] ?? "").trim()
+          ) {
+            const spScope = specialistScopeFor(mergedLabels, agentCwd);
+            const fromLead = Boolean(parent && effectiveAgentRole(parent) === "lead")
+              || Boolean(String(mergedLabels.specialistTeam ?? "").trim())
+              || Boolean(String(mergedLabels.respawnOf ?? "").trim());
+            if (spScope && fromLead) {
+              const spRec = await recordChatDelegationSpawn(
+                spScope,
+                {
+                  agentId: agent.id,
+                  profile: String(mergedLabels.profile || (me as any)?.profile || agent?.profile || "Worker"),
+                  title: String(agent.title ?? me?.title ?? mergedLabels.job ?? agent.id),
+                  labels: mergedLabels,
+                },
+                {
+                  homeDir: baseDir(),
+                  appendLog: specialistLogAppend,
+                },
+              );
+              if (spRec?.team?.id && mergedLabels.specialistTeam !== spRec.team.id) {
+                await deps.setLabels(agent.id, { ...mergedLabels, specialistTeam: spRec.team.id }).catch((e) =>
+                  log(`specialistTeam label failed for ${agent.id}: ${e}`),
+                );
+              }
+            }
+          }
           const finalTopic = finalRole === "brainstorm" ? brainstormTopicOf({ ...labels, ...want }) : "";
           // An explicit lane label beats cwd for retirement: if the label lane was
           // overridden from cwd, the plugin is guessing, so never retire anyone on a guess.
@@ -8007,6 +8177,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               // idea-3140 Q1: a worker whose failed turn is NOT being retried reaches its live lane lead (the owner's Needs-you skips it).
               if (!retrying && !isDigestAgent(labels) && effectiveAgentRole({ labels }) === "worker") {
                 await relayWorkerFailure(paseo, agent, labels, String(error?.message ?? ""), turnId).catch((e) => log(`worker-failure relay failed: ${e}`));
+                if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+                  const spScope = specialistScopeFor(labels, agent.cwd);
+                  if (spScope) {
+                    await recordChatDelegationOutcome(
+                      spScope,
+                      agent.id,
+                      { status: "failed", summary: String(error?.message ?? "worker turn failed") },
+                      {
+                        homeDir: baseDir(),
+                        specialistTeamId: labels.specialistTeam,
+                        appendLog: specialistLogAppend,
+                      },
+                    );
+                  }
+                }
               }
               return;
             }
@@ -8016,6 +8201,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const { labels } = seen;
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
+              }
+              if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "worker" && !String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+                const spScope = specialistScopeFor(labels, agent.cwd);
+                if (spScope) {
+                  await recordChatDelegationOutcome(
+                    spScope,
+                    agent.id,
+                    { status: "cancelled", summary: `worker turn ${outcome.kind}` },
+                    {
+                      homeDir: baseDir(),
+                      specialistTeamId: labels.specialistTeam,
+                      appendLog: specialistLogAppend,
+                    },
+                  );
+                }
               }
               return;
             }
@@ -8241,6 +8441,25 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       );
       stops.push(server.on("agent.abandoned" as any, async ({ agentId }: { agentId: string }) => {
         await slots.finish(agentId, true).catch(e => log(`dispatch release failed: ${e}`));
+        if (paseoApi && agentId) {
+          const s = await snap(paseoApi, agentId).catch(() => null);
+          const labels = s?.labels ?? {};
+          if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+            const spScope = specialistScopeFor(labels, s?.cwd);
+            if (spScope) {
+              await recordChatDelegationOutcome(
+                spScope,
+                agentId,
+                { status: "failed", summary: "worker abandoned" },
+                {
+                  homeDir: baseDir(),
+                  specialistTeamId: labels.specialistTeam,
+                  appendLog: specialistLogAppend,
+                },
+              );
+            }
+          }
+        }
       }));
     } catch {
       // A host (the Paseo daemon) may restrict on() event names: runner agents only.
@@ -8847,45 +9066,49 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
-    async function archiveDeliveredWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean; requireDoneMark?: boolean; batch?: ArchiveBatchCtx } = {}) {
-      if (opts.requireDoneMark && !doneReported.has(agentId)) return;
-      if (archivingWorkers.has(agentId)) return;
+    async function archiveDeliveredWorker(
+      paseo: Paseo,
+      agentId: string,
+      opts: { turnEnded?: boolean; requireDoneMark?: boolean; batch?: ArchiveBatchCtx; rethrowArchiveError?: boolean } = {},
+    ): Promise<{ archived: boolean; reason?: string }> {
+      if (opts.requireDoneMark && !doneReported.has(agentId)) return { archived: false, reason: "no-done-mark" };
+      if (archivingWorkers.has(agentId)) return { archived: false, reason: "in-flight" };
       archivingWorkers.add(agentId);
       try {
         const s = await snap(paseo, agentId);
         if (!s || s.archivedAt || !mayWake(snapshotWake(agentId, s))) {
           doneReported.delete(agentId);
-          return;
+          return { archived: false, reason: s?.archivedAt ? "already-archived" : "missing-or-unwakable" };
         }
         const labels = s.labels ?? {};
         if (isDigestAgent(labels) || String(labels.role ?? "").trim().toLowerCase() !== "worker") {
           doneReported.delete(agentId);
-          return;
+          return { archived: false, reason: "not-worker" };
         }
         const status = String((s as any).status ?? "").toLowerCase();
-        if (ACTIVE_STATUSES.has(status) || s.bgHeld === true) return;
-        if (status === "error") return; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
-        if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return;
+        if (ACTIVE_STATUSES.has(status) || s.bgHeld === true) return { archived: false, reason: "active" };
+        if (status === "error") return { archived: false, reason: "error-status" }; // errored workers wait for grace in sweepDoneWorkersReport (idea-3394)
+        if (((s as any).pendingPermissions?.length ?? 0) > 0 || (s as any).requiresAttention) return { archived: false, reason: "needs-attention" };
         if (isDuetDirector(s.labels)) {
           const painter = await liveDuetPainter(paseo, s, opts.batch);
           if (painter !== null) {
             doneReported.delete(agentId);
             log(`worker auto-close skipped: ${agentId} is the Art Director of live Painter ${painter || "(roster unreadable)"}`);
-            return;
+            return { archived: false, reason: "duet-partner" };
           }
         }
-        if (await workerHasOpenAsk(paseo, s, Date.now(), opts.batch)) return;
-        if (await checkWorkerDirty(s.cwd, opts.batch)) return;
+        if (await workerHasOpenAsk(paseo, s, Date.now(), opts.batch)) return { archived: false, reason: "open-ask" };
+        if (await checkWorkerDirty(s.cwd, opts.batch)) return { archived: false, reason: "dirty" };
         // Re-read right before archiving (awaits above can outlast a fast follow-up send).
         const fresh = await snap(paseo, agentId);
         if (!fresh || fresh.archivedAt || !mayWake(snapshotWake(agentId, fresh))) {
           doneReported.delete(agentId);
-          return;
+          return { archived: false, reason: fresh?.archivedAt ? "already-archived" : "missing-or-unwakable" };
         }
         const freshStatus = String((fresh as any).status ?? "").toLowerCase();
-        if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return;
-        if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return;
-        if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns || fresh.lastSeq !== s.lastSeq) return;
+        if (ACTIVE_STATUSES.has(freshStatus) || fresh.bgHeld === true || freshStatus === "error") return { archived: false, reason: "active-or-error" };
+        if (((fresh as any).pendingPermissions?.length ?? 0) > 0 || (fresh as any).requiresAttention) return { archived: false, reason: "needs-attention" };
+        if (fresh.lastPromptAt !== s.lastPromptAt || fresh.turns !== s.turns || fresh.lastSeq !== s.lastSeq) return { archived: false, reason: "follow-up" };
         const hasTurns = Number.isSafeInteger(fresh.turns) && (fresh.turns as number) >= 0;
         const hasLastSeq = Number.isSafeInteger(fresh.lastSeq) && (fresh.lastSeq as number) >= 0;
         let archived = false;
@@ -8898,28 +9121,32 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             });
             if (res?.applied === false) {
               log(`worker auto-close skipped (stale snapshot): ${agentId}`);
-              return;
+              return { archived: false, reason: "cas-stale" };
             }
             doneReported.delete(agentId);
             archived = true;
           } catch (e) {
             log(`worker auto-close failed for ${agentId}: ${e}`);
-            return;
+            if (opts.rethrowArchiveError) throw e;
+            return { archived: false, reason: "archive-error" };
           }
         } else {
-          doneReported.delete(agentId);
           try {
             await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "1" });
           } catch (e) {
             log(`auto-archive marker failed for ${agentId}: ${e}`);
-            return;
+            if (opts.rethrowArchiveError) throw e;
+            return { archived: false, reason: "label-error" };
           }
           try {
             await deps.archiveAgent(agentId);
+            doneReported.delete(agentId);
             archived = true;
           } catch (e) {
             log(`worker auto-close failed for ${agentId}: ${e}`);
             await deps.setLabels(agentId, { [AUTO_ARCHIVED_LABEL]: "" }).catch(() => {});
+            if (opts.rethrowArchiveError) throw e;
+            return { archived: false, reason: "archive-error" };
           }
         }
         if (archived) {
@@ -8929,12 +9156,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (!opts.turnEnded) inflightDigests.delete(agentId);
           log(`worker auto-closed after done report: ${agentId}`);
         }
+        return { archived };
       } finally {
         archivingWorkers.delete(agentId);
       }
     }
 
-    async function closeFinishedWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean } = {}) {
+    async function closeFinishedWorker(paseo: Paseo, agentId: string, opts: { turnEnded?: boolean; rethrowArchiveError?: boolean } = {}) {
       return archiveDeliveredWorker(paseo, agentId, { ...opts, requireDoneMark: true });
     }
 
@@ -8976,14 +9204,32 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     function noteWorkerDone(entry: LogEntry, epochs?: Map<string, number>) {
-      // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
-      if (entryReportsFailure(entry)) return;
       // The subject of a final report: the author (worker's own `report`) and its refs (the digest agent files PASS/FAIL verdicts
-      // against the worker). Non-agent refs and non-worker roles fall out in closeFinishedWorker.
+      // against the worker). Non-agent refs and non-worker roles fall out in closeFinishedWorker / recordSpecialistReportOutcome.
       const ids = new Set([entry.agent, ...(entry.refs ?? [])].map((x) => String(x ?? "").trim()).filter((x) => x && x !== "plugin" && x !== "you"));
+      const summary = String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+      // idea-3141: a FAIL report stays unarchived for a fix round (same rule as sweepDoneWorkersReport).
+      if (entryReportsFailure(entry)) {
+        for (const id of ids) {
+          if (epochs && epochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
+          if (paseoApi) {
+            void trackSpecialistWork(
+              recordSpecialistReportOutcome(paseoApi, id, { status: "failed", summary: summary || "worker reported failure" })
+                .catch((e: unknown) => log(`specialist-team fail report failed for ${id}: ${e}`)),
+            );
+          }
+        }
+        return;
+      }
       for (const id of ids) {
         if (epochs && epochs.get(id) !== (turnEpoch.get(id) ?? 0)) continue;
         doneReported.add(id);
+        if (paseoApi) {
+          void trackSpecialistWork(
+            recordSpecialistReportOutcome(paseoApi, id, { status: "done", summary: summary || `${id} completed` })
+              .catch((e: unknown) => log(`specialist-team done report failed for ${id}: ${e}`)),
+          );
+        }
         later(() => {
           if (paseoApi) void closeFinishedWorker(paseoApi, id).catch((e: unknown) => log(`worker auto-close failed for ${id}: ${e}`));
         }, WORKER_CLOSE_GRACE_MS);
@@ -11651,12 +11897,26 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
       }
     }
 
+    (dispose as any).reconcileSpecialistTeams = () => (paseoApi ? trackSpecialistWork(reconcileAllOneChatSpecialists(paseoApi)) : Promise.resolve());
+    (dispose as any).flushSpecialists = async () => {
+      for (let i = 0; i < 10; i++) {
+        if (logTail) await logTail.catch(() => {});
+        if (specialistInflight.size) await Promise.allSettled([...specialistInflight]);
+        if (!logTail && !specialistInflight.size) break;
+      }
+    };
     (dispose as any).setPaseo = (p: Paseo) => {
       bindPaseo(p);
       if (!handoverPending) {
         handoverPending = handOverLegacyPendingContextResumes(p)
           .catch((err) => log(`context-resume-pending.json handover failed: ${err?.message ?? err}`))
           .finally(() => { handoverPending = null; });
+      }
+      if (!specialistsReconciledOnBoot && deps.reconcileSpecialistsOnStart !== false) {
+        specialistsReconciledOnBoot = true;
+        void trackSpecialistWork(
+          reconcileAllOneChatSpecialists(p).catch((err) => log(`startup specialist-team reconcile failed: ${err}`)),
+        );
       }
       if (deps.startWatcher && deps.doneSweepOnStart !== false) {
         later(() => {
