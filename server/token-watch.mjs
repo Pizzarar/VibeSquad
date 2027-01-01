@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync, watch as fsWatch } from "node:fs";
 import { mergeWakeFields } from "../runner/wake-record.mjs";
 import { restrictedSpawnMeta } from "./spawn-caller.mjs";
 import { mayWake, withoutWakeOrigins, snapshotWake, withWakeOrigins, withExactWakeOrigins } from "./wake-origin.mjs";
@@ -9,7 +10,9 @@ import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
 import { effectiveAgentRole, isRetiredAgent, isRetiredRole } from "./identity.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { resolveCappedProvidersPath } from "./provider-failover.mjs";
+import { isForbiddenRealHome } from "./test-guard.mjs";
 import {
   CAPPED_HANDOFF_LABEL,
   LEAD_AUTO_HANDOFF_DEFAULT,
@@ -66,6 +69,9 @@ export function startTokenWatcher({
   hardCapCompactWaitMs,
   cappedRetryMs,
   cappedRetryMaxAttempts,
+  cappedRetrySlowMs,
+  capSignalDebounceMs = 200,
+  watchCapSignals = true,
   cooldownRetryMs = BUDDY_RESTART_DEDUPE_COOLDOWN_MS,
   restartRetryMs = 5_000,
   now = () => Date.now(),
@@ -167,6 +173,7 @@ export function startTokenWatcher({
       ...(hardCapCompactWaitMs !== undefined ? { hardCapCompactWaitMs } : {}),
       ...(cappedRetryMs !== undefined ? { cappedRetryMs } : {}),
       ...(cappedRetryMaxAttempts !== undefined ? { cappedRetryMaxAttempts } : {}),
+      ...(cappedRetrySlowMs !== undefined ? { cappedRetrySlowMs } : {}),
       getWorkerTurn: async (id) => (await runner.fetchAgent(id))?.agent,
       listAgents: async () => [...live.values()],
       // idea-2910 r3 (M1): `live` is a cache of upserts; successor lookups (capped stamp, adoption) also read the runner's roster.
@@ -373,7 +380,7 @@ export function startTokenWatcher({
     return withExactWakeOrigins(snapshotWake(agent?.id, agent), () => evaluateSnapshot(agent, opts));
   }
 
-  async function evaluateSnapshot(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false, quotaExhausted = null } = {}) {
+  async function evaluateSnapshot(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false, quotaExhausted = null, capSignal = false } = {}) {
     if (!agent?.id || agent.archivedAt) {
       if (agent?.id) clearCappedRetryTimer(agent.id);
       return { role: "skip" };
@@ -406,7 +413,13 @@ export function startTokenWatcher({
         clearCappedRetryTimer(agent.id);
         return { role: "skip" };
       }
-      const evalOpts = quotaExhausted ? { quotaExit: true, quotaExhausted } : undefined;
+      const wakeFromCapSignal = capSignal === true || (source === "roster" && hasCappedRetryIntent(fresh.labels));
+      const evalOpts = (quotaExhausted || wakeFromCapSignal)
+        ? {
+            ...(quotaExhausted ? { quotaExit: true, quotaExhausted } : {}),
+            ...(wakeFromCapSignal ? { capSignal: true } : {}),
+          }
+        : undefined;
       const result = await leadSource.run({ agent: fresh, allowClosed: allowClosedLeadQuota }, () =>
         withWakeOrigins(snapshotWake(agent.id, fresh), () => coord.evaluateLead(agent, evalOpts)));
       if (result?.retryLabels) {
@@ -435,6 +448,7 @@ export function startTokenWatcher({
   const recheck = new Set();
   const leadRecheck = new Set(); // idea-2910 r2: leads to re-run once their busy evaluation ends (lost capped successor)
   const pendingLeadQuota = new Map(); // agentId -> quotaExhausted payload queued while an earlier evaluation is in flight
+  const pendingLeadCapSignal = new Set(); // agentId queued for cap-signal recheck while an earlier evaluation is in flight
   function runEvaluate(agent, source, opts) {
     if (stopped) return;
     busy.add(agent.id);
@@ -455,11 +469,12 @@ export function startTokenWatcher({
         if (stopped) return;
         const retry = leadRecheck.delete(agent.id);
         const cur = recheck.delete(agent.id) ? live.get(agent.id) : null;
-        if (!cur) { pendingLeadQuota.delete(agent.id); return; }
+        if (!cur) { pendingLeadQuota.delete(agent.id); pendingLeadCapSignal.delete(agent.id); return; }
         if (retry) {
           const queuedQuota = pendingLeadQuota.get(agent.id);
           pendingLeadQuota.delete(agent.id);
-          runEvaluate(cur, "agent", { planRetry, ...(queuedQuota ? { quotaExhausted: queuedQuota } : {}) });
+          const queuedCapSignal = pendingLeadCapSignal.delete(agent.id);
+          runEvaluate(cur, "agent", { planRetry, ...(queuedQuota ? { quotaExhausted: queuedQuota } : {}), ...(queuedCapSignal ? { capSignal: true } : {}) });
           return;
         }
         if (isLiveBuddy(cur) && !restarted.has(cur.id) && !cooldownTimers.has(cur.id) && !retryTimers.has(cur.id)) {
@@ -595,32 +610,102 @@ export function startTokenWatcher({
     t.unref?.();
     claimTimers.set(id, t);
   }
-  // M1: bounded automatic re-evaluation after all-capped refusal cooldown (no new quota event or owner action required).
+  // M1 / idea-4689: automatic re-evaluation after all-capped refusal, driven by existing cap reset signals
+  // (nextResetAt timers + capped-providers.json / limits.jsonl changes) with bounded low-frequency fallback.
   const cappedRetryTimers = new Map(); // id -> { timer, dueAt }
+  const capSignalWatchers = new Map(); // dir -> fs.FSWatcher
+  let capSignalDebounceTimer = null;
+  function closeCapSignalWatchers() {
+    if (capSignalDebounceTimer) {
+      clearTimeout(capSignalDebounceTimer);
+      capSignalDebounceTimer = null;
+    }
+    for (const w of capSignalWatchers.values()) {
+      try { w.close(); } catch { /* best effort */ }
+    }
+    capSignalWatchers.clear();
+  }
+  function scheduleCapSignalRecheck() {
+    if (stopped || cappedRetryTimers.size === 0 || capSignalDebounceTimer) return;
+    const delay = Math.max(10, Number.isFinite(capSignalDebounceMs) ? capSignalDebounceMs : 200);
+    capSignalDebounceTimer = setTimeout(() => {
+      capSignalDebounceTimer = null;
+      if (stopped || cappedRetryTimers.size === 0) return;
+      for (const id of [...cappedRetryTimers.keys()]) {
+        const a = live.get(id);
+        if (!a || a.archivedAt) { clearCappedRetryTimer(id); continue; }
+        if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); pendingLeadCapSignal.add(id); }
+        else runEvaluate(a, "agent", { planRetry: typeof runner.fetchAgent === "function", capSignal: true });
+      }
+    }, delay);
+    capSignalDebounceTimer.unref?.();
+  }
+  function syncCapSignalWatchers() {
+    if (!watchCapSignals || stopped || cappedRetryTimers.size === 0) {
+      closeCapSignalWatchers();
+      return;
+    }
+    const resolvedHome = (typeof baseHome === "function" ? baseHome() : baseHome) || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+    const capsPath = process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH || (baseHome ? join(resolvedHome, "capped-providers.json") : resolveCappedProvidersPath({}));
+    const targets = [];
+    if (capsPath && !isForbiddenRealHome(capsPath)) {
+      targets.push({ dir: dirname(capsPath), files: new Set([basename(capsPath)]) });
+    }
+    const limitsDir = join(resolvedHome, "runner");
+    if (!isForbiddenRealHome(limitsDir)) {
+      targets.push({ dir: limitsDir, files: new Set(["limits.jsonl", "limits-checked.json"]) });
+    }
+    for (const { dir, files } of targets) {
+      if (capSignalWatchers.has(dir) || !existsSync(dir)) continue;
+      try {
+        const watcher = fsWatch(dir, (_ev, filename) => {
+          if (stopped || cappedRetryTimers.size === 0) return;
+          if (!filename || files.has(String(filename))) scheduleCapSignalRecheck();
+        });
+        watcher.on?.("error", () => {
+          try { watcher.close(); } catch { /* best effort */ }
+          capSignalWatchers.delete(dir);
+        });
+        watcher.unref?.();
+        capSignalWatchers.set(dir, watcher);
+      } catch { /* fs.watch unavailable; timer fallback remains active */ }
+    }
+  }
   function clearCappedRetryTimer(id) {
     const pending = cappedRetryTimers.get(id);
     if (pending) {
       clearTimeout(pending.timer);
       cappedRetryTimers.delete(id);
     }
+    if (cappedRetryTimers.size === 0) closeCapSignalWatchers();
   }
   function armCappedRetryTimer(id, ms) {
     if (stopped) return;
     const delay = Math.max(10, Math.ceil(ms));
     const dueAt = now() + delay;
     const pending = cappedRetryTimers.get(id);
-    if (pending && pending.dueAt <= dueAt) return;
-    clearCappedRetryTimer(id);
+    if (pending && pending.dueAt <= dueAt) {
+      syncCapSignalWatchers();
+      return;
+    }
+    if (pending) {
+      clearTimeout(pending.timer);
+      cappedRetryTimers.delete(id);
+    }
     const timer = setTimeout(() => {
       cappedRetryTimers.delete(id);
-      if (stopped) return;
+      if (stopped) { closeCapSignalWatchers(); return; }
       const a = live.get(id);
-      if (!a || a.archivedAt) return;
+      if (!a || a.archivedAt) {
+        if (cappedRetryTimers.size === 0) closeCapSignalWatchers();
+        return;
+      }
       if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); }
       else runEvaluate(a, "agent", { planRetry: typeof runner.fetchAgent === "function" });
     }, delay);
     timer.unref?.();
     cappedRetryTimers.set(id, { timer, dueAt });
+    syncCapSignalWatchers();
   }
   // Retry a Buddy whose auto-restart was skipped for lane cooldown once the remaining cooldown elapses.
   const cooldownTimers = new Map();
@@ -686,6 +771,7 @@ export function startTokenWatcher({
       live.delete(ev.agentId);
       restartWaiting.delete(ev.agentId);
       pendingLeadQuota.delete(ev.agentId);
+      pendingLeadCapSignal.delete(ev.agentId);
       autoCompactPending.delete(ev.agentId);
       recordedBuddyAutoCompactSeq.delete(ev.agentId);
       if (typeof coord.clearLeadAutoCompactState === "function") coord.clearLeadAutoCompactState(ev.agentId);
@@ -800,6 +886,8 @@ export function startTokenWatcher({
     recheck.clear();
     leadRecheck.clear();
     pendingLeadQuota.clear();
+    pendingLeadCapSignal.clear();
+    closeCapSignalWatchers();
     for (const t of claimTimers.values()) clearTimeout(t);
     claimTimers.clear();
     for (const { timer } of cappedRetryTimers.values()) clearTimeout(timer);

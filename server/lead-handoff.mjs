@@ -117,10 +117,15 @@ export const CAPPED_RETRY_MS = 10 * 60 * 1000;
 export const CAPPED_HANDOFF_AT_LABEL = "handoff-capped-at";
 export const CAPPED_CLAIM_TTL_MS = CAPPED_RETRY_MS;
 // Durable recovery intent after a verified quota failure when all routes are capped: survives process restarts and
-// drives bounded automatic re-evaluation after CAPPED_RETRY_MS without a new quota event or owner action.
+// drives automatic re-evaluation without a new quota event or owner action. Prefers existing cap reset signals
+// (nextResetAt) and shifts from fast retry (CAPPED_RETRY_MS) to a bounded low-frequency fallback (CAPPED_RETRY_SLOW_MS)
+// after CAPPED_RETRY_MAX_ATTEMPTS rather than dropping durable recovery.
 export const CAPPED_RETRY_AT_LABEL = "handoff-capped-retry-at";
 export const CAPPED_RETRY_COUNT_LABEL = "handoff-capped-retry-count";
+export const CAPPED_RETRY_NEXT_LABEL = "handoff-capped-retry-next";
 export const CAPPED_RETRY_MAX_ATTEMPTS = 36;
+export const CAPPED_RETRY_SLOW_MS = 60 * 60 * 1000;
+export const CAPPED_RETRY_RESET_BUFFER_MS = 1_000;
 
 export function parseCappedRetryState(labels) {
   const at = String(labels?.[CAPPED_RETRY_AT_LABEL] ?? "").trim();
@@ -128,7 +133,15 @@ export function parseCappedRetryState(labels) {
   if (!at || !Number.isFinite(atMs)) return null;
   const rawCount = Number(labels?.[CAPPED_RETRY_COUNT_LABEL] ?? "");
   const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 1;
-  return { at, atMs, count };
+  const next = String(labels?.[CAPPED_RETRY_NEXT_LABEL] ?? "").trim();
+  const nextMs = next ? Date.parse(next) : NaN;
+  return {
+    at,
+    atMs,
+    count,
+    next: Number.isFinite(nextMs) ? next : "",
+    nextMs: Number.isFinite(nextMs) ? nextMs : NaN,
+  };
 }
 
 export function hasCappedRetryIntent(labels) {
@@ -1986,15 +1999,29 @@ export function validateLeadProfile(requested, profilesPath) {
  */
 export function capUsageList(capOpts = {}) {
   const quota = Array.isArray(capOpts.usageProviders) ? capOpts.usageProviders : [];
+  const now = Number.isFinite(capOpts.now) ? capOpts.now : undefined;
   return [
-    ...Object.keys(
+    ...Object.entries(
       readCappedProviders({
         useDiskCaps: true,
+        ...(now !== undefined ? { now } : {}),
         ...(capOpts.ignoreDiskCaps === true ? { ignoreDiskCaps: true } : {}),
         ...(capOpts.cappedProviders !== undefined ? { cappedProviders: capOpts.cappedProviders } : {}),
         ...(capOpts.cappedProvidersPath ? { cappedProvidersPath: capOpts.cappedProvidersPath } : {}),
       }),
-    ).map((id) => ({ id, status: "exhausted", usedPct: 100 })),
+    ).map(([id, entry]) => ({
+      ...(entry && typeof entry === "object"
+        ? {
+            ...(entry.resetsAt !== undefined ? { resetsAt: entry.resetsAt } : {}),
+            ...(entry.resetAt !== undefined ? { resetAt: entry.resetAt } : {}),
+            ...(entry.resetTime !== undefined ? { resetTime: entry.resetTime } : {}),
+            ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
+          }
+        : {}),
+      id,
+      status: "exhausted",
+      usedPct: 100,
+    })),
     ...quota,
   ];
 }
@@ -2008,7 +2035,8 @@ export function leadProviderCapped(lead, capOpts = {}, profilesPath) {
   const pool = spawnFamily(lead?.provider, lead?.model);
   if (!pool) return { capped: false, reason: null };
   const usageList = capUsageList(capOpts);
-  const q = isProviderOverQuota(pool, usageList, undefined, { ignoreDiskCaps: true, role: "lead", ...(profilesPath ? { profilesPath } : {}) });
+  const now = Number.isFinite(capOpts.now) ? capOpts.now : undefined;
+  const q = isProviderOverQuota(pool, usageList, undefined, { ignoreDiskCaps: true, role: "lead", ...(now !== undefined ? { now } : {}), ...(profilesPath ? { profilesPath } : {}) });
   if (q.overQuota === true) return { capped: true, reason: q.reason ?? null };
   const rawModel = String(lead?.model ?? "").trim();
   const bareModel = rawModel.split("/").pop();
@@ -2073,7 +2101,8 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     }
   }
   const usageList = capUsageList(capOpts);
-  const roleHit = storedHit ? null : roleSpawnConfig(desiredKey, { profiles, profilesPath, lane, usageList, ...(slots ? { slots } : {}) });
+  const now = Number.isFinite(capOpts.now) ? capOpts.now : undefined;
+  const roleHit = storedHit ? null : roleSpawnConfig(desiredKey, { profiles, profilesPath, lane, usageList, ...(now !== undefined ? { now } : {}), ...(slots ? { slots } : {}) });
   // Only the lead role: a worker/Buddy role name here ("Implement") falls back like any unknown profile.
   const roleCfg = roleHit?.profile?.role === "lead" ? roleHit : null;
   if (roleCfg) {
@@ -2086,7 +2115,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
       const exclusions = roleCfg.route.spill?.exclusions ?? {};
       const why = head
         .map((f) => {
-          const q = isProviderOverQuota(f, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath });
+          const q = isProviderOverQuota(f, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath, ...(now !== undefined ? { now } : {}) });
           return q.reason || (q.softOverQuota ? `${q.softReason} -> ${landed}` : exclusions[f] || null);
         })
         .filter(Boolean);
@@ -2107,9 +2136,9 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const rawLeadModel = String(profile?.model ?? "").trim();
   const bareLeadModel = rawLeadModel.split("/").pop();
   const leadModelCapped = Boolean(rawLeadModel && modelCaps.some((c) => capBlocksModel(c, rawLeadModel, leadPool) || (bareLeadModel && capBlocksModel(c, bareLeadModel, leadPool))));
-  const leadCheck = profile ? isProviderOverQuota(profile.provider, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath }) : null;
+  const leadCheck = profile ? isProviderOverQuota(profile.provider, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath, ...(now !== undefined ? { now } : {}) }) : null;
   if (profile && (leadCheck?.overQuota || leadCheck?.softOverQuota || leadModelCapped || isProfileDisabled(profile, profileOpts) || slots)) {
-    const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead", profilesPath, lane, ...(slots ? { slots } : {}) });
+    const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead", profilesPath, lane, ...(now !== undefined ? { now } : {}), ...(slots ? { slots } : {}) });
     if (fo.refusal) throw fo.refusal;
     if (fo.failedOver && fo.profile) {
       failover = { from: profile.name, to: fo.profile.name, reason: fo.reason };
@@ -2241,6 +2270,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
   const cappedRetryMaxAttempts = Number.isFinite(deps.cappedRetryMaxAttempts) && deps.cappedRetryMaxAttempts > 0
     ? Math.floor(deps.cappedRetryMaxAttempts)
     : CAPPED_RETRY_MAX_ATTEMPTS;
+  const cappedRetrySlowMs = Number.isFinite(deps.cappedRetrySlowMs) && deps.cappedRetrySlowMs > 0
+    ? Math.max(cappedRetryMs, deps.cappedRetrySlowMs)
+    : Math.max(cappedRetryMs, CAPPED_RETRY_SLOW_MS);
   const compactNoteKey = (leadId) => `${getBaseHome(getBase())}\0${leadId}`;
   const dropNoteHashCache = (leadId) => {
     if (leadId) compactNoteHashCache.delete(compactNoteKey(leadId));
@@ -2347,7 +2379,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
   // G2 r1 (H1): no deps.usageProviders = the live quota under this vs home (the spawn hook's default), so runner
   // handoffs (vs handoff, MCP handoff_lead, UI, token-watch) fail over too; only an explicit value overrides it.
   const readLiveQuota = () => {
-    const quotaSource = deps.usageProviders !== undefined ? deps.usageProviders : () => liveQuotaUsage({ home: getBaseHome(getBase()) });
+    const quotaSource = deps.usageProviders !== undefined ? deps.usageProviders : () => liveQuotaUsage({ home: getBaseHome(getBase()), now: nowMs() });
     try {
       const u = typeof quotaSource === "function" ? quotaSource() : quotaSource;
       return Array.isArray(u) ? u : null;
@@ -2363,6 +2395,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const realCapFile = !deps.cappedProvidersPath && isForbiddenRealHome(resolveCappedProvidersPath({}));
     const liveQuota = readLiveQuota();
     return {
+      now: nowMs(),
       ...(deps.cappedProviders !== undefined ? { cappedProviders: deps.cappedProviders } : {}),
       ...(deps.cappedProvidersPath ? { cappedProvidersPath: deps.cappedProvidersPath } : {}),
       ...(realCapFile ? { ignoreDiskCaps: true } : {}),
@@ -2370,9 +2403,36 @@ export function createLeadHandoffCoordinator(deps = {}) {
     };
   };
   // idea-2910: capped leads already handed to a successor (in-memory twin of the handoff-capped label), and the last failed try
-  // (no lead provider available: retried after CAPPED_RETRY_MS, not on every upsert).
+  // (no lead provider available: retried via cap reset signals or bounded fallback, not on every upsert).
   const cappedHandedOff = new Set();
   const cappedFailedAt = new Map();
+  const cappedNextDueAt = new Map();
+  const computeCappedRetryDelayMs = (failNow, nextCount, nextResetAt = null) => {
+    const slowMode = nextCount >= cappedRetryMaxAttempts;
+    const fallbackMs = slowMode ? cappedRetrySlowMs : cappedRetryMs;
+    const resetMs = typeof nextResetAt === "number"
+      ? nextResetAt
+      : (typeof nextResetAt === "string" && nextResetAt.trim() ? Date.parse(nextResetAt.trim()) : NaN);
+    if (Number.isFinite(resetMs) && resetMs > failNow) {
+      const untilResetMs = (resetMs - failNow) + CAPPED_RETRY_RESET_BUFFER_MS;
+      return {
+        delayMs: Math.max(10, Math.min(untilResetMs, cappedRetrySlowMs)),
+        slowMode,
+        nextResetAt: new Date(resetMs).toISOString(),
+      };
+    }
+    return { delayMs: fallbackMs, slowMode, nextResetAt: null };
+  };
+  // Pure local check (no paid probes, no label writes) used when an explicit cap reset signal or restart wakes a
+  // lead during cooldown: avoids stamp/label churn while all routes remain capped, and resumes promptly once eligible.
+  const probeLeadRouteEligibility = (leadObj, lane) => {
+    try {
+      resolveLeadProfile(leadObj, deps.profilesPath, { ...capOptions(), lane });
+      return { eligible: true, nextResetAt: null };
+    } catch (err) {
+      return { eligible: false, nextResetAt: isAllCappedSpawnError(err) ? (err?.nextResetAt ?? null) : null };
+    }
+  };
   // idea-2910 r2/r3: what a capped (or write-prompted) lead was handed to. { inFlight } while a capped spawn for it runs in this
   // process (sharedCappedClaims, any coordinator) or a spawn holds its slot, { successor } for a live lead stamped
   // vs.handoff-from=<lead> (spawnSuccessor's adoption rule: never an evicted dead one), null for none, undefined when the roster
@@ -3647,10 +3707,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // boundedly after cappedRetryMs.
     const clearCappedRetry = async (what = "capped retry clear") => {
       if (!retryState) return false;
-      const clearPatch = { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" };
+      const clearPatch = { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "", [CAPPED_RETRY_NEXT_LABEL]: "" };
       const pin = {
         [CAPPED_RETRY_AT_LABEL]: [retryState.at],
         [CAPPED_RETRY_COUNT_LABEL]: [String(labels[CAPPED_RETRY_COUNT_LABEL] ?? "").trim()],
+        [CAPPED_RETRY_NEXT_LABEL]: [String(labels[CAPPED_RETRY_NEXT_LABEL] ?? "").trim()],
       };
       const cleared = await patchLeadLabels(lead, clearPatch, { pin, what })
         .catch((e) => { console.warn(`[vibesquad] ${what} ${lead.id}: ${e?.message ?? e}`); return false; });
@@ -3703,13 +3764,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
         const otherLive = await otherLiveLaneLeadOf(lead, teamId, laneId);
         if (otherLive?.other) {
           cappedFailedAt.delete(lead.id);
+          cappedNextDueAt.delete(lead.id);
           if (hasQuotaRetryIntent) await clearCappedRetry("capped retry clear (superseded)");
           return {
             stage: "capped",
             triggered: false,
             usedTokens: used,
             supersededBy: otherLive.other.id,
-            ...(hasQuotaRetryIntent ? { retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" } } : {}),
+            ...(hasQuotaRetryIntent ? { retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "", [CAPPED_RETRY_NEXT_LABEL]: "" } } : {}),
           };
         }
         if (otherLive === undefined) {
@@ -3730,36 +3792,54 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const handoffAsked = writePrompted250.has(lead.id) || labels["handoff-write-prompted"] === "1" || completedBySlot.has(slotKey);
       const now = nowMs();
       const memFailedAt = cappedFailedAt.get(lead.id);
+      const memDueAt = cappedNextDueAt.get(lead.id);
       const durableFailedAt = retryState?.atMs;
-      const failedAt = Number.isFinite(durableFailedAt)
-        ? (Number.isFinite(memFailedAt) ? Math.max(memFailedAt, durableFailedAt) : durableFailedAt)
-        : (Number.isFinite(memFailedAt) ? memFailedAt : NaN);
-      const inCooldown = Number.isFinite(failedAt) && now - failedAt < cappedRetryMs;
-      if (inCooldown && (hasQuotaRetryIntent || quotaExit)) {
-        const remaining = Math.max(10, cappedRetryMs - (now - failedAt));
-        return {
-          stage: "capped-retry",
-          triggered: false,
-          usedTokens: used,
-          cappedRetryPending: true,
-          recheckInMs: remaining,
-          retryAttempt: retryState?.count ?? 1,
-        };
+      const slowRetryActive = (retryState?.count ?? 0) >= cappedRetryMaxAttempts;
+      const durableInterval = slowRetryActive ? cappedRetrySlowMs : cappedRetryMs;
+      const durableDueAt = Number.isFinite(durableFailedAt)
+        ? (Number.isFinite(retryState?.nextMs) && retryState.nextMs > durableFailedAt
+          ? Math.min(retryState.nextMs, durableFailedAt + cappedRetrySlowMs)
+          : durableFailedAt + durableInterval)
+        : NaN;
+      let dueAt = NaN;
+      if (Number.isFinite(durableFailedAt) && Number.isFinite(memFailedAt)) {
+        dueAt = memFailedAt >= durableFailedAt
+          ? (Number.isFinite(memDueAt) ? memDueAt : memFailedAt + durableInterval)
+          : durableDueAt;
+      } else if (Number.isFinite(durableDueAt)) {
+        dueAt = durableDueAt;
+      } else if (Number.isFinite(memFailedAt)) {
+        dueAt = Number.isFinite(memDueAt) ? memDueAt : memFailedAt + cappedRetryMs;
       }
-      if (hasQuotaRetryIntent && !quotaExit && retryState.count >= cappedRetryMaxAttempts) {
-        cappedFailedAt.delete(lead.id);
-        await clearCappedRetry("capped retry exhausted");
-        try {
-          appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: `lead-capped-retry-exhausted agent=${lead.id} attempts=${retryState.count}` });
-        } catch { /* logging never blocks */ }
-        return {
-          stage: "capped-retry",
-          triggered: false,
-          usedTokens: used,
-          cappedRetryExhausted: true,
-          retryAttempt: retryState.count,
-          retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" },
-        };
+      let inCooldown = Number.isFinite(dueAt) && now < dueAt;
+      if (inCooldown && (hasQuotaRetryIntent || quotaExit)) {
+        let remaining = Math.max(10, dueAt - now);
+        let signaledNextResetAt = null;
+        if (options.capSignal === true && !otherSpawn) {
+          const probe = probeLeadRouteEligibility(lead, laneId);
+          if (probe.eligible) {
+            inCooldown = false;
+          } else if (probe.nextResetAt) {
+            const resetMs = Date.parse(probe.nextResetAt);
+            if (Number.isFinite(resetMs) && resetMs > now) {
+              const untilReset = Math.max(10, (resetMs - now) + CAPPED_RETRY_RESET_BUFFER_MS);
+              if (untilReset < remaining) remaining = untilReset;
+              signaledNextResetAt = probe.nextResetAt;
+            }
+          }
+        }
+        if (inCooldown) {
+          return {
+            stage: "capped-retry",
+            triggered: false,
+            usedTokens: used,
+            cappedRetryPending: true,
+            recheckInMs: remaining,
+            retryAttempt: retryState?.count ?? 1,
+            ...(slowRetryActive ? { cappedRetrySlow: true } : {}),
+            ...(signaledNextResetAt ? { nextResetAt: signaledNextResetAt } : {}),
+          };
+        }
       }
       const cap = !otherSpawn && !inCooldown && (used >= flagTokens || quotaExit || hasQuotaRetryIntent || recoveredCappedOrphan)
         ? (typeof deps.leadCapped === "function" ? deps.leadCapped(lead) : leadProviderCapped(lead, capOptions(), deps.profilesPath))
@@ -3770,12 +3850,13 @@ export function createLeadHandoffCoordinator(deps = {}) {
         lead.status !== "closed" && lead.status !== "error";
       if (ownProviderClearedForLive) {
         cappedFailedAt.delete(lead.id);
+        cappedNextDueAt.delete(lead.id);
         await clearCappedRetry("capped retry clear (provider recovered)");
         return {
           stage: "none",
           triggered: false,
           usedTokens: used,
-          retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" },
+          retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "", [CAPPED_RETRY_NEXT_LABEL]: "" },
         };
       }
       const shouldSpawnCapped = Boolean(
@@ -3812,13 +3893,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
               forceSynthesize: true,
             });
             cappedFailedAt.delete(lead.id);
+            cappedNextDueAt.delete(lead.id);
             if (hasQuotaRetryIntent) await clearCappedRetry("capped retry clear (succeeded)");
             return {
               stage: "capped",
               triggered: true,
               usedTokens: used,
               reason: cap?.reason ?? "quota-recovery",
-              ...(hasQuotaRetryIntent ? { retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" } } : {}),
+              ...(hasQuotaRetryIntent ? { retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "", [CAPPED_RETRY_NEXT_LABEL]: "" } } : {}),
               ...spawned,
             };
           } catch (err) {
@@ -3827,12 +3909,17 @@ export function createLeadHandoffCoordinator(deps = {}) {
             cappedFailedAt.set(lead.id, failNow);
             const retainRetry = (quotaExit || hasQuotaRetryIntent) && isAllCappedSpawnError(err);
             const nextCount = (retryState?.count ?? 0) + 1;
-            const exhausted = retainRetry && nextCount >= cappedRetryMaxAttempts;
+            const schedule = computeCappedRetryDelayMs(failNow, nextCount, err?.nextResetAt ?? null);
+            const nextDueMs = failNow + schedule.delayMs;
+            cappedNextDueAt.set(lead.id, nextDueMs);
             const retryIso = new Date(failNow).toISOString();
+            const nextIso = new Date(nextDueMs).toISOString();
             const retryPatch = retainRetry
-              ? (exhausted
-                ? { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" }
-                : { [CAPPED_RETRY_AT_LABEL]: retryIso, [CAPPED_RETRY_COUNT_LABEL]: String(nextCount) })
+              ? {
+                  [CAPPED_RETRY_AT_LABEL]: retryIso,
+                  [CAPPED_RETRY_COUNT_LABEL]: String(nextCount),
+                  [CAPPED_RETRY_NEXT_LABEL]: nextIso,
+                }
               : {};
             // M1: compare-and-clear on the stamp this evaluation wrote, atomically persisting durable recovery intent when
             // all routes are capped. A write that fails or loses the compare (e.g. lead retired/archived mid-flight) leaves
@@ -3848,33 +3935,29 @@ export function createLeadHandoffCoordinator(deps = {}) {
               ...(unstamped ? retryPatch : {}),
             };
             console.warn(`[vibesquad] capped lead handoff ${lead.id}: ${err?.message ?? err}${unstamped ? "" : " (stamp left: recovered on the next evaluation)"}`);
-            if (retainRetry) {
-              if (exhausted) {
+            if (retainRetry && unstamped) {
+              if (nextCount === cappedRetryMaxAttempts) {
                 try {
-                  appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: `lead-capped-retry-exhausted agent=${lead.id} attempts=${nextCount}` });
+                  appendLog(teamId, {
+                    lane: laneId,
+                    agent: lead.id,
+                    type: "metric",
+                    text: `lead-capped-retry-slow agent=${lead.id} attempts=${nextCount} intervalMs=${cappedRetrySlowMs}`,
+                  });
                 } catch { /* logging never blocks */ }
-                return {
-                  stage: "capped-retry",
-                  triggered: false,
-                  usedTokens: used,
-                  cappedRetryExhausted: true,
-                  retryAttempt: nextCount,
-                  reason: err?.message ?? "all-capped",
-                  ...(unstamped ? { retryLabels: retryPatch } : {}),
-                };
               }
-              if (unstamped) {
-                return {
-                  stage: "capped-retry",
-                  triggered: false,
-                  usedTokens: used,
-                  cappedRetryPending: true,
-                  recheckInMs: cappedRetryMs,
-                  retryAttempt: nextCount,
-                  reason: err?.message ?? "all-capped",
-                  retryLabels: retryPatch,
-                };
-              }
+              return {
+                stage: "capped-retry",
+                triggered: false,
+                usedTokens: used,
+                cappedRetryPending: true,
+                recheckInMs: schedule.delayMs,
+                retryAttempt: nextCount,
+                ...(schedule.slowMode ? { cappedRetrySlow: true } : {}),
+                ...(schedule.nextResetAt ? { nextResetAt: schedule.nextResetAt } : {}),
+                reason: err?.message ?? "all-capped",
+                retryLabels: retryPatch,
+              };
             }
             // falls through to the unchanged ladder below
           }
