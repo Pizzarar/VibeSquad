@@ -1955,8 +1955,7 @@ html[data-vibe="boring"] .phone-drawer .desk-controller-flip-wrap > .shell-v2-re
   min-height: 32px;
   padding: 0 6px;
 }
-html[data-vibe="boring"] .phone-earlier-transcript { display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; }
-html[data-vibe="boring"] .phone-earlier-transcript > .phone-back-pill { align-self: flex-start; }
+html[data-vibe="boring"] .phone-earlier-transcript > .drawer { height: auto; }
 html[data-vibe="boring"] .phone-earlier-list { display: grid; gap: 6px; }
 html[data-vibe="boring"] .phone-earlier-row {
   display: grid;
