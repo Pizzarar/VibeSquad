@@ -1365,7 +1365,7 @@ export async function annotateOwnerChatForOpenDecisions({ text, target, agents, 
   const { matched, squadWide, tap } = chatDecisionScope(open, scopeTarget, teams, candidates);
   const annotation = [
     formatOpenDecisionChatAnnotation(matched, { maxCards, squadWide }),
-    tap && "[For button-only asks, the owner must tap the action on the card.]",
+    tap && "[For button-only asks, the owner must tap the action on the ask above (or card).]",
   ].filter(Boolean).join("\n");
   return annotation ? `${raw}\n\n${annotation}` : raw;
 }

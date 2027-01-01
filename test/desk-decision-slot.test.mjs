@@ -572,7 +572,7 @@ test("L1 race: answerDecisions holds claim through re-check and dispatch, blocki
 
 test("L1 race: denied unauthorized replacement interleaved before claim leaves card independent and answerable", async () => {
   const r1 = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
-    teamId: "sq", laneId: "art", type: "needs-you", text: "L1 unauth v1", do: "ship", kind: "yesno",
+    teamId: "sq", laneId: "art", type: "needs-you", text: "L1 unauth v1", gate: "public-outward", do: "ship", kind: "yesno",
   });
   assert.equal(r1.status, 200, r1.text);
   const u1 = r1.body.decisionId;
@@ -1039,7 +1039,7 @@ test("H1 fault injection: interrupted close after provenance write does not brea
 test("H2 group stale guard: requested card going stale rejects entire answer with zero sibling deliveries or alsoCloses; live group and sibling-only stale still work", async () => {
   const mkAsk = async (text) => {
     const r = await post(agentHeaders(ids.artLead), "/__vibesquad/vs-log", {
-      teamId: "sq", laneId: "art", type: "needs-you", text, do: "ship", kind: "yesno",
+      teamId: "sq", laneId: "art", type: "needs-you", text, gate: "public-outward", do: "ship", kind: "yesno",
     });
     assert.equal(r.status, 200, r.text);
     return r.body.decisionId;
@@ -1076,7 +1076,7 @@ test("H2 group stale guard: requested card going stale rejects entire answer wit
           try {
             const added = appendVsLogEntry({
               teamId: "sq", laneId: "art", agent: ids.artLead, type: "needs-you",
-              text: "H2 head replacement", do: "ship", kind: "yesno", askNonce: "h2-head-v2",
+              text: "H2 head replacement", gate: "public-outward", do: "ship", kind: "yesno", askNonce: "h2-head-v2",
             }, { homeDir: HOME });
             gHeadV2 = logItemId("sq", added.entry);
             appendVsLogEntry({
@@ -1138,7 +1138,7 @@ test("H2 group stale guard: requested card going stale rejects entire answer wit
           try {
             const added = appendVsLogEntry({
               teamId: "sq", laneId: "art", agent: ids.artLead, type: "needs-you",
-              text: "H2 sibling replacement", do: "ship", kind: "yesno", askNonce: "h2-sib-v2",
+              text: "H2 sibling replacement", gate: "public-outward", do: "ship", kind: "yesno", askNonce: "h2-sib-v2",
             }, { homeDir: HOME });
             gSibV2 = logItemId("sq", added.entry);
             appendVsLogEntry({

@@ -562,3 +562,76 @@ html[data-vibe="boring"] .tl-handoff-pickup::after {
   height: 1px;
   background: var(--border-subtle, var(--line, rgba(255, 255, 255, 0.14)));
 }
+
+/* ── Owner-visible team-log FYI notes (idea-4599, M2) ────────────────────── */
+
+html[data-vibe="boring"] .one-chat-fyi {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  margin: 4px 0;
+  padding: 6px 10px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+html[data-vibe="boring"] .one-chat-fyi > time {
+  flex: 0 0 auto;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-vibe="boring"] .one-chat-fyi-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-3);
+  color: var(--text-1);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+html[data-vibe="boring"] .one-chat-fyi-lane {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
+html[data-vibe="boring"] .one-chat-fyi-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+@media (max-width: 640px) {
+  html[data-vibe="boring"] .one-chat-fyi {
+    padding: 7px 9px;
+    gap: 4px 6px;
+  }
+
+  html[data-vibe="boring"] .one-chat-fyi-text {
+    flex: 1 1 100%;
+  }
+}
