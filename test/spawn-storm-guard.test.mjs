@@ -286,6 +286,23 @@ test("spawnOutcomeOf: only a fresh worker's turn_ended in a lane feeds the strea
   assert.equal(spawnOutcomeOf(worker(), ended("failed", "Insufficient credits. Add more at https://openrouter.ai/settings/credits"), { at: now }).billing, true);
   assert.equal(spawnOutcomeOf(worker(), { kind: "turn_ended", outcome: { kind: "failed", error: { message: "API request failed", status: 402 } } }, { at: now }).billing, true);
   assert.equal(spawnOutcomeOf(worker(), { kind: "turn_ended", outcome: { kind: "failed", error: { message: "Insufficient credits", subtype: "error_max_turns" } } }, { at: now }).billing, false);
+  assert.equal(spawnOutcomeOf(worker(), { kind: "turn_ended", outcome: { kind: "failed", error: { message: "error_during_execution: Credit balance is too low", subtype: "error_during_execution", detail: "Credit balance is too low" } } }, { at: now }).billing, true);
+  assert.equal(spawnOutcomeOf(worker(), { kind: "turn_ended", outcome: { kind: "failed", error: { message: "I checked credit balance is too low", subtype: "error_during_execution", detail: "Tool failed" } } }, { at: now }).billing, false);
+  // End-to-end through reduceTurn: detail propagates on error_* failure and resets on a new turn.
+  const t = {};
+  reduceTurn(t, { type: "input", text: "go", seq: 1 });
+  reduceTurn(t, { type: "status", status: "running", seq: 2 });
+  reduceTurn(t, { type: "error", message: "error_during_execution: Credit balance is too low", subtype: "error_during_execution", detail: "Credit balance is too low", seq: 3 });
+  const end1 = reduceTurn(t, { type: "status", status: "idle", seq: 4 });
+  assert.equal(end1.outcome.error.detail, "Credit balance is too low");
+  assert.equal(spawnOutcomeOf(worker(), end1, { at: now }).billing, true);
+  // Next turn without detail must not inherit stale errorDetail from the previous turn.
+  reduceTurn(t, { type: "input", text: "retry", seq: 5 });
+  reduceTurn(t, { type: "status", status: "running", seq: 6 });
+  reduceTurn(t, { type: "error", message: "Credit balance is too low", subtype: "error_during_execution", seq: 7 });
+  const end2 = reduceTurn(t, { type: "status", status: "idle", seq: 8 });
+  assert.equal(end2.outcome.error.detail, undefined);
+  assert.equal(spawnOutcomeOf(worker(), end2, { at: now }).billing, false);
   const longBilling = `${"x".repeat(200)} Insufficient credits remaining`;
   assert.equal(spawnOutcomeOf(worker(), ended("failed", longBilling), { at: now }).billing, true);
   assert.equal(spawnOutcomeOf(worker(), ended("completed"), { at: now }).outcome, "completed");

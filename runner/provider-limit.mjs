@@ -11,12 +11,16 @@ export const PAYMENT_REQUIRED = /(?:^\s*|\b(?:http(?:\/\d(?:\.\d)?)?|status(?: c
 export const BALANCE_ERROR_RE = /insufficient[ _](account[ _])?balance|insufficient_quota|\binsufficient[ _]credits\b|credit balance is too low|exceeded your current quota|\b402\W{0,3}payment required|\bopencode go subscription required\b/i;
 
 /**
- * Classify a failure as a billing/credit/payment fault from its full message and optional HTTP status / subtype.
- * HTTP 402 always counts; otherwise Claude task-side `error_*` subtypes never count (their message is turn prose).
+ * Classify a failure as a billing/credit/payment fault from its full message and optional HTTP status / subtype / detail.
+ * HTTP 402 always counts; for Claude task-side `error_*` subtypes, `message` may be turn prose so only the explicit
+ * CLI-provided `detail` (from `errors[]` / `error`) is checked.
  */
-export function isBillingError(message, { status, subtype } = {}) {
+export function isBillingError(message, { status, subtype, detail } = {}) {
   if (status === 402 || status === "402") return true;
-  if (typeof subtype === "string" && /^error_/i.test(subtype)) return false;
+  if (typeof subtype === "string" && /^error_/i.test(subtype)) {
+    const cliDetail = typeof detail === "string" ? detail : "";
+    return cliDetail ? BALANCE_ERROR_RE.test(cliDetail) || PAYMENT_REQUIRED.test(cliDetail) : false;
+  }
   const msg = String(message ?? "");
   return BALANCE_ERROR_RE.test(msg) || PAYMENT_REQUIRED.test(msg);
 }

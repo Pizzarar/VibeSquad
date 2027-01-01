@@ -598,7 +598,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
             emit('error', {
               message,
               ...(subtype ? { subtype } : {}),
-              ...(!isTaskSubtype && !resultText && extraDetail ? { detail: extraDetail } : {}),
+              ...((isTaskSubtype || !resultText) && extraDetail ? { detail: extraDetail } : {}),
               ...((failedExecution || !detail) && stderr ? { stderr } : {}),
               ...(failedExecution ? { claudeExecution: failedExecution } : {}),
             }); // subtype: server providerFaultOf tells a task failure from a provider one

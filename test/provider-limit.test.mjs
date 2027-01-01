@@ -70,3 +70,47 @@ test('idea-4638: PAYMENT_REQUIRED ignores duration phrases like "after 402 ms" a
   assert.equal(isBillingError('Insufficient credits', { status: 500, subtype: 'error_max_turns' }), false);
   assert.equal(isBillingError('Insufficient credits', { subtype: 'error_max_turns' }), false);
 });
+
+test('idea-4647: error_* subtypes check only explicit CLI detail, never turn prose in message', () => {
+  assert.equal(
+    isBillingError('error_during_execution: Credit balance is too low', {
+      subtype: 'error_during_execution',
+      detail: 'Credit balance is too low',
+    }),
+    true,
+  );
+  assert.equal(
+    isBillingError('error_during_execution: Credit balance is too low', {
+      subtype: 'error_during_execution',
+    }),
+    false,
+  );
+  assert.equal(
+    isBillingError('Assistant prose mentioning credit balance is too low', {
+      subtype: 'error_during_execution',
+      detail: 'Bash exited with code 1',
+    }),
+    false,
+  );
+  assert.equal(
+    isBillingError('Assistant prose mentioning credit balance is too low', {
+      subtype: 'error_max_turns',
+    }),
+    false,
+  );
+  assert.equal(
+    isBillingError('Assistant prose unrelated to billing', {
+      subtype: 'error_during_execution',
+      detail: '402 Payment Required',
+    }),
+    true,
+  );
+  assert.equal(
+    isBillingError('Assistant prose unrelated to billing', {
+      status: 400,
+      subtype: 'error_during_execution',
+      detail: 'Your credit balance is too low to access the API.',
+    }),
+    true,
+  );
+});

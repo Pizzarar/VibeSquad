@@ -621,6 +621,74 @@ test('claude non-error_* subtype with empty result keeps subtype as message for 
   handle.kill();
 });
 
+test('idea-4647: claude error_* emits CLI errors[] as separate detail without matching assistant prose', async () => {
+  const root = tmp();
+  const child = fakeChild();
+  const events = [];
+  const adapter = createClaudeAdapter({
+    spawnImpl: () => child,
+    command: process.execPath,
+    mcp: false,
+    promptsDir: path.join(root, 'prompts'),
+  });
+  const handle = adapter.start({
+    id: 'rn-claude-billing-detail',
+    cwd: root,
+    env: {},
+    emit: (type, data) => events.push({ type, ...data }),
+    onExit: () => {},
+  });
+
+  // Case 1: empty result, CLI errors[] reports billing error.
+  handle.send('one');
+  child.stdout.write(JSON.stringify({
+    type: 'result',
+    subtype: 'error_during_execution',
+    is_error: true,
+    errors: ['Credit balance is too low'],
+  }) + '\n');
+  await tick();
+  const e1 = events.filter((e) => e.type === 'error')[0];
+  assert.equal(e1.message, 'error_during_execution: Credit balance is too low');
+  assert.equal(e1.subtype, 'error_during_execution');
+  assert.equal(e1.detail, 'Credit balance is too low');
+  assert.equal(providerFaultOf({ type: 'error', ...e1 }), null, 'providerFaultOf keeps error_* excluded');
+
+  // Case 2: assistant prose mentions credit balance, CLI errors[] does not.
+  handle.send('two');
+  child.stdout.write(JSON.stringify({
+    type: 'result',
+    subtype: 'error_during_execution',
+    is_error: true,
+    result: 'I checked why the credit balance is too low in the mock.',
+    errors: ['Tool Bash failed'],
+  }) + '\n');
+  await tick();
+  const e2 = events.filter((e) => e.type === 'error')[1];
+  assert.equal(e2.message, 'I checked why the credit balance is too low in the mock.');
+  assert.equal(e2.subtype, 'error_during_execution');
+  assert.equal(e2.detail, 'Tool Bash failed');
+
+  // Case 3: assistant prose mentions credit balance, no errors[] at all.
+  handle.send('three');
+  child.stdout.write(JSON.stringify({
+    type: 'result',
+    subtype: 'error_max_turns',
+    is_error: true,
+    result: 'Credit balance is too low when testing billing.',
+  }) + '\n');
+  await tick();
+  const e3 = events.filter((e) => e.type === 'error')[2];
+  assert.equal(e3.detail, undefined);
+
+  const { isBillingError } = await import('../runner/provider-limit.mjs');
+  assert.equal(isBillingError(e1.message, { subtype: e1.subtype, detail: e1.detail }), true);
+  assert.equal(isBillingError(e2.message, { subtype: e2.subtype, detail: e2.detail }), false);
+  assert.equal(isBillingError(e3.message, { subtype: e3.subtype, detail: e3.detail }), false);
+
+  handle.kill();
+});
+
 // --- Tier A review follow-up tests (H1, M1, L4, L1) ---
 
 function leakedSubstr(output, secret, minLen = 6) {
