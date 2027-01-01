@@ -955,6 +955,7 @@ export function BoringShellV2({ project, projectOneChat = false, onNeedsProject,
     ),
     moreActions: (
       <>
+        {cockpit && controllerFlip && <div className="shell-v2-mock-more-flip">{controllerFlip}</div>}
         {onLeave && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-leave" aria-haspopup="dialog"
           onClick={event => {
             const trigger = event.currentTarget.closest("details")?.querySelector("summary") as HTMLButtonElement | null ?? event.currentTarget;
@@ -994,7 +995,6 @@ export function BoringShellV2({ project, projectOneChat = false, onNeedsProject,
           onClick={() => { closeMoreRef.current?.(); onOldLook(); }}>
           <span>Use the old look</span>
         </button>
-        {cockpit && controllerFlip && <div className="shell-v2-mock-more-flip">{controllerFlip}</div>}
       </>
     ),
     rightCluster: (

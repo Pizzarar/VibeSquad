@@ -1377,6 +1377,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const openProjectSingleChat = (targetView: TeamView, switchingProject = false) => {
     if (switchingProject) { onSelectSquad(targetView.team.id); setShellCardId(undefined); }
     explicitOverviewRef.current = false;
+    setOverviewTab("overview", targetView.team.id);
     exitOverviewInPlace(switchingProject);
     const targetOverlordId = skyZonesFor(targetView).overlord.member?.agent.id ?? null;
     if (shellV2) {
