@@ -689,6 +689,96 @@ test('idea-4647: claude error_* emits CLI errors[] as separate detail without ma
   handle.kill();
 });
 
+test('idea-4648: claude adapter classifies billing detail before truncating and handles success+is_error+empty result', async () => {
+  const { isBillingError } = await import('../runner/provider-limit.mjs');
+  const root = tmp();
+  const child = fakeChild();
+  const events = [];
+  const adapter = createClaudeAdapter({
+    spawnImpl: () => child,
+    command: process.execPath,
+    mcp: false,
+    promptsDir: path.join(root, 'prompts'),
+  });
+  const handle = adapter.start({
+    id: 'rn-claude-4648',
+    cwd: root,
+    env: {},
+    emit: (type, data) => events.push({ type, ...data }),
+    onExit: () => {},
+  });
+
+  const cases = [
+    {
+      label: 'real credit wall in detail',
+      frame: { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Your credit balance is too low to access the Anthropic API.'] },
+      expected: true,
+    },
+    {
+      label: 'tool text quoting credit balance',
+      frame: { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Tool Bash failed: output contained "credit balance is too low"'] },
+      expected: false,
+    },
+    {
+      label: 'success + is_error + empty result with billing detail',
+      frame: { type: 'result', subtype: 'success', is_error: true, result: '', errors: ['API Error: 402 Payment Required'] },
+      expected: true,
+    },
+    {
+      label: 'success + is_error + empty result with tool quote detail',
+      frame: { type: 'result', subtype: 'success', is_error: true, result: '', errors: ['Hook failed: grep found "credit balance is too low"'] },
+      expected: false,
+    },
+    {
+      label: 'long errors[] (>600 chars) with credit wall at end',
+      frame: { type: 'result', subtype: 'success', is_error: true, result: '', errors: ['long prefix '.repeat(70), 'Credit balance is too low'] },
+      expected: true,
+    },
+    {
+      label: 'long errors[] (>600 chars) with credit wall dropped from tail',
+      frame: { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Credit balance is too low', 'tail filler '.repeat(70)] },
+      expected: true,
+    },
+    {
+      label: 'long API Error JSON (>600 chars) classified before truncation',
+      frame: { type: 'result', subtype: 'error_during_execution', is_error: true, errors: [`API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."},"request_id":"${'req '.repeat(200)}"}`] },
+      expected: true,
+    },
+    {
+      label: 'credit wall beyond errors.slice(-10)',
+      frame: { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Credit balance is too low', ...Array(11).fill('Tool failed')] },
+      expected: true,
+    },
+    {
+      label: 'whitespace-only errors[] falls back to m.error',
+      frame: { type: 'result', subtype: 'success', is_error: true, result: '', errors: ['   '], error: 'Credit balance is too low' },
+      expected: true,
+    },
+  ];
+
+  for (let i = 0; i < cases.length; i++) {
+    handle.send(`turn-${i}`);
+    child.stdout.write(JSON.stringify(cases[i].frame) + '\n');
+    await tick();
+  }
+
+  const errs = events.filter((e) => e.type === 'error');
+  assert.equal(errs.length, cases.length);
+  for (let i = 0; i < cases.length; i++) {
+    const err = errs[i];
+    assert.ok((err.detail ?? '').length <= 600, `${cases[i].label}: detail stays bounded`);
+    assert.equal(
+      isBillingError(err.message, { subtype: err.subtype, detail: err.detail, detailBilling: err.detailBilling }),
+      cases[i].expected,
+      cases[i].label,
+    );
+  }
+  assert.equal(errs[5].detailBilling, true, 'dropped-from-tail billing entry keeps detailBilling');
+  assert.equal(errs[5].detail.includes('Credit balance'), false, 'detail itself was tail-truncated to 600 chars');
+
+  handle.kill();
+});
+
 // --- Tier A review follow-up tests (H1, M1, L4, L1) ---
 
 function leakedSubstr(output, secret, minLen = 6) {

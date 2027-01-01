@@ -303,6 +303,19 @@ test("spawnOutcomeOf: only a fresh worker's turn_ended in a lane feeds the strea
   const end2 = reduceTurn(t, { type: "status", status: "idle", seq: 8 });
   assert.equal(end2.outcome.error.detail, undefined);
   assert.equal(spawnOutcomeOf(worker(), end2, { at: now }).billing, false);
+  // Pre-truncation detailBilling propagates through reduceTurn and resets on a new turn.
+  reduceTurn(t, { type: "input", text: "trunc", seq: 9 });
+  reduceTurn(t, { type: "status", status: "running", seq: 10 });
+  reduceTurn(t, { type: "error", message: "error_during_execution: tail", subtype: "error_during_execution", detail: "y".repeat(600), detailBilling: true, seq: 11 });
+  const end3 = reduceTurn(t, { type: "status", status: "idle", seq: 12 });
+  assert.equal(end3.outcome.error.detailBilling, true);
+  assert.equal(spawnOutcomeOf(worker(), end3, { at: now }).billing, true);
+  reduceTurn(t, { type: "input", text: "after", seq: 13 });
+  reduceTurn(t, { type: "status", status: "running", seq: 14 });
+  reduceTurn(t, { type: "error", message: "success", subtype: "success", detail: "Tool failed: \"credit balance is too low\"", seq: 15 });
+  const end4 = reduceTurn(t, { type: "status", status: "idle", seq: 16 });
+  assert.equal(end4.outcome.error.detailBilling, undefined);
+  assert.equal(spawnOutcomeOf(worker(), end4, { at: now }).billing, false);
   const longBilling = `${"x".repeat(200)} Insufficient credits remaining`;
   assert.equal(spawnOutcomeOf(worker(), ended("failed", longBilling), { at: now }).billing, true);
   assert.equal(spawnOutcomeOf(worker(), ended("completed"), { at: now }).outcome, "completed");
