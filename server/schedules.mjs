@@ -38,6 +38,8 @@ export const vsHome = (env = process.env) => env.VIBESQUAD_HOME || path.join(os.
 const MIN_EVERY_MS = 10_000;
 const MAX_LOG_LINES = 200;
 const MAX_SUCCESSOR_HOPS = 8;
+// Auto-pause applies to ALL agent and self schedules with a confirmed dead target,
+// not only former-lead handoff targets (new-agent schedules are excluded).
 const MAX_DEAD_TARGET_FAILURES = 3;
 const ID_RE = /^sch-[A-Za-z0-9_-]{1,64}$/;
 const FIELDS = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]];
@@ -46,10 +48,55 @@ const isFormerLeadRole = (role) => {
   const r = String(role ?? "").trim().toLowerCase();
   return r === "former-lead" || r === "old-lead";
 };
-const isDeadTargetError = (errMsg) =>
-  /\bnot running\b|\bis retired and no live\b|\bno live (?:lead|buddy|brainstorm|successor)\b|\bno successor\b|\bcannot revive\b|\bagent\b[^\n]*\bnot found\b/i.test(
-    String(errMsg ?? ""),
-  );
+const DEAD_TARGET_ERROR_CODES = new Set([
+  "RETIRED_NO_SUCCESSOR",
+  "LEAD_ALREADY_LIVE",
+  "LEAD_REVIVE_LOSER",
+  "BUDDY_ALREADY_LIVE",
+  "BUDDY_REVIVE_LOSER",
+  "WORKER_SUPERSEDED",
+  "AGENT_NOT_FOUND",
+]);
+const isNotFoundError = (err) => err?.status === 404 || err?.code === "AGENT_NOT_FOUND";
+const isTransientError = (err, depth = 0) => {
+  if (!err || typeof err !== "object" || depth > 2) return false;
+  if (err.status === 0 || (Number.isFinite(err.status) && err.status >= 500)) return true;
+  if (err.timedOut === true) return true;
+  const code = String(err.code ?? "");
+  if (
+    code === "RUNNER_DOWN" ||
+    code === "VS_SERVER_DOWN" ||
+    code === "WORKTREE_CLEANUP_BUSY" ||
+    code === "ECONNREFUSED" ||
+    code === "ECONNRESET" ||
+    code === "ETIMEDOUT" ||
+    code === "EPIPE" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENOTFOUND" ||
+    code.startsWith("UND_ERR_")
+  ) {
+    return true;
+  }
+  return isTransientError(err.cause, depth + 1);
+};
+const isDeadTargetState = (agent) => {
+  if (!agent || typeof agent !== "object") return false;
+  const labels = extractAgentLabels(agent);
+  const role = String(labels.role ?? "").trim().toLowerCase();
+  const respawnedAs = String(labels.respawnedAs ?? "").trim();
+  const selfId = String(agent.id ?? "").trim();
+  const hasAutoArchive =
+    Boolean(agent.archivedAt || agent.archived) &&
+    labels["vs.auto-archived"] === "1" &&
+    (role === "lead" ||
+      role === "brainstorm" ||
+      role === "buddy" ||
+      (role === "worker" && !(respawnedAs && respawnedAs !== selfId)));
+  if (hasAutoArchive) return false; // runner-backend can unarchive & revive in place (never former-lead/old-lead)
+  if (agent.archived === true) return true;
+  if (agent.status === "exited" && agent.resumable !== true) return true;
+  return isRetiredAgent(agent.labels ? agent : { ...agent, labels });
+};
 
 function parseField(src, [min, max]) {
   const set = new Set();
@@ -787,30 +834,43 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         role: "worker",
       };
     }
-    const fetchOne = async (agentId) => {
-      if (!agentId) return null;
+    const fetchOneDetailed = async (agentId) => {
+      if (!agentId) return { agent: null, status: "unknown" };
+      let sawSuccess = false;
+      let sawNotFound = false;
+      let sawTransientError = false;
+      const attempt = async (fn) => {
+        try {
+          const r = await fn();
+          sawSuccess = true;
+          return r;
+        } catch (err) {
+          if (isNotFoundError(err)) sawNotFound = true;
+          else sawTransientError = true;
+          return undefined;
+        }
+      };
       let found = null;
       if (typeof backend?.fetchAgent === "function") {
-        try {
-          const r = await backend.fetchAgent(agentId);
-          found = r?.agent ?? r ?? null;
-        } catch {}
+        const r = await attempt(() => backend.fetchAgent(agentId));
+        if (r !== undefined) found = r?.agent ?? r ?? null;
       }
       if (!found && typeof backend?.getAgent === "function") {
-        try {
-          const r = await backend.getAgent(agentId);
-          found = r?.agent ?? r ?? null;
-        } catch {}
+        const r = await attempt(() => backend.getAgent(agentId));
+        if (r !== undefined) found = r?.agent ?? r ?? null;
       }
       if (!found && typeof backend?.listAgents === "function") {
-        try {
-          const list = await backend.listAgents({ filter: { includeArchived: true } });
-          if (Array.isArray(list)) found = list.find((a) => a?.id === agentId) ?? null;
-        } catch {}
+        const list = await attempt(() => backend.listAgents({ filter: { includeArchived: true } }));
+        if (Array.isArray(list)) found = list.find((a) => a?.id === agentId) ?? null;
       }
-      return found;
+      if (found) return { agent: found, status: "found" };
+      if (!sawTransientError && (sawSuccess || sawNotFound)) return { agent: null, status: "not-found" };
+      return { agent: null, status: "unknown" };
     };
-    const agent = await fetchOne(tg.agentId);
+    const fetchOne = async (agentId) => (await fetchOneDetailed(agentId)).agent;
+    const targetRes = await fetchOneDetailed(tg.agentId);
+    const agent = targetRes.agent;
+    const agentLookupStatus = targetRes.status;
     const labels = extractAgentLabels(agent);
     const parentsById = new Map();
     if (agent && !labels.team && !labels.lane && !labels.lead) {
@@ -829,6 +889,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     }
     const successorAgentsById = new Map();
     let allAgents = null;
+    let rosterFailed = false;
     if (tg.type === "agent" && agent && isFormerLeadRole(labels.role)) {
       const visited = new Set([String(tg.agentId ?? agent.id ?? "").trim()].filter(Boolean));
       let curAgent = agent;
@@ -836,28 +897,36 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         const nextId = String(extractAgentLabels(curAgent)["handoff-successor"] ?? "").trim();
         if (!nextId || visited.has(nextId)) break;
         visited.add(nextId);
-        const nextAgent = await fetchOne(nextId);
-        if (!nextAgent) break;
-        successorAgentsById.set(nextId, nextAgent);
-        const nextLabels = extractAgentLabels(nextAgent);
+        const nextRes = await fetchOneDetailed(nextId);
+        if (!nextRes.agent) {
+          if (nextRes.status === "unknown") rosterFailed = true;
+          break;
+        }
+        successorAgentsById.set(nextId, nextRes.agent);
+        const nextLabels = extractAgentLabels(nextRes.agent);
         if (!isFormerLeadRole(nextLabels.role)) break;
-        curAgent = nextAgent;
+        curAgent = nextRes.agent;
       }
       if (successorAgentsById.size > 0 && typeof backend?.listAgents === "function") {
         try {
           const list = await backend.listAgents({ filter: { includeArchived: true } });
           if (Array.isArray(list)) allAgents = list;
-        } catch {}
+          else rosterFailed = true;
+        } catch {
+          rosterFailed = true;
+        }
       }
     }
     return {
       type: tg.type,
       agentId: tg.agentId,
       agent,
+      agentLookupStatus,
       labels,
       parentsById,
       successorAgentsById,
       allAgents,
+      rosterFailed,
     };
   }
 
@@ -870,14 +939,16 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     running.add(id);
     try {
       let s = getRaw(load(), id);
+      let resolved = null;
       let allowClassicRedirect = false;
       let redirectedTargetId = null;
+      let skipFormerLead = null;
       // B11a & One Chat retirement: automatic timer fires check live holds/asleep state and stale
       // legacy persistent-seat suppression after resolving the target, re-reading both the schedule
       // and registry so races while resolving (delete, pause, expire, controller switch) never slip
       // through. Manual run-once and run-on-create are the owner's own actions and still go through.
       if (trigger === "schedule") {
-        const resolved = await resolveTarget(s);
+        resolved = await resolveTarget(s);
         const t = now();
         const fresh = load();
         const cur = fresh.find((x) => x.id === id);
@@ -940,10 +1011,18 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         allowClassicRedirect = canRouteClassicSuccessor(targetInfo, cfg);
         if (!allowClassicRedirect) {
           redirectedTargetId = resolveFormerLeadSuccessor(targetInfo, cfg, resolved.successorAgentsById, resolved.allAgents);
+          // L1: never fall back to sending/reviving a former-lead or old-lead in place when its successor
+          // cannot be pinned down (runner-backend's holderRoleOf returns "" for former-lead, so vs.auto-archived=1
+          // would otherwise unarchive and wake it).
+          if (!redirectedTargetId && cur.target?.type === "agent" && resolved.agent && isFormerLeadRole(resolved.labels?.role ?? role)) {
+            skipFormerLead = resolved.rosterFailed
+              ? { skipped: "former-lead-roster-unavailable", msg: `${trigger}: skipped: former-lead ${cur.target.agentId} successor lookup failed (roster unavailable)`, deadTarget: false }
+              : { skipped: "former-lead-no-successor", msg: `${trigger}: skipped: former-lead ${cur.target.agentId} has no unambiguous live successor`, deadTarget: isDeadTargetState(resolved.agent) };
+          }
         }
         s = cur;
       } else if (s.target?.type === "agent") {
-        const resolved = await resolveTarget(s);
+        resolved = await resolveTarget(s);
         const cfg = teamsConfig();
         const reg = loadRegistry(cfg);
         const idInfo = resolveScheduleAgentIdentity(resolved, s, reg);
@@ -963,12 +1042,37 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       }
       let result;
       let entry;
-      try {
-        result = await execute(s, trigger, { allowClassicRedirect, redirectedTargetId });
-        entry = { ok: true, trigger, ...result };
-      } catch (e) {
-        result = { error: String(e?.message ?? e) };
-        entry = { ok: false, trigger, message: `${trigger}: failed: ${result.error}`, error: result.error };
+      let deadTarget = false;
+      if (skipFormerLead) {
+        result = { skipped: skipFormerLead.skipped, error: skipFormerLead.msg };
+        entry = {
+          ok: false,
+          trigger,
+          skipped: skipFormerLead.skipped,
+          agentId: s.target?.agentId,
+          message: skipFormerLead.msg,
+          error: skipFormerLead.msg,
+        };
+        deadTarget = skipFormerLead.deadTarget;
+      } else {
+        try {
+          result = await execute(s, trigger, { allowClassicRedirect, redirectedTargetId });
+          entry = { ok: true, trigger, ...result };
+        } catch (e) {
+          result = { error: String(e?.message ?? e) };
+          entry = { ok: false, trigger, message: `${trigger}: failed: ${result.error}`, error: result.error };
+          if (isTransientError(e)) {
+            deadTarget = false;
+          } else if (DEAD_TARGET_ERROR_CODES.has(e?.code)) {
+            deadTarget = true;
+          } else if (redirectedTargetId && redirectedTargetId !== s.target?.agentId) {
+            deadTarget = isDeadTargetState(resolved?.successorAgentsById?.get(redirectedTargetId));
+          } else if (resolved) {
+            deadTarget =
+              resolved.agentLookupStatus === "not-found" ||
+              (resolved.agent ? isDeadTargetState(resolved.agent) : false);
+          }
+        }
       }
       const advance = cadence || pendingCadence.has(id);
       const fresh = load();
@@ -987,8 +1091,9 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
           cur.runCount = (cur.runCount ?? 0) + 1;
           cur.nextRunAt = cur.status === "active" ? nextRunFor(cur.cadence, t) : cur.nextRunAt;
           finishIfDone(cur, t, { lastFailed: !entry.ok });
+          // Applies to all agent and self schedules with a confirmed dead target (not only former-lead handoff targets).
           if (!entry.ok && cur.target?.type !== "new-agent") {
-            if (isDeadTargetError(entry.error)) {
+            if (deadTarget) {
               const count = (Number(cur.consecutiveDeadTargetFailures) || 0) + 1;
               cur.consecutiveDeadTargetFailures = count;
               if (cur.status === "active" && count >= MAX_DEAD_TARGET_FAILURES) {
