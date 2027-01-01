@@ -23,7 +23,7 @@ import { refreshWhosHere, whosHereKey } from "../whos-here.mjs";
 import { createRunnerHookHost } from "./runner-hooks.mjs";
 import { indexedFold, indexedFoldSync } from "./roster-index.mjs";
 import { PROVIDER_ALIASES } from "../../runner/adapters/acp.mjs";
-import { PAYMENT_REQUIRED, providerLimitKind } from "../../runner/provider-limit.mjs";
+import { BALANCE_ERROR_RE, PAYMENT_REQUIRED, isBillingError, providerLimitKind } from "../../runner/provider-limit.mjs";
 import { quotaBoundaryState, AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY, GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies, resolveUsageContextMax } from "../provider-registry.mjs";
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
@@ -31,7 +31,7 @@ import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole, isLiveAgent, isRetiredRole, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner } from "../identity.mjs";
 import { tokenFlagClearOps } from "../token-flag.mjs";
-import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
+import { markHoldNoticeClosed, noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
 import { boundHeadText, maskPemBlocks, redactSecrets } from "../../runner/redact-secrets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
@@ -1178,13 +1178,24 @@ export function reduceTurn(t, e) {
   if (e.type === "input") {
     if (!inTurn) {
       t.errSinceInput = false;
+      t.errorStatus = t.errorSubtype = undefined;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
       t.cancelled = false; t.cancelNote = undefined;
     }
     t.awaiting = true;
     return null;
   }
-  if (e.type === "error") { if (inTurn) { t.errored = true; t.error = e.message; t.errSinceInput = true; } return null; }
+  if (e.type === "error") {
+    if (inTurn) {
+      t.errored = true;
+      t.error = e.message;
+      const rawStatus = e.status ?? e.statusCode;
+      t.errorStatus = rawStatus !== undefined && rawStatus !== null && rawStatus !== "" && Number.isFinite(Number(rawStatus)) ? Number(rawStatus) : undefined;
+      t.errorSubtype = typeof e.subtype === "string" && e.subtype ? e.subtype : undefined;
+      t.errSinceInput = true;
+    }
+    return null;
+  }
   if (e.type === "cancel") { if (inTurn) t.cancelled = true; return null; }
   // idea-3380: an adapter turn that ends `cancelled` on its own (Grok after a refused tool, once idea-3372's re-prompts run out)
   // did not complete: no digest may read its trailing text as a reviewer's missing verdict. The runner's note names the cause.
@@ -1197,7 +1208,7 @@ export function reduceTurn(t, e) {
     // turn_started/turn_ended. A turn the restart cut is abandoned here, not reported completed (no digest, no takeover).
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
-    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
+    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.errorStatus = t.errorSubtype = undefined; t.failedTurn = undefined; t.cancelled = false; t.cancelNote = undefined; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
     return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
@@ -1214,6 +1225,7 @@ export function reduceTurn(t, e) {
     if (t.status === "running") {
       t.errored = false; // next turn began
       t.error = undefined;
+      t.errorStatus = t.errorSubtype = undefined;
       t.failedTurn = undefined;
       t.cancelled = false; t.cancelNote = undefined;
       t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
@@ -1221,7 +1233,11 @@ export function reduceTurn(t, e) {
     }
     if (inTurn && t.status === "idle") {
       t.awaiting = false;
-      const outcome = t.errored ? { kind: "failed", error: { message: String(t.error ?? "turn failed") } } : t.cancelled ? { kind: "cancelled", ...(t.cancelNote ? { reason: t.cancelNote } : {}) } : { kind: "completed" };
+      const errMeta = {
+        ...(t.errorStatus !== undefined ? { status: t.errorStatus } : {}),
+        ...(t.errorSubtype ? { subtype: t.errorSubtype } : {}),
+      };
+      const outcome = t.errored ? { kind: "failed", error: { message: String(t.error ?? "turn failed"), ...errMeta } } : t.cancelled ? { kind: "cancelled", ...(t.cancelNote ? { reason: t.cancelNote } : {}) } : { kind: "completed" };
       t.cancelNote = undefined;
       if (outcome.kind === "failed") t.failedTurn = String(e.seq); // idea-3140 Q1: which failed turn the shown "error" is (errorTurnId)
       return { kind: "turn_ended", turnId: String(e.seq), outcome };
@@ -1236,7 +1252,9 @@ export function reduceTurn(t, e) {
     const exitReason = e.signal && e.code == null ? `signal ${e.signal}` : `code ${e.code ?? "?"}`;
     const stopNote = typeof e.stoppedBy === "string" && e.stoppedBy ? `, stopped by ${e.stoppedBy}` : "";
     const stderrNote = typeof e.stderr === "string" && e.stderr.trim() ? `: stderr: ${formatStderrTail([e.stderr])}` : "";
-    const error = { message: String(e.error ?? `agent exited (${exitReason}${stopNote})${stderrNote}`), ...(e.regionBlocked === true ? { regionBlocked: true } : {}) };
+    const rawExitStatus = e.status ?? e.statusCode;
+    const exitStatus = rawExitStatus !== undefined && rawExitStatus !== null && rawExitStatus !== "" && Number.isFinite(Number(rawExitStatus)) ? Number(rawExitStatus) : undefined;
+    const error = { message: String(e.error ?? `agent exited (${exitReason}${stopNote})${stderrNote}`), ...(e.regionBlocked === true ? { regionBlocked: true } : {}), ...(exitStatus !== undefined ? { status: exitStatus } : {}) };
     t.failedTurn = String(e.seq);
     return { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error } };
   }
@@ -1258,10 +1276,8 @@ export const BALANCE_CONFIRM_WINDOW_MS = 90 * 60 * 1000;
 export const PROVIDER_ERROR_MAX_CHARS = 400;
 /** idea-826: a provider CLI missing from the host (true resolve/ENOENT miss, not a gone cwd: runner/spawn.mjs spawnErrorMessage). */
 export const BINARY_CAP_TTL_MS = 10 * 60 * 1000;
-// DeepSeek: "Internal error: Insufficient Balance" (an `error` event, the agent stays parked); OpenAI/Anthropic wordings alike.
-// A bare "payment required" is any HTTP-402 discussion; only the status line form ("402 Payment Required") counts.
-// opencode-go G1 r2: the Go 403 "OpenCode Go subscription required." is an entitlement error (no timed cap fits), so it reads as a balance fault.
-export const BALANCE_ERROR_RE = /insufficient[ _](account[ _])?balance|insufficient_quota|credit balance is too low|exceeded your current quota|\b402\W{0,3}payment required|\bopencode go subscription required\b/i;
+// Defined in runner/provider-limit.mjs (shared with server/spawn-streak.mjs); re-exported here for existing callers.
+export { BALANCE_ERROR_RE };
 // runner/spawn.mjs: "<cmd> binary not found at <path>" (spawn ENOENT, cwd present) / resolveExecutable's 'executable "<cmd>" not found'.
 export const BINARY_MISSING_RE = /\bbinary not found at\b|\bexecutable "[^"]+" not found\b/i;
 // idea-1077: antigravity-cli's own pool notice when a third-party (Claude/GPT) pool runs dry. agy sends it as ordinary assistant
@@ -1568,7 +1584,18 @@ export function spawnOutcomeOf(agent, lifecycle, { at = Date.now() } = {}) {
   if (kind !== "completed" && kind !== "failed") return null;
   const born = Date.parse(agent.createdAt ?? "");
   if (kind === "failed" && !(at - born <= SPAWN_FAIL_WINDOW_MS)) return null; // unknown createdAt: not provably a spawn
-  return { team: String(agent.labels?.team ?? ""), lane, agentId: agent.id, outcome: kind, error: String(lifecycle.outcome?.error?.message ?? ""), ...(Number.isFinite(born) ? { bornAt: born } : {}) };
+  const errObj = lifecycle.outcome?.error;
+  const error = String(errObj?.message ?? "");
+  const billing = kind === "failed" ? isBillingError(error, { status: errObj?.status ?? errObj?.statusCode, subtype: errObj?.subtype }) : undefined;
+  return {
+    team: String(agent.labels?.team ?? ""),
+    lane,
+    agentId: agent.id,
+    outcome: kind,
+    error,
+    ...(kind === "failed" ? { billing } : {}),
+    ...(Number.isFinite(born) ? { bornAt: born } : {}),
+  };
 }
 
 /** One stderr line plus a `metric` entry in the team log (same path the runner hook failure uses); never throws. */
@@ -3490,7 +3517,7 @@ export class RunnerBackend {
       this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: t.quotaFault ?? failedError.message, ts: e.ts, quota: true, quotaExhausted });
     }
     const spawnOutcome = spawnOutcomeOf(shown, lifecycle, Number.isFinite(e.ts) ? { at: e.ts } : undefined);
-    if (spawnOutcome) void noteLaneSpawnOutcome(spawnOutcome, this.spawnStreakFile ? { file: this.spawnStreakFile } : undefined); // idea-820
+    if (spawnOutcome) void this._noteSpawnOutcome(spawnOutcome); // idea-820, idea-4638
     if (from !== undefined && from !== to) this.emitEvent({ kind: "status", agentId: id, from, to, agent: shown });
     if (e.type === "permission" && e.phase === "request") this.emitEvent({ kind: "permission", agentId: id, agent: shown, request: { id: e.id, toolName: e.toolName } }); // snapshot lets watch-sets see an already auto-resolved request (ACP) is not pending
     if (e.type === "exit") {
@@ -3513,6 +3540,42 @@ export class RunnerBackend {
       }
     }
     if (e.type === "exit") await this.refreshLaneWhosHere(agent.labels?.lane);
+  }
+
+  /**
+   * idea-820 + idea-4638: fold one worker spawn outcome into the lane streak store, and when a hold clears with a
+   * stored money needs-you notice, close that Decision Desk card through the existing decision `--closes` log format
+   * under the card's own asker (mayCloseItem allows who === item.askerId). Never throws.
+   */
+  async _noteSpawnOutcome(spawnOutcome) {
+    try {
+      const fileOpts = this.spawnStreakFile ? { file: this.spawnStreakFile } : undefined;
+      const out = await noteLaneSpawnOutcome(spawnOutcome, fileOpts);
+      const pending = Array.isArray(out?.rec?.pendingCloses) ? out.rec.pendingCloses : (Array.isArray(out?.clearedNotices) ? out.clearedNotices : []);
+      if (!pending.length) return;
+      const homeDir = this.homeDir ?? (typeof this.rc?.home === "string" && this.rc.home ? path.dirname(this.rc.home) : undefined);
+      if (!homeDir || isForbiddenRealHome(homeDir)) return;
+      let appendLog = this.appendLog;
+      if (!appendLog) {
+        ({ appendVsLogEntry: appendLog } = await import("../brainstorm.mjs"));
+      }
+      for (const n of pending) {
+        if (!n?.decisionId || !n?.agent) continue;
+        try {
+          const laneId = n.lane || spawnOutcome.lane;
+          const teamId = n.team || spawnOutcome.team;
+          appendLog({
+            teamId,
+            laneId,
+            agent: n.agent,
+            type: "decision",
+            text: `Spawn hold cleared for lane ${laneId}: worker ${spawnOutcome.agentId} completed a turn.`,
+            closes: [n.decisionId],
+          }, { homeDir });
+          await markHoldNoticeClosed({ team: spawnOutcome.team, lane: spawnOutcome.lane, decisionId: n.decisionId }, fileOpts);
+        } catch { /* kept in pendingCloses so the next completed outcome retries */ }
+      }
+    } catch { /* best effort: never break handleLogEvent */ }
   }
 
   /**
