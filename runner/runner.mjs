@@ -1559,7 +1559,7 @@ export class Runner {
         this._requireCwd(cwd); // idea-1198: before _makeRoom, so a doomed create never parks another agent for a slot it cannot use
         this._makeRoom(id, { owner: job.owner === true }); // a coalesced owner send makes the queued create an owner job
         const entry = this._start(id, { provider, model: launchModel, cwd, meta: cur, systemPrompt });
-        if (job.text && !entry.killOnStart) { this._noteOverCap(job, entry); this._deliver(entry, job.text, job.images ?? []); } // job.text: a send may have coalesced into the queued create
+        if (job.text && !entry.killOnStart) { this._noteOverCap(job, entry); this._deliverWithOwnerConfirm(job, entry, job.text, job.images ?? []); } // job.text: a send may have coalesced into the queued create
       },
     };
     this._admit(job);
@@ -2455,6 +2455,7 @@ export class Runner {
   // A job that cannot run must leave its agent recoverable: a live agent goes back to idle, a parked/lost one is put back
   // to parked (same session, so the next send resumes it), and a create that never started gets a clear exit with the error.
   _failJob(job, err) {
+    if (job && typeof job === 'object') job.deliveryResult = 'failed';
     try {
       const id = job.id;
       if (job.ownerInput !== undefined) this._settleOwnerInput(id, job.ownerInput, false);
@@ -2999,6 +3000,7 @@ export class Runner {
   _owedOwn(id) {
     if (!this.store.exists(id) || this.live.has(id) || this.queue.some((j) => j.id === id)) return null;
     this._cancelManagedCompactsOnRecovery(id);
+    this._discardPreStopAutoWakes(id);
     const f = this._fold(id);
     const own = (f?.pending ?? []).filter((p) => p.own === true && Number.isSafeInteger(p.seq));
     if (!own.length) return null;
@@ -3026,11 +3028,14 @@ export class Runner {
   // idea-869: queues owed inputs (_owedOwn) as one job per turn group, in input order. behind: after a job of this agent (a cut
   // turn's continue), so every group is a turn of its own. Each job names its inputs (_turnJob: upTo) and consumes them.
   _admitOwed(id, spec, owed, behind) {
+    const admittedStopSeq = this._getOwnerOrder(id).latestStopSeq;
     turnGroups(owed.items).forEach((g, i) => {
       const ownTurn = behind || i > 0;
+      const isAutoWake = g.serverPing === true || g.bgWake === true;
+      const maxSeq = g.inputs?.length ? Math.max(...g.inputs.map((x) => x.seq)) : undefined;
       const job = {
         id, spec, family: providerFamily(spec.provider), needsTurn: true, kind: 'send', owner: owed.owner, digest: this._isDigest(id, spec), text: g.text, images: [],
-        run: () => this._deliverJob(job), ...(g.slash ? { slash: true } : {}), ...(ownTurn ? { ownTurn: true } : {}), ...(g.serverPing ? { serverPing: true } : {}), ...(g.bgWake ? { bgWake: true } : {}), ...this._turnJob(id, g, ownTurn),
+        run: () => this._deliverJob(job), ...(g.slash ? { slash: true } : {}), ...(ownTurn ? { ownTurn: true } : {}), ...(g.serverPing ? { serverPing: true } : {}), ...(g.bgWake ? { bgWake: true } : {}), ...(Number.isSafeInteger(maxSeq) ? { inputSeq: maxSeq } : {}), ...(isAutoWake ? { admittedStopSeq } : {}), ...this._turnJob(id, g, ownTurn),
       };
       this._admit(job);
     });
@@ -3094,6 +3099,7 @@ export class Runner {
         if (seats.has(id)) continue;
         if (this.folds.get(id)?.ownerInputs.size) this._failOwnerInputs(id);
         this._cancelManagedCompactsOnRecovery(id);
+        this._discardPreStopAutoWakes(id);
         if (this.folds.get(id)?.lastState === 'queued' && this._timeoutReview(id, Date.now())) continue;
         plan = this._unstartedPlan(id);
       } catch (err) { console.error('queue recovery failed', id, err); }
@@ -3109,8 +3115,21 @@ export class Runner {
     for (const { id, plan } of plans) {
       // idea-869: one job per turn group, in input order (a queued /compact stays its own turn after the restart too).
       // A cut turn's continue (g.resume, first: _pendingTexts) keeps _continueJob's unwedge retry, as resume() queued it.
-      turnGroups(this._pendingTexts(id, plan)).forEach((g, i) => {
-        const job = { id, spec: plan.spec, family: providerFamily(plan.spec.provider), needsTurn: true, kind: 'send', owner: plan.owner, digest: isDigestMeta(plan.spec.meta), text: g.text, images: [], run: () => { this._deliverJob(job); const e = g.resume ? this.live.get(id) : null; if (e) e.continueJob = job; }, ...(g.slash ? { slash: true } : {}), ...(i > 0 ? { ownTurn: true } : {}), ...(g.serverPing ? { serverPing: true } : {}), ...(g.bgWake ? { bgWake: true } : {}), ...this._turnJob(id, g, i > 0) };
+      const admittedStopSeq = this._getOwnerOrder(id).latestStopSeq;
+      const stopEventSeq = this._fold(id)?.ownerStopEventSeq ?? 0;
+      const stoppedNow = this._isOwnerStopped(id);
+      let admittedIdx = 0;
+      turnGroups(this._pendingTexts(id, plan)).forEach((g) => {
+        const isAutoWake = g.serverPing === true || g.bgWake === true;
+        const maxSeq = g.inputs?.length ? Math.max(...g.inputs.map((x) => x.seq)) : undefined;
+        if (isAutoWake && (stoppedNow || (stopEventSeq > 0 && (!Number.isSafeInteger(maxSeq) || maxSeq <= stopEventSeq)))) {
+          const seqs = (g.inputs ?? []).map((x) => x.seq).filter(Number.isSafeInteger);
+          try { this.store.append(id, 'inputs-consumed', { ...(seqs.length ? { upTo: Math.max(...seqs), seqs } : {}), how: 'dropped', ...wakeRecord(...(g.inputs ?? [])) }); } catch { /* log gone */ }
+          this._restoreStatusAfterDrop(id);
+          return;
+        }
+        const i = admittedIdx++;
+        const job = { id, spec: plan.spec, family: providerFamily(plan.spec.provider), needsTurn: true, kind: 'send', owner: plan.owner, digest: isDigestMeta(plan.spec.meta), text: g.text, images: [], run: () => { this._deliverJob(job); const e = g.resume ? this.live.get(id) : null; if (e) e.continueJob = job; }, ...(g.slash ? { slash: true } : {}), ...(i > 0 ? { ownTurn: true } : {}), ...(g.serverPing ? { serverPing: true } : {}), ...(g.bgWake ? { bgWake: true } : {}), ...(Number.isSafeInteger(maxSeq) ? { inputSeq: maxSeq } : {}), ...(isAutoWake ? { admittedStopSeq } : {}), ...this._turnJob(id, g, i > 0) };
         job.reviewCheckAt = plan.ts + REVIEW_TIMEOUT_MS;
         this._admit(job);
       });
@@ -3433,7 +3452,7 @@ export class Runner {
   // Hands a prompt to a live agent: from now it holds a turn slot until its turn's idle.
   _deliver(entry, text, images = [], ownerReceipt) {
     if (!entry?.handle) throw new Error('agent is not running');
-    if (entry.killOnStart) { ownerReceipt?.settle(false); return; }
+    if (entry.killOnStart) { ownerReceipt?.settle(false); return false; }
     clearTimeout(entry.parkTimer);
     entry.parkTimer = null;
     // inflight counts OPEN TURNS (one per agent at a time), not prompts. A fresh turn takes its slot here — and marks
@@ -3451,7 +3470,12 @@ export class Runner {
     }
     try {
       const sent = entry.handle.send(text, ownerReceipt ? { images, ownerReceipt } : images.length ? { images } : undefined);
-      if (sent === false && ownerReceipt) throw new Error('adapter refused owner input');
+      if (sent === false) {
+        if (ownerReceipt) throw new Error('adapter refused owner input');
+        if (fresh) { entry.inflight = 0; entry.slashTurn = false; this._releaseOverCap(entry, 1); }
+        return false;
+      }
+      return true;
     } catch (err) {
       ownerReceipt?.settle(false);
       // The turn never opened: give back its slot and any over-cap owner/digest mark _noteOverCap took for it (marks are
@@ -3624,45 +3648,25 @@ export class Runner {
         { status: 409, code: 'OWNER_STOPPED', ownerStopped: true },
       );
     }
-    // idea-4778 M2 + rn-0cb7ae916d6a M1: enforce runner-authoritative owner Stop ordering BEFORE clientMsgId receipt reuse or input admission;
-    // latestResumeSeq is confirmed ONLY after input admission succeeds (never on failed/undelivered owner sends).
+    // idea-4778 M2 + rn-0cb7ae916d6a M1 + rn-2f620f2cf8e9 H1/M1: enforce runner-authoritative owner Stop ordering BEFORE
+    // clientMsgId receipt reuse or input admission; latestResumeSeq is confirmed ONLY in _deliverWithOwnerConfirm after
+    // actual delivery succeeds (never while queued/pending or on failed/undelivered owner sends).
     const isOrderedOwnerSend = opts.owner === true && !opts.senderId && !opts.serverPing && opts.steerOnly !== true && Number.isSafeInteger(opts.ownerActionSeq);
     if (isOrderedOwnerSend && this.store.exists(targetId)) {
       const st = this._getOwnerOrder(targetId);
       if (st.latestStopSeq > opts.ownerActionSeq) throw ownerStoppedSupersedeError(targetId);
       if (opts.ownerActionSeq > st.seq) st.seq = opts.ownerActionSeq;
     }
-    const confirmOrderedOwnerSend = (ack) => {
-      if (!isOrderedOwnerSend || !ack || ack.ok === false || ack.delivered === false || ack.undelivered === true || ack.redirectedTo) return;
-      if (!this.store.exists(targetId)) return;
-      const st = this._getOwnerOrder(targetId);
-      if (opts.ownerActionSeq > st.latestResumeSeq) st.latestResumeSeq = opts.ownerActionSeq;
-      // Clear any stale Stop marker left by an earlier Stop (<= ownerActionSeq) that landed while this resume was in flight.
-      if (st.latestStopSeq <= opts.ownerActionSeq && this._isOwnerStopped(targetId)) {
-        const cur = projectedLabels(this._fold(targetId)?.meta);
-        const prevStopped = String(cur[OWNER_STOPPED_LABEL] ?? '').trim();
-        if (prevStopped) {
-          const nextSeq = Math.max(opts.ownerActionSeq, parseOwnerActionSeq(cur[OWNER_ACTION_SEQ_LABEL]));
-          this.store.append(targetId, 'meta', {
-            patch: { labels: { [OWNER_STOPPED_LABEL]: '', [OWNER_ACTION_SEQ_LABEL]: String(nextSeq) } },
-          });
-          st.lastClear = { seq: opts.ownerActionSeq, prev: prevStopped };
-        }
-      }
-    };
     const withRedirect = (ack) => (redirectedTo ? { ...ack, redirectedTo } : ack);
     const sendInput = () => {
-      if (!source) {
-        const ack = this._sendInput(targetId, text, opts);
-        confirmOrderedOwnerSend(ack);
-        return ack;
-      }
+      if (!source) return this._sendInput(targetId, text, opts);
       const sourceInput = this._fold(source.agentId)?.ownerInputs.get(source.seq);
       if (sourceInput?.undelivered !== true || sourceInput.text !== (opts.ownerText ?? text) ||
         !this._isCurrentOwnerCoordinator(targetId, sourceInput)) throw resendConflict();
       const ack = this._sendInput(targetId, text, opts);
-      confirmOrderedOwnerSend(ack);
-      this.dismissOwnerInput(source.agentId, source.seq);
+      if (ack && ack.ok !== false && ack.delivered !== false && ack.undelivered !== true) {
+        this.dismissOwnerInput(source.agentId, source.seq);
+      }
       return ack;
     };
     if (!isClientMsgId(clientMsgId)) return withRedirect(sendInput());
@@ -3790,11 +3794,13 @@ export class Runner {
       restartGate: Boolean(this._restartGate && Date.now() < this._restartGate.until),
       interrupted: canInterrupt,
     } : null;
-    const finish = (inputSeq) => {
+    const finish = (inputSeq, job) => {
       const pos = this.queuePosition(id);
+      const failed = job && (job.deliveryResult === 'failed' || job.deliveryResult === 'dropped');
+      const base = failed ? { ...pos, delivered: false, undelivered: true } : pos;
       // M3: omit inputSeq on ordinary receipts to preserve the exact legacy response contract;
       // attach it only for guarded server-managed compaction invocations.
-      const withSeq = opts.compactGuard && Number.isSafeInteger(inputSeq) ? { ...pos, inputSeq } : pos;
+      const withSeq = opts.compactGuard && Number.isSafeInteger(inputSeq) ? { ...base, inputSeq } : base;
       return preDelivery ? { ...withSeq, ...this._deliveryMeta(preDelivery, pos) } : withSeq;
     };
     if (yieldCheck?.ok && opts.activeTurnBehavior !== 'interrupt' && typeof live?.handle?.yield === 'function') live.handle.yield();
@@ -3823,7 +3829,7 @@ export class Runner {
         this._reinsertOwner(queued); // move it ahead of non-owner jobs of its family
         this._pump(); // as an owner job it may now start over the cap
       }
-      return finish(seq);
+      return finish(seq, queued);
     }
 
     if (spec?.drainNotice) this.store.append(id, 'drain-notice', { text: spec.drainNotice });
@@ -3846,15 +3852,19 @@ export class Runner {
       : {};
     const seq = this._appendInput(id, text, images, opts, provenance, { ...(own ? { ownTurn: true } : {}), ...compactInputExtra }).seq;
     if (!provenance.ownerInput && Number.isSafeInteger(seq)) (groups[mineAt].inputs ??= []).push({ seq, own, ...mergeWakeFields(provenance) });
+    const admittedStopSeq = this._getOwnerOrder(id).latestStopSeq;
     const jobs = groups.map((g, i) => {
       const ownTurn = i > 0 || behind;
+      const jobServerPing = i === mineAt ? isServerPing : g.serverPing === true;
+      const jobBgWake = i === mineAt ? isBgWake : g.bgWake === true;
       const job = {
         id, spec, family, needsTurn: true, kind: 'send', owner: owner || pending?.owner === true || owed?.owner === true, digest: this._isDigest(id, spec), text: g.text, images: i === groups.length - 1 ? images : [],
         run: () => this._deliverJob(job),
         ...(g.slash ? { slash: true } : {}),
         ...(ownTurn ? { ownTurn: true } : {}),
-        ...((i === mineAt ? isServerPing : g.serverPing === true) ? { serverPing: true } : {}),
-        ...((i === mineAt ? isBgWake : g.bgWake === true) ? { bgWake: true } : {}),
+        ...(jobServerPing ? { serverPing: true } : {}),
+        ...(jobBgWake ? { bgWake: true } : {}),
+        ...((jobServerPing || jobBgWake) ? { admittedStopSeq } : {}),
         ...(Number.isSafeInteger(seq) && i === mineAt ? { inputSeq: seq } : {}),
         ...(owner && Number.isSafeInteger(opts.ownerActionSeq) && i === mineAt ? { ownerActionSeq: opts.ownerActionSeq } : {}),
         ...(provenance.ownerInput && i === mineAt ? { ownerInput: seq, ...(opts.resendOwnerInput ? { ownerResend: true } : {}) } : {}),
@@ -3871,6 +3881,7 @@ export class Runner {
     const [first, ...rest] = jobs;
     if (live?.inflight > 0 && !behind) {
       try { first.run(); } catch (err) {
+        first.deliveryResult = 'failed';
         if (first.ownerInput === undefined) throw err;
         this._settleOwnerInput(id, first.ownerInput, false);
         this.store.append(id, 'error', { message: err.message });
@@ -3878,7 +3889,7 @@ export class Runner {
     } // steering a running turn: it already holds its slot
     else this._admit(first);
     for (const job of rest) this._admit(job); // queued behind `first` (same agent): each waits for the turn before it to end
-    return finish(seq);
+    return finish(seq, jobs[mineAt]);
   }
 
   _compactGuardAuthorityOk(fold, guard) {
@@ -3975,13 +3986,14 @@ export class Runner {
       pending: () => this._fold(job.id)?.ownerInputs.get(job.ownerInput)?.undelivered === false,
       settle: (delivered) => this._settleOwnerInput(job.id, job.ownerInput, delivered),
     };
-    if (ownerReceipt && !ownerReceipt.pending()) return;
-    if ((job.serverPing === true || job.bgWake === true) && this._isOwnerStopped(job.id)) {
+    if (ownerReceipt && !ownerReceipt.pending()) { job.deliveryResult = 'dropped'; return; }
+    if ((job.serverPing === true || job.bgWake === true) && (this._isOwnerStopped(job.id) || this._isPreStopAutoWake(job))) {
       if (job.upTo !== undefined) this._consumed(job, 'dropped');
       else if (Number.isSafeInteger(job.inputSeq)) {
         try { this.store.append(job.id, 'inputs-consumed', { upTo: job.inputSeq, seqs: [job.inputSeq], how: 'dropped', ...wakeRecord(job) }); } catch { /* log gone */ }
       }
       this._restoreStatusAfterDrop(job.id);
+      job.deliveryResult = 'dropped';
       return;
     }
     if (this._isQueuedOwnerJobSupersededByStop(job)) {
@@ -3991,6 +4003,7 @@ export class Runner {
         try { this.store.append(job.id, 'inputs-consumed', { upTo: job.inputSeq, seqs: [job.inputSeq], how: 'dropped', ...wakeRecord(job) }); } catch { /* log gone */ }
       }
       this._restoreStatusAfterDrop(job.id);
+      job.deliveryResult = 'dropped';
       return;
     }
     if (ownerReceipt) {
@@ -3998,6 +4011,7 @@ export class Runner {
       if (current.exit || current.archived || isRetiredMeta(current.meta) ||
         (job.ownerResend && !this._isCurrentOwnerCoordinator(job.id, current.ownerInputs.get(job.ownerInput), { dispatching: true }))) {
         ownerReceipt.settle(false);
+        job.deliveryResult = 'dropped';
         return;
       }
     }
@@ -4043,13 +4057,120 @@ export class Runner {
     this._consumed(job); // idea-869: before the hand-off (a send that throws goes to _failJob, which drops them all the same)
     if (entry && Number.isSafeInteger(job.compactInputSeq)) entry.activeCompactInputSeq = job.compactInputSeq;
     try {
-      this._deliver(entry, job.text, job.images ?? [], ownerReceipt);
+      const delivered = this._deliverWithOwnerConfirm(job, entry, job.text, job.images ?? [], ownerReceipt);
+      if (!delivered && entry && Number.isSafeInteger(job.compactInputSeq) && entry.activeCompactInputSeq === job.compactInputSeq) {
+        entry.activeCompactInputSeq = null;
+      }
     } catch (err) {
       if (entry && Number.isSafeInteger(job.compactInputSeq) && entry.activeCompactInputSeq === job.compactInputSeq) {
         entry.activeCompactInputSeq = null;
       }
       throw err;
     }
+  }
+
+  _deliverWithOwnerConfirm(job, entry, text, images = [], ownerReceipt) {
+    const orderedOwnerSeq = job.owner === true && Number.isSafeInteger(job.ownerActionSeq) ? job.ownerActionSeq : null;
+    let clearedStop = null;
+    if (orderedOwnerSeq !== null && this.store.exists(job.id)) {
+      const st = this._getOwnerOrder(job.id);
+      if (st.latestStopSeq > orderedOwnerSeq) {
+        ownerReceipt?.settle(false);
+        job.deliveryResult = 'dropped';
+        return false;
+      }
+      if (this._isOwnerStopped(job.id)) {
+        const cur = projectedLabels(this._fold(job.id)?.meta);
+        const prevStopped = String(cur[OWNER_STOPPED_LABEL] ?? '').trim();
+        if (prevStopped) {
+          const prevSeqRaw = String(cur[OWNER_ACTION_SEQ_LABEL] ?? '').trim();
+          const nextSeq = Math.max(orderedOwnerSeq, parseOwnerActionSeq(prevSeqRaw));
+          this.store.append(job.id, 'meta', {
+            patch: { labels: { [OWNER_STOPPED_LABEL]: '', [OWNER_ACTION_SEQ_LABEL]: String(nextSeq) } },
+          });
+          clearedStop = { prevStopped, prevSeqRaw };
+        }
+      }
+    }
+    const restoreClearedStop = () => {
+      if (!clearedStop) return;
+      try {
+        const cur = projectedLabels(this._fold(job.id)?.meta);
+        if (!String(cur[OWNER_STOPPED_LABEL] ?? '').trim()) {
+          this.store.append(job.id, 'meta', {
+            patch: {
+              labels: {
+                [OWNER_STOPPED_LABEL]: clearedStop.prevStopped,
+                ...(clearedStop.prevSeqRaw ? { [OWNER_ACTION_SEQ_LABEL]: clearedStop.prevSeqRaw } : {}),
+              },
+            },
+          });
+        }
+      } catch { /* log gone */ }
+    };
+    let delivered;
+    try {
+      delivered = this._deliver(entry, text, images, ownerReceipt);
+    } catch (err) {
+      restoreClearedStop();
+      job.deliveryResult = 'failed';
+      throw err;
+    }
+    if (!delivered) {
+      restoreClearedStop();
+      ownerReceipt?.settle(false);
+      job.deliveryResult = 'failed';
+      return false;
+    }
+    job.deliveryResult = 'delivered';
+    if (orderedOwnerSeq !== null && this.store.exists(job.id)) {
+      const st = this._getOwnerOrder(job.id);
+      if (st.latestStopSeq <= orderedOwnerSeq) {
+        if (orderedOwnerSeq > st.latestResumeSeq) st.latestResumeSeq = orderedOwnerSeq;
+        if (clearedStop) st.lastClear = { seq: orderedOwnerSeq, prev: clearedStop.prevStopped };
+      }
+    }
+    return true;
+  }
+
+  _isPreStopAutoWake(job) {
+    if (!job || (job.serverPing !== true && job.bgWake !== true)) return false;
+    if (!this.store.exists(job.id)) return false;
+    let fold = null;
+    try { fold = this._fold(job.id); } catch { return false; }
+    const stopEventSeq = fold?.ownerStopEventSeq ?? 0;
+    if (stopEventSeq > 0) {
+      const wakeSeq = Number.isSafeInteger(job.inputSeq) ? job.inputSeq : (Number.isSafeInteger(job.upTo) ? job.upTo : null);
+      if (wakeSeq === null || wakeSeq <= stopEventSeq) return true;
+    }
+    const st = this._getOwnerOrder(job.id);
+    if (Number.isSafeInteger(job.admittedStopSeq) && st.latestStopSeq > job.admittedStopSeq) return true;
+    return false;
+  }
+
+  _discardPreStopAutoWakes(id) {
+    if (!this.store.exists(id)) return 0;
+    let f = null;
+    try { f = this._fold(id); } catch { return 0; }
+    const pending = f?.pending;
+    if (!Array.isArray(pending) || !pending.length) return 0;
+    const stopped = this._isOwnerStopped(id);
+    const stopEventSeq = f?.ownerStopEventSeq ?? 0;
+    if (!stopped && stopEventSeq <= 0) return 0;
+    const stale = pending.filter((p) => (p.serverPing === true || p.origin === 'bg-wake') && (stopped || !Number.isSafeInteger(p.seq) || p.seq <= stopEventSeq));
+    if (!stale.length) return 0;
+    const seqs = stale.map((p) => p.seq).filter(Number.isSafeInteger);
+    try {
+      if (seqs.length === stale.length) {
+        this.store.append(id, 'inputs-consumed', { upTo: Math.max(...seqs), seqs, how: 'dropped', ...wakeRecord(...stale) });
+      } else if (stale.length === pending.length) {
+        this.store.append(id, 'inputs-consumed', { how: 'dropped', ...wakeRecord(...stale) });
+      } else if (seqs.length) {
+        this.store.append(id, 'inputs-consumed', { upTo: Math.max(...seqs), seqs, how: 'dropped', ...wakeRecord(...stale) });
+      }
+    } catch { /* log gone */ }
+    if ((this._fold(id)?.pending?.length ?? 0) === 0) this._restoreStatusAfterDrop(id);
+    return stale.length;
   }
 
   _settleOwnerInput(id, input, delivered) {
@@ -4355,9 +4476,9 @@ export class Runner {
     if (ifClosed !== undefined && typeof ifClosed !== 'boolean') throw new Error('ifClosed must be a boolean');
     if (ownerAction !== undefined) {
       if (!ownerAction || typeof ownerAction !== 'object' || Array.isArray(ownerAction)
-        || (ownerAction.kind !== 'stop' && ownerAction.kind !== 'resume')
+        || (ownerAction.kind !== 'stop' && ownerAction.kind !== 'resume' && ownerAction.kind !== 'restore-stop')
         || !Number.isSafeInteger(ownerAction.seq) || ownerAction.seq <= 0) {
-        throw Object.assign(new Error('ownerAction must be { kind: "stop" | "resume", seq: positive integer }'), { status: 400 });
+        throw Object.assign(new Error('ownerAction must be { kind: "stop" | "resume" | "restore-stop", seq: positive integer }'), { status: 400 });
       }
     }
     const firstClass = Object.keys(labels).filter((k) => FIRST_CLASS_LABELS.includes(k));
@@ -4370,7 +4491,8 @@ export class Runner {
     } : {});
     if (ownerAction) {
       if ((ownerAction.kind === 'stop' && st.latestResumeSeq > ownerAction.seq)
-        || (ownerAction.kind === 'resume' && st.latestStopSeq > ownerAction.seq)) {
+        || (ownerAction.kind === 'resume' && st.latestStopSeq > ownerAction.seq)
+        || (ownerAction.kind === 'restore-stop' && st.latestResumeSeq >= ownerAction.seq)) {
         return { applied: false, superseded: true, ...ownerMeta() };
       }
       if (ownerAction.seq > st.seq) st.seq = ownerAction.seq;
@@ -4397,7 +4519,7 @@ export class Runner {
         )
       : null;
     const nextPatchLabels = Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, String(v)]));
-    if (ownerAction) {
+    if (ownerAction && ownerAction.kind !== 'restore-stop') {
       const nextSeq = Math.max(ownerAction.seq, parseOwnerActionSeq(cur[OWNER_ACTION_SEQ_LABEL]));
       nextPatchLabels[OWNER_ACTION_SEQ_LABEL] = String(nextSeq);
       if (ownerAction.kind === 'resume') {

@@ -72,7 +72,7 @@ export function newFold() {
 //     finds own inputs no job carries re-queues them on the agent's next resume or send (_owedOwn), so each is delivered once
 //     and none is left to replay on a later queued restart (recoverQueued replays `pending` whole when the log ends queued).
 function newSpecFold() {
-  return { seqMono: true, archived: false, park: null, refused: null, stopped: null, lastStatus: null, lastState: null, pending: [], ownerInputs: new Map() };
+  return { seqMono: true, archived: false, park: null, refused: null, stopped: null, lastStatus: null, lastState: null, pending: [], ownerInputs: new Map(), ownerStopEventSeq: 0 };
 }
 
 /**
@@ -190,6 +190,9 @@ export function foldEvent(st, e) {
     if (st.offered?.efforts?.length && e.patch?.model !== undefined && e.patch.model !== (st.meta.model ?? st.created?.model)) {
       st.offered = { ...st.offered, efforts: [] };
     }
+    if (e.patch?.labels && Object.hasOwn(e.patch.labels, 'vs.owner-stopped') && String(e.patch.labels['vs.owner-stopped'] ?? '').trim() !== '') {
+      if (Number.isSafeInteger(e.seq) && e.seq > (st.ownerStopEventSeq ?? 0)) st.ownerStopEventSeq = e.seq;
+    }
     Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
   }
   else if (e.type === 'session') {
@@ -216,7 +219,7 @@ export function saveFold(st) {
     perms: [...st.perms], tools: [...st.tools], meta: st.meta, sessionId: st.sessionId, offered: st.offered,
     ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}),
     archivedAt: st.archivedAt, exit: st.exit, offset: st.offset,
-    seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending, ownerInputs: [...st.ownerInputs],
+    seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending, ownerInputs: [...st.ownerInputs], ownerStopEventSeq: st.ownerStopEventSeq ?? 0,
   };
 }
 
@@ -269,6 +272,8 @@ export function loadFold(o) {
   if (!pairs(o.ownerInputs) || !o.ownerInputs.every(([seq, input]) =>
     Number.isSafeInteger(seq) && typeof input.text === 'string' && typeof input.team === 'string' && typeof input.lane === 'string' && typeof input.undelivered === 'boolean')) throw new Error('bad owner input fold');
   st.ownerInputs = new Map(o.ownerInputs);
+  if (!Number.isSafeInteger(o.ownerStopEventSeq) || o.ownerStopEventSeq < 0) throw new Error('bad spec fold');
+  st.ownerStopEventSeq = o.ownerStopEventSeq;
   return st;
 }
 

@@ -2760,14 +2760,15 @@ export class RunnerBackend {
       }
       return prev;
     };
-    const isDeliveredResult = (result) =>
+    const isAcceptedResult = (result) =>
       result?.ok !== false && result?.delivered !== false && result?.undelivered !== true && !result?.redirectedTo;
+    const isDeliveredResult = (result) => isAcceptedResult(result) && result?.queued !== true;
     const deliverWithStopGuard = async (deliverFn) => {
       assertNotSupersededByStop();
       const result = await deliverFn();
       const latestStopSeq = this._latestOwnerStopSeq?.get(id) ?? 0;
       if (ownerResumeSeq && latestStopSeq > ownerResumeSeq) {
-        if (isDeliveredResult(result) && !this._hasLaterOwnerResume(id, latestStopSeq)) {
+        if (isAcceptedResult(result) && !this._hasLaterOwnerResume(id, latestStopSeq)) {
           try {
             await this.rc.request(
               "POST",
@@ -2862,10 +2863,12 @@ export class RunnerBackend {
               const restored = await this.updateLabelsIf(id, {
                 labels: { [OWNER_STOPPED_LABEL]: entry.prevOwnerStopped },
                 ifLabels: { [OWNER_STOPPED_LABEL]: [""] },
+                ...(sharedOwnerOrder && entry.maxResumeSeq > 0 ? { ownerAction: { kind: "restore-stop", seq: entry.maxResumeSeq } } : {}),
               }).catch((e) => {
                 console.warn(`[vibesquad] restore owner-stopped ${id}: ${e?.message ?? e}`);
                 return null;
               });
+              this._syncOwnerOrder(id, restored);
               if (restored?.applied) (this._ownerStoppedIds ??= new Set()).add(id);
             } finally {
               entry.restoring = false;
@@ -2929,7 +2932,7 @@ export class RunnerBackend {
         return this.rc.request("POST", `/agents/${encodeURIComponent(id)}/input`, bodyToSend, as);
       })));
       // L1: only stamp vs.rules-hash when the runner accepted delivery to this agent (never on undelivered/dropped/redirected sends).
-      const delivered = isDeliveredResult(result);
+      const delivered = isAcceptedResult(result);
       if (refresh.inject && delivered) {
         if (refresh.compactSeq !== undefined) {
           const prevInvalidated = this._rulesCompactInvalidatedSeq.get(id);
