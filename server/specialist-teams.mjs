@@ -648,6 +648,7 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
   const outcomeTs = inputTs.state === "valid" ? new Date(inputTs.ms).toISOString() : ts;
   let shouldAutoClose = false;
   let alreadyClosed = false;
+  let stale = false;
   let snapshot = null;
 
   await withFileLock(file, () => {
@@ -659,6 +660,12 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
 
     if (team.state === "closed") {
       alreadyClosed = true;
+      snapshot = clone(team);
+      return;
+    }
+
+    if (inputTs.state === "valid" && isStaleLiveOutcome(member, outcomeInput)) {
+      stale = true;
       snapshot = clone(team);
       return;
     }
@@ -698,6 +705,9 @@ export async function recordSpecialistMemberOutcome(scope, teamRecordId, memberR
 
   if (alreadyClosed) {
     return { team: snapshot, autoClosed: false, archivedAgents: [], archiveErrors: [] };
+  }
+  if (stale) {
+    return { team: snapshot, autoClosed: false, stale: true, archivedAgents: [], archiveErrors: [] };
   }
 
   let archivedAgents = [];
@@ -1240,6 +1250,9 @@ export async function recordChatDelegationOutcome(scope, agentId, outcomeInput =
     if (sameStatus && sameFinal && !hasStrictlyNewerTs && !(opts.settleTerminal !== false && terminalTeamOutcome(team))) {
       return { team, autoClosed: false, idempotent: true };
     }
+    if (outcomeTs.state === "valid" && isStaleLiveOutcome(member, outcomeInput)) {
+      return { team, autoClosed: false, stale: true };
+    }
     return await recordSpecialistMemberOutcome(scope, team.id, id, outcomeInput, {
       ...opts,
       autoClose: opts.autoClose !== false,
@@ -1361,7 +1374,22 @@ function extractReportTimestamp(report) {
  * - When the member is still running, reject replays with a valid timestamp predating
  *   member.startedAt while preserving legacy untimestamped running-member replays.
  */
-function isFreshOutcomeReplay(member, report) {
+function isStaleLiveOutcome(member, outcomeInput) {
+  const reportTs = extractReportTimestamp(outcomeInput);
+  if (reportTs.state !== "valid") return false;
+  const startedMs = member.startedAt ? parseStrictTimestampMs(member.startedAt) : null;
+  if (member.startedAt && startedMs === null) return true;
+  if (startedMs !== null && reportTs.ms < startedMs) return true;
+  if (member.status !== "running") {
+    const completedMs = parseStrictTimestampMs(member.completedAt);
+    if (completedMs === null) return true;
+    const baselineMs = startedMs !== null ? Math.max(completedMs, startedMs) : completedMs;
+    return reportTs.ms < baselineMs;
+  }
+  return false;
+}
+
+export function isFreshOutcomeReplay(member, report) {
   const reportTs = extractReportTimestamp(report);
   if (reportTs.state === "ambiguous") return false;
 
@@ -1386,8 +1414,11 @@ function isFreshOutcomeReplay(member, report) {
  * Guard boot/recovery replay of a "done" report against overriding a newer failure:
  * - Reject when the live runner snapshot is currently in error/failed/abandoned/cancelled.
  * - Enforce the same strict freshness baseline as isFreshOutcomeReplay.
+ * @param {any} member
+ * @param {any} report
+ * @param {any} [agent]
  */
-function isFreshDoneReplay(member, report, agent = null) {
+export function isFreshDoneReplay(member, report, agent = null) {
   if (agent && typeof agent === "object") {
     const st = lower(agent.status);
     if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") {
