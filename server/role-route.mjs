@@ -544,7 +544,7 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
     });
     // The flags-only API has no numeric margins. Preserve its known/unknown
     // partition and chain ties without assigning a synthetic usage percentage.
-    const { pick, ...decision } = rankSpill(candidates, { role: found?.key, useScores, useOwnerChain: useScores || legacy, slots, modality, exclusions, unknownSet, now, lookup });
+    const { pick, ...decision } = rankSpill(candidates, { role: found?.key, useScores, useOwnerChain: useScores || legacy, customOrder, slots, modality, exclusions, unknownSet, now, lookup });
     spill = decision;
     if (pick) {
       provider = pick.pool;
