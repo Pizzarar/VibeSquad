@@ -34,7 +34,7 @@ import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole, isLiveAgent, isRetiredRole, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner } from "../identity.mjs";
 import { tokenFlagClearOps } from "../token-flag.mjs";
-import { claimPendingHoldCloses, markHoldNoticeClosed, noteLaneSpawnOutcome, releaseHoldNoticeClose } from "../spawn-streak.mjs";
+import { HOLD_CLOSE_MAX_ATTEMPTS, claimPendingHoldCloses, markHoldNoticeClosed, noteLaneSpawnOutcome, releaseHoldNoticeClose } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
 import { boundHeadText, maskPemBlocks, redactSecrets } from "../../runner/redact-secrets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
@@ -3713,7 +3713,24 @@ export class RunnerBackend {
           }, { homeDir });
           await markHoldNoticeClosed({ team: spawnOutcome.team, lane: spawnOutcome.lane, decisionId: n.decisionId }, fileOpts);
         } catch (err) {
-          await releaseHoldNoticeClose({ team: spawnOutcome.team, lane: spawnOutcome.lane, decisionId: n.decisionId, error: err?.message ?? String(err) }, fileOpts);
+          const errText = String(err?.message ?? err).replace(/\s+/g, " ").slice(0, 160);
+          const exhausted = (Number(n.attempts) || 0) >= HOLD_CLOSE_MAX_ATTEMPTS;
+          await releaseHoldNoticeClose({ team: spawnOutcome.team, lane: spawnOutcome.lane, decisionId: n.decisionId, error: errText, ...(exhausted ? { prune: true } : {}) }, fileOpts);
+          if (exhausted) {
+            const laneId = n.lane || spawnOutcome.lane;
+            const teamId = n.team || spawnOutcome.team;
+            const blockerText = `Spawn hold close gave up for ${n.decisionId} on lane ${laneId} after ${HOLD_CLOSE_MAX_ATTEMPTS} attempts (last error: ${errText || "unknown"}). Close the Decision Desk card manually.`;
+            console.warn(`[vibesquad] ${blockerText}`);
+            try {
+              appendLog({
+                teamId,
+                laneId,
+                agent: "vibesquad-server",
+                type: "blocker",
+                text: blockerText,
+              }, { homeDir });
+            } catch { /* log itself may be unwritable; console.warn already fired */ }
+          }
         }
       }
     } catch { /* best effort: never break handleLogEvent */ }

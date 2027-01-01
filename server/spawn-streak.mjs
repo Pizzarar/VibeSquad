@@ -222,8 +222,9 @@ export async function claimPendingHoldCloses({ team, lane, now = Date.now(), max
           continue;
         }
         changed = true;
-        next.push({ ...n, closingUntil: now + leaseMs, attempts: attempts + 1 });
-        claimed.push({ decisionId: n.decisionId, agent: n.agent, ...(n.team ? { team: n.team } : {}), ...(n.lane ? { lane: n.lane } : {}) });
+        const nextAttempts = attempts + 1;
+        next.push({ ...n, closingUntil: now + leaseMs, attempts: nextAttempts });
+        claimed.push({ decisionId: n.decisionId, agent: n.agent, attempts: nextAttempts, ...(n.team ? { team: n.team } : {}), ...(n.lane ? { lane: n.lane } : {}) });
       }
       if (!changed) return doc;
       return { lanes: { ...lanes, [key]: { ...rec, ...(next.length ? { pendingCloses: next } : { pendingCloses: undefined }) } } };
@@ -234,8 +235,9 @@ export async function claimPendingHoldCloses({ team, lane, now = Date.now(), max
   return claimed;
 }
 
-/** Release an in-flight pendingCloses lease after a failed append so a later completed outcome can retry (within maxAttempts). Never rejects. */
-export async function releaseHoldNoticeClose({ team, lane, decisionId, error = "" }, { file = spawnStreakPath() } = {}) {
+/** Release an in-flight pendingCloses lease after a failed append so a later completed outcome can retry (within maxAttempts).
+ *  When `prune` is true or `attempts >= maxAttempts`, drops the entry from pendingCloses (without marking closedNotices). Never rejects. */
+export async function releaseHoldNoticeClose({ team, lane, decisionId, error = "", prune = false, maxAttempts = HOLD_CLOSE_MAX_ATTEMPTS }, { file = spawnStreakPath() } = {}) {
   const id = String(decisionId ?? "").trim();
   if (!DECISION_ID_RE.test(id) || offLimits(file)) return false;
   let updated = false;
@@ -248,14 +250,19 @@ export async function releaseHoldNoticeClose({ team, lane, decisionId, error = "
       const prev = validNotices(rec.pendingCloses);
       let changed = false;
       const errText = String(error ?? "").replace(/\s+/g, " ").slice(0, 160);
-      const next = prev.map((n) => {
-        if (n.decisionId !== id) return n;
+      const next = [];
+      for (const n of prev) {
+        if (n.decisionId !== id) {
+          next.push(n);
+          continue;
+        }
         changed = true;
-        return { ...n, closingUntil: undefined, ...(errText ? { lastError: errText } : {}) };
-      });
+        if (prune || (maxAttempts > 0 && (Number(n.attempts) || 0) >= maxAttempts)) continue;
+        next.push({ ...n, closingUntil: undefined, ...(errText ? { lastError: errText } : {}) });
+      }
       if (!changed) return doc;
       updated = true;
-      return { lanes: { ...lanes, [key]: { ...rec, pendingCloses: next } } };
+      return { lanes: { ...lanes, [key]: { ...rec, ...(next.length ? { pendingCloses: next } : { pendingCloses: undefined }) } } };
     }, { fallback: { lanes: {} } });
   } catch {
     return false;

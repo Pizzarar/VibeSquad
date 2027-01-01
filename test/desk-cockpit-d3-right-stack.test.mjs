@@ -55,6 +55,17 @@ test("idea-3134: only vibesquad-server Scratch budget / Disk low sweep-apply car
   assert.deepEqual(rightStackDecisions(items, "studio"), [items[1], items[2]]);
 });
 
+test("idea-4642 M1: vibesquad-server money-gate cards show in the right stack without un-hiding other server notices", () => {
+  const items = [
+    { squad: "Studio", askerId: "vibesquad-server", gate: "money", structured: false, ask: "SPAWN HOLD lane feat: Insufficient credits" },
+    { squad: "Studio", askerId: "vibesquad-server", gate: "none", structured: false, ask: "Daemon status" },
+    { squad: "Studio", askerId: "vibesquad-server", structured: false, ask: "Disk low on C: 2.0 GB free" },
+    { squad: "Studio", askerId: "vibesquad-server", gate: "money", structured: false, ask: "Scratch budget exceeded (Studio): old builds" },
+    { squad: "Studio", askerId: "plugin", gate: "money", structured: false, ask: "No eligible pool for Review" },
+  ];
+  assert.deepEqual(rightStackDecisions(items, "studio"), [items[0]]);
+});
+
 test("one-tap results require an acknowledgement for the selected decision", () => {
   assert.equal(rightStackAnswerError("1", { results: [{ id: "1", status: "delivered" }] }), null);
   assert.equal(rightStackAnswerError("1", { results: [{ id: "1", already: true }] }), null);

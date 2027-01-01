@@ -711,7 +711,49 @@ test("idea-4642 L1: legacy owner-authored ('you') money card closes as vibesquad
   assert.equal(closeEntry.agent, "vibesquad-server", "must never write automatic close as owner");
   assert.equal(openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: loggedEntries }], agents: [], teams: TEAMS }).length, 0);
   // Button-only approval cards must never be closable by vibesquad-server.
-  assert.equal(mayCloseItem("vibesquad-server", { id: cardId, squad: "mx", lane: "feat", askerId: "you", buttonOnly: true }, { byId: new Map(), teams: TEAMS, ownerNames: ["you"] }), false);
+  assert.equal(mayCloseItem("vibesquad-server", { id: cardId, squad: "mx", lane: "feat", askerId: "you", gate: "money", rawText: "SPAWN HOLD lane feat: legacy card", buttonOnly: true }, { byId: new Map(), teams: TEAMS, ownerNames: ["you"], squad: "mx" }), false);
+});
+
+test("idea-4642 M2: vibesquad-server may only close same-Squad SPAWN HOLD money cards asked by vibesquad-server or owner", () => {
+  const ctx = { byId: new Map(), teams: TEAMS, ownerNames: ["you"], squad: "mx" };
+  const base = { id: `ny-${"e".repeat(20)}`, squad: "mx", lane: "feat", askerId: "vibesquad-server", gate: "money", rawText: "SPAWN HOLD lane feat: last 3 worker spawns failed" };
+  // Allowed: vibesquad-server or owner name, gate money, SPAWN HOLD text, same Squad.
+  assert.equal(mayCloseItem("vibesquad-server", base, ctx), true);
+  assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId: "you" }, ctx), true);
+  // Negative: secrets, delete, tierA-security, another Squad (and missing squad), non-spawn-hold money card.
+  for (const askerId of ["vibesquad-server", "you"]) {
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId, gate: "secrets" }, ctx), false, `secrets (${askerId})`);
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId, gate: "delete" }, ctx), false, `delete (${askerId})`);
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId, gate: "tierA-security" }, ctx), false, `tierA (${askerId})`);
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId, squad: "other" }, ctx), false, `other squad (${askerId})`);
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId }, { byId: new Map(), teams: TEAMS, ownerNames: ["you"] }), false, `missing squad (${askerId})`);
+    assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId, rawText: "Approve billing invoice #42" }, ctx), false, `non-spawn-hold money (${askerId})`);
+  }
+  assert.equal(mayCloseItem("vibesquad-server", { ...base, askerId: "rn-worker1" }, ctx), false, "agent-asked card");
+  assert.equal(mayCloseItem("vibesquad-server", base, { ...ctx, byId: new Map([["vibesquad-server", { id: "vibesquad-server" }]]) }), false, "registered agent with reserved id");
+
+  // Verify end-to-end through openDecisions: vibesquad-server decision --closes cannot close forbidden cards.
+  const home = spawnHome();
+  const secretsCard = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "vibesquad-server", type: "needs-you", gate: "secrets", text: "SPAWN HOLD lane feat: rotate key" }, { homeDir: home }).entry;
+  const deleteCard = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "you", type: "needs-you", gate: "delete", text: "SPAWN HOLD lane feat: drop table" }, { homeDir: home }).entry;
+  const tierACard = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "you", type: "needs-you", gate: "tierA-security", text: "SPAWN HOLD lane feat: auth policy" }, { homeDir: home }).entry;
+  const invoiceCard = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "vibesquad-server", type: "needs-you", gate: "money", text: "Approve billing invoice #42" }, { homeDir: home }).entry;
+  const otherSquadCard = appendVsLogEntry({ teamId: "other", laneId: "feat", agent: "vibesquad-server", type: "needs-you", gate: "money", text: "SPAWN HOLD lane feat: other squad" }, { homeDir: home }).entry;
+  const mxCards = [secretsCard, deleteCard, tierACard, invoiceCard];
+  const ids = [
+    ...mxCards.map((e) => openDecisions({ squads: [{ id: "mx", name: "Matrix", entries: [e] }], agents: [], teams: TEAMS })[0].id),
+    openDecisions({ squads: [{ id: "other", name: "Other", entries: [otherSquadCard] }], agents: [], teams: TEAMS })[0].id,
+  ];
+  const closeEntry = appendVsLogEntry({ teamId: "mx", laneId: "feat", agent: "vibesquad-server", type: "decision", text: "auto close attempt", closes: ids }, { homeDir: home }).entry;
+  const stillOpen = openDecisions({
+    squads: [
+      { id: "mx", name: "Matrix", entries: [...mxCards, closeEntry] },
+      { id: "other", name: "Other", entries: [otherSquadCard] },
+    ],
+    agents: [],
+    teams: TEAMS,
+  });
+  assert.equal(stillOpen.length, 5, "all five protected cards must stay open");
 });
 
 test("idea-4642 L2: clear-before-record race queues notice to pendingCloses and closes once; replay after close is ignored", async () => {
@@ -876,19 +918,54 @@ test("idea-4643 L3: failed outcomes do not retry pendingCloses, and persistent f
   rb.spawnStreakFile = file;
   rb.homeDir = home;
   let attempts = 0;
-  rb.appendLog = () => { attempts++; throw new Error("disk full"); };
+  let blockerAttempts = 0;
+  rb.appendLog = (entry) => {
+    if (entry.type === "decision") attempts++;
+    if (entry.type === "blocker") blockerAttempts++;
+    throw new Error("disk full");
+  };
 
   // Failed outcomes must not retry pendingCloses.
   await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-f1", outcome: "failed", error: "boom" });
   await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: "rn-f2", outcome: "failed", error: "boom" });
   assert.equal(attempts, 0);
 
-  // Completed outcomes retry only up to HOLD_CLOSE_MAX_ATTEMPTS.
+  // Completed outcomes retry only up to HOLD_CLOSE_MAX_ATTEMPTS, then prune the entry and log a blocker (L1).
   for (let i = 1; i <= HOLD_CLOSE_MAX_ATTEMPTS + 2; i++) {
     await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: `rn-ok${i}`, outcome: "completed" });
   }
   assert.equal(attempts, HOLD_CLOSE_MAX_ATTEMPTS);
+  assert.equal(blockerAttempts, 1);
   const rec = JSON.parse(readFileSync(file, "utf8")).lanes["mx:feat"];
-  assert.equal(rec.pendingCloses?.[0]?.attempts, HOLD_CLOSE_MAX_ATTEMPTS);
+  assert.equal(rec.pendingCloses, undefined, "exhausted entry must be pruned from pendingCloses");
+  assert.equal(rec.closedNotices?.includes(cardId) ?? false, false, "unclosed card must not be marked closed");
   assert.equal(await releaseHoldNoticeClose({ team: "mx", lane: "missing", decisionId: cardId }, { file }), false);
+
+  // When only the decision close write fails and blocker logging works, one blocker with lastError is logged and pruned.
+  const card2 = `ny-${"f".repeat(20)}`;
+  writeFileSync(file, JSON.stringify({
+    lanes: {
+      "mx:feat": {
+        fails: [], ok: [], trips: 0, heldUntil: 0,
+        pendingCloses: [{ decisionId: card2, agent: "vibesquad-server", team: "mx", lane: "feat" }],
+      },
+    },
+  }));
+  const blockers = [];
+  let closeAttempts = 0;
+  rb.appendLog = (entry) => {
+    if (entry.type === "decision") { closeAttempts++; throw new Error("permission denied on close"); }
+    if (entry.type === "blocker") blockers.push(entry);
+    return { entry };
+  };
+  for (let i = 1; i <= HOLD_CLOSE_MAX_ATTEMPTS + 1; i++) {
+    await rb._noteSpawnOutcome({ team: "mx", lane: "feat", agentId: `rn-b${i}`, outcome: "completed" });
+  }
+  assert.equal(closeAttempts, HOLD_CLOSE_MAX_ATTEMPTS);
+  assert.equal(blockers.length, 1);
+  assert.match(blockers[0].text, new RegExp(card2));
+  assert.match(blockers[0].text, /permission denied on close/);
+  const rec2 = JSON.parse(readFileSync(file, "utf8")).lanes["mx:feat"];
+  assert.equal(rec2.pendingCloses, undefined);
+  assert.equal(rec2.closedNotices?.includes(card2) ?? false, false);
 });

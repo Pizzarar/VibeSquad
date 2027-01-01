@@ -120,6 +120,7 @@ export type DecisionItem = {
   lean?: string;
   alts?: string[];
   kind?: DecisionKind | string;
+  gate?: string;
   structured?: boolean;
   action?: { verb: string; args: Record<string, unknown> };
   actionStarted?: boolean;
