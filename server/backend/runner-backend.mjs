@@ -2624,6 +2624,27 @@ export class RunnerBackend {
         } catch (revErr) {
           const redirectedTo = revErr?.successorId ?? revErr?.winnerId;
           if (REDIRECT_REVIVE_CODES.has(revErr?.code) && redirectedTo && !opts.senderId && !opts.caller && !opts.skipRedirect) {
+            if (opts.serverPing === true) {
+              let redirTarget = null;
+              try {
+                const r = await this.fetchAgent(redirectedTo);
+                redirTarget = r && typeof r === "object" ? ("agent" in r ? r.agent : r) : null;
+              } catch {
+                redirTarget = null;
+              }
+              if (!redirTarget || typeof redirTarget !== "object") {
+                const lookupErr = new Error(`cannot redirect serverPing to ${redirectedTo}: target lookup unavailable`);
+                lookupErr.code = "TARGET_LOOKUP_UNAVAILABLE";
+                lookupErr.redirectedTo = redirectedTo;
+                throw lookupErr;
+              }
+              if (String(redirTarget?.labels?.[OWNER_STOPPED_LABEL] ?? "").trim()) {
+                const stopErr = new Error(`cannot redirect serverPing to ${redirectedTo}: target is owner-stopped`);
+                stopErr.code = "OWNER_STOPPED";
+                stopErr.redirectedTo = redirectedTo;
+                throw stopErr;
+              }
+            }
             const delivered = await this.sendAgentPrompt(redirectedTo, text, { ...opts, skipRedirect: true });
             return { ...(delivered && typeof delivered === "object" ? delivered : {}), redirectedTo };
           }

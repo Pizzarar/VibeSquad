@@ -37,8 +37,71 @@ export const vsHome = (env = process.env) => env.VIBESQUAD_HOME || path.join(os.
 
 const MIN_EVERY_MS = 10_000;
 const MAX_LOG_LINES = 200;
+const MAX_SUCCESSOR_HOPS = 8;
+// Auto-pause applies to ALL agent and self schedules with a confirmed dead target,
+// not only former-lead handoff targets (new-agent schedules are excluded).
+const MAX_DEAD_TARGET_FAILURES = 3;
+// Local literal keeps schedules.mjs light (avoids importing runner/runner.mjs at module load).
+const OWNER_STOPPED_LABEL = "vs.owner-stopped";
+const COALESCED_SKIPS = new Set(["legacy-one-chat", "owner-stopped", "target-lookup-unavailable"]);
 const ID_RE = /^sch-[A-Za-z0-9_-]{1,64}$/;
 const FIELDS = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]];
+
+const isFormerLeadRole = (role) => {
+  const r = String(role ?? "").trim().toLowerCase();
+  return r === "former-lead" || r === "old-lead";
+};
+const isOwnerStoppedAgent = (agent) =>
+  Boolean(agent && typeof agent === "object" && String(extractAgentLabels(agent)[OWNER_STOPPED_LABEL] ?? "").trim());
+const DEAD_TARGET_ERROR_CODES = new Set([
+  "RETIRED_NO_SUCCESSOR",
+  "LEAD_ALREADY_LIVE",
+  "LEAD_REVIVE_LOSER",
+  "BUDDY_ALREADY_LIVE",
+  "BUDDY_REVIVE_LOSER",
+  "WORKER_SUPERSEDED",
+]);
+const isNotFoundError = (err) => err?.status === 404 || err?.code === "AGENT_NOT_FOUND";
+const isTransientError = (err, depth = 0) => {
+  if (!err || typeof err !== "object" || depth > 2) return false;
+  if (err.status === 0 || (Number.isFinite(err.status) && err.status >= 500)) return true;
+  if (err.timedOut === true) return true;
+  const code = String(err.code ?? "");
+  if (
+    code === "RUNNER_DOWN" ||
+    code === "VS_SERVER_DOWN" ||
+    code === "WORKTREE_CLEANUP_BUSY" ||
+    code === "ECONNREFUSED" ||
+    code === "ECONNRESET" ||
+    code === "ETIMEDOUT" ||
+    code === "EPIPE" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENOTFOUND" ||
+    code.startsWith("UND_ERR_")
+  ) {
+    return true;
+  }
+  return isTransientError(err.cause, depth + 1);
+};
+const isDeadTargetState = (agent) => {
+  if (!agent || typeof agent !== "object") return false;
+  if (isOwnerStoppedAgent(agent)) return false;
+  const labels = extractAgentLabels(agent);
+  const role = String(labels.role ?? "").trim().toLowerCase();
+  const respawnedAs = String(labels.respawnedAs ?? "").trim();
+  const selfId = String(agent.id ?? "").trim();
+  const hasAutoArchive =
+    Boolean(agent.archivedAt || agent.archived) &&
+    labels["vs.auto-archived"] === "1" &&
+    (role === "lead" ||
+      role === "brainstorm" ||
+      role === "buddy" ||
+      (role === "worker" && !(respawnedAs && respawnedAs !== selfId)));
+  if (hasAutoArchive) return false; // runner-backend can unarchive & revive in place (never former-lead/old-lead)
+  if (agent.archived === true) return true;
+  if (agent.status === "exited" && agent.resumable !== true) return true;
+  return isRetiredAgent(agent.labels ? agent : { ...agent, labels });
+};
 
 function parseField(src, [min, max]) {
   const set = new Set();
@@ -181,6 +244,14 @@ function findHubLane(team) {
 
 function extractAgentLabels(agent) {
   return agent?.labels ?? agent?.config?.labels ?? agent?.meta?.labels ?? {};
+}
+
+function unwrapAgent(r) {
+  if (!r || typeof r !== "object" || Array.isArray(r)) return null;
+  const a = "agent" in r ? r.agent : r;
+  if (!a || typeof a !== "object" || Array.isArray(a)) return null;
+  if (!a.id && !a.status && !a.labels && !a.meta?.labels && !a.config?.labels) return null;
+  return a;
 }
 
 function matchTeamByCwd(cwd, teams) {
@@ -328,6 +399,43 @@ function isDemonstrablyLiveTemporarySpecialist(target, team, laneId, homeDir) {
   return false;
 }
 
+function resolveClassicScope(target, teamsCfg) {
+  if (!target || target.type !== "agent") return null;
+  if (!target.agent) return null;
+  const labels = target.labels ?? extractAgentLabels(target.agent);
+
+  const reg = loadRegistry(teamsCfg);
+  if (reg.faulted) return null;
+
+  const teamId = String(target.team ?? "").trim();
+  const laneId = String(target.lane ?? "").trim();
+  if (!teamId) return null;
+
+  const teamHit = resolveTeam(reg, teamId);
+  if (teamHit.kind !== "found") return null;
+  const team = teamHit.team;
+
+  const rawTeam = String(labels.team ?? "").trim();
+  if (rawTeam) {
+    const rawTeamHit = resolveTeam(reg, rawTeam);
+    if (rawTeamHit.kind !== "found" || rawTeamHit.team.id !== team.id) return null;
+  }
+
+  if (laneId) {
+    const laneHit = resolveLane(reg, team.id, laneId);
+    if (laneHit.kind !== "found") return null;
+    if (effectiveLaneController(laneHit.team, laneHit.lane) !== "classic") return null;
+    return { reg, teamId: laneHit.team.id, laneId: laneHit.lane.id };
+  }
+
+  // Project-only Classic scope (zero manual lanes): allow only when the team has no lanes so an
+  // unlabelled agent in a multi-lane team can never risk an empty-lane redirect across lanes.
+  if (projectControllerOf(team.id, reg) !== "classic") return null;
+  const lanes = Array.isArray(team.lanes) ? team.lanes : [];
+  if (lanes.length !== 0) return null;
+  return { reg, teamId: team.id, laneId: null };
+}
+
 /**
  * Determine whether an `agent`-type schedule target belongs to an unambiguous Classic scope where
  * same-scope successor routing (RunnerBackend revive-redirect) should be preserved.
@@ -341,35 +449,119 @@ export function canRouteClassicSuccessor(target, teamsCfg) {
   const labels = target.labels ?? extractAgentLabels(target.agent);
   const role = String(target.role ?? labels.role ?? "").trim().toLowerCase();
   if (isRetiredRole(role)) return false;
+  return Boolean(resolveClassicScope(target, teamsCfg));
+}
 
-  const reg = loadRegistry(teamsCfg);
-  if (reg.faulted) return false;
+/**
+ * Follow a short `handoff-successor` chain from a Classic `former-lead` target to the single
+ * unambiguous live non-specialist `role=lead` in the exact same canonical team+lane scope.
+ * Returns the successor agentId, or `null` when out of scope, missing/ambiguous labels,
+ * multiple live leads exist, roster cannot be checked, dead, non-lead, cyclic, or past hop cap.
+ */
+function resolveFormerLeadSuccessor(target, teamsCfg, agentsById, allAgents) {
+  if (!target || target.type !== "agent" || !target.agent) return null;
+  if (!agentsById || typeof agentsById.get !== "function") return null;
+  if (!Array.isArray(allAgents)) return null;
 
-  const teamId = String(target.team ?? "").trim();
-  const laneId = String(target.lane ?? "").trim();
-  if (!teamId) return false;
+  const scope = resolveClassicScope(target, teamsCfg);
+  if (!scope || !scope.laneId) return null;
+  const { reg, teamId: expectedTeamId, laneId: expectedLaneId } = scope;
 
-  const teamHit = resolveTeam(reg, teamId);
-  if (teamHit.kind !== "found") return false;
-  const team = teamHit.team;
+  const strictIdentity = (agent) => {
+    const labels = extractAgentLabels(agent);
+    const rawTeam = String(labels.team ?? "").trim();
+    const rawLaneOnly = String(labels.lane ?? "").trim();
+    const rawLeadOnly = String(labels.lead ?? "").trim();
+    const rawLane = rawLaneOnly || rawLeadOnly;
+    const rawRole = String(labels.role ?? "").trim().toLowerCase();
+    if (!rawTeam || !rawLane || !rawRole) return null;
+    const tHit = resolveTeam(reg, rawTeam);
+    if (tHit.kind !== "found") return null;
+    const lHit = resolveLane(reg, tHit.team.id, rawLane);
+    if (lHit.kind !== "found") return null;
+    if (rawLaneOnly && rawLeadOnly && rawLaneOnly !== rawLeadOnly) {
+      const leadHit = resolveLane(reg, tHit.team.id, rawLeadOnly);
+      if (leadHit.kind !== "found" || leadHit.lane.id !== lHit.lane.id) return null;
+    }
+    return { teamId: tHit.team.id, laneId: lHit.lane.id, role: rawRole, labels };
+  };
 
-  const rawTeam = String(labels.team ?? "").trim();
-  if (rawTeam) {
-    const rawTeamHit = resolveTeam(reg, rawTeam);
-    if (rawTeamHit.kind !== "found" || rawTeamHit.team.id !== team.id) return false;
+  const startIdn = strictIdentity(target.agent);
+  if (
+    !startIdn ||
+    !isFormerLeadRole(startIdn.role) ||
+    startIdn.teamId !== expectedTeamId ||
+    startIdn.laneId !== expectedLaneId
+  ) {
+    return null;
   }
 
-  if (laneId) {
-    const laneHit = resolveLane(reg, team.id, laneId);
-    if (laneHit.kind !== "found") return false;
-    return effectiveLaneController(laneHit.team, laneHit.lane) === "classic";
-  }
+  // Verify uniqueness: there must be exactly one live non-specialist lead in this canonical team+lane.
+  // Any matching agent (strict label OR resolved identity) counts, so partially labelled contenders fail closed.
+  const liveLeadIds = new Set();
+  for (const cand of allAgents) {
+    if (!cand || typeof cand !== "object") continue;
+    const candId = String(cand.id ?? "").trim();
+    if (!candId) continue;
+    const candLabels = extractAgentLabels(cand);
+    const candRole = String(candLabels.role ?? "").trim().toLowerCase();
+    if (candRole !== "lead") continue;
+    const hasSpecialist = Boolean(
+      String(candLabels.specialistTeam ?? "").trim() || String(candLabels.specialistRole ?? "").trim(),
+    );
+    if (hasSpecialist) continue;
+    if (/^\s*\(old\)/i.test(String(cand.title ?? ""))) continue;
+    const normCand = cand.labels ? cand : { ...cand, labels: candLabels };
+    if (!isLiveAgent(normCand)) continue;
 
-  // Project-only Classic scope (zero manual lanes): allow only when the team has no lanes so an
-  // unlabelled agent in a multi-lane team can never risk an empty-lane redirect across lanes.
-  if (projectControllerOf(team.id, reg) !== "classic") return false;
-  const lanes = Array.isArray(team.lanes) ? team.lanes : [];
-  return lanes.length === 0;
+    const strictCand = strictIdentity(cand);
+    if (strictCand) {
+      if (strictCand.teamId === expectedTeamId && strictCand.laneId === expectedLaneId) {
+        liveLeadIds.add(candId);
+      }
+      continue;
+    }
+    const resolvedCand = resolveScheduleAgentIdentity({ agent: cand, labels: candLabels }, null, reg);
+    const ctHit = resolvedCand.team ? resolveTeam(reg, resolvedCand.team) : null;
+    const clHit = ctHit?.kind === "found" && resolvedCand.lane ? resolveLane(reg, ctHit.team.id, resolvedCand.lane) : null;
+    if (ctHit?.kind === "found" && ctHit.team.id === expectedTeamId && clHit?.kind === "found" && clHit.lane.id === expectedLaneId) {
+      liveLeadIds.add(candId);
+    }
+  }
+  if (liveLeadIds.size !== 1) return null;
+
+  const visited = new Set([String(target.agentId ?? target.agent.id ?? "").trim()].filter(Boolean));
+  let curAgent = target.agent;
+  for (let hop = 0; hop < MAX_SUCCESSOR_HOPS; hop += 1) {
+    const curLabels = extractAgentLabels(curAgent);
+    const nextId = String(curLabels["handoff-successor"] ?? "").trim();
+    if (!nextId || visited.has(nextId)) return null;
+    visited.add(nextId);
+
+    const nextAgent = agentsById.get(nextId);
+    if (!nextAgent) return null;
+    const nextIdn = strictIdentity(nextAgent);
+    if (!nextIdn || nextIdn.teamId !== expectedTeamId || nextIdn.laneId !== expectedLaneId) return null;
+
+    const hasSpecialistLabel = Boolean(
+      String(nextIdn.labels.specialistTeam ?? "").trim() || String(nextIdn.labels.specialistRole ?? "").trim(),
+    );
+    const normalizedNext = nextAgent.labels ? nextAgent : { ...nextAgent, labels: nextIdn.labels };
+    if (
+      nextIdn.role === "lead" &&
+      !hasSpecialistLabel &&
+      isLiveAgent(normalizedNext) &&
+      !/^\s*\(old\)/i.test(String(nextAgent.title ?? ""))
+    ) {
+      return liveLeadIds.has(nextId) ? nextId : null;
+    }
+    if (isFormerLeadRole(nextIdn.role)) {
+      curAgent = nextAgent;
+      continue;
+    }
+    return null;
+  }
+  return null;
 }
 
 /**
@@ -538,17 +730,18 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       fs.mkdirSync(logDir, { recursive: true });
       const f = path.join(logDir, `${id}.jsonl`);
       const ts = new Date(now()).toISOString();
-      // Coalesce consecutive identical legacy-one-chat skip entries in place so repeated cadences stay
+      // Coalesce consecutive identical skip entries in place so repeated cadences stay
       // bounded and never evict pre-switch run history when the log is trimmed.
-      if (entry?.skipped === "legacy-one-chat" && fs.existsSync(f)) {
+      if (COALESCED_SKIPS.has(entry?.skipped) && fs.existsSync(f)) {
         const lines = fs.readFileSync(f, "utf8").split("\n").filter(Boolean);
         if (lines.length > 0) {
           try {
             const last = JSON.parse(lines[lines.length - 1]);
             if (
-              last?.skipped === "legacy-one-chat" &&
+              last?.skipped === entry.skipped &&
               last?.reason === entry.reason &&
               last?.agentId === entry.agentId &&
+              last?.redirectedTo === entry.redirectedTo &&
               last?.team === entry.team &&
               last?.lane === entry.lane &&
               last?.role === entry.role
@@ -583,7 +776,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     }
   };
 
-  async function execute(s, trigger, { allowClassicRedirect = false } = {}) {
+  async function execute(s, trigger, { allowClassicRedirect = false, redirectedTargetId = null } = {}) {
     if (!backend) throw new Error("no agent backend configured");
     const tg = s.target;
     if (tg.type === "new-agent") {
@@ -614,6 +807,17 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     // Existing-agent schedules deliver server-initiated scheduled prompts. The seeded system audit creates a new agent above.
     // Preserve same-scope Classic successor routing when validated; block redirects for self heartbeats,
     // One Chat scopes, and any unvalidated/ambiguous/faulted scope.
+    if (redirectedTargetId && redirectedTargetId !== tg.agentId) {
+      await backend.sendAgentPrompt(redirectedTargetId, s.prompt, {
+        serverPing: true,
+        skipRedirect: true,
+      });
+      return {
+        agentId: redirectedTargetId,
+        redirectedFrom: tg.agentId,
+        message: `${trigger}: sent prompt to ${redirectedTargetId} (redirected from ${tg.agentId})`,
+      };
+    }
     const delivered = await backend.sendAgentPrompt(tg.agentId, s.prompt, {
       serverPing: true,
       ...(allowClassicRedirect ? {} : { skipRedirect: true }),
@@ -644,30 +848,43 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         role: "worker",
       };
     }
-    const fetchOne = async (agentId) => {
-      if (!agentId) return null;
+    const fetchOneDetailed = async (agentId) => {
+      if (!agentId) return { agent: null, status: "unknown" };
+      let sawSuccess = false;
+      let sawNotFound = false;
+      let sawTransientError = false;
+      const attempt = async (fn) => {
+        try {
+          const r = await fn();
+          sawSuccess = true;
+          return r;
+        } catch (err) {
+          if (isNotFoundError(err)) sawNotFound = true;
+          else sawTransientError = true;
+          return undefined;
+        }
+      };
       let found = null;
       if (typeof backend?.fetchAgent === "function") {
-        try {
-          const r = await backend.fetchAgent(agentId);
-          found = r?.agent ?? r ?? null;
-        } catch {}
+        const r = await attempt(() => backend.fetchAgent(agentId));
+        if (r !== undefined) found = unwrapAgent(r);
       }
       if (!found && typeof backend?.getAgent === "function") {
-        try {
-          const r = await backend.getAgent(agentId);
-          found = r?.agent ?? r ?? null;
-        } catch {}
+        const r = await attempt(() => backend.getAgent(agentId));
+        if (r !== undefined) found = unwrapAgent(r);
       }
       if (!found && typeof backend?.listAgents === "function") {
-        try {
-          const list = await backend.listAgents({ filter: { includeArchived: true } });
-          if (Array.isArray(list)) found = list.find((a) => a?.id === agentId) ?? null;
-        } catch {}
+        const list = await attempt(() => backend.listAgents({ filter: { includeArchived: true } }));
+        if (Array.isArray(list)) found = list.find((a) => a?.id === agentId) ?? null;
       }
-      return found;
+      if (found) return { agent: found, status: "found" };
+      if (!sawTransientError && (sawSuccess || sawNotFound)) return { agent: null, status: "not-found" };
+      return { agent: null, status: "unknown" };
     };
-    const agent = await fetchOne(tg.agentId);
+    const fetchOne = async (agentId) => (await fetchOneDetailed(agentId)).agent;
+    const targetRes = await fetchOneDetailed(tg.agentId);
+    const agent = targetRes.agent;
+    const agentLookupStatus = targetRes.status;
     const labels = extractAgentLabels(agent);
     const parentsById = new Map();
     if (agent && !labels.team && !labels.lane && !labels.lead) {
@@ -684,12 +901,46 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         curAgent = parent;
       }
     }
+    const successorAgentsById = new Map();
+    let allAgents = null;
+    let rosterFailed = false;
+    if (tg.type === "agent" && agent && isFormerLeadRole(labels.role)) {
+      const visited = new Set([String(tg.agentId ?? agent.id ?? "").trim()].filter(Boolean));
+      let curAgent = agent;
+      for (let hop = 0; hop < MAX_SUCCESSOR_HOPS; hop += 1) {
+        const nextId = String(extractAgentLabels(curAgent)["handoff-successor"] ?? "").trim();
+        if (!nextId || visited.has(nextId)) break;
+        visited.add(nextId);
+        const nextRes = await fetchOneDetailed(nextId);
+        if (!nextRes.agent) {
+          if (nextRes.status === "unknown") rosterFailed = true;
+          break;
+        }
+        successorAgentsById.set(nextId, nextRes.agent);
+        const nextLabels = extractAgentLabels(nextRes.agent);
+        if (!isFormerLeadRole(nextLabels.role)) break;
+        curAgent = nextRes.agent;
+      }
+      if (successorAgentsById.size > 0 && typeof backend?.listAgents === "function") {
+        try {
+          const list = await backend.listAgents({ filter: { includeArchived: true } });
+          if (Array.isArray(list)) allAgents = list;
+          else rosterFailed = true;
+        } catch {
+          rosterFailed = true;
+        }
+      }
+    }
     return {
       type: tg.type,
       agentId: tg.agentId,
       agent,
+      agentLookupStatus,
       labels,
       parentsById,
+      successorAgentsById,
+      allAgents,
+      rosterFailed,
     };
   }
 
@@ -702,13 +953,16 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     running.add(id);
     try {
       let s = getRaw(load(), id);
+      let resolved = null;
       let allowClassicRedirect = false;
+      let redirectedTargetId = null;
+      let skipFormerLead = null;
       // B11a & One Chat retirement: automatic timer fires check live holds/asleep state and stale
       // legacy persistent-seat suppression after resolving the target, re-reading both the schedule
       // and registry so races while resolving (delete, pause, expire, controller switch) never slip
       // through. Manual run-once and run-on-create are the owner's own actions and still go through.
       if (trigger === "schedule") {
-        const resolved = await resolveTarget(s);
+        resolved = await resolveTarget(s);
         const t = now();
         const fresh = load();
         const cur = fresh.find((x) => x.id === id);
@@ -740,6 +994,42 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
           return { skipped: "asleep" };
         }
 
+        if ((resolved.type === "agent" || resolved.type === "self") && !resolved.agent) {
+          log(id, {
+            ok: true,
+            trigger,
+            skipped: "target-lookup-unavailable",
+            reason: "target-lookup-unavailable",
+            agentId: cur.target?.agentId,
+            team,
+            lane,
+            role,
+            message: `${trigger}: skipped: target-lookup-unavailable (${cur.target?.agentId})`,
+          });
+          if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+          finishIfDone(cur, t);
+          save(fresh);
+          return { skipped: "target-lookup-unavailable", reason: "target-lookup-unavailable" };
+        }
+
+        if ((resolved.type === "agent" || resolved.type === "self") && isOwnerStoppedAgent(resolved.agent)) {
+          log(id, {
+            ok: true,
+            trigger,
+            skipped: "owner-stopped",
+            reason: "owner-stopped-target",
+            agentId: cur.target?.agentId,
+            team,
+            lane,
+            role,
+            message: `${trigger}: skipped: target ${cur.target?.agentId} is owner-stopped`,
+          });
+          if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+          finishIfDone(cur, t);
+          save(fresh);
+          return { skipped: "owner-stopped", reason: "owner-stopped-target" };
+        }
+
         const targetInfo = {
           type: cur.target?.type,
           agentId: cur.target?.agentId,
@@ -769,33 +1059,136 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         }
 
         allowClassicRedirect = canRouteClassicSuccessor(targetInfo, cfg);
+        if (!allowClassicRedirect) {
+          redirectedTargetId = resolveFormerLeadSuccessor(targetInfo, cfg, resolved.successorAgentsById, resolved.allAgents);
+          // L1: never fall back to sending/reviving a former-lead or old-lead in place when its successor
+          // cannot be pinned down (runner-backend's holderRoleOf returns "" for former-lead, so vs.auto-archived=1
+          // would otherwise unarchive and wake it).
+          if (!redirectedTargetId && cur.target?.type === "agent" && resolved.agent && isFormerLeadRole(resolved.labels?.role ?? role)) {
+            skipFormerLead = resolved.rosterFailed
+              ? { skipped: "former-lead-roster-unavailable", msg: `${trigger}: skipped: former-lead ${cur.target.agentId} successor lookup failed (roster unavailable)`, deadTarget: false }
+              : { skipped: "former-lead-no-successor", msg: `${trigger}: skipped: former-lead ${cur.target.agentId} has no unambiguous live successor`, deadTarget: isDeadTargetState(resolved.agent) };
+          }
+        }
+        if (redirectedTargetId) {
+          const succAgent = resolved.successorAgentsById?.get(redirectedTargetId);
+          if (succAgent && isOwnerStoppedAgent(succAgent)) {
+            log(id, {
+              ok: true,
+              trigger,
+              skipped: "owner-stopped",
+              reason: "owner-stopped-successor",
+              agentId: cur.target?.agentId,
+              redirectedTo: redirectedTargetId,
+              team,
+              lane,
+              role,
+              message: `${trigger}: skipped: redirected successor ${redirectedTargetId} is owner-stopped`,
+            });
+            if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+            finishIfDone(cur, t);
+            save(fresh);
+            return { skipped: "owner-stopped", reason: "owner-stopped-successor", redirectedTo: redirectedTargetId };
+          }
+        }
         s = cur;
       } else if (s.target?.type === "agent") {
-        const resolved = await resolveTarget(s);
+        resolved = await resolveTarget(s);
         const cfg = teamsConfig();
         const reg = loadRegistry(cfg);
         const idInfo = resolveScheduleAgentIdentity(resolved, s, reg);
-        allowClassicRedirect = canRouteClassicSuccessor(
-          {
-            type: s.target.type,
-            agentId: s.target.agentId,
-            agent: resolved.agent,
-            labels: resolved.labels,
-            team: idInfo.team,
-            lane: idInfo.lane,
-            role: idInfo.role,
-          },
-          cfg,
-        );
+        const targetInfo = {
+          type: s.target.type,
+          agentId: s.target.agentId,
+          agent: resolved.agent,
+          labels: resolved.labels,
+          team: idInfo.team,
+          lane: idInfo.lane,
+          role: idInfo.role,
+        };
+        allowClassicRedirect = canRouteClassicSuccessor(targetInfo, cfg);
+        if (!allowClassicRedirect) {
+          redirectedTargetId = resolveFormerLeadSuccessor(targetInfo, cfg, resolved.successorAgentsById, resolved.allAgents);
+        }
       }
       let result;
       let entry;
-      try {
-        result = await execute(s, trigger, { allowClassicRedirect });
-        entry = { ok: true, trigger, ...result };
-      } catch (e) {
-        result = { error: String(e?.message ?? e) };
-        entry = { ok: false, trigger, message: `${trigger}: failed: ${result.error}`, error: result.error };
+      let deadTarget = false;
+      if (skipFormerLead) {
+        result = { skipped: skipFormerLead.skipped, error: skipFormerLead.msg };
+        entry = {
+          ok: false,
+          trigger,
+          skipped: skipFormerLead.skipped,
+          agentId: s.target?.agentId,
+          message: skipFormerLead.msg,
+          error: skipFormerLead.msg,
+        };
+        deadTarget = skipFormerLead.deadTarget;
+      } else {
+        try {
+          result = await execute(s, trigger, { allowClassicRedirect, redirectedTargetId });
+          entry = { ok: true, trigger, ...result };
+        } catch (e) {
+          if (trigger === "schedule" && e?.code === "OWNER_STOPPED") {
+            const skipRes = {
+              skipped: "owner-stopped",
+              reason: "owner-stopped-successor",
+              ...(e.redirectedTo ? { redirectedTo: e.redirectedTo } : {}),
+            };
+            const fresh = load();
+            const cur = fresh.find((x) => x.id === id);
+            if (cur) {
+              const t = now();
+              log(id, {
+                ok: true,
+                trigger,
+                ...skipRes,
+                agentId: cur.target?.agentId,
+                message: `${trigger}: skipped: redirected successor ${e.redirectedTo ?? "?"} is owner-stopped`,
+              });
+              if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+              finishIfDone(cur, t);
+              save(fresh);
+            }
+            return skipRes;
+          }
+          if (trigger === "schedule" && e?.code === "TARGET_LOOKUP_UNAVAILABLE") {
+            const skipRes = {
+              skipped: "target-lookup-unavailable",
+              reason: "target-lookup-unavailable",
+              ...(e.redirectedTo ? { redirectedTo: e.redirectedTo } : {}),
+            };
+            const fresh = load();
+            const cur = fresh.find((x) => x.id === id);
+            if (cur) {
+              const t = now();
+              log(id, {
+                ok: true,
+                trigger,
+                ...skipRes,
+                agentId: cur.target?.agentId,
+                message: `${trigger}: skipped: target-lookup-unavailable (${e.redirectedTo ?? cur.target?.agentId ?? "?"})`,
+              });
+              if (cur.status === "active") cur.nextRunAt = nextRunFor(cur.cadence, t);
+              finishIfDone(cur, t);
+              save(fresh);
+            }
+            return skipRes;
+          }
+          result = { error: String(e?.message ?? e) };
+          entry = { ok: false, trigger, message: `${trigger}: failed: ${result.error}`, error: result.error };
+          if (isTransientError(e) || isOwnerStoppedAgent(resolved?.agent)) {
+            deadTarget = false;
+          } else if (DEAD_TARGET_ERROR_CODES.has(e?.code)) {
+            deadTarget = true;
+          } else if (redirectedTargetId && redirectedTargetId !== s.target?.agentId) {
+            deadTarget = isDeadTargetState(resolved?.successorAgentsById?.get(redirectedTargetId));
+          } else if (resolved?.agent) {
+            // Unknown targets or lookups that failed / returned nothing never count toward dead-target pause.
+            deadTarget = isDeadTargetState(resolved.agent);
+          }
+        }
       }
       const advance = cadence || pendingCadence.has(id);
       const fresh = load();
@@ -804,12 +1197,38 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         log(id, entry);
         const t = now();
         cur.lastRunAt = t;
-        if (entry.ok) delete cur.lastError;
-        else cur.lastError = entry.error;
+        if (entry.ok) {
+          delete cur.lastError;
+          delete cur.consecutiveDeadTargetFailures;
+        } else {
+          cur.lastError = entry.error;
+        }
         if (advance) {
           cur.runCount = (cur.runCount ?? 0) + 1;
           cur.nextRunAt = cur.status === "active" ? nextRunFor(cur.cadence, t) : cur.nextRunAt;
           finishIfDone(cur, t, { lastFailed: !entry.ok });
+          // Applies to all agent and self schedules with a confirmed dead target (not only former-lead handoff targets).
+          if (!entry.ok && cur.target?.type !== "new-agent") {
+            if (deadTarget) {
+              const count = (Number(cur.consecutiveDeadTargetFailures) || 0) + 1;
+              cur.consecutiveDeadTargetFailures = count;
+              if (cur.status === "active" && count >= MAX_DEAD_TARGET_FAILURES) {
+                cur.status = "paused";
+                cur.nextRunAt = null;
+                cur.pausedReason = `paused after ${count} consecutive dead-target failures: ${entry.error}`;
+                log(id, {
+                  ok: false,
+                  trigger,
+                  paused: true,
+                  reason: "dead-target",
+                  consecutiveFailures: count,
+                  message: cur.pausedReason,
+                });
+              }
+            } else {
+              delete cur.consecutiveDeadTargetFailures;
+            }
+          }
         }
         save(fresh);
       }
@@ -941,6 +1360,8 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       const s = getRaw(list, id);
       if (s.status === "paused") {
         s.status = "active";
+        delete s.pausedReason;
+        delete s.consecutiveDeadTargetFailures;
         s.nextRunAt = nextRunFor(s.cadence, now());
         save(list);
       }

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { withFileLock } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isLiveAgent, isRemovedLane } from "./identity.mjs";
+import { loadRegistry } from "./registry-resolve.mjs";
 import { isClientMsgId } from "../runner/runner.mjs";
 
 const lower = v => String(v ?? "").trim().toLowerCase();
@@ -18,8 +19,18 @@ const home = base => base || process.env.VIBESQUAD_HOME || join(homedir(), ".vib
 export function replyLane(agent, teams) {
   const labels = agent?.labels;
   const team = findTeamInRegistry(labels?.team, teams);
-  const lanes = team?.lanes ?? [];
-  const hint = lower(labels?.lane || labels?.lead);
+  const lanes = Array.isArray(team?.lanes) ? team.lanes : [];
+  const laneLabel = lower(labels?.lane);
+  const leadLabel = lower(labels?.lead);
+  const hint = laneLabel || leadLabel;
+  if (team && lanes.length === 0) {
+    if (team.controller !== "one-chat") return null;
+    if (teams !== undefined && loadRegistry(teams).faulted) return null;
+    const teamKey = lower(team.id);
+    if (laneLabel && laneLabel !== teamKey) return null;
+    if (leadLabel && leadLabel !== teamKey) return null;
+    return { teamId: team.id, laneId: team.id };
+  }
   const lane = hint ? lanes.find(l => lower(l.id) === hint)
     ?? lanes.find(l => l.aliases?.some(a => lower(a) === hint))
     : lanes.length === 1 ? lanes[0] : null;
