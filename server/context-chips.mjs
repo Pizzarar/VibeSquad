@@ -65,8 +65,14 @@ function latestOwnerCommitment(commitments, isOwnerIntake) {
  * so the same records always give the same bytes. The whole block never exceeds `maxChars`: whole lines are dropped, oldest log first.
  */
 export function buildContextChips({ laneId = "", work = [], openWorkers = [], logEntries = [], decisions = [], commitments = [], maxChars = CHIPS_MAX_CHARS } = {}) {
-  const workLines = [...work].sort((a, b) => cmp(String(a?.workId), String(b?.workId))).slice(0, CHIPS_MAX_WORK)
-    .map((w) => `- work ${clip(w.workId, 80)} promise=${clip(w.promiseRef, 80) || "-"} rev=${clip(w.authRevision, 40) || "-"} sha=${clip(w.verificationSha, 40) || "-"} ckpt=${clip(w.checkpointId, 60) || "-"} next=${clip(w.nextAction, 120) || "-"}${w.lastPlayableRef ? ` playable=${clip(w.lastPlayableRef, 60)}` : ""}${w.directionRef ? ` dir=${clip(w.directionRef, 60)}` : ""}${w.summary ? ` summary=${clip(w.summary, 160)}` : ""}`);
+  const workLines = [...work]
+    .sort((a, b) => {
+      const aQueued = a?.state && a.state !== "active" ? 1 : 0;
+      const bQueued = b?.state && b.state !== "active" ? 1 : 0;
+      return (aQueued - bQueued) || cmp(String(a?.workId), String(b?.workId));
+    })
+    .slice(0, CHIPS_MAX_WORK)
+    .map((w) => `- work ${clip(w.workId, 80)} promise=${clip(w.promiseRef, 80) || "-"} rev=${clip(w.authRevision, 40) || "-"} sha=${clip(w.verificationSha, 40) || "-"} ckpt=${clip(w.checkpointId, 60) || "-"} next=${clip(w.nextAction, 120) || "-"}${w.lane && laneId && String(w.lane).toLowerCase() !== String(laneId).toLowerCase() ? ` lane=${clip(w.lane, 60)}` : ""}${w.state && w.state !== "active" ? ` state=${clip(w.state, 20)}` : ""}${Array.isArray(w.dependencies) && w.dependencies.length ? ` deps=${clip(w.dependencies.join(","), 80)}` : ""}${w.lastPlayableRef ? ` playable=${clip(w.lastPlayableRef, 60)}` : ""}${w.directionRef ? ` dir=${clip(w.directionRef, 60)}` : ""}${w.summary ? ` summary=${clip(w.summary, 160)}` : ""}`);
   const workerLines = [...openWorkers].sort((a, b) => cmp(String(a?.id), String(b?.id))).slice(0, CHIPS_MAX_WORKERS)
     .map((w) => `- worker ${clip(w.id, 80)} ${clip(w.labels?.task || w.labels?.job || w.title, 100)} [${clip(w.status || "running", 20)}]`);
   const logSorted = [...logEntries].sort((a, b) => cmp(String(a?.ts), String(b?.ts)) || cmp(String(a?.type), String(b?.type)) || cmp(String(a?.text), String(b?.text)));
