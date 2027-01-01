@@ -859,15 +859,27 @@ export function startTokenWatcher({
     }
     const resolvedHome = (typeof baseHome === "function" ? baseHome() : baseHome) || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
     const capsPath = process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH || (baseHome ? join(resolvedHome, "capped-providers.json") : resolveCappedProvidersPath({}));
-    const targets = [];
+    const targetMap = new Map();
+    const addTarget = (dir, file) => {
+      if (!dir || isForbiddenRealHome(join(dir, file))) return;
+      let files = targetMap.get(dir);
+      if (!files) {
+        files = new Set();
+        targetMap.set(dir, files);
+      }
+      files.add(file);
+    };
     if (capsPath && !isForbiddenRealHome(capsPath)) {
-      targets.push({ dir: dirname(capsPath), files: new Set([basename(capsPath)]) });
+      addTarget(dirname(capsPath), basename(capsPath));
     }
+    const slotsPath = join(resolvedHome, "dispatch-slots.json");
+    addTarget(dirname(slotsPath), basename(slotsPath));
     const limitsDir = join(resolvedHome, "runner");
     if (!isForbiddenRealHome(limitsDir)) {
-      targets.push({ dir: limitsDir, files: new Set(["limits.jsonl", "limits-checked.json"]) });
+      addTarget(limitsDir, "limits.jsonl");
+      addTarget(limitsDir, "limits-checked.json");
     }
-    for (const { dir, files } of targets) {
+    for (const [dir, files] of targetMap) {
       if (capSignalWatchers.has(dir) || !existsSync(dir)) continue;
       try {
         const watcher = fsWatch(dir, (_ev, filename) => {
