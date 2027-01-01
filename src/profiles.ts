@@ -198,7 +198,7 @@ const LEAD_NOTE_BODY = [
   PARALLEL_DISPATCH_GUIDANCE,
   REVIEW_REPAIR_GUIDANCE,
   OWNER_DECISION_GUIDANCE,
-  "Log hard-gate asks (`vs log needs-you \"<ask>\" --gate secrets|delete|money|tierA-security|irreversible|public-outward --decides \"<what it changes>\" --lean \"<option>\" [--alt \"<opt>\"] [--kind yesno|answer|offscreen]`) and keep independent work moving.",
+  "Log hard-gate asks (`vs log needs-you \"<ask>\" --gate secrets|delete|money|tierA-security|irreversible|public-outward --decides \"<what it changes>\" --lean \"<option>\" [--alt \"<opt>\"] [--kind yesno|answer|offscreen]`) and keep independent work moving. Use plain chat for ordinary reversible work. To log an ordinary FYI, explicitly pass `--gate none`. Asks with omitted or ambiguous gate metadata, or with any of the six hard gates, stay visible in Decide.",
   MERGE_SUITE_GUIDANCE,
   // Profile notes are per profile, not per Squad (no team at build time): default thresholds; rolePack() renders the team's leadFlagTokens.
   leadContextNote() + " At handoff, the new lead archives the old lead once takeover is confirmed.",
