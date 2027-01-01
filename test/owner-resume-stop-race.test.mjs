@@ -870,3 +870,389 @@ test("L2 (rn-4c70ffef2a08): overlapping failed and successful owner sends never 
     );
   }
 });
+
+test("L1 (rn-3a9547136e68): earlier Stop suspended in pre-cancel persistence never sends delayed /cancel after later owner resume", async () => {
+  // 1) Earlier Stop suspended in pre-cancel fetchAgent; later owner resume delivers and starts running turn.
+  {
+    const fetchEntered = deferred();
+    const releaseFetch = deferred();
+    let fetchCount = 0;
+    const h = makeHarness({
+      leadExtra: { status: "running", labels: { [OWNER_STOPPED_LABEL]: "" } },
+    });
+    h.backend._ownerStoppedIds.clear();
+    const origFetch = h.backend.fetchAgent;
+    h.backend.fetchAgent = async (id) => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        fetchEntered.resolve();
+        await releaseFetch.promise;
+      }
+      return origFetch(id);
+    };
+
+    const earlierStop = h.backend.cancelAgent(h.lead.id, { owner: true });
+    await fetchEntered.promise;
+
+    // Later owner resume runs while earlier Stop is still in pre-cancel fetchAgent.
+    const laterResumeRes = await h.backend.sendAgentPrompt(h.lead.id, "continue working", { owner: true });
+    assert.equal(laterResumeRes?.ok, true);
+    assert.equal(h.agents.get(h.lead.id).status, "running");
+
+    releaseFetch.resolve();
+    await earlierStop;
+
+    assert.equal(h.cancelled.length, 0, "superseded earlier Stop must not send delayed /cancel after later resume");
+    assert.equal(h.agents.get(h.lead.id).status, "running", "later resumed turn must stay running");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "", "later resume must not be clobbered by stale Stop");
+  }
+
+  // 2) Earlier Stop suspended in pre-cancel updateLabelsIf (stamps Stop, then later owner resume clears Stop and starts turn before Stop reaches /cancel).
+  {
+    const updateEntered = deferred();
+    const releaseUpdate = deferred();
+    let blockedFirst = false;
+    const h = makeHarness({
+      leadExtra: { status: "running", labels: { [OWNER_STOPPED_LABEL]: "" } },
+      onLabelsIf: async ({ id, op, agents, emitAgent }) => {
+        if (!blockedFirst && op?.labels?.[OWNER_STOPPED_LABEL]) {
+          blockedFirst = true;
+          // Apply the Stop stamp first, then pause before returning to cancelAgent.
+          agents.get(id).labels = { ...agents.get(id).labels, ...op.labels };
+          emitAgent(id);
+          updateEntered.resolve();
+          await releaseUpdate.promise;
+          return { applied: true };
+        }
+        return undefined;
+      },
+    });
+    h.backend._ownerStoppedIds.clear();
+
+    const earlierStop = h.backend.cancelAgent(h.lead.id, { owner: true });
+    await updateEntered.promise;
+
+    // Later owner resume sees the stamped Stop, clears it, and starts a new running turn.
+    const laterResumeRes = await h.backend.sendAgentPrompt(h.lead.id, "resume after stop", { owner: true });
+    assert.equal(laterResumeRes?.ok, true);
+    assert.equal(h.agents.get(h.lead.id).status, "running");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "");
+
+    releaseUpdate.resolve();
+    await earlierStop;
+
+    assert.equal(h.cancelled.length, 0, "earlier Stop must not send delayed /cancel after later resume cleared Stop and started turn");
+    assert.equal(h.agents.get(h.lead.id).status, "running", "resumed turn must remain running");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "");
+  }
+
+  // 3) Cross-process resume detected during pre-cancel persistOwnerStop also skips delayed /cancel.
+  {
+    let clearedExternally = false;
+    const h = makeHarness({
+      leadExtra: { status: "running", labels: { [OWNER_STOPPED_LABEL]: "2027-01-01T06:00:00.000Z" } },
+      onLabelsIf: async ({ id, agents }) => {
+        if (!clearedExternally) {
+          clearedExternally = true;
+          agents.get(id).labels[OWNER_STOPPED_LABEL] = "";
+          return { applied: false };
+        }
+        return undefined;
+      },
+    });
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    assert.equal(h.cancelled.length, 0, "cross-process superseded Stop must not send delayed /cancel");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "");
+  }
+});
+
+test("L2 (rn-3a9547136e68): earlier owner resume never delivers after later Stop saw no running turn", async () => {
+  const makeIdleCancelNotRunning = (h) => {
+    const origReq = h.backend.rc.request.bind(h.backend.rc);
+    h.backend.rc.request = async (method, path, body, opts) => {
+      if (method === "POST" && path.endsWith("/cancel")) {
+        const id = decodeURIComponent(path.slice("/agents/".length, -"/cancel".length));
+        const a = h.agents.get(id);
+        h.cancelled.push({ id, opts, sawRunning: a?.status === "running" });
+        if (a?.status !== "running") {
+          throw new Error(`agent ${id} is not running`);
+        }
+        a.status = "idle";
+        return { ok: true };
+      }
+      return origReq(method, path, body, opts);
+    };
+  };
+
+  // 1) Earlier resume suspended in pre-delivery clearPromise; later Stop stamps Stop, sees 'is not running', and completes.
+  {
+    const clearEntered = deferred();
+    const releaseClear = deferred();
+    let inputCalls = 0;
+    let blockedClear = false;
+    const h = makeHarness({
+      leadExtra: { status: "idle" },
+      onLabelsIf: async ({ id, op, agents, emitAgent }) => {
+        if (!blockedClear && op?.labels?.[OWNER_STOPPED_LABEL] === "") {
+          blockedClear = true;
+          clearEntered.resolve();
+          await releaseClear.promise;
+          const a = agents.get(id);
+          if (op.ifLabels?.[OWNER_STOPPED_LABEL]?.includes(String(a.labels?.[OWNER_STOPPED_LABEL] ?? "").trim())) {
+            a.labels[OWNER_STOPPED_LABEL] = "";
+            emitAgent(id);
+            return { applied: true };
+          }
+          return { applied: false };
+        }
+        return undefined;
+      },
+      onInput: async ({ id, agents, emitAgent }) => {
+        inputCalls += 1;
+        agents.get(id).status = "running";
+        emitAgent(id);
+        return { ok: true };
+      },
+    });
+    makeIdleCancelNotRunning(h);
+
+    const earlierResume = h.backend.sendAgentPrompt(h.lead.id, "earlier resume", { owner: true });
+    await clearEntered.promise;
+
+    // Later owner Stop runs while earlier resume is paused before /input -> sees no running turn, stamps Stop, returns cleanly.
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    assert.equal(h.cancelled.length, 1);
+    assert.equal(h.cancelled[0].sawRunning, false, "later Stop saw no running turn");
+    const stopStamp = h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL];
+    assert.ok(stopStamp && stopStamp !== "2027-01-01T06:00:00.000Z", "later Stop stamped newer marker");
+
+    releaseClear.resolve();
+    await assert.rejects(
+      () => earlierResume,
+      (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+      "superseded earlier resume must reject with 409 OWNER_STOPPED",
+    );
+
+    assert.equal(inputCalls, 0, "earlier resume must not deliver /input after later Stop");
+    assert.equal(h.agents.get(h.lead.id).status, "idle", "lead must remain idle");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], stopStamp, "later Stop marker must be preserved");
+  }
+
+  // 2) Earlier resume already cleared T1->"" before later Stop ran (and later Stop saw 'is not running'), then earlier resume reaches deliverFn.
+  {
+    const clearFinished = deferred();
+    const releaseAfterClear = deferred();
+    let inputCalls = 0;
+    let blockedClear = false;
+    const h = makeHarness({
+      leadExtra: { status: "idle" },
+      onLabelsIf: async ({ id, op, agents, emitAgent }) => {
+        if (!blockedClear && op?.labels?.[OWNER_STOPPED_LABEL] === "") {
+          blockedClear = true;
+          agents.get(id).labels[OWNER_STOPPED_LABEL] = "";
+          emitAgent(id);
+          clearFinished.resolve();
+          await releaseAfterClear.promise;
+          return { applied: true };
+        }
+        return undefined;
+      },
+      onInput: async ({ id, agents, emitAgent }) => {
+        inputCalls += 1;
+        agents.get(id).status = "running";
+        emitAgent(id);
+        return { ok: true };
+      },
+    });
+    makeIdleCancelNotRunning(h);
+
+    const earlierResume = h.backend.sendAgentPrompt(h.lead.id, "earlier resume", { owner: true });
+    await clearFinished.promise;
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    const stopStamp = h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL];
+    assert.ok(stopStamp, "later Stop stamped marker");
+
+    releaseAfterClear.resolve();
+    await assert.rejects(
+      () => earlierResume,
+      (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+    );
+
+    assert.equal(inputCalls, 0, "earlier resume must not deliver /input after later Stop");
+    assert.equal(h.agents.get(h.lead.id).status, "idle");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], stopStamp, "later Stop marker preserved (not overwritten by T1 rollback)");
+  }
+
+  // 3) Agent initially NOT stopped; earlier owner send suspended in rules-refresh; later Stop stamps Stop & sees 'is not running'.
+  {
+    const rulesEntered = deferred();
+    const releaseRules = deferred();
+    let inputCalls = 0;
+    const h = makeHarness({
+      enableRulesRefresh: true,
+      leadExtra: { status: "idle", labels: { [OWNER_STOPPED_LABEL]: "" } },
+      onInput: async ({ id, agents, emitAgent }) => {
+        inputCalls += 1;
+        agents.get(id).status = "running";
+        emitAgent(id);
+        return { ok: true };
+      },
+    });
+    h.backend._ownerStoppedIds.clear();
+    h.backend.rulesRenderer = async () => {
+      rulesEntered.resolve();
+      await releaseRules.promise;
+      return { hash: "h-new", text: "rules" };
+    };
+    makeIdleCancelNotRunning(h);
+
+    const earlierSend = h.backend.sendAgentPrompt(h.lead.id, "earlier send", { owner: true });
+    await rulesEntered.promise;
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    const stopStamp = h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL];
+    assert.ok(stopStamp, "later Stop stamped marker");
+
+    releaseRules.resolve();
+    await assert.rejects(
+      () => earlierSend,
+      (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+    );
+
+    assert.equal(inputCalls, 0, "earlier send on unstopped lead must not deliver after later Stop");
+    assert.equal(h.agents.get(h.lead.id).status, "idle");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], stopStamp);
+  }
+
+  // 4) Earlier resume's /input is already in-flight when later Stop sees 'is not running'; late /input completes -> corrective /cancel stops it.
+  {
+    const inputStarted = deferred();
+    const releaseInput = deferred();
+    const h = makeHarness({
+      leadExtra: { status: "idle" },
+      onInput: async ({ id, agents, emitAgent }) => {
+        inputStarted.resolve();
+        await releaseInput.promise;
+        agents.get(id).status = "running";
+        emitAgent(id);
+        return { ok: true };
+      },
+    });
+    makeIdleCancelNotRunning(h);
+
+    const earlierResume = h.backend.sendAgentPrompt(h.lead.id, "in-flight resume", { owner: true });
+    await inputStarted.promise;
+
+    // Later Stop runs while /input is in-flight (turn hasn't started yet -> /cancel sees 'is not running').
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    assert.equal(h.cancelled.length, 1);
+    assert.equal(h.cancelled[0].sawRunning, false);
+    const stopStamp = h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL];
+    assert.ok(stopStamp);
+
+    // Now the in-flight /input arrives and starts the turn -> corrective cancel must stop it.
+    releaseInput.resolve();
+    await assert.rejects(
+      () => earlierResume,
+      (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+    );
+
+    assert.equal(h.cancelled.length, 2, "corrective /cancel stops late-arriving in-flight turn");
+    assert.equal(h.cancelled[1].sawRunning, true);
+    assert.equal(h.agents.get(h.lead.id).status, "idle", "lead returns to idle after corrective cancel");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], stopStamp, "later Stop marker preserved");
+  }
+
+  // 5) Earlier Resume(1) -> Stop(2) -> Newer Resume(3): newer Resume(3) succeeds, stale Resume(1) neither restores T1 nor cancels Resume(3).
+  {
+    const input1Started = deferred();
+    const releaseInput1 = deferred();
+    let inputCount = 0;
+    const h = makeHarness({
+      leadExtra: { status: "idle" },
+      onInput: async ({ id, agents, emitAgent }) => {
+        inputCount += 1;
+        if (inputCount === 1) {
+          input1Started.resolve();
+          await releaseInput1.promise;
+          return { ok: true };
+        }
+        agents.get(id).status = "running";
+        emitAgent(id);
+        return { ok: true };
+      },
+    });
+    makeIdleCancelNotRunning(h);
+
+    const resume1 = h.backend.sendAgentPrompt(h.lead.id, "stale resume 1", { owner: true });
+    await input1Started.promise;
+
+    await h.backend.cancelAgent(h.lead.id, { owner: true });
+    const cancelsAfterStop2 = h.cancelled.length;
+
+    const resume3Res = await h.backend.sendAgentPrompt(h.lead.id, "newer resume 3", { owner: true, resendOwnerInput: true });
+    assert.equal(resume3Res?.ok, true);
+    assert.equal(h.agents.get(h.lead.id).status, "running");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "", "newer Resume(3) cleared Stop(2)");
+
+    releaseInput1.resolve();
+    await assert.rejects(
+      () => resume1,
+      (err) => err?.code === "OWNER_STOPPED" && err?.status === 409,
+    );
+
+    assert.equal(h.cancelled.length, cancelsAfterStop2, "stale Resume(1) must not cancel newer Resume(3)");
+    assert.equal(h.agents.get(h.lead.id).status, "running", "newer Resume(3) turn remains running");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "", "stale Resume(1) must not restore T1 over newer Resume(3)");
+  }
+
+  // 6) Unrelated agent concurrency: stopping/resuming agent A never blocks or supersedes agent B.
+  {
+    const clearAEntered = deferred();
+    const releaseClearA = deferred();
+    const h = makeHarness({
+      leadExtra: { status: "idle" },
+      onLabelsIf: async ({ id, op }) => {
+        if (id === "rn-resume-lead" && op?.labels?.[OWNER_STOPPED_LABEL] === "") {
+          clearAEntered.resolve();
+          await releaseClearA.promise;
+        }
+        return undefined;
+      },
+    });
+    const leadB = {
+      id: "rn-other-lead",
+      title: "★ L2",
+      provider: "claude",
+      status: "idle",
+      cwd: "/y",
+      wakeVersion: 1,
+      wakeOrigins: [],
+      labels: { role: "lead", team: "t", lane: "l2", ord: "1", [OWNER_STOPPED_LABEL]: "2027-01-01T06:00:00.000Z" },
+    };
+    h.agents.set(leadB.id, leadB);
+    h.backend._ownerStoppedIds.add(leadB.id);
+
+    const resumeA = h.backend.sendAgentPrompt(h.lead.id, "resume A", { owner: true });
+    await clearAEntered.promise;
+
+    // While agent A is blocked in clearPromise, agent B resumes and stops independently with zero blocking.
+    const resB = await h.backend.sendAgentPrompt(leadB.id, "resume B", { owner: true });
+    assert.equal(resB?.ok, true);
+    assert.equal(h.agents.get(leadB.id).status, "running");
+    assert.equal(h.agents.get(leadB.id).labels[OWNER_STOPPED_LABEL], "");
+
+    await h.backend.cancelAgent(leadB.id, { owner: true });
+    assert.equal(h.agents.get(leadB.id).status, "idle");
+    assert.ok(h.agents.get(leadB.id).labels[OWNER_STOPPED_LABEL]);
+
+    // Stopping agent B must not have superseded agent A's resume.
+    releaseClearA.resolve();
+    const resA = await resumeA;
+    assert.equal(resA?.ok, true);
+    assert.equal(h.agents.get(h.lead.id).status, "running");
+    assert.equal(h.agents.get(h.lead.id).labels[OWNER_STOPPED_LABEL], "");
+  }
+});
