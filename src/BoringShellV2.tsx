@@ -681,8 +681,9 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview, overviewRequest, navGen = 0 }: {
+export function BoringShellV2({ project, projectOneChat = false, onNeedsProject, onStationOpen, projectViews, projectFolders, openAttention, onDecide, onHome, onSearch, onSearchChats, onShortcuts, crunchTeamId, onLeave, onReturn, exposure, notices, onStartOverlord, overlordBusy, overlordError, onProject, onNewProject, onSettings, onSuccessor, laneId, laneName, laneLabel, projectLabel, owner, controllerFlip, feed, workspace, selected, work, selectedTitle, decideMode, onOpenLane, onClassic, onOldLook, cockpit, onCockpit, overview, overviewRequest, navGen = 0 }: {
   project: { id: string; name: string } | null;
+  projectOneChat?: boolean;
   projectViews: TeamView[];
   projectFolders: FolderDef[];
   onProject: (id: string) => void;
@@ -992,7 +993,7 @@ export function BoringShellV2({ project, onNeedsProject, onStationOpen, projectV
         {railProject && !statusUnknown && railProject.state !== "asleep" && <WorkingSignal running={railProject.running} labelled testId="header-working-signal" />}
       </>}
     </div>
-    {effectiveWork && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(effectiveWork.lane, effectiveWork.project)}>Open lane</button>}
+    {effectiveWork && !cockpit && !projectOneChat && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(effectiveWork.lane, effectiveWork.project)}>Open lane</button>}
     {attention.canDecide && <ShellV2Decide count={decideCount} unreadable={attention.unreadable} onDecide={() => (onDecide ? onDecide() : openDecideAt())} />}
     {!cockpit && controllerFlip}
     {!cockpit && revert}

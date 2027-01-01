@@ -368,6 +368,16 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setMenu(false);
     setSquadMenu(false);
     if (shellV2) writeSavedPhoneTab(s === "decide" ? "Needs" : "Chat");
+    if (s !== "decide" && typeof history !== "undefined" && typeof location !== "undefined") {
+      const params = new URLSearchParams(location.search);
+      let changed = false;
+      if (params.get("view") === "decisions") { params.delete("view"); changed = true; }
+      if (params.get("focus") === "needs-you") { params.delete("focus"); changed = true; }
+      if (changed) {
+        const qs = params.toString();
+        history.replaceState(history.state, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+      }
+    }
   }, [shellV2]);
   const [chatAskReveal, setChatAskReveal] = useState<RailReveal>();
   const chatAskRevealSeq = useRef(0);
@@ -1039,6 +1049,24 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setSurface(backToDecide ? "decide" : "overlord");
   };
 
+  const projectOneChat = view?.team.controller === "one-chat";
+  const coldOneChatLandedRef = useRef(false);
+  useEffect(() => {
+    if (!projectOneChat) return;
+    if (surface === "buddy" || surface === "riffbot" || surface === "bugs") {
+      setBuddyLane(null);
+      setSurface("overlord");
+    }
+  }, [projectOneChat, surface]);
+  useEffect(() => {
+    if (!shellV2 || !projectOneChat || utilityTab !== "Home" || coldOneChatLandedRef.current || readSavedPhoneTab() !== null) return;
+    if (typeof location === "undefined") return;
+    const params = new URLSearchParams(location.search);
+    if (!params.get("team")?.trim() || params.get("view") === "decisions" || params.get("focus") === "needs-you") return;
+    coldOneChatLandedRef.current = true;
+    pick("overlord");
+  }, [shellV2, projectOneChat, utilityTab, pick]);
+
   // E2's contract: openBuddy(laneId) (phoneCockpitLogic.ts) lands here.
   const req = useSyncExternalStore(subscribeBuddyRequest, getBuddyRequest);
   const bugs = phoneBugsSurface(view);
@@ -1050,8 +1078,11 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setWorkerFromDecide(false);
     featureFromTimelineRef.current = false;
     setFinishedWorkerNote(null);
-    // idea-463: the Bugs lane is a Trinity tab; never open it as a duplicate @<lane> Buddy tab.
-    if (isBugsLane(bugs, req.laneId)) {
+    if (projectOneChat) {
+      setBuddyLane(null);
+      setSurface("overlord");
+    } else if (isBugsLane(bugs, req.laneId)) {
+      // idea-463: the Bugs lane is a Trinity tab; never open it as a duplicate @<lane> Buddy tab.
       setSurface("bugs");
     } else {
       setBuddyLane(req.laneId);
@@ -1060,7 +1091,7 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     setMenu(false);
     // Only a new request re-routes; `bugs` is recomputed every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [req]);
+  }, [req, projectOneChat]);
 
   // Leave a waiver-only tab when the last grant goes away. Other action
   // receipts still need their selected tab after approval.
@@ -1074,9 +1105,6 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
 
   const shown = effectiveSurface(surface, buddyLane);
   const zones = skyZonesFor(view);
-  const controllerLaneId = shown === "buddy" ? buddyLane : shown === "bugs" ? bugs.laneId
-    : shown === "overlord" || shown === "riffbot" ? zones.hub?.lane.id : null;
-  const controllerLane = view?.team.lanes?.find(lane => lane.id === controllerLaneId && !lane.dynamic);
   // Direction is not a tab: it is a sub-view reached from the Needs you sheet, so the tab strip highlights Needs you.
   const activeTab = (shellV2 && utilityTab) || (workerAgentId && shellV2 ? "Chat" : shown === "decide" ? "Needs" : "Chat");
   activeTabRef.current = activeTab;
@@ -1572,7 +1600,12 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                     }
                     navigateFromPhoneLayers((replace) => {
                       setFinishedWorkerNote(null);
-                      if (workerAgentId) pick(shown); // an open worker chat would pull the pill back to its own squad
+                      if (v.team.controller === "one-chat") {
+                        setBuddyLane(null);
+                        pick("overlord");
+                      } else if (workerAgentId) {
+                        pick(shown); // an open worker chat would pull the pill back to its own squad
+                      }
                       if (replace) {
                         const nextState = withoutPhoneLayers(history.state);
                         if (nextState && workerAgentId) {
@@ -1818,10 +1851,19 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               <span className="phone-storybook-name">{view.team.name}</span>
             </button>
           )}
-          {ownerCanFlip && vibe === "boring" && view && view.team.id !== UNASSIGNED.id && <>
-            <DeskControllerFlip key={view.team.id} team={view.team} phone />
-            {controllerLane && <DeskControllerFlip key={`${view.team.id}/${controllerLane.id}`} team={view.team} lane={controllerLane} phone />}
-          </>}
+          {ownerCanFlip && vibe === "boring" && view && view.team.id !== UNASSIGNED.id && (
+            <DeskControllerFlip
+              key={view.team.id}
+              team={view.team}
+              phone
+              onFlipped={(next) => {
+                if (next === "one-chat") {
+                  setBuddyLane(null);
+                  pick("overlord");
+                }
+              }}
+            />
+          )}
           {view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="phone" />}
           <button
             type="button"
@@ -1842,8 +1884,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
             )}
           </button>
           {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => navigateFromPhoneLayers((replace) => { setMenu(false); onConference({ replace }); })}>Conference</button>}
-          {shellV2 && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot")}>RiffBot</button>}
-          {shellV2 && zones.riffbot.member && bustRoleForAgent(zones.riffbot.member.agent) === "riffbot" && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-ask-second-model-btn" onClick={() => openPhoneCouncil(zones.riffbot.member!.agent.id, view?.team.id ?? "")}>Ask a second model</button>}
+          {shellV2 && !projectOneChat && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot")}>RiffBot</button>}
+          {shellV2 && !projectOneChat && zones.riffbot.member && bustRoleForAgent(zones.riffbot.member.agent) === "riffbot" && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-ask-second-model-btn" onClick={() => openPhoneCouncil(zones.riffbot.member!.agent.id, view?.team.id ?? "")}>Ask a second model</button>}
           {vibe === "boring" && <button type="button" className="btn ghost phone-usage-btn" onClick={() => {
             const next = shellV2 ? "classic" : "v2";
             writeSkin(next === "v2");
@@ -1866,28 +1908,30 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               </button>
             )}
           </div>
-          <div className="phone-lanes" data-testid="phone-lanes">
-            <div className="phone-lanes-head">TEAMS</div>
-            {laneRows.length === 0 && <p className="muted small">No teams pinned yet.</p>}
-            {laneRows.map((r) => (
-              <button
-                key={r.laneId}
-                type="button"
-                className={`phone-lane-row ${r.state}`}
-                data-testid={`phone-lane-${r.laneId}`}
-                data-state={r.state}
-                onClick={() => {
-                  const profile = brainstormProfile(r.laneId);
-                  if (r.state === "none" && profile) onSpinUp(r.pin, profile);
-                  openBuddy(r.laneId);
-                  setMenu(false);
-                }}
-              >
-                <span className="phone-lane-name">{r.name}</span>
-                <span className="phone-lane-state">{r.state !== "none" && runnerConn !== "up" ? "status unknown" : r.state === "live" ? "live" : r.state === "idle" ? "idle" : "tap to start"}</span>
-              </button>
-            ))}
-          </div>
+          {!projectOneChat && (
+            <div className="phone-lanes" data-testid="phone-lanes">
+              <div className="phone-lanes-head">TEAMS</div>
+              {laneRows.length === 0 && <p className="muted small">No teams pinned yet.</p>}
+              {laneRows.map((r) => (
+                <button
+                  key={r.laneId}
+                  type="button"
+                  className={`phone-lane-row ${r.state}`}
+                  data-testid={`phone-lane-${r.laneId}`}
+                  data-state={r.state}
+                  onClick={() => {
+                    const profile = brainstormProfile(r.laneId);
+                    if (r.state === "none" && profile) onSpinUp(r.pin, profile);
+                    openBuddy(r.laneId);
+                    setMenu(false);
+                  }}
+                >
+                  <span className="phone-lane-name">{r.name}</span>
+                  <span className="phone-lane-state">{r.state !== "none" && runnerConn !== "up" ? "status unknown" : r.state === "live" ? "live" : r.state === "idle" ? "idle" : "tap to start"}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <RestartHost hostRestart={host?.restartRequest ?? null} />
           <div className="phone-pair-slot" data-testid="phone-pair-slot">{pairSlot}</div>
         </aside>
@@ -2203,10 +2247,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         <ShellV2PhoneTabs active={phoneTabHighlight} onPick={pickShellTab} needsCount={attention.total} needsUnreadable={attention.unreadable} tryCount={tryCount} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
-        {tab("riffbot", SURFACE_LABEL.riffbot)}
-        {tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
+        {!projectOneChat && tab("riffbot", SURFACE_LABEL.riffbot)}
+        {!projectOneChat && tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
         {(ownerActions > 0 || hasWaivers || feedError || shown === "decide") && tab("decide", SURFACE_LABEL.decide, ownerActions || (feedError ? 1 : 0))}
-        {buddyLane && tab("buddy", `@${buddyLane}`)}
+        {!projectOneChat && buddyLane && tab("buddy", `@${buddyLane}`)}
       </nav>}
       {councilAsk && createPortal(
         <CouncilAskModal

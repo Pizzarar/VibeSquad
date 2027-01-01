@@ -1,11 +1,19 @@
 import { useRef, useState } from "react";
-import { saveController, type LaneDef, type TeamDef } from "./teams";
+import { saveController, type TeamDef } from "./teams";
 
-export function DeskControllerFlip({ team, lane, phone = false }: { team: TeamDef; lane?: LaneDef; phone?: boolean }) {
-  const oneChat = (lane?.controller ?? team.controller) === "one-chat";
-  const laneName = lane?.name || lane?.id;
-  const label = oneChat ? "Back to Classic" : lane ? "Flip to One Chat" : "Flip project to One Chat";
-  const phoneLaneLabel = oneChat ? `Back to Classic · ${laneName}` : `Flip ${laneName} to One Chat`;
+export function DeskControllerFlip({
+  team,
+  phone = false,
+  compact = false,
+  onFlipped,
+}: {
+  team: TeamDef;
+  phone?: boolean;
+  compact?: boolean;
+  onFlipped?: (next: "classic" | "one-chat") => void;
+}) {
+  const oneChat = team.controller === "one-chat";
+  const label = oneChat ? "Back to Classic" : compact ? "Try One Chat" : "Flip project to One Chat";
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -15,8 +23,10 @@ export function DeskControllerFlip({ team, lane, phone = false }: { team: TeamDe
     pending.current = true;
     setBusy(true);
     setError("");
+    const next = oneChat ? "classic" : "one-chat";
     try {
-      await saveController(team.id, lane?.id, oneChat ? "classic" : "one-chat");
+      await saveController(team.id, undefined, next);
+      onFlipped?.(next);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not change the controller.");
     } finally {
@@ -28,10 +38,10 @@ export function DeskControllerFlip({ team, lane, phone = false }: { team: TeamDe
   return (
     <span>
       <button type="button" className={phone ? "btn ghost phone-usage-btn" : "boring-switch-pill"} disabled={busy}
-        data-testid={lane ? "lane-controller-flip-btn" : "project-controller-flip-btn"}
-        title={lane ? `${lane.name} controller` : "Project default controller. Lane overrides stay in effect."}
+        data-testid="project-controller-flip-btn"
+        title={oneChat ? "Switch this project back to Classic lanes and chats." : "Switch this project to One Chat (single project conversation)."}
         onClick={() => void flip()}>
-        {busy ? "Saving…" : phone && lane ? phoneLaneLabel : label}
+        {busy ? "Saving…" : label}
       </button>
       {error && <span role="alert">{error}</span>}
     </span>
