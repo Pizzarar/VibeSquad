@@ -44,6 +44,7 @@ import {
   pickLiveRestart,
   hostRestartKey,
   subscribeBuddyRequest,
+  type BuddyRequest,
   type HostRestartReq,
   type PhoneSurface,
 } from "./phoneCockpitLogic";
@@ -141,6 +142,9 @@ const buddyOf = (view: TeamView | undefined, laneId: string | null): Member | nu
   const l = view.lanes.find((x) => x.lane.id.toLowerCase() === laneId.toLowerCase());
   return l?.brainstorm ?? l?.lead ?? null;
 };
+
+// Track the last consumed module-level openBuddy request so project/mode changes and remounts never replay it.
+let lastHandledBuddyRequest: BuddyRequest = null;
 
 type RestartState = { phase: "idle" | "confirm" | "busy" | "done"; msg?: string };
 
@@ -1080,7 +1084,12 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const req = useSyncExternalStore(subscribeBuddyRequest, getBuddyRequest);
   const bugs = phoneBugsSurface(view);
   useEffect(() => {
-    if (!req) return;
+    if (!req) {
+      lastHandledBuddyRequest = null;
+      return;
+    }
+    if (req === lastHandledBuddyRequest) return;
+    lastHandledBuddyRequest = req;
     setUtilityTab(null);
     setWorkerAgentId(null);
     setWorkerTeamParam(null);
@@ -1098,9 +1107,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       setSurface("buddy");
     }
     setMenu(false);
-    // Only a new request re-routes; `bugs` is recomputed every render.
+    // Only a new request re-routes; `bugs` and `projectOneChat` are read for that request only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [req, projectOneChat]);
+  }, [req]);
 
   // Leave a waiver-only tab when the last grant goes away. Other action
   // receipts still need their selected tab after approval.
