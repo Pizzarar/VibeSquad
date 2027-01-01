@@ -141,13 +141,21 @@ test('idea-4648: table-driven billing detail classification (L1/L2/L3)', () => {
     { label: 'Error prefix with trailing prose rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Error: Credit balance is too low was logged by tool' }, expected: false },
     { label: 'Error prefix with non-error JSON rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Error: {"tool":"bash","error":{"message":"Your credit balance is too low"}}' }, expected: false },
     { label: 'API Error 402 JSON Payment Required', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {"error":{"message":"Payment Required"}}' }, expected: true },
-    { label: 'API Error 402 arbitrary JSON rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {"foo":"bar"}' }, expected: false },
-    { label: 'API Error 402 bare brace rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {' }, expected: false },
-    { label: 'API Error 402 unrelated error message rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {"type":"error","error":{"message":"bad request"}}' }, expected: false },
+    { label: 'API Error 402 credits JSON envelope (M4)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {"error":{"message":"This request requires more credits..."}}' }, expected: true },
+    { label: 'API Error 402 arbitrary JSON counts as billing (M1)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {"foo":"bar"}' }, expected: true },
+    { label: 'API Error 402 bare brace counts as billing (M1)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {' }, expected: true },
+    { label: 'API Error 402 unrelated error message counts as billing (M4)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 {"type":"error","error":{"message":"bad request"}}' }, expected: true },
+    { label: '402 type:error JSON with any message counts as billing (M4)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '402 {"type":"error","error":{"message":"anything"}}' }, expected: true },
+    { label: '400 JSON with unrelated message rejected (M4)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '400 {"type":"error","error":{"message":"unrelated error"}}' }, expected: false },
+    { label: 'API Error 400 JSON with unrelated message rejected (M4)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 400 {"type":"error","error":{"message":"unrelated error"}}' }, expected: false },
+    { label: '429 JSON rejected (M4)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '429 {"type":"error","error":{"message":"rate limit exceeded"}}' }, expected: false },
+    { label: 'API Error 429 JSON rejected (M4)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 429 {"type":"error","error":{"message":"rate limit exceeded"}}' }, expected: false },
+    { label: 'took 402 ms rejected (M4)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'took 402 ms' }, expected: false },
+    { label: 'bare payment required discussion rejected (M4)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'payment required' }, expected: false },
     { label: 'bare 402 arbitrary JSON rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '402 {"foo":"bar"}' }, expected: false },
     { label: 'bare 402 brace rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: '402 {' }, expected: false },
     { label: 'API Error code with credit wall plus trailing prose rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 500 Credit balance is too low in test fixture' }, expected: false },
-    { label: 'API Error 402 with unrelated prose rejected', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 something unrelated' }, expected: false },
+    { label: 'API Error 402 with trailing prose counts as billing (M1)', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'API Error: 402 something unrelated' }, expected: true },
     { label: 'credit wall with en/em dash follow-up', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'Your credit balance is too low — please add funds' }, expected: true },
     { label: 'OpenCode Go subscription required', msg: 'error_during_execution: x', opts: { subtype: 'error_during_execution', detail: 'OpenCode Go subscription required.' }, expected: true },
     // L1: hook / MCP / tool text quoting billing words -> false
@@ -191,4 +199,47 @@ test('idea-4648: table-driven billing detail classification (L1/L2/L3)', () => {
   assert.equal(isBillingDetail('Bash failed: echo ok | Credit balance is too low'), false);
   assert.equal(isBillingDetail('Pre-note | Credit balance is too low'), false);
   assert.equal(isBillingDetail('Credit balance is too low'), true);
+  // M4: explicit HTTP 402 with JSON error envelope counts as billing regardless of message text
+  assert.equal(isBillingDetail('API Error: 402 {"error":{"message":"This request requires more credits..."}}'), true);
+  assert.equal(isBillingDetail('402 {"type":"error","error":{"message":"anything"}}'), true);
+  assert.equal(isBillingDetail('400 {"type":"error","error":{"message":"unrelated error"}}'), false);
+  assert.equal(isBillingDetail('429 {"type":"error","error":{"message":"rate limit exceeded"}}'), false);
+  assert.equal(isBillingDetail('took 402 ms'), false);
+  assert.equal(isBillingError('took 402 ms'), false);
+  // M1/L1/L2 (Opus review rn-ac692ee78f6e)
+  for (const d of [
+    'API Error: 402 Payment Required · Please add credits',
+    'API Error: 402 Payment Required: add credits',
+    'API Error: 402 {"error":{}}',
+    'API Error: 402 - {"error":{"message":"x"}}',
+    'API Error: 402 {"error":{"message":"x"}}\nmore text',
+    '402 {"error":{"message":"x"}}\nmore text',
+    '402 {"type":"error","error":{"message":"x"}}\nRequest ID: req_123',
+    'Error: API Error: 402 {"error":{"message":"x"}}',
+    'Error: API Error: 402 {"type":"error","error":{"message":"x"}}',
+    '402 {"error":{"message":"x"}}',
+  ]) {
+    assert.equal(isBillingDetail(d), true, d);
+    assert.equal(isBillingError('error_during_execution: x', { subtype: 'error_during_execution', detail: d }), true, d);
+  }
+  for (const d of [
+    'API Error: 402 ms timeout',
+    'API Error: 402 bytes',
+    '402 bytes',
+    '400 {"type":"error","error":{"message":"unrelated error"}}',
+    '429 {"type":"error","error":{"message":"rate limit exceeded"}}',
+    'API Error: 400 {"type":"error","error":{"message":"unrelated error"}}',
+    'API Error: 429 {"type":"error","error":{"message":"rate limit exceeded"}}',
+    'PreToolUse hook failed: API Error: 402 Payment Required',
+    'MCP tool error: status 402',
+    'Tool Bash failed: got 402 Payment Required',
+    'payment required',
+    'API Error: 400 {"type":"error","error":{"message":"upstream returned 402"}}',
+    '400 {"type":"error","error":{"message":"402 Payment Required"}}',
+    '{"type":"error","error":{"message":"402 Payment Required"}}',
+    'API Error: {"error":{"message":"HTTP 402 Payment Required"}}',
+  ]) {
+    assert.equal(isBillingDetail(d), false, d);
+    assert.equal(isBillingError('error_during_execution: x', { subtype: 'error_during_execution', detail: d }), false, d);
+  }
 });
