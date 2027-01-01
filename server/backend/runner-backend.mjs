@@ -329,6 +329,7 @@ export function toAgent(rec) {
     lastActivityAt: iso(rec.updatedAt ?? rec.createdAt),
     ...(rec.lastPromptAt != null ? { lastPromptAt: iso(rec.lastPromptAt) } : {}),
     ...(rec.lastProgressAt != null ? { lastProgressAt: iso(rec.lastProgressAt) } : {}),
+    ...(rec.promptLogUnavailable === true ? { promptLogUnavailable: true } : {}),
     archivedAt: iso(rec.archivedAt),
     ...openToolFields(STATUS[rec.status] === "running" ? rec.openTool : null),
     ...(rec.bgHeld ? { bgHeld: true } : {}), // idea-631: idle with a background shell still holding its park: its turn end is not a report
@@ -347,7 +348,7 @@ function recCacheKey(r) {
   if (p?.length) {
     for (let i = 0; i < p.length; i++) perms += `${i ? "," : ""}${p[i].id}:${p[i].toolName ?? ""}`;
   }
-  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.sessionId ?? ""}|${typeof r.compactSupported === "boolean" ? (r.compactSupported ? 1 : 0) : ""}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.model ?? ""}:${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted === true ? 1 : 0}` : ""}`;
+  return `${r.lastSeq}|${r.status ?? ""}|${r.updatedAt ?? ""}|${r.archivedAt ?? ""}|${r.resumable ? 1 : 0}|${r.bgHeld ? 1 : 0}|${r.sessionId ?? ""}|${typeof r.compactSupported === "boolean" ? (r.compactSupported ? 1 : 0) : ""}|${r.lastPromptAt ?? ""}|${r.lastProgressAt ?? ""}|${r.promptLogUnavailable ? 1 : 0}|${r.turns ?? ""}|${r.provider ?? ""}|${r.model ?? ""}|${q ? q.ahead : ""}|${ot ? `${ot.since}:${ot.name ?? ""}:${ot.timeoutMs ?? ""}` : ""}|${perms}|${u ? `${u.model ?? ""}:${u.contextTokens ?? ""}:${u.contextMax ?? ""}:${u.inputTokens ?? ""}:${u.outputTokens ?? ""}:${u.costUsd ?? ""}:${u.compacted === true ? 1 : 0}` : ""}`;
 }
 
 /**
@@ -2300,16 +2301,28 @@ export class RunnerBackend {
     const cached = this.progressCache.get(rec.id);
     if (cached && cached.lastSeq === rec.lastSeq) {
       // The log has not advanced since the last scan (same lastSeq): reuse it, so repeated ticks don't re-read.
-      if (cached.lastPromptAt != null) rec.lastPromptAt = cached.lastPromptAt;
+      if (cached.lastPromptAt != null) {
+        rec.lastPromptAt = cached.lastPromptAt;
+        if ("promptLogUnavailable" in rec) delete rec.promptLogUnavailable;
+      } else if (rec.lastPromptAt == null) {
+        rec.promptLogUnavailable = true;
+      }
       if (cached.lastProgressAt != null) rec.lastProgressAt = cached.lastProgressAt;
       return rec;
     }
     try {
       const p = scanLogProgress(path.join(this.rc.home, "agents", `${rec.id}.jsonl`));
       this.progressCache.set(rec.id, { lastSeq: rec.lastSeq, ...p });
-      if (p.lastPromptAt != null) rec.lastPromptAt = p.lastPromptAt;
+      if (p.lastPromptAt != null) {
+        rec.lastPromptAt = p.lastPromptAt;
+        if ("promptLogUnavailable" in rec) delete rec.promptLogUnavailable;
+      } else if (rec.lastPromptAt == null) {
+        rec.promptLogUnavailable = true;
+      }
       if (p.lastProgressAt != null) rec.lastProgressAt = p.lastProgressAt;
-    } catch { /* leave fields absent */ }
+    } catch {
+      if (rec.lastPromptAt == null) rec.promptLogUnavailable = true;
+    }
     return rec;
   }
 
