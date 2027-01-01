@@ -12,6 +12,7 @@ import { ownerHeaders } from "./helpers/local-owner.mjs";
 import { BROWSER_SLOT_WAIT_MS } from "../scripts/ui-overlap/browser-slots.mjs";
 
 const stagePath = "/__vibesquad/proposals/stages";
+const findPath = "/__vibesquad/proposals/find";
 const owner = { kind: "owner", id: "owner" };
 const promise = {
   kind: "explore", curiosity: "Is a smaller menu quicker?", experiment: "Profile it", spendingLimit: { maxUnits: 1 },
@@ -202,6 +203,10 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
     scope: "UI", status: "parked", createdAt: new Date().toISOString(),
     ...(laneId === "revoked" ? { parkedAt: new Date().toISOString() } : {}),
   }))));
+  const teamsResponse = await fetch(base + "/api/teams", { headers: ownerHeaders() });
+  assert.equal(teamsResponse.status, 200);
+  const { teams, revision } = await teamsResponse.json();
+  const cachedTeams = JSON.stringify({ revision, teams });
   const { chromium } = resolvePlaywright({ npx: false });
   await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     for (const theme of ["dark", "light"]) {
@@ -209,7 +214,7 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
       const api = async route => {
         const req = route.request();
         const { pathname, search } = new URL(req.url());
-        if (pathname.startsWith("/__vibesquad/proposals")) proposalCalls.push([req.method(), pathname]);
+        if (pathname.startsWith("/__vibesquad/proposals")) proposalCalls.push([req.method(), pathname, search]);
         if (pathname === "/__vibesquad/health") return route.fulfill({ json: { localAccess: "owner" } });
         if (!["/api/teams", "/__vibesquad/inbox", stagePath].includes(pathname)) {
           return route.fulfill({ status: 404, json: {} });
@@ -223,7 +228,9 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
         routes: null,
         routeHandlers: [[/\/(api|__vibesquad)\//, api]],
         contextOptions: { viewport: { width: 1024, height: 768 }, colorScheme: theme },
-        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        // Seed the revisioned registry cache so Classic's usePendingProposalsPoll does not poll
+        // bundled teams.example.json ids before GET /api/teams settles (separate product issue).
+        initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"})); localStorage.setItem("vibesquad.teams", ${JSON.stringify(cachedTeams)})`,
         defaultTimeout: 8_000,
       });
       await page.getByRole("button", { name: "Projects", exact: true }).click();
@@ -277,8 +284,13 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
       writeFileSync(join(specDir, "SPEC.md"), "# Legacy lane spec");
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await legacyCard.getByText("Lane: Exploring").waitFor();
-      assert.ok(proposalCalls.length >= 3);
-      assert.ok(proposalCalls.every(([method, path]) => method === "GET" && path === stagePath));
+      const stageCalls = proposalCalls.filter(([method, path, query]) => method === "GET" && path === stagePath && query === "");
+      const pollCalls = proposalCalls.filter(([method, path, query]) => method === "GET" && path === findPath && query === `?teamId=${team.id}&pending=1`);
+      const unexpectedCalls = proposalCalls.filter(([method, path, query]) =>
+        !(method === "GET" && ((path === stagePath && query === "") || (path === findPath && query === `?teamId=${team.id}&pending=1`))));
+      assert.deepEqual(unexpectedCalls, []);
+      assert.ok(stageCalls.length >= 3);
+      assert.ok(pollCalls.length >= 1);
       await context.close();
       writeFileSync(join(specDir, "SPEC.md"), "");
     }

@@ -2,13 +2,13 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEv
 import { AskText, useDecisionKnown, type DecisionItem } from "./BoringDecisionDesk";
 import { NEEDS_YOU_VISIBLE, needsYouReason, openNeedsYouRow, type NeedsYouRow } from "./BoringInbox";
 import { openDecideAt, useRememberedChatAsks } from "./decideLink";
-import { computeDecideCounts, formatDecideCount, isDecideCountDash } from "./decideCounts";
+import { computeDecideCounts, formatDecideCount, isAnyProjectDecideIncomplete, isDecideCountDash, isProjectDecideIncomplete } from "./decideCounts";
 import { buildLocalChatOffersByProject, useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useOpenChatAsks } from "./chatAskStore";
 import { useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { DEMO } from "./demoFlag";
 import { demoLog } from "./demo";
 import { dismissedVersion, subscribeDismissed } from "./pinActions";
-import { useProposalCounts } from "./proposalCounts";
+import { buildIncompleteProjectSet, useProposalCounts, useProposalLoadingActive, useProposalStatus, useProposalUnreadyKey } from "./proposalCounts";
 import {
   buildHomePortfolio, buildProjectFeatureRows, computePortfolioSpend, computePromisedProgress,
   formatWaitingDuration, HOME_FEATURES_VISIBLE, homeLimitsRows, onlyOldCrashes, readTryHistory, recentAwayEntries,
@@ -27,7 +27,7 @@ import { mainView } from "./projectOrder";
 import { knownFolderNames, projectOrder } from "./projectOrderActions";
 import { MainMarker } from "./MainMarker";
 import { usePendingPromises } from "./ShellV2PromiseTrack";
-import type { WaitingRow } from "./proposalsWaiting";
+import { formatIncompleteProposalsNote, formatProposalsErrorNote, resolveSkippedLaneLabels, type WaitingRow } from "./proposalsWaiting";
 import { isThrowawayLane } from "../server/lane-pure.mjs";
 import { UtilityIcon } from "./utilityIcons";
 import { formatUsd, workStoppedNotes, type SchedulerStatus } from "./shellV2Logic";
@@ -51,6 +51,8 @@ type Props = {
   decisions: DecisionItem[];
   decideCount?: number | null;
   decideUnreadable?: number;
+  decideIncomplete?: boolean;
+  incompleteProjects?: ReadonlySet<string>;
   decideCountsByProject?: ReadonlyMap<string, number>;
   attention: NeedsYouRow[];
   onOpenAttentionRow: (row: NeedsYouRow) => void;
@@ -71,7 +73,7 @@ export const HOME_TRY_VISIBLE = 5;
 export const HOME_PROJECTS_VISIBLE = 6;
 const HOME_DIGEST_TIMEOUT_MS = 15_000;
 
-export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decideCount, decideUnreadable, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
+export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decideCount, decideUnreadable, decideIncomplete, incompleteProjects, decideCountsByProject, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
   const skinOn = useSkin();
   const runnerLink = useRunnerLink();
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
@@ -110,6 +112,10 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
   ].sort((a, b) => a.priority - b.priority || a.since - b.since);
   const moreDecide = decideRows.length - NEEDS_YOU_VISIBLE;
   const proposalCounts = useProposalCounts();
+  const proposalTeamIds = useMemo(() => views.map((v) => v.team.id), [views]);
+  const proposalStatus = useProposalStatus(proposalTeamIds);
+  const proposalLoadingActive = useProposalLoadingActive(proposalTeamIds);
+  const proposalUnreadyKey = useProposalUnreadyKey(proposalTeamIds);
   const decisionsKnown = useDecisionKnown();
   const serverChatAsks = useOpenChatAsks();
   const chatAsksAuthoritative = useChatAsksAuthoritative();
@@ -137,7 +143,16 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
   });
   const badgeCount = decideCount !== undefined ? decideCount : fallbackCounts.total;
   const badgeUnreadable = decideUnreadable !== undefined ? decideUnreadable : fallbackCounts.unreadableCount;
-  const badgeUnknown = isDecideCountDash(badgeCount, badgeUnreadable);
+  const proposalLoading = views.length > 0 && proposalStatus === "loading" && proposalLoadingActive;
+  const proposalUnknown = views.length > 0 && proposalStatus === "loading" && !proposalLoadingActive;
+  const badgeIncomplete = decideIncomplete !== undefined
+    ? decideIncomplete
+    : (proposalStatus === "error" || proposalStatus === "incomplete" || proposalLoading || proposalUnknown);
+  const effectiveIncompleteProjects = useMemo(() => {
+    if (incompleteProjects) return incompleteProjects;
+    return buildIncompleteProjectSet(proposalStatus, proposalTeamIds, proposalUnreadyKey);
+  }, [incompleteProjects, proposalStatus, proposalTeamIds, proposalUnreadyKey]);
+  const badgeUnknown = isDecideCountDash(badgeCount, badgeUnreadable, badgeIncomplete);
   const countsByProject = decideCountsByProject ?? fallbackCounts.byProject;
   const moreTry = active.length - HOME_TRY_VISIBLE;
   const record = (row: HomeTryRow, action: "openedAt" | "restoredAt") =>
@@ -155,6 +170,8 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
         decideRows={decideRows}
         badgeCount={badgeCount}
         badgeUnreadable={badgeUnreadable}
+        badgeIncomplete={badgeIncomplete}
+        incompleteProjects={effectiveIncompleteProjects}
         history={history}
         watch={watch}
         showAllTry={showAllTry}
@@ -185,7 +202,7 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
       </p>}
       <div className="home-columns" data-workspace={inWorkspace || undefined}>
         {!inWorkspace && <section className="home-column" aria-labelledby="home-decide">
-          <div className="home-row-main"><h2 id="home-decide">Decide</h2><span className="home-badge" data-status={badgeUnknown ? "unknown" : undefined} title="Open items">{formatDecideCount(badgeCount, badgeUnreadable)}</span></div>
+          <div className="home-row-main"><h2 id="home-decide">Decide</h2><span className="home-badge" data-status={badgeUnknown ? "unknown" : undefined} title={badgeUnknown ? "Count unavailable" : "Open items"}>{badgeUnknown ? "Count unavailable" : formatDecideCount(badgeCount, badgeUnreadable, badgeIncomplete)}</span></div>
           {decideRows.length > 0 ? <ul className="home-list">
             {decideRows.slice(0, NEEDS_YOU_VISIBLE).map(entry => "row" in entry ? (
               <li className="home-row" key={`attention-${entry.row.item.id}`}>
@@ -198,8 +215,16 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
                 {projectButton(entry.item.squad, entry.item.squadName ?? entry.item.squad)}
               </li>
             ))}
-          </ul> : <p className="home-message">Nothing needs you</p>}
-          {moreDecide > 0 && <button type="button" className="home-action" onClick={onOpenAttention}>▸ {moreDecide} more in Decide</button>}
+          </ul> : badgeUnknown ? (
+            <p className="home-message" data-status="unknown">Count unavailable — some proposals couldn&apos;t be checked.</p>
+          ) : badgeIncomplete ? (
+            <p className="home-message" data-status="unknown">{`${badgeCount}+ open — some proposals couldn't be checked.`}</p>
+          ) : badgeCount !== null && badgeCount > 0 ? (
+            <p className="home-message">{`${badgeCount} open in Decide.`}</p>
+          ) : (
+            <p className="home-message">Nothing needs you</p>
+          )}
+          {moreDecide > 0 && <button type="button" className="home-action" onClick={onOpenAttention}>▸ {moreDecide}{badgeIncomplete ? "+" : ""} more in Decide</button>}
         </section>}
         <section className="home-column" aria-labelledby="home-try">
           <h2 id="home-try">Try</h2>
@@ -242,7 +267,7 @@ export function BoringHome({ owner, schedulerFeed, inWorkspace, decisions, decid
         </section>
       </div>
       <HomeProjects {...{ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }}
-        decideCountsByProject={countsByProject} countsKnown={!badgeUnknown} watch={watch} runnerKnown={runnerLink === "up"} />
+        decideCountsByProject={countsByProject} countsKnown={badgeCount !== null && !(badgeCount === 0 && badgeUnreadable > 0)} countsIncomplete={badgeIncomplete} incompleteProjects={effectiveIncompleteProjects} watch={watch} runnerKnown={runnerLink === "up"} />
     </div>
   );
 }
@@ -259,6 +284,8 @@ type HomeMockViewProps = {
   decideRows: DecideEntry[];
   badgeCount: number | null;
   badgeUnreadable: number;
+  badgeIncomplete: boolean;
+  incompleteProjects?: ReadonlySet<string>;
   history: ReturnType<typeof readTryHistory>;
   watch: ReturnType<typeof buildHomePortfolio>["watch"];
   showAllTry: boolean;
@@ -279,8 +306,8 @@ type HomeMockViewProps = {
   decideCountsByProject: ReadonlyMap<string, number>;
 };
 
-function HomeMockView({
-  schedulerFeed, digest, error, onRetry, decideRows, badgeCount, badgeUnreadable, history, watch,
+export function HomeMockView({
+  schedulerFeed, digest, error, onRetry, decideRows, badgeCount, badgeUnreadable, badgeIncomplete, incompleteProjects, history, watch,
   showAllTry, setShowAllTry, record, restoredFocus,
   views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject,
   onOpenLane, onOpenAttention, onOpenAttentionRow, onOpenMain, decideCountsByProject,
@@ -359,6 +386,7 @@ function HomeMockView({
   const agentsWorking = views.reduce((sum, v) => sum + (v.running > 0 ? v.running : 0), 0);
   const topDecide = decideRows[0] ?? null;
   const busiest = runnerLink === "up" ? [...views].sort((a, b) => b.running - a.running).find(view => view.running > 0) : undefined;
+  const decideCountUnknown = isDecideCountDash(badgeCount, badgeUnreadable, badgeIncomplete);
   // What to do first: answer, then try, then look at what is moving. Nothing is claimed clear while the count is unknown.
   const start: { title: string; meta: string; label?: string; primary?: boolean; run?: () => void; tryRow?: HomeTryRow } = (() => {
     if (topDecide) {
@@ -377,8 +405,11 @@ function HomeMockView({
       return { title: item.ask, meta: decides ? `${base}. ${decides}` : base, label: "Decide", primary: true, run: () => openDecideAt(item.id) };
     }
     if (badgeCount === null) return { title: "Checking what needs you", meta: "Your open decisions have not loaded yet.", label: "Open Decide", run: onOpenAttention };
+    if (decideCountUnknown) return {
+      title: "Some decisions couldn't be checked", meta: "Open Decide to retry or see what is waiting.", label: "Open Decide", run: onOpenAttention,
+    };
     if (badgeCount > 0) return {
-      title: `${badgeCount} ${badgeCount === 1 ? "thing waits" : "things wait"} for your answer`, meta: "Open Decide to see what each one changes.", label: "Decide", primary: true, run: onOpenAttention,
+      title: `${badgeCount}${badgeIncomplete ? "+" : ""} ${badgeCount === 1 && !badgeIncomplete ? "thing waits" : "things wait"} for your answer`, meta: "Open Decide to see what each one changes.", label: "Decide", primary: true, run: onOpenAttention,
     };
     if (active[0]) return { title: `Try ${active[0].label}`, meta: `${active[0].projectName}. Nothing needs a decision, and this is ready for you to look at.`, label: "Try it", primary: true, tryRow: active[0] };
     if (busiest) return {
@@ -468,8 +499,8 @@ function HomeMockView({
       )}
 
       <section className="home-mock-kpi-strip" aria-label="Studio status">
-        <button type="button" className="home-mock-kpi" data-tone={isDecideCountDash(badgeCount, badgeUnreadable) ? "unknown" : "pink"} data-testid="home-kpi-decide" onClick={onOpenAttention}>
-          <span className="home-mock-kpi-num">{formatDecideCount(badgeCount, badgeUnreadable)}</span>
+        <button type="button" className="home-mock-kpi" data-tone={decideCountUnknown ? "unknown" : "pink"} data-testid="home-kpi-decide" onClick={onOpenAttention}>
+          <span className="home-mock-kpi-num">{formatDecideCount(badgeCount, badgeUnreadable, badgeIncomplete)}</span>
           <span className="home-mock-kpi-label">to decide</span>
         </button>
         <button type="button" className="home-mock-kpi" data-tone="amber" data-testid="home-kpi-try" onClick={() => jumpTo("home-try")}>
@@ -518,9 +549,15 @@ function HomeMockView({
           </p>
         )}
         {waitingOk.error && (
-          <p className="home-mock-feed-note" role="status" data-testid="home-ok-feed-error">
-            <span>Plans waiting for your OK could not refresh.</span>
-            <button type="button" className="mock-t" aria-label="Retry loading plans waiting for your OK" onClick={waitingOk.refresh}>Retry</button>
+          <p className="home-mock-feed-note" role="status" data-testid="home-ok-feed-error" data-last-complete-at={waitingOk.lastCompleteAt === null ? undefined : String(waitingOk.lastCompleteAt)}>
+            <span>{formatProposalsErrorNote(waitingOk.lastCompleteAt, now, { knownCount: waitingOk.freshCount, hasStaleRows: waitingOk.hasStaleRows })}</span>
+            <button type="button" className="mock-t" aria-label="Retry proposals" onClick={waitingOk.refresh}>Retry proposals</button>
+          </p>
+        )}
+        {!waitingOk.error && !waitingOk.complete && (
+          <p className="home-mock-feed-note" role="status" data-testid="home-ok-feed-incomplete" data-last-complete-at={waitingOk.lastCompleteAt === null ? undefined : String(waitingOk.lastCompleteAt)}>
+            <span>{formatIncompleteProposalsNote(resolveSkippedLaneLabels(waitingOk.skippedLanes, views), waitingOk.lastCompleteAt, now, { knownCount: waitingOk.freshCount, hasStaleRows: waitingOk.hasStaleRows })}</span>
+            <button type="button" className="mock-t" aria-label="Retry proposals" onClick={waitingOk.refresh}>Retry proposals</button>
           </p>
         )}
         {stoppedNotes.map(note => (
@@ -545,7 +582,9 @@ function HomeMockView({
           onOpenAttention={onOpenAttention}
           onOpenMain={onOpenMain}
           decideCountsByProject={decideCountsByProject}
-          countsKnown={!isDecideCountDash(badgeCount, badgeUnreadable)}
+          countsKnown={!decideCountUnknown}
+          countsIncomplete={badgeIncomplete}
+          incompleteProjects={incompleteProjects}
           watch={watch}
           mockLayout
           newFolderSignal={newFolderSignal}
@@ -704,6 +743,8 @@ type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "atten
   decideCountsByProject: ReadonlyMap<string, number>;
   /** False when the decisions/chat-ask total is unknown so project rows render "—". */
   countsKnown?: boolean;
+  countsIncomplete?: boolean;
+  incompleteProjects?: ReadonlySet<string>;
   watch: ReturnType<typeof buildHomePortfolio>["watch"];
   mockLayout?: boolean;
   newFolderSignal?: number;
@@ -716,7 +757,7 @@ type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "atten
   onRecordTry?: (row: HomeTryRow, action: "openedAt" | "restoredAt") => void;
 };
 
-function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, countsKnown = true, watch, mockLayout, newFolderSignal, statuses, runnerKnown = true, activeTryRows = [], waitingOkRows = [], onRecordTry }: ProjectsProps) {
+function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, decideCountsByProject, countsKnown = true, countsIncomplete = false, incompleteProjects, watch, mockLayout, newFolderSignal, statuses, runnerKnown = true, activeTryRows = [], waitingOkRows = [], onRecordTry }: ProjectsProps) {
   // Only the Home cards use this roster. Project actions still receive the full view.
   const cardViews = new Map(views.map((view): [TeamView, TeamView] => {
     const lanes = view.lanes.filter(({ lane }) => !lane.id.toLowerCase().startsWith("bk-") && !isThrowawayLane(lane.id));
@@ -929,6 +970,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
     const model = projectModel(cardView, now, folder?.asleep);
     const { conversations, projectErr, core, hubNeedsYou, deskErr } = model;
     const projectDecideCount = decideCountsByProject.get(team.id.toLowerCase()) ?? 0;
+    const projectIncomplete = isProjectDecideIncomplete(countsIncomplete, incompleteProjects, team.id);
     const status = watch.find(project => project.projectId === team.id);
     const heldByDirection = Boolean(team.direction?.hold);
     const lanes = core.bugs.pin ? [...conversations, {
@@ -1058,6 +1100,20 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
                       onClick={onOpenAttention}
                     >
                       Count unavailable
+                    </button>
+                  </>
+                ) : projectIncomplete ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      className="home-mock-need-btn"
+                      data-testid={`home-needs-count-${team.id}`}
+                      data-state={statusLine.needCount === 0 ? "unknown" : undefined}
+                      aria-label={statusLine.needCount > 0 ? `${statusLine.needCount}+ need you in ${team.name}` : `Can't check what needs you in ${team.name}`}
+                      onClick={onOpenAttention}
+                    >
+                      {statusLine.needCount > 0 ? `${statusLine.needCount}+ need you` : "—"}
                     </button>
                   </>
                 ) : statusLine.needCount > 0 && (
@@ -1191,6 +1247,11 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
               data-testid={`home-needs-count-${team.id}`}
               data-status="unknown" aria-label={`Can't check what needs you in ${team.name}`}
               onClick={onOpenAttention}>Count unavailable</button>
+          ) : projectIncomplete ? (
+            <button type="button" className="home-badge home-attention"
+              data-testid={`home-needs-count-${team.id}`}
+              data-status="unknown" aria-label={projectDecideCount > 0 ? `${projectDecideCount}+ need you in ${team.name}` : `Can't check what needs you in ${team.name}`}
+              onClick={onOpenAttention}>{projectDecideCount > 0 ? `${projectDecideCount}+ need you` : "Count unavailable"}</button>
           ) : projectDecideCount > 0 && <button type="button" className="home-badge home-attention"
             data-testid={`home-needs-count-${team.id}`}
             data-status={projectErr ? "error" : "needs you"} aria-label={`${projectDecideCount} ${projectDecideCount === 1 ? "needs" : "need"} you in ${team.name}`}
@@ -1238,7 +1299,9 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
             {showAllProjects ? "▾ Show fewer" : `▸ +${hiddenProjects} more projects`}
           </button>
         )}
-        {folderGroups.filter(({ folder, views: projects }) => !(folder.name === SLEEP_FOLDER_NAME && folder.asleep && projects.length === 0)).map(({ folder, views: projects, needsYou, err }) => (
+        {folderGroups.filter(({ folder, views: projects }) => !(folder.name === SLEEP_FOLDER_NAME && folder.asleep && projects.length === 0)).map(({ folder, views: projects, needsYou, err }) => {
+          const groupIncomplete = isAnyProjectDecideIncomplete(countsIncomplete, incompleteProjects, projects.map((p) => p.team.id));
+          return (
           <section key={folder.name} aria-label={folder.name} className="home-mock-folder">
             {folder.name !== SLEEP_FOLDER_NAME && (
               <div className="home-mock-folder-controls">
@@ -1264,13 +1327,14 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
               <summary>
                 {folder.name} <span className="home-mock-count-pill">{projects.length}</span>
                 {folder.asleep && <span className="home-mock-count-pill">Asleep</span>}
-                {needsYou > 0 && <span className="home-mock-count-pill" data-status={err ? "error" : "needs you"}>{needsYou} {needsYou === 1 ? "needs" : "need"} you</span>}
+                {needsYou > 0 ? <span className="home-mock-count-pill" data-status={err ? "error" : "needs you"}>{needsYou}{groupIncomplete ? "+" : ""} {needsYou === 1 && !groupIncomplete ? "needs" : "need"} you</span> : groupIncomplete && <span className="home-mock-count-pill" data-status="unknown">—</span>}
               </summary>
               {projects.length > 0 ? <div className="home-mock-projects-grid">{projects.map(view => card(view, folder))}</div>
                 : <p className="home-mock-empty">No projects</p>}
             </details>
           </section>
-        ))}
+          );
+        })}
         {!main && allActive.length === 0 && folderGroups.length === 0 && <p className="home-mock-empty">No projects</p>}
         {folderBox}
         {removing && createPortal(
@@ -1300,7 +1364,9 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       </div>}
       {hiddenProjects > 0 && <button type="button" className="home-action" aria-expanded={showAllProjects}
         onClick={() => setShowAllProjects(value => !value)}>{showAllProjects ? "▾ Show fewer" : `▸ +${hiddenProjects} more projects`}</button>}
-      {folderGroups.map(({ folder, views: projects, needsYou, err }) => (
+      {folderGroups.map(({ folder, views: projects, needsYou, err }) => {
+        const groupIncomplete = isAnyProjectDecideIncomplete(countsIncomplete, incompleteProjects, projects.map((p) => p.team.id));
+        return (
         <section key={folder.name} aria-label={folder.name} className="home-folder">
           {folder.name !== SLEEP_FOLDER_NAME && <div className="home-folder-controls">
             <button type="button" className="home-action" disabled={pending} aria-label={`${folder.name} folder actions`} aria-haspopup="menu"
@@ -1321,13 +1387,14 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           }}>
             <summary>{folder.name} <span className="home-badge">{projects.length}</span>
               {folder.asleep && <span className="home-badge">Asleep</span>}
-              {needsYou > 0 && <span className="home-badge" data-status={err ? "error" : "needs you"}>{needsYou} {needsYou === 1 ? "needs" : "need"} you</span>}
+              {needsYou > 0 ? <span className="home-badge" data-status={err ? "error" : "needs you"}>{needsYou}{groupIncomplete ? "+" : ""} {needsYou === 1 && !groupIncomplete ? "needs" : "need"} you</span> : groupIncomplete && <span className="home-badge" data-status="unknown">—</span>}
             </summary>
             {projects.length > 0 ? <div className="home-columns">{projects.map(view => card(view, folder))}</div>
               : <p className="home-message">No projects</p>}
           </details>
         </section>
-      ))}
+        );
+      })}
       {!main && allActive.length === 0 && folderGroups.length === 0 && <p className="home-message">No projects</p>}
       {folderBox}
       {removing && createPortal(

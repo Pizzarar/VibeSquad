@@ -68,16 +68,16 @@ test("Timeline wires Normal-only rendering with the required test ids", () => {
 const pw = resolvePlaywright({ npx: false });
 const exe = findBrowser();
 
+// withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522 / idea-4688).
 test("narrow Timeline tool rows align file-path text and contain its keyboard focus ring", {
   skip: browserSkipReason({ pw, exe }),
-  timeout: 30_000,
 }, async t => {
   const row = target => `<div class="tl-tool"><div class="boring-toolrow">
     <span class="bt-chev">▸</span><span class="bt-glyph">R</span><span class="tool-name">Read</span>
     <span class="bt-target">${target}</span><span class="bt-diff"></span><span class="bt-dur">100ms</span><span class="bt-status">✓</span>
   </div></div>`;
   const file = "src/a-long-directory-name/a-long-file-that-needs-truncation.ts";
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null, serve: null }, async ({ openPage }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 30_000, chromium: pw.chromium, exe, ensure: null, serve: null }, async ({ openPage }) => {
     const { page } = await openPage({ contextOptions: { viewport: { width: 320, height: 640 } } });
     await page.setContent(`<!doctype html><html data-vibe="boring"><body><main style="margin-inline: 16px">
       ${row(file)}${row(`<button class="tl-file-link">${file}</button>`)}

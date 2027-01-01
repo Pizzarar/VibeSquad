@@ -77,7 +77,7 @@ function shell(views, decisions) {
   const decideCounts = computeDecideCounts({ decisions, views, folders: [], chatOffersByProject: new Map(), decisionsKnown: true });
   return {
     rows, pending, models, pills, feed, focused,
-    home: render(BoringHome, { owner: "Owner", views, folders: [], attention: pending, decisions, decideCount: decideCounts.total, now, projectModel: boringSidebarModel, renderDirection: () => null }),
+    home: render(BoringHome, { owner: "Owner", views, folders: [], attention: pending, decisions, decideCount: decideCounts.total, decideIncomplete: false, now, projectModel: boringSidebarModel, renderDirection: () => null }),
     collapsed: render(BoringInbox, inbox),
     expanded: render(BoringInbox, { ...inbox, showEveryRow: true }),
     station: render(BoringStationBar, {

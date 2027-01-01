@@ -46,6 +46,7 @@ import {
   type FeatureTimelineTiming,
 } from "./featureTimelineTiming.ts";
 import { isClosedWork, reviewVerdictDoneAt, type SchedulerStatus, type SchedulerWork } from "./shellV2Logic.ts";
+import { isBlockedUnitHold } from "./timelineBoardLogic.ts";
 import type { Member, TeamView } from "./teams.ts";
 import type { TimelinePromise } from "./timelinePromiseLogic.ts";
 
@@ -116,6 +117,7 @@ export type FloorUnblockItem = {
   ageSinceAt: number | null;
   rowKey: string | null;
   workId: string | null;
+  workIds?: string[];
   agentId: string | null;
   featureKey: string | null;
   actionKind: "decide" | "inspect";
@@ -188,12 +190,57 @@ export type FloorApprovedCard = {
   waitsOnText: string | null;
   laneLabel: string | null;
   waitTag: "needs a lead";
+  nextBucket?: FloorNextBucket;
   laneId: string;
   rowKey: string;
 };
 
+export type FloorNextBucket = "ready" | "held" | "waiting" | "owner" | "unknown";
+
+export const FLOOR_NEXT_BUCKET_LABELS: Record<FloorNextBucket, string> = {
+  ready: "Ready",
+  held: "Held",
+  waiting: "Waiting",
+  owner: "Yours",
+  unknown: "Unknown",
+};
+
+export type FloorNextCounts = {
+  total: number;
+  ready: number;
+  held: number;
+  waiting: number;
+  owner: number;
+  unknown: number;
+};
+
+export type FloorNextSplit = {
+  counts: FloorNextCounts;
+  /** Confirmed ready independent work only (no unresolved deps, no hold, not awaiting owner, known state). */
+  ready: FloorNextItem[];
+  held: FloorNextItem[];
+  waiting: FloorNextItem[];
+  owner: FloorNextItem[];
+  unknown: FloorNextItem[];
+  /** Single deduped list backing both counts and drilldowns (equals ready + held + waiting + owner + unknown). */
+  all: FloorNextItem[];
+};
+
+export type FloorNextClassifyInput = {
+  rawState?: string | null;
+  awaitingOwnerOk?: boolean;
+  hasOwnerAsk?: boolean;
+  hold?: boolean;
+  unresolvedDeps?: readonly string[];
+  stateUnknown?: boolean;
+  isApproved?: boolean;
+};
+
 export type FloorNextItem = {
   key: string;
+  /** Canonical dedupe key shared by header counts and drilldown lists (unit/promise/feature key). */
+  dedupeKey: string;
+  nextBucket: FloorNextBucket;
   title: string;
   detail: string | null;
   scopeChips: string[];
@@ -207,6 +254,8 @@ export type FloorNextItem = {
   source: ComingRow["source"];
   rowKey: string;
   awaitingOwnerOk: boolean;
+  /** Unresolved dependency ids/names that keep this item out of Ready. */
+  unresolvedDeps?: string[];
 };
 
 export type FloorFinishedItem = {
@@ -291,11 +340,15 @@ export type FloorInspectorTarget = {
 export type FloorCounts = {
   total: number;
   live: number;
+  /** Deduped work items currently moving (matches `model.moving.length`). */
   moving: number;
   blocked: number;
   needs: number;
   builtNotLive: number;
+  /** Confirmed ready independent work only (matches `model.nextSplit.ready.length`). */
   next: number;
+  /** Full split of deduped Next rows (each count matches its corresponding `model.nextSplit` list length). */
+  nextSplit: FloorNextCounts;
   unmapped: number;
 };
 
@@ -308,6 +361,7 @@ export type FloorModel = {
   moving: FloorMovingCard[];
   approved: FloorApprovedCard[];
   nextUp: FloorNextItem[];
+  nextSplit: FloorNextSplit;
   finished: FloorFinishedItem[];
   finishedTodayCount: number;
   checkingStrip: FloorStripChip[];
@@ -873,7 +927,10 @@ const NON_READY_WORK_STATE_SET = new Set([
   "canceled",
   "retired",
 ]);
-const NON_PENDING_NEXT_STATE_SET = new Set([
+// Terminal/active/failure states that never belong in Next at all.
+// Held, parked, paused, owner-waiting, dependency-blocked, and unknown states DO stay in the Next split
+// (outside Ready) so nothing is silently dropped or miscounted as Ready.
+const EXCLUDED_FROM_NEXT_SPLIT_STATE_SET = new Set([
   "done",
   "live",
   "landed",
@@ -892,13 +949,63 @@ const NON_PENDING_NEXT_STATE_SET = new Set([
   "retired",
   "closed",
   "superseded",
-  "parked",
-  "blocked",
-  "held",
   "failed",
   "error",
   "errored",
 ]);
+const RESOLVED_DEP_STATE_SET = new Set([
+  "done",
+  "live",
+  "landed",
+  "merged",
+  "published",
+]);
+const KNOWN_READY_NEXT_STATE_SET = new Set([
+  "todo",
+  "queued",
+  "planned",
+  "approved",
+  "awaiting-start",
+  "ready",
+  "notstarted",
+  "idle",
+]);
+const HELD_NEXT_STATE_SET = new Set([
+  "held",
+  "parked",
+  "paused",
+]);
+const OWNER_NEXT_STATE_SET = new Set([
+  "needs-owner",
+  "waiting-owner",
+  "awaiting-owner",
+]);
+
+/** Single shared classifier for Next split buckets (idea-4809).
+ * Precedence: owner > held > waiting (unresolved deps) > unknown > ready.
+ * "ready" requires a known pending/approved state, no hold, no owner ask, and zero unresolved deps. */
+export function classifyFloorNextItem(input: FloorNextClassifyInput): FloorNextBucket {
+  const st = low(input.rawState);
+  if (input.awaitingOwnerOk || input.hasOwnerAsk || OWNER_NEXT_STATE_SET.has(st)) {
+    return "owner";
+  }
+  if (input.hold || HELD_NEXT_STATE_SET.has(st)) {
+    return "held";
+  }
+  if ((input.unresolvedDeps?.length ?? 0) > 0) {
+    return "waiting";
+  }
+  if (input.stateUnknown) {
+    return "unknown";
+  }
+  if (st && KNOWN_READY_NEXT_STATE_SET.has(st)) {
+    return "ready";
+  }
+  if (!st && input.isApproved) {
+    return "ready";
+  }
+  return "unknown";
+}
 const NO_PICKUP_REASON_RE = /^nobody has picked it up again\.?$/i;
 const NO_REASON_RECORDED_TEXT = "Stopped with an error";
 
@@ -1894,11 +2001,20 @@ function describeInspectorPiece(
   truth: UnitTruth,
   row: FeatureRow | undefined,
   worksById: ReadonlyMap<string, SchedulerWork>,
-  goalByUnitId?: ReadonlyMap<string, string>,
+  goalLookup?: (unitKey: string, lane?: string) => string,
   cleanFn: (v: unknown) => string = cleanFailureText,
 ): FloorInspectorPiece {
   const unitKey = extractUnitKey(p.key);
   const displayTitle = inspectorPieceTitle(p, worksById.get(unitKey));
+  const pieceLane = (() => {
+    for (const wid of row?.workIds ?? []) {
+      const w = worksById.get(low(wid));
+      if (w?.lane) return low(w.lane);
+    }
+    if (row?.laneIds?.length === 1) return low(row.laneIds[0]);
+    const nextMatch = /^next:([^:]*):.+$/i.exec(row?.key ?? "");
+    return nextMatch ? low(nextMatch[1]) : "";
+  })();
   const stoppedRow = row && (row.state === "errored" || row.stopped) ? classifyStoppedRow(row, worksById) : null;
   const stoppedKind = stoppedRow?.kind ?? null;
   let displayState: string;
@@ -1927,7 +2043,7 @@ function describeInspectorPiece(
   } else if (p.state === "building") {
     displayState = sentenceCase(pieceStateLabel(p.state)); displayTone = "building"; urgency = 5;
   } else if (truth.state === "ready") {
-    displayState = "Ready"; displayTone = "built"; urgency = 6;
+    displayState = "Built"; displayTone = "built"; urgency = 6;
   } else if (truth.reviewNote) {
     displayState = "In review"; displayTone = "checking"; urgency = 6;
   } else if (truth.state === "waiting-restart") {
@@ -1948,7 +2064,7 @@ function describeInspectorPiece(
     displayState = sentenceCase(pieceStateLabel(p.state, p.hold)); displayTone = "planned"; urgency = 12;
   }
   const displayGoal = (displayState === "Blocked" || displayState === "Paused")
-    ? firstGoalClause(goalByUnitId?.get(unitKey) || p.title, displayTitle, cleanFn)
+    ? firstGoalClause(goalLookup?.(unitKey, pieceLane) || p.title, displayTitle, cleanFn)
     : (truth.reviewNote ? cleanFn(truth.reviewNote) : null);
   return { ...p, displayTitle, displayState, displayTone, displayGoal, urgency };
 }
@@ -1958,11 +2074,11 @@ function buildInspectorPieces(
   truths: readonly UnitTruth[],
   rowByKey: ReadonlyMap<string, FeatureRow>,
   worksById: ReadonlyMap<string, SchedulerWork>,
-  goalByUnitId?: ReadonlyMap<string, string>,
+  goalLookup?: (unitKey: string, lane?: string) => string,
   cleanFn: (v: unknown) => string = cleanFailureText,
 ): FloorInspectorPiece[] {
   return pieces
-    .map((p, i) => describeInspectorPiece(p, truths[i], p.rowKey ? rowByKey.get(p.rowKey) : undefined, worksById, goalByUnitId, cleanFn))
+    .map((p, i) => describeInspectorPiece(p, truths[i], p.rowKey ? rowByKey.get(p.rowKey) : undefined, worksById, goalLookup, cleanFn))
     .sort((a, b) => {
       const aNum = pieceNumberKey(a.displayTitle) ?? pieceNumberKey(a.key);
       const bNum = pieceNumberKey(b.displayTitle) ?? pieceNumberKey(b.key);
@@ -2078,33 +2194,187 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     if (!projectLow || low(w.project) === projectLow) worksById.set(low(w.workId), w);
   }
   const evidenceIndex = indexReviewEvidence({ matchedWorks: [...worksById.values()], allMembers, reviewVerdicts: status?.reviewVerdicts });
-  const planUnitsById = new Map<string, { id: string; status: string; branch: string; inRunningVersion?: boolean | "unknown" }>();
+  type PlanUnitEntry = {
+    id: string;
+    rawId: string;
+    project: string;
+    lane: string;
+    status: string;
+    branch: string;
+    inRunningVersion?: boolean | "unknown";
+    dependsOn: string[];
+    feature: string;
+    hold: boolean;
+  };
+  const scopedUnitKey = (project: string, lane: string, unitId: string): string =>
+    `${low(project)}/${low(lane)}::${low(unitId)}`;
+  const exactUnitKey = (project: string, lane: string, rawUnitId: string): string =>
+    `${low(project)}/${low(lane)}::${rawUnitId}`;
+  const planUnitsById = new Map<string, PlanUnitEntry>();
+  const planUnitsByBareId = new Map<string, PlanUnitEntry[]>();
+  const laneUnitsExact = new Map<string, PlanUnitEntry>();
   const goalByUnitId = new Map<string, string>();
+  const goalByBareId = new Map<string, Set<string>>();
+  const unitIdLaneCount = new Map<string, Set<string>>();
+  const recordUnitLane = (uid: string, laneId: string) => {
+    if (!uid || !laneId) return;
+    let set = unitIdLaneCount.get(uid);
+    if (!set) { set = new Set(); unitIdLaneCount.set(uid, set); }
+    set.add(low(laneId));
+  };
+  const depStrings = (raw: unknown): string[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item === "string" && item.trim()) out.push(item.trim());
+    }
+    return out;
+  };
   for (const src of [status?.laneNext, status?.laneFeatureUnits]) {
     for (const [k, list] of Object.entries(src ?? {})) {
       if (projectLow && !low(k).startsWith(`${projectLow}/`)) continue;
+      const slash = k.indexOf("/");
+      const scopeProj = slash >= 0 ? low(k.slice(0, slash)) : projectLow;
+      const scopeLane = slash >= 0 ? low(k.slice(slash + 1)) : low(k);
       for (const u of list ?? []) {
-        const uid = low(u?.id);
+        const rawId = typeof u?.id === "string" ? u.id : "";
+        const uid = low(rawId);
         if (!uid) continue;
-        if (!goalByUnitId.has(uid) && clean(u?.goal)) goalByUnitId.set(uid, clean(u.goal));
-        if (!planUnitsById.has(uid)) {
-          planUnitsById.set(uid, {
+        recordUnitLane(uid, scopeLane);
+        const sKey = scopedUnitKey(scopeProj, scopeLane, uid);
+        const goal = clean(u?.goal);
+        if (goal) {
+          if (!goalByUnitId.has(sKey)) goalByUnitId.set(sKey, goal);
+          let goals = goalByBareId.get(uid);
+          if (!goals) { goals = new Set(); goalByBareId.set(uid, goals); }
+          goals.add(goal);
+        }
+        if (!planUnitsById.has(sKey)) {
+          const rawUnit = u as { dependsOn?: unknown; feature?: unknown; hold?: unknown };
+          const entry: PlanUnitEntry = {
             id: uid,
+            rawId,
+            project: scopeProj,
+            lane: scopeLane,
             status: low(u.status),
             branch: low(u.branch),
             ...(u.inRunningVersion !== undefined ? { inRunningVersion: u.inRunningVersion } : {}),
-          });
+            dependsOn: depStrings(rawUnit.dependsOn),
+            feature: clean(rawUnit.feature),
+            hold: rawUnit.hold === true,
+          };
+          planUnitsById.set(sKey, entry);
+          let listForBare = planUnitsByBareId.get(uid);
+          if (!listForBare) { listForBare = []; planUnitsByBareId.set(uid, listForBare); }
+          listForBare.push(entry);
+          const eKey = exactUnitKey(scopeProj, scopeLane, rawId);
+          if (!laneUnitsExact.has(eKey)) laneUnitsExact.set(eKey, entry);
         }
       }
     }
   }
+  type BlockedUnitEntry = { id: string; project: string; laneId: string; goal: string; reason: string; feature: string; needsOwner: boolean; isHold: boolean };
+  const blockedUnitsById = new Map<string, BlockedUnitEntry>();
+  const blockedUnitsByBareId = new Map<string, BlockedUnitEntry[]>();
   for (const [k, list] of Object.entries(status?.laneBlocked ?? {})) {
     if (projectLow && !low(k).startsWith(`${projectLow}/`)) continue;
+    const slash = k.indexOf("/");
+    const scopeProj = slash >= 0 ? low(k.slice(0, slash)) : projectLow;
+    const laneId = slash >= 0 ? k.slice(slash + 1) : k;
+    const scopeLane = low(laneId);
     for (const u of list ?? []) {
       const uid = low(u?.id);
-      if (uid && !goalByUnitId.has(uid) && clean(u?.goal)) goalByUnitId.set(uid, clean(u.goal));
+      if (!uid) continue;
+      recordUnitLane(uid, scopeLane);
+      const sKey = scopedUnitKey(scopeProj, scopeLane, uid);
+      const goal = clean(u?.goal);
+      if (goal) {
+        if (!goalByUnitId.has(sKey)) goalByUnitId.set(sKey, goal);
+        let goals = goalByBareId.get(uid);
+        if (!goals) { goals = new Set(); goalByBareId.set(uid, goals); }
+        goals.add(goal);
+      }
+      if (!blockedUnitsById.has(sKey)) {
+        const entry: BlockedUnitEntry = {
+          id: uid,
+          project: scopeProj,
+          laneId,
+          goal,
+          reason: clean(u?.reason),
+          feature: clean(u?.feature),
+          needsOwner: u?.needsOwner === true,
+          isHold: isBlockedUnitHold(u),
+        };
+        blockedUnitsById.set(sKey, entry);
+        let listForBare = blockedUnitsByBareId.get(uid);
+        if (!listForBare) { listForBare = []; blockedUnitsByBareId.set(uid, listForBare); }
+        listForBare.push(entry);
+      }
     }
   }
+  const laneOfKey = (key: string): string => {
+    const nextMatch = /^next:([^:]*):.+$/i.exec(key);
+    if (nextMatch) return low(nextMatch[1]);
+    const propMatch = /^proposal:[^:]+:([^:]+):.+$/i.exec(key);
+    if (propMatch) return low(propMatch[1]);
+    return "";
+  };
+  const laneOfRow = (row: FeatureRow | undefined): string => {
+    if (!row) return "";
+    for (const wid of row.workIds ?? []) {
+      const w = worksById.get(low(wid));
+      if (w?.lane) return low(w.lane);
+    }
+    const fromKey = laneOfKey(row.key);
+    if (fromKey) return fromKey;
+    return row.laneIds?.length === 1 ? low(row.laneIds[0]) : "";
+  };
+  const resolvePlanUnit = (unitId: string, lane?: string, project?: string): PlanUnitEntry | undefined => {
+    const uid = low(unitId);
+    if (!uid) return undefined;
+    const laneLow = low(lane);
+    const projLow = low(project ?? projectLow);
+    if (laneLow) {
+      if (projLow) return planUnitsById.get(scopedUnitKey(projLow, laneLow, uid));
+      const inLane = (planUnitsByBareId.get(uid) ?? []).filter(e => e.lane === laneLow);
+      return inLane.length === 1 ? inLane[0] : undefined;
+    }
+    const matches = planUnitsByBareId.get(uid) ?? [];
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const resolveBlockedUnit = (unitId: string, lane?: string, project?: string): BlockedUnitEntry | undefined => {
+    const uid = low(unitId);
+    if (!uid) return undefined;
+    const laneLow = low(lane);
+    const projLow = low(project ?? projectLow);
+    if (laneLow) {
+      if (projLow) return blockedUnitsById.get(scopedUnitKey(projLow, laneLow, uid));
+      const inLane = (blockedUnitsByBareId.get(uid) ?? []).filter(e => low(e.laneId) === laneLow);
+      return inLane.length === 1 ? inLane[0] : undefined;
+    }
+    const matches = blockedUnitsByBareId.get(uid) ?? [];
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const resolveGoal = (unitId: string, lane?: string, project?: string): string => {
+    const uid = low(unitId);
+    if (!uid) return "";
+    const laneLow = low(lane);
+    const projLow = low(project ?? projectLow);
+    if (laneLow && projLow) {
+      const exact = goalByUnitId.get(scopedUnitKey(projLow, laneLow, uid));
+      if (exact) return exact;
+      return "";
+    }
+    if (laneLow) {
+      const puMatch = (planUnitsByBareId.get(uid) ?? []).filter(e => e.lane === laneLow);
+      if (puMatch.length === 1) return goalByUnitId.get(scopedUnitKey(puMatch[0].project, puMatch[0].lane, uid)) ?? "";
+      const buMatch = (blockedUnitsByBareId.get(uid) ?? []).filter(e => low(e.laneId) === laneLow);
+      if (buMatch.length === 1) return buMatch[0].goal;
+      return "";
+    }
+    const goals = goalByBareId.get(uid);
+    return goals && goals.size === 1 ? [...goals][0] : "";
+  };
   const promisesByKey = new Map<string, TimelinePromise>();
   for (const p of promises) promisesByKey.set(low(p.id), p);
   const finishedEndedAtByKey = new Map<string, number>();
@@ -2254,12 +2524,12 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
 
   const pieceBranchOf = (p: FeaturePiece): string => {
     const unitKey = extractUnitKey(p.key);
-    const pu = planUnitsById.get(unitKey);
+    const row = p.rowKey ? rowByKey.get(p.rowKey) : undefined;
+    const pu = resolvePlanUnit(unitKey, laneOfRow(row) || laneOfKey(p.key));
     if (low(pu?.branch)) return low(pu!.branch);
     const w = worksById.get(unitKey);
     const wb = low((w?.dispatch as { branch?: string } | undefined)?.branch);
     if (wb) return wb;
-    const row = p.rowKey ? rowByKey.get(p.rowKey) : undefined;
     if (row && (row.workIds?.length ?? 0) === 1) {
       const rw = worksById.get(low(row.workIds![0]));
       const rwb = low((rw?.dispatch as { branch?: string } | undefined)?.branch);
@@ -2296,7 +2566,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   const truthForPiece = (p: FeaturePiece): UnitTruth => {
     const unitKey = extractUnitKey(p.key);
     const row = p.rowKey ? rowByKey.get(p.rowKey) : undefined;
-    const planUnit = planUnitsById.get(unitKey);
+    const planUnit = resolvePlanUnit(unitKey, laneOfRow(row) || laneOfKey(p.key));
     const matchedWorks: SchedulerWork[] = [];
     const ownWork = worksById.get(unitKey);
     if (ownWork) matchedWorks.push(ownWork);
@@ -2550,7 +2820,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
                 : "next";
     let statusText = tileStatusText(tone, g, reworkCount, { hasErrored, hasStalled, stoppedLabel });
     const total = g.pieces.length;
-    const builtCount = countDonePieces(g.pieces);
+    let builtCount = countDonePieces(g.pieces);
+    let tilePieces = cleanedPieces;
 
     // Derive honest state strictly from evaluateUnitTruth.
     // A failed review on ANY unit must show on the tile (even when a planned sibling is present).
@@ -2562,7 +2833,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       tileState = "blocked";
       isTileLive = false;
       statusText = readyUnits.length > 0
-        ? `${readyUnits.length} ready, ${failedUnits.length} failed`
+        ? `${readyUnits.length} built, ${failedUnits.length} failed`
         : "Review failed";
     } else if (failedUnits.length > 0 && baseTone === "needs") {
       tileState = "needs";
@@ -2572,6 +2843,12 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       tileState = "live";
       isTileLive = true;
       statusText = reworkCount ? `r${reworkCount} pass` : "";
+      // Project verified live unitTruths onto tile pieces so evidence-only consumers (e.g. FloorView live split)
+      // never see a verified live unit still labeled "notStarted".
+      if (unitTruths.length === cleanedPieces.length && cleanedPieces.every(p => !p.hold)) {
+        tilePieces = cleanedPieces.map((p, i) => (unitTruths[i]?.isLive && p.state !== "live" ? { ...p, state: "live" } : p));
+        builtCount = total;
+      }
     } else if ((baseTone === "built" || baseTone === "live") && unitTruths.length > 0) {
       const nonLive = unitTruths.filter(u => u.state !== "live");
       const blockedUnits = unitTruths.filter(u => u.state === "blocked");
@@ -2601,7 +2878,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       } else if (readyUnits.length > 0) {
         tone = "planned";
         tileState = "needs-review";
-        statusText = `${readyUnits.length}/${nonLive.length} ready`;
+        statusText = `${readyUnits.length}/${nonLive.length} built`;
       } else {
         tone = "planned";
         const waitingRestart = nonLive.some(u => u.isWaitingRestart);
@@ -2706,7 +2983,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       workIds,
       agentIds,
       actionableItems,
-      pieces: cleanedPieces,
+      pieces: tilePieces,
     };
 
     const chunks = g.pieces.length >= 2
@@ -2742,7 +3019,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       reason: inspReason,
       detail: firstRow?.next ? isHumanText(firstRow.next) : null,
       chunks,
-      pieces: buildInspectorPieces(cleanedPieces, unitTruths, rowByKey, worksById, goalByUnitId, cleanText),
+      pieces: buildInspectorPieces(cleanedPieces, unitTruths, rowByKey, worksById, resolveGoal, cleanText),
       waitsOn,
       unblocks,
       featureKey,
@@ -2786,6 +3063,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           ageSinceAt,
           rowKey: row.key,
           workId: row.workIds?.[0] ?? null,
+          workIds: [...(row.workIds ?? [])],
           agentId: row.agentIds[0] ?? null,
           featureKey: groupByRowKey.get(row.key) ? pickFeatureKeyForGroup(groupByRowKey.get(row.key)!) : null,
           actionKind: "decide",
@@ -2858,6 +3136,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           ageSinceAt,
           rowKey: row.key,
           workId: row.workIds?.[0] ?? null,
+          workIds: [...(row.workIds ?? [])],
           agentId: row.agentIds[0] ?? null,
           featureKey: groupByRowKey.get(row.key) ? pickFeatureKeyForGroup(groupByRowKey.get(row.key)!) : null,
           actionKind: kind === "waiting" ? "decide" : "inspect",
@@ -2891,7 +3170,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
             const g = groupByRowKey.get(row.key);
             if (!g) return [];
             const ownPieces = g.pieces.filter(p => p.rowKey === row.key);
-            return buildInspectorPieces(ownPieces, ownPieces.map(truthForPiece), rowByKey, worksById, goalByUnitId, cleanText);
+            return buildInspectorPieces(ownPieces, ownPieces.map(truthForPiece), rowByKey, worksById, resolveGoal, cleanText);
           })(),
           waitsOn: (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x),
           unblocks: (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x),
@@ -2967,15 +3246,28 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     };
   }
 
-  // Moving now cards: active building / checking rows.
+  // Moving now cards: active building / checking work items, deduped by canonical unit/row key.
   const moving: FloorMovingCard[] = [];
   const movingUnitIdByKey = new Map<string, string>();
+  const seenMovingDedupeKeys = new Set<string>();
+  const movingWorkKeys = new Set<string>();
   for (const row of timing.timeline.shown) {
     if (isFinishedPromiseNoOpenWork(row.key, row)) continue;
     const rt: FeatureRowTiming | undefined = timing.rows[row.key];
     const isActive = row.state === "running" || rt?.isChecking === true;
     if (!isActive) continue;
     const workIds = row.workIds ?? [];
+    const mvDedupeKey = workIds.length === 1 && low(workIds[0])
+      ? `unit:${low(workIds[0])}`
+      : /^unit:(.+)$/i.test(row.key)
+        ? `unit:${low(row.key.slice(5))}`
+        : `row:${low(row.key)}`;
+    if (seenMovingDedupeKeys.has(mvDedupeKey)) continue;
+    seenMovingDedupeKeys.add(mvDedupeKey);
+    movingWorkKeys.add(low(row.key));
+    for (const wid of workIds) {
+      if (low(wid)) movingWorkKeys.add(`unit:${low(wid)}`);
+    }
     const reworkCount = reworkCountForWorks(workIds, worksById);
     // Disconnected freezes activity cues; workers are NOT newly marked stalled while offline.
     const stalled = !disconnected && typeof rt?.frozenMs === "number";
@@ -3174,7 +3466,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       reason: stalledReason,
       detail: null,
       chunks: hasStepList ? chunks : [],
-      pieces: hasStepList ? buildInspectorPieces(ownPieces, ownPieces.map(truthForPiece), rowByKey, worksById, goalByUnitId, cleanText) : [],
+      pieces: hasStepList ? buildInspectorPieces(ownPieces, ownPieces.map(truthForPiece), rowByKey, worksById, resolveGoal, cleanText) : [],
       waitsOn,
       unblocks,
       featureKey,
@@ -3308,38 +3600,224 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     return { detail, scopeChips };
   };
 
-  // Next up: ONLY unstarted actionable work that can still happen (never finished/done/landed/running/cancelled items or notes).
-  const isActionableNextItem = (c: ComingRow): boolean => {
-    if (isFinishedPromiseNoOpenWork(c.key)) return false;
-    if (seenUnblockKeys.has(`ub:${c.key}`)) return false;
-    if (BOOKKEEPING_STEP_RE.test(clean(c.name))) return false;
-    const st = low(c.state);
-    if (st && NON_PENDING_NEXT_STATE_SET.has(st)) return false;
-
-    const nextMatch = /^next:[^:]*:(.+)$/i.exec(c.key);
-    const workMatch = /^work:(.+)$/i.exec(c.key);
-    const unitId = nextMatch ? low(nextMatch[1]) : workMatch ? low(workMatch[1]) : "";
+  // Helper to resolve whether a dependency id/key is already resolved (done/live/landed/merged/published).
+  type StatusPromise = NonNullable<SchedulerStatus["promises"]>[number];
+  const statusPromiseByScopeKey = new Map<string, StatusPromise>();
+  const statusPromiseByBareKey = new Map<string, StatusPromise[]>();
+  const promiseUnitClaimCounts = new Map<string, number>();
+  for (const p of status?.promises ?? []) {
+    if (projectLow && low(p.project) !== projectLow) continue;
+    const pid = normPromiseKey(p.proposalId);
+    if (!pid) continue;
+    const pScopeKey = `${low(p.project)}/${low(p.lane)}::${pid}`;
+    if (!statusPromiseByScopeKey.has(pScopeKey)) statusPromiseByScopeKey.set(pScopeKey, p);
+    let bareList = statusPromiseByBareKey.get(pid);
+    if (!bareList) { bareList = []; statusPromiseByBareKey.set(pid, bareList); }
+    bareList.push(p);
+    if (Array.isArray(p.unitIds)) {
+      const seenClaimed = new Set<string>();
+      for (const rawUid of p.unitIds) {
+        if (typeof rawUid !== "string" || !rawUid) continue;
+        const cKey = exactUnitKey(p.project, p.lane, rawUid);
+        if (seenClaimed.has(cKey)) continue;
+        seenClaimed.add(cKey);
+        promiseUnitClaimCounts.set(cKey, (promiseUnitClaimCounts.get(cKey) ?? 0) + 1);
+      }
+    }
+  }
+  const isPromiseComingRow = (c: ComingRow): boolean =>
+    c.source === "promise" || /^(?:work:)?promise:/i.test(c.key);
+  const resolveStatusPromise = (key: string, laneId?: string): StatusPromise | undefined => {
+    const pm = /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(key);
+    if (!pm) return undefined;
+    const pid = normPromiseKey(pm[1]);
+    if (!pid) return undefined;
+    const laneLow = low(laneId);
+    if (laneLow && projectLow) return statusPromiseByScopeKey.get(`${projectLow}/${laneLow}::${pid}`);
+    if (laneLow) {
+      const matches = (statusPromiseByBareKey.get(pid) ?? []).filter(p => low(p.lane) === laneLow);
+      return matches.length === 1 ? matches[0] : undefined;
+    }
+    const matches = statusPromiseByBareKey.get(pid) ?? [];
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const resolveWorkPromise = (c: ComingRow): StatusPromise | undefined => {
+    if (c.source !== "work") return undefined;
+    const wId = extractNextUnitId(c.key);
+    const w = wId ? worksById.get(wId) : undefined;
+    if (!w?.promiseRef) return undefined;
+    const pid = normPromiseKey(w.promiseRef);
+    if (!pid) return undefined;
+    const wProj = low(w.project) || projectLow;
+    const wLane = low(w.lane) || low(c.laneId);
+    let sp: StatusPromise | undefined;
+    if (wProj && wLane) sp = statusPromiseByScopeKey.get(`${wProj}/${wLane}::${pid}`);
+    else if (wLane) {
+      const matches = (statusPromiseByBareKey.get(pid) ?? []).filter(p => low(p.lane) === wLane);
+      sp = matches.length === 1 ? matches[0] : undefined;
+    } else {
+      const matches = statusPromiseByBareKey.get(pid) ?? [];
+      sp = matches.length === 1 ? matches[0] : undefined;
+    }
+    if (!sp) return undefined;
+    const wRev = parseRevision((w as SchedulerWork & { authRevision?: unknown }).authRevision);
+    const pRev = parseRevision(sp.revision);
+    if (wRev !== null && pRev !== null && wRev !== pRev) return undefined;
+    return sp;
+  };
+  type PromiseUnitLink =
+    | { linked: true; promise: StatusPromise; unitId: string; lane: string; pu: PlanUnitEntry }
+    | { linked: false; promise: StatusPromise | undefined };
+  const evaluatePromiseLink = (sp: StatusPromise | undefined, laneHint: string): PromiseUnitLink => {
+    if (!sp) return { linked: false, promise: undefined };
+    if (!Array.isArray(sp.unitIds) || sp.unitIds.length !== 1) return { linked: false, promise: sp };
+    const rawUnitId = sp.unitIds[0];
+    if (typeof rawUnitId !== "string" || !rawUnitId.trim()) return { linked: false, promise: sp };
+    if (projectLow && low(sp.project) !== projectLow) return { linked: false, promise: sp };
+    if (laneHint && low(sp.lane) !== low(laneHint)) return { linked: false, promise: sp };
+    const cKey = exactUnitKey(sp.project, sp.lane, rawUnitId);
+    if (promiseUnitClaimCounts.get(cKey) !== 1) return { linked: false, promise: sp };
+    const pu = laneUnitsExact.get(cKey);
+    if (!pu) return { linked: false, promise: sp };
+    return { linked: true, promise: sp, unitId: pu.id, lane: pu.lane, pu };
+  };
+  const resolvePromiseUnitLink = (c: ComingRow): PromiseUnitLink | null => {
+    if (isPromiseComingRow(c)) return evaluatePromiseLink(resolveStatusPromise(c.key, c.laneId), c.laneId);
+    const wp = resolveWorkPromise(c);
+    if (wp) return evaluatePromiseLink(wp, c.laneId || wp.lane);
+    return null;
+  };
+  const extractNextUnitId = (key: string): string => {
+    const nextMatch = /^next:[^:]*:(.+)$/i.exec(key);
+    if (nextMatch) return low(nextMatch[1]);
+    const workMatch = /^work:(.+)$/i.exec(key);
+    if (workMatch && !/^promise:/i.test(workMatch[1])) return low(workMatch[1]);
+    const unitMatch = /^unit:(.+)$/i.exec(key);
+    if (unitMatch) return low(unitMatch[1]);
+    return "";
+  };
+  const isDepResolved = (rawDep: string, lane?: string): boolean => {
+    const dLow = low(rawDep);
+    if (!dLow) return true;
+    const row = rowByKey.get(rawDep);
+    if (row && (row.state === "done" || !!row.built)) return true;
+    const dUnit = extractNextUnitId(rawDep) || dLow;
+    const pu = resolvePlanUnit(dUnit, laneOfKey(rawDep) || lane);
+    if (pu && RESOLVED_DEP_STATE_SET.has(pu.status)) return true;
+    const w = worksById.get(dUnit);
+    if (w) {
+      const wst = low(w.state);
+      if (RESOLVED_DEP_STATE_SET.has(wst) || w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
+    }
+    if ((historyIndex.byUnit.get(dUnit) ?? []).some(u => (u.landedAt ?? 0) > 0)
+      || (historyIndex.byWorkId.get(dUnit) ?? []).some(u => (u.landedAt ?? 0) > 0)) {
+      return true;
+    }
+    const pMatch = /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(rawDep);
+    const pKey = pMatch ? normPromiseKey(pMatch[1]) : normPromiseKey(rawDep);
+    if (pKey && landedPromiseIds.has(pKey)) return true;
+    return false;
+  };
+  const depDisplayName = (rawDep: string, lane?: string): string => {
+    const fromRow = nameForKey(rawDep);
+    if (fromRow) return fromRow;
+    const dUnit = extractNextUnitId(rawDep) || low(rawDep);
+    const puGoal = resolveGoal(dUnit, laneOfKey(rawDep) || lane);
+    if (puGoal) return puGoal;
+    return humanizeUnitId(rawDep);
+  };
+  const collectUnresolvedDeps = (
+    key: string,
+    unitId: string,
+    rt: FeatureRowTiming | undefined,
+    lane?: string,
+  ): { keys: string[]; names: string[] } => {
+    const effLane = low(lane) || laneOfKey(key);
+    const rawCandidates: string[] = [...(rt?.dependsOn ?? [])];
     if (unitId) {
-      const pu = planUnitsById.get(unitId);
+      const pu = resolvePlanUnit(unitId, effLane);
+      if (pu) rawCandidates.push(...pu.dependsOn);
+      const w = worksById.get(unitId) as (SchedulerWork & { dependsOn?: unknown; dependencies?: unknown }) | undefined;
+      if (w) {
+        rawCandidates.push(...depStrings(w.dependsOn), ...depStrings(w.dependencies));
+      }
+    }
+    const pm = /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(key);
+    if (pm) {
+      const sp = resolveStatusPromise(key, effLane) as ({ dependsOn?: unknown; dependencies?: unknown }) | undefined;
+      if (sp) rawCandidates.push(...depStrings(sp.dependsOn), ...depStrings(sp.dependencies));
+    }
+    const selfKeys = new Set<string>([low(key), unitId].filter(Boolean));
+    const seen = new Set<string>();
+    const outKeys: string[] = [];
+    const outNames: string[] = [];
+    for (const raw of rawCandidates) {
+      const rLow = low(raw);
+      const rUnit = extractNextUnitId(raw) || rLow;
+      if (!rLow || selfKeys.has(rLow) || (rUnit && selfKeys.has(rUnit))) continue;
+      if (isDepResolved(raw, effLane)) continue;
+      const dedupeDep = rUnit || rLow;
+      if (seen.has(dedupeDep)) continue;
+      seen.add(dedupeDep);
+      outKeys.push(raw);
+      outNames.push(depDisplayName(raw, effLane));
+    }
+    return { keys: outKeys, names: outNames };
+  };
+  const canonicalNextDedupeKey = (key: string, unitId: string, lane?: string): string => {
+    if (unitId) {
+      const laneLow = low(lane) || laneOfKey(key);
+      if (laneLow && (unitIdLaneCount.get(unitId)?.size ?? 0) > 1) return `unit:${laneLow}:${unitId}`;
+      return `unit:${unitId}`;
+    }
+    const propMatch = /^proposal:[^:]+:[^:]+:(.+)$/i.exec(key);
+    if (propMatch) return `promise:${normPromiseKey(propMatch[1])}`;
+    const pm = /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(key);
+    if (pm) return `promise:${normPromiseKey(pm[1])}`;
+    const g = groupByRowKey.get(key);
+    if (g && g.key !== "unmapped" && g.pieces.length <= 1) return g.key;
+    return low(key);
+  };
+  const isFinishedOrMovingNext = (key: string, unitId: string, rawState: string, opts: { allowFailureBlocked?: boolean; lane?: string } = {}): boolean => {
+    if (isFinishedPromiseNoOpenWork(key)) return true;
+    if (BOOKKEEPING_STEP_RE.test(clean(comingByKey.get(key)?.name ?? rowByKey.get(key)?.name ?? ""))) return true;
+    if (movingWorkKeys.has(low(key)) || (unitId && movingWorkKeys.has(`unit:${unitId}`))) return true;
+    const st = low(rawState);
+    if (st && EXCLUDED_FROM_NEXT_SPLIT_STATE_SET.has(st)) return true;
+    if (!opts.allowFailureBlocked && st === "blocked") {
+      // A blocked row with a real failure/error belongs in Blocked (unblock), not Next.
+      if (seenUnblockKeys.has(`ub:${key}`)) return true;
+    }
+    if (unitId) {
+      const effLane = low(opts.lane) || laneOfKey(key);
+      const pu = resolvePlanUnit(unitId, effLane);
       if (pu) {
-        if (pu.status && NON_PENDING_NEXT_STATE_SET.has(pu.status)) return false;
-        if (pu.inRunningVersion === true) return false;
+        if (pu.status && EXCLUDED_FROM_NEXT_SPLIT_STATE_SET.has(pu.status)) return true;
+        if (pu.inRunningVersion === true) return true;
       }
       const w = worksById.get(unitId);
       if (w) {
         const wm = w as SchedulerWork & { superseded?: boolean };
-        if (wm.superseded === true || isClosedWork(w)) return false;
-        if (w.publish?.state === "published" || w.retired?.outcome === "merged") return false;
+        if (wm.superseded === true || isClosedWork(w)) return true;
+        if (w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
         const wst = low(w.state);
-        if (wst && NON_PENDING_NEXT_STATE_SET.has(wst)) return false;
+        if (wst && EXCLUDED_FROM_NEXT_SPLIT_STATE_SET.has(wst)) return true;
       }
       const histHit = (historyIndex.byUnit.get(unitId) ?? []).some(u => (u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0)
         || (historyIndex.byWorkId.get(unitId) ?? []).some(u => (u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0);
-      if (histHit) {
-        return false;
-      }
+      if (histHit) return true;
     }
-    return true;
+    return false;
+  };
+
+  // Next up: ONLY unstarted actionable work that can still happen (never finished/done/landed/running/cancelled items or notes).
+  // Kept for approvedRaw filtering; the Next split below also classifies held, waiting (deps), owner, and unknown rows.
+  const isActionableNextItem = (c: ComingRow): boolean => {
+    const unitId = extractNextUnitId(c.key);
+    if (seenUnblockKeys.has(`ub:${c.key}`)) return false;
+    const st = low(c.state);
+    if (st === "held" || st === "parked" || st === "paused" || st === "blocked") return false;
+    return !isFinishedOrMovingNext(c.key, unitId, c.state);
   };
 
   // Approved awaiting lead band (shown prominently on quiet day when 0 moving & 0 unblock).
@@ -3349,6 +3827,24 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     ? approvedRaw.map((c): FloorApprovedCard => {
         const meta = promiseMetaFor(c);
         const rt = timing.rows[c.key];
+        const promiseLink = resolvePromiseUnitLink(c);
+        const unitId = promiseLink ? (promiseLink.linked ? promiseLink.unitId : "") : extractNextUnitId(c.key);
+        const effLane = promiseLink?.linked ? promiseLink.lane : (c.laneId || laneOfKey(c.key));
+        const pu = promiseLink ? (promiseLink.linked ? promiseLink.pu : undefined) : (unitId ? resolvePlanUnit(unitId, effLane) : undefined);
+        const unresolved = collectUnresolvedDeps(c.key, unitId, rt, effLane);
+        const nextBucket = classifyFloorNextItem({
+          rawState: promiseLink
+            ? (promiseLink.linked ? (pu?.status || c.state) : c.state)
+            : (c.state || pu?.status || "approved"),
+          awaitingOwnerOk: c.awaitingOwnerOk,
+          hasOwnerAsk: false,
+          hold: pu?.hold === true,
+          unresolvedDeps: unresolved.keys,
+          stateUnknown: promiseLink
+            ? (!promiseLink.linked || pu?.inRunningVersion === "unknown" || low(pu?.status) === "unknown")
+            : pu?.inRunningVersion === "unknown",
+          isApproved: true,
+        });
         const holdsUpNames = (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x);
         const depNames = (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
         const unlocksText = holdsUpNames.length ? `Unlocks ${holdsUpNames.join(", ")}` : null;
@@ -3390,80 +3886,124 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
           waitsOnText,
           laneLabel,
           waitTag: "needs a lead",
+          nextBucket,
           laneId: c.laneId,
           rowKey: c.key,
         };
       })
     : [];
 
-  // Next up: queued / planned / approved items (proposals awaiting OK live in Unblock first so they are not duplicated).
-  const nextCandidates: ComingRow[] = [
-    ...(isQuietDay ? [] : approvedRaw),
-    ...timing.timeline.coming.filter(c => !c.awaitingOwnerOk && isActionableNextItem(c)),
-  ];
-  const seenNextKeys = new Set<string>();
-  const nextUp: FloorNextItem[] = [];
-  for (const c of nextCandidates) {
-    if (seenNextKeys.has(c.key)) continue;
-    seenNextKeys.add(c.key);
+  // Unified deduped Next split (idea-4809):
+  // Every count in `counts.nextSplit` (and `counts.next === nextSplit.counts.ready`) AND every item
+  // in `model.nextUp` / `model.nextSplit` come from this single deduped row set and `classifyFloorNextItem`.
+  const nextBucketLists: Record<FloorNextBucket, FloorNextItem[]> = {
+    ready: [],
+    held: [],
+    waiting: [],
+    owner: [],
+    unknown: [],
+  };
+  const seenNextDedupeKeys = new Set<string>();
+  const registerNextItem = (candidate: {
+    coming: ComingRow;
+    unitId: string;
+    rawState: string;
+    hold: boolean;
+    hasOwnerAsk: boolean;
+    stateUnknown: boolean;
+    isApproved: boolean;
+    detailOverride?: string | null;
+  }) => {
+    const { coming: c, unitId, rawState, hold, hasOwnerAsk, stateUnknown, isApproved, detailOverride } = candidate;
+    const effLane = low(c.laneId) || laneOfKey(c.key);
+    const dedupeKey = canonicalNextDedupeKey(c.key, unitId, effLane);
+    if (seenNextDedupeKeys.has(dedupeKey)) return;
     const rt = timing.rows[c.key];
+    const unresolved = collectUnresolvedDeps(c.key, unitId, rt, effLane);
+    const nextBucket = classifyFloorNextItem({
+      rawState,
+      awaitingOwnerOk: c.awaitingOwnerOk,
+      hasOwnerAsk,
+      hold,
+      unresolvedDeps: unresolved.keys,
+      stateUnknown,
+      isApproved,
+    });
+    // A blocked row with NO hold, NO owner ask, and NO unresolved deps that is already in Unblock stays in Blocked.
+    if (low(rawState) === "blocked" && nextBucket === "unknown" && seenUnblockKeys.has(`ub:${c.key}`)) return;
+    seenNextDedupeKeys.add(dedupeKey);
+
     const meta = promiseMetaFor(c);
-    const isApproved = approvedKeys.has(c.key);
-    const depNames = (rt?.dependsOn ?? []).map(nameForKey).filter((x): x is string => !!x);
     const holdsUpNames = (rt?.holdsUp ?? []).map(nameForKey).filter((x): x is string => !!x);
     const unlocksText = holdsUpNames.length ? `Unlocks ${holdsUpNames.join(", ")}` : null;
-    const waitsOnText = depNames.length ? `Starts after ${depNames.join(", ")}` : null;
+    const waitsOnText = unresolved.names.length ? `Starts after ${unresolved.names.join(", ")}` : null;
     const laneLabel = laneNameById.get(low(c.laneId)) ?? (clean(c.laneId) || null);
 
     let waitKind: FloorWaitKind | null = null;
     let waitLabel: string | null = null;
-    const rawState = low(c.state);
-    if (c.awaitingOwnerOk || rawState === "held") {
+    if (nextBucket === "owner") {
       waitKind = "you";
       waitLabel = "needs you";
+    } else if (nextBucket === "held") {
+      waitKind = "you";
+      waitLabel = "on hold";
+    } else if (nextBucket === "waiting") {
+      waitKind = "after";
+      waitLabel = unresolved.names.length > 0 ? `after ${unresolved.names[0]}` : "waiting";
+    } else if (nextBucket === "unknown") {
+      waitKind = "slot";
+      waitLabel = "unknown";
     } else if (isApproved) {
       waitKind = "lead";
       waitLabel = "needs a lead";
-    } else if (depNames.length > 0) {
-      waitKind = "after";
-      waitLabel = `after ${depNames[0]}`;
-    } else if (rawState === "queued") {
+    } else if (low(rawState) === "queued") {
       waitKind = "slot";
       waitLabel = "queued";
     }
 
     const cleanedName = c.name;
     const key = `nx:${c.key}`;
-    stateSignatures[key] = waitKind ?? "planned";
+    const inspTone: FloorTileTone = nextBucket === "owner" ? "needs" : isApproved ? "approved" : "planned";
+    stateSignatures[key] = nextBucket === "ready" ? (waitKind ?? "ready") : nextBucket;
     inspectors[key] = {
       key,
       title: cleanedName,
-      badge: waitLabel ?? "Planned",
-      tone: c.awaitingOwnerOk ? "needs" : isApproved ? "approved" : "planned",
+      badge: waitLabel ?? "Ready",
+      tone: inspTone,
       workerLabel: null,
       stepText: null,
       startedAt: null,
       elapsedText: null,
       lastLine: null,
-      reason: waitLabel ? `Waiting: ${waitLabel}` : null,
-      detail: meta.detail,
+      reason: nextBucket === "held"
+        ? "On hold"
+        : nextBucket === "waiting"
+          ? (waitsOnText ?? "Waiting on other work")
+          : nextBucket === "owner"
+            ? "Needs your OK to start"
+            : nextBucket === "unknown"
+              ? "State could not be determined"
+              : (waitLabel ? `Waiting: ${waitLabel}` : "Ready to start"),
+      detail: detailOverride ?? meta.detail,
       chunks: [],
       pieces: [],
-      waitsOn: depNames,
+      waitsOn: unresolved.names,
       unblocks: holdsUpNames,
       featureKey: null,
       agentId: null,
       workId: null,
       actionableItem: null,
       rowKey: c.key,
-      canDecide: c.awaitingOwnerOk,
-      decideKind: c.awaitingOwnerOk ? "proposal" : null,
+      canDecide: nextBucket === "owner",
+      decideKind: nextBucket === "owner" ? "proposal" : null,
     };
 
-    nextUp.push({
+    nextBucketLists[nextBucket].push({
       key,
+      dedupeKey,
+      nextBucket,
       title: cleanedName,
-      detail: meta.detail,
+      detail: detailOverride ?? meta.detail,
       scopeChips: meta.scopeChips,
       waitKind,
       waitLabel,
@@ -3474,9 +4014,153 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       laneId: c.laneId,
       source: c.source,
       rowKey: c.key,
-      awaitingOwnerOk: c.awaitingOwnerOk,
+      awaitingOwnerOk: c.awaitingOwnerOk || nextBucket === "owner",
+      ...(unresolved.names.length > 0 ? { unresolvedDeps: unresolved.names } : {}),
+    });
+  };
+
+  // 1) Approved items (kept in the quiet-day Approved band on quiet days, otherwise in Next split).
+  if (!isQuietDay) {
+    for (const c of approvedRaw) {
+      const promiseLink = resolvePromiseUnitLink(c);
+      const unitId = promiseLink ? (promiseLink.linked ? promiseLink.unitId : "") : extractNextUnitId(c.key);
+      const effLane = promiseLink?.linked ? promiseLink.lane : (c.laneId || laneOfKey(c.key));
+      const pu = promiseLink ? (promiseLink.linked ? promiseLink.pu : undefined) : (unitId ? resolvePlanUnit(unitId, effLane) : undefined);
+      const effectiveRawState = promiseLink
+        ? (promiseLink.linked ? (pu?.status || clean(c.state)) : clean(c.state))
+        : (c.state || pu?.status || "approved");
+      if (promiseLink?.linked && isFinishedOrMovingNext(c.key, unitId, effectiveRawState, { lane: effLane })) continue;
+      registerNextItem({
+        coming: effLane && !c.laneId ? { ...c, laneId: effLane } : c,
+        unitId,
+        rawState: effectiveRawState,
+        hold: pu?.hold === true || (promiseLink?.linked ? HELD_NEXT_STATE_SET.has(low(pu?.status)) : false),
+        hasOwnerAsk: promiseLink?.linked ? OWNER_NEXT_STATE_SET.has(low(pu?.status)) : false,
+        stateUnknown: promiseLink
+          ? (!promiseLink.linked || pu?.inRunningVersion === "unknown" || low(pu?.status) === "unknown")
+          : pu?.inRunningVersion === "unknown",
+        isApproved: true,
+      });
+    }
+  }
+
+  // 2) Coming rows (includes ready, held, parked, paused, dependency-waiting, awaitingOwnerOk, and unknown).
+  for (const c of timing.timeline.coming) {
+    const promiseLink = resolvePromiseUnitLink(c);
+    const unitId = promiseLink ? (promiseLink.linked ? promiseLink.unitId : "") : extractNextUnitId(c.key);
+    const effLane = promiseLink?.linked ? promiseLink.lane : (c.laneId || laneOfKey(c.key));
+    const pu = promiseLink ? (promiseLink.linked ? promiseLink.pu : undefined) : (unitId ? resolvePlanUnit(unitId, effLane) : undefined);
+    const bu = unitId && !promiseLink ? resolveBlockedUnit(unitId, effLane) : undefined;
+    const effectiveRawState = promiseLink
+      ? (promiseLink.linked ? (pu?.status || clean(c.state)) : clean(c.state))
+      : (clean(c.state) || pu?.status || "");
+    const isBlockedWithFailure = low(effectiveRawState) === "blocked" && !bu?.isHold && !bu?.needsOwner && !c.awaitingOwnerOk;
+    if (isFinishedOrMovingNext(c.key, unitId, effectiveRawState, { allowFailureBlocked: true, lane: effLane })) continue;
+    const unresolvedCheck = collectUnresolvedDeps(c.key, unitId, timing.rows[c.key], effLane);
+    // Skip failure-blocked rows that have no unresolved deps and no hold/owner ask — they belong in Blocked, not Next.
+    if (isBlockedWithFailure && unresolvedCheck.keys.length === 0) continue;
+    const w = unitId && !promiseLink ? worksById.get(unitId) : undefined;
+    const row = rowByKey.get(c.key);
+    const hasOwnerAsk = c.awaitingOwnerOk
+      || bu?.needsOwner === true
+      || row?.state === "needs-owner"
+      || OWNER_NEXT_STATE_SET.has(low(c.state))
+      || OWNER_NEXT_STATE_SET.has(low(pu?.status));
+    const hold = pu?.hold === true
+      || bu?.isHold === true
+      || row?.hold === true
+      || HELD_NEXT_STATE_SET.has(low(c.state))
+      || HELD_NEXT_STATE_SET.has(low(pu?.status));
+    const stateUnknown = promiseLink
+      ? (!promiseLink.linked || pu?.inRunningVersion === "unknown" || low(pu?.status) === "unknown")
+      : (pu?.inRunningVersion === "unknown"
+        || low(c.state) === "unknown"
+        || low(pu?.status) === "unknown"
+        || low(effectiveRawState) === "needs-review"
+        || (low(c.state) === "" && !pu && !w && !approvedKeys.has(c.key)));
+    registerNextItem({
+      coming: effLane && !c.laneId ? { ...c, laneId: effLane } : c,
+      unitId,
+      rawState: effectiveRawState,
+      hold,
+      hasOwnerAsk,
+      stateUnknown,
+      isApproved: approvedKeys.has(c.key),
     });
   }
+
+  // 3) Held rows that live in timeline.quiet (e.g. laneBlocked holds) or laneBlocked without a coming entry.
+  for (const row of allRows) {
+    if (!row.hold) continue;
+    const unitId = extractNextUnitId(row.key);
+    const effLane = laneOfRow(row) || clean(row.workIds?.[0] ? worksById.get(low(row.workIds[0]))?.lane : "") || "";
+    if (isFinishedOrMovingNext(row.key, unitId, row.state === "running" ? "running" : "idle", { lane: effLane })) continue;
+    const hasOwnerAsk = row.state === "needs-owner" || (row.actionableItems?.length ?? 0) > 0 || !!row.ask;
+    registerNextItem({
+      coming: {
+        key: row.key,
+        name: row.name,
+        source: "laneNext",
+        state: "held",
+        awaitingOwnerOk: hasOwnerAsk,
+        laneId: effLane,
+      },
+      unitId,
+      rawState: "held",
+      hold: true,
+      hasOwnerAsk,
+      stateUnknown: false,
+      isApproved: false,
+      detailOverride: isHumanText(row.reason),
+    });
+  }
+  for (const bu of blockedUnitsById.values()) {
+    if (!bu.isHold && !bu.needsOwner) continue;
+    const key = `next:${bu.laneId}:${bu.id}`;
+    if (isFinishedOrMovingNext(key, bu.id, bu.isHold ? "held" : "needs-owner", { lane: bu.laneId })) continue;
+    registerNextItem({
+      coming: {
+        key,
+        name: bu.feature || bu.goal || humanizeUnitId(bu.id),
+        source: "laneNext",
+        state: bu.isHold ? "held" : "needs-owner",
+        awaitingOwnerOk: bu.needsOwner,
+        laneId: bu.laneId,
+      },
+      unitId: bu.id,
+      rawState: bu.isHold ? "held" : "needs-owner",
+      hold: bu.isHold,
+      hasOwnerAsk: bu.needsOwner,
+      stateUnknown: false,
+      isApproved: false,
+      detailOverride: isHumanText(bu.goal || bu.reason),
+    });
+  }
+
+  const nextUp: FloorNextItem[] = [
+    ...nextBucketLists.ready,
+    ...nextBucketLists.held,
+    ...nextBucketLists.waiting,
+    ...nextBucketLists.owner,
+    ...nextBucketLists.unknown,
+  ];
+  const nextSplitCounts: FloorNextCounts = {
+    total: nextUp.length,
+    ready: nextBucketLists.ready.length,
+    held: nextBucketLists.held.length,
+    waiting: nextBucketLists.waiting.length,
+    owner: nextBucketLists.owner.length,
+    unknown: nextBucketLists.unknown.length,
+  };
+  const nextSplit: FloorNextSplit = {
+    counts: nextSplitCounts,
+    ready: nextBucketLists.ready,
+    held: nextBucketLists.held,
+    waiting: nextBucketLists.waiting,
+    owner: nextBucketLists.owner,
+    unknown: nextBucketLists.unknown,
+    all: nextUp,
+  };
 
   // What finished: single deduplicated list from timing.finishedRows + timing.landedTodayRows.
   const finishedSeen = new Set<string>();
@@ -3507,7 +4191,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     const keys = wIds.length > 1 ? wIds : [f.key];
     return keys.map(k => {
       const uk = extractUnitKey(k);
-      const planUnit = planUnitsById.get(uk);
+      const planUnit = resolvePlanUnit(uk, laneOfRow(row) || laneOfKey(k));
       const matchedWorks: SchedulerWork[] = [];
       const ownWork = worksById.get(uk);
       if (ownWork) matchedWorks.push(ownWork);
@@ -3792,16 +4476,18 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     tickerTone = "system";
   }
 
-  // Counts follow each tile's shared workflow state (never visual tone), so finished tiles
-  // in landed / waiting-restart / needs-review never inflate Live, Ready, or Next.
+  // Moving and Next counts are derived from the SAME deduped work-item lists as the drilldowns (idea-4809),
+  // so every header count equals its list length by construction.
+  // Live, Blocked, Needs, and Ready (built-not-live) retain their existing tile meanings (idea-4291, idea-4312).
   const counts: FloorCounts = {
     total: mapTiles.length,
     live: mapTiles.filter(t => t.tileState === "live").length,
-    moving: mapTiles.filter(t => t.tileState === "moving").length,
+    moving: moving.length,
     blocked: mapTiles.filter(t => t.tileState === "blocked").length,
     needs: mapTiles.filter(t => t.tileState === "needs").length,
     builtNotLive: mapTiles.filter(t => t.tileState === "ready").length,
-    next: mapTiles.filter(t => t.tileState === "next").length,
+    next: nextSplitCounts.ready,
+    nextSplit: nextSplitCounts,
     unmapped: unmappedGroup ? unmappedGroup.pieces.length : 0,
   };
 
@@ -3818,6 +4504,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     moving,
     approved,
     nextUp,
+    nextSplit,
     finished,
     finishedTodayCount,
     checkingStrip,

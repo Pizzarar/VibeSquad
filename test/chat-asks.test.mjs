@@ -641,7 +641,7 @@ test("M4: QuickWinsUi tab title and BoringHome fallback suppress closed logged m
   stub("renameAgent.mjs", "export const planAgentRename = () => null; export const renameDraftFor = () => '';");
   stub("teams.mjs", "export const UNASSIGNED = { id: '_unassigned' }; export const getFolders = () => []; export const saveTeams = async () => {};");
   stub("decideCounts.mjs", `
-    export const isDecideCountDash = (count, unreadable = 0) => count === null || (unreadable > 0 && count === 0);
+    export const isDecideCountDash = (count, unreadable = 0, incomplete = false) => count === null || ((unreadable > 0 || incomplete) && count === 0);
     export const computeDecideCounts = (input) => {
       const unreadableCount = input.unreadableCount ?? 0;
       if (!input.decisionsKnown) return { total: null, unreadableCount, byProject: new Map() };
@@ -655,9 +655,20 @@ test("M4: QuickWinsUi tab title and BoringHome fallback suppress closed logged m
   stub("BoringDecisionDesk.mjs", "export const useDecisionKnown = () => globalThis.__m4Known ?? true; export const useOpenDecisions = () => [];");
   stub("decideLink.mjs", "export const useRememberedChatAsks = () => new Map();");
   stub("pinActions.mjs", "export const dismissedVersion = () => 0; export const subscribeDismissed = () => () => {}; export const isDecisionDismissed = () => false;");
-  stub("proposalCounts.mjs", "export const useProposalCounts = () => ({});");
-  stub("shellV2AttentionCounts.mjs", "export const usePublishedAttention = () => null;");
-  stub("quickwins.mjs", "export const BASE_TITLE = 'VibeSquad'; export const BUSY_DELAY_MS = 200; export const fullTime = () => ''; export const renameKeyAction = () => null; export const renameOutcome = () => null; export const tabTitle = (c) => c === null ? '(?) VibeSquad' : c > 0 ? '(' + c + ') VibeSquad' : 'VibeSquad';");
+  stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const useProposalStatus = () => globalThis.__m4ProposalStatus ?? 'ready'; export const useProposalLoadingActive = () => Boolean(globalThis.__m4LoadingActive);");
+  stub("shellV2AttentionCounts.mjs", "export const usePublishedAttention = () => globalThis.__m4Published ?? null;");
+  stub("quickwins.mjs", `
+    export const BASE_TITLE = 'VibeSquad';
+    export const BUSY_DELAY_MS = 200;
+    export const fullTime = () => '';
+    export const renameKeyAction = () => null;
+    export const renameOutcome = () => null;
+    export const tabTitle = (c, b = BASE_TITLE, u = 0, inc = false) => {
+      if (c === null || ((u > 0 || inc) && c === 0)) return '(—) ' + b;
+      if (u > 0 || inc) return '(' + (c > 99 ? '99+' : c + '+') + ') ' + b;
+      return c > 0 ? '(' + (c > 99 ? '99+' : c) + ') ' + b : b;
+    };
+  `);
   stub("prefs.mjs", "export const formatTimestamp = () => ''; export const usePref = () => ['rel'];");
   stub("ui.mjs", "export const useClock = (f) => f(0);");
   stub("chromeFont.mjs", "export const chromeGlyphStyle = () => ({});");
@@ -694,6 +705,29 @@ test("M4: QuickWinsUi tab title and BoringHome fallback suppress closed logged m
   setServerChatAsks(serverAsks, true, true);
   useAttentionTitle([{ team: { id: "alpha", name: "Alpha", lanes: [] } }]);
   assert.equal(globalThis.document.title, "VibeSquad", "QuickWinsUi tab title must suppress closed logged mirror ask");
+
+  // bug-4792 H1: published incomplete (error/partial) never clears tab title; confirmed zero still clears it.
+  globalThis.__m4Published = { total: 0, counts: new Map(), unreadable: 0, incomplete: true };
+  useAttentionTitle([{ team: { id: "alpha", name: "Alpha", lanes: [] } }]);
+  assert.equal(globalThis.document.title, "(—) VibeSquad", "incomplete zero shows unknown dash in tab title");
+
+  globalThis.__m4Published = { total: 3, counts: new Map([["alpha", 3]]), unreadable: 0, incomplete: true };
+  useAttentionTitle([{ team: { id: "alpha", name: "Alpha", lanes: [] } }]);
+  assert.equal(globalThis.document.title, "(3+) VibeSquad", "incomplete non-zero shows N+ in tab title");
+
+  globalThis.__m4Published = { total: 0, counts: new Map(), unreadable: 0, incomplete: false };
+  useAttentionTitle([{ team: { id: "alpha", name: "Alpha", lanes: [] } }]);
+  assert.equal(globalThis.document.title, "VibeSquad", "confirmed zero clears tab title");
+
+  // bug-4783 M1: with no published snapshot and no live proposal fetcher, loading settles to unknown (never false 0).
+  globalThis.__m4Published = null;
+  globalThis.__m4ProposalStatus = "loading";
+  globalThis.__m4LoadingActive = false;
+  useAttentionTitle([{ team: { id: "alpha", name: "Alpha", lanes: [] } }]);
+  assert.equal(globalThis.document.title, "(—) VibeSquad", "no-fetcher loading settles to unknown dash, never false 0");
+  delete globalThis.__m4ProposalStatus;
+  delete globalThis.__m4LoadingActive;
+  delete globalThis.__m4Published;
 
   // Also check BoringHome source wires closedMirrorRefsByProject + chatAsksOk into its fallback count.
   const homeSrc = readFileSync(join(process.cwd(), "src/BoringHome.tsx"), "utf8");
@@ -1220,10 +1254,12 @@ test("resolvePredecessor: multi-hop chain, hop limit, loop protection, caching, 
   const p2 = await callWithBackend(permBackend, permIdx);
   assert.equal(p2.body.chatAsksOk, true, "after 10 minutes of failure, record is treated as unreadable rather than unknown forever");
   assert.equal(p2.body.chatAsksUnreadable, 1, "after 10 minutes, never-readable record must report chatAsksUnreadable=1");
+  assert.deepEqual(p2.body.chatAsksUnreadableByProject, { alpha: 1 });
   assert.deepEqual(p2.body.chatAsks.map((a) => a.offer.summary), ["Still readable?"]);
   const p3 = await callWithBackend(permBackend, permIdx);
   assert.equal(p3.body.chatAsksOk, true);
   assert.equal(p3.body.chatAsksUnreadable, 1);
+  assert.deepEqual(p3.body.chatAsksUnreadableByProject, { alpha: 1 });
   assert.equal(warns.filter((w) => w.includes("rn-mp-2")).length, 1, "permanent failure must be logged once");
 });
 
@@ -1551,10 +1587,215 @@ test("Solid288 L2: maxBytesPerAgent cap marks degraded until caught up; dropped 
   const l1 = await idxLine.collect({ teams: TEAMS, agents: [b], homeDir: home, now: t0 + 10_000 });
   assert.equal(l1.degraded, false, "dropped oversized line must not leave count unknown forever");
   assert.equal(l1.unreadableCount, 1, "dropped oversized line must be reported via unreadableCount");
+  assert.deepEqual(l1.unreadableByProject, { alpha: 1 });
   assert.deepEqual(l1.asks.map((x) => x.offer.summary), ["Still visible?"]);
   // Subsequent unchanged poll keeps unreadableCount=1 rather than claiming a clean zero.
   const l2 = await idxLine.collect({ teams: TEAMS, agents: [b], homeDir: home, now: t0 + 11_000 });
   assert.equal(l2.unreadableCount, 1);
+  assert.deepEqual(l2.unreadableByProject, { alpha: 1 });
+});
+
+test("idea-4904/4906: unreadableByProject tracks per-project counts, shared predecessors, recovery, and preserves owner-only HTTP gate", async (t) => {
+  const home = makeHome(t);
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = home;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+  });
+  writeFileSync(join(home, "teams.json"), JSON.stringify({ folders: [], teams: TEAMS }), "utf8");
+  const t0 = Date.parse("2026-12-26T09:00:00.000Z");
+
+  // Alpha has 2 unreadable chats (oversized line + permanent missing predecessor); Beta has 0.
+  const alphaOversized = makeAgent("rn-u-a1", "alpha", "feat", "worker");
+  const alphaPredSucc = makeAgent("rn-u-a2", "alpha", "feat", "brainstorm", {
+    createdAt: "2026-12-26T09:01:00.000Z",
+    labels: { "vs.restarted-from": "rn-u-apred" },
+  });
+  const betaHealthy = makeAgent("rn-u-b1", "beta", "ui", "worker");
+
+  writeAgentLog(home, alphaOversized.id, [{ type: "output", text: "x".repeat(400), ts: t0 }]);
+  writeAgentLog(home, alphaPredSucc.id, []);
+  writeAgentLog(home, betaHealthy.id, [{ type: "output", text: "healthy", ts: t0 }]);
+
+  const idx = createChatAskIndex({ maxLineBytes: 250 });
+  const failingPred = async () => { throw new Error("permanent 500"); };
+  // Warm past 10m give-up window for rn-u-apred.
+  await idx.collect({ teams: TEAMS, agents: [alphaOversized, alphaPredSucc, betaHealthy], homeDir: home, now: t0 + 10_000, resolvePredecessor: failingPred });
+  const rAlpha2 = await idx.collect({ teams: TEAMS, agents: [alphaOversized, alphaPredSucc, betaHealthy], homeDir: home, now: t0 + 10_000 + 10 * 60_000 + 1_000, resolvePredecessor: failingPred });
+  assert.equal(rAlpha2.degraded, false);
+  assert.equal(rAlpha2.unreadableCount, 2);
+  assert.deepEqual(rAlpha2.unreadableByProject, { alpha: 2 });
+
+  // Verify HTTP owner-only boundary on GET /__vibesquad/decisions still returns 403 for non-owner.
+  const callList = async (owner) => {
+    let status = 0;
+    let body = null;
+    await handleDecisionsList(
+      { method: "GET", headers: {} },
+      { statusCode: 200 },
+      {
+        owner,
+        homeDir: home,
+        rootDir: home,
+        now: () => t0 + 10_000 + 10 * 60_000 + 2_000,
+        chatAskIndex: idx,
+        backend: {
+          listAgents: async () => [alphaOversized, alphaPredSucc, betaHealthy],
+          fetchAgent: failingPred,
+        },
+        assistant: { enrich: async (x) => x, supersededOf: () => [] },
+        contextSource: { attach: async (items) => ({ items, hold: new Set() }) },
+        sendJson: (_res, code, json) => { status = code; body = json; },
+      },
+    );
+    return { status, body };
+  };
+  const nonOwner = await callList(false);
+  assert.equal(nonOwner.status, 403);
+  assert.equal(nonOwner.body?.chatAsksUnreadableByProject, undefined);
+  const ownerRes = await callList(true);
+  assert.equal(ownerRes.status, 200);
+  assert.equal(ownerRes.body.chatAsksUnreadable, 2);
+  assert.deepEqual(ownerRes.body.chatAsksUnreadableByProject, { alpha: 2 });
+
+  // Shared unreadable predecessor referenced by both Alpha and Beta marks both conservatively.
+  const sharedIdx = createChatAskIndex({ maxLineBytes: 250 });
+  const aShared = makeAgent("rn-sh-a", "alpha", "feat", "brainstorm", { labels: { "vs.restarted-from": "rn-sh-pred" } });
+  const bShared = makeAgent("rn-sh-b", "beta", "ui", "brainstorm", { labels: { "vs.restarted-from": "rn-sh-pred" } });
+  writeAgentLog(home, aShared.id, []);
+  writeAgentLog(home, bShared.id, []);
+  await sharedIdx.collect({ teams: TEAMS, agents: [aShared, bShared], homeDir: home, now: t0 + 10_000, resolvePredecessor: failingPred });
+  const rShared = await sharedIdx.collect({ teams: TEAMS, agents: [aShared, bShared], homeDir: home, now: t0 + 10_000 + 10 * 60_000 + 1_000, resolvePredecessor: failingPred });
+  assert.equal(rShared.unreadableCount, 1);
+  assert.deepEqual(rShared.unreadableByProject, { alpha: 1, beta: 1 });
+
+  // Recovery: when unreadable agents resolve/recover, unreadableCount=0 and unreadableByProject={}.
+  const rRecovered = await sharedIdx.collect({ teams: TEAMS, agents: [betaHealthy], homeDir: home, now: t0 + 10_000 + 10 * 60_000 + 2_000, resolvePredecessor: async () => null });
+  assert.equal(rRecovered.unreadableCount, 0);
+  assert.deepEqual(rRecovered.unreadableByProject, {});
+});
+
+test("idea-4906 (rn-4ba7c1169852): handleDecisionsList normalizes chatAsksUnreadableByProject with isolated fixture", async (t) => {
+  resetDecisionStateForTest();
+  const home = makeHome(t);
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = home;
+  t.after(() => {
+    resetDecisionStateForTest();
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+  });
+
+  const t0 = Date.parse("2026-12-26T09:30:00.000Z");
+  writeFileSync(join(home, "teams.json"), JSON.stringify({ folders: [], teams: TEAMS }), "utf8");
+  const agent = makeAgent("rn-norm-a1", "alpha", "feat", "worker");
+
+  const callListWith = async (collected, owner = true) => {
+    let status = 0;
+    let body = null;
+    await handleDecisionsList(
+      { method: "GET", headers: {} },
+      { statusCode: 200 },
+      {
+        owner,
+        homeDir: home,
+        rootDir: home,
+        now: () => t0,
+        chatAskIndex: { collect: async () => collected },
+        backend: { listAgents: async () => [agent] },
+        assistant: { enrich: async (x) => x, supersededOf: () => [] },
+        contextSource: { attach: async (items) => ({ items, hold: new Set() }) },
+        sendJson: (_res, code, json) => { status = code; body = json; },
+      },
+    );
+    return { status, body };
+  };
+
+  // Own enumerable "__proto__" key (as produced by JSON.parse) plus mixed casing, whitespace,
+  // floats, invalid numeric/non-numeric values, blank keys, and prototype-pollution keys.
+  const dirtyMap = {
+    ...JSON.parse('{"__proto__": 7, " __proto__ ": 8}'),
+    " Alpha ": 2.9,
+    BETA: 1.2,
+    gamma: 0,
+    delta: -3,
+    epsilon: Number.NaN,
+    zeta: Number.POSITIVE_INFINITY,
+    eta: Number.NEGATIVE_INFINITY,
+    theta: "4",
+    iota: null,
+    kappa: undefined,
+    lambda: true,
+    mu: { nested: 1 },
+    "": 5,
+    "   ": 6,
+    constructor: 9,
+    " Constructor ": 10,
+    prototype: 11,
+    " PROTOTYPE ": 12,
+  };
+
+  const normalized = await callListWith({
+    asks: [],
+    degraded: false,
+    unreadableCount: 3.7,
+    unreadableByProject: dirtyMap,
+  });
+  assert.equal(normalized.status, 200);
+  assert.equal(normalized.body.chatAsksUnreadable, 3);
+  assert.deepEqual(normalized.body.chatAsksUnreadableByProject, { alpha: 2, beta: 1 });
+  assert.deepEqual(Object.keys(normalized.body.chatAsksUnreadableByProject).sort(), ["alpha", "beta"]);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized.body.chatAsksUnreadableByProject, "__proto__"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized.body.chatAsksUnreadableByProject, "constructor"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized.body.chatAsksUnreadableByProject, "prototype"), false);
+  assert.equal(Object.getPrototypeOf(normalized.body.chatAsksUnreadableByProject), Object.prototype);
+
+  // Non-object / array / null / primitive maps normalize cleanly to {}.
+  for (const [label, badMap] of [
+    ["null", null],
+    ["undefined", undefined],
+    ["array", ["alpha"]],
+    ["string", "alpha"],
+    ["number", 4],
+  ]) {
+    const res = await callListWith({
+      asks: [],
+      degraded: false,
+      unreadableCount: 1,
+      unreadableByProject: badMap,
+    });
+    assert.equal(res.status, 200, `${label}: returns 200`);
+    assert.equal(res.body.chatAsksUnreadable, 1, `${label}: keeps readable count`);
+    assert.deepEqual(res.body.chatAsksUnreadableByProject, {}, `${label}: normalizes map to empty object`);
+  }
+
+  // Invalid unreadableCount values clamp to 0 without failing the response.
+  for (const [label, badCount] of [
+    ["zero", 0],
+    ["negative", -2],
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+  ]) {
+    const res = await callListWith({
+      asks: [],
+      degraded: false,
+      unreadableCount: badCount,
+      unreadableByProject: { alpha: 1 },
+    });
+    assert.equal(res.status, 200, `${label}: returns 200`);
+    assert.equal(res.body.chatAsksUnreadable, 0, `${label}: clamps invalid count to 0`);
+  }
+
+  // Non-owner remains forbidden and receives no unreadable map.
+  const denied = await callListWith({
+    asks: [],
+    degraded: false,
+    unreadableCount: 2,
+    unreadableByProject: { alpha: 2 },
+  }, false);
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body?.chatAsksUnreadableByProject, undefined);
 });
 
 test("Solid288 L3: one timed-out lookup does not drop other chains' cached/last-good carried questions", async (t) => {

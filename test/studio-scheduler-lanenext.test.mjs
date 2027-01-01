@@ -86,6 +86,36 @@ test("the page reads feature, branch and laneFeatureUnits, dropping wrong types"
   assert.deepEqual(read.laneFeatureUnits, { "site/web": [{ id: "c", goal: "g", status: "done", feature: "New look" }] });
 });
 
+test("parseSchedulerStatus preserves hold:true on laneNext and laneFeatureUnits and drops non-true hold values", () => {
+  const read = parseSchedulerStatus({
+    work: [],
+    laneNext: {
+      "site/web": [
+        { id: "h1", goal: "held unit", status: "todo", hold: true },
+        { id: "h2", goal: "false hold", status: "todo", hold: false },
+        { id: "h3", goal: "string hold", status: "todo", hold: "true" },
+        { id: "h4", goal: "number hold", status: "todo", hold: 1 },
+      ],
+    },
+    laneFeatureUnits: {
+      "site/web": [
+        { id: "f1", goal: "held feature unit", status: "todo", feature: "F", hold: true },
+        { id: "f2", goal: "unheld feature unit", status: "todo", feature: "F", hold: false },
+      ],
+    },
+  });
+  assert.deepEqual(read.laneNext["site/web"], [
+    { id: "h1", goal: "held unit", status: "todo", hold: true },
+    { id: "h2", goal: "false hold", status: "todo" },
+    { id: "h3", goal: "string hold", status: "todo" },
+    { id: "h4", goal: "number hold", status: "todo" },
+  ]);
+  assert.deepEqual(read.laneFeatureUnits["site/web"], [
+    { id: "f1", goal: "held feature unit", status: "todo", feature: "F", hold: true },
+    { id: "f2", goal: "unheld feature unit", status: "todo", feature: "F" },
+  ]);
+});
+
 test("recorded completion context survives scheduler status and client parsing on done rows only", () => {
   const completion = {
     scope: " Milestone ",

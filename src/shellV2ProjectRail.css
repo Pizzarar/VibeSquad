@@ -496,9 +496,9 @@ html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] > a[data
 html[data-vibe="boring"] .shell-v2-project-rail[data-variant="cockpit"] > a[data-testid="shell-v2-rail-decide"] > .shell-v2-rail-badge {
   position: static;
 }
-/* The open + menu must paint above the station frame to its right. */
-html[data-vibe="boring"] .shell-v2-rail-slot:has(.shell-v2-rail-plus[open]) { position: relative; z-index: 30; }
-html[data-vibe="boring"] .shell-v2-home-rail:has(.shell-v2-rail-plus[open]) { z-index: 30; }
+/* The open + menu must paint above the station frame and sticky/relative bars (.boring-topbar, .boring-overview-bar at z-index 30) to its right, including their inline popovers (z-index 40), while staying under hold popovers (45) and modals (50). */
+html[data-vibe="boring"] .shell-v2-rail-slot:has(.shell-v2-rail-plus[open]) { position: relative; z-index: 41; }
+html[data-vibe="boring"] .shell-v2-home-rail:has(.shell-v2-rail-plus[open]) { z-index: 41; }
 
 /* Final Mock Skin (Block B1): 66px project rail with 44x44 stepped-pixel tiles, floating .mock-chip badges,
    flat "+" button, and bottom "Settings" text button. Strictly scoped under html[data-skin="final-mock"]. */

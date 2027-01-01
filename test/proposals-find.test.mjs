@@ -30,7 +30,7 @@ function fixture() {
   const root = mkdtempSync(join(home, "find-"));
   const ui = join(root, "ui-project");
   const beta = join(root, "beta-project");
-  for (const path of [ui, beta]) mkdirSync(path);
+  for (const path of [root, ui, beta]) mkdirSync(join(path, ".git"), { recursive: true });
   const teams = [
     { id: "beta", name: "Beta", paths: [beta], lanes: [{ id: "ui" }, { id: "other" }] },
     { id: "alpha", name: "Studio", paths: [root], lanes: [
@@ -133,7 +133,7 @@ test("GET requires one exact teamId and a single unambiguous selector", async ()
     ...["lane", "laneId", "team", "baseDir", "id", "all"].map(key => pending + "&" + key + "=x"),
   ]) await request(query, 400);
   for (const method of ["HEAD", "POST", "PUT", "DELETE"]) await request(pending, 405, paired, method);
-  assert.deepEqual(await request(pending), { ok: true, items: [] });
+  assert.deepEqual(await request(pending), { ok: true, items: [], complete: true });
 });
 
 test("pending includes only open promises with none, stale or revoked authorization", async () => {
@@ -175,7 +175,7 @@ test("find matches the existing lane GET after an authorized edit and pending in
   assert.equal(proposal.buildAuthorization.revision, 1);
   const expected = { laneId: "desk", proposal, authorizationState };
   assert.deepEqual(await request(find(id)), { ok: true, ...expected });
-  assert.deepEqual(await request(pending), { ok: true, items: [expected] });
+  assert.deepEqual(await request(pending), { ok: true, items: [expected], complete: true });
 });
 
 test("duplicates conflict before filtering and only across visible lanes", async () => {

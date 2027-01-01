@@ -689,7 +689,7 @@ async function resolveRestartChainRaw(agent, projectId, agentById, teams, {
     if (visited.has(prevId)) break;
     let pred = agentById.get(prevId) ?? null;
     if (!pred && lookupPredecessor) {
-      pred = await lookupPredecessor(prevId);
+      pred = await lookupPredecessor(prevId, projectId);
     }
     if (!pred || pred.id !== prevId) break;
     // Reuse Solid258's exact guard (non-live, non-digest, non-seat, known labels, same known Squad).
@@ -830,6 +830,7 @@ export function createChatAskIndex({
       scannedAgentIds: res.scannedAgentIds.slice(),
       degraded: res.degraded,
       unreadableCount: res.unreadableCount,
+      unreadableByProject: { ...(res.unreadableByProject ?? {}) },
     };
   }
 
@@ -1065,8 +1066,20 @@ export function createChatAskIndex({
     candidates.sort((a, b) => compareSuccessorPriority(a.agent, b.agent));
 
     const referencedPredIds = new Set();
+    const predReferrers = new Map();
     const failedKeepIds = new Set();
     const inFlightLookups = new Map();
+
+    const recordPredReferrer = (prevId, referrerProjectId) => {
+      const projKey = normalizeAskScope(referrerProjectId);
+      if (!projKey || !prevId) return;
+      let refs = predReferrers.get(prevId);
+      if (!refs) {
+        refs = new Set();
+        predReferrers.set(prevId, refs);
+      }
+      refs.add(projKey);
+    };
 
     const recordPredFailure = (prevId, err) => {
       const f = noteFailure(predFailures, "predecessor", prevId, err, now);
@@ -1078,7 +1091,8 @@ export function createChatAskIndex({
     };
 
     const lookupPredecessor = typeof resolvePredecessor === "function"
-      ? (prevId) => {
+      ? (prevId, referrerProjectId) => {
+          recordPredReferrer(prevId, referrerProjectId);
           referencedPredIds.add(prevId);
           const prevFail = predFailures.get(prevId);
           if (prevFail && now < prevFail.nextRetryAt) {
@@ -1239,9 +1253,43 @@ export function createChatAskIndex({
       return res.state;
     };
 
+    const unreadableIdsByProject = new Map();
+    const attributedUnreadableIds = new Set();
+    const markUnreadableProject = (projRaw, id) => {
+      const projKey = normalizeAskScope(projRaw);
+      if (!projKey || !id) return;
+      let ids = unreadableIdsByProject.get(projKey);
+      if (!ids) {
+        ids = new Set();
+        unreadableIdsByProject.set(projKey, ids);
+      }
+      ids.add(id);
+      attributedUnreadableIds.add(id);
+    };
+
     for (const entry of eligible) {
       for (const cid of entry.chainIds) {
         await syncOnce(cid);
+        if (unreadableIds.has(cid)) markUnreadableProject(entry.projectId, cid);
+      }
+    }
+
+    for (const id of unreadableIds) {
+      const refs = predReferrers.get(id);
+      if (!refs) continue;
+      for (const projKey of refs) markUnreadableProject(projKey, id);
+    }
+    let hasUnattributedUnreadable = false;
+    for (const id of unreadableIds) {
+      if (!attributedUnreadableIds.has(id)) {
+        hasUnattributedUnreadable = true;
+        break;
+      }
+    }
+    const unreadableByProject = {};
+    if (!hasUnattributedUnreadable) {
+      for (const [projKey, ids] of unreadableIdsByProject) {
+        if (ids.size > 0) unreadableByProject[projKey] = ids.size;
       }
     }
 
@@ -1335,7 +1383,7 @@ export function createChatAskIndex({
       });
     }
 
-    return { asks, scannedAgentIds, degraded, unreadableCount: unreadableIds.size };
+    return { asks, scannedAgentIds, degraded, unreadableCount: unreadableIds.size, unreadableByProject };
   }
 
   function collect(opts = {}) {

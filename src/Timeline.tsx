@@ -9,7 +9,7 @@ import { bareScratchPattern, downloadScratchFile, loadScratchRoot, scratchDelive
 import { actionAttrs, parseHrefLiteral, parseLiteral, parseTokenLiteral } from "./literalPath";
 import { getPaseoState, retrySend, subscribePaseo } from "./paseo";
 import { DEMO } from "./demoFlag";
-import { isRunnerId, runnerFetchAgent, runnerFetchTimeline, runnerHandle } from "./runnerBridge";
+import { isRunnerId, runnerFetchAgent, runnerFetchTimeline, runnerHandle, RunnerRejectedError } from "./runnerBridge";
 import { createRefreshScheduler } from "./timelineRefresh";
 import { UtilityIcon } from "./utilityIcons";
 
@@ -68,14 +68,22 @@ import { extractEntryOneChatAck, formatRevisionLabel, isCommitmentReadyToTry, ON
 import { hydrateOneChatAck, useLiveCommitments } from "./oneChatLiveAdapter";
 import { computeBackstageRuns, formatBackstageSummary, hasOwnerReadableMessage, isOwnerCalloutEntry, type BackstageRun } from "./oneChatBackstage";
 import {
+  cleanupLegacyPredMarker,
+  extractTimelinePageEntries,
   handoffMountKey,
+  isAuthoritativeLoadMoreResponse,
+  isAuthoritativeTailResponse,
   isConversationBoundary,
   isSameLeadLane,
   joinHandoffSegments,
   leadPredecessorLinkOf,
   MAX_CHAIN_LENGTH,
   MAX_INITIAL_EMPTY_HOPS,
+  sameTimelineCursor,
   segmentHasRealConversation,
+  shouldFetchPredecessor,
+  shouldShowPredecessorSegments,
+  timelinePageError,
   type HandoffAgentLike,
 } from "./oneChatHandoff";
 import { readChatSpot, restoreChatSpot, type ChatScrollSpot } from "./mockChat";
@@ -1798,10 +1806,12 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   const [gap, setGap] = useState<TimelineGap<Entry> | null>(null);
   const [fillingGap, setFillingGap] = useState(false);
   const [gapError, setGapError] = useState<string | null>(null);
-  const [predecessor, setPredecessor] = useState<{ entries: Entry[]; label: string } | null>(null);
+  const [predecessor, setPredecessor] = useState<{ fetchKey: string; entries: Entry[] } | null>(null);
+  const [legacyPredError, setLegacyPredError] = useState<{ fetchKey: string; message: string } | null>(null);
   const [predSegments, setPredSegments] = useState<LoadedPredSegment[]>([]);
   const [nextPredId, setNextPredId] = useState<string | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
+  const [olderError, setOlderError] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -1809,9 +1819,16 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   const earliestCursor = useRef<any>(null);
   const earliestEpochRef = useRef<string | null>(null);
   const tailReqIdRef = useRef(0);
+  const loadMoreReqIdRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const legacyPredReqIdRef = useRef(0);
+  const legacyPredErrorRef = useRef(legacyPredError);
+  legacyPredErrorRef.current = legacyPredError;
   const autoPageStateRef = useRef<{ count: number; lastSig: string }>({ count: 0, lastSig: "" });
   const activeRef = useRef(active);
   activeRef.current = active;
+  const currentAgentIdRef = useRef(agentId);
+  currentAgentIdRef.current = agentId;
   const stale = useRef(false);
   const lastSeq = useRef<number | null>(null);
   const reload = useRef<() => void>(() => {});
@@ -1833,13 +1850,16 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   const prevChainRef = useRef<{
     rootKey: string;
     agentId: string;
+    predecessorId?: string;
     isHandoffSuccessor: boolean;
     divider: "handoff" | "provider_switch";
     switchLabel?: string;
     createdAt?: string;
   } | null>(null);
   const chainGenRef = useRef(0);
+  const predGenRef = useRef(0);
   const predFetchedForRef = useRef<string | null>(null);
+  const legacyPredFetchedForRef = useRef<string | null>(null);
   const initialPredPendingRef = useRef(false);
 
   // Feel pass: click → transcript painted for a freshly opened agent (no-op unless perfStart ran).
@@ -1853,12 +1873,18 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     if (chainRootRef.current === rootKey) return;
     chainRootRef.current = rootKey;
     chainGenRef.current++;
+    predGenRef.current++;
+    loadMoreReqIdRef.current++;
+    loadingMoreRef.current = false;
+    legacyPredReqIdRef.current++;
     predFetchedForRef.current = null;
+    legacyPredFetchedForRef.current = null;
     initialPredPendingRef.current = false;
     visitedPredsRef.current = new Set([agentId]);
     prevChainRef.current = null;
     autoPageStateRef.current = { count: 0, lastSig: "" };
     entriesRef.current = [];
+    predSegmentsRef.current = [];
     hasMoreRef.current = false;
     gapIdRef.current++;
     fillReqIdRef.current++;
@@ -1874,8 +1900,11 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     setFillingGap(false);
     setGapError(null);
     setPredecessor(null);
+    setLegacyPredError(null);
     setHasMore(false);
+    setLoadingMore(false);
     setError(null);
+    setOlderError(null);
     setLoaded(false);
     setLoadedAgentId(null);
   }, [rootKey, agentId]);
@@ -1883,19 +1912,19 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
   // Walk backward through handoff and restart/provider-switch predecessors, quietly skipping empty/gone transcripts.
   const fetchNextPredSegment = useCallback(async (
     startId: string | undefined,
-    gen: number,
+    predGen: number,
     root: HandoffAgentLike,
-  ): Promise<{ segment: LoadedPredSegment | null; nextId: string | undefined; skipped: LoadedPredSegment[] }> => {
+  ): Promise<{ segment: LoadedPredSegment | null; nextId: string | undefined; skipped: LoadedPredSegment[]; error?: string }> => {
     let cursorId = startId;
     const skipped: LoadedPredSegment[] = [];
     for (let hops = 0; hops < MAX_INITIAL_EMPTY_HOPS && cursorId; hops++) {
-      if (gen !== chainGenRef.current) return { segment: null, nextId: undefined, skipped };
+      if (predGen !== predGenRef.current) return { segment: null, nextId: undefined, skipped };
       if (visitedPredsRef.current.has(cursorId) || visitedPredsRef.current.size >= MAX_CHAIN_LENGTH) {
         return { segment: null, nextId: undefined, skipped };
       }
       visitedPredsRef.current.add(cursorId);
       const meta = await resolveSameLanePredMeta(root, cursorId);
-      if (gen !== chainGenRef.current) return { segment: null, nextId: undefined, skipped };
+      if (predGen !== predGenRef.current) return { segment: null, nextId: undefined, skipped };
       if (!meta || meta === "mismatch") {
         // Hard stop on project/lane mismatch or missing metadata (can't safely follow further).
         return { segment: null, nextId: undefined, skipped };
@@ -1907,9 +1936,11 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       const isSucc = prevLink?.kind === "handoff";
       try {
         const t = await agentRef(cursorId).timeline.refetch({ direction: "tail", limit: 40, projection: "projected" });
-        if (gen !== chainGenRef.current) return { segment: null, nextId: undefined, skipped };
+        if (predGen !== predGenRef.current) return { segment: null, nextId: undefined, skipped };
+        const parsed = extractTimelinePageEntries<Entry>(t);
+        if (!parsed.ok) throw new Error(parsed.error);
         const tAny = t as any;
-        const predEntries = coalesceReplies((tAny.entries ?? []) as Entry[]).map((e) => ({ ...e, sourceAgentId: cursorId }));
+        const predEntries = coalesceReplies(parsed.entries).map((e) => ({ ...e, sourceAgentId: cursorId }));
         const hasOlder = hasMoreOf(tAny, 40);
         const startsAtBeginning = !hasOlder;
         const earliest = cursorFromPage(tAny, predEntries);
@@ -1949,8 +1980,19 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
             skipped,
           };
         }
-      } catch {
-        // Predecessor transcript is gone / unreadable: skip it quietly and keep walking.
+      } catch (e) {
+        if (predGen !== predGenRef.current) return { segment: null, nextId: undefined, skipped };
+        // Gone/missing transcript (404): skip quietly and keep walking.
+        // Transient/server error: preserve cursorId for explicit retry without looping or skipping.
+        if (!(e instanceof RunnerRejectedError && e.status === 404)) {
+          visitedPredsRef.current.delete(cursorId);
+          return {
+            segment: null,
+            nextId: cursorId,
+            skipped,
+            error: e instanceof Error ? e.message : String(e),
+          };
+        }
       }
       cursorId = nextId && !visitedPredsRef.current.has(nextId) ? nextId : undefined;
     }
@@ -1959,7 +2001,15 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
 
   // Load the nearest real predecessor segment once the live lead's timeline has reached its start.
   useEffect(() => {
-    if (DEMO || !handoffChain || !rootAgent || !loaded || hasMore) return;
+    if (DEMO || !handoffChain || !rootAgent) return;
+    if (!shouldFetchPredecessor({
+      currentLoaded: loaded,
+      currentLoadedMatchesAgent: loadedAgentId === agentId,
+      currentHasMore: hasMore,
+      hasError: Boolean(error || olderError),
+    })) {
+      return;
+    }
     const directPred = leadPredecessorLinkOf(rootAgent)?.id;
     if (!directPred) return;
     if (predFetchedForRef.current === agentId) return;
@@ -1971,40 +2021,82 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     if (initialPredPendingRef.current) return;
     initialPredPendingRef.current = true;
     predFetchedForRef.current = agentId;
-    const gen = chainGenRef.current;
+    const predGen = predGenRef.current;
     visitedPredsRef.current.add(agentId);
-    void fetchNextPredSegment(directPred, gen, rootAgent)
-      .then(({ segment, nextId }) => {
-        if (gen !== chainGenRef.current) return;
+    void fetchNextPredSegment(directPred, predGen, rootAgent)
+      .then(({ segment, nextId, error: predErr }) => {
+        if (predGen !== predGenRef.current) return;
         if (segment) {
-          setPredSegments((prev) => (prev.some((s) => s.agentId === segment.agentId) ? prev : [segment, ...prev]));
+          setPredSegments((prev) => {
+            if (prev.some((s) => s.agentId === segment.agentId)) return prev;
+            const next = [segment, ...prev];
+            predSegmentsRef.current = next;
+            return next;
+          });
         }
         setNextPredId(nextId);
+        if (predErr) setOlderError(`Failed to load older messages: ${predErr}`);
       })
       .finally(() => {
-        if (gen === chainGenRef.current) initialPredPendingRef.current = false;
+        if (predGen === predGenRef.current) initialPredPendingRef.current = false;
       });
-  }, [handoffChain, rootAgent, agentId, loaded, hasMore, fetchNextPredSegment]);
+  }, [handoffChain, rootAgent, agentId, loaded, loadedAgentId, hasMore, error, olderError, fetchNextPredSegment]);
 
   // Legacy single-predecessor stitch (non-handoff provider switch / brainstorm restart).
   useEffect(() => {
     if (DEMO || handoffChain || !predecessorId || predecessorId === "start-brainstorm") {
+      legacyPredReqIdRef.current++;
+      legacyPredFetchedForRef.current = null;
       setPredecessor(null);
+      setLegacyPredError(null);
       return;
     }
+    const fetchKey = `${agentId}:${predecessorId}`;
+    if (legacyPredFetchedForRef.current && legacyPredFetchedForRef.current !== fetchKey) {
+      legacyPredReqIdRef.current++;
+      legacyPredFetchedForRef.current = null;
+      setPredecessor(null);
+      setLegacyPredError(null);
+    }
+    if (!shouldFetchPredecessor({
+      currentLoaded: loaded,
+      currentLoadedMatchesAgent: loadedAgentId === agentId,
+      currentHasMore: hasMore,
+      hasError: Boolean(error),
+    })) {
+      return;
+    }
+    if (legacyPredFetchedForRef.current === fetchKey || legacyPredErrorRef.current?.fetchKey === fetchKey) return;
+    legacyPredFetchedForRef.current = fetchKey;
+    const reqId = ++legacyPredReqIdRef.current;
+    const gen = chainGenRef.current;
     let alive = true;
+    let settled = false;
     agentRef(predecessorId)
       .timeline.refetch({ direction: "tail", limit: 40, projection: "projected" })
       .then((t) => {
-        if (!alive) return;
-        const predEntries = coalesceReplies((t.entries ?? []) as Entry[]);
-        setPredecessor({ entries: predEntries.map(e => ({ ...e, sourceAgentId: predecessorId })), label: switchLabel || "new provider" });
+        if (!alive || currentAgentIdRef.current !== agentId || gen !== chainGenRef.current || legacyPredReqIdRef.current !== reqId) return;
+        const parsed = extractTimelinePageEntries<Entry>(t);
+        if (!parsed.ok) {
+          settled = true;
+          setLegacyPredError({ fetchKey, message: parsed.error });
+          return;
+        }
+        settled = true;
+        setLegacyPredError(null);
+        const predEntries = coalesceReplies(parsed.entries);
+        setPredecessor({ fetchKey, entries: predEntries.map((e) => ({ ...e, sourceAgentId: predecessorId })) });
       })
-      .catch(() => {});
+      .catch((e) => {
+        if (!alive || currentAgentIdRef.current !== agentId || gen !== chainGenRef.current || legacyPredReqIdRef.current !== reqId) return;
+        settled = true;
+        setLegacyPredError({ fetchKey, message: e instanceof Error ? e.message : String(e) });
+      });
     return () => {
       alive = false;
+      legacyPredFetchedForRef.current = cleanupLegacyPredMarker(legacyPredFetchedForRef.current, fetchKey, settled);
     };
-  }, [handoffChain, predecessorId, switchLabel]);
+  }, [handoffChain, predecessorId, loaded, loadedAgentId, agentId, hasMore, error]);
 
   const currentLink = handoffChain && rootAgent ? leadPredecessorLinkOf(rootAgent) : undefined;
   const currentIsHandoffSuccessor = currentLink?.kind === "handoff";
@@ -2018,18 +2110,28 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     };
     return [...entries, gapRow, ...gap.entries];
   }, [entries, gap]);
+  const showPredSegments = shouldShowPredecessorSegments({
+    currentLoaded: loaded,
+    currentLoadedMatchesAgent: loadedAgentId === agentId,
+    currentHasMore: hasMore,
+    currentEntryCount: liveEntriesWithGap.length,
+    hasError: Boolean(error),
+  });
   const combinedEntries = useMemo<Entry[]>(() => {
     if (handoffChain) {
+      const segs = showPredSegments
+        ? predSegments.map((s) => ({
+            agentId: s.agentId,
+            entries: s.entries,
+            isHandoffSuccessor: s.isHandoffSuccessor,
+            startsAtBeginning: s.startsAtBeginning,
+            fallbackTimestamp: s.fallbackTimestamp,
+            divider: s.divider,
+            switchLabel: s.switchLabel,
+          }))
+        : [];
       return joinHandoffSegments([
-        ...predSegments.map((s) => ({
-          agentId: s.agentId,
-          entries: s.entries,
-          isHandoffSuccessor: s.isHandoffSuccessor,
-          startsAtBeginning: s.startsAtBeginning,
-          fallbackTimestamp: s.fallbackTimestamp,
-          divider: s.divider,
-          switchLabel: s.switchLabel,
-        })),
+        ...segs,
         {
           agentId,
           entries: liveEntriesWithGap,
@@ -2041,10 +2143,12 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         },
       ]);
     }
-    if (!predecessor) return liveEntriesWithGap;
-    const divider: Entry = { item: { type: "provider_switch", label: predecessor.label }, seqStart: -1 };
+    if (!predecessor || !currentStartsAtBeginning || predecessor.fetchKey !== `${agentId}:${predecessorId}`) {
+      return liveEntriesWithGap;
+    }
+    const divider: Entry = { item: { type: "provider_switch", label: switchLabel || "new provider" }, seqStart: -1 };
     return [...predecessor.entries, divider, ...liveEntriesWithGap];
-  }, [handoffChain, predSegments, agentId, liveEntriesWithGap, currentIsHandoffSuccessor, currentStartsAtBeginning, currentDivider, switchLabel, rootAgent?.createdAt, predecessor]);
+  }, [handoffChain, showPredSegments, predSegments, agentId, predecessorId, liveEntriesWithGap, currentIsHandoffSuccessor, currentStartsAtBeginning, currentDivider, switchLabel, rootAgent?.createdAt, predecessor]);
 
   useEffect(() => {
     if (agentId && loadedAgentId === agentId && (entries.length || gap?.entries.length)) {
@@ -2075,6 +2179,7 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     nextEpoch: string | null,
     nextHasMore: boolean,
   ) => {
+    if (targetAgentId !== currentAgentIdRef.current) return;
     const bounded = trimOldestEntries(nextEntries, MAX_TIMELINE_ENTRIES, nextCursor, nextEpoch, nextHasMore);
     entriesRef.current = bounded.entries;
     earliestCursor.current = bounded.cursor;
@@ -2086,6 +2191,7 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     setEntries(bounded.entries);
     setHasMore(bounded.hasMore);
     setLoadedAgentId(targetAgentId);
+    setLoaded(true);
   }, []);
 
   const commitGap = useCallback((nextGap: TimelineGap<Entry>, opts?: { trimFront?: boolean; replace?: boolean }) => {
@@ -2127,9 +2233,21 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     gen: number,
     isAlive: () => boolean,
   ) => {
-    if (!isAlive() || gen !== chainGenRef.current || reqId < tailReqIdRef.current) return;
-    if (tAny?.error) {
-      setError(String(tAny.error));
+    const isAuthoritative = () =>
+      isAuthoritativeTailResponse({
+        alive: isAlive(),
+        targetAgentId,
+        currentAgentId: currentAgentIdRef.current,
+        gen,
+        currentGen: chainGenRef.current,
+        reqId,
+        latestReqId: tailReqIdRef.current,
+      });
+    if (!isAuthoritative()) return;
+    const tailErr = timelinePageError(tAny);
+    if (tailErr) {
+      setError(tailErr);
+      setLoaded(true);
       return;
     }
     const newEntries = coalesceReplies((tAny?.entries ?? []) as Entry[]);
@@ -2140,6 +2258,18 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     // First load for this agent (or after a live handoff reset): take the new tail directly.
     if (loadedAgentIdRef.current !== targetAgentId) {
       clearGap();
+      if (nextHasMore && (predSegmentsRef.current.length > 0 || predFetchedForRef.current === targetAgentId || initialPredPendingRef.current)) {
+        // Carried predecessor must not splice into (or stay stale behind) an incomplete current tail.
+        // Invalidate obsolete chain requests & pending markers so a late predecessor response
+        // cannot skip the direct predecessor, reorder segments, or stall reaching the start.
+        predGenRef.current++;
+        initialPredPendingRef.current = false;
+        predSegmentsRef.current = [];
+        predFetchedForRef.current = null;
+        visitedPredsRef.current = new Set([targetAgentId]);
+        setPredSegments([]);
+        setNextPredId(undefined);
+      }
       commitTailSnapshot(targetAgentId, newEntries, nextCursor, nextEpoch, nextHasMore);
       return;
     }
@@ -2165,8 +2295,14 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         nextEpoch,
         nextHasMore,
       });
-      if (gapRes.kind === "keep") return;
+      if (gapRes.kind === "keep") {
+        setError(null);
+        setLoaded(true);
+        return;
+      }
       if (gapRes.kind === "merge") {
+        setError(null);
+        setLoaded(true);
         commitGap({
           entries: gapRes.entries,
           cursor: gapRes.earliestCursor,
@@ -2177,6 +2313,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         return;
       }
       if (gapRes.kind === "gap") {
+        setError(null);
+        setLoaded(true);
         commitGap({
           entries: newEntries,
           cursor: nextCursor,
@@ -2200,7 +2338,11 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       nextEpoch,
       nextHasMore,
     });
-    if (res.kind === "keep") return;
+    if (res.kind === "keep") {
+      setError(null);
+      setLoaded(true);
+      return;
+    }
     if (res.kind === "replace" || res.kind === "merge") {
       clearGap();
       commitTailSnapshot(targetAgentId, res.entries, res.earliestCursor, res.earliestEpoch, res.hasMore);
@@ -2217,14 +2359,21 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       try {
         page = await runnerFetchTimeline(targetAgentId, { direction: "before", cursor: bridgeCursor ?? undefined, limit: 60 });
       } catch (e) {
-        if (isAlive() && gen === chainGenRef.current && reqId >= tailReqIdRef.current) {
+        if (isAuthoritative()) {
           setError(String(e));
+          setLoaded(true);
         }
         return;
       }
-      if (!isAlive() || gen !== chainGenRef.current || reqId < tailReqIdRef.current) return;
+      if (!isAuthoritative()) return;
       const pageAny = page as any;
-      const olderRaw = (pageAny?.entries ?? pageAny?.payload?.entries ?? []) as Entry[];
+      const parsedBridge = extractTimelinePageEntries<Entry>(pageAny);
+      if (!parsedBridge.ok) {
+        setError(parsedBridge.error);
+        setLoaded(true);
+        return;
+      }
+      const olderRaw = parsedBridge.entries;
       if (olderRaw.length === 0) {
         bridgeHasMore = false;
         break;
@@ -2294,41 +2443,80 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     }
     let alive = true;
     const prev = prevChainRef.current;
+    const nextLink = handoffChain && rootAgentRef.current ? leadPredecessorLinkOf(rootAgentRef.current) : undefined;
     const isLiveHandoff = Boolean(
       handoffChain &&
       prev &&
       prev.rootKey === rootKey &&
       prev.agentId !== agentId,
     );
+    loadMoreReqIdRef.current++;
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
+    setError(null);
+    setOlderError(null);
+    setLegacyPredError(null);
+    legacyPredReqIdRef.current++;
     if (isLiveHandoff && prev) {
-      // Preserve the outgoing lead's visible entries immediately with zero blank/flash.
+      // Preserve the outgoing lead's visible entries only when it is the direct predecessor
+      // with a clean loaded snapshot; never skip intervening leads or carry a gapped/empty segment.
       const carriedEntries = entriesRef.current;
       const carriedHasMore = hasMoreRef.current;
-      const carriedStartsAtBeginning = loadedAgentIdRef.current === prev.agentId && !carriedHasMore;
+      const hadGap = Boolean(gapRef.current);
+      const isDirectPrev = Boolean(nextLink?.id && nextLink.id === prev.agentId);
       const carriedCursor = earliestCursor.current;
-      visitedPredsRef.current.add(prev.agentId);
-      visitedPredsRef.current.add(agentId);
-      if (carriedEntries.length > 0) {
-        setPredSegments((cur) =>
-          cur.some((s) => s.agentId === prev.agentId)
-            ? cur
-            : [
-                ...cur,
-                {
-                  agentId: prev.agentId,
-                  entries: carriedEntries.map((e) => ({ ...e, sourceAgentId: prev.agentId })),
-                  hasOlder: carriedHasMore,
-                  earliestCursor: carriedCursor,
-                  startsAtBeginning: carriedStartsAtBeginning,
-                  isHandoffSuccessor: prev.isHandoffSuccessor,
-                  fallbackTimestamp: prev.createdAt,
-                  divider: prev.divider,
-                  switchLabel: prev.switchLabel,
-                },
-              ],
-        );
+      const canCarryPrev =
+        isDirectPrev &&
+        carriedEntries.length > 0 &&
+        !hadGap &&
+        (!carriedHasMore || Boolean(carriedCursor)) &&
+        loadedAgentIdRef.current === prev.agentId;
+      const carriedStartsAtBeginning = canCarryPrev && !carriedHasMore;
+      if (canCarryPrev) {
+        const carriedSeg: LoadedPredSegment = {
+          agentId: prev.agentId,
+          entries: carriedEntries.map((e) => ({ ...e, sourceAgentId: prev.agentId })),
+          hasOlder: carriedHasMore,
+          earliestCursor: carriedCursor,
+          startsAtBeginning: carriedStartsAtBeginning,
+          isHandoffSuccessor: prev.isHandoffSuccessor,
+          fallbackTimestamp: prev.createdAt,
+          divider: prev.divider,
+          switchLabel: prev.switchLabel,
+        };
+        if (carriedHasMore) {
+          // Outgoing lead is trimmed/incomplete: never leave older segments behind its missing prefix.
+          // Keep only the trimmed outgoing tail, invalidate in-flight older-chain requests, and re-arm
+          // nextPredId so paging walks back through this lead first and then into its own predecessor.
+          predGenRef.current++;
+          initialPredPendingRef.current = false;
+          visitedPredsRef.current = new Set([agentId, prev.agentId]);
+          predSegmentsRef.current = [carriedSeg];
+          setPredSegments([carriedSeg]);
+          setNextPredId(
+            prev.predecessorId && prev.predecessorId !== prev.agentId && prev.predecessorId !== agentId
+              ? prev.predecessorId
+              : undefined,
+          );
+        } else {
+          visitedPredsRef.current.add(prev.agentId);
+          visitedPredsRef.current.add(agentId);
+          if (!predSegmentsRef.current.some((s) => s.agentId === prev.agentId)) {
+            predSegmentsRef.current = [...predSegmentsRef.current, carriedSeg];
+          }
+          setPredSegments((cur) => (cur.some((s) => s.agentId === prev.agentId) ? cur : [...cur, carriedSeg]));
+        }
+        predFetchedForRef.current = agentId;
+      } else {
+        chainGenRef.current++;
+        predGenRef.current++;
+        predFetchedForRef.current = null;
+        initialPredPendingRef.current = false;
+        visitedPredsRef.current = new Set([agentId]);
+        predSegmentsRef.current = [];
+        setPredSegments([]);
+        setNextPredId(undefined);
       }
-      predFetchedForRef.current = agentId;
       entriesRef.current = [];
       hasMoreRef.current = false;
       gapIdRef.current++;
@@ -2344,7 +2532,8 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       setGapError(null);
       setHasMore(false);
       setLoadedAgentId(null);
-      // Keep `loaded` true so no skeleton/empty flash appears during the live handoff!
+      // Keep `loaded` true only when carrying the direct predecessor so no blank flash appears.
+      if (!canCarryPrev) setLoaded(false);
     } else {
       gapIdRef.current++;
       fillReqIdRef.current++;
@@ -2359,18 +2548,20 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
       autoPageStateRef.current = { count: 0, lastSig: "" };
       if (handoffChain) {
         chainGenRef.current++;
+        predGenRef.current++;
         predFetchedForRef.current = null;
         initialPredPendingRef.current = false;
         visitedPredsRef.current = new Set([agentId]);
+        predSegmentsRef.current = [];
         setPredSegments([]);
         setNextPredId(undefined);
       }
     }
-    const nextLink = handoffChain && rootAgentRef.current ? leadPredecessorLinkOf(rootAgentRef.current) : undefined;
     const nextDivider: "handoff" | "provider_switch" = nextLink?.kind === "provider_switch" ? "provider_switch" : "handoff";
     prevChainRef.current = {
       rootKey,
       agentId,
+      predecessorId: nextLink?.id,
       isHandoffSuccessor: nextLink?.kind === "handoff",
       divider: nextDivider,
       switchLabel: nextDivider === "provider_switch" ? switchLabel : undefined,
@@ -2388,9 +2579,21 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         const t = await handle.timeline.refetch({ direction: "tail", limit: 60, projection: "projected" });
         await applyTailPage(agentId, t, reqId, gen, () => alive);
       } catch (e) {
-        if (alive && gen === chainGenRef.current && reqId >= tailReqIdRef.current) setError(String(e));
+        if (
+          isAuthoritativeTailResponse({
+            alive,
+            targetAgentId: agentId,
+            currentAgentId: currentAgentIdRef.current,
+            gen,
+            currentGen: chainGenRef.current,
+            reqId,
+            latestReqId: tailReqIdRef.current,
+          })
+        ) {
+          setError(String(e));
+          setLoaded(true);
+        }
       }
-      if (alive && gen === chainGenRef.current) setLoaded(true);
     };
 
     // The live stream already folds into `entries` (mergeLiveItem), so a refetch per event only re-reads 60
@@ -2483,10 +2686,27 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     let alive = true;
     const reqId = ++tailReqIdRef.current;
     const gen = chainGenRef.current;
-    agentRef(agentId)
+    const targetAgentId = agentId;
+    agentRef(targetAgentId)
       .timeline.refetch({ direction: "tail", limit: 60, projection: "projected" })
-      .then((t) => applyTailPage(agentId, t, reqId, gen, () => alive))
-      .catch(() => {});
+      .then((t) => applyTailPage(targetAgentId, t, reqId, gen, () => alive))
+      .catch((e) => {
+        if (
+          isAuthoritativeTailResponse({
+            alive,
+            targetAgentId,
+            currentAgentId: currentAgentIdRef.current,
+            gen,
+            currentGen: chainGenRef.current,
+            reqId,
+            latestReqId: tailReqIdRef.current,
+          }) &&
+          loadedAgentIdRef.current !== targetAgentId
+        ) {
+          setError(String(e));
+          setLoaded(true);
+        }
+      });
     return () => {
       alive = false;
     };
@@ -2501,22 +2721,49 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     }
   }, [active]);
 
+  const legacyFetchKey = !handoffChain && predecessorId && predecessorId !== "start-brainstorm" ? `${agentId}:${predecessorId}` : null;
+  const hasLegacyPredRetry = Boolean(legacyFetchKey && legacyPredError?.fetchKey === legacyFetchKey);
   const totalHasMore = handoffChain
     ? hasMore || predSegments.some((s) => s.hasOlder) || Boolean(nextPredId)
-    : hasMore;
+    : hasMore || hasLegacyPredRetry;
 
   const loadMore = useCallback(async () => {
-    if (DEMO || loadingMore || !totalHasMore) return;
+    if (DEMO || loadingMoreRef.current || !totalHasMore) return;
+    const reqId = ++loadMoreReqIdRef.current;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
     const gen = chainGenRef.current;
+    const predGen = predGenRef.current;
+    const targetAgentId = agentId;
+    const isCurrentLoadMore = (opts?: { checkPredGen?: boolean; expectedCursor?: any; checkCursor?: boolean }) =>
+      isAuthoritativeLoadMoreResponse({
+        reqId,
+        latestReqId: loadMoreReqIdRef.current,
+        gen,
+        currentGen: chainGenRef.current,
+        ...(opts?.checkPredGen ? { predGen, currentPredGen: predGenRef.current } : {}),
+        targetAgentId,
+        currentAgentId: currentAgentIdRef.current,
+        loadedAgentId: loadedAgentIdRef.current,
+        expectedCursor: opts?.expectedCursor,
+        currentCursor: earliestCursor.current,
+        checkCursor: opts?.checkCursor,
+      });
     try {
       // Priority 1: page older inside the live lead itself (avoids gaps before predecessors).
       if (hasMore) {
         const cursor = earliestCursor.current;
-        const t = await runnerFetchTimeline(agentId, { direction: "before", cursor: cursor ?? undefined, limit: 60 });
-        if (gen !== chainGenRef.current) return;
+        if (!cursor) return;
+        const t = await runnerFetchTimeline(targetAgentId, { direction: "before", cursor, limit: 60 });
+        if (!isCurrentLoadMore({ expectedCursor: cursor, checkCursor: true })) return;
+        const parsed = extractTimelinePageEntries<Entry>(t);
+        if (!parsed.ok) {
+          setOlderError(`Failed to load older messages: ${parsed.error}`);
+          return;
+        }
         const tAny = t as any;
-        const older = (tAny.entries ?? tAny.payload?.entries ?? []) as Entry[];
+        const older = parsed.entries;
+        setOlderError(null);
         if (older.length > 0) {
           const joined = joinPages(coalesceReplies(older), entriesRef.current);
           const nextHasOlder = tAny.hasOlder ?? tAny.payload?.hasOlder ?? (older.length >= 60);
@@ -2532,27 +2779,54 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
         }
         return;
       }
-      if (!handoffChain) return;
+      if (!handoffChain) {
+        if (hasLegacyPredRetry && predecessorId && legacyFetchKey) {
+          const legacyReqId = ++legacyPredReqIdRef.current;
+          const t = await agentRef(predecessorId).timeline.refetch({ direction: "tail", limit: 40, projection: "projected" });
+          if (!isCurrentLoadMore() || legacyPredReqIdRef.current !== legacyReqId) return;
+          const parsed = extractTimelinePageEntries<Entry>(t);
+          if (!parsed.ok) {
+            setLegacyPredError({ fetchKey: legacyFetchKey, message: parsed.error });
+            return;
+          }
+          legacyPredFetchedForRef.current = legacyFetchKey;
+          setLegacyPredError(null);
+          setOlderError(null);
+          const predEntries = coalesceReplies(parsed.entries);
+          setPredecessor({ fetchKey: legacyFetchKey, entries: predEntries.map((e) => ({ ...e, sourceAgentId: predecessorId })) });
+        }
+        return;
+      }
       // Priority 2: page older inside the oldest loaded predecessor segment.
       const oldest = predSegmentsRef.current[0];
       if (oldest && oldest.hasOlder) {
+        const predCursor = oldest.earliestCursor;
+        if (!predCursor) return;
         const t = await runnerFetchTimeline(oldest.agentId, {
           direction: "before",
-          cursor: oldest.earliestCursor ?? undefined,
+          cursor: predCursor,
           limit: 60,
         });
-        if (gen !== chainGenRef.current) return;
+        if (!isCurrentLoadMore({ checkPredGen: true })) return;
+        const liveOldest = predSegmentsRef.current[0];
+        if (!liveOldest || liveOldest.agentId !== oldest.agentId || !sameTimelineCursor(liveOldest.earliestCursor, predCursor)) return;
+        const parsed = extractTimelinePageEntries<Entry>(t);
+        if (!parsed.ok) {
+          setOlderError(`Failed to load older messages: ${parsed.error}`);
+          return;
+        }
         const tAny = t as any;
-        const older = ((tAny.entries ?? tAny.payload?.entries ?? []) as Entry[]).map((e) => ({
+        const older = parsed.entries.map((e) => ({
           ...e,
           sourceAgentId: oldest.agentId,
         }));
+        setOlderError(null);
         if (older.length > 0) {
           const nextCursor = cursorFromPage(tAny, older);
           const nextHasOlder = tAny.hasOlder ?? tAny.payload?.hasOlder ?? (older.length >= 60);
-          setPredSegments((prev) =>
-            prev.map((seg, idx) =>
-              idx === 0 && seg.agentId === oldest.agentId
+          setPredSegments((prev) => {
+            const next = prev.map((seg, idx) =>
+              idx === 0 && seg.agentId === oldest.agentId && sameTimelineCursor(seg.earliestCursor, predCursor)
                 ? {
                     ...seg,
                     entries: joinPages(coalesceReplies(older), seg.entries),
@@ -2561,39 +2835,64 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
                     startsAtBeginning: !nextHasOlder,
                   }
                 : seg,
-            ),
-          );
+            );
+            predSegmentsRef.current = next;
+            return next;
+          });
         } else {
-          setPredSegments((prev) =>
-            prev.map((seg, idx) =>
-              idx === 0 && seg.agentId === oldest.agentId
+          setPredSegments((prev) => {
+            const next = prev.map((seg, idx) =>
+              idx === 0 && seg.agentId === oldest.agentId && sameTimelineCursor(seg.earliestCursor, predCursor)
                 ? { ...seg, hasOlder: false, startsAtBeginning: true }
                 : seg,
-            ),
-          );
+            );
+            predSegmentsRef.current = next;
+            return next;
+          });
         }
         return;
       }
       // Priority 3: walk back to the next earlier lead in the handoff chain.
       if (nextPredId && rootAgentRef.current) {
-        const { segment, nextId } = await fetchNextPredSegment(nextPredId, gen, rootAgentRef.current);
-        if (gen !== chainGenRef.current) return;
+        const { segment, nextId, error: predErr } = await fetchNextPredSegment(nextPredId, predGen, rootAgentRef.current);
+        if (!isCurrentLoadMore({ checkPredGen: true })) return;
+        if (predErr) {
+          setNextPredId(nextId);
+          setOlderError(`Failed to load older messages: ${predErr}`);
+          return;
+        }
+        setOlderError(null);
         if (segment) {
-          setPredSegments((prev) => (prev.some((s) => s.agentId === segment.agentId) ? prev : [segment, ...prev]));
+          setPredSegments((prev) => {
+            if (prev.some((s) => s.agentId === segment.agentId)) return prev;
+            const next = [segment, ...prev];
+            predSegmentsRef.current = next;
+            return next;
+          });
         }
         setNextPredId(nextId);
       }
     } catch (e) {
-      if (gen === chainGenRef.current) setError(`Failed to load older messages: ${e}`);
+      if (loadMoreReqIdRef.current === reqId && gen === chainGenRef.current && currentAgentIdRef.current === targetAgentId) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (!handoffChain && hasLegacyPredRetry && legacyFetchKey) {
+          setLegacyPredError({ fetchKey: legacyFetchKey, message: msg });
+        } else {
+          setOlderError(`Failed to load older messages: ${msg}`);
+        }
+      }
     } finally {
-      if (gen === chainGenRef.current) setLoadingMore(false);
+      if (loadMoreReqIdRef.current === reqId) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
     }
-  }, [agentId, hasMore, loadingMore, totalHasMore, handoffChain, nextPredId, fetchNextPredSegment]);
+  }, [agentId, hasMore, totalHasMore, handoffChain, hasLegacyPredRetry, predecessorId, legacyFetchKey, nextPredId, fetchNextPredSegment]);
 
   // If the loaded window contains no owner-readable message (e.g. 60+ agent/server-started turns),
   // page back automatically with a firm cap and progress check, continuing into predecessor leads on handoff.
   useEffect(() => {
-    if (DEMO || !autoPageForOwner || !loaded || loadedAgentId !== agentId || loadingMore || error || !totalHasMore) return;
+    if (DEMO || !autoPageForOwner || !loaded || loadedAgentId !== agentId || loadingMore || error || olderError || hasLegacyPredRetry || !totalHasMore) return;
     if (initialPredPendingRef.current) return;
     if (hasOwnerReadableMessage(combinedEntries)) return;
     const state = autoPageStateRef.current;
@@ -2604,7 +2903,7 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     state.count++;
     state.lastSig = sig;
     void loadMore();
-  }, [autoPageForOwner, loaded, loadedAgentId, agentId, loadingMore, error, totalHasMore, combinedEntries, entries.length, hasMore, predSegments, nextPredId, loadMore]);
+  }, [autoPageForOwner, loaded, loadedAgentId, agentId, loadingMore, error, olderError, hasLegacyPredRetry, totalHasMore, combinedEntries, entries.length, hasMore, predSegments, nextPredId, loadMore]);
 
   const fillGap = useCallback(async () => {
     if (DEMO || fillingGapRef.current || !gapRef.current) return;
@@ -2695,7 +2994,11 @@ function useTimelineImpl(agentId: string, status: string, active = true, predece
     }
   }, [agentId, clearGap, commitGap, commitTailSnapshot]);
 
-  return { entries: combinedEntries, error, hasMore: totalHasMore, loadingMore, loadMore, loaded, fillGap, fillingGap, gapError };
+  const visibleError =
+    error ??
+    (olderError && totalHasMore ? olderError : null) ??
+    (hasLegacyPredRetry && legacyPredError ? `Failed to load previous session: ${legacyPredError.message}` : null);
+  return { entries: combinedEntries, error: visibleError, hasMore: totalHasMore, loadingMore, loadMore, loaded, fillGap, fillingGap, gapError };
 }
 
 export function useTimeline(agentId: string, status: string, active = true, predecessorId?: string, switchLabel?: string) {
@@ -3762,7 +4065,7 @@ export function Timeline({
       setIsPinned(false);
       const index = entries.indexOf(target);
       jumpToSeq(target.seqStart ?? index, index);
-    } else if (hasMore && !loadingMore &&
+    } else if (hasMore && !loadingMore && !error &&
       (attemptedPage.current?.answer !== contextAnswer || attemptedPage.current?.entries !== entries)) {
       attemptedPage.current = { answer: contextAnswer, entries };
       loadMore();
@@ -4170,7 +4473,7 @@ export function Timeline({
           }
           setIsPinned((p) => (p === near ? p : near));
           // Scrolling up near the top lazily loads older pages / earlier handoff leads.
-          if (!near && el.scrollTop < 120 && el.scrollHeight > el.clientHeight + 60 && hasMore && !loadingMore) {
+          if (!near && el.scrollTop < 120 && el.scrollHeight > el.clientHeight + 60 && hasMore && !loadingMore && !error) {
             handleLoadMore();
           }
         }}
@@ -4184,7 +4487,7 @@ export function Timeline({
             disabled={loadingMore}
             onClick={handleLoadMore}
           >
-            {loadingMore ? (slowMore ? <Spinner label="Loading…" /> : "Loading…") : "↑ Load older messages"}
+            {loadingMore ? (slowMore ? <Spinner label="Loading…" /> : "Loading…") : error ? "↑ Retry loading older messages" : "↑ Load older messages"}
           </button>
         </div>
       )}

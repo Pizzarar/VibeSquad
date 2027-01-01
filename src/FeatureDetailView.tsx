@@ -13,6 +13,7 @@ import { openDecideAt } from "./decideLink.ts";
 import { formatEtTime } from "./featureTimelineTiming.ts";
 import { featureTabId, openAgent } from "./panes.ts";
 import { resolveTimelineDecideTarget } from "./ShellV2Timeline.tsx";
+import { formatIncompleteProposalsNote, formatProposalsErrorNote, resolveSkippedLaneLabels } from "./proposalsWaiting";
 import { usePendingPromises } from "./ShellV2PromiseTrack.tsx";
 import { useDeviceRole } from "./userName.ts";
 import { SuiteProgressRow } from "./SuiteProgress.tsx";
@@ -842,6 +843,20 @@ export function FeatureDetailView({
           <div className="fd-empty" data-testid="fd-loading">
             <p>Loading feature…</p>
           </div>
+        ) : !model.found && (pending.error || !pending.complete) ? (
+          <div
+            className="fd-empty"
+            data-testid="fd-proposals-incomplete"
+            data-last-complete-at={pending.lastCompleteAt === null ? undefined : String(pending.lastCompleteAt)}
+          >
+            <p role="status">
+              {pending.error
+                ? formatProposalsErrorNote(pending.lastCompleteAt, now, { knownCount: pending.freshCount, hasStaleRows: pending.hasStaleRows })
+                : formatIncompleteProposalsNote(resolveSkippedLaneLabels(pending.skippedLanes, view ? [view] : []), pending.lastCompleteAt, now, { knownCount: pending.freshCount, hasStaleRows: pending.hasStaleRows })}
+            </p>
+            <button type="button" className="mock-b2" data-testid="fd-proposals-retry" onClick={pending.refresh}>Retry proposals</button>
+            <button type="button" className="mock-b2" onClick={goBack}>{backText}</button>
+          </div>
         ) : !model.found ? (
           <div className="fd-empty" data-testid="fd-not-found">
             <p>This feature is no longer in the timeline.</p>
@@ -910,6 +925,15 @@ export function FeatureDetailView({
               </div>
             )}
             <p className="fd-park-error" role="alert" data-testid="fd-park-error">{park.error}</p>
+            {(pending.error || !pending.complete) && (
+              <p className="fd-quiet" role="status" data-testid="feature-proposals-incomplete" data-last-complete-at={pending.lastCompleteAt === null ? undefined : String(pending.lastCompleteAt)}>
+                {pending.error
+                  ? formatProposalsErrorNote(pending.lastCompleteAt, now, { knownCount: pending.freshCount, hasStaleRows: pending.hasStaleRows })
+                  : formatIncompleteProposalsNote(resolveSkippedLaneLabels(pending.skippedLanes, view ? [view] : []), pending.lastCompleteAt, now, { knownCount: pending.freshCount, hasStaleRows: pending.hasStaleRows })}
+                {" "}
+                <button type="button" className="mock-t" data-testid="fd-proposals-retry" onClick={pending.refresh}>Retry proposals</button>
+              </p>
+            )}
 
             <div className="fd-stages" role="group" aria-label="Feature progress" data-testid="fd-stages" data-stage={model.stageId}>
               {FEATURE_STAGES.map((step, i) => {

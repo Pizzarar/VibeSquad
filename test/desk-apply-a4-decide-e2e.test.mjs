@@ -381,7 +381,7 @@ test("A4 R4 M1: failed proposals check shows Couldn't check with Retry, never al
       assert.match(await empty.textContent(), /couldn't check proposals/i);
       assert.doesNotMatch(await empty.textContent(), /All clear|Lanes are running/);
       const retry = page.getByTestId("boring-proposals-waiting-refresh");
-      assert.equal((await retry.textContent()).trim(), "Retry");
+      assert.equal((await retry.textContent()).trim(), "Retry proposals");
       await page.screenshot({ path: path.join(SHOTS, `r4-m1-error-${name}.png`) });
       state.failPending = false;
       await retry.click();

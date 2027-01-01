@@ -351,3 +351,134 @@ export function joinHandoffSegments<T extends HandoffEntryLike>(
 
   return out;
 }
+
+/**
+ * Only fetch a predecessor segment once the current lead's own timeline has loaded cleanly
+ * without errors and reached its beginning (`hasMore === false`).
+ */
+export function shouldFetchPredecessor(opts: {
+  currentLoaded: boolean;
+  currentLoadedMatchesAgent: boolean;
+  currentHasMore: boolean;
+  hasError: boolean;
+}): boolean {
+  return (
+    opts.currentLoaded &&
+    opts.currentLoadedMatchesAgent &&
+    !opts.currentHasMore &&
+    !opts.hasError
+  );
+}
+
+/**
+ * Only splice predecessor segments ahead of the current lead when the current lead has reached
+ * its beginning (`hasMore === false`). During an in-flight live handoff (before the new lead's
+ * snapshot lands and while no error is shown and current entries are empty), keep the carried
+ * direct predecessor visible so the screen does not flash blank.
+ */
+export function shouldShowPredecessorSegments(opts: {
+  currentLoaded: boolean;
+  currentLoadedMatchesAgent: boolean;
+  currentHasMore: boolean;
+  currentEntryCount: number;
+  hasError: boolean;
+}): boolean {
+  if (opts.currentLoadedMatchesAgent) return !opts.currentHasMore;
+  return opts.currentLoaded && opts.currentEntryCount === 0 && !opts.hasError;
+}
+
+/**
+ * True only when a tail response still belongs to the active request, chain generation,
+ * and currently mounted agent. Stale, superseded, unmounted, or wrong-agent responses
+ * must never commit entries, mark loading complete, or clobber errors.
+ */
+export function isAuthoritativeTailResponse(opts: {
+  alive: boolean;
+  targetAgentId: string;
+  currentAgentId: string;
+  gen: number;
+  currentGen: number;
+  reqId: number;
+  latestReqId: number;
+}): boolean {
+  return (
+    opts.alive &&
+    opts.targetAgentId === opts.currentAgentId &&
+    opts.gen === opts.currentGen &&
+    opts.reqId >= opts.latestReqId
+  );
+}
+
+/**
+ * Clear an in-flight legacy predecessor fetch marker on effect cleanup when the fetch was
+ * cancelled before settling, while preserving the marker after a committed fetch so
+ * subsequent state updates do not trigger duplicate fetch loops.
+ */
+export function cleanupLegacyPredMarker(
+  currentMarker: string | null,
+  fetchKey: string,
+  settled: boolean,
+): string | null {
+  if (!settled && currentMarker === fetchKey) return null;
+  return currentMarker;
+}
+
+export type TimelineCursorLike = { epoch?: string; seq?: number } | null | undefined;
+
+/** True when two timeline cursors refer to the same epoch and sequence boundary. */
+export function sameTimelineCursor(a: TimelineCursorLike, b: TimelineCursorLike): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.seq === b.seq && (a.epoch ?? "") === (b.epoch ?? "");
+}
+
+/** Extract an explicit error string from a timeline response object (including HTTP 200 `{ error }` payloads). */
+export function timelinePageError(page: unknown): string | null {
+  if (!page || typeof page !== "object") return "Invalid timeline response";
+  const p = page as { error?: unknown; payload?: { error?: unknown } };
+  if (p.error != null && p.error !== false && p.error !== "") return String(p.error);
+  if (p.payload?.error != null && p.payload.error !== false && p.payload.error !== "") return String(p.payload.error);
+  return null;
+}
+
+/**
+ * Validate a timeline page payload before treating it as history or end-of-history.
+ * Error objects and payloads lacking an `entries` array MUST NOT be misread as an empty page.
+ */
+export function extractTimelinePageEntries<T = unknown>(
+  page: unknown,
+): { ok: true; entries: T[] } | { ok: false; error: string } {
+  const err = timelinePageError(page);
+  if (err) return { ok: false, error: err };
+  const p = page as { entries?: unknown; payload?: { entries?: unknown } };
+  if (Array.isArray(p.entries)) return { ok: true, entries: p.entries as T[] };
+  if (Array.isArray(p.payload?.entries)) return { ok: true, entries: p.payload.entries as T[] };
+  return { ok: false, error: "the server's reply had no chat history in it" };
+}
+
+/**
+ * True only when an older-page (`loadMore`) response still matches the active request owner,
+ * chain/predecessor generations, current mounted & loaded agent, and (when checked) unchanged cursor.
+ */
+export function isAuthoritativeLoadMoreResponse(opts: {
+  reqId: number;
+  latestReqId: number;
+  gen: number;
+  currentGen: number;
+  predGen?: number;
+  currentPredGen?: number;
+  targetAgentId: string;
+  currentAgentId: string;
+  loadedAgentId: string | null;
+  expectedCursor?: TimelineCursorLike;
+  currentCursor?: TimelineCursorLike;
+  checkCursor?: boolean;
+}): boolean {
+  if (opts.reqId !== opts.latestReqId) return false;
+  if (opts.gen !== opts.currentGen) return false;
+  if (opts.predGen !== undefined && opts.predGen !== opts.currentPredGen) return false;
+  if (opts.targetAgentId !== opts.currentAgentId) return false;
+  if (opts.loadedAgentId !== opts.targetAgentId) return false;
+  if (opts.checkCursor && !sameTimelineCursor(opts.expectedCursor, opts.currentCursor)) return false;
+  return true;
+}

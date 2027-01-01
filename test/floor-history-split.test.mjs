@@ -1,0 +1,1657 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildFloorHistorySplit,
+  filterFloorHistory,
+  isConfirmedLiveTile,
+  plainOutcomeName,
+  resolveSplitOpenFeatureKey,
+  resolveSplitSuiteMatch,
+} from "../src/floorHistorySplit.ts";
+import { buildFloorModel } from "../src/floorLogic.ts";
+import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
+
+const NOW = Date.parse("2027-01-01T16:00:00Z"); // 11:00 AM ET
+const MIN = 60_000;
+
+function emptyFloorModel(overrides = {}) {
+  return {
+    mapTiles: [],
+    counts: { total: 0, live: 0, moving: 0, blocked: 0, needs: 0, builtNotLive: 0, next: 0, unmapped: 0 },
+    unblock: [],
+    dismissedUnblock: [],
+    moving: [],
+    approved: [],
+    nextUp: [],
+    finished: [],
+    finishedTodayCount: 0,
+    checkingStrip: [],
+    readyStrip: [],
+    tickerText: "",
+    tickerTimeLabel: null,
+    tickerTone: "system",
+    feed: [],
+    disconnected: false,
+    cuesFrozen: false,
+    lastSyncedMs: NOW,
+    lastSyncedLabel: "Synced just now",
+    isQuiet: true,
+    isEmpty: true,
+    stateSignatures: {},
+    inspectors: {},
+    ...overrides,
+  };
+}
+
+function makeTile(id, fields = {}) {
+  const pieces = fields.pieces ?? [{ key: `${id}#1`, title: "Part 1", state: "live", rowKey: `work:${id}`, agentIds: [], actionableItems: [] }];
+  return {
+    key: id,
+    title: fields.title ?? id,
+    tone: fields.tone ?? "planned",
+    tileState: fields.tileState ?? "next",
+    isLive: fields.isLive ?? false,
+    isUnmapped: fields.isUnmapped ?? false,
+    statusText: fields.statusText ?? "",
+    stepText: fields.stepText ?? null,
+    finishTimeLabel: fields.finishTimeLabel ?? null,
+    progress: fields.progress ?? null,
+    stepRatio: fields.stepRatio ?? null,
+    reworkCount: null,
+    pieceCount: fields.pieceCount ?? pieces.length,
+    builtCount: fields.builtCount ?? pieces.filter(p => p.state === "live" || p.state === "built").length,
+    rowKey: fields.rowKey ?? `work:${id}`,
+    workIds: fields.workIds ?? [id],
+    agentIds: fields.agentIds ?? [],
+    actionableItems: [],
+    pieces,
+  };
+}
+
+test("isConfirmedLiveTile splits strictly by evidence, never visual tone/color", () => {
+  // Visual tone="live" alone MUST NOT qualify as live.
+  assert.equal(isConfirmedLiveTile({ tileState: "landed", isLive: false, pieces: [{ key: "1", title: "a", state: "live", rowKey: null, agentIds: [], actionableItems: [] }], pieceCount: 1, builtCount: 1 }), false);
+  assert.equal(isConfirmedLiveTile({ tileState: "ready", isLive: false, pieces: [{ key: "1", title: "a", state: "built", rowKey: null, agentIds: [], actionableItems: [] }], pieceCount: 1, builtCount: 1 }), false);
+  // tileState="live" with isLive=false fails.
+  assert.equal(isConfirmedLiveTile({ tileState: "live", isLive: false, pieces: [], pieceCount: 1, builtCount: 1 }), false);
+  // Held piece prevents live even if header fields say live.
+  assert.equal(isConfirmedLiveTile({
+    tileState: "live",
+    isLive: true,
+    pieces: [{ key: "1", title: "a", state: "live", hold: true, rowKey: null, agentIds: [], actionableItems: [] }],
+    pieceCount: 1,
+    builtCount: 1,
+  }), false);
+  // Open piece prevents live.
+  assert.equal(isConfirmedLiveTile({
+    tileState: "live",
+    isLive: true,
+    pieces: [
+      { key: "1", title: "a", state: "live", rowKey: null, agentIds: [], actionableItems: [] },
+      { key: "2", title: "b", state: "building", rowKey: null, agentIds: [], actionableItems: [] },
+    ],
+    pieceCount: 2,
+    builtCount: 1,
+  }), false);
+  // Genuine confirmed live passes regardless of tone.
+  assert.equal(isConfirmedLiveTile({
+    tileState: "live",
+    isLive: true,
+    pieces: [{ key: "1", title: "a", state: "live", rowKey: null, agentIds: [], actionableItems: [] }],
+    pieceCount: 1,
+    builtCount: 1,
+  }), true);
+});
+
+test("plainOutcomeName produces plain labels and neutral fallback for unlabeled/raw IDs", () => {
+  assert.deepEqual(plainOutcomeName("Search index fix"), { title: "Search index fix", unlabeledFallback: false });
+  assert.deepEqual(plainOutcomeName(""), { title: "Unlabeled task", unlabeledFallback: true });
+  assert.deepEqual(plainOutcomeName("unmapped"), { title: "Unlabeled task", unlabeledFallback: true });
+  assert.deepEqual(plainOutcomeName("bug-4760-floor-history"), { title: "4760 floor history", unlabeledFallback: false });
+  assert.deepEqual(plainOutcomeName("deadbeef1234"), { title: "Unlabeled task", unlabeledFallback: true });
+});
+
+test("genuine blocker merges beside affected moving work ONCE with no contradictory moving/stalled state", () => {
+  const rowKey = "work:sync-job";
+  const model = emptyFloorModel({
+    isQuiet: false,
+    isEmpty: false,
+    unblock: [{
+      key: `ub:${rowKey}`,
+      kind: "stalled",
+      tag: "STALLED",
+      title: "Sync job",
+      reason: "Worker quiet for 18 min",
+      ageText: "stalled 18 min",
+      ageSinceAt: null,
+      rowKey,
+      workId: "sync-job",
+      agentId: "a1",
+      featureKey: "feat:sync",
+      actionKind: "inspect",
+      actionLabel: "Inspect",
+      actionableItem: null,
+    }],
+    moving: [{
+      key: `mv:${rowKey}`,
+      title: "Sync job",
+      state: "building",
+      pillLabel: "Building",
+      workerLabel: "Builder · Gemini",
+      agentId: "a1",
+      stepText: "Writing retry logic",
+      turnStartedAt: NOW - 20 * MIN,
+      turnElapsedText: "20 min",
+      lastActiveAt: NOW - 18 * MIN,
+      lastActiveText: "last active 18 min ago",
+      startedAt: NOW - 25 * MIN,
+      elapsedText: "25 min",
+      startedLabel: null,
+      doing: "Adding cursor checkpoint",
+      lastLine: "Waiting on test run",
+      chunks: [],
+      pieces: [],
+      waitsOn: [],
+      unblocks: [],
+      reworkCount: null,
+      checkRound: null,
+      failedChecks: null,
+      checkLoopLabel: null,
+      stalled: false,
+      frozenMs: null,
+      rowKey,
+      workIds: ["sync-job"],
+      featureKey: "feat:sync",
+    }],
+  });
+
+  const split = buildFloorHistorySplit({ model, now: NOW });
+  assert.equal(split.now.length, 1, "blocker and moving work share one card");
+  assert.equal(split.now[0].id, rowKey);
+  assert.equal(split.now[0].motion, "still", "stalled work MUST be still, never moving");
+  assert.equal(split.now[0].blocker?.kind, "stalled");
+  assert.equal(split.counts.moving, 0, "stalled item must not be counted as moving");
+  assert.equal(split.counts.stalled, 1);
+});
+
+test("distinguishes owner asks from lead-handled failures, and held from failed", () => {
+  const model = emptyFloorModel({
+    isQuiet: false,
+    isEmpty: false,
+    unblock: [
+      { key: "ub:1", kind: "needs-you", tag: "NEEDS YOU", title: "Pick storage backend", reason: "Choose A or B", ageText: "5 min", ageSinceAt: NOW - 5 * MIN, rowKey: "work:ask", workId: "ask", agentId: null, featureKey: null, actionKind: "decide", actionLabel: "Decide", actionableItem: null },
+      { key: "ub:2", kind: "failed", tag: "FAILED", title: "Flaky export test", reason: "Exit code 1", ageText: "10 min", ageSinceAt: NOW - 10 * MIN, rowKey: "work:fail", workId: "fail", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      { key: "ub:3", kind: "paused", tag: "PAUSED", title: "Beta migration", reason: "Nobody has picked it up again.", ageText: "30 min", ageSinceAt: NOW - 30 * MIN, rowKey: "work:hold", workId: "hold", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+    ],
+  });
+
+  const split = buildFloorHistorySplit({ model, now: NOW });
+  assert.equal(split.ownerAsks.length, 1);
+  assert.equal(split.ownerAsks[0].blocker?.ownerActionRequired, true);
+  assert.equal(split.counts.ownerAsks, 1);
+  assert.equal(split.counts.leadFailures, 1);
+  assert.equal(split.counts.held, 1);
+
+  const fail = split.byId["work:fail"];
+  const hold = split.byId["work:hold"];
+  assert.equal(fail.blocker?.kind, "failed");
+  assert.equal(fail.blocker?.ownerActionRequired, false);
+  assert.equal(hold.blocker?.kind, "held");
+  assert.equal(hold.nowKind, "held");
+  assert.notEqual(hold.badge, "FAILED");
+  assert.doesNotMatch(hold.blocker?.summary ?? "", /nobody has picked it up/i);
+  assert.doesNotMatch(hold.latestChange ?? "", /nobody has picked it up/i);
+  assert.doesNotMatch(hold.evidence.detail ?? "", /nobody has picked it up/i);
+});
+
+test("mixed, held, unknown, built-awaiting-verification, unlabeled, and unplaced promises never enter History", () => {
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    mapTiles: [
+      makeTile("done-confirmed", {
+        title: "Confirmed landed group",
+        tileState: "landed",
+        isLive: false,
+        pieces: [
+          { key: "d1", title: "Step A", state: "built", rowKey: "work:d1", agentIds: [], actionableItems: [] },
+          { key: "d2", title: "Step B", state: "live", rowKey: "work:d2", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("mixed-group", {
+        title: "Mixed group",
+        tileState: "next",
+        pieces: [
+          { key: "m1", title: "Done part", state: "built", rowKey: "work:m1", agentIds: [], actionableItems: [] },
+          { key: "m2", title: "Open part", state: "notStarted", rowKey: "work:m2", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("held-group", {
+        title: "Held group",
+        tileState: "next",
+        pieces: [
+          { key: "h1", title: "Held part", state: "idle", hold: true, rowKey: "work:h1", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("unknown-group", {
+        title: "Unknown group",
+        tileState: "next",
+        pieces: [
+          { key: "u1", title: "No code part", state: "doneNoCode", rowKey: "work:u1", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("unmapped", {
+        title: "Unmapped",
+        isUnmapped: true,
+        tileState: "needs-review",
+        pieces: [
+          { key: "x1", title: "", state: "built", rowKey: "work:x1", agentIds: [], actionableItems: [] },
+        ],
+      }),
+    ],
+    finished: [{
+      key: "fn:work:built-only",
+      title: "Built awaiting verify",
+      isLive: false,
+      timeLabel: "10:40 AM ET",
+      endedAt: NOW - 20 * MIN,
+      subLabel: "Built, not live",
+      detailText: null,
+      reworkCount: null,
+      providerText: "Gemini",
+      partCount: 1,
+      rowKey: "work:built-only",
+    }],
+  });
+
+  const promises = [
+    {
+      id: "prom-unplaced",
+      title: "Voice notes export",
+      detail: "Export timeline notes as markdown",
+      order: 1,
+      updatedAt: new Date(NOW - 10 * MIN).toISOString(),
+      groups: [],
+      parts: [{ id: "vn-1", title: "Markdown writer", groupId: null, pieces: [{ id: "p1", text: "Writer", done: false }], ready: false, working: [] }],
+    },
+  ];
+
+  const split = buildFloorHistorySplit({ model, promises, now: NOW });
+  assert.deepEqual(split.history.map(it => it.id), ["tile:done-confirmed"]);
+  assert.ok(split.byId["tile:mixed-group"], "mixed group stays findable");
+  assert.equal(split.byId["tile:mixed-group"].historyEligible, false);
+  assert.ok(split.byId["tile:held-group"], "held group stays findable");
+  assert.equal(split.byId["tile:held-group"].historyEligible, false);
+  assert.ok(split.byId["tile:unknown-group"], "unknown group stays findable");
+  assert.equal(split.byId["tile:unknown-group"].historyEligible, false);
+  assert.ok(split.byId["tile:unmapped"], "unlabeled/unmapped group stays findable");
+  assert.equal(split.byId["tile:unmapped"].unlabeledFallback, true);
+  assert.ok(split.byId["work:built-only"], "built awaiting verification stays findable");
+  assert.equal(split.byId["work:built-only"].bucket, "recent");
+  assert.equal(split.byId["work:built-only"].historyEligible, false);
+  assert.ok(split.byId["promise-unplaced:prom-unplaced"], "unplaced promise stays findable in Coming");
+  assert.equal(split.byId["promise-unplaced:prom-unplaced"].bucket, "coming");
+  assert.equal(split.counts.unplacedPromises, 1);
+});
+
+test("History search and local restore move item back out of History without losing counts", () => {
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: true,
+    finished: [
+      {
+        key: "fn:work:alpha",
+        title: "Search indexing speedup",
+        isLive: true,
+        timeLabel: "10:15 AM ET",
+        endedAt: NOW - 45 * MIN,
+        subLabel: "Live",
+        detailText: "Gemini",
+        reworkCount: null,
+        providerText: "Gemini",
+        partCount: 2,
+        rowKey: "work:alpha",
+        completionWorkId: "alpha",
+      },
+      {
+        key: "fn:work:beta",
+        title: "Archive keyboard nav",
+        isLive: false,
+        timeLabel: "Yesterday",
+        endedAt: NOW - 30 * 60 * MIN,
+        subLabel: "Landed",
+        detailText: "Claude",
+        reworkCount: null,
+        providerText: "Claude",
+        partCount: 1,
+        rowKey: "work:beta",
+      },
+    ],
+  });
+
+  const before = buildFloorHistorySplit({ model, now: NOW });
+  assert.equal(before.counts.historyConfirmed, 2);
+  assert.equal(before.counts.currentTotal, 0, "confirmed history outcomes are separate from current");
+  assert.equal(before.counts.allTotal, 2);
+  assert.equal(filterFloorHistory(before.all, "keyboard").length, 1);
+  assert.equal(filterFloorHistory(before.all, "alpha").length, 1);
+
+  const after = buildFloorHistorySplit({ model, now: NOW, restoredHistoryKeys: new Set(["work:alpha"]) });
+  assert.equal(after.counts.historyConfirmed, 1);
+  assert.equal(after.counts.currentTotal, 1, "restored item returns to current count");
+  assert.equal(after.counts.allTotal, 2, "All total stays identical");
+  assert.equal(after.byId["work:alpha"].restoredFromHistory, true);
+  assert.equal(after.byId["work:alpha"].bucket, "recent");
+  assert.equal(filterFloorHistory(after.all, "alpha").length, 0);
+});
+
+test("137-item inventory counts distinct current outcomes separately from All", () => {
+  const tiles = [];
+  for (let i = 0; i < 60; i++) {
+    tiles.push(makeTile(`done-${i}`, {
+      title: `Completed feature ${i}`,
+      tileState: "landed",
+      isLive: false,
+      pieces: [{ key: `d-${i}`, title: `Unit ${i}`, state: "built", rowKey: `work:done-${i}`, agentIds: [], actionableItems: [] }],
+    }));
+  }
+  for (let i = 0; i < 40; i++) {
+    tiles.push(makeTile(`open-${i}`, {
+      title: `Active feature ${i}`,
+      tileState: "moving",
+      pieces: [{ key: `o-${i}`, title: `Unit ${i}`, state: "building", rowKey: `work:open-${i}`, agentIds: [], actionableItems: [] }],
+    }));
+  }
+  for (let i = 0; i < 20; i++) {
+    tiles.push(makeTile(`mixed-${i}`, {
+      title: `Mixed feature ${i}`,
+      tileState: "next",
+      pieces: [
+        { key: `mx-a-${i}`, title: `Done ${i}`, state: "built", rowKey: `work:mx-a-${i}`, agentIds: [], actionableItems: [] },
+        { key: `mx-b-${i}`, title: `Todo ${i}`, state: "notStarted", rowKey: `work:mx-b-${i}`, agentIds: [], actionableItems: [] },
+      ],
+    }));
+  }
+  for (let i = 0; i < 17; i++) {
+    tiles.push(makeTile(`held-${i}`, {
+      title: `Held feature ${i}`,
+      tileState: "next",
+      pieces: [{ key: `hd-${i}`, title: `Hold ${i}`, state: "idle", hold: true, rowKey: `work:hd-${i}`, agentIds: [], actionableItems: [] }],
+    }));
+  }
+  assert.equal(tiles.length, 137);
+
+  const split = buildFloorHistorySplit({ model: emptyFloorModel({ mapTiles: tiles, isEmpty: false, isQuiet: false }), now: NOW });
+  assert.equal(split.counts.allTotal, 137);
+  assert.equal(split.counts.historyConfirmed, 60);
+  assert.equal(split.counts.currentTotal, 77);
+  assert.equal(split.counts.currentTotal + split.counts.historyConfirmed, split.counts.allTotal);
+});
+
+test("stale/disconnected data marks all moving work as stale (never moving)", () => {
+  const model = emptyFloorModel({
+    disconnected: true,
+    cuesFrozen: true,
+    isEmpty: false,
+    isQuiet: false,
+    moving: [{
+      key: "mv:work:live",
+      title: "Live build",
+      state: "building",
+      pillLabel: "Building",
+      workerLabel: "Builder · Claude",
+      agentId: "a1",
+      stepText: "Compiling",
+      turnStartedAt: NOW - 5 * MIN,
+      turnElapsedText: "5 min",
+      lastActiveAt: NOW - 3 * MIN,
+      lastActiveText: "last active 3 min ago",
+      startedAt: NOW - 10 * MIN,
+      elapsedText: "10 min",
+      startedLabel: null,
+      doing: "Compiling assets",
+      lastLine: null,
+      chunks: [],
+      pieces: [],
+      waitsOn: [],
+      unblocks: [],
+      reworkCount: null,
+      checkRound: null,
+      failedChecks: null,
+      checkLoopLabel: null,
+      stalled: false,
+      frozenMs: null,
+      rowKey: "work:live",
+      workIds: ["live"],
+      featureKey: null,
+    }],
+  });
+
+  const split = buildFloorHistorySplit({ model, now: NOW });
+  assert.equal(split.now[0].motion, "stale");
+  assert.equal(split.counts.moving, 0);
+  assert.match(split.now[0].ageText ?? "", /^stale/);
+});
+
+test("open counts add up strictly, permission asks avoid duplicates, and Coming cards carry who/age/order", () => {
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    unblock: [
+      {
+        key: "ub:work:ask-1",
+        kind: "needs-you",
+        tag: "NEEDS YOU",
+        title: "Approve dock toll rule",
+        reason: "1 permission request",
+        ageText: "waiting 5 min",
+        ageSinceAt: NOW - 5 * MIN,
+        rowKey: "work:ask-1",
+        workId: "ask-1",
+        agentId: "ag-ask-1",
+        featureKey: null,
+        actionKind: "decide",
+        actionLabel: "Decide",
+        actionableItem: null,
+      },
+      {
+        key: "ub:work:hold-1",
+        kind: "paused",
+        tag: "PAUSED",
+        title: "Dry dock schedule",
+        reason: "Paused on hold",
+        ageText: "held 10 min",
+        ageSinceAt: NOW - 10 * MIN,
+        rowKey: "work:hold-1",
+        workId: "hold-1",
+        agentId: null,
+        featureKey: null,
+        actionKind: "inspect",
+        actionLabel: "Inspect",
+        actionableItem: null,
+      },
+    ],
+    moving: [{
+      key: "mv:work:mv-1",
+      title: "Boom swing calibration",
+      state: "building",
+      pillLabel: "BUILDING",
+      workerLabel: "Builder · Gemini",
+      agentId: "ag-mv-1",
+      stepText: "Calibrating",
+      turnStartedAt: NOW - 4 * MIN,
+      turnElapsedText: "4 min",
+      lastActiveAt: NOW - MIN,
+      lastActiveText: "active 1 min ago",
+      startedAt: NOW - 5 * MIN,
+      elapsedText: "5 min",
+      startedLabel: null,
+      doing: "Tuning counterweight curve",
+      lastLine: null,
+      chunks: [],
+      pieces: [],
+      waitsOn: [],
+      unblocks: [],
+      reworkCount: null,
+      checkRound: null,
+      failedChecks: null,
+      checkLoopLabel: null,
+      stalled: false,
+      frozenMs: null,
+      rowKey: "work:mv-1",
+      workIds: ["mv-1"],
+      featureKey: "Pier Crane",
+    }],
+    nextUp: [{
+      key: "nx:q-1",
+      title: "Mist sensor wiring",
+      detail: "Connect humidity sensor to horn trigger",
+      scopeChips: [],
+      waitKind: null,
+      waitLabel: null,
+      unlocksText: null,
+      waitsOnText: null,
+      laneLabel: "Dock",
+      isApproved: false,
+      laneId: "dock",
+      source: "queue",
+      rowKey: "work:q-1",
+      awaitingOwnerOk: false,
+    }],
+    finished: [
+      {
+        key: "fn:work:built-1",
+        title: "Cargo latch check",
+        isLive: false,
+        timeLabel: "10:45 AM ET",
+        endedAt: NOW - 15 * MIN,
+        subLabel: "Built, not live",
+        detailText: null,
+        reworkCount: null,
+        providerText: "Gemini",
+        partCount: 1,
+        rowKey: "work:built-1",
+      },
+      {
+        key: "fn:work:live-1",
+        title: "Harbor Module 01",
+        isLive: true,
+        timeLabel: "10:30 AM ET",
+        endedAt: NOW - 30 * MIN,
+        subLabel: "Live",
+        detailText: null,
+        reworkCount: null,
+        providerText: "Gemini",
+        partCount: 1,
+        rowKey: "work:live-1",
+      },
+    ],
+  });
+
+  const agentsById = new Map([
+    ["ag-ask-1", {
+      id: "ag-ask-1",
+      updatedAt: new Date(NOW - 2 * MIN).toISOString(),
+      lastMessage: "Drafted flat vs tiered options; paused before writing config.",
+      pendingPermissions: [{
+        id: "p1",
+        name: "Bash",
+        title: "Apply dock toll config",
+        description: "Choose flat fee or tiered berth schedule",
+      }],
+    }],
+  ]);
+
+  const promises = [{
+    id: "prom-voice",
+    title: "Harbor Radio Transcript",
+    detail: "Unplaced promise awaiting lane assignment.",
+    order: 3,
+    updatedAt: new Date(NOW - 40 * MIN).toISOString(),
+    groups: [],
+    parts: [{ id: "hr-1", title: "Audio capture", groupId: null, image: null, pieces: [{ id: "p4", text: "Mic buffer", done: false }], ready: false, working: [] }],
+  }];
+
+  const split = buildFloorHistorySplit({ model, promises, agentsById, now: NOW });
+
+  // Disjoint open counts add up strictly
+  assert.equal(
+    split.counts.now + split.counts.coming + split.counts.recentToVerify + split.counts.recentRestored,
+    split.counts.currentTotal,
+  );
+  assert.equal(split.counts.comingQueued + split.counts.unplacedPromises, split.counts.coming);
+  assert.equal(split.counts.recentToVerify, 1);
+
+  // Moving work sorts ahead of held so true moving work stays above the fold alongside blockers
+  const mvIdx = split.activeAndBlockers.findIndex(i => i.id === "work:mv-1");
+  const holdIdx = split.activeAndBlockers.findIndex(i => i.id === "work:hold-1");
+  assert.ok(mvIdx >= 0 && holdIdx >= 0 && mvIdx < holdIdx, "moving work should appear before held items");
+
+  // Permission ask carries actual action, distinct reason, and distinct latest event (never generic duplicate)
+  const ask = split.byId["work:ask-1"];
+  assert.equal(ask.blocker?.summary, "Bash: Apply dock toll config");
+  assert.equal(ask.askReason, "Choose flat fee or tiered berth schedule");
+  assert.equal(ask.latestEvent, "Drafted flat vs tiered options; paused before writing config.");
+  assert.doesNotMatch(ask.evidence.detail ?? "", /permission request/i);
+
+  // Coming unplaced promise carries who, age, order, and drops redundant "Unplaced promise" text
+  const unplaced = split.byId["promise-unplaced:prom-voice"];
+  assert.equal(unplaced.who, "Unassigned");
+  assert.match(unplaced.ageText ?? "", /^updated 40/);
+  assert.match(unplaced.step ?? "", /Order #3/);
+  assert.doesNotMatch(unplaced.step ?? "", /unplaced promise/i);
+  assert.equal(unplaced.latestChange, null, "redundant generic detail is omitted");
+
+  // Consistent finished label ("LIVE" / "Live")
+  const live = split.byId["work:live-1"];
+  assert.equal(live.badge, "LIVE");
+  assert.equal(live.evidence.label, "Live");
+});
+
+test("copy drops generic Next fallbacks and moves mixed classification to plain reason (idea-4771)", () => {
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    moving: [{
+      key: "mv:work:mv-build",
+      title: "Boom swing calibration",
+      state: "building",
+      pillLabel: "BUILDING",
+      workerLabel: "Builder · Gemini",
+      agentId: "ag-mv-1",
+      stepText: "Working",
+      turnStartedAt: NOW - 4 * MIN,
+      turnElapsedText: "4 min",
+      lastActiveAt: NOW - MIN,
+      lastActiveText: "active 1 min ago",
+      startedAt: NOW - 5 * MIN,
+      elapsedText: "5 min",
+      startedLabel: null,
+      doing: "Tuning counterweight curve",
+      lastLine: null,
+      chunks: [],
+      pieces: [],
+      waitsOn: [],
+      unblocks: [],
+      reworkCount: null,
+      checkRound: null,
+      failedChecks: null,
+      checkLoopLabel: null,
+      stalled: false,
+      frozenMs: null,
+      rowKey: "work:mv-build",
+      workIds: ["mv-build"],
+      featureKey: "Pier Crane",
+    }],
+    unblock: [
+      {
+        key: "ub:work:st-1",
+        kind: "stalled",
+        tag: "STALLED",
+        title: "Tide gauge sync",
+        reason: "Worker quiet 24 min",
+        ageText: "stalled 24 min",
+        ageSinceAt: NOW - 24 * MIN,
+        rowKey: "work:st-1",
+        workId: "st-1",
+        agentId: null,
+        featureKey: null,
+        actionKind: "inspect",
+        actionLabel: "Inspect",
+        actionableItem: null,
+      },
+      {
+        key: "ub:work:hd-1",
+        kind: "paused",
+        tag: "PAUSED",
+        title: "Dry dock schedule",
+        reason: "On hold",
+        ageText: "held 10 min",
+        ageSinceAt: NOW - 10 * MIN,
+        rowKey: "work:hd-1",
+        workId: "hd-1",
+        agentId: null,
+        featureKey: null,
+        actionKind: "inspect",
+        actionLabel: "Inspect",
+        actionableItem: null,
+      },
+    ],
+    nextUp: [{
+      key: "nx:q-plain",
+      title: "Fog horn mist sensor",
+      detail: "",
+      scopeChips: [],
+      waitKind: null,
+      waitLabel: null,
+      unlocksText: null,
+      waitsOnText: null,
+      laneLabel: "Dock",
+      isApproved: false,
+      laneId: "dock",
+      source: "queue",
+      rowKey: "work:q-plain",
+      awaitingOwnerOk: false,
+    }],
+    mapTiles: [
+      makeTile("mixed-crane", {
+        title: "Pier Crane",
+        tileState: "next",
+        pieces: [
+          { key: "c1", title: "Cable tension", state: "built", rowKey: "work:c1", agentIds: [], actionableItems: [] },
+          { key: "c2", title: "Boom swing", state: "building", rowKey: "work:c2", agentIds: [], actionableItems: [] },
+        ],
+      }),
+    ],
+  });
+
+  const split = buildFloorHistorySplit({ model, now: NOW });
+
+  // Moving work stays ahead of stalled and held (never re-ranked below)
+  const mvIdx = split.activeAndBlockers.findIndex(i => i.id === "work:mv-build");
+  const stIdx = split.activeAndBlockers.findIndex(i => i.id === "work:st-1");
+  const hdIdx = split.activeAndBlockers.findIndex(i => i.id === "work:hd-1");
+  assert.ok(mvIdx >= 0 && stIdx > mvIdx && hdIdx > mvIdx, "moving work stays ranked above stalled/held");
+
+  // Generic "Finish current step" and "Queued" Next fallbacks are dropped
+  const mv = split.byId["work:mv-build"];
+  assert.equal(mv.nextStep, null);
+  assert.doesNotMatch(mv.nextStep ?? "", /Finish current step/i);
+  const q = split.byId["work:q-plain"];
+  assert.equal(q.nextStep, null);
+
+  // Mixed classification is moved out of nextStep into a plain reason line
+  const mixed = split.byId["tile:mixed-crane"];
+  assert.equal(mixed.nextStep, null);
+  assert.doesNotMatch(mixed.nextStep ?? "", /Contains both done|kept out of History/i);
+  assert.match(mixed.reason ?? "", /some parts still open, so it stays on Floor/i);
+  assert.doesNotMatch(mixed.evidence.detail ?? "", /Contains both done and open\/held\/unknown/i);
+});
+
+test("queued Coming row with waitLabel 'queued' and no known action keeps status copy but drops Next line", () => {
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    nextUp: [{
+      key: "nx:q-wait-label",
+      title: "Bilge pump sensor check",
+      detail: "",
+      scopeChips: [],
+      waitKind: "slot",
+      waitLabel: "queued",
+      unlocksText: null,
+      waitsOnText: null,
+      laneLabel: "Dock",
+      isApproved: false,
+      laneId: "dock",
+      source: "queue",
+      rowKey: "work:q-wait-label",
+      awaitingOwnerOk: false,
+    }],
+  });
+
+  const split = buildFloorHistorySplit({ model, now: NOW });
+  const q = split.byId["work:q-wait-label"];
+  assert.ok(q, "queued row present in split model");
+  assert.equal(q.badge, "QUEUED", "queued stays as status badge copy");
+  assert.equal(q.step, "Queue #1", "queued stays as status step copy");
+  assert.equal(q.nextStep, null, "queued waitLabel must never become Next step");
+});
+
+test("R4 live-shaped fixture: 10 pairs + 1 quad merge with children/actions/evidence, blocked/held/waiting/superseded stay separate from failed, titles prefer promise/part/tile", () => {
+  const plainNames = [
+    "Crane telemetry buffer", "Berth queue retry", "Fog horn threshold", "Tide chart cache",
+    "Cargo manifest sync", "Winch brake monitor", "Pier lighting timer", "Mooring line check",
+    "Radar sweep filter", "Fuel dock readout", "Ballast valve alarm", "Pilot boat tracker",
+    "Dock gate latch", "Harbor radio log", "Buoy battery alert", "Sluice gate sensor",
+    "Slipway ramp check", "Crane boom limit", "Shore power meter", "Seawall pump sync",
+    "Channel depth chart", "Container seal scan", "Tug dispatch queue", "Wharf weather feed",
+    "Anchor chain gauge", "Berth fender alert", "Dry dock schedule", "Icebreaker routing",
+    "Beacon flash sync", "Spill boom monitor", "Customs manifest", "Quay crane lock",
+  ];
+  const rawGoal = (idx, label) =>
+    `Fix ${label.toLowerCase()} state transition when harbor scheduler refreshes overnight after sleep cycle ${idx}`;
+
+  const unblock = [];
+  const mapTiles = [];
+  const promises = [];
+  const workItems = [];
+
+  const addWork = (id, lane = "dock", extra = {}) => {
+    workItems.push({ workId: id, project: "harborworks", lane, state: "blocked", blockReason: extra.blockReason ?? "status blocked", ...extra });
+  };
+  const addPromise = (idx, partId, unitTitle, featureName) => {
+    promises.push({
+      id: `prom-ls-${idx}`,
+      title: featureName,
+      detail: `Synthetic promise for ${featureName}`,
+      order: idx,
+      updatedAt: new Date(NOW - (10 + idx) * MIN).toISOString(),
+      groups: [],
+      parts: [{
+        id: partId,
+        title: unitTitle,
+        groupId: null,
+        features: [featureName],
+        pieces: [{ id: `pc-${idx}`, text: unitTitle, done: false }],
+        ready: false,
+        working: [],
+      }],
+    });
+  };
+  const makeBlockedTile = (key, title, rowKey, workId, extra = {}) => ({
+    key,
+    title,
+    tone: "blocked",
+    tileState: extra.tileState ?? "blocked",
+    isLive: false,
+    isUnmapped: extra.isUnmapped ?? false,
+    statusText: extra.statusText ?? "Blocked",
+    stepText: extra.stepText ?? "Blocked by upstream unit",
+    finishTimeLabel: null,
+    progress: null,
+    stepRatio: null,
+    reworkCount: null,
+    pieceCount: extra.pieces?.length ?? 2,
+    builtCount: (extra.pieces ?? []).filter(p => p.state === "built" || p.state === "live").length,
+    rowKey,
+    workIds: [workId],
+    agentIds: extra.agentIds ?? [],
+    actionableItems: extra.actionableItems ?? [],
+    pieces: extra.pieces ?? [
+      { key: `${key}#1`, title: `${title} A`, state: "frozen", rowKey, agentIds: [], actionableItems: [] },
+      { key: `${key}#2`, title: `${title} B`, state: "idle", rowKey: null, agentIds: [], actionableItems: [] },
+    ],
+  });
+
+  // 1 quad (1 unblock + 3 tiles = 4 items) with distinct children, actions, and evidence
+  addWork("q-01", "dock");
+  addPromise(0, "part-q-01", plainNames[0], "Crane Telemetry");
+  unblock.push({
+    key: "ub:unit:q-01", kind: "failed", tag: "FAILED",
+    title: rawGoal(0, plainNames[0]),
+    reason: "status blocked", ageText: "stopped 12 min ago", ageSinceAt: NOW - 12 * MIN,
+    rowKey: "unit:q-01", workId: "q-01", agentId: "ag-q-ub", featureKey: "Crane Telemetry",
+    actionKind: "inspect", actionLabel: "Inspect",
+    actionableItem: { key: "act-q-ub", kind: "ask", text: "Check telemetry queue", owner: "lead" },
+  });
+  mapTiles.push(
+    makeBlockedTile("tile-q-01-a", plainNames[0], "unit:q-01", "q-01", {
+      agentIds: ["ag-q-a"],
+      actionableItems: [{ key: "act-q-a", kind: "ask", text: "Restart telemetry reader", owner: "lead" }],
+      stepText: "Tile A evidence note",
+      pieces: [
+        { key: "q-01#a1", title: "Reader A", state: "frozen", rowKey: "unit:q-01", agentIds: [], actionableItems: [] },
+        { key: "q-01#a2", title: "Reader B", state: "idle", rowKey: null, agentIds: [], actionableItems: [] },
+      ],
+    }),
+    makeBlockedTile("tile-q-01-b", plainNames[0], "unit:q-01", "q-01", {
+      agentIds: ["ag-q-b"],
+      actionableItems: [{ key: "act-q-b", kind: "ask", text: "Verify dock fixture", owner: "lead" }],
+      stepText: "Waiting on dock test fixture",
+      pieces: [
+        { key: "q-01#b1", title: "Fixture C", state: "idle", rowKey: null, agentIds: [], actionableItems: [] },
+        { key: "q-01#b2", title: "Fixture D", state: "idle", rowKey: "unit:q-01", agentIds: [], actionableItems: [] },
+      ],
+    }),
+    makeBlockedTile("tile-q-01-c", plainNames[0], "unit:q-01", "q-01", {
+      stepText: "Tile C handoff evidence",
+      pieces: [
+        { key: "q-01#c1", title: "Handoff E", state: "idle", rowKey: "unit:q-01", agentIds: [], actionableItems: [] },
+        { key: "q-01#c2", title: "Handoff F", state: "idle", rowKey: null, agentIds: [], actionableItems: [] },
+      ],
+    }),
+  );
+
+  // 10 pairs (10 unblock + 10 tiles = 20 items)
+  for (let i = 1; i <= 10; i++) {
+    const id = `pair-${String(i).padStart(2, "0")}`;
+    const pname = plainNames[i];
+    addWork(id, "dock");
+    addPromise(i, `part-${id}`, pname, `Feature ${pname}`);
+    unblock.push({
+      key: `ub:unit:${id}`, kind: "failed", tag: "FAILED",
+      title: rawGoal(i, pname),
+      reason: "status blocked", ageText: `stopped ${10 + i} min ago`, ageSinceAt: NOW - (10 + i) * MIN,
+      rowKey: `unit:${id}`, workId: id, agentId: null, featureKey: `Feature ${pname}`,
+      actionKind: "inspect", actionLabel: "Inspect",
+      actionableItem: { key: `act-${id}-ub`, kind: "ask", text: `Unblock ${id}`, owner: "lead" },
+    });
+    mapTiles.push(makeBlockedTile(`tile-${id}`, pname, `unit:${id}`, id, {
+      stepText: `Evidence from tile ${id}`,
+      actionableItems: [{ key: `act-${id}-tile`, kind: "ask", text: `Inspect tile ${id}`, owner: "lead" }],
+    }));
+  }
+
+  // 16 solo unblocks (11 blocked + 1 superseded + 2 held + 1 owner-ask + 1 stalled)
+  for (let i = 11; i <= 21; i++) {
+    const id = `solo-${String(i - 10).padStart(2, "0")}`;
+    const pname = plainNames[i];
+    addWork(id, "dock");
+    addPromise(i, `part-${id}`, pname, `Feature ${pname}`);
+    unblock.push({
+      key: `ub:unit:${id}`, kind: "failed", tag: "FAILED",
+      title: rawGoal(i, pname),
+      reason: "status blocked", ageText: `stopped ${20 + i} min ago`, ageSinceAt: NOW - (20 + i) * MIN,
+      rowKey: `unit:${id}`, workId: id, agentId: null, featureKey: `Feature ${pname}`,
+      actionKind: "inspect", actionLabel: "Inspect", actionableItem: null,
+    });
+  }
+  addWork("solo-12", "dock", { blockReason: "SUPERSEDED by unit:solo-12b", superseded: true });
+  addPromise(22, "part-solo-12", plainNames[22], `Feature ${plainNames[22]}`);
+  unblock.push({
+    key: "ub:unit:solo-12", kind: "failed", tag: "FAILED",
+    title: `SUPERSEDED: ${rawGoal(22, plainNames[22])}`,
+    reason: "SUPERSEDED by unit:solo-12b", ageText: "stopped 50 min ago", ageSinceAt: NOW - 50 * MIN,
+    rowKey: "unit:solo-12", workId: "solo-12", agentId: null, featureKey: `Feature ${plainNames[22]}`,
+    actionKind: "inspect", actionLabel: "Inspect", actionableItem: null,
+  });
+  addWork("solo-13", "dock", { blockReason: "HELD: waiting on partner lane" });
+  addPromise(23, "part-solo-13", plainNames[23], `Feature ${plainNames[23]}`);
+  unblock.push({
+    key: "ub:unit:solo-13", kind: "failed", tag: "FAILED",
+    title: `HELD: ${rawGoal(23, plainNames[23])}`,
+    reason: "HELD: waiting on partner lane", ageText: "held 40 min", ageSinceAt: NOW - 40 * MIN,
+    rowKey: "unit:solo-13", workId: "solo-13", agentId: null, featureKey: `Feature ${plainNames[23]}`,
+    actionKind: "inspect", actionLabel: "Inspect", actionableItem: null,
+  });
+  addWork("solo-14", "dock", { blockReason: "HELD: parked for owner preview" });
+  unblock.push({
+    key: "ub:unit:solo-14", kind: "failed", tag: "FAILED",
+    title: `HELD: ${plainNames[24]}`,
+    reason: "HELD: parked for owner preview", ageText: "held 35 min", ageSinceAt: NOW - 35 * MIN,
+    rowKey: "unit:solo-14", workId: "solo-14", agentId: null, featureKey: null,
+    actionKind: "inspect", actionLabel: "Inspect", actionableItem: null,
+  });
+  unblock.push({
+    key: "ub:unit:solo-15", kind: "needs-you", tag: "NEEDS YOU",
+    title: plainNames[25],
+    reason: "Pick retry window", ageText: "waiting 8 min", ageSinceAt: NOW - 8 * MIN,
+    rowKey: "unit:solo-15", workId: "solo-15", agentId: null, featureKey: null,
+    actionKind: "decide", actionLabel: "Decide", actionableItem: null,
+  });
+  unblock.push({
+    key: "ub:unit:solo-16", kind: "stalled", tag: "STALLED",
+    title: plainNames[26],
+    reason: "Worker quiet 22 min", ageText: "stalled 22 min", ageSinceAt: null,
+    rowKey: "unit:solo-16", workId: "solo-16", agentId: null, featureKey: null,
+    actionKind: "inspect", actionLabel: "Inspect", actionableItem: null,
+  });
+
+  // 5 solo tiles (4 blocked + 1 mixed)
+  for (let i = 27; i <= 30; i++) {
+    const id = `tsolo-${String(i - 26).padStart(2, "0")}`;
+    addWork(id, "dock");
+    mapTiles.push(makeBlockedTile(`tile-${id}`, plainNames[i], `unit:${id}`, id));
+  }
+  mapTiles.push(makeBlockedTile("tile-tsolo-05", plainNames[31], "unit:tsolo-05", "tsolo-05", {
+    tileState: "next",
+    statusText: "Mixed",
+    stepText: "1 done, 1 open",
+    pieces: [
+      { key: "tsolo-05#1", title: "Part A", state: "built", rowKey: "unit:tsolo-05-a", agentIds: [], actionableItems: [] },
+      { key: "tsolo-05#2", title: "Part B", state: "notStarted", rowKey: "unit:tsolo-05-b", agentIds: [], actionableItems: [] },
+    ],
+  }));
+
+  const split = buildFloorHistorySplit({
+    model: emptyFloorModel({ mapTiles, unblock, isEmpty: false, isQuiet: false }),
+    promises,
+    workItems,
+    projectId: "harborworks",
+    now: NOW,
+  });
+
+  // 45 input items -> 32 deduplicated cards (21 singles + 10 pairs + 1 quad)
+  assert.equal(split.now.length, 32);
+  assert.equal(split.counts.moving, 0);
+  assert.equal(split.counts.leadFailures, 0, "no real failures must be classified as failed");
+  assert.equal(split.counts.blocked, 25);
+  assert.equal(split.counts.waiting, 1);
+  assert.equal(split.counts.held, 2);
+  assert.equal(split.counts.superseded, 1);
+  assert.equal(split.counts.stalled, 1);
+  assert.equal(split.counts.ownerAsks, 1);
+  assert.equal(split.counts.historyConfirmed, 0, "nothing promoted to History");
+
+  // Quad kept distinct children, actions, agents, and evidence across all 4 copies
+  const quad = split.byId["unit:q-01"];
+  assert.ok(quad, "merged quad present");
+  assert.equal(quad.parts.length, 6, "all 6 distinct child parts from tile copies preserved");
+  assert.equal(quad.actionableItems?.length, 3, "all 3 distinct actions preserved");
+  assert.ok(quad.rawIds.agentIds.includes("ag-q-ub") && quad.rawIds.agentIds.includes("ag-q-a") && quad.rawIds.agentIds.includes("ag-q-b"));
+  assert.ok((quad.evidenceItems ?? []).some(e => /Tile A evidence note/.test(e)));
+  assert.ok((quad.evidenceItems ?? []).some(e => /Waiting on dock test fixture/.test(e)));
+  assert.ok((quad.evidenceItems ?? []).some(e => /Tile C handoff evidence/.test(e)));
+
+  // Pair kept distinct actions & evidence
+  const pair1 = split.byId["unit:pair-01"];
+  assert.ok(pair1);
+  assert.equal(pair1.actionableItems?.length, 2);
+  assert.ok((pair1.evidenceItems ?? []).some(e => /Evidence from tile pair-01/.test(e)));
+
+  // Raw goals replaced by plain names on cards while rawGoal stays preserved for the detail drawer
+  assert.equal(quad.title, plainNames[0]);
+  assert.match(quad.rawGoal ?? "", /overnight after sleep cycle 0/);
+  assert.equal(split.byId["unit:solo-12"].title, plainNames[22]);
+  assert.equal(split.byId["unit:solo-12"].nowKind, "superseded");
+  assert.equal(split.byId["unit:solo-12"].badge, "SUPERSEDED");
+  assert.equal(split.byId["unit:solo-13"].title, plainNames[23]);
+  assert.equal(split.byId["unit:solo-13"].nowKind, "held");
+  assert.equal(split.byId["unit:solo-13"].badge, "HELD");
+  assert.equal(split.byId["unit:solo-14"].nowKind, "held");
+  assert.equal(split.byId["tile:tile-tsolo-05"].badge, "MIXED");
+
+  // Reconcile counts strictly without double counting
+  assert.equal(
+    split.counts.now + split.counts.coming + split.counts.recentDisjoint + split.counts.historyConfirmed,
+    split.counts.allTotal,
+  );
+  assert.equal(split.counts.allTotal, 32);
+});
+
+test("dedupe keeps rowKey collisions across scopes and across different units separate, and never collapses missing/empty keys or titles", () => {
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    unblock: [
+      // Same rowKey, different lanes (dock vs hub) -> MUST stay separate
+      { key: "ub:dock:shared", kind: "failed", tag: "FAILED", title: "Dock task", reason: "status blocked", ageText: "5 min", ageSinceAt: null, rowKey: "unit:shared-scope", workId: "shared-scope", agentId: "a-dock", featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      { key: "ub:hub:shared", kind: "failed", tag: "FAILED", title: "Hub task", reason: "status blocked", ageText: "5 min", ageSinceAt: null, rowKey: "unit:shared-scope", workId: "shared-scope", agentId: "a-hub", featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      // Same rowKey, same lane, different underlying units -> MUST stay separate
+      { key: "ub:unit-a", kind: "failed", tag: "FAILED", title: "Alpha unit", reason: "status blocked", ageText: "5 min", ageSinceAt: null, rowKey: "unit:collided", workId: "unit-alpha", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      // Missing / empty rowKeys with identical titles -> MUST NEVER collapse
+      { key: "ub:null-1", kind: "failed", tag: "FAILED", title: "Same title", reason: "status blocked", ageText: "5 min", ageSinceAt: null, rowKey: null, workId: "n1", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      { key: "ub:null-2", kind: "failed", tag: "FAILED", title: "Same title", reason: "status blocked", ageText: "5 min", ageSinceAt: null, rowKey: "", workId: "n2", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      // Different rowKeys with identical titles -> MUST NEVER match by title
+      { key: "ub:t1", kind: "failed", tag: "FAILED", title: "Identical card name", reason: "status blocked", ageText: "5 min", ageSinceAt: null, rowKey: "unit:title-1", workId: "title-1", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      { key: "ub:t2", kind: "failed", tag: "FAILED", title: "Identical card name", reason: "status blocked", ageText: "5 min", ageSinceAt: null, rowKey: "unit:title-2", workId: "title-2", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+    ],
+    mapTiles: [
+      makeTile("collided-tile", {
+        title: "Beta unit",
+        tileState: "blocked",
+        statusText: "Blocked",
+        rowKey: "unit:collided",
+        workIds: ["unit-beta"],
+        pieces: [{ key: "b#1", title: "Beta piece", state: "frozen", rowKey: "unit:collided", agentIds: [], actionableItems: [] }],
+      }),
+    ],
+  });
+
+  const workItems = [
+    { workId: "unit-alpha", project: "harborworks", lane: "dock", state: "blocked" },
+    { workId: "unit-beta", project: "harborworks", lane: "dock", state: "blocked" },
+  ];
+  const agentsById = new Map([
+    ["a-dock", { id: "a-dock", labels: { team: "harborworks", lane: "dock" } }],
+    ["a-hub", { id: "a-hub", labels: { team: "harborworks", lane: "hub" } }],
+  ]);
+
+  const split = buildFloorHistorySplit({ model, workItems, agentsById, projectId: "harborworks", now: NOW });
+  assert.equal(split.now.length, 8, "all 8 non-duplicate / collided / empty-key / same-title items must stay separate");
+  assert.equal(split.counts.allTotal, 8);
+  assert.equal(new Set(split.now.map(i => i.id)).size, 8, "all IDs stay unique");
+  assert.equal(split.counts.leadFailures, 0, "none of these blocked rows have verified failure evidence");
+  assert.equal(split.counts.blocked, 8);
+});
+
+test("real failures still show as failed while blocked, held, waiting, superseded, and coming remain distinct", () => {
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    unblock: [
+      { key: "ub:rev", kind: "failed", tag: "FAILED", title: "Auth check", reason: "Review failed on r2", ageText: "5 min", ageSinceAt: null, rowKey: "unit:rev", workId: "rev", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      { key: "ub:run", kind: "failed", tag: "FAILED", title: "Build step", reason: "Exit code 1", ageText: "5 min", ageSinceAt: null, rowKey: "unit:run", workId: "run", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      { key: "ub:rst", kind: "failed", tag: "FAILED", title: "Runtime swap", reason: "Restart failed after landing", ageText: "5 min", ageSinceAt: null, rowKey: "unit:rst", workId: "rst", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      { key: "ub:blk", kind: "failed", tag: "FAILED", title: "Queued unit", reason: "status blocked", ageText: "5 min", ageSinceAt: null, rowKey: "unit:blk", workId: "blk", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      { key: "ub:hld", kind: "failed", tag: "FAILED", title: "HELD: Paused unit", reason: "HELD: owner pause", ageText: "5 min", ageSinceAt: null, rowKey: "unit:hld", workId: "hld", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      { key: "ub:wt", kind: "failed", tag: "FAILED", title: "WAIT: Partner unit", reason: "Waiting on partner lane", ageText: "5 min", ageSinceAt: null, rowKey: "unit:wt", workId: "wt", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+      { key: "ub:sup", kind: "failed", tag: "FAILED", title: "SUPERSEDED: Old unit", reason: "SUPERSEDED by unit:new", ageText: "5 min", ageSinceAt: null, rowKey: "unit:sup", workId: "sup", agentId: null, featureKey: null, actionKind: "inspect", actionLabel: "Inspect", actionableItem: null },
+    ],
+    finished: [
+      {
+        key: "fn:rev-fail", title: "Verdict check", isLive: false, timeLabel: "10:20 AM ET", endedAt: NOW - 10 * MIN,
+        subLabel: "Review failed", detailText: "Verdict: FAIL", reworkCount: null, providerText: "Sol", partCount: 1, rowKey: "unit:fn-rev",
+      },
+      {
+        key: "fn:blk", title: "Blocked landing", isLive: false, timeLabel: "10:25 AM ET", endedAt: NOW - 5 * MIN,
+        subLabel: "Blocked", detailText: "Dependency pending", reworkCount: null, providerText: "Gemini", partCount: 1, rowKey: "unit:fn-blk",
+      },
+      {
+        key: "fn:ok", title: "Confirmed live item", isLive: true, timeLabel: "10:10 AM ET", endedAt: NOW - 20 * MIN,
+        subLabel: "Live", detailText: null, reworkCount: null, providerText: "Gemini", partCount: 1, rowKey: "unit:fn-ok",
+      },
+    ],
+    nextUp: [{
+      key: "nx:1", title: "Upcoming feature", detail: "", scopeChips: [], waitKind: null, waitLabel: null,
+      unlocksText: null, waitsOnText: null, laneLabel: "Dock", isApproved: false, laneId: "dock", source: "queue",
+      rowKey: "unit:come-1", awaitingOwnerOk: false,
+    }],
+  });
+
+  const split = buildFloorHistorySplit({ model, now: NOW, proposalsUnavailable: true });
+  assert.equal(split.counts.leadFailures, 4, "3 unblock real failures + 1 Review failed finished row");
+  assert.equal(split.counts.blocked, 2, "1 unblock blocked + 1 finished Blocked row");
+  assert.equal(split.counts.held, 1);
+  assert.equal(split.counts.waiting, 1);
+  assert.equal(split.counts.superseded, 1);
+  assert.equal(split.counts.coming, 1);
+  assert.equal(split.counts.historyConfirmed, 1);
+  assert.equal(split.counts.recentTodayConfirmed, 1, "today's confirmed item echoed in Recent is tracked separately");
+  assert.equal(split.counts.recentDisjoint, 0);
+  assert.equal(
+    split.counts.now + split.counts.coming + split.counts.recentDisjoint + split.counts.historyConfirmed,
+    split.counts.allTotal,
+    "All equals disjoint bucket sum with zero double counting",
+  );
+  assert.equal(split.proposalsUnavailable, true);
+  assert.equal(split.counts.proposalsUnavailable, true);
+  assert.equal(split.counts.proposalsCount, null, "unavailable proposals must be null (unknown), never 0");
+});
+
+test("R4c (a): non-failure tile cards never show literal Failed while verified failures keep Failed", () => {
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    mapTiles: [
+      makeTile("blk-tile", {
+        title: "Anchor chain gauge",
+        tone: "blocked",
+        tileState: "blocked",
+        statusText: "Failed",
+        stepText: "Failed",
+        rowKey: "work:blk-1",
+        workIds: ["blk-1"],
+        pieces: [{ key: "blk-1#1", title: "Anchor chain gauge", state: "frozen", rowKey: "work:blk-1", agentIds: [], actionableItems: [] }],
+      }),
+      makeTile("hld-tile", {
+        title: "HELD: Tug dispatch",
+        tone: "blocked",
+        tileState: "blocked",
+        statusText: "Failed",
+        stepText: "Failed",
+        rowKey: "work:hld-1",
+        workIds: ["hld-1"],
+        pieces: [{ key: "hld-1#1", title: "Tug dispatch", state: "frozen", rowKey: "work:hld-1", agentIds: [], actionableItems: [] }],
+      }),
+      makeTile("wait-tile", {
+        title: "Waiting buoy check",
+        tone: "blocked",
+        tileState: "blocked",
+        statusText: "Failed",
+        stepText: "Waiting on partner lane",
+        rowKey: "work:wt-1",
+        workIds: ["wt-1"],
+        pieces: [{ key: "wt-1#1", title: "Waiting buoy check", state: "frozen", rowKey: "work:wt-1", agentIds: [], actionableItems: [] }],
+      }),
+      makeTile("sup-tile", {
+        title: "SUPERSEDED: Old radar",
+        tone: "blocked",
+        tileState: "blocked",
+        statusText: "Failed",
+        stepText: "Failed",
+        rowKey: "work:sup-1",
+        workIds: ["sup-1"],
+        pieces: [{ key: "sup-1#1", title: "Old radar", state: "frozen", rowKey: "work:sup-1", agentIds: [], actionableItems: [] }],
+      }),
+      makeTile("real-fail-tile", {
+        title: "Broken build",
+        tone: "blocked",
+        tileState: "blocked",
+        statusText: "Failed",
+        stepText: "Review failed",
+        rowKey: "work:fail-1",
+        workIds: ["fail-1"],
+        pieces: [{ key: "fail-1#1", title: "Broken build", state: "frozen", rowKey: "work:fail-1", agentIds: [], actionableItems: [] }],
+      }),
+    ],
+    inspectors: {
+      "blk-tile": { key: "blk-tile", lastLine: "Failed", workerLabel: null, elapsedText: null, startedAt: null, featureKey: "blk-tile", canDecide: false },
+      "hld-tile": { key: "hld-tile", lastLine: "Failed", workerLabel: null, elapsedText: null, startedAt: null, featureKey: "hld-tile", canDecide: false },
+      "wait-tile": { key: "wait-tile", lastLine: "Failed", workerLabel: null, elapsedText: null, startedAt: null, featureKey: "wait-tile", canDecide: false },
+      "sup-tile": { key: "sup-tile", lastLine: "Failed", workerLabel: null, elapsedText: null, startedAt: null, featureKey: "sup-tile", canDecide: false },
+      "real-fail-tile": { key: "real-fail-tile", lastLine: "Failed", workerLabel: null, elapsedText: null, startedAt: null, featureKey: "real-fail-tile", canDecide: false },
+    },
+  });
+
+  const workItems = [
+    { workId: "blk-1", project: "harborworks", lane: "dock", blockReason: "status blocked" },
+    { workId: "hld-1", project: "harborworks", lane: "dock", blockReason: "HELD: waiting on owner" },
+    { workId: "wt-1", project: "harborworks", lane: "dock", blockReason: "waiting on dock lane" },
+    { workId: "sup-1", project: "harborworks", lane: "dock", superseded: true, blockReason: "SUPERSEDED by unit:new" },
+    { workId: "fail-1", project: "harborworks", lane: "dock", dispatch: { status: "failed" }, blockReason: "Exit code 1" },
+  ];
+
+  const split = buildFloorHistorySplit({ model, workItems, projectId: "harborworks", now: NOW });
+  for (const [id, expectedKind, expectedStep] of [
+    ["tile:blk-tile", "blocked", "Blocked"],
+    ["tile:hld-tile", "held", "On hold"],
+    ["tile:wait-tile", "waiting", "Waiting on partner lane"],
+    ["tile:sup-tile", "superseded", "Superseded"],
+  ]) {
+    const it = split.byId[id];
+    assert.ok(it, `missing ${id}`);
+    assert.equal(it.nowKind, expectedKind);
+    assert.equal(it.step, expectedStep);
+    assert.doesNotMatch(it.step ?? "", /\bfailed\b/i, `${id} step must not say Failed`);
+    assert.doesNotMatch(it.latestChange ?? "", /\bfailed\b/i, `${id} latestChange must not say Failed`);
+    assert.doesNotMatch(it.blocker?.tag ?? "", /\bfailed\b/i, `${id} badge must not say Failed`);
+    assert.doesNotMatch(it.blocker?.summary ?? "", /\bfailed\b/i, `${id} summary must not say Failed`);
+    assert.doesNotMatch(it.evidence.label, /\bfailed\b/i, `${id} evidence.label must not say Failed`);
+    for (const ev of it.evidenceItems ?? []) {
+      assert.doesNotMatch(ev, /\bfailed\b/i, `${id} evidenceItems must not say Failed`);
+    }
+  }
+
+  const realFail = split.byId["tile:real-fail-tile"];
+  assert.ok(realFail);
+  assert.equal(realFail.nowKind, "failed");
+  assert.equal(realFail.badge, "FAILED");
+  assert.match(realFail.step ?? "", /failed/i);
+});
+
+test("R4c (b): raw goal stays out of latestChange on cards and is preserved full in rawGoal for the drawer", () => {
+  const fullGoal = "Fix ballast valve alarm state transition when harbor scheduler refreshes overnight after sleep cycle 10";
+  const truncGoal = "Fix ballast valve alarm state transition when harbor scheduler refreshes overni…";
+  const promises = [{
+    id: "prom-raw",
+    title: "Feature Ballast valve alarm",
+    detail: "Synthetic promise",
+    order: 1,
+    updatedAt: new Date(NOW - 5 * MIN).toISOString(),
+    groups: [],
+    parts: [{ id: "part-raw", title: "Ballast valve alarm", groupId: null, features: ["Feature Ballast valve alarm"], pieces: [{ id: "pc-1", text: "Ballast", done: false }], ready: false, working: [] }],
+  }];
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    mapTiles: [
+      makeTile("raw-tile", {
+        title: truncGoal,
+        tone: "blocked",
+        tileState: "blocked",
+        statusText: "Failed",
+        stepText: null,
+        rowKey: "work:raw-1",
+        workIds: ["raw-1"],
+        pieces: [{ key: "raw-1#1", title: truncGoal, state: "frozen", rowKey: "work:raw-1", agentIds: [], actionableItems: [] }],
+      }),
+      makeTile("note-tile", {
+        title: "Harbor radio log",
+        tone: "blocked",
+        tileState: "blocked",
+        statusText: "Blocked",
+        stepText: null,
+        rowKey: "work:note-1",
+        workIds: ["note-1"],
+        pieces: [{ key: "note-1#1", title: "Harbor radio log", state: "frozen", rowKey: "work:note-1", agentIds: [], actionableItems: [] }],
+      }),
+    ],
+    inspectors: {
+      "raw-tile": { key: "raw-tile", lastLine: fullGoal, workerLabel: null, elapsedText: null, startedAt: null, featureKey: "feature:feature ballast valve alarm", canDecide: false },
+      "note-tile": { key: "note-tile", lastLine: "Tests green on branch, waiting on CI", workerLabel: null, elapsedText: null, startedAt: null, featureKey: "note-tile", canDecide: false },
+    },
+  });
+  const workItems = [
+    { workId: "raw-1", project: "harborworks", lane: "dock", blockReason: "status blocked", nextAction: fullGoal },
+    { workId: "note-1", project: "harborworks", lane: "dock", blockReason: "status blocked", nextAction: "Harbor radio log" },
+  ];
+  const split = buildFloorHistorySplit({ model, promises, workItems, projectId: "harborworks", now: NOW });
+  const rawCard = split.byId["tile:raw-tile"];
+  assert.ok(rawCard);
+  assert.equal(rawCard.title, "Ballast valve alarm");
+  assert.equal(rawCard.latestChange, null, "raw goal must not appear in card latestChange");
+  assert.equal(rawCard.rawGoal, fullGoal, "full untruncated raw goal preserved for drawer");
+
+  const noteCard = split.byId["tile:note-tile"];
+  assert.ok(noteCard);
+  assert.equal(noteCard.latestChange, "Tests green on branch, waiting on CI", "distinct non-goal lastLine stays visible");
+});
+
+test("R4c (c): shared ask identity merges duplicate owner-ask copies and keeps distinct IDs, scopes, and rowKeys apart", () => {
+  // 1. Merge case: same scope, same nonempty rowKey, same permission ID (perm:ag-ls-ask:p-ls)
+  const mergeModel = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    unblock: [{
+      key: "ub:feat:retry rule",
+      kind: "needs-you",
+      tag: "NEEDS YOU",
+      title: "Retry Rule",
+      reason: "1 permission request",
+      ageText: null,
+      ageSinceAt: null,
+      rowKey: "feat:retry rule",
+      workId: null,
+      agentId: "ag-ls-ask",
+      featureKey: "feature:retry rule",
+      actionKind: "decide",
+      actionLabel: "Decide",
+      actionableItem: { kind: "ask-agent", id: "ag-ls-ask", text: "1 permission request(s)" },
+      actionableItems: [{ kind: "ask-agent", id: "ag-ls-ask", text: "1 permission request(s)" }],
+    }],
+    mapTiles: [{
+      ...makeTile("feature:retry rule", {
+        title: "Retry Rule",
+        tone: "needs",
+        tileState: "needs",
+        statusText: "Needs you",
+        stepText: "1 permission request",
+        rowKey: "feat:retry rule",
+        workIds: [],
+        agentIds: ["ag-ls-ask"],
+        pieces: [{ key: "feat:retry rule", title: "Retry Rule", state: "waiting", rowKey: "feat:retry rule", agentIds: ["ag-ls-ask"], actionableItems: [{ kind: "ask-agent", id: "ag-ls-ask", text: "1 permission request(s)" }] }],
+      }),
+      actionableItems: [{ kind: "ask-agent", id: "ag-ls-ask", text: "1 permission request(s)" }],
+    }],
+  });
+  const agentsMerge = new Map([
+    ["ag-ls-ask", {
+      id: "ag-ls-ask",
+      lastMessage: "Paused for owner decision on retry window.",
+      pendingPermissions: [{ id: "p-ls", name: "Bash", title: "Apply retry rule", description: "Choose 5s or 15s backoff" }],
+      labels: { team: "harborworks", lane: "dock" },
+    }],
+  ]);
+  const merged = buildFloorHistorySplit({ model: mergeModel, agentsById: agentsMerge, projectId: "harborworks", now: NOW });
+  assert.equal(merged.ownerAsks.length, 1, "same scope + rowKey + perm ID merges to one owner-ask card");
+  assert.equal(merged.ownerAsks[0].id, "feat:retry rule");
+  assert.equal(merged.ownerAsks[0].actionableItems?.length, 1);
+  assert.deepEqual(merged.ownerAsks[0].rawIds.askIds, ["perm:ag-ls-ask:p-ls", "ask-agent:ag-ls-ask"]);
+
+  // 2. Keep-apart cases: different perm IDs, different ask-agent IDs, missing specific ID, different scopes, different rowKeys
+  const apartModel = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    unblock: [
+      // Same agent & rowKey, DIFFERENT perm IDs (p-1 vs p-2) -> kept apart
+      {
+        key: "ub:same-ag-1", kind: "needs-you", tag: "NEEDS YOU", title: "Retry Rule", reason: "Ask 1", ageText: null, ageSinceAt: null,
+        rowKey: "feat:retry-diff-perm", workId: null, agentId: "ag-p1", featureKey: null, actionKind: "decide", actionLabel: "Decide",
+        actionableItem: { kind: "ask-agent", id: "ag-p1", text: "1 permission request(s)" },
+        actionableItems: [{ kind: "ask-agent", id: "ag-p1", text: "1 permission request(s)" }],
+      },
+      {
+        key: "ub:same-ag-2", kind: "needs-you", tag: "NEEDS YOU", title: "Retry Rule", reason: "Ask 2", ageText: null, ageSinceAt: null,
+        rowKey: "feat:retry-diff-perm", workId: null, agentId: "ag-p2", featureKey: null, actionKind: "decide", actionLabel: "Decide",
+        actionableItem: { kind: "ask-agent", id: "ag-p2", text: "1 permission request(s)" },
+        actionableItems: [{ kind: "ask-agent", id: "ag-p2", text: "1 permission request(s)" }],
+      },
+      // Same rowKey, DIFFERENT agents (no perm IDs) -> kept apart
+      {
+        key: "ub:diff-ag-1", kind: "needs-you", tag: "NEEDS YOU", title: "Retry Rule", reason: "Ask A", ageText: null, ageSinceAt: null,
+        rowKey: "feat:retry-diff-ag", workId: null, agentId: "ag-a", featureKey: null, actionKind: "decide", actionLabel: "Decide",
+        actionableItem: { kind: "ask-agent", id: "ag-a", text: "Need A" },
+        actionableItems: [{ kind: "ask-agent", id: "ag-a", text: "Need A" }],
+      },
+      {
+        key: "ub:diff-ag-2", kind: "needs-you", tag: "NEEDS YOU", title: "Retry Rule", reason: "Ask B", ageText: null, ageSinceAt: null,
+        rowKey: "feat:retry-diff-ag", workId: null, agentId: "ag-b", featureKey: null, actionKind: "decide", actionLabel: "Decide",
+        actionableItem: { kind: "ask-agent", id: "ag-b", text: "Need B" },
+        actionableItems: [{ kind: "ask-agent", id: "ag-b", text: "Need B" }],
+      },
+      // Same perm/agent ID, DIFFERENT scopes (dock vs hub) -> kept apart
+      {
+        key: "ub:scope-1", kind: "needs-you", tag: "NEEDS YOU", title: "Retry Rule", reason: "Dock ask", ageText: null, ageSinceAt: null,
+        rowKey: "feat:retry-diff-scope", workId: null, agentId: "ag-dock", featureKey: null, actionKind: "decide", actionLabel: "Decide",
+        actionableItem: { kind: "ask-agent", id: "ag-shared", text: "Need dock" },
+        actionableItems: [{ kind: "ask-agent", id: "ag-shared", text: "Need dock" }],
+      },
+      {
+        key: "ub:scope-2", kind: "needs-you", tag: "NEEDS YOU", title: "Retry Rule", reason: "Hub ask", ageText: null, ageSinceAt: null,
+        rowKey: "feat:retry-diff-scope", workId: null, agentId: "ag-hub", featureKey: null, actionKind: "decide", actionLabel: "Decide",
+        actionableItem: { kind: "ask-agent", id: "ag-shared", text: "Need hub" },
+        actionableItems: [{ kind: "ask-agent", id: "ag-shared", text: "Need hub" }],
+      },
+      // Same ask ID, DIFFERENT rowKeys -> kept apart
+      {
+        key: "ub:rk-1", kind: "needs-you", tag: "NEEDS YOU", title: "Retry Rule", reason: "Ask R1", ageText: null, ageSinceAt: null,
+        rowKey: "feat:retry-rk-1", workId: null, agentId: "ag-rk", featureKey: null, actionKind: "decide", actionLabel: "Decide",
+        actionableItem: { kind: "ask-agent", id: "ag-rk", text: "Need R1" },
+        actionableItems: [{ kind: "ask-agent", id: "ag-rk", text: "Need R1" }],
+      },
+      {
+        key: "ub:rk-2", kind: "needs-you", tag: "NEEDS YOU", title: "Retry Rule", reason: "Ask R2", ageText: null, ageSinceAt: null,
+        rowKey: "work:retry-rk-2", workId: null, agentId: "ag-rk", featureKey: null, actionKind: "decide", actionLabel: "Decide",
+        actionableItem: { kind: "ask-agent", id: "ag-rk", text: "Need R2" },
+        actionableItems: [{ kind: "ask-agent", id: "ag-rk", text: "Need R2" }],
+      },
+    ],
+  });
+  const agentsApart = new Map([
+    ["ag-p1", { id: "ag-p1", pendingPermissions: [{ id: "p-1" }], labels: { team: "harborworks", lane: "dock" } }],
+    ["ag-p2", { id: "ag-p2", pendingPermissions: [{ id: "p-2" }], labels: { team: "harborworks", lane: "dock" } }],
+    ["ag-a", { id: "ag-a", labels: { team: "harborworks", lane: "dock" } }],
+    ["ag-b", { id: "ag-b", labels: { team: "harborworks", lane: "dock" } }],
+    ["ag-dock", { id: "ag-dock", labels: { team: "harborworks", lane: "dock" } }],
+    ["ag-hub", { id: "ag-hub", labels: { team: "harborworks", lane: "hub" } }],
+    ["ag-rk", { id: "ag-rk", pendingPermissions: [{ id: "p-rk" }], labels: { team: "harborworks", lane: "dock" } }],
+  ]);
+  const apart = buildFloorHistorySplit({ model: apartModel, agentsById: agentsApart, projectId: "harborworks", now: NOW });
+  assert.equal(apart.ownerAsks.length, 8, "all 8 different-id / different-scope / different-rowKey asks must stay separate");
+  assert.equal(new Set(apart.ownerAsks.map(i => i.id)).size, 8);
+});
+
+test("M1: approved Coming row only says Ready for a lead to pick up when nextBucket is ready", () => {
+  const baseNx = (id, title, nextBucket, extra = {}) => ({
+    key: `nx:${id}`,
+    dedupeKey: `unit:${id}`,
+    nextBucket,
+    title,
+    detail: null,
+    scopeChips: [],
+    waitKind: null,
+    waitLabel: null,
+    unlocksText: null,
+    waitsOnText: null,
+    laneLabel: "Dock",
+    isApproved: true,
+    laneId: "dock",
+    source: "promise",
+    rowKey: `unit:${id}`,
+    awaitingOwnerOk: false,
+    ...extra,
+  });
+
+  const model = emptyFloorModel({
+    approved: [
+      {
+        key: "ap:ready",
+        title: "Quiet Ready Item",
+        detail: null,
+        scopeChips: [],
+        unlocksText: null,
+        waitsOnText: null,
+        laneLabel: "Dock",
+        waitTag: "needs a lead",
+        nextBucket: "ready",
+        laneId: "dock",
+        rowKey: "unit:ap-ready",
+      },
+      {
+        key: "ap:held",
+        title: "Quiet Held Item",
+        detail: null,
+        scopeChips: [],
+        unlocksText: null,
+        waitsOnText: null,
+        laneLabel: "Dock",
+        waitTag: "needs a lead",
+        nextBucket: "held",
+        laneId: "dock",
+        rowKey: "unit:ap-held",
+      },
+    ],
+    nextUp: [
+      baseNx("nx-ready", "Next Ready Item", "ready"),
+      baseNx("nx-held", "Next Held Item", "held"),
+      baseNx("nx-owner", "Next Owner Item", "owner"),
+      baseNx("nx-waiting", "Next Waiting Item", "waiting"),
+      baseNx("nx-unknown", "Next Unknown Item", "unknown"),
+      baseNx("nx-waiting-label", "Next Waiting With Label", "waiting", { waitLabel: "after Hull Seal" }),
+    ],
+  });
+
+  const split = buildFloorHistorySplit({ model, now: NOW });
+  assert.equal(split.byId["unit:ap-ready"]?.nextStep, "Ready for a lead to pick up");
+  assert.equal(split.byId["unit:nx-ready"]?.nextStep, "Ready for a lead to pick up");
+
+  const nonReady = [
+    ["unit:ap-held", "on hold"],
+    ["unit:nx-held", "on hold"],
+    ["unit:nx-owner", "needs you"],
+    ["unit:nx-waiting", "waiting on its dependency"],
+    ["unit:nx-unknown", "state could not be determined"],
+    ["unit:nx-waiting-label", "after Hull Seal"],
+  ];
+  for (const [id, expected] of nonReady) {
+    const item = split.byId[id];
+    assert.ok(item, `expected item ${id} in split`);
+    assert.equal(item.nextStep, expected, `${id} nextStep`);
+    assert.equal(/ready/i.test(item.nextStep ?? ""), false, `${id} nextStep must not contain Ready`);
+  }
+});
+
+test("resolveSplitOpenFeatureKey routes only single-work mv/ub rows to rowKey (idea-4899 L1)", () => {
+  // Single real work mv/ub rows override synthetic group featureKey.
+  assert.equal(
+    resolveSplitOpenFeatureKey({
+      inspectKey: "mv:work:work-a",
+      featureKey: "promise:p-group",
+      rawIds: { rowKey: "work:work-a", tileKey: "promise:p-group", workIds: ["work-a"], agentIds: [], featureKey: null, promiseId: null, partId: null },
+    }),
+    "work:work-a",
+  );
+  assert.equal(
+    resolveSplitOpenFeatureKey({
+      inspectKey: "ub:work:work-err",
+      featureKey: "feature:group",
+      rawIds: { rowKey: "work:work-err", tileKey: "feature:group", workIds: ["work-err"], agentIds: [], featureKey: null, promiseId: null, partId: null },
+    }),
+    "work:work-err",
+  );
+
+  // Zero-work synthetic row keys must never override item.featureKey.
+  for (const [inspectKey, rowKey, featureKey] of [
+    ["ub:proposal:vibesquad:desk:prop-1", "proposal:vibesquad:desk:prop-1", null],
+    ["ub:proposal:vibesquad:desk:prop-1", "proposal:vibesquad:desk:prop-1", "promise:p1"],
+    ["ub:lane:desk", "lane:desk", "feature:desk"],
+    ["mv:next:desk:item-1", "next:desk:item-1", "promise:p2"],
+    ["mv:work:missing-id", "work:missing-id", "promise:p3"],
+  ]) {
+    assert.equal(
+      resolveSplitOpenFeatureKey({
+        inspectKey,
+        featureKey,
+        rawIds: { rowKey, tileKey: null, workIds: [], agentIds: [], featureKey: null, promiseId: null, partId: null },
+      }),
+      featureKey,
+      `zero-work ${inspectKey} must fall back to featureKey`,
+    );
+  }
+
+  // Multi-work mv/ub rows and non-row-inspectors keep item.featureKey.
+  assert.equal(
+    resolveSplitOpenFeatureKey({
+      inspectKey: "ub:work:work-p1",
+      featureKey: "promise:p-multi",
+      rawIds: { rowKey: "work:work-p1", tileKey: "promise:p-multi", workIds: ["work-p1", "work-p2"], agentIds: [], featureKey: null, promiseId: null, partId: null },
+    }),
+    "promise:p-multi",
+  );
+  assert.equal(
+    resolveSplitOpenFeatureKey({
+      inspectKey: "fn:work:work-a",
+      featureKey: "promise:p-solo",
+      rawIds: { rowKey: "work:work-a", tileKey: "promise:p-solo", workIds: ["work-a"], agentIds: [], featureKey: null, promiseId: null, partId: null },
+    }),
+    "promise:p-solo",
+  );
+});
+
+test("resolveSplitSuiteMatch enforces exact single-work and group isolation (idea-4899 L2)", () => {
+  const matchA = { item: { key: "r_1" }, workId: "work-a", agentId: "a1", rowKey: "work:work-a" };
+  const matchSolo = { item: { key: "r_2" }, workId: "work-solo", agentId: "a2", rowKey: "work:work-solo" };
+  const matchSynthetic = { item: { key: "r_3" }, workId: "work-other", agentId: "a3", rowKey: "feat:collide" };
+  const matchMap = new Map([
+    ["work:work-a", matchA],
+    ["work:work-solo", matchSolo],
+    ["feat:collide", matchSynthetic],
+  ]);
+  const onePart = [{ key: "p1", title: "P1", stateLabel: "Built", state: "built", confirmedDone: true, isOpen: false, isHeld: false, isUnknown: false, evidence: "" }];
+  const twoParts = [
+    ...onePart,
+    { key: "p2", title: "P2", stateLabel: "Open", state: "building", confirmedDone: false, isOpen: true, isHeld: false, isUnknown: false, evidence: "" },
+  ];
+
+  // Single moving row inside a multi-piece group still shows its own exact suite match.
+  assert.equal(
+    resolveSplitSuiteMatch({
+      inspectKey: "mv:work:work-a",
+      parts: twoParts,
+      rawIds: { rowKey: "work:work-a", tileKey: "promise:p-grp", workIds: ["work-a"], agentIds: ["a1"], featureKey: null, promiseId: null, partId: null },
+    }, matchMap),
+    matchA,
+  );
+  // Single non-moving unblock row shows its own match.
+  assert.equal(
+    resolveSplitSuiteMatch({
+      inspectKey: "ub:work:work-a",
+      parts: [],
+      rawIds: { rowKey: "work:work-a", tileKey: null, workIds: ["work-a"], agentIds: ["a1"], featureKey: null, promiseId: null, partId: null },
+    }, matchMap),
+    matchA,
+  );
+  // Single non-moving tile/finished item (<= 1 part, 1 workId) shows its own match.
+  assert.equal(
+    resolveSplitSuiteMatch({
+      inspectKey: "fn:work:work-solo",
+      parts: onePart,
+      rawIds: { rowKey: "work:work-solo", tileKey: "promise:p-solo", workIds: ["work-solo"], agentIds: [], featureKey: null, promiseId: null, partId: null },
+    }, matchMap),
+    matchSolo,
+  );
+  // Grouped non-row-inspector (parts > 1) never leaks a piece's suite match even with 1 workId.
+  assert.equal(
+    resolveSplitSuiteMatch({
+      inspectKey: "feat:group",
+      parts: twoParts,
+      rawIds: { rowKey: "work:work-a", tileKey: "feat:group", workIds: ["work-a"], agentIds: [], featureKey: null, promiseId: null, partId: null },
+    }, matchMap),
+    null,
+  );
+  assert.equal(
+    resolveSplitSuiteMatch({
+      inspectKey: "fn:work:work-solo",
+      parts: twoParts,
+      rawIds: { rowKey: "work:work-solo", tileKey: "feat:group", workIds: ["work-solo"], agentIds: [], featureKey: null, promiseId: null, partId: null },
+    }, matchMap),
+    null,
+  );
+  // Multi-work mv/ub rows never leak a single work item's suite match.
+  assert.equal(
+    resolveSplitSuiteMatch({
+      inspectKey: "ub:work:work-a",
+      parts: twoParts,
+      rawIds: { rowKey: "work:work-a", tileKey: "promise:p-multi", workIds: ["work-a", "work-b"], agentIds: [], featureKey: null, promiseId: null, partId: null },
+    }, matchMap),
+    null,
+  );
+  // Zero-work rows never match even on a colliding rowKey.
+  assert.equal(
+    resolveSplitSuiteMatch({
+      inspectKey: "ub:feat:collide",
+      parts: [],
+      rawIds: { rowKey: "feat:collide", tileKey: null, workIds: [], agentIds: [], featureKey: null, promiseId: null, partId: null },
+    }, matchMap),
+    null,
+  );
+  assert.equal(resolveSplitSuiteMatch(null, matchMap), null);
+});
+
+test("buildFloorModel -> buildFloorHistorySplit preserves all workIds on multi-work unblock rows (idea-4899)", () => {
+  const status = {
+    projects: { vibesquad: { posture: "push" } },
+    work: [
+      { workId: "work-p1", project: "vibesquad", lane: "desk", state: "blocked", nextAction: "Part 1", blockReason: "Exit code 1", createdAt: new Date(NOW - 60 * MIN).toISOString(), updatedAt: new Date(NOW - 10 * MIN).toISOString(), dispatch: { attempts: [] } },
+      { workId: "work-p2", project: "vibesquad", lane: "desk", state: "blocked", nextAction: "Part 2", blockReason: "Exit code 1", createdAt: new Date(NOW - 60 * MIN).toISOString(), updatedAt: new Date(NOW - 10 * MIN).toISOString(), dispatch: { attempts: [] } },
+      { workId: "work-q1", project: "vibesquad", lane: "desk", state: "blocked", nextAction: "Solo Q1", blockReason: "Exit code 1", createdAt: new Date(NOW - 60 * MIN).toISOString(), updatedAt: new Date(NOW - 10 * MIN).toISOString(), dispatch: { attempts: [] } },
+    ],
+    promises: [
+      { project: "vibesquad", proposalId: "p-multi", title: "Multi Work Promise", workIds: ["work-p1", "work-p2"], state: "approved" },
+    ],
+    laneNext: {},
+    laneFeatureUnits: {},
+    history: { units: [] },
+  };
+  const views = [{
+    team: { id: "vibesquad", name: "VibeSquad", lanes: [{ id: "desk", name: "Desk" }] },
+    members: [],
+    lanes: [{ lane: { id: "desk", name: "Desk" }, members: [] }],
+  }];
+  const timing = buildFeatureTimelineTiming({ status, projectId: "vibesquad", pending: [], views, now: NOW, history: null });
+  const floorModel = buildFloorModel({ timing, status, projectId: "vibesquad", views, promises: [], now: NOW, disconnected: false, lastSyncedMs: NOW });
+  const split = buildFloorHistorySplit({ model: floorModel, promises: [], projectId: "vibesquad", now: NOW });
+
+  const multiUb = floorModel.unblock.find(u => u.rowKey === "work:work-p1");
+  assert.ok(multiUb, "expected multi-work unblock item");
+  assert.deepEqual(multiUb.workIds, ["work-p1", "work-p2"]);
+
+  const multiSplit = split.byId["work:work-p1"];
+  assert.ok(multiSplit, "expected multi-work split item");
+  assert.deepEqual(multiSplit.rawIds.workIds, ["work-p1", "work-p2"]);
+  assert.equal(resolveSplitOpenFeatureKey(multiSplit), "promise:p-multi");
+
+  const matchMap = new Map([
+    ["work:work-p1", { item: { key: "r_p1" }, workId: "work-p1", agentId: "a1", rowKey: "work:work-p1" }],
+    ["work:work-q1", { item: { key: "r_q1" }, workId: "work-q1", agentId: "a2", rowKey: "work:work-q1" }],
+  ]);
+  assert.equal(resolveSplitSuiteMatch(multiSplit, matchMap), null, "multi-work unblock row must not leak single-work suite readout");
+
+  const soloSplit = split.byId["work:work-q1"];
+  assert.ok(soloSplit, "expected single-work unblock item");
+  assert.deepEqual(soloSplit.rawIds.workIds, ["work-q1"]);
+  assert.equal(resolveSplitOpenFeatureKey(soloSplit), "work:work-q1");
+  assert.equal(resolveSplitSuiteMatch(soloSplit, matchMap)?.workId, "work-q1");
+});

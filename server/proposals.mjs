@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { updateJsonFileSync } from "./file-lock.mjs";
 import { isValidObjectRef } from "./playable-store.mjs";
@@ -310,27 +310,75 @@ function empty(laneId) {
   return { schemaVersion: PROPOSAL_SCHEMA_VERSION, laneId, updatedAt: "", proposals: [] };
 }
 
-export function readLaneProposals(teamId, lane, rootDir, baseDir) {
+function hasCheckoutMarker(checkoutDir) {
+  try {
+    const checkoutStat = statSync(checkoutDir, { throwIfNoEntry: false });
+    if (!checkoutStat || !checkoutStat.isDirectory()) return false;
+    let dir = checkoutDir;
+    while (true) {
+      const gitStat = lstatSync(join(dir, ".git"), { throwIfNoEntry: false });
+      // Do not walk past a symlink or non-file/non-dir .git entry to an ancestor repo.
+      if (gitStat) return gitStat.isDirectory() || gitStat.isFile();
+      const parent = dirname(dir);
+      if (parent === dir) return false;
+      dir = parent;
+    }
+  } catch {
+    return null;
+  }
+}
+
+function readProposalDoc(teamId, lane, rootDir, baseDir, { requireCheckoutMarker = false } = {}) {
   const { laneId, file } = proposalLocation(teamId, lane, rootDir, baseDir);
+  const checkoutDir = dirname(dirname(dirname(dirname(file))));
+  const missingResult = (marker) => marker === false
+    ? { ...empty(laneId), unreadable: true, missingBase: true, error: UNREADABLE_MESSAGE }
+    : { ...empty(laneId), unreadable: true, error: UNREADABLE_MESSAGE };
+  if (requireCheckoutMarker) {
+    const before = hasCheckoutMarker(checkoutDir);
+    if (before !== true) return missingResult(before);
+  }
   try {
     checkArtifactPath(file);
     const doc = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
     checkDocument(doc, laneId);
+    if (requireCheckoutMarker) {
+      const after = hasCheckoutMarker(checkoutDir);
+      if (after !== true) return missingResult(after);
+    }
     return doc;
   } catch (error) {
-    if (error.code === "ENOENT") return empty(laneId);
+    if (error.code === "ENOENT") {
+      if (requireCheckoutMarker) {
+        const after = hasCheckoutMarker(checkoutDir);
+        if (after !== true) return missingResult(after);
+      }
+      return empty(laneId);
+    }
     return { ...empty(laneId), unreadable: true, error: UNREADABLE_MESSAGE };
   }
 }
 
+export function readLaneProposals(teamId, lane, rootDir, baseDir) {
+  return readProposalDoc(teamId, lane, rootDir, baseDir);
+}
+
 // The caller supplies only the lanes and checkout roots visible to this principal.
 // Check uniqueness before filtering, and finish the scan even after an ID match.
-export function findProposals(teamId, lanes, proposalId, rootDir) {
+export function findProposals(teamId, lanes, proposalId, rootDir, { skipMissingBase = false } = {}) {
   const seen = new Set();
   const items = [];
+  const skippedLanes = [];
+  const allowSkip = skipMissingBase && proposalId === null;
   for (const { laneId, baseDir } of lanes) {
-    const doc = readLaneProposals(teamId, laneId, rootDir, baseDir);
-    if (doc.unreadable) fail(UNREADABLE_MESSAGE, "PROPOSALS_UNREADABLE", 409);
+    const doc = readProposalDoc(teamId, laneId, rootDir, baseDir, { requireCheckoutMarker: true });
+    if (doc.unreadable) {
+      if (allowSkip && doc.missingBase) {
+        skippedLanes.push(laneId);
+        continue;
+      }
+      fail(UNREADABLE_MESSAGE, "PROPOSALS_UNREADABLE", 409);
+    }
     for (const proposal of doc.proposals) {
       if (seen.has(proposal.id)) fail("Duplicate proposal id across lanes", "PROPOSAL_AMBIGUOUS", 409);
       seen.add(proposal.id);
@@ -341,7 +389,10 @@ export function findProposals(teamId, lanes, proposalId, rootDir) {
       if (include) items.push({ laneId, proposal, authorizationState });
     }
   }
-  if (proposalId === null) return { items };
+  if (allowSkip && skippedLanes.length && skippedLanes.length === lanes.length) {
+    fail("Cannot resolve proposal lane", "PROPOSALS_UNREADABLE", 409);
+  }
+  if (proposalId === null) return skippedLanes.length ? { items, skippedLanes } : { items };
   if (!items.length) fail("Unknown proposal id", "PROPOSAL_NOT_FOUND", 404);
   return items[0];
 }

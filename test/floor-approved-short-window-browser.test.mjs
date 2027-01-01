@@ -79,6 +79,7 @@ test("Floor quiet day: Approved content fits and stays reachable in short window
             await cdp.detach();
           }
           if (phone) await page.getByRole("tab", { name: "Timeline", exact: true }).click();
+          await page.getByTestId("floor-page-classic").click();
           const band = page.getByTestId("floor-approved");
           const cards = band.locator(".floor-approved-card");
           await cards.last().locator(".floor-approved-detail").waitFor({ state: "attached", timeout: 10_000 });

@@ -710,7 +710,33 @@ function promiseState(workIds, landing) {
 }
 
 // Authorized Promises (assertAuthorizedPromise against the lane's real store; stale/revoked excluded). Creates no work rows.
-function listPromises(cfg, work, opts) {
+function promiseUnitIds(cfg, team, laneId, workIds, waves) {
+  if (!workIds.length || !waves || typeof waves !== "object") return [];
+  const workIdSet = new Set(workIds);
+  const unitIds = [];
+  const seen = new Set();
+  for (const [waveKey, wave] of Object.entries(waves)) {
+    if (!wave || !Array.isArray(wave.units)) continue;
+    const waveProject = typeof wave.project === "string" && wave.project.trim() ? wave.project : waveKey;
+    for (const u of wave.units) {
+      if (!u || typeof u !== "object") continue;
+      if (typeof u.workId !== "string" || !workIdSet.has(u.workId)) continue;
+      if (typeof u.id !== "string" || !u.id.trim()) continue;
+      const unitProject = typeof u.project === "string" && u.project.trim() ? u.project : waveProject;
+      const unitLane = typeof u.lane === "string" && u.lane.trim() ? u.lane : (typeof wave.lane === "string" ? wave.lane : "");
+      if (!unitLane) continue;
+      const names = registryNames(cfg, { project: unitProject, lane: unitLane });
+      if (names.row !== team || !same(names.lane, laneId)) continue;
+      if (!seen.has(u.id)) {
+        seen.add(u.id);
+        unitIds.push(u.id);
+      }
+    }
+  }
+  return unitIds;
+}
+
+function listPromises(cfg, work, opts, waves = {}) {
   const out = [];
   const read = opts.readProposalsFn ?? readLaneProposals;
   const check = opts.authorizePromiseFn ?? assertAuthorizedPromise;
@@ -730,6 +756,8 @@ function listPromises(cfg, work, opts) {
         const workIds = work
           .filter(w => w.state !== "done" && w.promiseRef === `proposal:${p.id}` && w.authRevision != null && String(w.authRevision) === String(revision) && registryNames(cfg, w).row === t && same(registryNames(cfg, w).lane, l.id))
           .map(w => w.workId);
+        // Verified wave.units bridge: exact workId equality + matching project/lane only (additive field).
+        const unitIds = promiseUnitIds(cfg, t, l.id, workIds, waves);
         // Read-only pass-through of recorded dependency ids (never stored or synthesized here).
         const depsSrc = Array.isArray(p.promise?.dependencies) ? p.promise.dependencies
           : Array.isArray(p.promise?.dependsOn) ? p.promise.dependsOn
@@ -743,7 +771,7 @@ function listPromises(cfg, work, opts) {
           ...(dependencies.length ? { dependencies } : {}),
           // idea-3479: an explicit lead stamp on this authorized revision. "landed" wins over live rows (the lead said done);
           // live work under "part-landed" stays in-progress and carries the landing fields.
-          ...promiseState(workIds, currentLanding(p)), workIds,
+          ...promiseState(workIds, currentLanding(p)), workIds, unitIds,
         });
       }
     } catch { /* unreadable lane store: no entry */ }
@@ -1305,7 +1333,7 @@ export function schedulerStatus(opts = {}) {
     ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
     work: scopedWork,
-    promises: safely(() => listPromises(cfg, Object.values(work), opts), []),
+    promises: safely(() => listPromises(cfg, Object.values(work), opts, waves), []),
     laneNext,
     ...(laneFeatureUnits ? { laneFeatureUnits } : {}),
     ...(laneData.laneBlocked ? { laneBlocked: laneData.laneBlocked } : {}),

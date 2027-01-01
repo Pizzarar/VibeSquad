@@ -84,7 +84,7 @@ test("320px Android Shell v2 approval slides, survives real tab switch to Try, u
     assert.equal(await page.getByRole("tablist", { name: "Chats" }).count(), 0);
     await page.locator('.phone-cockpit[data-surface="overlord"]').waitFor();
     await pickAndVerify(tabs, "Needs you");
-    const retry = page.getByRole("button", { name: "Retry", exact: true });
+    const retry = page.getByTestId("boring-proposals-waiting").getByRole("button", { name: "Retry proposals", exact: true });
     await retry.waitFor();
     assert.deepEqual(await retry.evaluate(el => {
       const text = document.createRange();

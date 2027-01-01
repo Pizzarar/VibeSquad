@@ -36,15 +36,19 @@ function RailMark({ rows, color, size }: { rows: readonly string[]; color: strin
   );
 }
 
-function RailDecide({ count, unreadable = 0, onDecide }: { count: number | null; unreadable?: number; onDecide?: () => void }) {
+function RailDecide({ count, unreadable = 0, incomplete = false, onDecide }: { count: number | null; unreadable?: number; incomplete?: boolean; onDecide?: () => void }) {
   // In-app navigation keeps the session query (demo, riff) that a full-page link would drop.
-  const isUnknown = isDecideCountDash(count, unreadable);
-  const badge = formatDecideCount(count, unreadable);
+  const partial = unreadable > 0 || incomplete;
+  const isUnknown = isDecideCountDash(count, unreadable, incomplete);
+  const badge = formatDecideCount(count, unreadable, incomplete);
+  const reason = unreadable > 0
+    ? `${unreadable} ${unreadable === 1 ? "chat" : "chats"} unreadable`
+    : "proposals incomplete";
   const label = count === null
     ? "Decide, count unknown"
-    : unreadable > 0
+    : partial
       ? count > 0
-        ? `Decide, ${count}+ open, ${unreadable} ${unreadable === 1 ? "chat" : "chats"} unreadable`
+        ? `Decide, ${count}+ open, ${reason}`
         : "Decide, count unavailable"
       : `Decide (${count})`;
   const showBadge = isUnknown || (count !== null && count > 0);
@@ -75,10 +79,11 @@ function readCollapsed(): Record<string, boolean> {
   return {};
 }
 
-export function ShellV2ProjectRail({ projects, decideCount, decideUnreadable = 0, folders, activeId, onProject, onNewProject, onSettings, onDecide, variant }: {
+export function ShellV2ProjectRail({ projects, decideCount, decideUnreadable = 0, decideIncomplete = false, folders, activeId, onProject, onNewProject, onSettings, onDecide, variant }: {
   projects: RailProject[];
   decideCount: number | null;
   decideUnreadable?: number;
+  decideIncomplete?: boolean;
   folders: FolderDef[];
   activeId: string | null;
   onProject: (id: string) => void;
@@ -249,7 +254,7 @@ export function ShellV2ProjectRail({ projects, decideCount, decideUnreadable = 0
   };
 
   const renderProject = (project: RailProject) => {
-    const { id, name, needsYou } = project;
+    const { id, name, needsYou, needsIncomplete = false } = project;
     const live = liveProjectState(link, project.state);
     const state = live.state;
     const railRunning = project.state === "asleep" ? 0 : project.running;
@@ -257,12 +262,23 @@ export function ShellV2ProjectRail({ projects, decideCount, decideUnreadable = 0
     const mark = cockpit ? undefined : marks.get(id.toLowerCase());
     const shortName = id.toLowerCase() === "slimedrift" && name === "SlimeDrift (Godot)" ? "SlimeDrift" : name;
     const status = live.text[0].toUpperCase() + live.text.slice(1);
+    const badgeDash = isDecideCountDash(needsYou, 0, needsIncomplete);
+    const badgeText = formatDecideCount(needsYou, 0, needsIncomplete);
+    const showBadge = badgeDash || (needsYou !== null && needsYou > 0);
     const title = needsYou === null
       ? `${name}: ${status}, count unknown`
-      : `${name}: ${status}${needsYou ? `, ${needsYou} need you` : ""}`;
+      : needsIncomplete
+        ? needsYou > 0
+          ? `${name}: ${status}, ${needsYou}+ need you (proposals incomplete)`
+          : `${name}: ${status}, count unavailable`
+        : `${name}: ${status}${needsYou ? `, ${needsYou} need you` : ""}`;
     const label = needsYou === null
       ? `${name}, count unknown, ${live.text}`
-      : `${name}, ${needsYou} need you, ${live.text}`;
+      : needsIncomplete
+        ? needsYou > 0
+          ? `${name}, ${needsYou}+ need you, ${live.text}`
+          : `${name}, count unavailable, ${live.text}`
+        : `${name}, ${needsYou} need you, ${live.text}`;
     const targetFolder = folders.find(folder => folder.name === project.folder);
     return (
       <div className="shell-v2-rail-project" key={id}>
@@ -306,8 +322,8 @@ export function ShellV2ProjectRail({ projects, decideCount, decideUnreadable = 0
             </span>
             <span className="shell-v2-rail-dot" />
             <WorkingSignal marker="dot" announce={false} running={railRunning} className="shell-v2-rail-working" testId="rail-working-signal" />
-            {(needsYou === null || needsYou > 0) && (
-              <span className="shell-v2-rail-badge" data-unknown={needsYou === null || undefined}>{needsYou === null ? "—" : needsYou}</span>
+            {showBadge && (
+              <span className="shell-v2-rail-badge" data-unknown={badgeDash || undefined}>{badgeText}</span>
             )}
           </span>
           <span className="shell-v2-rail-name">{shortName}</span>
@@ -422,14 +438,14 @@ export function ShellV2ProjectRail({ projects, decideCount, decideUnreadable = 0
           </div>
         </details>
         <span className="shell-v2-rail-spacer" aria-hidden="true" />
-        {canEdit && !skinOn && <RailDecide count={decideCount} unreadable={decideUnreadable} onDecide={onDecide} />}
+        {canEdit && !skinOn && <RailDecide count={decideCount} unreadable={decideUnreadable} incomplete={decideIncomplete} onDecide={onDecide} />}
         <button type="button" className="shell-v2-rail-gear" aria-label="Settings" title="Settings" onClick={onSettings}>{skinOn ? "Settings" : "⚙"}</button>
       </> : <div className="shell-v2-rail-utilities" role="group" aria-label="Cockpit utilities">
         {onNewProject && <button type="button" className="shell-v2-rail-new-project" title="New project"
           aria-label="New project" aria-haspopup="dialog" data-testid="shell-v2-new-project-btn"
           onClick={onNewProject}><UtilityIcon kind="new-project" /><span>New project</span></button>}
         {canEdit && <button type="button" onClick={() => openDialog({ kind: "create" })}>+ New folder</button>}
-        {canEdit && <RailDecide count={decideCount} unreadable={decideUnreadable} onDecide={onDecide} />}
+        {canEdit && <RailDecide count={decideCount} unreadable={decideUnreadable} incomplete={decideIncomplete} onDecide={onDecide} />}
         <details ref={phoneHint}
           onBlur={event => {
             if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;

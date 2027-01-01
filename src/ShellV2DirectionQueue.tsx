@@ -4,7 +4,7 @@ import { isCountedAttention, withoutChatDecisionMirrors } from "./attentionItems
 import { cockpitNeeds, cockpitNeedKinds, usePublishedExtras } from "./shellV2CockpitNeeds";
 import { isClosedMirrorRef, offerSourceRefAmbiguity, useClosedMirrorRefs, useTeamLogs } from "./closedMirrors";
 import { computeDecideCounts } from "./decideCounts";
-import { useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useOpenChatAsks } from "./chatAskStore";
+import { useChatAsksAuthoritative, useChatAsksOk, useChatAsksUnreadable, useChatAsksUnreadableByProject, useOpenChatAsks } from "./chatAskStore";
 import { DEMO } from "./demoFlag";
 import { demoLog } from "./demo";
 import { forgetRememberedChatAsk, useRememberedChatAsks } from "./decideLink";
@@ -15,9 +15,8 @@ import { BoringDecisionDesk, useDecisionKnown, useDecisionScope, useOpenDecision
 import { BoringInbox, chatAskMembersForView, InboxChatDecisions, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { DecisionCard, type ChatDecisionState } from "./DecisionCard";
 import { hasWaitingProposalsOwner } from "./BoringProposalsWaiting";
-import { isWaiting } from "./proposalsWaiting";
-import type { ApplyItem } from "./proposalApplyLogic";
-import { setProposalCounts, setProposalStatus, useProposalCounts, useProposalStatus } from "./proposalCounts";
+import { isWaiting, parsePendingProposalsReply } from "./proposalsWaiting";
+import { buildIncompleteProjectSet, mergeProposalIncompleteForTeams, pruneProposalReadiness, recordProposalComplete, registerProposalFetcher, setProposalCounts, useProposalCounts, useProposalLoadingActive, useProposalStatus, useProposalUnreadyKey } from "./proposalCounts";
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
@@ -35,12 +34,15 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
   const chatAsksAuthoritative = useChatAsksAuthoritative();
   const chatAsksOk = useChatAsksOk();
   const chatAsksUnreadable = useChatAsksUnreadable();
-  const proposals = useProposalCounts();
-  const proposalStatus = useProposalStatus();
-  const proposalsRef = useRef(proposals);
-  proposalsRef.current = proposals;
+  const chatAsksUnreadableByProject = useChatAsksUnreadableByProject();
   const teamIdsKey = views.map(view => view.team.id).join("|");
   const teamIds = useMemo(() => (teamIdsKey ? teamIdsKey.split("|") : []), [teamIdsKey]);
+  const proposals = useProposalCounts();
+  const proposalStatus = useProposalStatus(teamIds);
+  const proposalLoadingActive = useProposalLoadingActive(teamIds);
+  const proposalUnreadyKey = useProposalUnreadyKey(teamIds);
+  const proposalsRef = useRef(proposals);
+  proposalsRef.current = proposals;
   const logsByTeam = useTeamLogs(teamIds, { enabled: canDecide, demoFallback: DEMO ? demoLog : undefined });
   const closedMirrorRefsByProject = useClosedMirrorRefs(decisionsKnown, open, logsByTeam);
   useEffect(() => {
@@ -48,13 +50,14 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
     if (!teamIdsKey) {
       if (!hasWaitingProposalsOwner()) {
         setProposalCounts({});
-        setProposalStatus("ready");
+        pruneProposalReadiness([]);
       }
       return;
     }
     let alive = true;
     let ac: AbortController | null = null;
     const ids = teamIdsKey.split("|");
+    const unregisterFetcher = registerProposalFetcher(ids);
     const activeKeys = new Set(ids.map((id) => id.toLowerCase()));
     if (!hasWaitingProposalsOwner()) {
       const pruned: Record<string, number> = {};
@@ -62,6 +65,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
         if (activeKeys.has(k.toLowerCase())) pruned[k] = v;
       }
       setProposalCounts(pruned);
+      pruneProposalReadiness(ids);
     }
     const load = async () => {
       if (hasWaitingProposalsOwner()) return;
@@ -71,25 +75,39 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       const settled = await Promise.all(ids.map(async (teamId) => {
         try {
           const res = await fetch(`/__vibesquad/proposals/find?${new URLSearchParams({ teamId, pending: "1" })}`, { signal: controller.signal });
-          const body = await res.json().catch(() => null) as { ok?: boolean; items?: unknown } | null;
-          if (!res.ok || !body?.ok || !Array.isArray(body.items)) return null;
-          return { key: teamId.toLowerCase(), count: (body.items as ApplyItem[]).filter(isWaiting).length };
+          const body = await res.json().catch(() => null);
+          if (!res.ok) return null;
+          const parsed = parsePendingProposalsReply(body);
+          return {
+            teamId,
+            key: teamId.toLowerCase(),
+            count: parsed.items.filter(isWaiting).length,
+            complete: parsed.complete,
+            skippedLanes: parsed.skippedLanes,
+          };
         } catch {
           return null;
         }
       }));
       if (!alive || controller.signal.aborted || hasWaitingProposalsOwner()) return;
       const next: Record<string, number> = {};
-      let failed = false;
-      for (const entry of settled) {
+      const errorTeamIds: string[] = [];
+      const skippedByTeam: Record<string, string[]> = {};
+      const nowMs = Date.now();
+      settled.forEach((entry, index) => {
         if (!entry) {
-          failed = true;
-          continue;
+          errorTeamIds.push(ids[index]);
+          return;
         }
         if (entry.count > 0) next[entry.key] = entry.count;
-      }
+        if (!entry.complete || entry.skippedLanes.length > 0) {
+          skippedByTeam[entry.teamId] = entry.skippedLanes;
+        } else {
+          recordProposalComplete(entry.teamId, nowMs);
+        }
+      });
       setProposalCounts(next);
-      setProposalStatus(failed ? "error" : "ready");
+      mergeProposalIncompleteForTeams(ids, skippedByTeam, errorTeamIds.length > 0, errorTeamIds);
     };
     void load();
     const timer = window.setInterval(() => void load(), 15_000);
@@ -97,6 +115,7 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       alive = false;
       window.clearInterval(timer);
       ac?.abort();
+      unregisterFetcher();
     };
   }, [canDecide, teamIdsKey]);
   const published = usePublishedExtras();
@@ -268,15 +287,30 @@ export function useCockpitAttention(views: TeamView[], enabled: boolean, folders
       forgetAskSend(canonicalId);
     }
   }, [canDecide, forgettableKey, dismissedRev]);
-  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown: decisionsKnown && proposalStatus !== "error" && (!chatAsksAuthoritative || chatAsksOk), unreadableCount: chatAsksAuthoritative ? chatAsksUnreadable : 0 });
+  const decideCounts = computeDecideCounts({ decisions: open, views, folders, chatOffersByProject, proposalCounts: proposals, decisionsKnown: decisionsKnown && (!chatAsksAuthoritative || chatAsksOk), unreadableCount: chatAsksAuthoritative ? chatAsksUnreadable : 0 });
+  const proposalLoading = teamIds.length > 0 && proposalStatus === "loading" && proposalLoadingActive;
+  const proposalUnknown = teamIds.length > 0 && proposalStatus === "loading" && !proposalLoadingActive;
+  const incomplete = proposalStatus === "error"
+    || proposalStatus === "incomplete"
+    || proposalLoading
+    || proposalUnknown;
+  const incompleteProjects = useMemo(
+    () => buildIncompleteProjectSet(proposalStatus, teamIds, proposalUnreadyKey),
+    [proposalStatus, teamIds, proposalUnreadyKey],
+  );
   const counts = decideCounts.byProject;
   const total = canDecide ? decideCounts.total : 0;
   const unreadable = canDecide ? decideCounts.unreadableCount : 0;
+  const unreadableByProject = canDecide && chatAsksAuthoritative && unreadable > 0
+    ? chatAsksUnreadableByProject
+    : undefined;
+  const publishedIncomplete = canDecide ? incomplete : false;
+  const publishedLoading = canDecide ? proposalLoading : false;
   useEffect(() => {
-    publishAttention(canDecide ? { total, counts, unreadable } : null);
+    publishAttention(canDecide ? { total, counts, unreadable, unreadableByProject, incomplete: publishedIncomplete, incompleteProjects, loading: publishedLoading } : null);
   });
   useEffect(() => () => publishAttention(null), []);
-  return { canDecide, counts, decideCounts, items, now, observers, projects, queueOnly, total, unreadable };
+  return { canDecide, counts, decideCounts, items, now, observers, projects, queueOnly, total, unreadable, unreadableByProject, incomplete: publishedIncomplete, incompleteProjects, loading: publishedLoading };
 }
 
 export function DirectionQueueSummary({ counts, projectId, onOpen }: {

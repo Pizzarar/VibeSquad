@@ -1355,6 +1355,16 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
   };
   const seenIds = new Set<string>();
   const seenNoId = new Set<string>();
+  const laneNextLaneCounts = new Map<string, Set<string>>();
+  for (const item of comingItems) {
+    if (item.source !== "laneNext") continue;
+    const uid = low(clean(item.key.split(":").slice(2).join(":")));
+    const l = low(clean(item.lane === "_nolane" ? "" : item.lane));
+    if (!uid || !l) continue;
+    let set = laneNextLaneCounts.get(uid);
+    if (!set) { set = new Set(); laneNextLaneCounts.set(uid, set); }
+    set.add(l);
+  }
   for (const i of comingItems) {
     // Work already under way is not coming: a laneNext unit with status "running" only names a running row (via labels.unit).
     if (i.source === "laneNext" && low(clean(i.state)) === "running") continue;
@@ -1371,7 +1381,8 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     else text = featureName(i.title);
     if (!text) text = laneTitle(laneId) ? `Queued work in ${laneName.get(low(laneId))}` : "Queued work";
     const unitId = i.source === "laneNext" ? i.key.split(":").slice(2).join(":") : "";
-    if ((unitId && featureIds.has(low(unitId))) || (i.workId && featureIds.has(low(i.workId)))) continue;
+    const crossLaneUnit = Boolean(unitId && (laneNextLaneCounts.get(low(clean(unitId)))?.size ?? 0) > 1);
+    if ((!crossLaneUnit && unitId && featureIds.has(low(unitId))) || (i.workId && featureIds.has(low(i.workId)))) continue;
     // Deduplicate strictly by recorded identity so distinct promises/work/proposals/units sharing a title never vanish.
     const recIds: string[] = [];
     if (i.source === "promise" && entry) {
@@ -1398,7 +1409,11 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
       if (propId) recIds.push(`proposal:${propId}`, `promise:${propId}`);
     } else if (i.source === "laneNext" && unitId) {
       const uid = low(clean(unitId));
-      if (uid) recIds.push(`unit:${uid}`, `work:${uid}`);
+      const l = low(clean(laneId));
+      if (uid) {
+        if (crossLaneUnit && l) recIds.push(`unit:${l}:${uid}`);
+        else recIds.push(`unit:${uid}`, `work:${uid}`);
+      }
     }
     if (recIds.some(id => featureIds.has(id) || seenIds.has(id))) continue;
     if (!recIds.length) {

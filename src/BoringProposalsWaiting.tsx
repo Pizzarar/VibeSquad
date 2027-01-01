@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
-import { groupWaiting, isWaiting, mergeWaiting, visibleWaiting, waitingKey, type WaitingRow } from "./proposalsWaiting";
-import { setProposalCounts, setProposalStatus } from "./proposalCounts";
+import { formatCompleteAge, formatIncompleteProposalsNote, formatProposalsErrorNote, groupWaiting, isWaiting, mergeWaiting, parsePendingProposalsReply, visibleWaiting, waitingKey, type WaitingRow } from "./proposalsWaiting";
+import { mergeProposalIncompleteForTeams, pruneProposalReadiness, recordProposalComplete, registerProposalFetcher, setProposalCounts, useProposalCounts, useProposalLastCompleteAt } from "./proposalCounts";
 import type { ApplyItem } from "./proposalApplyLogic";
 import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
 import { useSkin } from "./useSkin";
@@ -12,11 +12,116 @@ let waitingOwnerMounts = 0;
 /** True while a BoringProposalsWaiting section is mounted and owns polling/local done/dismiss state. */
 export const hasWaitingProposalsOwner = () => waitingOwnerMounts > 0;
 
+function normalizePollTeamIds(teamIds: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of teamIds) {
+    const id = raw.trim();
+    const key = id.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(id);
+  }
+  return out.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+}
+
+/**
+ * Shared background pending-proposal poll for Classic shells where BoringProposalsWaiting is not mounted.
+ * Reuses proposalCounts, yields whenever a BoringProposalsWaiting instance is mounted, and skips restarting on project reorder.
+ */
+export function usePendingProposalsPoll(teamIds: readonly string[], enabled: boolean): void {
+  const normalizedIds = useMemo(() => normalizePollTeamIds(teamIds), [teamIds]);
+  const teamIdsKey = normalizedIds.join("|");
+  const proposals = useProposalCounts();
+  const proposalsRef = useRef(proposals);
+  proposalsRef.current = proposals;
+
+  useEffect(() => {
+    if (!enabled || typeof fetch !== "function") return;
+    if (!teamIdsKey) {
+      if (!hasWaitingProposalsOwner()) {
+        setProposalCounts({});
+        pruneProposalReadiness([]);
+      }
+      return;
+    }
+    let alive = true;
+    let ac: AbortController | null = null;
+    const ids = teamIdsKey.split("|");
+    const unregisterFetcher = registerProposalFetcher(ids);
+    const activeKeys = new Set(ids.map((id) => id.toLowerCase()));
+    if (!hasWaitingProposalsOwner()) {
+      const pruned: Record<string, number> = {};
+      for (const [k, v] of Object.entries(proposalsRef.current)) {
+        if (activeKeys.has(k.toLowerCase())) pruned[k] = v;
+      }
+      setProposalCounts(pruned);
+      pruneProposalReadiness(ids);
+    }
+    const load = async () => {
+      if (hasWaitingProposalsOwner()) return;
+      ac?.abort();
+      const controller = new AbortController();
+      ac = controller;
+      const settled = await Promise.all(ids.map(async (teamId) => {
+        try {
+          const res = await fetch(`/__vibesquad/proposals/find?${new URLSearchParams({ teamId, pending: "1" })}`, { signal: controller.signal });
+          const body = await res.json().catch(() => null);
+          if (!res.ok) return null;
+          const parsed = parsePendingProposalsReply(body);
+          return {
+            teamId,
+            key: teamId.toLowerCase(),
+            count: parsed.items.filter(isWaiting).length,
+            complete: parsed.complete,
+            skippedLanes: parsed.skippedLanes,
+          };
+        } catch {
+          return null;
+        }
+      }));
+      if (!alive || controller.signal.aborted || hasWaitingProposalsOwner()) return;
+      const next: Record<string, number> = {};
+      const errorTeamIds: string[] = [];
+      const skippedByTeam: Record<string, string[]> = {};
+      const nowMs = Date.now();
+      settled.forEach((entry, index) => {
+        if (!entry) {
+          errorTeamIds.push(ids[index]);
+          return;
+        }
+        if (entry.count > 0) next[entry.key] = entry.count;
+        if (!entry.complete || entry.skippedLanes.length > 0) {
+          skippedByTeam[entry.teamId] = entry.skippedLanes;
+        } else {
+          recordProposalComplete(entry.teamId, nowMs);
+        }
+      });
+      setProposalCounts(next);
+      mergeProposalIncompleteForTeams(ids, skippedByTeam, errorTeamIds.length > 0, errorTeamIds);
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), POLL_MS);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      ac?.abort();
+      unregisterFetcher();
+    };
+  }, [enabled, teamIdsKey]);
+}
+
 /** Every open, promised, not-yet-authorized proposal across the Squad's lanes (A1 pending list). Each row is an A2 card. */
-export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidden, targetedAskId, onWaitingChange }: {
+export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, laneNameOf, hideIncompleteNotice = false, reloadSeq = 0, onShowHidden, targetedAskId, onWaitingChange }: {
   teamIds: readonly string[];
   visibleIds: ReadonlySet<string>;
   nameOf?: (teamId: string) => string;
+  /** Resolve a lane id to its human title. */
+  laneNameOf?: (teamId: string, laneId: string) => string;
+  /** Suppress the inline incomplete/error notice when Decide already renders one for a targeted unknown proposal. */
+  hideIncompleteNotice?: boolean;
+  /** Increment to force a manual reload from a parent alert button. */
+  reloadSeq?: number;
   /** One tap to widen the project filter so hidden proposals show. */
   onShowHidden?: () => void;
   /** Targeted proposal askId (`proposal:<teamId>:<laneId>:<proposalId>`) from Build jump. */
@@ -28,6 +133,8 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   const plain = useSkin() && !phoneApproval;
   const [rows, setRows] = useState<WaitingRow[]>([]);
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [skippedByTeam, setSkippedByTeam] = useState<Record<string, string[]>>({});
+  const lastCompleteAt = useProposalLastCompleteAt(teamIds);
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
   const touched = useRef(new Set<string>());
   const key = teamIds.join("|");
@@ -43,14 +150,12 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     const settled = await Promise.all(teamIds.map(async (teamId) => {
       try {
         const res = await fetch(`/__vibesquad/proposals/find?${new URLSearchParams({ teamId, pending: "1" })}`, { signal: ac.signal });
-        let body: { ok?: boolean; error?: string; items?: unknown } | null = null;
+        let body: { ok?: boolean; error?: string; items?: unknown; complete?: unknown; skippedLanes?: unknown } | null = null;
         try { body = await res.json(); } catch { /* not JSON: reported below with the status */ }
         // "HTTP 200" is never a failure: a success status with the wrong body says what was wrong with the body.
         if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
-        if (!body) throw new Error("the reply was not JSON");
-        if (!body.ok) throw new Error(body.error ?? "the server refused the request");
-        if (!Array.isArray(body.items)) throw new Error("the reply had no proposal list");
-        return { teamId, items: (body.items as ApplyItem[]).filter(isWaiting) };
+        const parsed = parsePendingProposalsReply(body);
+        return { teamId, items: parsed.items.filter(isWaiting), complete: parsed.complete, skippedLanes: parsed.skippedLanes };
       } catch (e) {
         // Ignore aborted polls so superseded or unmounted requests never report an error.
         if (ac.signal.aborted) return { teamId };
@@ -60,21 +165,39 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     if (ac.signal.aborted) return;
     const fresh = settled.flatMap((s) => s.items?.map((i) => ({ ...i, teamId: s.teamId })) ?? []);
     const failed = new Set(settled.filter((s) => s.error).map((s) => s.teamId));
-    for (const t of settled) if (!t.error) resolved.current.add(t.teamId);
-    setProposalStatus(failed.size > 0 ? "error" : "ready");
+    const nextSkipped: Record<string, string[]> = {};
+    const nowMs = Date.now();
+    for (const s of settled) {
+      if (!s.error && s.items) {
+        resolved.current.add(s.teamId);
+        if (s.complete === false || (s.skippedLanes && s.skippedLanes.length > 0)) {
+          nextSkipped[s.teamId] = s.skippedLanes ?? [];
+        } else {
+          recordProposalComplete(s.teamId, nowMs);
+        }
+      }
+    }
+    setSkippedByTeam(nextSkipped);
+    mergeProposalIncompleteForTeams(teamIds, nextSkipped, failed.size > 0, [...failed]);
     setErrors(Object.fromEntries(settled.filter((s) => s.error).map((s) => [s.teamId, s.error!])));
     // A failed Squad keeps its last rows rather than flickering to zero.
     setRows((prev) => mergeWaiting(prev, [...prev.filter((r) => failed.has(r.teamId)), ...fresh], touched.current));
   }, [teamIds]);
 
   useEffect(() => {
-    // New Squads we have not heard from yet: not "all clear" until they answer. Polls and refreshes never go back to loading.
-    if (teamIds.some((t) => !resolved.current.has(t))) setProposalStatus("loading");
+    const unregisterFetcher = typeof fetch === "function" && teamIds.length > 0 ? registerProposalFetcher(teamIds) : () => {};
     void load(false);
     const h = window.setInterval(() => void load(false), POLL_MS);
-    return () => { window.clearInterval(h); abortRef.current?.abort(); };
+    return () => { window.clearInterval(h); abortRef.current?.abort(); unregisterFetcher(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
+
+  const lastReloadSeq = useRef(reloadSeq);
+  useEffect(() => {
+    if (reloadSeq === lastReloadSeq.current) return;
+    lastReloadSeq.current = reloadSeq;
+    void load(true);
+  }, [reloadSeq, load]);
 
   const [done, setDone] = useState<ReadonlySet<string>>(new Set());  // cards that no longer need action (authorized)
   const needs = useCallback((r: WaitingRow) => !done.has(waitingKey(r)), [done]);
@@ -84,22 +207,26 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     const byTeam: Record<string, number> = {};
     let total = 0;
     for (const r of rows) {
+      if (errors[r.teamId]) continue;
       if (dismissed.has(waitingKey(r)) || !needs(r)) continue;
       if (visibleIds.has(r.teamId.toLowerCase())) continue;
       byTeam[r.teamId] = (byTeam[r.teamId] ?? 0) + 1;
       total += 1;
     }
     return { byTeam, total };
-  }, [rows, visibleIds, dismissed, needs]);
+  }, [rows, errors, visibleIds, dismissed, needs]);
   const hidden = hiddenInfo.total;
   const groups = useMemo(() => groupWaiting(shown), [shown]);
   const doneRows = shown.filter((r) => !needs(r));
-  // Counts per Squad for the project pills and the Decide summary: every row that still needs action, filter-independent.
+  // Counts per Squad for the project pills and the Decide summary: every fresh row that still needs action, filter-independent.
   const byTeam = useMemo(() => {
     const out: Record<string, number> = {};
-    for (const r of rows) if (!dismissed.has(waitingKey(r)) && !done.has(waitingKey(r))) out[r.teamId.toLowerCase()] = (out[r.teamId.toLowerCase()] ?? 0) + 1;
+    for (const r of rows) {
+      if (errors[r.teamId]) continue;
+      if (!dismissed.has(waitingKey(r)) && !done.has(waitingKey(r))) out[r.teamId.toLowerCase()] = (out[r.teamId.toLowerCase()] ?? 0) + 1;
+    }
     return out;
-  }, [rows, dismissed, done]);
+  }, [rows, errors, dismissed, done]);
   useEffect(() => { setProposalCounts(byTeam); }, [byTeam]);
   useEffect(() => {
     onWaitingChange?.({ rows: shownNeeding, hiddenByTeam: hiddenInfo.byTeam, hidden: hiddenInfo.total, doneCount: doneRows.length });
@@ -129,24 +256,45 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   };
   const errorTeams = Object.keys(errors).filter((t) => visibleIds.has(t.toLowerCase()));
   const anyError = Object.keys(errors).length > 0;
-  if (shown.length === 0 && hidden === 0 && !anyError) return null;
+  const incompleteTeams = Object.keys(skippedByTeam);
+  const anyIncomplete = incompleteTeams.length > 0;
+  const isPartial = anyError || anyIncomplete;
+  const allSkippedLabels = incompleteTeams.flatMap((t) =>
+    skippedByTeam[t].map((lane) => {
+      const laneLabel = laneNameOf?.(t, lane) ?? lane;
+      return teamIds.length > 1 ? `${nameOf?.(t) ?? t}/${laneLabel}` : laneLabel;
+    }),
+  );
+  const freshShownCount = shownNeeding.filter((r) => !errors[r.teamId]).length;
+  const hasStaleShown = shownNeeding.some((r) => Boolean(errors[r.teamId]));
+  const countLabel = isPartial ? (freshShownCount > 0 ? `${freshShownCount}+` : "—") : shownNeeding.length;
+  if (shown.length === 0 && hidden === 0 && !anyError && !anyIncomplete) return null;
   return (
     <section className="boring-proposals-waiting" data-testid="boring-proposals-waiting" aria-label="Proposals waiting for you">
       <div className="boring-decision-section-head">
-        <h2 className="boring-decision-section-title">Proposals waiting for you · <span data-testid="boring-proposals-waiting-count">{anyError ? "—" : shownNeeding.length}</span></h2>
-        <button type="button" className="boring-decision-refresh" data-testid="boring-proposals-waiting-refresh" onClick={() => void load(true)}>{anyError ? "Retry" : "Refresh proposals"}</button>
+        <h2 className="boring-decision-section-title">Proposals waiting for you · <span data-testid="boring-proposals-waiting-count" title={isPartial && freshShownCount > 0 ? `At least ${freshShownCount}; some proposals couldn't be checked` : undefined}>{countLabel}</span></h2>
+        {!(hideIncompleteNotice && isPartial) && (
+          <button type="button" className="boring-decision-refresh" data-testid="boring-proposals-waiting-refresh" onClick={() => void load(true)}>{isPartial ? "Retry proposals" : "Refresh proposals"}</button>
+        )}
       </div>
       {hidden > 0 && (
         <p className="boring-decision-section-meta" data-testid="boring-proposals-waiting-hidden">
           {hidden} more in projects hidden by the filter.
         </p>
       )}
-      {anyError && errorTeams.length === 0 && (
-        <p role="alert" className="proposal-apply-error" data-testid="boring-proposals-waiting-error">Couldn't check proposals for some projects.</p>
+      {!hideIncompleteNotice && anyIncomplete && !anyError && (
+        <p role="status" className="proposal-apply-error" data-testid="boring-proposals-waiting-incomplete" data-last-complete-at={lastCompleteAt === null ? undefined : String(lastCompleteAt)}>
+          {formatIncompleteProposalsNote(allSkippedLabels, lastCompleteAt, Date.now(), { knownCount: freshShownCount, hasStaleRows: hasStaleShown })}
+        </p>
       )}
-      {errorTeams.map((t) => (
-        <p key={t} role="alert" className="proposal-apply-error" data-testid="boring-proposals-waiting-error">
-          Could not read proposals for {nameOf?.(t) ?? t}: {errors[t]}
+      {!hideIncompleteNotice && anyError && errorTeams.length === 0 && (
+        <p role="alert" className="proposal-apply-error" data-testid="boring-proposals-waiting-error" data-last-complete-at={lastCompleteAt === null ? undefined : String(lastCompleteAt)}>
+          {formatProposalsErrorNote(lastCompleteAt, Date.now(), { knownCount: freshShownCount, hasStaleRows: hasStaleShown })}
+        </p>
+      )}
+      {!hideIncompleteNotice && errorTeams.map((t) => (
+        <p key={t} role="alert" className="proposal-apply-error" data-testid="boring-proposals-waiting-error" data-last-complete-at={lastCompleteAt === null ? undefined : String(lastCompleteAt)}>
+          Couldn&apos;t read proposals in {nameOf?.(t) ?? t}. {shownNeeding.some((r) => r.teamId === t) ? "Showing cached proposals (may be out of date). " : ""}{lastCompleteAt === null ? "It hasn't loaded successfully yet." : `Last complete refresh ${formatCompleteAge(lastCompleteAt)}.`}
         </p>
       ))}
       {hidden > 0 && onShowHidden && (
@@ -157,12 +305,15 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
       {/* One flat keyed list under one parent: a card moving from waiting to "Just authorized" is reordered, never remounted (no lost Undo state). */}
       {[
         ...groups.filter((g) => g.rows.some(needs)).flatMap((g) => {
-          const n = g.rows.filter(needs).length;
+          const groupRows = g.rows.filter(needs);
+          const n = groupRows.filter((r) => !errors[r.teamId]).length;
+          const groupPartial = Boolean(skippedByTeam[g.teamId]?.length || errors[g.teamId]);
+          const groupCountLabel = groupPartial ? (n > 0 ? `${n}+` : "—") : n;
           return [
             <h3 key={`h:${g.teamId}`} className="boring-proposals-waiting-squad" data-testid={`boring-proposals-waiting-group-${g.teamId}`}>
-              {nameOf?.(g.teamId) ?? g.teamId} · <span data-testid={`boring-proposals-waiting-group-count-${g.teamId}`}>{n}</span> {n === 1 ? "proposal" : "proposals"}
+              {nameOf?.(g.teamId) ?? g.teamId} · <span data-testid={`boring-proposals-waiting-group-count-${g.teamId}`} title={groupPartial && n > 0 ? `At least ${n}; some proposals couldn't be checked` : undefined}>{groupCountLabel}</span> {n === 1 && !groupPartial ? "proposal" : "proposals"}
             </h3>,
-            ...g.rows.filter(needs).map(card),
+            ...groupRows.map(card),
           ];
         }),
         ...(doneRows.length > 0 ? [

@@ -215,7 +215,7 @@ function Lane({ lane, filter, now, selectedKey, onSelect, open, onToggle, live, 
   </div>;
 }
 
-export function TimelineBoardView({ board, projectName, projectId, now, filter, onFilter, selectedKey, onSelect, quietOpen, onQuietToggle, feed, onRetry, onAsk, onOpenAgent, onOpenTry, onClose, asOf, viewToggle, statusUnknown = false }: {
+export function TimelineBoardView({ board, projectName, projectId, now, filter, onFilter, selectedKey, onSelect, quietOpen, onQuietToggle, feed, onRetry, onAsk, onOpenAgent, onOpenTry, onClose, asOf, viewToggle, statusUnknown = false, proposalNote = null, proposalLastCompleteAt = null, extraProblems, retryLabel }: {
   board: TimelineBoard;
   projectName: string;
   projectId?: string;
@@ -239,6 +239,11 @@ export function TimelineBoardView({ board, projectName, projectId, now, filter, 
   viewToggle?: ReactNode;
   /** No scheduler snapshot, or the last read failed: the Active tile makes no live claim (same rule as the strip and the header). */
   statusUnknown?: boolean;
+  /** Optional single incomplete/error proposal message; suppresses the generic proposals line from feedStatus. */
+  proposalNote?: string | null;
+  proposalLastCompleteAt?: number | null;
+  extraProblems?: readonly string[];
+  retryLabel?: string;
 }) {
   const layout = layoutBoard(board, filter);
   // Folded sides the owner opened, as "<laneId>|<side>". Filtering or refreshing keeps them; only the lane list decides what shows.
@@ -299,6 +304,13 @@ export function TimelineBoardView({ board, projectName, projectId, now, filter, 
   const dash = (bucket: BoardBucket) => fs.waiting || !live || (!fs.known[bucket] && count(bucket) === 0);
   const allKnown = live && fs.known.active && fs.known.blocked && fs.known.coming;
   const quietWaiting = layout.quiet.reduce((sum, l) => sum + (l.waitingCount ?? 0), 0);
+  const noticeProblems = [
+    ...(proposalNote
+      ? fs.problems.filter(p => !p.startsWith("Some proposals couldn't load."))
+      : fs.problems),
+    ...(proposalNote ? [proposalNote] : []),
+    ...(extraProblems ?? []),
+  ];
   return <section className="tb" ref={rootRef} aria-label="Timeline board" data-testid="timeline-board" data-filter={filter ?? undefined}>
     <div className="tb-counts" role="group" aria-label="Filter by status">
       {asOf && <small className="tb-asof">{asOf}</small>}
@@ -328,11 +340,11 @@ export function TimelineBoardView({ board, projectName, projectId, now, filter, 
     {!fs.waiting && effectiveQuietOpen && layout.quiet.length > 0 && <ul className="tb-quiet-list" data-narrow={narrow || undefined} id="tb-quiet-list" aria-label={live ? "Idle lanes" : "Hidden lanes (status unknown)"}>{layout.quiet.map(l => l.waitingCount > 0
       ? <li key={l.laneId} className="tb-quiet-wait" title={l.name}><span>{l.name}</span><WaitingFold lane={l} open={open.has(`${l.laneId}|waiting`)} onToggle={() => toggleSide(l.laneId, "waiting")} compact projectId={projectId} /></li>
       : <li key={l.laneId} title={l.name}>{l.name}</li>)}</ul>}
-    {fs.problems.length > 0 && <div className="tb-notice" role="alert">
-      <span>{fs.problems.join(" ")}</span>
-      <button type="button" onClick={onRetry}>Retry</button>
+    {noticeProblems.length > 0 && <div className="tb-notice" role="alert" data-testid="timeline-board-notice" data-last-complete-at={proposalNote && proposalLastCompleteAt !== null ? String(proposalLastCompleteAt) : undefined}>
+      <span>{noticeProblems.join(" ")}</span>
+      <button type="button" onClick={onRetry}>{retryLabel ?? "Retry"}</button>
     </div>}
-    {fs.waiting && fs.problems.length === 0 && <p className="tb-note" role="status">Loading the board…</p>}
+    {fs.waiting && noticeProblems.length === 0 && <p className="tb-note" role="status">Loading the board…</p>}
     {filter && <p className="tb-note" role="status">Showing only {BUCKET_LABEL[filter]} · {live ? `${layout.hiddenByFilter} lanes have none.` : "status unknown."}{" "}
       <button type="button" onClick={() => onFilter(null)}>Show everything</button></p>}
     {!fs.waiting && live && fs.known.coming && board.totals.coming === 0 && !filter && <p className="tb-note" role="status" data-testid="timeline-coming-empty">

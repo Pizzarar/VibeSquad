@@ -89,7 +89,8 @@ test("idea-4083/4090: feed summary scope names awake projects when asleep is rev
   assert.match(desk, /const feedScope = asleepInView[\s\S]*?: activeFeedTotal === decideCounts\.total \? `\$\{itemLabel\}/);
   // "all projects" only when nothing is asleep
   assert.match(desk, /decideCounts\.asleepCount > 0 \? "awake" : "all"/);
-  // unreadable chats: same condition as the heading's +
-  assert.match(desk, /const feedPlus = decideCounts\.unreadableCount > 0 \? "\+" : ""/);
+  // unreadable chats or incomplete proposals: same condition as the heading's +
+  assert.match(desk, /const decidePartial = decideCounts\.unreadableCount > 0 \|\| countIncomplete;/);
+  assert.match(desk, /const feedPlus = decidePartial \? "\+" : "";/);
   assert.match(desk, /\$\{activeFeedTotal\}\$\{activeFeedTotal > 0 \? feedPlus : ""\} \$\{feedScope\}/);
 });

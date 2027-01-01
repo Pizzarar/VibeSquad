@@ -32,7 +32,7 @@ function setup(extra = {}, work = {}) {
 test("authorized promise with no work row is awaiting-start; no promise block, no entry", () => {
   const { promises, work } = scheduler.schedulerStatus(setup());
   assert.deepEqual(promises.find(x => x.proposalId === "p1"), { project: "site", lane: "art", proposalId: "p1", title: "Ship it", revision: 2,
-    authorizedAt: "2026-12-20T00:00:00Z", kind: "deliver", spendingLimit: { maxTokens: 5 }, deadlineAt: "2026-12-30T00:00:00Z", state: "awaiting-start", workIds: [] });
+    authorizedAt: "2026-12-20T00:00:00Z", kind: "deliver", spendingLimit: { maxTokens: 5 }, deadlineAt: "2026-12-30T00:00:00Z", state: "awaiting-start", workIds: [], unitIds: [] });
   assert.deepEqual(work, []);
   assert.equal(promises.some(x => x.proposalId === "p0"), false);
 });
@@ -167,4 +167,41 @@ test("filtering by a lane alias resolves through the registry; an exact id still
   assert.deepEqual(scheduler.schedulerStatus({ ...o, teamsConfig, readProposalsFn: rp, project: "site", lane: "art" }).promises.map(p => p.lane), ["design"]);
   const both = { teams: [{ id: "site", paths: [o.rootDir], lanes: [{ id: "design", aliases: ["art"] }, { id: "art" }] }] };
   assert.deepEqual(scheduler.schedulerStatus({ ...o, teamsConfig: both, readProposalsFn: rp, project: "site", lane: "art" }).promises.map(p => p.lane), ["art"]);
+});
+
+test("listPromises emits verified unitIds by exact workId equality and matching project+lane only", () => {
+  const dir = tmp("sched-promises-units-");
+  mkdirSync(join(dir, "studio-scheduler"), { recursive: true });
+  writeFileSync(join(dir, "studio-scheduler", "state.json"), JSON.stringify({
+    projects: {},
+    work: {
+      w1: { workId: "w1", project: "site", lane: "art", promiseRef: "proposal:p1", authRevision: 2, state: "active" },
+      w2: { workId: "w2", project: "site", lane: "art", promiseRef: "proposal:p1", authRevision: 2, state: "queued" },
+      wDone: { workId: "wDone", project: "site", lane: "art", promiseRef: "proposal:p1", authRevision: 2, state: "done" },
+    },
+    events: [], opLog: {}, opOrder: [], pending: {},
+    waves: {
+      site: {
+        wave: "w1", project: "site", lane: "art",
+        units: [
+          { id: "u-exact", workId: "w1" },
+          { id: "u-case-mismatch", workId: "W1" },
+          { id: "u-wrong-lane", workId: "w2", lane: "web" },
+          { id: "u-wrong-proj", workId: "w2", project: "other" },
+          { id: "u-done-work", workId: "wDone" },
+          { id: "u-exact", workId: "w1" },
+        ],
+      },
+      other: {
+        wave: "w2", project: "other", lane: "art",
+        units: [{ id: "u-other-proj", workId: "w1" }],
+      },
+    },
+  }));
+  const o = setup({ homeDir: dir });
+  const p = scheduler.schedulerStatus({ ...o, project: "site", lane: "art" }).promises.find(x => x.proposalId === "p1");
+  assert.deepEqual(p.workIds, ["w1", "w2"]);
+  assert.deepEqual(p.unitIds, ["u-exact"]);
+  const other = scheduler.schedulerStatus({ ...o, project: "other", lane: "art" }).promises.find(x => x.proposalId === "p9");
+  assert.deepEqual(other.unitIds, []);
 });

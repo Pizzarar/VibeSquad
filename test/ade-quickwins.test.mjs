@@ -180,8 +180,15 @@ test("item 5: unknown decision count does not look like zero in tab title or fav
   assert.equal(tabTitle(null), "(—) VibeSquad");
   assert.equal(tabTitle(0), "VibeSquad");
   assert.equal(tabTitle(3), "(3) VibeSquad");
+  assert.equal(tabTitle(0, undefined, 0, true), "(—) VibeSquad");
+  assert.equal(tabTitle(3, undefined, 0, true), "(3+) VibeSquad");
+  assert.equal(tabTitle(120, undefined, 0, true), "(99+) VibeSquad");
+  assert.equal(tabTitle(0, undefined, 0, false), "VibeSquad");
   const ui = read("src/QuickWinsUi.tsx");
   assert.doesNotMatch(ui, /published\.total\s*\?\?\s*0/);
   assert.doesNotMatch(ui, /local\.total\s*\?\?\s*0/);
-  assert.match(ui, /function paintFavicon\(count: number \| null(?:, unreadable = 0)?\)/);
+  assert.match(ui, /function paintFavicon\(count: number \| null(?:, unreadable = 0)?(?:, incomplete = false)?\)/);
+  assert.match(ui, /Boolean\(published\.incomplete\)/);
+  assert.match(ui, /tabTitle\(count, undefined, unreadable, incomplete\)/);
+  assert.match(ui, /paintFavicon\(count, unreadable, incomplete\)/);
 });

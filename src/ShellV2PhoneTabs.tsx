@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { AskText, type DecisionItem } from "./BoringDecisionDesk";
-import { formatDecideCount, isDecideCountDash } from "./decideCounts";
+import { formatDecideCount, isDecideCountDash, isProjectDecideIncomplete, projectUnreadableCount } from "./decideCounts";
 import { formatWaitingDuration, homeTryLabel } from "./homePortfolio";
 import { prepareMessage } from "./paseo";
 import { inkFor } from "./pixel";
@@ -30,11 +30,12 @@ const TAB_LABEL: Record<ShellV2PhoneTab | "Direction", string> = {
   Direction: "Needs you",
 };
 
-export function ShellV2PhoneTabs({ active, onPick, needsCount, needsUnreadable = 0, tryCount }: {
+export function ShellV2PhoneTabs({ active, onPick, needsCount, needsUnreadable = 0, needsIncomplete = false, tryCount }: {
   active: ShellV2PhoneTab;
   onPick: (tab: ShellV2PhoneTab) => void;
   needsCount: number | null;
   needsUnreadable?: number;
+  needsIncomplete?: boolean;
   tryCount?: TryBadgeCount;
 }) {
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
@@ -48,13 +49,17 @@ export function ShellV2PhoneTabs({ active, onPick, needsCount, needsUnreadable =
     event.currentTarget.querySelectorAll("button")[target]?.focus();
   }
 
-  const needsUnknown = isDecideCountDash(needsCount, needsUnreadable);
-  const needsBadge = formatDecideCount(needsCount, needsUnreadable);
+  const needsPartial = needsUnreadable > 0 || needsIncomplete;
+  const needsUnknown = isDecideCountDash(needsCount, needsUnreadable, needsIncomplete);
+  const needsBadge = formatDecideCount(needsCount, needsUnreadable, needsIncomplete);
+  const needsReason = needsUnreadable > 0
+    ? `${needsUnreadable} ${needsUnreadable === 1 ? "chat" : "chats"} unreadable`
+    : "proposals incomplete";
   const needsLabel = needsCount === null
     ? "Needs you, count unknown"
-    : needsUnreadable > 0
+    : needsPartial
       ? needsCount > 0
-        ? `Needs you, ${needsCount}+ open, ${needsUnreadable} ${needsUnreadable === 1 ? "chat" : "chats"} unreadable`
+        ? `Needs you, ${needsCount}+ open, ${needsReason}`
         : "Needs you, count unavailable"
       : needsCount > 0
         ? `Needs you, ${needsCount} open`
@@ -191,7 +196,7 @@ export function countToTry(digest: ReturnDigest | null | undefined): TryBadgeCou
 }
 
 export function ShellV2PhoneHome({
-  views, current, counts, needsTotal, needsUnreadable = 0, decisions, schedulerFresh = false, teamsLoaded = true, teamsError = false, onRetryTeams,
+  views, current, counts, needsTotal, needsUnreadable = 0, unreadableProjects, unreadableByProject, needsIncomplete = false, incompleteProjects, needsLoading, decisions, schedulerFresh = false, teamsLoaded = true, teamsError = false, onRetryTeams,
   onOpenProject, onOpenNeeds, onOpenTryItem, onOpenTryTab, onTryCountChange, now,
 }: {
   views: TeamView[];
@@ -199,6 +204,11 @@ export function ShellV2PhoneHome({
   counts: ReadonlyMap<string, number>;
   needsTotal: number | null;
   needsUnreadable?: number;
+  unreadableProjects?: ReadonlySet<string>;
+  unreadableByProject?: ReadonlyMap<string, number>;
+  needsIncomplete?: boolean;
+  incompleteProjects?: ReadonlySet<string>;
+  needsLoading?: boolean;
   decisions: DecisionItem[];
   schedulerFresh?: boolean;
   teamsLoaded?: boolean;
@@ -265,14 +275,28 @@ export function ShellV2PhoneHome({
   const shownTry = showAllTry ? tryRows : tryRows.slice(0, HOME_TRY_VISIBLE);
   const moreTry = tryRows.length - HOME_TRY_VISIBLE;
 
-  const needsUnknown = isDecideCountDash(needsTotal, needsUnreadable);
-  const needsBadgeText = formatDecideCount(needsTotal, needsUnreadable);
+  const unreadableProjectKeys = useMemo(() => {
+    if (!unreadableProjects || unreadableProjects.size === 0) return null;
+    const keys = new Set<string>();
+    for (const id of unreadableProjects) {
+      const key = id.trim().toLowerCase();
+      if (key) keys.add(key);
+    }
+    return keys.size > 0 ? keys : null;
+  }, [unreadableProjects]);
+
+  const needsUnknown = isDecideCountDash(needsTotal, needsUnreadable, needsIncomplete);
+  const needsBadgeText = formatDecideCount(needsTotal, needsUnreadable, needsIncomplete);
+  const needsPartial = !needsUnknown && (needsUnreadable > 0 || needsIncomplete);
+  const showChecking = needsTotal === null && (needsLoading ?? true);
 
   return <section className="phone-home" aria-label="Home" data-testid="phone-home">
     <div className="phone-home-kpi-strip" role="region" aria-label="Studio status">
       <button type="button" className="phone-home-kpi" data-tone={needsUnknown ? "unknown" : "pink"} data-unknown={needsUnknown || undefined} data-testid="phone-home-kpi-decide" onClick={() => onOpenNeeds()}>
         <span className="phone-home-kpi-num">{needsBadgeText}</span>
-        <span className="phone-home-kpi-label">to decide</span>
+        <span className="phone-home-kpi-label">
+          {needsUnknown ? <span className="vs-unknown" data-unknown="true">Count unavailable</span> : "to decide"}
+        </span>
       </button>
       <button type="button" className="phone-home-kpi" data-tone="amber" data-testid="phone-home-kpi-try" onClick={onOpenTryTab}>
         <span className="phone-home-kpi-num">{tryKpiNum}</span>
@@ -292,8 +316,10 @@ export function ShellV2PhoneHome({
         <span className="mock-rule" aria-hidden="true" />
         {(needsUnknown || (needsTotal !== null && needsTotal > 0)) && <span className="mock-chip" data-unknown={needsUnknown || undefined}>{needsBadgeText}</span>}
       </div>
-      {needsTotal === null ? (
+      {showChecking ? (
         <p className="phone-home-muted" role="status">Checking what needs you…</p>
+      ) : needsTotal === null ? (
+        <p className="phone-home-muted" data-state="unknown">Count unavailable — some proposals couldn&apos;t be checked.</p>
       ) : sortedDecisions.length > 0 ? (
         <>
           <div className="phone-home-list">
@@ -314,7 +340,7 @@ export function ShellV2PhoneHome({
               </button>;
             })}
           </div>
-          {(needsTotal > Math.min(sortedDecisions.length, HOME_DECIDE_VISIBLE)) && (
+          {(needsTotal > Math.min(sortedDecisions.length, HOME_DECIDE_VISIBLE) || needsPartial) && (
             <button type="button" className="mock-b2 phone-home-more-btn" onClick={() => onOpenNeeds()}>
               See all {needsBadgeText} in Needs you
             </button>
@@ -324,12 +350,18 @@ export function ShellV2PhoneHome({
         <div className="phone-home-card">
           <div className="phone-home-card-body">
             <span className="phone-home-card-title">
-              {needsUnreadable > 0 ? `${needsTotal}+ items wait` : `${needsTotal} ${needsTotal === 1 ? "item waits" : "items wait"}`} for your answer
+              {needsPartial
+                ? `${needsBadgeText} items wait`
+                : `${needsTotal} ${needsTotal === 1 ? "item waits" : "items wait"}`} for your answer
             </span>
-            <span className="phone-home-card-meta">Open Needs you to review and answer.</span>
+            <span className="phone-home-card-meta">
+              {needsPartial ? "Some proposals couldn't be checked. Open Needs you to review." : "Open Needs you to review and answer."}
+            </span>
           </div>
           <button type="button" className="mock-b1" onClick={() => onOpenNeeds()}>Open</button>
         </div>
+      ) : needsUnknown ? (
+        <p className="phone-home-muted" data-state="unknown">Count unavailable — some proposals couldn&apos;t be checked.</p>
       ) : (
         <p className="phone-home-muted">Nothing needs you right now.</p>
       )}
@@ -403,7 +435,18 @@ export function ShellV2PhoneHome({
         <div className="phone-home-list">
           {views.map(({ team, running, needsYou }) => {
             const name = team.name || team.id;
-            const projNeeds = needsUnknown || needsTotal === null ? null : counts.get(team.id.toLowerCase()) ?? needsYou;
+            const projectKey = team.id.toLowerCase();
+            const projCount = needsTotal === null ? null : (counts.get(projectKey) ?? needsYou);
+            const projectIncomplete = isProjectDecideIncomplete(needsIncomplete, incompleteProjects, projectKey);
+            // Only scope global unreadable counts when explicit per-project unreadable attribution is provided.
+            // Missing/empty/partial attribution and proposal-only incompleteProjects fail closed to conservative unknown.
+            const projectUnreadable = unreadableByProject !== undefined
+              ? projectUnreadableCount(needsUnreadable, unreadableByProject, projectKey)
+              : needsUnreadable > 0 && (!unreadableProjectKeys || unreadableProjectKeys.has(projectKey))
+                ? needsUnreadable
+                : 0;
+            const projDash = isDecideCountDash(projCount, projectUnreadable, projectIncomplete);
+            const projFormatted = formatDecideCount(projCount, projectUnreadable, projectIncomplete);
             const tileBg = team.color || "var(--panel-hi)";
             const tileInk = team.color ? inkFor(team.color) : "var(--text)";
             const isCurrent = current === team.id;
@@ -419,11 +462,11 @@ export function ShellV2PhoneHome({
                   </span>
                   {" · "}
                   <span
-                    data-state={projNeeds === null ? "unknown" : projNeeds > 0 ? "attn" : "idle"}
+                    data-state={projDash ? "unknown" : projCount! > 0 ? "attn" : "idle"}
                     data-testid="phone-home-project-needs"
-                    aria-label={projNeeds === null ? `Can't check what needs you in ${name}` : undefined}
+                    aria-label={projDash ? `Can't check what needs you in ${name}` : undefined}
                   >
-                    {projNeeds === null ? "Count unavailable" : `${projNeeds} need you`}
+                    {projDash ? "Count unavailable" : `${projFormatted} need you`}
                   </span>
                 </p>
               </div>

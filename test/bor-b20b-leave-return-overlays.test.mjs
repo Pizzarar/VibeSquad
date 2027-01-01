@@ -167,6 +167,7 @@ for (const theme of ["dark", "light"]) {
           await checkContrast(away);
           const count = station.getByTestId("boring-decisions-nav-count");
           await station.getByRole("button", { name: /^Decide, \d+ open(, refresh failed)?$/ }).waitFor();
+          assert.match((await count.textContent()).trim(), /^· \d+$/);
           await checkContrast(count);
           await station.getByRole("button", { name: "Search (Ctrl+K)" }).click();
           const palette = page.getByRole("dialog", { name: "Command palette" });

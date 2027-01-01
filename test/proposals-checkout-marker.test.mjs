@@ -1,0 +1,216 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  applyToProposal,
+  assertAuthorizedPromise,
+  authorizeProposalBuild,
+  findProposals,
+  laneHasAuthorizedPromise,
+  readLaneProposals,
+  setProposalPromise,
+  upsertProposal,
+} from "../server/proposals.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+
+const home = process.env.VIBESQUAD_HOME;
+const owner = { kind: "owner", id: "owner" };
+const promise = {
+  kind: "deliver",
+  direction: "Ship",
+  accountableLead: "lead",
+  acceptanceScene: "Open",
+  completionCondition: "Works",
+  spendingLimit: { maxMinutes: 10 },
+};
+const source = { sourceRef: "message:rn-1/1", text: "Ship it", kind: "deliver" };
+
+function seedAuthorized(root, baseDir, teamId, laneId, title = "Auth proposal") {
+  const { proposal } = applyToProposal(teamId, laneId, { ...source, title }, owner, root, baseDir);
+  setProposalPromise(teamId, laneId, proposal.id, promise, owner, root, baseDir);
+  authorizeProposalBuild(teamId, laneId, { proposalId: proposal.id, revision: 2 }, owner, root, baseDir);
+  return proposal.id;
+}
+
+test("subfolder checkout with .git dir or file in an ancestor is accepted by findProposals", () => {
+  const root = mkdtempSync(join(home, "marker-sub-"));
+  const repoRoot = join(root, "repo");
+  const subDir = join(repoRoot, "apps", "web");
+  const wtRoot = join(root, "wt");
+  const wtSubDir = join(wtRoot, "packages", "ui");
+  mkdirSync(join(repoRoot, ".git"), { recursive: true });
+  mkdirSync(subDir, { recursive: true });
+  mkdirSync(wtSubDir, { recursive: true });
+  writeFileSync(join(wtRoot, ".git"), "gitdir: /somewhere/repo/.git/worktrees/wt\n");
+
+  const { proposal: p1 } = upsertProposal("alpha", "web", { id: "prop-web1", title: "Web", status: "open", promise }, owner, root, subDir);
+  const { proposal: p2 } = upsertProposal("alpha", "ui", { id: "prop-ui1", title: "UI", status: "open", promise }, owner, root, wtSubDir);
+
+  const res = findProposals("alpha", [
+    { laneId: "web", baseDir: subDir },
+    { laneId: "ui", baseDir: wtSubDir },
+    { laneId: "empty", baseDir: subDir },
+  ], null, root, { skipMissingBase: true });
+  assert.deepEqual(res.items.map((i) => [i.laneId, i.proposal.id]), [
+    ["web", p1.id],
+    ["ui", p2.id],
+  ]);
+  assert.equal("skippedLanes" in res, false);
+});
+
+test("symlink .git in a subfolder fails closed and does not walk past to an ancestor .git", () => {
+  const root = mkdtempSync(join(home, "marker-sym-"));
+  const repoRoot = join(root, "repo");
+  const realGit = join(root, "real-git");
+  const subDir = join(repoRoot, "sub");
+  const okDir = join(repoRoot, "ok");
+  mkdirSync(join(repoRoot, ".git"), { recursive: true });
+  mkdirSync(realGit, { recursive: true });
+  mkdirSync(subDir, { recursive: true });
+  mkdirSync(okDir, { recursive: true });
+  symlinkSync(realGit, join(subDir, ".git"));
+
+  const partial = findProposals("alpha", [
+    { laneId: "ok", baseDir: okDir },
+    { laneId: "sym", baseDir: subDir },
+  ], null, root, { skipMissingBase: true });
+  assert.deepEqual(partial.items, []);
+  assert.deepEqual(partial.skippedLanes, ["sym"]);
+
+  assert.throws(
+    () => findProposals("alpha", [
+      { laneId: "ok", baseDir: okDir },
+      { laneId: "sym", baseDir: subDir },
+    ], "prop-1", root, { skipMissingBase: true }),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+});
+
+test("worktree .git file checkout is accepted by findProposals and assertAuthorizedPromise", () => {
+  const root = mkdtempSync(join(home, "marker-wt-"));
+  const wtDir = join(root, "wt");
+  mkdirSync(wtDir, { recursive: true });
+  writeFileSync(join(wtDir, ".git"), "gitdir: /somewhere/repo/.git/worktrees/wt\n");
+
+  const id = seedAuthorized(root, wtDir, "alpha", "art", "WT auth");
+  assert.equal(assertAuthorizedPromise("alpha", "art", id, root, wtDir).authorized, true);
+  assert.equal(laneHasAuthorizedPromise(readLaneProposals("alpha", "art", root, wtDir)), true);
+  const found = findProposals("alpha", [{ laneId: "art", baseDir: wtDir }], id, root);
+  assert.equal(found.authorizationState, "authorized");
+});
+
+test("vanished checkout dir fails closed, is never authorized, and shows as skipped/incomplete in owner pending list", async () => {
+  const root = mkdtempSync(join(home, "marker-missing-"));
+  const repoRoot = join(root, "repo");
+  const okDir = join(repoRoot, "ok");
+  const goneDir = join(repoRoot, "gone");
+  mkdirSync(join(repoRoot, ".git"), { recursive: true });
+  mkdirSync(okDir, { recursive: true });
+  mkdirSync(goneDir, { recursive: true });
+
+  const id = seedAuthorized(root, goneDir, "alpha", "gone", "Vanished auth");
+  upsertProposal("alpha", "ok", { id: "prop-ok1", title: "OK", status: "open", promise }, owner, root, okDir);
+  assert.equal(assertAuthorizedPromise("alpha", "gone", id, root, goneDir).authorized, true);
+
+  rmSync(goneDir, { recursive: true, force: true });
+
+  const auth = assertAuthorizedPromise("alpha", "gone", id, root, goneDir);
+  assert.equal(auth.authorized, false);
+  assert.equal(auth.reason, "proposal_not_found");
+
+  assert.throws(
+    () => findProposals("alpha", [{ laneId: "gone", baseDir: goneDir }], null, root, { skipMissingBase: true }),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+  assert.throws(
+    () => findProposals("alpha", [{ laneId: "ok", baseDir: okDir }, { laneId: "gone", baseDir: goneDir }], "prop-ok1", root, { skipMissingBase: true }),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+
+  // Owner pending HTTP list skips the vanished lane and reports complete: false + skippedLanes.
+  const devices = [{
+    id: "owner",
+    role: "owner",
+    allowedTeams: ["alpha"],
+    tokenHash: createHash("sha256").update("fixture-marker-owner").digest("hex"),
+  }];
+  writeFileSync(join(home, "devices.json"), JSON.stringify({ devices }));
+  const teamsFile = join(root, "teams.json");
+  const prevTeamsFile = process.env.VIBESQUAD_TEAMS_FILE;
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  writeFileSync(teamsFile, JSON.stringify({
+    teams: [{ id: "alpha", name: "Alpha", paths: [okDir], lanes: [{ id: "ok", paths: [okDir] }, { id: "gone", paths: [goneDir] }] }],
+  }));
+  try {
+    const api = createVibesquadMiddleware(root, { verifyAgent: async () => null });
+    const get = async (query) => {
+      const req = {
+        url: "/__vibesquad/proposals/find?" + query,
+        method: "GET",
+        headers: { host: "localhost", "x-vs-device-token": "fixture-marker-owner" },
+        socket: { localAddress: "127.0.0.1" },
+      };
+      const res = { setHeader() {}, end(body) { this.body = JSON.parse(body); } };
+      await api(req, res, () => assert.fail("route fell through"));
+      return res;
+    };
+    const pendingRes = await get("teamId=alpha&pending=1");
+    assert.equal(pendingRes.statusCode, 200);
+    assert.equal(pendingRes.body.ok, true);
+    assert.equal(pendingRes.body.complete, false);
+    assert.deepEqual(pendingRes.body.skippedLanes, ["gone"]);
+    assert.deepEqual(pendingRes.body.items.map((i) => [i.laneId, i.proposal.id]), [["ok", "prop-ok1"]]);
+
+    const explicitRes = await get("teamId=alpha&proposalId=prop-ok1");
+    assert.equal(explicitRes.statusCode, 409);
+    assert.equal(explicitRes.body.code, "PROPOSALS_UNREADABLE");
+  } finally {
+    if (prevTeamsFile === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
+    else process.env.VIBESQUAD_TEAMS_FILE = prevTeamsFile;
+  }
+});
+
+test("unreadable proposals file (parse error and permission error) fails closed everywhere", (t) => {
+  const root = mkdtempSync(join(home, "marker-unreadable-"));
+  const repoDir = join(root, "repo");
+  mkdirSync(join(repoDir, ".git"), { recursive: true });
+  const laneDir = join(repoDir, "docs", "lanes", "art");
+  mkdirSync(laneDir, { recursive: true });
+  const file = join(laneDir, "PROPOSALS.json");
+
+  writeFileSync(file, "{not-json");
+  assert.equal(readLaneProposals("alpha", "art", root, repoDir).unreadable, true);
+  const badJsonAuth = assertAuthorizedPromise("alpha", "art", "prop-1", root, repoDir);
+  assert.equal(badJsonAuth.authorized, false);
+  assert.equal(badJsonAuth.reason, "store_unreadable");
+  assert.throws(
+    () => findProposals("alpha", [{ laneId: "art", baseDir: repoDir }], null, root, { skipMissingBase: true }),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+
+  // Permission error (skipped when running as root, since root bypasses chmod 000).
+  if (typeof process.getuid === "function" && process.getuid() === 0) return;
+  writeFileSync(file, JSON.stringify({ schemaVersion: 1, laneId: "art", updatedAt: "", proposals: [] }));
+  chmodSync(file, 0o000);
+  t.after(() => chmodSync(file, 0o600));
+  assert.equal(readLaneProposals("alpha", "art", root, repoDir).unreadable, true);
+  const eaccesAuth = assertAuthorizedPromise("alpha", "art", "prop-1", root, repoDir);
+  assert.equal(eaccesAuth.authorized, false);
+  assert.equal(eaccesAuth.reason, "store_unreadable");
+  assert.throws(
+    () => findProposals("alpha", [{ laneId: "art", baseDir: repoDir }], null, root, { skipMissingBase: true }),
+    (err) => err.statusCode === 409 && err.code === "PROPOSALS_UNREADABLE",
+  );
+});
+
+test("normal Apply and authorize succeed on a non-git checkout via readLaneProposals and assertAuthorizedPromise", () => {
+  const root = mkdtempSync(join(home, "marker-nongit-"));
+  const id = seedAuthorized(root, undefined, "alpha", "art", "Non-git auth");
+  const auth = assertAuthorizedPromise("alpha", "art", id, root);
+  assert.equal(auth.authorized, true);
+  assert.equal(auth.promiseId, id);
+  assert.equal(laneHasAuthorizedPromise(readLaneProposals("alpha", "art", root)), true);
+});

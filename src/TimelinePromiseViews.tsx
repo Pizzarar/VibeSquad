@@ -13,6 +13,7 @@ import {
   type RefObject,
 } from "react";
 import { ImageLightbox } from "./ImageLightbox";
+import { PromisePartsProgress } from "./PromisePartsProgress";
 import {
   buildDonutSlices,
   countDonePieces,
@@ -1631,7 +1632,7 @@ export function PromiseMapView({
   const drawerRef = useRef<HTMLElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const [canvasEl, setCanvasEl] = useState<HTMLDivElement | null>(null);
-  const lastTriggerRef = useRef<string | null>(null);
+  const lastTriggerRef = useRef<{ source: "map" | "parallel"; id: string } | null>(null);
   const wasOpenRef = useRef(false);
   const groups = useMemo(() => promiseGroupsWithParts(promise), [promise]);
   const { ready, total } = countReadyParts(promise.parts);
@@ -1651,11 +1652,14 @@ export function PromiseMapView({
   });
 
   const restoreFocus = () => {
-    const id = lastTriggerRef.current;
-    if (id) {
+    const trigger = lastTriggerRef.current;
+    if (trigger) {
+      const selector = trigger.source === "parallel"
+        ? `[data-pv-parallel-btn="${CSS.escape(trigger.id)}"]`
+        : `[data-pv-part-btn="${CSS.escape(trigger.id)}"]`;
       window.requestAnimationFrame(() => {
         wrapRef.current
-          ?.querySelector<HTMLButtonElement>(`[data-pv-part-btn="${CSS.escape(id)}"]`)
+          ?.querySelector<HTMLButtonElement>(selector)
           ?.focus(phone ? { preventScroll: true } : undefined);
       });
     }
@@ -1805,14 +1809,29 @@ export function PromiseMapView({
       />
 
       <div className="pv-map-promise-col">
-        <div className="pv-promise-card" data-pv-promise-card>
-          <span className="pv-eyebrow">The promise</span>
-          <h1 className="pv-promise-card-title">{promise.title}</h1>
-          {promise.detail && <p className="pv-promise-card-detail">{promise.detail}</p>}
-          <div className="pv-promise-kpi" data-testid="pv-promise-count">
-            <span className="mock-px-kpi pv-kpi-big">{ready} of {total}</span>
-            <span className="pv-kpi-sub">parts ready to check</span>
+        <div className="ppp-map-col-stack">
+          <div className="pv-promise-card" data-pv-promise-card>
+            <span className="pv-eyebrow">The promise</span>
+            <h1 className="pv-promise-card-title">{promise.title}</h1>
+            {promise.detail && <p className="pv-promise-card-detail">{promise.detail}</p>}
+            <div className="pv-promise-kpi" data-testid="pv-promise-count">
+              <span className="mock-px-kpi pv-kpi-big">{ready} of {total}</span>
+              <span className="pv-kpi-sub">parts ready to check</span>
+            </div>
           </div>
+          {!phone && (
+            <PromisePartsProgress
+              parts={promise.parts}
+              workingUnavailable={workingUnavailable}
+              selectedPartId={detailOpen ? selectedPartId : null}
+              variant="column"
+              detailRegionId="pv-map-detail-panel"
+              onDrilldown={(id) => {
+                lastTriggerRef.current = { source: "parallel", id };
+                onOpenPart(id);
+              }}
+            />
+          )}
         </div>
       </div>
 
@@ -1851,7 +1870,7 @@ export function PromiseMapView({
                     aria-pressed={isSelected}
                     aria-label={partAccessibleLabel(part, workingUnavailable)}
                     onClick={() => {
-                      lastTriggerRef.current = part.id;
+                      lastTriggerRef.current = { source: "map", id: part.id };
                       onOpenPart(part.id);
                     }}
                   >
@@ -1925,6 +1944,24 @@ export function PromiseMapView({
       </div>
 
       {phone && (
+        <div className="ppp-dock-wrap-map">
+          <PromisePartsProgress
+            parts={promise.parts}
+            workingUnavailable={workingUnavailable}
+            selectedPartId={detailOpen ? selectedPartId : null}
+            variant="dock"
+            defaultExpanded={false}
+            inert={Boolean(selectedPart)}
+            detailRegionId="pv-map-detail-panel"
+            onDrilldown={(id) => {
+              lastTriggerRef.current = { source: "parallel", id };
+              onOpenPart(id);
+            }}
+          />
+        </div>
+      )}
+
+      {phone && (
         <div className="pv-map-controls" data-pv-map-controls role="group" aria-label="Map zoom controls" data-testid="pv-map-controls">
           <button
             type="button"
@@ -1960,6 +1997,7 @@ export function PromiseMapView({
           />
           <aside
             ref={drawerRef}
+            id="pv-map-detail-panel"
             tabIndex={-1}
             className="pv-map-drawer"
             role="region"
@@ -2025,7 +2063,7 @@ export function PromiseDonutView({
   const detailRef = useRef<HTMLElement | null>(null);
   const sheetRef = useRef<HTMLElement | null>(null);
   const sheetCloseBtnRef = useRef<HTMLButtonElement | null>(null);
-  const lastTriggerRef = useRef<string | null>(null);
+  const lastTriggerRef = useRef<{ source: "donut" | "parallel"; id: string } | null>(null);
   const wasSheetOpenRef = useRef(false);
   const { ready, total } = countReadyParts(promise.parts);
   const useListLabels = phone || donutUsesListLabels(promise.parts.length);
@@ -2061,10 +2099,13 @@ export function PromiseDonutView({
   const spriteSize = promise.parts.length > 24 ? 22 : 40;
 
   const restoreDonutFocus = () => {
-    const id = lastTriggerRef.current;
-    if (id) {
+    const trigger = lastTriggerRef.current;
+    if (trigger) {
+      const selector = trigger.source === "parallel"
+        ? `[data-pv-parallel-btn="${CSS.escape(trigger.id)}"]`
+        : `[data-pv-donut-trigger="${CSS.escape(trigger.id)}"]`;
       window.requestAnimationFrame(() => {
-        wrapRef.current?.querySelector<HTMLButtonElement>(`[data-pv-donut-trigger="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+        wrapRef.current?.querySelector<HTMLButtonElement>(selector)?.focus({ preventScroll: true });
       });
     }
   };
@@ -2109,8 +2150,8 @@ export function PromiseDonutView({
   }, [sheetPart]);
 
   // U4: On phone/narrow stacked layout, tapping a part opens the detail sheet (in phone mode) or brings detail into view.
-  const handlePickPart = (partId: string, openSheet = false) => {
-    lastTriggerRef.current = partId;
+  const handlePickPart = (partId: string, openSheet = false, source: "donut" | "parallel" = "donut") => {
+    lastTriggerRef.current = { source, id: partId };
     if (phone && openSheet && onOpenPart) {
       onOpenPart(partId);
       return;
@@ -2248,6 +2289,18 @@ export function PromiseDonutView({
           )}
 
           {slices.length > 0 && (
+            <PromisePartsProgress
+              parts={promise.parts}
+              workingUnavailable={workingUnavailable}
+              selectedPartId={selectedPart?.id ?? null}
+              variant="dock"
+              defaultExpanded={false}
+              detailRegionId="pv-donut-sheet-panel"
+              onDrilldown={(id) => handlePickPart(id, true, "parallel")}
+            />
+          )}
+
+          {slices.length > 0 && (
             <nav className="pv-phone-parts-grid" aria-label={`Parts of ${promise.title}`} data-testid="pv-donut-part-list">
               <div className="pv-phone-parts-head">
                 <span>All parts ({slices.length})</span>
@@ -2301,6 +2354,7 @@ export function PromiseDonutView({
             />
             <aside
               ref={sheetRef}
+              id="pv-donut-sheet-panel"
               tabIndex={-1}
               className="pv-map-drawer pv-phone-sheet"
               role="region"
@@ -2436,6 +2490,30 @@ export function PromiseDonutView({
             </div>
           </div>
 
+          {allPromises && allPromises.length > 1 ? (
+            <PromisePartsProgress
+              parts={promise.parts}
+              workingUnavailable={workingUnavailable}
+              selectedPartId={selectedPart?.id ?? null}
+              variant="strip"
+              defaultExpanded={false}
+              detailRegionId="pv-donut-detail-panel"
+              onDrilldown={(id) => handlePickPart(id, false, "parallel")}
+            />
+          ) : (
+            <div className="ppp-donut-single">
+              <PromisePartsProgress
+                parts={promise.parts}
+                workingUnavailable={workingUnavailable}
+                selectedPartId={selectedPart?.id ?? null}
+                variant="strip"
+                defaultExpanded
+                detailRegionId="pv-donut-detail-panel"
+                onDrilldown={(id) => handlePickPart(id, false, "parallel")}
+              />
+            </div>
+          )}
+
           {allPromises && allPromises.length > 1 && onPickPromise && onSortModeChange && (
             <DonutPromiseNav
               promises={allPromises}
@@ -2493,7 +2571,12 @@ export function PromiseDonutView({
           </nav>
         )}
 
-        <aside className="pv-donut-detail-col" ref={detailRef} aria-label="Selected part">
+        <aside
+          id="pv-donut-detail-panel"
+          className="pv-donut-detail-col"
+          ref={detailRef}
+          aria-label="Selected part"
+        >
           {selectedPart ? (
             <PromisePartDetail part={selectedPart} light={light} workingUnavailable={workingUnavailable} />
           ) : (
@@ -2552,6 +2635,9 @@ export function TimelinePromiseView({
   gitStatus = null,
   updatedAtMs = null,
   onRetry,
+  proposalNotice = null,
+  proposalLastCompleteAt = null,
+  onRetryProposals,
   phone = false,
   promiseSwitch,
 }: {
@@ -2565,6 +2651,9 @@ export function TimelinePromiseView({
   workingUnavailable?: boolean;
   gitStatus?: PromiseGitStatus | null;
   updatedAtMs?: number | null;
+  proposalNotice?: string | null;
+  proposalLastCompleteAt?: number | null;
+  onRetryProposals?: () => void;
   onRetry: () => void;
   phone?: boolean;
   promiseSwitch?: ReactNode;
@@ -2784,8 +2873,18 @@ export function TimelinePromiseView({
           )}
         </div>
 
-        {(refreshFailed || workingUnavailable || changesStale) && (
+        {(refreshFailed || workingUnavailable || changesStale || proposalNotice) && (
           <div className="pv-phone-notices">
+            {proposalNotice && (
+              <div className="pv-refresh-notice pv-phone-refresh-notice" role="status" data-testid="pv-proposals-incomplete" data-last-complete-at={proposalLastCompleteAt === null ? undefined : String(proposalLastCompleteAt)}>
+                <span className="pv-refresh-notice-text">{proposalNotice}</span>
+                {onRetryProposals && (
+                  <button type="button" className="pv-phone-inline-retry" data-testid="pv-proposals-retry" onClick={onRetryProposals}>
+                    Retry proposals
+                  </button>
+                )}
+              </div>
+            )}
             {workingUnavailable && (
               <span className="pv-workers-unavailable" data-testid="pv-workers-unavailable" role="status">
                 Could not load who is working
@@ -2806,7 +2905,7 @@ export function TimelinePromiseView({
           </div>
         )}
 
-        {error && !activePromise && (
+      {error && !activePromise && (
           <div className="pv-state-box pv-state-error" role="alert" data-testid="pv-error">
             <p>{error}</p>
             <button type="button" className="pv-retry-btn" onClick={onRetry}>
@@ -2952,6 +3051,22 @@ export function TimelinePromiseView({
           {promiseSwitch ?? <PromiseViewSwitch mode={mode} onChange={onModeChange} />}
         </div>
       </div>
+
+      {proposalNotice && (
+        <div
+          className="pv-refresh-notice"
+          role="status"
+          data-testid="pv-proposals-incomplete"
+          data-last-complete-at={proposalLastCompleteAt === null ? undefined : String(proposalLastCompleteAt)}
+        >
+          <span className="pv-refresh-notice-text">{proposalNotice}</span>
+          {onRetryProposals && (
+            <button type="button" data-testid="pv-proposals-retry" onClick={onRetryProposals}>
+              Retry proposals
+            </button>
+          )}
+        </div>
+      )}
 
       {error && !activePromise && (
         <div className="pv-state-box pv-state-error" role="alert" data-testid="pv-error">

@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { computeDecideCounts, formatDecideCount, isDecideCountDash, unreadableChatsCopy } from "../src/decideCounts.ts";
+import { computeDecideCounts, decideHeadingLabel, formatDecideCount, isDecideCountDash, unreadableChatsCopy } from "../src/decideCounts.ts";
 import { tabTitle } from "../src/quickwins.ts";
 import { clearDecideTarget, getDecideTarget, openDecideAt } from "../src/decideLink.ts";
 
@@ -237,4 +237,14 @@ test("Solid288 1b/12: unreadableCount formats as '3+', grey dash when 0 known, a
   assert.equal(tabTitle(120, "VibeSquad", 1), "(99+) VibeSquad");
   assert.equal(tabTitle(null, "VibeSquad", 0), "(—) VibeSquad");
   assert.equal(tabTitle(0, "VibeSquad", 0), "VibeSquad");
+});
+
+test("bug-4792 L2: 3 chat asks + loading incomplete formats as 3+ and heading says 3+ asks need you", () => {
+  assert.equal(formatDecideCount(3, 0, true), "3+");
+  assert.equal(isDecideCountDash(3, 0, true), false);
+  assert.equal(isDecideCountDash(0, 0, true), true);
+  assert.equal(decideHeadingLabel(3, 0, true), "3+ asks need you");
+  assert.equal(decideHeadingLabel(1, 0, true), "1+ asks need you");
+  assert.equal(decideHeadingLabel(3, 0, false), "3 asks need you");
+  assert.equal(tabTitle(3, "VibeSquad", 0, true), "(3+) VibeSquad");
 });

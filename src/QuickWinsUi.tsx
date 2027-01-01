@@ -13,7 +13,7 @@ import { DEMO } from "./demoFlag";
 import { demoLog } from "./demo";
 import { useRememberedChatAsks } from "./decideLink";
 import { dismissedVersion, subscribeDismissed } from "./pinActions";
-import { useProposalCounts } from "./proposalCounts";
+import { useProposalCounts, useProposalLoadingActive, useProposalStatus } from "./proposalCounts";
 import { usePublishedAttention } from "./shellV2AttentionCounts";
 import {
   BASE_TITLE,
@@ -33,12 +33,12 @@ let originalHref: string | null = null;
 let dottedHref: string | null = null;
 let unknownHref: string | null = null;
 
-function paintFavicon(count: number | null, unreadable = 0) {
+function paintFavicon(count: number | null, unreadable = 0, incomplete = false) {
   const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (!link) return;
   originalHref ??= link.href;
   const origType = "image/x-icon";
-  const unknown = isDecideCountDash(count, unreadable);
+  const unknown = isDecideCountDash(count, unreadable, incomplete);
   if (!unknown && count !== null && count <= 0) {
     if (link.href !== originalHref) {
       link.href = originalHref;
@@ -93,6 +93,8 @@ export function useAttentionTitle(views: readonly TeamView[]) {
   const published = usePublishedAttention();
   const teamIdsKey = views.map((v) => v.team.id).join("|");
   const teamIds = useMemo(() => (teamIdsKey ? teamIdsKey.split("|") : []), [teamIdsKey]);
+  const proposalStatus = useProposalStatus(teamIds);
+  const proposalLoadingActive = useProposalLoadingActive(teamIds);
   const logsByTeam = useTeamLogs(teamIds, { enabled: !published && teamIds.length > 0, demoFallback: DEMO ? demoLog : undefined });
   const closedMirrorRefsByProject = useClosedMirrorRefs(decisionsKnown, openDecisions, logsByTeam);
   const chatOffersByProject = useMemo(
@@ -108,12 +110,17 @@ export function useAttentionTitle(views: readonly TeamView[]) {
     decisionsKnown: decisionsKnown && (!chatAsksAuthoritative || chatAsksOk),
     unreadableCount: chatAsksAuthoritative ? chatAsksUnreadable : 0,
   });
+  // Loading is transient only while a live proposal fetcher covers an unsettled Squad; with no fetcher it settles to unknown (never a false 0).
+  const localLoading = teamIds.length > 0 && proposalStatus === "loading" && proposalLoadingActive;
+  const localUnknown = teamIds.length > 0 && proposalStatus === "loading" && !proposalLoadingActive;
+  const localIncomplete = teamIds.length > 0 && (proposalStatus === "error" || proposalStatus === "incomplete" || localLoading || localUnknown);
   const count: number | null = published ? published.total : local.total;
   const unreadable: number = published ? (published.unreadable ?? 0) : local.unreadableCount;
+  const incomplete: boolean = published ? Boolean(published.incomplete) : localIncomplete;
   useEffect(() => {
-    document.title = tabTitle(count, undefined, unreadable);
-    paintFavicon(count, unreadable);
-  }, [count, unreadable]);
+    document.title = tabTitle(count, undefined, unreadable, incomplete);
+    paintFavicon(count, unreadable, incomplete);
+  }, [count, unreadable, incomplete]);
   useEffect(
     () => () => {
       document.title = BASE_TITLE;

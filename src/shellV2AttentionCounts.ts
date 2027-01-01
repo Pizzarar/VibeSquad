@@ -8,7 +8,15 @@ import { useSyncExternalStore } from "react";
  *  - Needs you (right column): this project's open chat offers and decisions only. A different, project-scoped list.
  * useCockpitAttention publishes the snapshot; surfaces that live outside its tree read it here.
  */
-export type AttentionSnapshot = { total: number | null; counts: ReadonlyMap<string, number>; unreadable?: number };
+export type AttentionSnapshot = {
+  total: number | null;
+  counts: ReadonlyMap<string, number>;
+  unreadable?: number;
+  unreadableByProject?: ReadonlyMap<string, number>;
+  incomplete?: boolean;
+  incompleteProjects?: ReadonlySet<string>;
+  loading?: boolean;
+};
 
 export function attentionBadges(snapshot: AttentionSnapshot | null, projectId: string | null) {
   if (!snapshot) return null;
@@ -28,9 +36,34 @@ export function decideBadgeCount(snapshot: AttentionSnapshot | null, projectId: 
 let current: AttentionSnapshot | null = null;
 const listeners = new Set<() => void>();
 
+function sameSet(a?: ReadonlySet<string>, b?: ReadonlySet<string>): boolean {
+  if (a === b) return true;
+  if (!a && !b) return true;
+  if (!a || !b) return (a?.size ?? 0) === 0 && (b?.size ?? 0) === 0;
+  if (a.size !== b.size) return false;
+  for (const v of a) if (!b.has(v)) return false;
+  return true;
+}
+
+function sameNumberMap(a?: ReadonlyMap<string, number>, b?: ReadonlyMap<string, number>): boolean {
+  if (a === b) return true;
+  const aSize = a?.size ?? 0;
+  const bSize = b?.size ?? 0;
+  if (aSize !== bSize) return false;
+  if (aSize === 0) return true;
+  for (const [k, v] of a!) if (b!.get(k) !== v) return false;
+  return true;
+}
+
 export function publishAttention(next: AttentionSnapshot | null) {
   if (current === next) return;
-  if (current && next && current.total === next.total && (current.unreadable ?? 0) === (next.unreadable ?? 0) && current.counts.size === next.counts.size
+  if (current && next && current.total === next.total
+    && (current.unreadable ?? 0) === (next.unreadable ?? 0)
+    && sameNumberMap(current.unreadableByProject, next.unreadableByProject)
+    && Boolean(current.incomplete) === Boolean(next.incomplete)
+    && Boolean(current.loading) === Boolean(next.loading)
+    && sameSet(current.incompleteProjects, next.incompleteProjects)
+    && current.counts.size === next.counts.size
     && [...next.counts].every(([id, count]) => current!.counts.get(id) === count)) return;
   current = next;
   listeners.forEach(listener => listener());

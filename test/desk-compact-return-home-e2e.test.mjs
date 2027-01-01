@@ -46,6 +46,7 @@ for (const theme of ["dark", "light"]) for (const [width, height] of sizes) {
         case "/__vibesquad/health": return route.fulfill({ json: { localAccess: "owner" } });
         case "/__vibesquad/log": return route.fulfill({ json: [] });
         case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: decisions, agentsOk: true } });
+        case "/__vibesquad/proposals/find": return route.fulfill({ json: { ok: true, items: [], complete: true } });
         case "/__vibesquad/return": return route.fulfill({ json: { ok: true, since, generatedAt, studioBudget: null, projects } });
         default: return route.fulfill({ status: 404, json: {} });
       }
@@ -113,6 +114,7 @@ test("Restoring a Discovery result beyond the Try cap expands Try and focuses it
       case "/__vibesquad/health": return route.fulfill({ json: { localAccess: "owner" } });
       case "/__vibesquad/log": return route.fulfill({ json: [] });
       case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: [], agentsOk: true } });
+      case "/__vibesquad/proposals/find": return route.fulfill({ json: { ok: true, items: [], complete: true } });
       case "/__vibesquad/return": return route.fulfill({ json: { ok: true, since, generatedAt, studioBudget: null, projects: [restoreProject] } });
       default: return route.fulfill({ status: 404, json: {} });
     }

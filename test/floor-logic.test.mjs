@@ -469,21 +469,19 @@ test("map header counts always match visible tiles and live tiles say Live once"
     ]),
   ];
   const m = build({ status, views });
-  const sum =
-    m.counts.live +
-    m.counts.moving +
-    m.counts.blocked +
-    m.counts.needs +
-    m.counts.builtNotLive +
-    m.counts.next;
-  assert.equal(sum, m.counts.total);
+  // Map tiles remain partitioned by tileState (Live/Blocked/Needs/Ready(built-not-live)/Next-tile),
+  // while header counts.moving and counts.next (+ nextSplit) match the deduped work-item drilldowns (idea-4809).
   assert.equal(m.counts.total, m.mapTiles.length);
-  assert.equal(m.counts.live, m.mapTiles.filter((t) => t.tone === "live").length);
-  assert.equal(m.counts.moving, m.mapTiles.filter((t) => ["building", "checking", "rework"].includes(t.tone)).length);
-  assert.equal(m.counts.blocked, m.mapTiles.filter((t) => t.tone === "blocked").length);
-  assert.equal(m.counts.needs, m.mapTiles.filter((t) => t.tone === "needs").length);
-  assert.equal(m.counts.builtNotLive, m.mapTiles.filter((t) => t.tone === "built").length);
-  assert.equal(m.counts.next, m.mapTiles.filter((t) => t.tone === "planned" || t.tone === "approved").length);
+  assert.equal(m.counts.live, m.mapTiles.filter((t) => t.tileState === "live").length);
+  assert.equal(m.counts.blocked, m.mapTiles.filter((t) => t.tileState === "blocked").length);
+  assert.equal(m.counts.needs, m.mapTiles.filter((t) => t.tileState === "needs").length);
+  assert.equal(m.counts.builtNotLive, m.mapTiles.filter((t) => t.tileState === "ready").length);
+  assert.equal(m.counts.moving, m.moving.length);
+  assert.equal(m.counts.moving, 3);
+  assert.equal(m.counts.next, m.nextSplit.counts.ready);
+  assert.equal(m.counts.next, m.nextSplit.ready.length);
+  assert.equal(m.counts.nextSplit.total, m.nextUp.length);
+  assert.equal(m.counts.next, 1);
 
   const liveTile = m.mapTiles.find((t) => t.title.toLowerCase() === "bait shed");
   assert.ok(liveTile && liveTile.isLive);
@@ -2116,22 +2114,30 @@ test("round 7 H1: captured live-data Next count excludes Landed, Live, Built, Re
   const timing = buildFeatureTimelineTiming({ status: scheduler, projectId: "vibesquad", pending: [], views, now, history: scheduler.history ?? null });
   const m = buildFloorModel({ timing, groupsExtra: { status: scheduler, projectId: "vibesquad", views, history: scheduler.history ?? null }, status: scheduler, projectId: "vibesquad", views, promises: promisesData.promises ?? [], now, disconnected: false, lastSyncedMs: now - 2000 });
 
-  assert.equal(m.counts.next, 18);
+  // idea-4809 + idea-4829: captured 12-27 snapshot has no unitIds on its 7 promises,
+  // so those 7 unlinked promises classify as unknown rather than ready (5 confirmed ready laneNext rows remain).
+  assert.equal(m.counts.next, 5);
+  assert.equal(m.counts.nextSplit.ready, 5);
+  assert.equal(m.counts.nextSplit.held, 55);
+  assert.equal(m.counts.nextSplit.waiting, 0);
+  assert.equal(m.counts.nextSplit.owner, 0);
+  assert.equal(m.counts.nextSplit.unknown, 7);
+  assert.equal(m.counts.nextSplit.total, m.nextUp.length);
+  assert.equal(m.counts.next, m.nextSplit.ready.length);
   assert.equal(m.counts.live, 54);
-  assert.equal(m.counts.moving, 0);
+  assert.equal(m.counts.moving, m.moving.length);
+  assert.equal(m.counts.moving, 1);
   assert.equal(m.counts.blocked, 10);
   assert.equal(m.counts.needs, 0);
   assert.equal(m.counts.builtNotLive, 0);
   const nextTiles = m.mapTiles.filter((t) => t.tileState === "next");
-  assert.equal(nextTiles.length, m.counts.next);
   for (const t of nextTiles) {
     assert.equal(isForbiddenNextStatus(t.statusText), false, `Tile "${t.title}" with status "${t.statusText}" must not be counted in Next`);
   }
   assert.equal(m.mapTiles.find((t) => t.title === "Calm Restarts S5")?.tileState, "landed");
   assert.equal(m.mapTiles.find((t) => t.title === "Storybook works from an Obsidian vault")?.tileState, "landed");
-  // Every header count matches tileState directly, not visual tone.
+  // Live, Blocked, Needs, and built-not-live keep tileState meanings; Moving and Next match their deduped lists.
   assert.equal(m.counts.live, m.mapTiles.filter((t) => t.tileState === "live").length);
-  assert.equal(m.counts.moving, m.mapTiles.filter((t) => t.tileState === "moving").length);
   assert.equal(m.counts.blocked, m.mapTiles.filter((t) => t.tileState === "blocked").length);
   assert.equal(m.counts.needs, m.mapTiles.filter((t) => t.tileState === "needs").length);
   assert.equal(m.counts.builtNotLive, m.mapTiles.filter((t) => t.tileState === "ready").length);

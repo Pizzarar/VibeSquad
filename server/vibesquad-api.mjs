@@ -1560,19 +1560,44 @@ function handleProposalFind(req, res, caller, rootDir) {
     if (!owner && visible.length !== 1) return sendJson(res, 403, { ok: false, error: "forbidden" });
 
     const lanes = [];
+    const skippedLanes = [];
+    const pendingList = owner && proposalId === null;
+    for (const lane of visible) {
+      if (typeof lane.id !== "string" || !/^[A-Za-z0-9_-]+$/.test(lane.id)) {
+        return sendJson(res, 409, { ok: false, error: "Cannot resolve proposal lane", code: "PROPOSALS_UNREADABLE" });
+      }
+    }
     for (const lane of visible) {
       // Give the resolver only this exact lane. Never substitute the team checkout
       // for an unavailable lane checkout, or the dev root for a configured project.
       const hasLanePath = lane.path || lane.paths?.length;
       const scopedTeam = { id: teamId, lanes: [lane], paths: hasLanePath ? [] : team.paths };
       const baseDir = hasLanePath || team.paths?.length ? laneWorkingDir(teamId, lane.id, rootDir, [scopedTeam]) : rootDir;
-      if (!baseDir || typeof lane.id !== "string" || !/^[A-Za-z0-9_-]+$/.test(lane.id)) {
+      if (!baseDir) {
+        // For owner pending=1 listings, skip missing/offline lane checkouts so one bad lane
+        // doesn't hide pending promises from healthy lanes.
+        if (pendingList) {
+          skippedLanes.push(lane.id);
+          continue;
+        }
         return sendJson(res, 409, { ok: false, error: "Cannot resolve proposal lane", code: "PROPOSALS_UNREADABLE" });
       }
       lanes.push({ laneId: lane.id, baseDir });
     }
-    const result = findProposals(teamId, lanes, proposalId, rootDir);
-    return sendFor(req, res, 200, { ok: true, ...result }, rootDir);
+    if (skippedLanes.length && !lanes.length) {
+      return sendJson(res, 409, { ok: false, error: "Cannot resolve proposal lane", code: "PROPOSALS_UNREADABLE" });
+    }
+    const result = findProposals(teamId, lanes, proposalId, rootDir, { skipMissingBase: pendingList });
+    const allSkipped = [...skippedLanes, ...(result.skippedLanes ?? [])];
+    if (allSkipped.length && allSkipped.length >= visible.length) {
+      return sendJson(res, 409, { ok: false, error: "Cannot resolve proposal lane", code: "PROPOSALS_UNREADABLE" });
+    }
+    const payload = pendingList
+      ? allSkipped.length
+        ? { ok: true, items: result.items, complete: false, skippedLanes: allSkipped }
+        : { ok: true, items: result.items, complete: true }
+      : { ok: true, ...result };
+    return sendFor(req, res, 200, payload, rootDir);
   } catch (e) {
     if ([404, 409].includes(e?.statusCode)) return sendJson(res, e.statusCode, { ok: false, error: e.message, code: e.code });
     return sendCaughtError(req, res, e, "proposal lookup", { rootDir });

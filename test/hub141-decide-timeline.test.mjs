@@ -188,20 +188,56 @@ test("B3: ShellV2DirectionQueue proposal poll drops projects leaving views and c
   const countsStore = `
     let counts = {};
     let status = "loading";
+    let incomplete = null;
+    let lastComplete = {};
+    let readiness = {};
     export const getProposalCounts = () => counts;
     export const getProposalStatus = () => status;
+    export const getProposalReadiness = () => readiness;
     export const setProposalCounts = (next) => { counts = next; };
     export const useProposalCounts = () => counts;
     export const setProposalStatus = (next) => { status = next; };
     export const useProposalStatus = () => status;
-    export const __resetCounts = () => { counts = {}; status = "loading"; };
+    export const registerProposalFetcher = () => () => {};
+    export const useProposalLoadingActive = () => true;
+    export const getUnreadyTeamIds = (ids) => ids.map((id) => id.toLowerCase()).filter((k) => readiness[k] !== "ready");
+    export const useProposalUnreadyKey = (ids) => getUnreadyTeamIds(ids).join("|");
+    export const buildIncompleteProjectSet = (proposalStatus, teamIds, unreadyKey) => {
+      const out = new Set();
+      if (proposalStatus === "error") for (const id of teamIds) { const k = id.toLowerCase(); if (k) out.add(k); }
+      else if ((proposalStatus === "incomplete" || proposalStatus === "loading") && unreadyKey) for (const id of unreadyKey.split("|")) if (id) out.add(id);
+      return out;
+    };
+    export const setProposalIncomplete = (next) => { incomplete = next; };
+    export const useProposalIncomplete = () => incomplete;
+    export const recordProposalComplete = (id, at = Date.now()) => { const k = id.toLowerCase(); if (!lastComplete[k] || at > lastComplete[k]) lastComplete[k] = at; };
+    export const getProposalLastCompleteAt = (ids) => { let min = null; for (const id of ids) { const ts = lastComplete[id.toLowerCase()]; if (typeof ts !== "number") return null; min = min === null ? ts : Math.min(min, ts); } return min; };
+    export const useProposalLastCompleteAt = (ids) => getProposalLastCompleteAt(ids);
+    export const pruneProposalReadiness = (activeTeamIds) => {
+      const keep = new Set(activeTeamIds.map((id) => id.toLowerCase()));
+      for (const k of Object.keys(readiness)) if (!keep.has(k)) delete readiness[k];
+      if (Object.keys(readiness).length === 0) status = "loading";
+    };
+    export const mergeProposalIncompleteForTeams = (ids, skippedByTeam, hasError, errorTeamIds = []) => {
+      if (!ids.length) return;
+      const errSet = new Set(errorTeamIds.map((t) => t.toLowerCase()));
+      for (const id of ids) {
+        const k = id.toLowerCase();
+        readiness[k] = errSet.has(k) ? "error" : (skippedByTeam?.[id]?.length ? "incomplete" : "ready");
+      }
+      const hasAnyError = hasError || errSet.size > 0;
+      const skippedLanes = Object.values(skippedByTeam ?? {}).flat();
+      incomplete = skippedLanes.length > 0 ? { skippedLanes, skippedByTeam, lastCompleteAt: null } : null;
+      status = hasAnyError ? "error" : skippedLanes.length > 0 ? "incomplete" : "ready";
+    };
+    export const __resetCounts = () => { counts = {}; status = "loading"; incomplete = null; lastComplete = {}; readiness = {}; };
   `;
   writeFileSync(join(dir, "proposalCounts.mjs"), countsStore);
   stub("shellV2AttentionCounts.mjs", "export const publishAttention = () => {};");
   stub("attentionItems.mjs", "export const isCountedAttention = () => true; export const matchesChatDecision = () => false; export const withoutChatDecisionMirrors = (x) => x;");
   stub("shellV2CockpitNeeds.mjs", "export const cockpitNeeds = () => []; export const cockpitNeedKinds = () => ({ offer: 0, attention: 0 }); export const usePublishedExtras = () => null;");
   stub("closedMirrors.mjs", "export const isClosedMirrorRef = () => false; export const offerSourceRefAmbiguity = () => ({ shared: new Set(), duplicateSummary: new Set() }); export const useClosedMirrorRefs = () => new Map(); export const useTeamLogs = () => new Map();");
-  stub("chatAskStore.mjs", "export const buildLocalChatOffersByProject = () => new Map(); export const useOpenChatAsks = () => []; export const useChatAsksAuthoritative = () => false; export const useChatAsksOk = () => false; export const useChatAsksUnreadable = () => 0; export const setServerChatAsks = () => {}; export const resetServerChatAsksForTest = () => {};");
+  stub("chatAskStore.mjs", "export const buildLocalChatOffersByProject = () => new Map(); export const useOpenChatAsks = () => []; export const useChatAsksAuthoritative = () => false; export const useChatAsksOk = () => false; export const useChatAsksUnreadable = () => 0; export const useChatAsksUnreadableByProject = () => new Map(); export const setServerChatAsks = () => {}; export const resetServerChatAsksForTest = () => {};");
   writeFileSync(join(dir, "decideCounts.mjs"), transformSync("decideCounts.ts", readFileSync(join(ROOT, "src", "decideCounts.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/([A-Za-z0-9_-]+)(?:\.ts)?"/g, 'from "./$1.mjs"'));
   stub("demoFlag.mjs", "export const DEMO = false;");
   stub("useSkin.mjs", `export const useSkin = () => false;`); // the old look, which these tests cover
@@ -214,7 +250,7 @@ test("B3: ShellV2DirectionQueue proposal poll drops projects leaving views and c
   stub("BoringInbox.mjs", "export const BoringInbox = () => null; export const chatAskMembersForView = () => []; export const InboxChatDecisions = () => null; export const needsYouRows = () => [];");
   stub("DecisionCard.mjs", "export const DecisionCard = () => null;");
   stub("BoringProposalsWaiting.mjs", "export const hasWaitingProposalsOwner = () => false;");
-  stub("proposalsWaiting.mjs", "export const isWaiting = () => true;");
+  stub("proposalsWaiting.mjs", "export const isWaiting = () => true; export const parsePendingProposalsReply = (b) => ({ items: b?.items ?? [], complete: b?.complete !== false, skippedLanes: b?.skippedLanes ?? [] });");
   stub("skyZonesLogic.mjs", "export const skyZonesFor = () => ({ overlord: { member: null } });");
   stub("userName.mjs", "export const useDeviceRole = () => 'owner'; export const useLocalReadOnly = () => false;");
   stub("boringFolders.mjs", "export const isViewAsleep = () => false;");
@@ -248,13 +284,14 @@ test("B3: ShellV2DirectionQueue proposal poll drops projects leaving views and c
     await hooks.__flush();
     assert.deepEqual(pc.getProposalCounts(), { alpha: 2, beta: 2 });
 
-    // Step 2: beta leaves views -> beta must be dropped.
+    // Step 2: beta leaves views -> beta must be dropped from counts AND readiness.
     hooks.__reset();
     useCockpitAttention([v("alpha")], true, []);
     await hooks.__flush();
     assert.deepEqual(pc.getProposalCounts(), { alpha: 2 }, "project leaving views must be dropped from proposalCounts");
+    assert.deepEqual(pc.getProposalReadiness(), { alpha: "ready" }, "project leaving views must be dropped from readiness");
 
-    // Step 3: alpha fetch fails -> must not keep stale count as current; status becomes error; decideCounts.total becomes null (unknown).
+    // Step 3: alpha fetch fails -> must not keep stale count as current; status becomes error; incomplete=true formats 0 known as "—" (lower-bound contract).
     failAlpha = true;
     hooks.__reset();
     useCockpitAttention([v("alpha")], true, []);
@@ -263,7 +300,10 @@ test("B3: ShellV2DirectionQueue proposal poll drops projects leaving views and c
     assert.equal(pc.getProposalStatus(), "error");
     hooks.__reset();
     const res = useCockpitAttention([v("alpha")], true, []);
-    assert.equal(res.decideCounts.total, null, "unknown proposal status must surface as total=null (—)");
+    assert.equal(res.incomplete, true, "error proposal status must set incomplete=true");
+    assert.equal(res.total, 0, "0 known items when proposals failed");
+    const dc = await import(pathToFileURL(join(dir, "decideCounts.mjs")).href);
+    assert.equal(dc.formatDecideCount(res.total, res.unreadable, res.incomplete), "—", "0 known + incomplete must format as em-dash (—)");
   } finally {
     globalThis.fetch = prevFetch;
     globalThis.window = prevWin;
@@ -286,8 +326,8 @@ test("B4: read-only device gets no answer controls on BoringDecisionDesk", async
   stub("userName.mjs", `export const getDeviceRole = () => globalThis.__b4Role; export const getLocalReadOnly = () => globalThis.__b4ReadOnly;`);
   stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
   stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null; export const useGrantKeyGuard = () => ({});");
-  stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
-  stub("chatAskStore.mjs", "export const buildLocalChatOffersByProject = () => new Map(); export const useOpenChatAsks = () => []; export const useChatAsksAuthoritative = () => false; export const useChatAsksOk = () => false; export const useChatAsksUnreadable = () => 0; export const setServerChatAsks = () => {}; export const resetServerChatAsksForTest = () => {};");
+  stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {}; export const useProposalIncomplete = () => null; export const setProposalIncomplete = () => {}; export const recordProposalComplete = () => {}; export const getProposalLastCompleteAt = () => null; export const useProposalLastCompleteAt = () => null; export const mergeProposalIncompleteForTeams = () => {}; export const useProposalUnreadyKey = () => ''; export const buildIncompleteProjectSet = () => new Set();");
+  stub("chatAskStore.mjs", "export const buildLocalChatOffersByProject = () => new Map(); export const useOpenChatAsks = () => []; export const useChatAsksAuthoritative = () => false; export const useChatAsksOk = () => false; export const useChatAsksUnreadable = () => 0; export const useChatAsksUnreadableByProject = () => new Map(); export const setServerChatAsks = () => {}; export const resetServerChatAsksForTest = () => {};");
   stub("chatContext.mjs", "export const openContextAnswer = () => {};");
   stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined; export const decodeChatTransfer = () => null; export const encodeChatTransfer = (x) => x;");
   stub("demoFlag.mjs", "export const DEMO = false;");

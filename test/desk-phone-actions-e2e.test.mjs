@@ -359,7 +359,7 @@ test("phone Decide stays reachable with Retry when the proposal feed fails and n
     await page.getByTestId("decide-mock-proposals-btn").click();
     const retry = page.getByTestId("boring-proposals-waiting-refresh");
     await retry.waitFor();
-    assert.equal((await retry.textContent()).trim(), "Retry");
+    assert.equal((await retry.textContent()).trim(), "Retry proposals");
     await page.getByTestId("boring-proposals-waiting-error").first().waitFor();
     const before = st.finds;
     st.fail = false;

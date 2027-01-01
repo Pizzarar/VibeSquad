@@ -2453,6 +2453,7 @@ export async function handleDecisionsList(req, res, ctx) {
     let chatAsks = [];
     let chatAsksOk = agentsOk;
     let chatAsksUnreadable = 0;
+    let chatAsksUnreadableByProject = {};
     if (agentsOk) {
       try {
         const homeDir = ctx.homeDir ?? vsHome();
@@ -2476,12 +2477,23 @@ export async function handleDecisionsList(req, res, ctx) {
         if (Number.isFinite(collected.unreadableCount) && collected.unreadableCount > 0) {
           chatAsksUnreadable = Math.floor(collected.unreadableCount);
         }
+        if (collected.unreadableByProject && typeof collected.unreadableByProject === "object" && !Array.isArray(collected.unreadableByProject)) {
+          const nextByProject = {};
+          for (const [rawKey, rawVal] of Object.entries(collected.unreadableByProject)) {
+            const key = rawKey.trim().toLowerCase();
+            if (!key || key === "__proto__" || key === "constructor" || key === "prototype") continue;
+            if (typeof rawVal === "number" && Number.isFinite(rawVal) && rawVal > 0) {
+              nextByProject[key] = Math.floor(rawVal);
+            }
+          }
+          chatAsksUnreadableByProject = nextByProject;
+        }
       } catch (e) {
         chatAsksOk = false;
         console.warn(`[vibesquad] decisions chat-asks failed: ${e?.message ?? e}`);
       }
     }
-    return sendJson(res, 200, { ok: true, items, count: items.length, superseded, chatAsks, chatAsksOk, chatAsksUnreadable, agentsOk, generatedAt: new Date(now).toISOString() });
+    return sendJson(res, 200, { ok: true, items, count: items.length, superseded, chatAsks, chatAsksOk, chatAsksUnreadable, chatAsksUnreadableByProject, agentsOk, generatedAt: new Date(now).toISOString() });
   } catch (e) {
     console.warn(`[vibesquad] decisions list failed: ${e?.message ?? e}`);
     return sendJson(res, 500, { ok: false, error: "decisions list failed; see the server log" });

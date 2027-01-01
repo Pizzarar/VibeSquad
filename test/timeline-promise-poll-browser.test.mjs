@@ -68,15 +68,16 @@ async function buildAndServeHarness() {
   const tmpBase = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || os.tmpdir();
   fs.mkdirSync(tmpBase, { recursive: true });
   const stageDir = fs.mkdtempSync(path.join(tmpBase, "tl-poll-harness-"));
-  const outDir = path.join(stageDir, "out");
-  const entryTsx = path.join(stageDir, "main.tsx");
-  const indexHtml = path.join(stageDir, "index.html");
-  const srcDir = path.join(REPO_ROOT, "src");
-  const publicDir = path.join(REPO_ROOT, "public");
+  try {
+    const outDir = path.join(stageDir, "out");
+    const entryTsx = path.join(stageDir, "main.tsx");
+    const indexHtml = path.join(stageDir, "index.html");
+    const srcDir = path.join(REPO_ROOT, "src");
+    const publicDir = path.join(REPO_ROOT, "public");
 
-  fs.writeFileSync(
-    indexHtml,
-    `<!doctype html>
+    fs.writeFileSync(
+      indexHtml,
+      `<!doctype html>
 <html lang="en" data-theme="dark" data-skin="final-mock" data-vibe="boring">
   <head>
     <meta charset="UTF-8" />
@@ -88,11 +89,11 @@ async function buildAndServeHarness() {
     <script type="module" src="./main.tsx"></script>
   </body>
 </html>`,
-  );
+    );
 
-  fs.writeFileSync(
-    entryTsx,
-    `import React, { useEffect, useState } from "react";
+    fs.writeFileSync(
+      entryTsx,
+      `import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import ${JSON.stringify(path.join(srcDir, "styles.css"))};
 import ${JSON.stringify(path.join(srcDir, "boring.css"))};
@@ -169,44 +170,48 @@ function Harness() {
 
 createRoot(document.getElementById("root")!).render(<Harness />);
 `,
-  );
+    );
 
-  const req = createRequire(import.meta.url);
-  const reactDir = path.dirname(req.resolve("react/package.json"));
-  const reactDomDir = path.dirname(req.resolve("react-dom/package.json"));
+    const req = createRequire(import.meta.url);
+    const reactDir = path.dirname(req.resolve("react/package.json"));
+    const reactDomDir = path.dirname(req.resolve("react-dom/package.json"));
 
-  await viteBuild({
-    root: stageDir,
-    publicDir,
-    plugins: [react()],
-    logLevel: "error",
-    build: { outDir, emptyOutDir: true },
-    resolve: {
-      alias: { react: reactDir, "react-dom": reactDomDir },
-      dedupe: ["react", "react-dom"],
-    },
-  });
+    await viteBuild({
+      root: stageDir,
+      publicDir,
+      plugins: [react()],
+      logLevel: "error",
+      build: { outDir, emptyOutDir: true },
+      resolve: {
+        alias: { react: reactDir, "react-dom": reactDomDir },
+        dedupe: ["react", "react-dom"],
+      },
+    });
 
-  const server = createServer((req, res) => {
-    const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
-    let filePath = path.join(outDir, pathname === "/" ? "index.html" : pathname);
-    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-      filePath = path.join(outDir, "index.html");
-    }
-    res.setHeader("content-type", MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream");
-    fs.createReadStream(filePath).on("error", () => { res.statusCode = 404; res.end("Not found"); }).pipe(res);
-  });
+    const server = createServer((req, res) => {
+      const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+      let filePath = path.join(outDir, pathname === "/" ? "index.html" : pathname);
+      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        filePath = path.join(outDir, "index.html");
+      }
+      res.setHeader("content-type", MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream");
+      fs.createReadStream(filePath).on("error", () => { res.statusCode = 404; res.end("Not found"); }).pipe(res);
+    });
 
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  return {
-    server,
-    baseUrl,
-    close: async () => {
-      await new Promise((r) => server.close(() => r()));
-      try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
-    },
-  };
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    return {
+      server,
+      baseUrl,
+      close: async () => {
+        if (server.listening) await new Promise((r) => server.close(() => r()));
+        try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+      },
+    };
+  } catch (err) {
+    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+    throw err;
+  }
 }
 
 async function triggerPollAndWait(page, prevCalls, getCalls) {
@@ -221,8 +226,28 @@ async function triggerPollAndWait(page, prevCalls, getCalls) {
   await page.waitForTimeout(100);
 }
 
-test("useTimelinePromises keeps loaded promises and detail sheet across 404 and HTML 200, keeps absent on first load and project switch, and preserves unchanged refs", { skip, timeout: 120_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: buildAndServeHarness }, async ({ baseUrl, openPage }) => {
+test("useTimelinePromises keeps loaded promises and detail sheet across 404 and HTML 200, keeps absent on first load and project switch, and preserves unchanged refs", { skip }, async (t) => {
+  let closeHarness = null;
+  let finished = false;
+  try {
+    // ensure: null skips the unused dist/ build (and .dist-build.lock wait) because buildAndServeHarness bundles directly.
+    // workTimeoutMs starts after browser-slot acquisition so queue waits never cancel the test (idea-4416 / idea-4522).
+    await withBrowserSession({
+      signal: t.signal,
+      workTimeoutMs: 120_000,
+      chromium: pw.chromium,
+      exe,
+      ensure: null,
+      serve: async () => {
+        const harness = await buildAndServeHarness();
+        if (finished) {
+          await harness.close();
+          throw new Error("browser session ended before harness finished starting");
+        }
+        closeHarness = harness.close;
+        return harness;
+      },
+    }, async ({ baseUrl, openPage }) => {
     // 1. Good load -> open detail sheet -> 404 -> HTML 200 -> good load again (same data keeps ref & updates lastUpdatedAt, clears notice) -> changed data replaces ref
     {
       let calls = 0;
@@ -369,5 +394,9 @@ test("useTimelinePromises keeps loaded promises and detail sheet across 404 and 
       assert.equal(st.promiseCount, 0);
       await context.close();
     }
-  });
+    });
+  } finally {
+    finished = true;
+    await closeHarness?.();
+  }
 });

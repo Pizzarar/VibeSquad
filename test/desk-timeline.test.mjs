@@ -54,6 +54,7 @@ async function loadTimelineModule() {
     "./workingSignalLogic": new URL("../src/workingSignalLogic.ts", import.meta.url).href,
     "./tabReturn": new URL("../src/tabReturn.ts", import.meta.url).href,
     "./timelineBoardLogic": new URL("../src/timelineBoardLogic.ts", import.meta.url).href,
+    "./proposalsWaiting": new URL("../src/proposalsWaiting.ts", import.meta.url).href,
     "./skyZonesLogic": moduleUrl("export const skyZonesFor = () => ({ overlord: {} });"),
     "./stations/project": moduleUrl("export const useStationProject = () => undefined;"),
     "./teams": moduleUrl("export const countsAsNeedsYou = member => !!member.attention, isHiddenLane = (_team, lane) => lane.hidden === true;"),

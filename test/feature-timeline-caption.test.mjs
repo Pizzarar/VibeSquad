@@ -16,11 +16,14 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 const src = readFileSync(join(root, "src", "FeatureTimelineView.tsx"), "utf8");
 const code = transformSync("FeatureTimelineView.tsx", src, { lang: "tsx", jsx: { runtime: "classic" } }).code
   .replace(/^import \{([^}]*)\} from "react";$/m, (_, names) => `const {${names.replace(/\btype \w+,?/g, "")}} = React;`)
+  .replace(/^import \{([^}]*)\} from "\.\/decideCounts";$/m, `import { formatDecideCount, isDecideCountDash } from ${JSON.stringify(pathToFileURL(join(root, "src", "decideCounts.ts")).href)};`)
+  .replace(/^import \{([^}]*)\} from "\.\/shellV2AttentionCounts";$/m, `import { decideBadgeCount } from ${JSON.stringify(pathToFileURL(join(root, "src", "shellV2AttentionCounts.ts")).href)};\nconst usePublishedAttention = () => globalThis.__fxPublished ?? null;`)
+  .replace(/^import \{([^}]*)\} from "\.\/shellV2NeedsChip";$/m, `const useNeedsChip = () => globalThis.__fxChip ?? null;`)
   .replace(/^import \{([^}]*)\} from "\.\/[^"]+";$/gm, (_, names) => `const {${names.replace(/\btype \w+,?/g, "")}} = new Proxy({}, { get: (_, k) => k === "useInboxCards" ? () => [] : () => null });`)
   .replace(/^import type .*$/gm, "");
 writeFileSync(join(dir, "FeatureTimelineView.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + code);
 const { NeedsCaption, FeatureTimelineView, comingLineText, shownHead } = await import(pathToFileURL(join(dir, "FeatureTimelineView.mjs")).href);
-const caption = (features, openAsks) => renderToStaticMarkup(React.createElement(NeedsCaption, { features, openAsks })).replace(/<button[\s\S]*$/, "").replace(/<[^>]+>/g, "");
+const caption = (features, openAsks, extra = {}) => renderToStaticMarkup(React.createElement(NeedsCaption, { features, openAsks, ...extra })).replace(/<button[\s\S]*$/, "").replace(/<[^>]+>/g, "");
 
 test("caption: with no feature waiting, the other open asks read 'none tied to a feature' (not 'a running feature')", () => {
   assert.equal(caption(0, 3), "Features only. 3 open asks wait in Decide, none tied to a feature.");
@@ -36,6 +39,54 @@ test("caption: a feature waiting drops the clause; zero and unknown asks keep th
   assert.equal(caption(0, 0), "Features only. No other ask is open.");
   assert.equal(caption(null, null), "Features only. Other open asks are in Decide.");
   assert.equal(caption(0, 1234), "Features only. 1,234 open asks wait in Decide, none tied to a feature.");
+});
+
+test("bug-4792 H1: NeedsCaption honors incomplete and unreadable states and keeps confirmed zero all-clear", () => {
+  const errHtml = renderToStaticMarkup(React.createElement(NeedsCaption, { features: 0, openAsks: 0, incomplete: true }));
+  assert.match(errHtml, /Features only\. Other open asks are in Decide\./);
+  assert.doesNotMatch(errHtml, /No other ask is open/);
+  assert.match(errHtml, /Open in Decide/);
+
+  const partialHtml = renderToStaticMarkup(React.createElement(NeedsCaption, { features: 0, openAsks: 1, incomplete: true }));
+  assert.match(partialHtml, /Features only\. 1\+ open asks wait in Decide, none tied to a feature\./);
+  assert.doesNotMatch(partialHtml, /No other ask is open/);
+  assert.match(partialHtml, /Open in Decide/);
+
+  const unreadHtml = renderToStaticMarkup(React.createElement(NeedsCaption, { features: 0, openAsks: 0, unreadable: 1 }));
+  assert.match(unreadHtml, /Features only\. Other open asks are in Decide\./);
+  assert.match(unreadHtml, /Open in Decide/);
+
+  const zeroHtml = renderToStaticMarkup(React.createElement(NeedsCaption, { features: 0, openAsks: 0, incomplete: false, unreadable: 0 }));
+  assert.match(zeroHtml, /Features only\. No other ask is open\./);
+  assert.doesNotMatch(zeroHtml, /Open in Decide/);
+
+  // Full FeatureTimelineView reads published.incomplete and chip.incomplete
+  try {
+    globalThis.__fxChip = null;
+    globalThis.__fxPublished = { total: 0, counts: new Map(), unreadable: 0, incomplete: true };
+    const tlErr = render(tl());
+    assert.match(tlErr, /Features only\. Other open asks are in Decide\./);
+    assert.doesNotMatch(tlErr, /No other ask is open/);
+
+    globalThis.__fxPublished = { total: 3, counts: new Map([["alpha", 3]]), unreadable: 0, incomplete: true };
+    const tlPartial = render(tl());
+    assert.match(tlPartial, /Features only\. 3\+ open asks wait in Decide, none tied to a feature\./);
+    assert.doesNotMatch(tlPartial, /No other ask is open/);
+
+    globalThis.__fxPublished = { total: 0, counts: new Map(), unreadable: 0, incomplete: false };
+    const tlZero = render(tl());
+    assert.match(tlZero, /Features only\. No other ask is open\./);
+
+    // Chip fallback also propagates incomplete
+    globalThis.__fxPublished = null;
+    globalThis.__fxChip = { count: 0, hidden: 0, incomplete: true, unreadable: 0 };
+    const tlChipErr = render(tl());
+    assert.match(tlChipErr, /Features only\. Other open asks are in Decide\./);
+    assert.doesNotMatch(tlChipErr, /No other ask is open/);
+  } finally {
+    delete globalThis.__fxPublished;
+    delete globalThis.__fxChip;
+  }
 });
 
 // Desk189: the Now view of the real component, rendered to markup.

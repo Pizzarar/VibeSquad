@@ -15,6 +15,7 @@ import { cockpitNeeds, CockpitNeedsContext, RAIL_REVEAL_EVENT, type CockpitNeedC
 import { NEEDS_CHIP_OPEN_EVENT, publishNeedsChip } from "./shellV2NeedsChip";
 import { ApprovalDialog } from "./ShellV2PromiseTrack";
 import { publishRailNeeds, usePublishedAttention } from "./shellV2AttentionCounts";
+import { formatDecideCount, isDecideCountDash } from "./decideCounts";
 import { ChatDecisionContext, DecisionCard } from "./DecisionCard";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { clearDraft, getDraft, setDraft, useDraft } from "./drafts";
@@ -614,16 +615,19 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   // One number: the Decide badge's (every surface shows the published portfolio total). The rail lists this project's rows
   // and says how many more wait in other lanes and projects; the two always add up to the badge.
   const published = usePublishedAttention();
-  const publishedUnknown = Boolean(canDecide && published && published.total === null);
+  const publishedIncomplete = Boolean(canDecide && published && published.incomplete);
+  const publishedLoading = Boolean(canDecide && published && published.loading);
+  const publishedUnreadable = canDecide && published ? (published.unreadable ?? 0) : 0;
+  const publishedUnknown = Boolean(canDecide && published && isDecideCountDash(published.total, publishedUnreadable, publishedIncomplete));
   const decisionCount = canDecide && published ? Math.max(listed, published.total ?? 0) : listed;
   const moreElsewhere = decisionCount - listed;
   const extraTip = otherCards.length ? ` (including ${otherCards.length} attention, blocked or proposal row${otherCards.length === 1 ? "" : "s"})` : "";
-  const showNeeds = needsOpen ?? (publishedUnknown || decisionCount > 0 || !!sweepResult || !!catchUpResult);
-  // Cockpit: no asks anywhere means no Needs-you column, only the header chip. Never collapse when the count is unknown.
-  const collapsed = cockpit === true && !publishedUnknown && decisionCount === 0 && !refreshError && !zeroOpen && !sweepResult && !catchUpResult; // an owner action's outcome outlives its row, so the column stays until it is closed
+  const showNeeds = needsOpen ?? (publishedUnknown || publishedIncomplete || publishedUnreadable > 0 || decisionCount > 0 || !!sweepResult || !!catchUpResult);
+  // Cockpit: no asks anywhere means no Needs-you column, only the header chip. Never collapse when the count is unknown or incomplete.
+  const collapsed = cockpit === true && !publishedUnknown && !publishedIncomplete && publishedUnreadable === 0 && decisionCount === 0 && !refreshError && !zeroOpen && !sweepResult && !catchUpResult; // an owner action's outcome outlives its row, so the column stays until it is closed
   useEffect(() => {
     if (!cockpit || !canDecide) return publishNeedsChip(null);
-    publishNeedsChip({ count: decisionCount, hidden: 0 });
+    publishNeedsChip({ count: decisionCount, hidden: 0, incomplete: publishedIncomplete, unreadable: publishedUnreadable, loading: publishedLoading });
   });
   useEffect(() => () => publishNeedsChip(null), []);
   // The header Decide count (non-cockpit pages and the C1 link) reads the same number as this list.
@@ -744,16 +748,25 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
     return () => { active = false; };
   }, []);
 
+  const toggleCountSource = published?.total === null && decisionCount === 0 ? null : decisionCount;
+  const toggleBadge = formatDecideCount(toggleCountSource, publishedUnreadable, publishedIncomplete);
+  const toggleUnknown = isDecideCountDash(toggleCountSource, publishedUnreadable, publishedIncomplete);
+  const showToggleCount = canDecide && (publishedUnknown || decisionCount > 0);
+  const toggleTitle = toggleUnknown
+    ? (publishedLoading ? "Checking what needs you…" : "Count unknown")
+    : publishedIncomplete || publishedUnreadable > 0
+      ? `${decisionCount}+ waiting`
+      : `${decisionCount} waiting`;
   const content = <>
       {skinOn ? <button className="shell-v2-chat-switch mock-b1" type="button" data-testid="shell-v2-chat-switch"
         onClick={() => setExpanded(value => !value)}>{expanded ? "Back to page" : `Open ${chatLabel}`}</button>
       : <button className="shell-v2-right-toggle" type="button" aria-expanded={expanded} data-chat-label={chatLabel}
-        aria-describedby={canDecide && decisionCount > 0 ? toggleCountId : undefined}
+        aria-describedby={showToggleCount ? toggleCountId : undefined}
         onClick={() => setExpanded(value => !value)}>
         <span className="shell-v2-right-toggle-chevron" aria-hidden="true" />
         <span className="shell-v2-right-toggle-label">Needs you, Bugs and Overlord</span>
-        {canDecide && decisionCount > 0 && <span id={toggleCountId} className="shell-v2-right-toggle-count" title={`${decisionCount} waiting`}>
-          {decisionCount}<span className="shell-v2-right-toggle-waiting"> waiting</span></span>}
+        {showToggleCount && <span id={toggleCountId} className="shell-v2-right-toggle-count" data-unknown={toggleUnknown || undefined} title={toggleTitle}>
+          {toggleBadge}{!toggleUnknown && <span className="shell-v2-right-toggle-waiting"> waiting</span>}</span>}
       </button>}
       {(showPanels || compact) && <OpenRowsContext.Provider value={noteRowOpen}><div className="shell-v2-right-panels">
         {showPanels && <BugsHitsPanel key={projectId} projectId={projectId} decisionOpen={false} openBugs={bugs && view && (

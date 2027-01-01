@@ -276,10 +276,16 @@ test("idea-3567: all classic chrome controls are reachable from Project overview
     assert.equal(await plain.getAttribute("aria-pressed"), "false");
     await page.keyboard.press("Escape");
 
-    // Project rail + menu controls: New folder, Sleep, Light/Dark, Phone hint.
+    // Project rail + menu controls: New project, New folder, Sleep, Light/Dark, Phone hint.
     await page.locator(".shell-v2-rail-plus > summary").click();
     const plusMenu = page.locator(".shell-v2-rail-plus-menu");
-    await assertReachable(plusMenu.getByRole("button", { name: "New folder", exact: true }), "New folder in rail + menu");
+    const newProjectBtn = plusMenu.getByRole("button", { name: "New project", exact: true });
+    const newFolderBtn = plusMenu.getByRole("button", { name: "New folder", exact: true });
+    await assertReachable(newProjectBtn, "New project in rail + menu");
+    await assertReachable(newFolderBtn, "New folder in rail + menu");
+    // Verify real pointer actionability over .boring-overview-bar (hub91-rail-2373: z-index 30 tie).
+    await newProjectBtn.click({ trial: true });
+    await newFolderBtn.click({ trial: true });
     await assertReachable(plusMenu.getByRole("button", { name: /^Sleep .+…$/ }), "Sleep in rail + menu");
     await assertReachable(plusMenu.getByRole("button", { name: /^(Light|Dark)$/, exact: true }), "Light/Dark in rail + menu");
     await assertReachable(plusMenu.locator(".shell-v2-rail-plus-foot p"), "Phone hint in rail + menu");

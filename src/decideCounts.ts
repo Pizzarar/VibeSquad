@@ -225,15 +225,63 @@ export function computeDecideCounts(input: DecideCountInput): DecideCounts {
   };
 }
 
-/** True when a count should render as the neutral grey unknown dash (unknown, or 0 known with unreadable chats). */
-export function isDecideCountDash(count: number | null, unreadable = 0): boolean {
-  return count === null || (unreadable > 0 && count === 0);
+/** True when a count should render as the neutral grey unknown dash (unknown, or 0 known with unreadable chats / incomplete proposals). */
+export function isDecideCountDash(count: number | null, unreadable = 0, incomplete = false): boolean {
+  return count === null || ((unreadable > 0 || incomplete) && count === 0);
 }
 
-/** Format a Decide count for buttons/badges: `"—"` when unknown or 0-with-unreadable, `"3+"` when partial, else `String(count)`. */
-export function formatDecideCount(count: number | null, unreadable = 0): string {
+/**
+ * Return the unreadable chat count applicable to a single project.
+ * Missing, empty, blank-only, or partial attribution fails closed to conservative unknown
+ * (any unattributed remainder is added so a healthy project never shows a false 0).
+ */
+export function projectUnreadableCount(
+  globalUnreadable: number,
+  unreadableByProject: ReadonlyMap<string, number> | undefined,
+  projectId: string,
+): number {
+  const total = typeof globalUnreadable === "number" && Number.isFinite(globalUnreadable) && globalUnreadable > 0
+    ? Math.floor(globalUnreadable)
+    : 0;
+  if (total === 0) return 0;
+  if (!unreadableByProject || unreadableByProject.size === 0) return total;
+  const key = projectId.trim().toLowerCase();
+  let attributedSum = 0;
+  let own = 0;
+  for (const [rawKey, rawVal] of unreadableByProject) {
+    const norm = rawKey.trim().toLowerCase();
+    const count = typeof rawVal === "number" && Number.isFinite(rawVal) && rawVal > 0 ? Math.floor(rawVal) : 0;
+    if (!norm || count === 0) continue;
+    attributedSum += count;
+    if (norm === key) own += count;
+  }
+  if (attributedSum === 0) return total;
+  const unattributed = Math.max(0, total - attributedSum);
+  return own + unattributed;
+}
+
+/** True when a single project's Decide count is incomplete/unready (empty or omitted set fails closed). */
+export function isProjectDecideIncomplete(
+  incomplete: boolean,
+  incompleteProjects: ReadonlySet<string> | undefined,
+  projectId: string,
+): boolean {
+  return incomplete && (!incompleteProjects || incompleteProjects.size === 0 || incompleteProjects.has(projectId.toLowerCase()));
+}
+
+/** True when any project in a group (e.g. a Home folder) has an incomplete/unready Decide count. */
+export function isAnyProjectDecideIncomplete(
+  incomplete: boolean,
+  incompleteProjects: ReadonlySet<string> | undefined,
+  projectIds: readonly string[],
+): boolean {
+  return incomplete && (!incompleteProjects || incompleteProjects.size === 0 || projectIds.some((id) => incompleteProjects.has(id.toLowerCase())));
+}
+
+/** Format a Decide count for buttons/badges: `"—"` when unknown or 0-with-unreadable/incomplete, `"3+"` when partial, else `String(count)`. */
+export function formatDecideCount(count: number | null, unreadable = 0, incomplete = false): string {
   if (count === null) return "—";
-  if (unreadable > 0) return count > 0 ? `${count}+` : "—";
+  if (unreadable > 0 || incomplete) return count > 0 ? `${count}+` : "—";
   return String(count);
 }
 

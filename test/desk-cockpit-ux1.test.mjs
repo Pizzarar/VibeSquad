@@ -141,6 +141,8 @@ test("phone Needs you matches desktop and Try retries into an empty state", { sk
     });
     const desktop = page.getByTestId("shell-v2-frame").locator(".shell-v2-decide-count");
     await desktop.waitFor();
+    // Wait for the mocked complete empty proposal feed to settle so desktop leaves its in-flight "N+" lower bound.
+    await page.waitForFunction(() => /^\d+$/.test(document.querySelector('[data-testid="shell-v2-frame"] .shell-v2-decide-count')?.textContent?.trim() ?? ""));
     const count = await desktop.textContent();
     await page.setViewportSize({ width: 320, height: 780 });
     const phone = page.getByTestId("phone-cockpit");

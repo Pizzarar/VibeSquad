@@ -129,6 +129,8 @@ export type SchedulerProject = {
 export type SchedulerPromise = {
   project: string; lane: string; proposalId: string; title?: string; revision?: number; authorizedAt?: string;
   kind?: string; spendingLimit?: Limit; deadlineAt?: string | null; state?: string; workIds?: string[];
+  /** Verified wave.units ids matching this promise's workIds and project/lane (absent on older payloads -> undefined, distinct from []). */
+  unitIds?: string[];
   /** Optional recorded dependency ids passed through read-only from the proposal/promise store. */
   dependencies?: string[]; dependsOn?: string[];
   /** idea-3479: a lead's landing stamp on this revision ("landed" | "part-landed"), with its merge commit. */
@@ -143,6 +145,8 @@ export type SchedulerLaneNextUnit = {
   completion?: TaskCompletion;
   /** The feature this unit is a piece of, and the branch it is built on, as recorded in TASKS.json. */
   feature?: string; branch?: string;
+  /** Whether the unit is explicitly held in TASKS.json. */
+  hold?: boolean;
   /** Server-verified code lookup for a `done` unit (never set when unverified). */
   codeState?: LaneUnitCodeState;
   /** Whether the unit's recorded merge commit is contained in the server's running version. */
@@ -253,6 +257,7 @@ function parsePromises(raw: unknown): SchedulerPromise[] | undefined {
       ...(p.deadlineAt === null || typeof p.deadlineAt === "string" ? { deadlineAt: p.deadlineAt as string | null } : {}),
       ...(str(p.state) ? { state: str(p.state) } : {}),
       ...(Array.isArray(p.workIds) ? { workIds: p.workIds.filter((id): id is string => typeof id === "string") } : {}),
+      ...(Array.isArray(p.unitIds) && p.unitIds.every((id): id is string => typeof id === "string" && id.trim().length > 0) ? { unitIds: [...p.unitIds] } : {}),
       ...(Array.isArray(p.dependencies) ? { dependencies: p.dependencies.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()) } : {}),
       ...(Array.isArray(p.dependsOn) ? { dependsOn: p.dependsOn.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()) } : {}),
       ...(str(p.landing) ? { landing: str(p.landing) } : {}),
@@ -283,6 +288,7 @@ function parseLaneUnits(raw: unknown): Record<string, SchedulerLaneNextUnit[]> {
         return {
           id: u.id, goal: u.goal, status,
           ...(dependsOn.length ? { dependsOn } : {}), ...(feature ? { feature } : {}), ...(branch ? { branch } : {}),
+          ...(u.hold === true ? { hold: true } : {}),
           ...(commit ? { commit } : {}), ...(completion ? { completion } : {}),
           ...(codeState ? { codeState } : {}), ...(inRunningVersion !== undefined ? { inRunningVersion } : {}),
         };

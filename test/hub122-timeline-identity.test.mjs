@@ -23,6 +23,7 @@ async function loadShellTimeline() {
     "./prefillOverlordChat": moduleUrl("export const focusOneChat = () => {}; export const prefillOverlordChat = () => {};"),
     "./panes": moduleUrl('export const openAgent = () => {}, featureTabId = (key) => `feature:${key}`;'),
     "./ShellV2PromiseTrack": moduleUrl("export const ApprovalDialog = () => null, usePendingPromises = () => ({ rows: [] });"),
+    "./proposalsWaiting": new URL("../src/proposalsWaiting.ts", import.meta.url).href,
     "./shellV2BugsHits": moduleUrl("export const fetchBugsHits = async () => ({ hits: [], more: 0 }), subscribeBugsHits = () => () => {};"),
     "./shellV2Stamp": new URL("../src/shellV2Stamp.ts", import.meta.url).href,
     "./useSkin": moduleUrl("export const useSkin = () => false;"), // the old look, which these tests cover

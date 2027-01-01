@@ -39,6 +39,7 @@ import { FIRST_LOAD_MS, asOfLabel, itemContext, readQuietOpen, readViewMode, wri
 import { bustUrl } from "./boringBusts";
 import { focusOneChat, prefillOverlordChat } from "./prefillOverlordChat";
 import { featureTabId, openAgent } from "./panes";
+import { formatIncompleteProposalsNote, formatProposalsErrorNote, resolveSkippedLaneLabels } from "./proposalsWaiting";
 import { ApprovalDialog, usePendingPromises } from "./ShellV2PromiseTrack";
 import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import { stampFor } from "./shellV2Stamp";
@@ -980,7 +981,7 @@ export function PhoneTimeline({
     savedMode === "map" || savedMode === "donut" ? savedMode : "floor";
   const floorActive = effectiveMode === "floor";
   const scheduler = useTimelineScheduler(projectId, floorActive, floorActive);
-  const pending = usePendingPromises(projectId && floorActive ? [projectId] : []);
+  const pending = usePendingPromises(projectId ? [projectId] : []);
   const openDecisions = useOpenDecisions();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -1072,6 +1073,9 @@ export function PhoneTimeline({
           lastSyncedMs={scheduler.loadedAt}
           canEdit={canEdit}
           promiseSwitch={phoneSwitchNode}
+          proposalsIncomplete={pending.error || !pending.complete
+            ? { skippedLanes: pending.skippedLanes, lastCompleteAt: pending.lastCompleteAt, error: pending.error, knownCount: pending.freshCount, hasStaleRows: pending.hasStaleRows }
+            : null}
           onRetry={() => { scheduler.refresh(); pending.refresh(); feed.refresh(); }}
           onOpenFeature={onOpenFeature}
           onOpenAgent={onOpenAgent}
@@ -1082,6 +1086,12 @@ export function PhoneTimeline({
       </section>
     );
   }
+
+  const phoneProposalNotice = pending.error
+    ? formatProposalsErrorNote(pending.lastCompleteAt, now, { knownCount: pending.freshCount, hasStaleRows: pending.hasStaleRows })
+    : !pending.complete
+      ? formatIncompleteProposalsNote(resolveSkippedLaneLabels(pending.skippedLanes, view ? [view] : []), pending.lastCompleteAt, now, { knownCount: pending.freshCount, hasStaleRows: pending.hasStaleRows })
+      : null;
 
   return (
     <TimelinePromiseView
@@ -1098,6 +1108,9 @@ export function PhoneTimeline({
       workingUnavailable={workingUnavailable}
       gitStatus={gitStatus}
       updatedAtMs={updatedAtMs}
+      proposalNotice={phoneProposalNotice}
+      proposalLastCompleteAt={pending.lastCompleteAt}
+      onRetryProposals={pending.refresh}
       onRetry={feed.refresh}
     />
   );
@@ -1330,9 +1343,14 @@ export function ShellV2Timeline({ project }: { project: string }) {
     setViewSelection(mode);
     writeTimelineViewSelection(localStorageOrNull(), mode);
   };
+  const incompleteProposalsNote = pending.error
+    ? formatProposalsErrorNote(pending.lastCompleteAt, now, { knownCount: pending.freshCount, hasStaleRows: pending.hasStaleRows })
+    : !pending.complete
+      ? formatIncompleteProposalsNote(resolveSkippedLaneLabels(pending.skippedLanes, view ? [view] : []), pending.lastCompleteAt, now, { knownCount: pending.freshCount, hasStaleRows: pending.hasStaleRows })
+      : null;
   const boardFeed = {
     scheduler: { loadedAt: scheduler.status ? scheduler.loadedAt : null, failed: scheduler.error, loading: scheduler.loading, startedAt: scheduler.startedAt },
-    proposals: { loadedAt: pending.loadedAt ?? null, failed: pending.error, startedAt: pending.startedAt },
+    proposals: { loadedAt: pending.loadedAt ?? null, failed: pending.error || !pending.complete, startedAt: pending.startedAt },
   };
   const retryAll = () => { scheduler.refresh(); pending.refresh(); previewHits.refresh(); promisesFeed.refresh(); };
   const choosePromiseView = (mode: TimelinePromiseViewMode) => {
@@ -1490,6 +1508,9 @@ export function ShellV2Timeline({ project }: { project: string }) {
         lastSyncedMs={scheduler.loadedAt}
         canEdit={canEdit}
         promiseSwitch={promiseSwitchNode}
+        proposalsIncomplete={pending.error || !pending.complete
+          ? { skippedLanes: pending.skippedLanes, lastCompleteAt: pending.lastCompleteAt, error: pending.error, knownCount: pending.freshCount, hasStaleRows: pending.hasStaleRows }
+          : null}
         onRetry={retryAll}
         onOpenFeature={key => openAgent(featureTabId(key))}
         onOpenAgent={id => openAgent(id)}
@@ -1535,6 +1556,9 @@ export function ShellV2Timeline({ project }: { project: string }) {
         workingUnavailable={promiseWorkingUnavailable}
         gitStatus={promiseGitStatus}
         updatedAtMs={promiseUpdatedAtMs}
+        proposalNotice={incompleteProposalsNote}
+        proposalLastCompleteAt={pending.lastCompleteAt}
+        onRetryProposals={pending.refresh}
         onRetry={promisesFeed.refresh}
       />
       {approval && canEdit && <ApprovalDialog slot={approval} close={() => setApproval(null)} refresh={() => { pending.refresh(); scheduler.refresh(); }} />}
@@ -1559,7 +1583,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
         onOpenTry={() => openAgent("station:try")}
         onOpenAgent={id => openAgent(id)}
         onOpenFeature={key => openAgent(featureTabId(key))}
-        problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh.", promiseError].filter((x): x is string => !!x)}
+        problems={[scheduler.error && "Work status could not refresh.", incompleteProposalsNote, promiseError].filter((x): x is string => !!x)}
         onRetry={retryAll}
         askNote={askNote}
         promiseSwitch={promiseSwitchNode}
@@ -1576,7 +1600,7 @@ export function ShellV2Timeline({ project }: { project: string }) {
       <FeatureTimelineView timeline={features} projectId={project} live={gate.known} comingActions={comingActions} gateNote={gate.note} selectedKey={featurePick} onSelect={setFeaturePick}
         onAsk={askAboutFeature} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} onOpenDecide={() => openDecide()} laneName={laneName}
         asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} loading={scheduler.loading && !scheduler.status}
-        problems={[scheduler.error && "Work status could not refresh.", pending.error && "Proposals could not refresh.", promiseError].filter((x): x is string => !!x)}
+        problems={[scheduler.error && "Work status could not refresh.", incompleteProposalsNote, promiseError].filter((x): x is string => !!x)}
         onRetry={retryAll}
         suiteEnabled={role === "owner"}
         suiteWork={scheduler.status?.work ?? []}
@@ -1586,11 +1610,14 @@ export function ShellV2Timeline({ project }: { project: string }) {
       {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
     </>}
     {effectiveClassicViewMode === "board" && <>
-      {promiseError && <div className="tb-notice" role="alert"><span>{promiseError}</span><button type="button" onClick={retryAll}>Retry</button></div>}
       <TimelineBoardView board={board} projectName={view?.team.name ?? project} projectId={project} now={now} filter={boardFilter} onFilter={setBoardFilter}
         selectedKey={boardPick} onSelect={(item: BoardItem) => setBoardPick(current => current === item.key ? null : item.key)}
         quietOpen={quietOpen} onQuietToggle={() => setQuietOpen(open => { writeQuietOpen(localStorageOrNull(), !open); return !open; })}
         feed={boardFeed} onRetry={retryAll} onAsk={askAboutBoard} onOpenAgent={id => openAgent(id)} onOpenTry={() => openAgent("station:try")} onClose={() => setBoardPick(null)}
+        proposalNote={incompleteProposalsNote}
+        proposalLastCompleteAt={pending.lastCompleteAt}
+        extraProblems={promiseError ? [promiseError] : undefined}
+        retryLabel={incompleteProposalsNote && !scheduler.error && !promiseError ? "Retry proposals" : "Retry"}
         asOf={asOfLabel(scheduler.loadedAt).replace(/^ · /, "")} viewToggle={viewToggle} statusUnknown={!scheduler.status || !!scheduler.error} />
       {askNote && <p className="tb-note" role={askNote.error ? "alert" : "status"}>{askNote.text}</p>}
     </>}
@@ -1621,9 +1648,9 @@ export function ShellV2Timeline({ project }: { project: string }) {
       </div>
     </header>
 
-    {(scheduler.error || pending.error || previewHits.error || promiseError) && <div className="tl-notice" role="alert">
-      {scheduler.error && <span>Promise progress could not refresh.</span>}{pending.error && <span>Proposals could not refresh.</span>}{previewHits.error && <span>Preview hits could not refresh.</span>}{promiseError && <span>{promiseError}</span>}
-      <button type="button" onClick={retryAll}>Retry</button>
+    {(scheduler.error || incompleteProposalsNote || previewHits.error || promiseError) && <div className="tl-notice" role="alert">
+      {scheduler.error && <span>Promise progress could not refresh.</span>}{incompleteProposalsNote && <span>{incompleteProposalsNote}</span>}{previewHits.error && <span>Preview hits could not refresh.</span>}{promiseError && <span>{promiseError}</span>}
+      <button type="button" onClick={retryAll}>{incompleteProposalsNote && !scheduler.error && !previewHits.error && !promiseError ? "Retry proposals" : "Retry"}</button>
     </div>}
 
     <div className="tl-work">

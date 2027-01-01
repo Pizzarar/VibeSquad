@@ -24,6 +24,7 @@ const invalid = { statusCode: 400, code: "PROPOSAL_INVALID" };
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "proposals-"));
   const base = join(root, "checkout");
+  mkdirSync(join(base, ".git"), { recursive: true });
   const file = join(laneArtifactDir("team", "design", root, base), "PROPOSALS.json");
   const child = (fn) => (patch, actor = agent, proposalId = "p") => fn("team", "design", proposalId, patch, actor, root, base);
   return {

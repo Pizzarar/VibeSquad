@@ -1,4 +1,5 @@
 import { isViewAsleep } from "./boringFolders";
+import { isProjectDecideIncomplete } from "./decideCounts";
 import { navigateFromPhoneLayersToUrl } from "./phoneBack";
 import type { SchedulerStatus } from "./shellV2Logic";
 import type { FolderDef, TeamView } from "./teams";
@@ -9,6 +10,7 @@ export type RailProject = {
   color: string;
   folder?: string;
   needsYou: number | null;
+  needsIncomplete?: boolean;
   /** Runner-confirmed running agents (roster status "running") in this project. */
   running: number;
   state: "asleep" | "on hold" | "building" | "idle";
@@ -20,6 +22,8 @@ export function projectRailItems(
   counts: ReadonlyMap<string, number>,
   scheduler: SchedulerStatus | null,
   decideTotal: number | null = 0,
+  decideIncomplete = false,
+  incompleteProjects?: ReadonlySet<string>,
 ): RailProject[] {
   const countsKnown = decideTotal !== null;
   return views.map(view => {
@@ -27,7 +31,8 @@ export function projectRailItems(
     const key = id.toLowerCase();
     const held = scheduler?.projects[key]?.held ?? Boolean(direction?.hold);
     const state = isViewAsleep(view, folders) ? "asleep" : held ? "on hold" : view.running ? "building" : "idle";
-    return { id, name: name || id, color, folder, needsYou: countsKnown ? counts.get(key) ?? 0 : null, running: view.running, state };
+    const needsIncomplete = isProjectDecideIncomplete(decideIncomplete, incompleteProjects, key);
+    return { id, name: name || id, color, folder, needsYou: countsKnown ? counts.get(key) ?? 0 : null, needsIncomplete, running: view.running, state };
   });
 }
 

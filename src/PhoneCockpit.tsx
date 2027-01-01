@@ -14,6 +14,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { createPortal } from "react-dom";
 import { AnswerNoticeDock, BoringDecisionDesk, PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh, useDecisionScope, useOpenDecisions, type DecisionItem } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
+import { formatDecideCount, isProjectDecideIncomplete } from "./decideCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import { FeatureDetailView } from "./FeatureDetailView";
 import { UndeliveredOwnerMessages } from "./UndeliveredOwnerMessages";
@@ -338,9 +339,13 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
   const [hasWaivers, setHasWaivers] = useState(false);
   const ownerActions = useOwnerActionItems().length + proposalCount;
-  // A failed proposal feed keeps Decide reachable so its error and Retry are never hidden (R3 M).
-  const feedError = useProposalStatus() === "error";
   const teamIds = useMemo(() => views.map((v) => v.team.id), [views]);
+  // A failed or incomplete proposal feed keeps Decide reachable so its error and Retry are never hidden (R3 M).
+  const proposalStatus = useProposalStatus(teamIds);
+  const feedError = proposalStatus === "error" || proposalStatus === "incomplete";
+  const classicDecideBadge: number | string | undefined = feedError
+    ? formatDecideCount(ownerActions, 0, true)
+    : ownerActions > 0 ? ownerActions : undefined;
   const teamName = (id: string) => views.find((v) => v.team.id === id)?.team.name ?? id;
   const [vibe] = usePref("app.vibe");
   const savedShell = useSyncExternalStore(subscribeShell, readShell, () => "v2" as const);
@@ -1557,20 +1562,24 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
     };
   }, [shellV2, isChatVisible, bodyAgentId]);
 
-  const tab = (s: PhoneSurface, label: string, badge?: number) => (
-    <button
-      key={s}
-      type="button"
-      role="tab"
-      aria-selected={shown === s}
-      className={`phone-tab ${shown === s ? "on" : ""}`}
-      data-testid={`phone-tab-${s}`}
-      onClick={() => pick(s)}
-    >
-      <span className="phone-tab-label">{label}</span>
-      {!!badge && <span className="phone-badge" data-testid="phone-needs-you">{badge}</span>}
-    </button>
-  );
+  const tab = (s: PhoneSurface, label: string, badge?: number | string) => {
+    const showBadge = typeof badge === "string" ? badge.length > 0 : !!badge;
+    const isUnknown = badge === "—";
+    return (
+      <button
+        key={s}
+        type="button"
+        role="tab"
+        aria-selected={shown === s}
+        className={`phone-tab ${shown === s ? "on" : ""}`}
+        data-testid={`phone-tab-${s}`}
+        onClick={() => pick(s)}
+      >
+        <span className="phone-tab-label">{label}</span>
+        {showBadge && <span className="phone-badge" data-testid="phone-needs-you" data-unknown={isUnknown || undefined}>{badge}</span>}
+      </button>
+    );
+  };
 
   return (
     <div className="phone-cockpit" ref={cockpitRef} tabIndex={-1} data-testid="phone-cockpit" data-surface={shown} data-agent-id={bodyAgentId || undefined} data-vibe={vibe} data-android={isAndroidUserAgent() ? "true" : undefined}>
@@ -1682,6 +1691,8 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                   <span className="phone-squad-opt-name">{v.team.name}</span>
                   {attention.total === null ? (
                     <span className="phone-badge" data-unknown="true" aria-label="count unknown">—</span>
+                  ) : isProjectDecideIncomplete(Boolean(attention.incomplete), attention.incompleteProjects, v.team.id) ? (
+                    <span className="phone-badge" data-unknown={badgeCount === 0 || undefined} aria-label={badgeCount > 0 ? `${badgeCount}+ need you` : "count unavailable"}>{formatDecideCount(badgeCount, 0, true)}</span>
                   ) : badgeCount > 0 && (
                     <span className="phone-badge">{badgeCount}</span>
                   )}
@@ -2254,6 +2265,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
               counts={attention.counts}
               needsTotal={attention.total}
               needsUnreadable={attention.unreadable}
+              unreadableByProject={attention.unreadableByProject}
+              needsIncomplete={attention.incomplete}
+              incompleteProjects={attention.incompleteProjects}
+              needsLoading={attention.loading}
               decisions={allOpenDecisions}
               schedulerFresh={Boolean(schedulerFeed.status && !schedulerFeed.error)}
               teamsLoaded={teamsLoaded}
@@ -2344,12 +2359,12 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
       )}
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={phoneTabHighlight} onPick={pickShellTab} needsCount={attention.total} needsUnreadable={attention.unreadable} tryCount={tryCount} />
+        <ShellV2PhoneTabs active={phoneTabHighlight} onPick={pickShellTab} needsCount={attention.total} needsUnreadable={attention.unreadable} needsIncomplete={attention.incomplete} tryCount={tryCount} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {!projectOneChat && tab("riffbot", SURFACE_LABEL.riffbot)}
         {!projectOneChat && tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
-        {(ownerActions > 0 || hasWaivers || feedError || shown === "decide") && tab("decide", SURFACE_LABEL.decide, ownerActions || (feedError ? 1 : 0))}
+        {(ownerActions > 0 || hasWaivers || feedError || shown === "decide") && tab("decide", SURFACE_LABEL.decide, classicDecideBadge)}
         {!projectOneChat && buddyLane && tab("buddy", `@${buddyLane}`)}
       </nav>}
       {projectOneChat && view && earlierWorkOpen && (() => {

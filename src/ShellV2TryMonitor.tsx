@@ -9,12 +9,18 @@ import { openOneChat } from "./openOneChat";
 import { prefillOverlordChat } from "./prefillOverlordChat";
 import { StationSubbar, useStationMockFrame } from "./ShellV2StationFrame";
 import {
-  agoText, buildKeepRef, defaultMarkText, fetchTryMarks, fetchTryOptions, fixesText, formatPlayed, keepTry, landedInBuild, listTryBuilds,
+  agoText, buildKeepRef, defaultMarkText, fetchTryOptions, fixesText, formatPlayed, keepTry, landedInBuild, listTryBuilds,
   markKeepRef, placeHref, plainLanding, previousBuild, readTryPlace, reopenTryMark,
   selectTryBuild, sendTryHit, shapeFromDrag, shapeSpot, startTryOption, stillCrop, stopTryOption, tagTryPoint, TryHitError,
   type TryBucket, type TryBuild, type TryBuildEntry, type TryMark, type TryOption, type TryPlace, type TryPoint, type TryShape, type TryTag,
 } from "./shellV2TryMonitorLogic";
 import { TrySandboxedFrame, useTryFrameHref, useTrySaveVault } from "./TryFrameStage";
+import {
+  canJumpToTarget, describeMarkReturn, fetchTryMarksWithBookmarks, getUnresolvedSessionMarks,
+  isSamePlace, isUnresolvedStatus, markSessionScope, resolveTryMarkTarget,
+  type TryFrameTarget, type TryMarkBookmark,
+} from "./trySessionReturn";
+import { TryMarkFrameMeta, TrySessionReturnBar } from "./TrySessionReturnBar";
 import "./shellV2TryMonitor.css";
 
 export function ShellV2TryMonitor({ projectId }: { projectId: string | null }) {
@@ -431,8 +437,9 @@ function StageMark({ n, label, mark, size, bucket, ghost, shift }: {
   </div>;
 }
 
-function SessionStrip({ session, marks, draft, badge, trailing, onShow }: {
-  session: Session; marks: TryMark[]; draft: { n: number; at: number } | null; badge?: ReactNode; trailing?: ReactNode; onShow: (cardId: string) => void;
+function SessionStrip({ session, marks, draft, badge, trailing, unresolvedIds, returnBar, onShow }: {
+  session: Session; marks: TryMark[]; draft: { n: number; at: number } | null; badge?: ReactNode; trailing?: ReactNode;
+  unresolvedIds?: ReadonlySet<string>; returnBar?: ReactNode; onShow: (cardId: string) => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -452,11 +459,17 @@ function SessionStrip({ session, marks, draft, badge, trailing, onShow }: {
       <span>{session.startedAt ? `${formatPlayed(played)} since it loaded` : "Loading the build…"}</span>
       {trailing && <div className="try-mock-session-actions">{trailing}</div>}
     </div>
+    {returnBar}
     <div className="try-mock-track">
       <span className="try-mock-track-fill" style={{ width: left(played) }} />
       <span className="try-mock-track-head" style={{ left: left(played) }} />
       {marks.map(({ cardId, n, bucket, mark }) => mark && <button key={cardId} type="button" className="try-mock-flag" data-bucket={bucket ?? undefined}
-        style={{ left: left(mark.at ?? 0) }} aria-label={`Show mark ${n}, made at ${formatPlayed(mark.at ?? 0)}`} onClick={() => onShow(cardId)}>{n}</button>)}
+        data-unresolved={unresolvedIds?.has(cardId) || undefined}
+        style={{ left: left(mark.at ?? 0) }}
+        aria-label={unresolvedIds?.has(cardId)
+          ? `Show unresolved mark ${n}, made at ${formatPlayed(mark.at ?? 0)}`
+          : `Show mark ${n}, made at ${formatPlayed(mark.at ?? 0)}`}
+        onClick={() => onShow(cardId)}>{n}</button>)}
       {draft && <span className="try-mock-flag" data-bucket="draft" style={{ left: left(draft.at) }} aria-hidden="true">{draft.n}</span>}
     </div>
   </section>;
@@ -484,6 +497,7 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
   /** The newest build the owner has already seen or put off. Anything newer raises the bar. */
   const [seenNewest, setSeenNewest] = useState<string | null>(null);
   const [marks, setMarks] = useState<TryMark[] | null>(null);
+  const [markBookmarks, setMarkBookmarks] = useState<Record<string, TryMarkBookmark>>({});
   const [marksError, setMarksError] = useState(false);
   const [checking, setChecking] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -572,9 +586,10 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
     const load = () => {
       controller?.abort();
       const current = controller = new AbortController();
-      fetchTryMarks(projectId, current.signal).then(next => {
+      fetchTryMarksWithBookmarks(projectId, current.signal).then(next => {
         if (current.signal.aborted) return;
-        setMarks(next);
+        setMarks(next.marks);
+        setMarkBookmarks(next.bookmarks);
         setMarksError(false);
       }).catch(() => { if (!current.signal.aborted) setMarksError(true); });
     };
@@ -596,17 +611,17 @@ function TryMockPage({ projectId, reportHits }: { projectId: string; reportHits:
         : <TryNothingYet changes={changes} unavailable={error} />)}
     </section>;
   }
-  return <TryMockStage {...{ projectId, reportHits, changes, marks, marksError, error, refresh, options, starting, stopping, startError }} branchSearch={branchSearch} onBranchSearch={setBranchSearch} onStart={start} onStop={stop} builds={builds ?? [build]}
+  return <TryMockStage {...{ projectId, reportHits, changes, marks, markBookmarks, marksError, error, refresh, options, starting, stopping, startError }} branchSearch={branchSearch} onBranchSearch={setBranchSearch} onStart={start} onStop={stop} builds={builds ?? [build]}
     build={builds?.find(item => item.versionId === build.versionId) ?? build}
     newBuild={builds?.[0] && builds[0].versionId !== seenNewest && builds[0].versionId !== build.versionId ? builds[0] : null}
     onLater={() => setSeenNewest(builds?.[0]?.versionId ?? null)}
     onSwitch={next => { setBuild(next); setSeenNewest(builds?.[0]?.versionId ?? null); }} />;
 }
 
-function TryMockStage({ projectId, reportHits, build, builds, changes, marks, marksError, error, newBuild, refresh, options, starting, stopping, startError, branchSearch, onBranchSearch, onStart, onStop, onLater, onSwitch }: {
+function TryMockStage({ projectId, reportHits, build, builds, changes, marks, markBookmarks, marksError, error, newBuild, refresh, options, starting, stopping, startError, branchSearch, onBranchSearch, onStart, onStop, onLater, onSwitch }: {
   options: TryOption[]; starting: string | null; stopping: string | null; startError: string | null; branchSearch: string; onBranchSearch: (value: string) => void; onStart: (option: TryOption) => Promise<void>; onStop: (option: TryOption) => Promise<void>;
   projectId: string; reportHits: boolean; build: TryBuildEntry; builds: TryBuildEntry[]; changes: ReturnProject["changes"];
-  marks: TryMark[] | null; marksError: boolean; error: boolean; newBuild: TryBuildEntry | null;
+  marks: TryMark[] | null; markBookmarks: Record<string, TryMarkBookmark>; marksError: boolean; error: boolean; newBuild: TryBuildEntry | null;
   refresh: () => void; onLater: () => void; onSwitch: (build: TryBuildEntry) => void;
 }) {
   const [session, setSession] = useState(newSession);
@@ -657,14 +672,29 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const stream = useRef<MediaStream | null>(null);
   const busy = useRef(false);
   const mounted = useRef(true);
+  const asideScrollRaf = useRef<number | null>(null);
+  const returnBarHadFocus = useRef(false);
   const attempt = useRef<{ payload: string; id: string; tag: TryTag | null } | null>(null);
+
+  const cancelAsideScroll = useCallback(() => {
+    if (asideScrollRaf.current !== null) {
+      cancelAnimationFrame(asideScrollRaf.current);
+      asideScrollRaf.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
     const onFs = () => setIsFullscreen(document.fullscreenElement === page.current);
     document.addEventListener("fullscreenchange", onFs);
-    return () => { mounted.current = false; document.removeEventListener("fullscreenchange", onFs); hush(); stream.current?.getTracks().forEach(track => track.stop()); };
-  }, []);
+    return () => {
+      mounted.current = false;
+      cancelAsideScroll();
+      document.removeEventListener("fullscreenchange", onFs);
+      hush();
+      stream.current?.getTracks().forEach(track => track.stop());
+    };
+  }, [cancelAsideScroll]);
   useEffect(() => { if (tool !== "play") picker.current?.focus(); }, [tool]);
   const drafting = draft !== null;
   const holding = tool !== "play" || drafting;
@@ -682,9 +712,35 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const index = builds.findIndex(item => item.versionId === build.versionId);
   const previous = previousBuild(builds, build);
   const landed = landedInBuild(changes, build, previous);
-  const keptRefs = [...(builds[index]?.keptRefs ?? build.keptRefs), ...kept];
+  const baseKeptRefs = builds[index]?.keptRefs ?? build.keptRefs;
+  const keptRefs = useMemo(() => [...baseKeptRefs, ...kept], [baseKeptRefs, kept]);
   const nextNumber = (marks?.length ?? 0) + 1;
   const sessionMarks = (marks ?? []).filter(item => item.mark?.session === session.id);
+  const unresolvedItems = useMemo(
+    () => getUnresolvedSessionMarks(marks, session.id, keptRefs, markBookmarks),
+    [marks, session.id, keptRefs, markBookmarks],
+  );
+  const unresolvedIds = useMemo(
+    () => new Set(unresolvedItems.map(item => item.mark.cardId)),
+    [unresolvedItems],
+  );
+  const prevUnresolvedCount = useRef(unresolvedItems.length);
+  useEffect(() => {
+    const prev = prevUnresolvedCount.current;
+    prevUnresolvedCount.current = unresolvedItems.length;
+    if (
+      prev > 0
+      && unresolvedItems.length === 0
+      && returnBarHadFocus.current
+      && (!document.activeElement || document.activeElement === document.body)
+    ) {
+      returnBarHadFocus.current = false;
+      const fallback = (!play.current?.disabled ? play.current : null)
+        ?? page.current?.querySelector<HTMLButtonElement>(".try-mock-flag:not(:disabled)")
+        ?? page.current?.querySelector<HTMLButtonElement>(".try-mock-aside button:not(:disabled)");
+      fallback?.focus();
+    }
+  }, [unresolvedItems.length]);
   const shown = marks?.find(item => item.cardId === shownCard) ?? null;
   const listed = showAll ? marks ?? [] : (marks ?? []).slice(-MARKS_SHOWN);
   const option = options.find(item => build.branch ? item.ref === build.branch : item.versionId === build.versionId);
@@ -699,6 +755,12 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
   const locked = drafting || sending;
   const lockTitle = drafting ? "Send or discard your mark first" : undefined;
 
+  const isReloadedTarget = (target: TryFrameTarget | null): boolean => Boolean(
+    target
+    && sent.visit > 0
+    && canJumpToTarget(target)
+    && isSamePlace(sent.to, target.place),
+  );
   /** Stop dictation and drop anything it still wants to say. */
   function hush() {
     const current = recognizer.current;
@@ -708,21 +770,54 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     current.stop();
     setListening(false);
   }
+  function clearShown() {
+    cancelAsideScroll();
+    setShownCard(null);
+  }
+  function revealMarkInAside(item: TryMark) {
+    if (!showAll && marks && marks.length > MARKS_SHOWN) {
+      const pos = marks.findIndex(other => other.cardId === item.cardId);
+      if (pos >= 0 && pos < marks.length - MARKS_SHOWN) setShowAll(true);
+    }
+  }
   /** Open the frame again at `to`, or at the start. */
   function visit(to: TryPlace | null) {
+    cancelAsideScroll();
     setHere(null);
     setSent(current => ({ to, visit: current.visit + 1 }));
   }
-  function showMark(item: TryMark) {
+  function showMark(item: TryMark, { focusAside = false }: { focusAside?: boolean } = {}) {
     setTool("play");
     setCompare(false);
     setPicking(false);
     setShownCard(item.cardId);
-    if (!item.mark) return;
-    const spot = readTryPlace(item.mark);
-    if (!spot || !here) return;
+    revealMarkInAside(item);
+    cancelAsideScroll();
+    if (focusAside) {
+      asideScrollRaf.current = requestAnimationFrame(() => {
+        asideScrollRaf.current = null;
+        if (!mounted.current) return;
+        const cardEl = page.current?.querySelector(`.try-mock-marks article[aria-label="Mark ${item.n}"]`);
+        cardEl?.scrollIntoView?.({ block: "nearest" });
+      });
+    }
+    const target = resolveTryMarkTarget(item, markBookmarks[item.cardId]);
+    // Never implicitly reload a non-reporting frame (`here === null`): doing so wipes live game state.
+    if (!canJumpToTarget(target) || !here) return;
+    const spot = target.place;
     if (spot.place !== here.place) visit(spot);
     else if (spot.scroll.join() !== here.scroll.join()) tell({ scroll: spot.scroll });
+  }
+  /** Explicit user action to reload the frame at a saved path or bookmark when live reporting is unavailable. */
+  function openSavedPath(item: TryMark) {
+    const target = resolveTryMarkTarget(item, markBookmarks[item.cardId]);
+    if (!canJumpToTarget(target) || !frameTarget.href) return;
+    setTool("play");
+    setCompare(false);
+    setPicking(false);
+    setShownCard(item.cardId);
+    revealMarkInAside(item);
+    visit(target.place);
   }
   function restart(to: TryPlace | null = null) {
     visit(to);
@@ -763,7 +858,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
     const drawn = shapeFromDrag(shape, start, end);
     if (!drawn || sending) return;
     setFeedback(null);
-    setShownCard(null);
+    clearShown();
     setDraft(current => ({ text: "", still: null, at: playedNow(), spot: here, ...current, shape, ...drawn }));
   }
   function pointAt(event: PointerEvent<HTMLElement>): TryPoint {
@@ -915,9 +1010,17 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
 
   const hasMarks = (marks?.length ?? 0) > 0 || drafting;
   const asideCollapsed = !hasMarks && !marksError && !marksExpanded;
+  const shownTarget = shown ? resolveTryMarkTarget(shown, markBookmarks[shown.cardId]) : null;
+  const shownOutcome = shown && shownTarget
+    ? describeMarkReturn(shown, shownTarget, {
+        here,
+        canNavigateFrame: Boolean(frameTarget.href),
+        reloadedToTarget: isReloadedTarget(shownTarget),
+      })
+    : null;
   const statusBadge = !compare && !capturing ? (
     <span className="try-mock-badge" data-tone={drafting || tool !== "play" ? "marking" : shown ? "shown" : undefined}>
-      {drafting ? `Marking ${formatPlayed(draft.at)}` : tool !== "play" ? "Draw on the build" : shown ? !shown.mark ? `Mark ${shown.n} has no spot` : shown.mark.place && talks ? `Back where you made mark ${shown.n}` : `Mark ${shown.n} was here. Play to it yourself` : "Running"}
+      {drafting ? `Marking ${formatPlayed(draft.at)}` : tool !== "play" ? "Draw on the build" : shownOutcome ? shownOutcome.badgeText : "Running"}
     </span>
   ) : null;
   const verdictActions = (
@@ -925,7 +1028,7 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
       {keptRefs.includes(buildKeepRef(build.versionId)) ? <b data-status="Kept">You kept this build</b>
         : <button type="button" className="mock-b1" disabled={saving !== null} onClick={() => void keep(buildKeepRef(build.versionId), "Build kept.")}>Keep it</button>}
       {previous && <button type="button" className="mock-b2" aria-pressed={compare} disabled={locked}
-        onClick={() => { setTool("play"); setShownCard(null); setCompare(value => !value); }}>{compare ? "Stop comparing" : "Compare with last"}</button>}
+        onClick={() => { setTool("play"); clearShown(); setCompare(value => !value); }}>{compare ? "Stop comparing" : "Compare with last"}</button>}
     </div>
   );
 
@@ -1048,7 +1151,23 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
         draft={draft && { n: nextNumber, at: draft.at }}
         badge={statusBadge}
         trailing={asideCollapsed ? verdictActions : undefined}
-        onShow={cardId => { const item = marks?.find(other => other.cardId === cardId); if (item && !locked) showMark(item); }}
+        unresolvedIds={unresolvedIds}
+        returnBar={(
+          <TrySessionReturnBar
+            items={unresolvedItems}
+            shownCardId={shownCard}
+            here={here}
+            canNavigateFrame={Boolean(frameTarget.href)}
+            reloadedToTarget={isReloadedTarget(shownTarget)}
+            locked={locked}
+            lockTitle={lockTitle}
+            onJump={item => showMark(item.mark, { focusAside: true })}
+            onOpenSavedPath={item => openSavedPath(item.mark)}
+            onClearShown={clearShown}
+            onBarFocusChange={focused => { returnBarHadFocus.current = focused; }}
+          />
+        )}
+        onShow={cardId => { const item = marks?.find(other => other.cardId === cardId); if (item && !locked) showMark(item, { focusAside: true }); }}
       />
     </div>
     <aside className="try-mock-aside" data-collapsed={asideCollapsed || undefined} aria-label="Marks and build">
@@ -1078,17 +1197,21 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
           const retry = (fixed || item.status === "Closed" && item.versionId !== build.versionId) && !keptHere;
           const word = fixed ? "Fixed" : "Closed";
           const showing = shownCard === item.cardId;
+          const itemTarget = resolveTryMarkTarget(item, markBookmarks[item.cardId]);
+          const isUnresolvedHere = unresolvedIds.has(item.cardId);
+          const sessionScope = markSessionScope(item, session.id);
+          const itemUnresolvedStatus = isUnresolvedStatus(item.status);
           const from = item.versionId && item.versionId !== build.versionId ? builds.find(other => other.versionId === item.versionId)?.label : null;
-          return <article key={item.cardId} aria-label={`Mark ${item.n}`}>
+          return <article key={item.cardId} aria-label={`Mark ${item.n}`} data-unresolved-session={isUnresolvedHere || undefined} data-session-scope={sessionScope}>
             {item.mark ? (
               <button type="button" className="try-mock-thumb" data-bucket={item.bucket ?? undefined} aria-pressed={showing} disabled={locked}
-                aria-label={`Show where mark ${item.n} is`} onClick={() => showing ? setShownCard(null) : showMark(item)}>
+                aria-label={`Show where mark ${item.n} is`} onClick={() => showing ? clearShown() : showMark(item)}>
                 <svg aria-hidden="true" width="84" height="66"><MarkDrawing mark={item.mark} size={{ w: 84, h: 66 }} ring={9} /></svg>
                 <span className="mock-chip">{item.n}</span>
               </button>
             ) : (
               <button type="button" className="try-mock-thumb try-mock-thumb-nospot" data-bucket={item.bucket ?? undefined} aria-pressed={showing} disabled={locked}
-                aria-label={`Mark ${item.n} has no spot`} onClick={() => showing ? setShownCard(null) : showMark(item)}>
+                aria-label={`Mark ${item.n} has no spot`} onClick={() => showing ? clearShown() : showMark(item)}>
                 <span className="mock-chip">{item.n}</span>
                 <span>No spot</span>
               </button>
@@ -1097,11 +1220,26 @@ function TryMockStage({ projectId, reportHits, build, builds, changes, marks, ma
               <p>“{item.text}” {!item.mark && <span>· No spot</span>}{item.mark?.at !== null && item.mark?.at !== undefined && <span> {formatPlayed(item.mark.at)}</span>}{from && <span> on {from}</span>}</p>
               <b data-status={keptHere ? "Kept" : fixed ? "Closed" : item.status}>{keptHere ? "Kept in this build" : retry ? showing ? `${word}. Feel right?` : `${word}, try it again`
                 : newBuild?.fixes.includes(item.cardId) ? "Fixed in the new build" : nextFixes.includes(item.cardId) ? "Fixed, not built yet" : item.status}</b>
+              <TryMarkFrameMeta
+                target={itemTarget}
+                sessionScope={sessionScope}
+                isUnresolvedStatus={itemUnresolvedStatus}
+                unresolvedInSession={isUnresolvedHere}
+                showing={showing}
+                showAction={!retry}
+                canReportHere={talks}
+                canNavigateFrame={Boolean(frameTarget.href)}
+                reloadedToTarget={isReloadedTarget(itemTarget)}
+                locked={locked}
+                lockTitle={lockTitle}
+                onJump={() => showMark(item)}
+                onOpenSavedPath={() => openSavedPath(item)}
+              />
               {retry && <div className="try-mock-actions">
                 {showing ? <>
                   <button type="button" className="mock-b1" disabled={saving !== null} onClick={() => void keep(ref, `Mark ${item.n} kept.`)}>Keep it</button>
                   <button type="button" className="mock-t" disabled={saving !== null} onClick={() => void stillOff(item)}>Still off</button>
-                </> : <button type="button" className="mock-b1" disabled={locked} onClick={() => showMark(item)}>{!item.mark ? "Review note" : item.mark.place && talks ? "Go back to it" : "Show the spot"}</button>}
+                </> : <button type="button" className="mock-b1" disabled={locked} onClick={() => showMark(item)}>{itemTarget.kind === "bookmark" && talks ? "Open bookmark" : !item.mark ? "Review note" : item.mark.place && talks ? "Go back to it" : "Show the spot"}</button>}
               </div>}
             </div>
           </article>;

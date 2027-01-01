@@ -27,9 +27,9 @@ import { cleanTitle } from "./ui";
 import { PhoneActionConfirmation, useGrantKeyGuard } from "./PhoneActionConfirmation";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import { capsText, clip } from "./proposalApplyLogic";
-import { waitingKey, type WaitingRow } from "./proposalsWaiting";
+import { formatIncompleteProposalsNote, isProposalLaneSkipped, resolveSkippedLaneLabels, waitingKey, type WaitingRow } from "./proposalsWaiting";
 import type { BuildNeed } from "./ShellV2BuildTimelineStrip";
-import { useProposalCounts, useProposalStatus } from "./proposalCounts";
+import { buildIncompleteProjectSet, useProposalCounts, useProposalIncomplete, useProposalStatus, useProposalUnreadyKey } from "./proposalCounts";
 import {
   answerElsewhere, answerSurfaceLabel, clearAnswerNoticesForAsks, clearChatAskDraft, clearDecisionDrafts, dismissAnswerNotice, draftTypedText, endUndoWindow, getChatAskDraft, getDecisionDrafts, getDecisionNote, isLockedBy, lockDecisionAsks, markDraftGone, migrateLegacyChatAskDrafts, notSentText, pruneDecisionDrafts, pushAnswerNotice, resetDecisionDraftsForTest, setChatAskDraft, setDecisionNote, takeUnshownNotices,
   unlockDecisionAsks, updateDecisionDrafts, useAnswerNotices, useAnswerOwners, useChatAskDraft, useDecisionDrafts, useDecisionNote, useHasNoticeHost, useIsNoticeHost, useRegisterAnswerSurface,
@@ -946,14 +946,24 @@ export async function refreshDecisions(): Promise<void> {
         setStore({ loaded: true, loading: false, error: got.body?.error || `Could not load decisions (${got.status})` });
         return;
       }
-      const data = got.data as { items?: unknown; agentsOk?: unknown; chatAsks?: unknown; chatAsksOk?: unknown; chatAsksUnreadable?: unknown } | null;
+      const data = got.data as {
+        items?: unknown;
+        agentsOk?: unknown;
+        chatAsks?: unknown;
+        chatAsksOk?: unknown;
+        chatAsksUnreadable?: unknown;
+        chatAsksUnreadableByProject?: unknown;
+      } | null;
       // A 200 without a list is not "nothing open": it reads as unknown.
       if (!Array.isArray(data?.items)) throw new Error("The decisions feed answered without a list");
       if (Array.isArray(data.chatAsks)) {
         const unreadable = typeof data.chatAsksUnreadable === "number" && Number.isFinite(data.chatAsksUnreadable) && data.chatAsksUnreadable > 0
           ? Math.floor(data.chatAsksUnreadable)
           : 0;
-        setServerChatAsks(data.chatAsks as ServerChatAsk[], true, data.chatAsksOk !== false, unreadable);
+        const unreadableByProject = data.chatAsksUnreadableByProject && typeof data.chatAsksUnreadableByProject === "object" && !Array.isArray(data.chatAsksUnreadableByProject)
+          ? (data.chatAsksUnreadableByProject as Record<string, unknown>)
+          : undefined;
+        setServerChatAsks(data.chatAsks as ServerChatAsk[], true, data.chatAsksOk !== false, unreadable, unreadableByProject);
       } else {
         setServerChatAsks([], false, false, 0);
       }
@@ -2026,7 +2036,14 @@ export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAv
         </div>
       ))}
       {queueSummary}
-      {teamIds.length > 0 && <BoringProposalsWaiting teamIds={teamIds} visibleIds={visibleIds} nameOf={nameOf} />}
+      {teamIds.length > 0 && (
+        <BoringProposalsWaiting
+          teamIds={teamIds}
+          visibleIds={visibleIds}
+          nameOf={nameOf}
+          laneNameOf={(teamId, laneId) => views.find((v) => v.team.id.toLowerCase() === teamId.toLowerCase())?.team.lanes?.find((l) => l.id === laneId || l.id.toLowerCase() === laneId.toLowerCase())?.name ?? laneId}
+        />
+      )}
       {items.length === 0 && notes.length === 0 && proposalTotal === 0 && !queueSummary && !queueHosted && <div className="phone-actions-empty muted" data-testid="phone-actions-empty" data-empty-kind={emptyState.kind}>
         {emptyState.kind === "unknown" ? <>{unknownCopy(emptyState.lastKnown)} <button type="button" className="boring-decision-pill-preset" data-testid="phone-actions-retry" onClick={() => void refreshDecisions()}>Retry</button></>
           : emptyState.kind === "checking" ? CHECKING_COPY
@@ -3705,6 +3722,33 @@ export function BoringDecisionDesk({
     setAmbiguousChatAskBases(chatCollection.ambiguousBaseIds);
   }, [isOneDecide, chatCollection.ambiguousBaseIds]);
   const chatOffersByProject = chatCollection.offersByProject;
+  const proposalTeamIds = useMemo(() => views.map((v) => v.team.id), [views]);
+  const proposalStatus = useProposalStatus(proposalTeamIds);
+  const proposalUnreadyKey = useProposalUnreadyKey(proposalTeamIds);
+  const proposalIncomplete = useProposalIncomplete(proposalTeamIds);
+  const targetProposalTeamIds = useMemo(() => {
+    const askId = decideTarget.askId;
+    if (!askId?.startsWith("proposal:")) return [];
+    const proj = askId.split(":")[1]?.toLowerCase() ?? "";
+    return proj && views.some((v) => v.team.id.toLowerCase() === proj) ? [proj] : [];
+  }, [decideTarget.askId, views]);
+  const targetProposalStatus = useProposalStatus(targetProposalTeamIds);
+  const targetProposalLoading = targetProposalTeamIds.length > 0 && targetProposalStatus === "loading";
+  const proposalUnavailable = proposalStatus === "error" || proposalStatus === "incomplete";
+  const proposalLoading = proposalTeamIds.length > 0 && proposalStatus === "loading";
+  const countIncomplete = proposalUnavailable || proposalLoading;
+  const proposalIncompleteNote = proposalStatus === "incomplete"
+    ? formatIncompleteProposalsNote(
+      resolveSkippedLaneLabels(proposalIncomplete?.skippedLanes ?? [], views),
+      proposalIncomplete?.lastCompleteAt ?? null,
+      now,
+      { knownCount: waitingProposals },
+    )
+    : null;
+  const proposalIncompleteTeams = useMemo(
+    () => buildIncompleteProjectSet(proposalStatus, proposalTeamIds, proposalUnreadyKey),
+    [proposalStatus, proposalTeamIds, proposalUnreadyKey],
+  );
   const decideCounts = useMemo(
     () => computeDecideCounts({
       decisions: store.items,
@@ -3717,6 +3761,7 @@ export function BoringDecisionDesk({
     }),
     [store.items, store.loaded, store.error, projectsError, chatAsksAuthoritative, chatAsksOk, chatAsksUnreadable, views, folders, chatOffersByProject, proposalCounts],
   );
+  const decidePartial = decideCounts.unreadableCount > 0 || countIncomplete;
   const asleepViewIds = useMemo(
     () => new Set(views.filter((v) => isViewAsleep(v, folders)).map((v) => v.team.id.toLowerCase())),
     [views, folders],
@@ -3952,9 +3997,10 @@ export function BoringDecisionDesk({
     () => chatAsks.filter((c) => !c.projectId || visibleIds.has(c.projectId.toLowerCase()) || c.offer.id === decideTarget.askId),
     [chatAsks, visibleIds, decideTarget.askId],
   );
-  const proposalStatus = useProposalStatus();
   const [targetedAskId, setTargetedAskId] = useState<string | null>(null);
   const [askGoneNotice, setAskGoneNotice] = useState(false);
+  const [askUnknownNotice, setAskUnknownNotice] = useState<string | null>(null);
+  const [proposalReloadSeq, setProposalReloadSeq] = useState(0);
   const handledTargetSeq = useRef(0);
   const targetSettleRef = useRef<{ seq: number; stop: () => void } | null>(null);
   useEffect(() => () => {
@@ -3968,6 +4014,7 @@ export function BoringDecisionDesk({
       targetSettleRef.current = null;
       setTargetedAskId(null);
       setAskGoneNotice(false);
+      setAskUnknownNotice(null);
       return;
     }
     const askId = decideTarget.askId;
@@ -4056,6 +4103,7 @@ export function BoringDecisionDesk({
       }
       setTargetedAskId(el.dataset.askId ?? resolvedId);
       setAskGoneNotice(false);
+      setAskUnknownNotice(null);
       return;
     }
     // Auto-reveal a targeted ask whose project is currently hidden by filter/asleep scope, or sitting in Deferred.
@@ -4097,11 +4145,26 @@ export function BoringDecisionDesk({
     if (askId.startsWith("proposal:")) {
       const parts = askId.split(":");
       const proj = parts[1]?.toLowerCase();
+      const laneId = parts[2] ?? "";
       if (proj && !visibleIds.has(proj)) {
         updateOverrides({ ...overrides, [proj]: true });
         return;
       }
-      if (proposalStatus === "loading") return;
+      // L4: portfolio status can be "incomplete" while the target Squad hasn't answered yet; keep waiting as loading instead of marking gone.
+      if (proposalStatus === "loading" || targetProposalLoading) return;
+      if (proposalStatus === "error" || (proposalStatus === "incomplete" && isProposalLaneSkipped(askId, proposalIncomplete))) {
+        const matchedView = views.find((v) => v.team.id.toLowerCase() === proj);
+        const laneTitle = matchedView?.team.lanes?.find((l) => l.id === laneId || l.id.toLowerCase() === laneId.toLowerCase())?.name ?? laneId;
+        setTargetedAskId(askId);
+        setAskGoneNotice(false);
+        setAskUnknownNotice(
+          proposalStatus === "error"
+            ? "Couldn't check this proposal because proposals couldn't refresh right now."
+            : `Couldn't check this proposal because ${laneTitle || "its lane"} couldn't be read.`,
+        );
+        return;
+      }
+      setAskUnknownNotice(null);
     }
     if (askId.startsWith("held:")) {
       const matchedHeld = dedupedHeldWork.find((h) => h.id === askId);
@@ -4125,8 +4188,9 @@ export function BoringDecisionDesk({
     if (askId.startsWith("blocked:") && blockedWorkUnknown) return;
     if (!store.loaded || store.error || !allChatsLoaded || anyChatError) return;
     setTargetedAskId(null);
+    setAskUnknownNotice(null);
     setAskGoneNotice(true);
-  }, [isOneDecide, decideTarget.askId, decideTarget.seq, decideTarget.chatAsk, store.loaded, store.error, store.items, chatAsks, waitingInChat, visibleWaitingInChat, waitingAllOpen, stoppedAgents, stoppedOpen, proposalStatus, dedupedHeldWork, visibleHeldWork, heldAllOpen, heldWorkUnknown, blockedWork, blockedAllOpen, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
+  }, [isOneDecide, decideTarget.askId, decideTarget.seq, decideTarget.chatAsk, store.loaded, store.error, store.items, chatAsks, waitingInChat, visibleWaitingInChat, waitingAllOpen, stoppedAgents, stoppedOpen, proposalStatus, targetProposalLoading, proposalIncomplete, views, dedupedHeldWork, visibleHeldWork, heldAllOpen, heldWorkUnknown, blockedWork, blockedAllOpen, blockedWorkUnknown, visibleIds, pills.all, overrides, updateOverrides, deferredOpen, allChatsLoaded, anyChatError]);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
@@ -4141,6 +4205,8 @@ export function BoringDecisionDesk({
     if (totalProposals === 0 && proposalStatus === "loading" && visibleItems.length === 0) return "Checking for proposals…";
     if (proposalStatus === "error" && visibleItems.length === 0 && !hasQueueAttention) return `No open decisions · Couldn't check proposals`;
     if (proposalStatus === "error" && totalProposals === 0) return `${base} · Couldn't check proposals`;
+    if (proposalStatus === "incomplete" && visibleItems.length === 0 && !hasQueueAttention) return `No open decisions · ${proposalIncompleteNote}`;
+    if (proposalStatus === "incomplete" && totalProposals === 0) return `${base} · ${proposalIncompleteNote}`;
     const heldTail = heldWorkUnknown
       ? visibleHeldWork.length > 0 ? `On hold unknown · last known ${visibleHeldWork.length}` : "On hold unknown"
       : visibleHeldWork.length > 0 ? `${visibleHeldWork.length} on hold` : "";
@@ -5127,10 +5193,10 @@ export function BoringDecisionDesk({
     for (const o of mockSortedOffscreen) list.push(`offscreen:${o.id}`);
     for (const r of visibleWaitingInChat) list.push(`agent:${r.item.id}`);
     for (const r of visibleStoppedAgents) list.push(`stopped:${r.item.id}`);
-    if (waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error" || (mockFocusKey === "proposals" && mockProposalInfo.doneCount > 0)) list.push("proposals");
+    if (waitingProposals > 0 || hiddenProposals > 0 || proposalUnavailable || (mockFocusKey === "proposals" && mockProposalInfo.doneCount > 0)) list.push("proposals");
     for (const o of mockOlder) list.push(mockOlderKey(o));
     return list;
-  }, [mockOlder, mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents, waitingProposals, hiddenProposals, proposalStatus, mockFocusKey, mockProposalInfo.doneCount]);
+  }, [mockOlder, mockSortedQuestions, mockSortedOffscreen, visibleWaitingInChat, visibleStoppedAgents, waitingProposals, hiddenProposals, proposalUnavailable, mockFocusKey, mockProposalInfo.doneCount]);
 
   useEffect(() => {
     if (!useMockLayout || !decideTarget.askId) return;
@@ -5189,8 +5255,10 @@ export function BoringDecisionDesk({
 
   /** Same per-project numbers as the skin-off pills. Asleep projects are not part of the title's total, so they say "asleep". */
   const mockProjectCount = (p: DecisionFilterPill): number | string => {
-    if (isDecideCountDash(decideCounts.total, decideCounts.unreadableCount)) return "—";
-    return p.asleep ? asleepAskCount(p.squadId) : decideCounts.byProject.get(p.squadId.toLowerCase()) ?? 0;
+    if (isDecideCountDash(decideCounts.total, decideCounts.unreadableCount, countIncomplete)) return "—";
+    const raw = p.asleep ? asleepAskCount(p.squadId) : decideCounts.byProject.get(p.squadId.toLowerCase()) ?? 0;
+    const projIncomplete = proposalIncompleteTeams.has(p.squadId.toLowerCase()) || proposalLoading || decideCounts.unreadableCount > 0;
+    return projIncomplete ? formatDecideCount(raw, decideCounts.unreadableCount, true) : raw;
   };
 
   const applyMockProjectFilter = (value: string) => {
@@ -5206,8 +5274,7 @@ export function BoringDecisionDesk({
   const refreshMockProposals = () => {
     void refreshDecisions();
     setLogRev((n) => n + 1);
-    const btn = proposalsPaneRef.current?.querySelector<HTMLButtonElement>('[data-testid="boring-proposals-waiting-refresh"]');
-    btn?.click();
+    setProposalReloadSeq((n) => n + 1);
   };
 
   const mascotSrc = mockTheme === "light"
@@ -5696,6 +5763,20 @@ export function BoringDecisionDesk({
     </div>
   );
 
+  const askUnknownAlert = askUnknownNotice ? (
+    <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-decision-alert"} role="status" data-testid="decide-ask-unknown-notice">
+      <span>{askUnknownNotice}</span>
+      <button type="button" className={useMockLayout ? "mock-t" : "boring-decision-pill-preset"} data-testid="decide-ask-unknown-retry" onClick={() => {
+        setProposalReloadSeq((n) => n + 1);
+      }}>Retry proposals</button>
+      <button type="button" className={useMockLayout ? "mock-t" : "boring-decision-pill-preset"} data-testid="decide-ask-unknown-close" onClick={() => {
+        setAskUnknownNotice(null);
+        setTargetedAskId(null);
+        clearDecideTarget();
+      }}>Close</button>
+    </div>
+  ) : null;
+
   const loadErrorAlert = (
     <div className={useMockLayout ? "bdd-mock-scope-bar" : "boring-decision-alert err"} role="alert" data-testid="boring-decision-error" title={store.error ?? undefined}>
       <span data-testid="boring-decision-unknown">{unknownCopy(store.everOk ? store.items.length : null)}</span>
@@ -5760,6 +5841,10 @@ export function BoringDecisionDesk({
         <span data-testid="boring-decision-empty-checking">Checking for proposals…</span>
       ) : proposalStatus === "error" ? (
         <span data-testid="boring-decision-empty-unchecked">{"No open decisions, but we couldn't check proposals."}</span>
+      ) : proposalStatus === "incomplete" ? (
+        <span data-testid="boring-decision-empty-incomplete">
+          {askUnknownNotice ? "No open decisions, and some proposals couldn't be checked." : "No open decisions."}
+        </span>
       ) : waitingProposals > 0 || hiddenProposals > 0 ? (
         <span data-testid="boring-decision-empty-proposals">
           {waitingProposals > 0
@@ -5794,8 +5879,11 @@ export function BoringDecisionDesk({
   const proposalsWaitingNode = (
     <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
       targetedAskId={targetedAskId}
+      hideIncompleteNotice={Boolean(askUnknownNotice)}
+      reloadSeq={proposalReloadSeq}
       onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
       onWaitingChange={useMockLayout ? handleMockProposalsChange : undefined}
+      laneNameOf={(teamId, laneId) => views.find((v) => v.team.id.toLowerCase() === teamId.toLowerCase())?.team.lanes?.find((l) => l.id === laneId || l.id.toLowerCase() === laneId.toLowerCase())?.name ?? laneId}
       nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
   );
 
@@ -6101,7 +6189,7 @@ export function BoringDecisionDesk({
   const mockJumps = [
     { testId: "decide-mock-questions", label: "Questions", count: mockSortedQuestions.length + mockSortedOffscreen.length as number | string, show: true },
     { testId: "decide-mock-agents-waiting", label: "Agents", count: visibleWaitingInChat.length + visibleStoppedAgents.length, show: visibleWaitingInChat.length + visibleStoppedAgents.length > 0 },
-    { testId: "decide-mock-proposals-group", label: "Proposals", count: proposalStatus === "error" ? "—" : waitingProposals, show: waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error" },
+    { testId: "decide-mock-proposals-group", label: "Proposals", count: formatDecideCount(waitingProposals, 0, proposalUnavailable), show: waitingProposals > 0 || hiddenProposals > 0 || proposalUnavailable },
     { testId: "decide-held-work", label: "On hold", count: heldWorkUnknown && !visibleHeldWork.length ? "—" : visibleHeldWork.length, show: visibleHeldWork.length > 0 || heldWorkUnknown },
     { testId: "decide-blocked-work", label: "Blocked", count: blockedWorkUnknown && !blockedWork.length ? "—" : blockedWork.length, show: blockedWork.length > 0 || blockedWorkUnknown },
   ].filter((j) => j.show);
@@ -6116,12 +6204,14 @@ export function BoringDecisionDesk({
     heading.scrollIntoView?.({ block: "start" });
   };
 
-  const countDash = isDecideCountDash(decideCounts.total, decideCounts.unreadableCount);
+  const countDash = isDecideCountDash(decideCounts.total, decideCounts.unreadableCount, countIncomplete);
   const mockRampTitle = projectsError
     ? "Decide: couldn't load projects"
     : countDash
-      ? "Decide: — unknown"
-      : `Decide: ${formatDecideCount(decideCounts.total, decideCounts.unreadableCount)} waiting`;
+      ? proposalLoading && !proposalUnavailable && decideCounts.unreadableCount === 0 && decideCounts.total !== null
+        ? "Decide: checking…"
+        : "Decide: — unknown"
+      : `Decide: ${formatDecideCount(decideCounts.total, decideCounts.unreadableCount, countIncomplete)} waiting`;
   useLayoutEffect(() => {
     if (!inMockFrame || !mockFrame) return;
     mockFrame.onTitle(mockRampTitle);
@@ -6154,7 +6244,7 @@ export function BoringDecisionDesk({
                     value={activeSingleProject}
                     onChange={(e) => applyMockProjectFilter(e.target.value)}
                   >
-                    <option value="__all__">{`All projects (${formatDecideCount(decideCounts.total, decideCounts.unreadableCount)})`}</option>
+                    <option value="__all__">{`All projects (${formatDecideCount(decideCounts.total, decideCounts.unreadableCount, countIncomplete)})`}</option>
                     {pills.all.map((p) => (
                       <option key={p.squadId} value={p.squadId.toLowerCase()}>
                         {`${p.squadName} (${mockProjectCount(p)}${p.asleep ? ", asleep" : ""})`}
@@ -6225,7 +6315,8 @@ export function BoringDecisionDesk({
 
           {hasHiddenAsleep && asleepHiddenScope}
           {!hasHiddenAsleep && anyAsleepShown && asleepShownNote}
-          {askGoneNotice && askGoneAlert}
+          {askUnknownAlert}
+          {askGoneNotice && !askUnknownNotice && askGoneAlert}
           {store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && loadErrorAlert}
           {!store.error && !projectsError && store.loaded && decideCounts.total === null && incompleteCountAlert}
           {!store.error && !projectsError && store.loaded && decideCounts.total !== null && decideCounts.unreadableCount > 0 && unreadableChatsAlert}
@@ -6405,10 +6496,10 @@ export function BoringDecisionDesk({
                 </div>
               )}
 
-              {(waitingProposals > 0 || hiddenProposals > 0 || proposalStatus === "error") && (
+              {(waitingProposals > 0 || hiddenProposals > 0 || proposalUnavailable) && (
                 <div className="bdd-mock-q-group" data-testid="decide-mock-proposals-group">
                   <h2 className="bdd-mock-q-heading mock-px">
-                    Proposals <span className="bdd-mock-q-num">{proposalStatus === "error" ? "—" : waitingProposals}</span>
+                    Proposals <span className="bdd-mock-q-num">{formatDecideCount(waitingProposals, 0, proposalUnavailable)}</span>
                   </h2>
                   {proposalStatus === "error" || mockProposalInfo.rows.length === 0 ? (
                     <button
@@ -6420,7 +6511,11 @@ export function BoringDecisionDesk({
                     >
                       <span className="bdd-mock-q-body">
                         <span className="bdd-mock-q-title">
-                          {proposalStatus === "error" ? "Couldn't check proposals" : `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting`}
+                          {proposalStatus === "error"
+                            ? "Couldn't check proposals"
+                            : proposalStatus === "incomplete"
+                              ? "Some proposals couldn't be checked"
+                              : `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting`}
                         </span>
                         <span className="bdd-mock-q-sub">
                           {hiddenProposals > 0 ? `${hiddenProposals} more in hidden projects` : "Open to review or authorize"}
@@ -6632,9 +6727,11 @@ export function BoringDecisionDesk({
                 ? "Couldn't load projects"
                 : decideCounts.total === null
                   ? "Status unknown"
-                  : decideCounts.unreadableCount > 0
+                  : decidePartial
                     ? decideCounts.total === 0
-                      ? "Count unavailable"
+                      ? proposalUnavailable || decideCounts.unreadableCount > 0
+                        ? "Count unavailable"
+                        : "Checking for proposals…"
                       : decideHeadingLabel(decideCounts.total, decideCounts.proposalTotal, true)
                     : decideHeadingLabel(decideCounts.total, decideCounts.proposalTotal)}
             </span>
@@ -6761,7 +6858,8 @@ export function BoringDecisionDesk({
 
       {!useMockLayout && isOneDecide && hasHiddenAsleep && asleepHiddenScope}
       {!useMockLayout && isOneDecide && !hasHiddenAsleep && anyAsleepShown && asleepShownNote}
-      {!useMockLayout && isOneDecide && askGoneNotice && askGoneAlert}
+      {!useMockLayout && isOneDecide && askUnknownAlert}
+      {!useMockLayout && isOneDecide && askGoneNotice && !askUnknownNotice && askGoneAlert}
       {!useMockLayout && store.error && !(feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && !hasQueueAttention) && loadErrorAlert}
       {!useMockLayout && isOneDecide && !store.error && !projectsError && store.loaded && decideCounts.total === null && incompleteCountAlert}
       {!useMockLayout && isOneDecide && !store.error && !projectsError && store.loaded && decideCounts.total !== null && decideCounts.unreadableCount > 0 && unreadableChatsAlert}
@@ -6773,7 +6871,7 @@ export function BoringDecisionDesk({
           const olderDeferredCount = deferred.length - activeDeferredCount;
           const activeOffscreenCount = offscreenItems.filter((i) => !i.older).length;
           const hasChatAsks = visibleChatAsks.length > 0;
-          const feedPlus = decideCounts.unreadableCount > 0 ? "+" : "";
+          const feedPlus = decidePartial ? "+" : "";
           const extraParts = [
             ...(activeDeferredCount > 0 ? [`${activeDeferredCount} deferred`] : []),
             ...(hasChatAsks ? [`${visibleChatAsks.length} from chat`] : []),
@@ -6785,7 +6883,7 @@ export function BoringDecisionDesk({
           if (!showHead) return null;
           const showExtra = isOneDecide && (waitingProposals > 0 || hasChatAsks || activeOffscreenCount > 0 || olderDeferredCount > 0 || asleepInView);
           const leadingPart = hasChatAsks ? `${prominent.length} logged` : `${prominent.length} shown`;
-          const totalUnavailable = decideCounts.total === 0 && decideCounts.unreadableCount > 0;
+          const totalUnavailable = decideCounts.total === 0 && decidePartial;
           const totalText = totalUnavailable ? "count unavailable" : `${decideCounts.total}${feedPlus}`;
           const itemLabel = waitingProposals > 0 ? "item" : "ask";
           const feedScope = asleepInView

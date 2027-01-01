@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import * as scheduler from "../server/studio-scheduler.mjs";
 import { buildFloorModel } from "../src/floorLogic.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 import { parseSchedulerStatus } from "../src/shellV2Logic.ts";
@@ -161,9 +165,71 @@ test("works with the existing Floor model on a mixed scheduler snapshot", () => 
   const preview = buildFloorSupervision(base, { now });
   assert.deepEqual(preview.moving.map(card => card.inspectKey), [base.moving[0].key]);
   assert.match(preview.frozen[0].reason, /staging branch/i);
-  assert.equal(preview.coming[0].reason, "Waiting for a run slot");
+  // `search` explicitly declares dependencies: ["import"] and `import` is still running,
+  // so under the 4809 classifier it waits on Import rather than falling back to "Waiting for a run slot".
+  assert.equal(preview.coming[0].reason, "Starts after Import");
   for (const card of [...preview.moving, ...preview.frozen, ...preview.coming]) {
     assert.ok(base.inspectors[card.inspectKey]);
+  }
+});
+
+test("real studio-scheduler producer: queued item with running dependency waits on it, queued item with no dependency waits for a run slot", () => {
+  const projectId = "sample";
+  const lane = { id: "desk", name: "Desk" };
+  const at = new Date(now - 30_000).toISOString();
+  const dir = mkdtempSync(join(tmpdir(), "floor-sup-producer-"));
+  try {
+    const root = join(dir, projectId);
+    mkdirSync(join(root, "docs", "lanes", "desk"), { recursive: true });
+    mkdirSync(join(dir, "studio-scheduler"), { recursive: true });
+    writeFileSync(join(root, "docs", "lanes", "desk", "TASKS.json"), JSON.stringify({ units: [] }));
+    writeFileSync(join(dir, "studio-scheduler", "state.json"), JSON.stringify({
+      projects: {},
+      work: {
+        import: {
+          workId: "import", project: projectId, lane: "desk", nextAction: "Build import", state: "running",
+          dispatch: { attempts: [{ agentId: "import-agent", ts: at }] },
+        },
+        search: {
+          workId: "search", project: projectId, lane: "desk", nextAction: "Index search", state: "queued",
+          dependencies: ["import"],
+        },
+        plain: {
+          workId: "plain", project: projectId, lane: "desk", nextAction: "Plain queued task", state: "queued",
+          dependencies: [],
+        },
+      },
+      events: [], opLog: {}, opOrder: [], pending: {}, waves: {},
+    }));
+    const raw = scheduler.schedulerStatus({
+      homeDir: dir, rootDir: dir, project: projectId,
+      teamsConfig: { teams: [{ id: projectId, paths: [root], lanes: [lane] }] },
+      readProposalsFn: () => ({ proposals: [] }),
+      authorizePromiseFn: () => ({ authorized: false }),
+    });
+    assert.deepEqual(raw.work.find(w => w.workId === "search")?.dependencies, ["import"]);
+    assert.deepEqual(raw.work.find(w => w.workId === "plain")?.dependencies, []);
+
+    const status = parseSchedulerStatus(JSON.parse(JSON.stringify(raw)));
+    const views = [{
+      team: { id: projectId, name: "Sample", lanes: [lane] },
+      lanes: [{ lane, members: [{
+        kind: "worker", agentType: "implement", attention: null,
+        agent: {
+          id: "import-agent", status: "running", title: "Build import",
+          provider: "claude", createdAt: at, updatedAt: at, lastActivityAt: at,
+          labels: { team: projectId, lane: lane.id, role: "worker", unit: "import" },
+        },
+      }] }],
+    }];
+    const timing = buildFeatureTimelineTiming({ status, projectId, pending: [], views, now });
+    const base = buildFloorModel({ timing, status, projectId, views, now, disconnected: false, lastSyncedMs: now });
+    const preview = buildFloorSupervision(base, { now });
+    const byKey = Object.fromEntries(preview.coming.map(card => [card.key, card]));
+    assert.equal(byKey["work:search"]?.reason, "Starts after Import");
+    assert.equal(byKey["work:plain"]?.reason, "Waiting for a run slot");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

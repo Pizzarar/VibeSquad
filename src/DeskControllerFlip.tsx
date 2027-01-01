@@ -1,10 +1,89 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { RevertToClassic } from "./BoringShellV2";
 import { oneChatLaneIds } from "./shellV2Logic";
 import { saveController, type TeamDef } from "./teams";
 
 export const ONE_CHAT_ENTRY_LABEL = "Try One Chat";
 export const ONE_CHAT_LEAVE_LABEL = "Leave One Chat (back to lanes)";
+export const CLASSIC_DISTINCTION = "Classic keeps persistent lanes. One Chat uses temporary specialist teams.";
+export const ONE_CHAT_DISTINCTION = "One Chat uses temporary specialist teams. Classic keeps persistent lanes.";
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+function countLaneOverrides(team: TeamDef): { classic: number; oneChat: number } {
+  const seen = new Set<string>();
+  let classic = 0;
+  let oneChat = 0;
+  for (const lane of team.lanes ?? []) {
+    if (!lane || typeof lane.id !== "string") continue;
+    const key = lane.id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (lane.controller === "classic") classic += 1;
+    else if (lane.controller === "one-chat") oneChat += 1;
+  }
+  return { classic, oneChat };
+}
+
+export function controllerModeCopy(team: TeamDef): {
+  defaultLabel: string;
+  classicOverrides: number;
+  oneChatOverrides: number;
+  overridesNote: string;
+  modeSummary: string;
+  distinction: string;
+  entryTitle: string;
+} {
+  const oneChat = team.controller === "one-chat";
+  const { classic: classicOverrides, oneChat: oneChatOverrides } = countLaneOverrides(team);
+  if (oneChat) {
+    const defaultLabel = "Default: One Chat";
+    const modeSummary = oneChatOverrides > 0
+      ? `${defaultLabel} · ${plural(oneChatOverrides, "lane override", "lane overrides")} on One Chat`
+      : classicOverrides > 0
+        ? defaultLabel
+        : `${defaultLabel} · no overrides`;
+    return {
+      defaultLabel,
+      classicOverrides,
+      oneChatOverrides,
+      overridesNote: "",
+      modeSummary,
+      distinction: ONE_CHAT_DISTINCTION,
+      entryTitle: "",
+    };
+  }
+  const parts: string[] = [];
+  if (classicOverrides > 0) parts.push(`${plural(classicOverrides, "lane override", "lane overrides")} pinned Classic`);
+  if (oneChatOverrides > 0) parts.push(`${plural(oneChatOverrides, "lane override", "lane overrides")} on One Chat`);
+  const defaultLabel = "Default: Classic";
+  const overridesNote = parts.join(" · ");
+  const modeSummary = overridesNote ? defaultLabel : `${defaultLabel} · no overrides`;
+  const entryTitle = classicOverrides > 0
+    ? `${defaultLabel} (persistent lanes). Switch to One Chat (one project conversation with temporary specialist teams). ${plural(classicOverrides, "lane override stays", "lane overrides stay")} Classic.`
+    : oneChatOverrides > 0
+      ? `${defaultLabel} (persistent lanes). Switch to One Chat (one project conversation with temporary specialist teams). ${plural(oneChatOverrides, "lane override is", "lane overrides are")} already on One Chat.`
+      : `${defaultLabel} (persistent lanes). Switch to One Chat (one project conversation with temporary specialist teams).`;
+  return {
+    defaultLabel,
+    classicOverrides,
+    oneChatOverrides,
+    overridesNote,
+    modeSummary,
+    distinction: CLASSIC_DISTINCTION,
+    entryTitle,
+  };
+}
+
+type HostKind = "menu" | "overview" | "topbar";
+
+function detectHostKind(el: Element): HostKind {
+  if (el.closest(".boring-topbar, .project-mock-frame .boring-overview-bar")) return "topbar";
+  if (el.closest(".boring-overview-actions")) return "overview";
+  return "menu";
+}
 
 export function DeskControllerFlip({
   team,
@@ -18,22 +97,59 @@ export function DeskControllerFlip({
   onFlipped?: (next: "classic" | "one-chat") => void;
 }) {
   const oneChat = team.controller === "one-chat";
-  const classicOverrides = !oneChat
-    ? (team.lanes ?? []).filter(l => l && l.controller === "classic").length
-    : 0;
+  const { overridesNote, modeSummary, distinction, entryTitle } = controllerModeCopy(team);
   const legacyOneChatCount = !oneChat ? oneChatLaneIds(team).length : 0;
   const showLegacy = !oneChat && showLegacyRevert && legacyOneChatCount > 0;
   const revertMounted = oneChat || showLegacy;
   const buttonClassName = phone ? "btn ghost phone-usage-btn" : "boring-switch-pill";
+  const instanceClass = `desk-controller-flip-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const pending = useRef(false);
+  const wrapRef = useRef<HTMLSpanElement | null>(null);
   const entryBtn = useRef<HTMLButtonElement | null>(null);
   const dismissBtn = useRef<HTMLButtonElement | null>(null);
   const refocusAfterRevert = useRef(false);
   const wasOneChat = useRef(oneChat);
+  const [hostKind, setHostKind] = useState<HostKind>("menu");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [revertFeedback, setRevertFeedback] = useState<{ text: string; error: boolean } | null>(null);
   const showRevertFeedback = !revertMounted && !!revertFeedback;
+
+  useLayoutEffect(() => {
+    if (oneChat) {
+      const root = document.getElementsByClassName(instanceClass)[0];
+      if (!root) return;
+      const kind = detectHostKind(root);
+      if (kind === "topbar") {
+        const btn = root.querySelector<HTMLButtonElement>('[data-testid="project-controller-flip-btn"]');
+        if (!btn) return;
+        const prevTitle = btn.title;
+        btn.title = `${modeSummary}. ${distinction} ${prevTitle}`.trim();
+        return () => { btn.title = prevTitle; };
+      }
+      const noteEl = document.createElement("span");
+      noteEl.className = "desk-controller-overrides";
+      noteEl.dataset.testid = "controller-mode-note";
+      noteEl.style.lineHeight = "1.35";
+      if (kind === "overview") {
+        noteEl.style.flexBasis = "100%";
+        noteEl.style.minWidth = "100%";
+      }
+      const line1 = document.createElement("span");
+      line1.style.display = "block";
+      line1.textContent = modeSummary;
+      const line2 = document.createElement("span");
+      line2.style.display = "block";
+      line2.textContent = distinction;
+      noteEl.append(line1, line2);
+      const before = root.querySelector(":scope > .shell-v2-lift, :scope > .shell-v2-revert-note");
+      root.insertBefore(noteEl, before);
+      return () => { noteEl.remove(); };
+    }
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    setHostKind(detectHostKind(wrap));
+  }, [oneChat, instanceClass, modeSummary, distinction]);
 
   useEffect(() => {
     if (oneChat && !wasOneChat.current && revertFeedback) {
@@ -75,17 +191,13 @@ export function DeskControllerFlip({
         label={ONE_CHAT_LEAVE_LABEL}
         buttonClassName={buttonClassName}
         testId="project-controller-flip-btn"
-        className="shell-v2-revert desk-controller-flip"
+        className={`shell-v2-revert desk-controller-flip ${instanceClass}`}
         discloseOverrides
         onNoteChange={handleNoteChange}
         onReverted={handleReverted}
       />
     );
   }
-
-  const title = classicOverrides > 0
-    ? `Switch this project to One Chat (single project conversation). ${classicOverrides} lane ${classicOverrides === 1 ? "override stays" : "overrides stay"} Classic.`
-    : "Switch this project to One Chat (single project conversation).";
 
   async function flip() {
     if (pending.current) return;
@@ -106,7 +218,7 @@ export function DeskControllerFlip({
   }
 
   return (
-    <span className="desk-controller-flip-wrap"
+    <span ref={wrapRef} className="desk-controller-flip-wrap"
       data-owns-escape={showRevertFeedback ? "" : undefined}
       onKeyDown={event => {
         if (event.key !== "Escape" || !showRevertFeedback) return;
@@ -116,13 +228,22 @@ export function DeskControllerFlip({
       }}>
       <button type="button" ref={entryBtn} className={buttonClassName} disabled={busy}
         data-testid="project-controller-flip-btn"
-        title={title}
+        title={entryTitle}
         onClick={() => void flip()}>
         {busy ? "Saving…" : ONE_CHAT_ENTRY_LABEL}
       </button>
-      {classicOverrides > 0 && (
+      {overridesNote && (
         <span className="desk-controller-overrides" data-testid="controller-overrides-note">
-          {`${classicOverrides} lane ${classicOverrides === 1 ? "override" : "overrides"} pinned Classic`}
+          {overridesNote}
+        </span>
+      )}
+      {hostKind !== "topbar" && (
+        <span className="desk-controller-overrides" data-testid="controller-mode-note"
+          style={hostKind === "overview"
+            ? { lineHeight: 1.35, flexBasis: "100%", minWidth: "100%" }
+            : { lineHeight: 1.35 }}>
+          <span style={{ display: "block" }}>{modeSummary}</span>
+          <span style={{ display: "block" }}>{distinction}</span>
         </span>
       )}
       {showLegacy && (

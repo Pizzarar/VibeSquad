@@ -1,3 +1,4 @@
+import { isDecideCountDash } from "./decideCounts.ts";
 import { etDateTime } from "./etTime.ts";
 // Pure logic for the "feels like an app" quick wins: tab title/favicon count, relative timestamps,
 // transcript find, rename key handling, restore-last-view. No React, no DOM, so tests import it directly.
@@ -9,10 +10,10 @@ export const BASE_TITLE = "VibeSquad";
 export const attentionTotal = (views: ReadonlyArray<{ needsYou: number }>): number =>
   views.reduce((n, v) => n + Math.max(0, v.needsYou || 0), 0);
 
-export const tabTitle = (count: number | null, base = BASE_TITLE, unreadable = 0): string => {
-  if (count === null) return `(—) ${base}`;
-  if (unreadable > 0) return count > 0 ? `(${count > 99 ? "99+" : `${count}+`}) ${base}` : `(—) ${base}`;
-  return count > 0 ? `(${count > 99 ? "99+" : count}) ${base}` : base;
+export const tabTitle = (count: number | null, base = BASE_TITLE, unreadable = 0, incomplete = false): string => {
+  if (isDecideCountDash(count, unreadable, incomplete)) return `(—) ${base}`;
+  if (unreadable > 0 || incomplete) return `(${count! > 99 ? "99+" : `${count}+`}) ${base}`;
+  return count! > 0 ? `(${count! > 99 ? "99+" : count}) ${base}` : base;
 };
 
 // ---- timestamps ----------------------------------------------------------------------

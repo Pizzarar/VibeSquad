@@ -13,6 +13,7 @@ import { openAgent, featureTabId } from "./panes";
 import { useSkin } from "./useSkin";
 import { useNeedsChip } from "./shellV2NeedsChip";
 import { decideBadgeCount, usePublishedAttention } from "./shellV2AttentionCounts";
+import { formatDecideCount, isDecideCountDash } from "./decideCounts";
 import { openDecideAt } from "./decideLink";
 import { fetchFullLaneBlocked } from "./laneBlockedClient";
 import { isBlockedUnitHold } from "./timelineBoardLogic";
@@ -485,6 +486,8 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
   const published = usePublishedAttention();
   const chip = useNeedsChip();
   const openAsks = decideBadgeCount(published, projectId, chip ? chip.count + chip.hidden : null);
+  const openAsksIncomplete = published ? Boolean(published.incomplete) : Boolean(chip?.incomplete);
+  const openAsksUnreadable = published ? (published.unreadable ?? 0) : (chip?.unreadable ?? 0);
   const tileKeys = (e: KeyboardEvent<HTMLButtonElement>, which: FeatureList) => {
     const i = FEATURE_LISTS.indexOf(which);
     const next = e.key === "ArrowRight" ? FEATURE_LISTS[(i + 1) % 4] : e.key === "ArrowLeft" ? FEATURE_LISTS[(i + 3) % 4] : e.key === "Home" ? FEATURE_LISTS[0] : e.key === "End" ? FEATURE_LISTS[3] : null;
@@ -648,7 +651,7 @@ export function FeatureTimelineView({ timeline, live, gateNote, selectedKey, onS
           title={[which === "now" ? "Show what is running and what needs you" : list === which ? "Back to Now" : which === "done" && timeline.doneWindow ? `Show Done · counts ${timeline.doneWindow}` : `Show ${LIST_LABEL[which]}`, TILE_TITLE[which]].filter(Boolean).join(". ")}
           onKeyDown={e => tileKeys(e, which)} onClick={() => choose(which)}><span>{TILE_LABEL[which]}</span><b>{tileCount(which)}</b></button>)}
       </div>
-      {known && <NeedsCaption features={counts.needsYou} openAsks={openAsks} onOpenDecide={onOpenDecide} />}
+      {known && <NeedsCaption features={counts.needsYou} openAsks={openAsks} incomplete={openAsksIncomplete} unreadable={openAsksUnreadable} onOpenDecide={onOpenDecide} />}
       {asOf && <small className="fx-asof">{asOf}</small>}
       {viewToggle}
     </header>
@@ -779,13 +782,16 @@ function ErrorGroup({ group, live, render, projectId, baseline }: { group: Error
 const NO_REASON_TEXT = "No reason recorded";
 
 /** Visible next to the tiles: the Needs-you tile counts features only; every other open ask waits in Decide (desk175 minor 1, One Decide). */
-export function NeedsCaption({ features, openAsks, onOpenDecide }: { features: number | null; openAsks: number | null; onOpenDecide?: () => void }) {
+export function NeedsCaption({ features, openAsks, onOpenDecide, incomplete = false, unreadable = 0 }: { features: number | null; openAsks: number | null; onOpenDecide?: () => void; incomplete?: boolean; unreadable?: number }) {
   const open = () => (onOpenDecide ? onOpenDecide() : openDecideAt());
-  const text = openAsks === null ? "Features only. Other open asks are in Decide."
+  const unknown = isDecideCountDash(openAsks, unreadable, incomplete);
+  const partial = !unknown && (incomplete || unreadable > 0);
+  const askLabel = openAsks === null ? "" : partial ? formatDecideCount(openAsks, unreadable, incomplete) : openAsks.toLocaleString("en-US");
+  const text = unknown ? "Features only. Other open asks are in Decide."
     : openAsks === 0 ? "Features only. No other ask is open."
-    : `Features only. ${openAsks.toLocaleString("en-US")} open ${openAsks === 1 ? "ask waits" : "asks wait"} in Decide${features === 0 ? ", none tied to a feature" : ""}.`;
+    : `Features only. ${askLabel} open ${openAsks === 1 && !partial ? "ask waits" : "asks wait"} in Decide${features === 0 ? ", none tied to a feature" : ""}.`;
   return <small className="fx-needs-cap" data-testid="fx-needs-caption">{text}
-    {openAsks !== 0 && <button type="button" className="fx-linkbtn" onClick={open} title="Open Decide">Open in Decide</button>}</small>;
+    {(unknown || openAsks !== 0) && <button type="button" className="fx-linkbtn" onClick={open} title="Open Decide">Open in Decide</button>}</small>;
 }
 
 /** "✦ Ideas (N)": N = ideas the owner still has to triage: status "parked" with no parkedAt (a parkedAt marks a deferred idea, which the

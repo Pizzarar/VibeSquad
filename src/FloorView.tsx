@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
+  FLOOR_NEXT_BUCKET_LABELS,
   buildFloorModel,
   diffStateSignatures,
   formatAccountFuelLine,
@@ -15,6 +16,8 @@ import {
   type FloorChunk,
   type FloorInspectorTarget,
   type FloorMapTile,
+  type FloorNextBucket,
+  type FloorNextCounts,
   type FloorStripChip,
   type FloorTileTone,
   type FloorUnblockItem,
@@ -41,8 +44,18 @@ import { SuiteProgressRow } from "./SuiteProgress.tsx";
 import { matchSuiteProgressForSelection, projectTimingForSuiteMatch, useSuiteProgress, type MatchedSuiteProgress } from "./suiteProgressStore.ts";
 import type { PaseoAgent } from "./agentTypes.ts";
 import type { FeatureRow } from "./featureTimelineLogic.ts";
+import { formatIncompleteProposalsNote, formatProposalsErrorNote, resolveSkippedLaneLabels } from "./proposalsWaiting";
+import { formatDecideCount, isDecideCountDash } from "./decideCounts";
 import { FloorSupervisionView } from "./FloorSupervisionView";
 import { buildFloorSupervision } from "./floorSupervision";
+import { FloorHistorySplitView } from "./FloorHistorySplitView";
+import {
+  buildFloorHistorySplit,
+  isConfirmedLiveTile,
+  resolveSplitSuiteMatch,
+  type FloorOutcomeItem,
+  type FloorSplitTab,
+} from "./floorHistorySplit";
 import "./floor.css";
 
 function hasOtherOpenOverlay(ownDrawer: HTMLElement | null): boolean {
@@ -74,9 +87,27 @@ export type FloorViewProps = {
   onAskOverlord?: (text?: string) => void;
   /** True when the viewer is the owner and may poll the owner-only suite-progress feed. */
   suiteEnabled?: boolean;
+  /** Non-null when pending proposals are incomplete (skipped lane checkouts) or failed to refresh. */
+  proposalsIncomplete?: {
+    skippedLanes: readonly string[];
+    lastCompleteAt: number | null;
+    error?: boolean;
+    knownCount?: number;
+    hasStaleRows?: boolean;
+  } | null;
 };
 
 type ListDrawerKind = "moving" | "next" | "done" | "checking" | "ready" | null;
+type NextDrawerFilter = "all" | FloorNextBucket;
+
+function formatNextSplitMeta(ns: FloorNextCounts): string {
+  const parts = [`${FLOOR_NEXT_BUCKET_LABELS.ready} ${ns.ready}`];
+  if (ns.held > 0) parts.push(`${FLOOR_NEXT_BUCKET_LABELS.held} ${ns.held}`);
+  if (ns.waiting > 0) parts.push(`${FLOOR_NEXT_BUCKET_LABELS.waiting} ${ns.waiting}`);
+  if (ns.owner > 0) parts.push(`${FLOOR_NEXT_BUCKET_LABELS.owner} ${ns.owner}`);
+  if (ns.unknown > 0) parts.push(`${FLOOR_NEXT_BUCKET_LABELS.unknown} ${ns.unknown}`);
+  return parts.join(" · ");
+}
 
 function useAccountFuel(minuteBucket: number) {
   const [limits, setLimits] = useState<UsageLimits | null>(null);
@@ -401,7 +432,7 @@ function FinishStrip({
       {!stacked && <span className="floor-fs-arrow" aria-hidden="true">→</span>}
 
       <div className={`floor-fs-stage${ready.length === 0 ? " is-empty" : ""}`}>
-        <span ref={rdyLabelRef} className="floor-fs-label is-rdy">Ready</span>
+        <span ref={rdyLabelRef} className="floor-fs-label is-rdy">Built</span>
         <div className="floor-fs-chips">
           {ready.length > 0 ? (
             <>
@@ -456,15 +487,24 @@ export function FloorView({
   onOpenDecide,
   onAskOverlord,
   suiteEnabled = false,
+  proposalsIncomplete = null,
 }: FloorViewProps) {
   // URL opt-in inside the existing Shell v2 preview. No persisted Floor preference.
   const [previewAvailable] = useState(() =>
     typeof window !== "undefined" && new URLSearchParams(window.location.search).has("floor-supervision"),
   );
-  const [floorPage, setFloorPage] = useState<"classic" | "supervision" | "map">(
-    () => previewAvailable ? "supervision" : "classic",
+  // Reversible Explore (idea-4760): Floor opens on Now + Coming + Recent outcomes ("split");
+  // History, All, Classic, Map, and Supervision (when opted in) remain one click away.
+  const [floorPage, setFloorPage] = useState<FloorSplitTab>(
+    () => previewAvailable ? "supervision" : "split",
   );
   const showClassicFloor = floorPage === "classic";
+  const showSplitFloor = floorPage === "split" || floorPage === "history" || floorPage === "all";
+  const [splitSelectedId, setSplitSelectedId] = useState<string | null>(null);
+  const [splitReturnTab, setSplitReturnTab] = useState<FloorSplitTab | null>(null);
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [restoredHistoryKeys, setRestoredHistoryKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const splitScrollByTabRef = useRef<Record<string, number>>({});
 
   // Single shared clock — runs while mounted and the tab is visible; activity elapsed/age labels freeze at lastSyncedMs when disconnected.
   const [now, setNow] = useState(() => Date.now());
@@ -481,6 +521,7 @@ export function FloorView({
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [feedOpen, setFeedOpen] = useState(false);
   const [listDrawer, setListDrawer] = useState<ListDrawerKind>(null);
+  const [nextDrawerFilter, setNextDrawerFilter] = useState<NextDrawerFilter>("all");
   const [unblockExpanded, setUnblockExpanded] = useState(false);
   const [dismissTick, setDismissTick] = useState(0);
   const [sessionOnlyDismissNotice, setSessionOnlyDismissNotice] = useState(false);
@@ -672,6 +713,10 @@ export function FloorView({
   // Clear selection/drawers when project changes.
   useEffect(() => {
     setSelectedKey(null);
+    setSplitSelectedId(null);
+    setSplitReturnTab(null);
+    setHistoryQuery("");
+    splitScrollByTabRef.current = {};
     setFeedOpen(false);
     setListDrawer(null);
     setUnblockExpanded(false);
@@ -686,6 +731,23 @@ export function FloorView({
   const activityNow = disconnected && lastSyncedMs !== null && Number.isFinite(lastSyncedMs)
     ? lastSyncedMs
     : now;
+  const proposalsUnavailable = Boolean(proposalsIncomplete?.error);
+  const splitModel = useMemo(
+    () =>
+      buildFloorHistorySplit({
+        model,
+        promises,
+        projectId,
+        proposalsUnavailable,
+        now: disconnected && lastSyncedMs !== null && Number.isFinite(lastSyncedMs) ? lastSyncedMs : Date.now(),
+        restoredHistoryKeys,
+        changedKeys,
+        agentsById: suiteRoster.byId,
+        workItems: status?.work,
+      }),
+    [model, promises, projectId, proposalsUnavailable, disconnected, lastSyncedMs, minuteBucket, restoredHistoryKeys, changedKeys, suiteRoster.byId, status?.work],
+  );
+  const splitHistoryUnknown = splitModel.disconnected && splitModel.counts.historyConfirmed === 0 && splitModel.recent.length === 0;
   const lastSyncedLabel = formatSyncAge(lastSyncedMs, now, disconnected);
   const fuel = useAccountFuel(minuteBucket);
   const inspector: FloorInspectorTarget | null = selectedKey ? model.inspectors[selectedKey] ?? null : null;
@@ -696,13 +758,20 @@ export function FloorView({
     if (isTile && inspector.pieces.length > 1) return null;
     return suiteProjection.matchByRowKey.get(inspector.rowKey) ?? null;
   }, [inspector, suiteProjection.matchByRowKey]);
-  const activeDrawerKey = inspector
-    ? `insp:${inspector.key}`
-    : listDrawer
-      ? `list:${listDrawer}`
-      : feedOpen
-        ? "feed"
-        : null;
+  const splitSelectedItem = splitSelectedId ? splitModel.byId[splitSelectedId] ?? null : null;
+  const splitSuiteMatch = useMemo(
+    () => resolveSplitSuiteMatch(splitSelectedItem, suiteProjection.matchByRowKey),
+    [splitSelectedItem, suiteProjection.matchByRowKey],
+  );
+  const activeDrawerKey = splitSelectedId
+    ? `split:${splitSelectedId}`
+    : inspector
+      ? `insp:${inspector.key}`
+      : listDrawer
+        ? `list:${listDrawer}`
+        : feedOpen
+          ? "feed"
+          : null;
   const hasOpenDrawer = activeDrawerKey !== null;
 
   const captureOpenerIfOutside = () => {
@@ -720,13 +789,14 @@ export function FloorView({
       if (hasOtherOpenOverlay(drawerRef.current)) return;
       ev.preventDefault();
       ev.stopPropagation();
-      if (feedOpen) setFeedOpen(false);
+      if (splitSelectedId) setSplitSelectedId(null);
+      else if (feedOpen) setFeedOpen(false);
       else if (listDrawer) setListDrawer(null);
       else setSelectedKey(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [hasOpenDrawer, feedOpen, listDrawer]);
+  }, [hasOpenDrawer, splitSelectedId, feedOpen, listDrawer]);
 
   // Move focus into the drawer on open/switch, restore on close (falling back safely if opener is gone).
   useEffect(() => {
@@ -760,10 +830,11 @@ export function FloorView({
     setSelectedKey(curr => (curr === key ? null : key));
   };
 
-  const openListDrawer = (kind: Exclude<ListDrawerKind, null>) => {
+  const openListDrawer = (kind: Exclude<ListDrawerKind, null>, nextFilter: NextDrawerFilter = "all") => {
     captureOpenerIfOutside();
     setSelectedKey(null);
     setFeedOpen(false);
+    setNextDrawerFilter(kind === "next" ? nextFilter : "all");
     setListDrawer(kind);
   };
 
@@ -888,7 +959,8 @@ export function FloorView({
     const active: FloorMapTile[] = [];
     const live: FloorMapTile[] = [];
     model.mapTiles.forEach((tile) => {
-      if (tile.tone === "live") live.push(tile);
+      // Split strictly by confirmed live evidence, never visual tone/color.
+      if (isConfirmedLiveTile(tile)) live.push(tile);
       else active.push(tile);
     });
     active.sort((a, b) => {
@@ -1244,6 +1316,10 @@ export function FloorView({
         ? "is-quiet"
         : "";
 
+  const nextSplitMeta = formatNextSplitMeta(model.counts.nextSplit);
+  const drawerNextItems = nextDrawerFilter === "all"
+    ? model.nextSplit.all
+    : model.nextSplit[nextDrawerFilter];
   const blockedTileTotal = model.counts.blocked + model.counts.needs;
 
   const hasBelowSections = model.nextUp.length > 0 || model.finished.length > 0;
@@ -1279,11 +1355,48 @@ export function FloorView({
     scroller.scrollTo({ top, behavior: "smooth" });
   };
 
-  const changeFloorPage = (page: typeof floorPage) => {
+  const changeFloorPage = (page: FloorSplitTab, opts?: { rememberReturn?: boolean }) => {
     setSelectedKey(null);
+    setSplitSelectedId(null);
     setFeedOpen(false);
     setListDrawer(null);
+    if (opts?.rememberReturn && page !== floorPage) {
+      setSplitReturnTab(floorPage);
+    } else if (!opts?.rememberReturn) {
+      setSplitReturnTab(null);
+    }
     setFloorPage(page);
+  };
+
+  const handleRestoreFromHistory = (id: string) => {
+    setRestoredHistoryKeys(prev => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  };
+
+  const handleReturnToHistory = (id: string) => {
+    setRestoredHistoryKeys(prev => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  };
+
+  const handleSplitOpenDecide = (item: FloorOutcomeItem) => {
+    if (!onOpenDecide) return;
+    const insp = item.inspectKey ? model.inspectors[item.inspectKey] : undefined;
+    if (insp) {
+      onOpenDecide(decideTargetFor(insp));
+      return;
+    }
+    if (item.actionableItem) {
+      onOpenDecide({ askId: item.actionableItem.id, key: item.rawIds.rowKey ?? item.id });
+      return;
+    }
+    onOpenDecide(item.rawIds.rowKey ? { key: item.rawIds.rowKey } : undefined);
   };
 
   return (
@@ -1292,6 +1405,7 @@ export function FloorView({
       tabIndex={-1}
       className="floor-win"
       data-testid="floor-view"
+      data-split-view={showSplitFloor ? floorPage : undefined}
       data-supervision-preview={previewAvailable ? floorPage : undefined}
       data-disconnected={disconnected ? "true" : undefined}
       data-quiet={model.isQuiet ? "true" : undefined}
@@ -1299,14 +1413,98 @@ export function FloorView({
       data-flash-seq={flashSeq}
       aria-label={titleText}
     >
-      {/* Slim header with account-wide fuel and existing view switch */}
+      {/* Slim header with Floor split tabs, distinct counts, chat access, and view switches */}
       <header className="floor-head">
         <div className="floor-head-left">
           <span className="floor-title" data-testid="floor-title" title={floorPage === "map" ? titleText : undefined}>
-            {floorPage === "map" ? pageTitle : titleText}
+            {showSplitFloor ? (projectName || "Floor") : floorPage === "map" ? pageTitle : titleText}
           </span>
+          <nav className="floor-split-tabs" aria-label="Floor views" data-testid="floor-split-tabs">
+            <button
+              type="button"
+              className={`floor-split-tab${floorPage === "split" ? " is-active" : ""}`}
+              data-testid="floor-page-split"
+              aria-pressed={floorPage === "split"}
+              onClick={() => changeFloorPage("split")}
+            >
+              <span>Floor</span>
+              <span className="floor-split-tab-count">{splitModel.counts.currentTotal}</span>
+            </button>
+            <button
+              type="button"
+              className={`floor-split-tab${floorPage === "history" ? " is-active" : ""}`}
+              data-testid="floor-page-history"
+              aria-pressed={floorPage === "history"}
+              onClick={() => changeFloorPage("history", { rememberReturn: floorPage !== "history" })}
+            >
+              <span>History</span>
+              <span
+                className="floor-split-tab-count"
+                data-testid="floor-page-history-count"
+                title={splitHistoryUnknown ? "Unknown while feed is disconnected" : undefined}
+                aria-label={splitHistoryUnknown ? "History count unknown while disconnected" : undefined}
+              >
+                {splitHistoryUnknown ? "?" : splitModel.counts.historyConfirmed}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`floor-split-tab${floorPage === "all" ? " is-active" : ""}`}
+              data-testid="floor-page-all"
+              aria-pressed={floorPage === "all"}
+              onClick={() => changeFloorPage("all", { rememberReturn: floorPage !== "all" })}
+            >
+              <span>All</span>
+              <span className="floor-split-tab-count">{splitModel.counts.allTotal}</span>
+            </button>
+            <button
+              type="button"
+              className={`floor-split-tab${floorPage === "classic" ? " is-active" : ""}`}
+              data-testid="floor-page-classic"
+              aria-pressed={floorPage === "classic"}
+              onClick={() => changeFloorPage("classic")}
+            >
+              <span>Classic</span>
+            </button>
+            <button
+              type="button"
+              className={`floor-split-tab${floorPage === "map" ? " is-active" : ""}`}
+              data-testid="floor-page-map"
+              aria-pressed={floorPage === "map"}
+              onClick={() => changeFloorPage("map")}
+            >
+              <span>Map</span>
+            </button>
+          </nav>
         </div>
         <div className="floor-head-right">
+          {showSplitFloor && (
+            <span className="floor-split-summary-pills" data-testid="floor-split-counts">
+              <span><strong>{splitModel.counts.currentTotal}</strong> open</span>
+              <span>=</span>
+              <span><strong>{splitModel.counts.now}</strong> now</span>
+              <span>·</span>
+              <span><strong>{splitModel.counts.coming}</strong> coming</span>
+              {splitModel.counts.recentToVerify > 0 && (
+                <>
+                  <span>·</span>
+                  <span><strong>{splitModel.counts.recentToVerify}</strong> to verify</span>
+                </>
+              )}
+              {splitModel.counts.recentRestored > 0 && (
+                <>
+                  <span>·</span>
+                  <span><strong>{splitModel.counts.recentRestored}</strong> restored</span>
+                </>
+              )}
+              {splitModel.proposalsUnavailable && (
+                <>
+                  <span>·</span>
+                  <span data-testid="floor-split-proposals-pill">proposals <strong>—</strong></span>
+                </>
+              )}
+            </span>
+          )}
           {showClassicFloor && fuel && (
             <div
               className="floor-fuel"
@@ -1322,13 +1520,23 @@ export function FloorView({
               ))}
             </div>
           )}
-          {previewAvailable && (
-            <button type="button" className="floor-btn" data-testid="floor-supervision-toggle"
-              onClick={() => changeFloorPage(showClassicFloor ? "supervision" : "classic")}>
-              {showClassicFloor ? "Try Floor preview" : "Classic Floor"}
+          {showSplitFloor && onAskOverlord && (
+            <button
+              type="button"
+              className="floor-split-chat-btn"
+              data-testid="floor-split-chat"
+              onClick={() => onAskOverlord()}
+            >
+              Chat
             </button>
           )}
-          {!showClassicFloor && (
+          {previewAvailable && (
+            <button type="button" className="floor-btn" data-testid="floor-supervision-toggle"
+              onClick={() => changeFloorPage(floorPage === "supervision" ? "classic" : "supervision")}>
+              {floorPage === "supervision" ? "Classic Floor" : "Supervision"}
+            </button>
+          )}
+          {previewAvailable && (floorPage === "supervision" || floorPage === "map") && (
             <button type="button" className="floor-btn" data-testid="floor-supervision-map"
               onClick={() => changeFloorPage(floorPage === "map" ? "supervision" : "map")}>
               {floorPage === "map" ? <><span aria-hidden="true">←&nbsp;</span>Back to Floor</> : "Project Map"}
@@ -1381,8 +1589,51 @@ export function FloorView({
         </div>
       )}
 
+      {/* Incomplete / failed pending-proposals banner */}
+      {proposalsIncomplete && (
+        <div
+          className="floor-disconn-banner floor-proposals-incomplete"
+          role="alert"
+          data-testid="floor-proposals-incomplete"
+          data-last-complete-at={proposalsIncomplete.lastCompleteAt === null ? undefined : String(proposalsIncomplete.lastCompleteAt)}
+        >
+          <span className="floor-disconn-text">
+            {proposalsIncomplete.error
+              ? formatProposalsErrorNote(proposalsIncomplete.lastCompleteAt, now, { knownCount: proposalsIncomplete.knownCount, hasStaleRows: proposalsIncomplete.hasStaleRows })
+              : formatIncompleteProposalsNote(resolveSkippedLaneLabels(proposalsIncomplete.skippedLanes, views), proposalsIncomplete.lastCompleteAt, now, { knownCount: proposalsIncomplete.knownCount, hasStaleRows: proposalsIncomplete.hasStaleRows })}
+          </span>
+          {onRetry && (
+            <button type="button" className="floor-btn" data-testid="floor-proposals-retry" onClick={onRetry}>
+              Retry proposals
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Main body */}
       <div key={floorPage} className={`floor-body${showClassicFloor && model.isEmpty ? " is-empty" : ""}`}>
+        {showSplitFloor && (
+          <FloorHistorySplitView
+            tab={floorPage}
+            data={splitModel}
+            activityNow={activityNow}
+            selectedId={splitSelectedId}
+            returnTab={splitReturnTab}
+            historyQuery={historyQuery}
+            onHistoryQueryChange={setHistoryQuery}
+            onSelect={setSplitSelectedId}
+            onNavigateTab={changeFloorPage}
+            onRestoreFromHistory={handleRestoreFromHistory}
+            onReturnToHistory={handleReturnToHistory}
+            scrollByTabRef={splitScrollByTabRef}
+            onOpenDecide={onOpenDecide ? handleSplitOpenDecide : undefined}
+            onOpenFeature={onOpenFeature}
+            onOpenAgent={onOpenAgent}
+            onAskOverlord={onAskOverlord ? (text) => onAskOverlord(text) : undefined}
+            suiteMatch={splitSuiteMatch}
+            suiteLastKnown={!suiteFeed.live || disconnected}
+          />
+        )}
         {supervision && (
           <FloorSupervisionView
             key={projectId}
@@ -1395,7 +1646,7 @@ export function FloorView({
           <p className="floor-supervision-empty">No tracked features on the map yet</p>
         )}
         {/* Zone A: Fixed-position Project Map */}
-        {floorPage !== "supervision" && model.mapTiles.length > 0 && (
+        {!showSplitFloor && floorPage !== "supervision" && model.mapTiles.length > 0 && (
           <section className="floor-map" aria-label="Project map" data-testid="floor-map">
             <div className="floor-map-head">
               <div className="floor-map-head-left">
@@ -1410,15 +1661,76 @@ export function FloorView({
               <div
                 className="floor-map-counts"
                 data-testid="floor-map-counts"
-                title="Tile counts reflect each Project Map tile's state"
+                title="Live/Blocked/Needs/Built reflect map tiles; Moving and Next split match their deduped work-item lists"
               >
                 <span className="floor-cnt-live">{`${model.counts.live} Live`}</span>
-                <span className="floor-cnt-moving">{`${model.counts.moving} Moving`}</span>
+                <button
+                  type="button"
+                  className="floor-cnt-btn floor-cnt-moving"
+                  data-testid="floor-cnt-moving"
+                  title="Work items moving (building or checking)"
+                  aria-label={`${model.counts.moving} ${model.counts.moving === 1 ? "work item moving" : "work items moving"}`}
+                  onClick={() => openListDrawer("moving")}
+                >
+                  {`${model.counts.moving} Moving`}
+                </button>
                 <span className="floor-cnt-blocked">{`${blockedTileTotal} Blocked`}</span>
                 {model.counts.builtNotLive > 0 && (
-                  <span className="floor-cnt-ready">{`${model.counts.builtNotLive} Ready`}</span>
+                  <span className="floor-cnt-ready" title="Built, not live yet">{`${model.counts.builtNotLive} Built`}</span>
                 )}
-                <span className="floor-cnt-next">{`${model.counts.next} Next`}</span>
+                <button
+                  type="button"
+                  className="floor-cnt-btn floor-cnt-next"
+                  data-testid="floor-cnt-next-ready"
+                  title="Confirmed ready independent work (no unresolved dependencies, no hold, not awaiting owner)"
+                  onClick={() => openListDrawer("next", "ready")}
+                >
+                  {`Ready ${model.counts.nextSplit.ready}`}
+                </button>
+                {model.counts.nextSplit.held > 0 && (
+                  <button
+                    type="button"
+                    className="floor-cnt-btn floor-cnt-held"
+                    data-testid="floor-cnt-next-held"
+                    title="Held or parked work (excluded from Ready)"
+                    onClick={() => openListDrawer("next", "held")}
+                  >
+                    {`Held ${model.counts.nextSplit.held}`}
+                  </button>
+                )}
+                {model.counts.nextSplit.waiting > 0 && (
+                  <button
+                    type="button"
+                    className="floor-cnt-btn floor-cnt-waiting"
+                    data-testid="floor-cnt-next-waiting"
+                    title="Waiting on unresolved dependencies (excluded from Ready)"
+                    onClick={() => openListDrawer("next", "waiting")}
+                  >
+                    {`Waiting ${model.counts.nextSplit.waiting}`}
+                  </button>
+                )}
+                {model.counts.nextSplit.owner > 0 && (
+                  <button
+                    type="button"
+                    className="floor-cnt-btn floor-cnt-owner"
+                    data-testid="floor-cnt-next-owner"
+                    title="Awaiting your OK or answer (excluded from Ready)"
+                    onClick={() => openListDrawer("next", "owner")}
+                  >
+                    {`Yours ${model.counts.nextSplit.owner}`}
+                  </button>
+                )}
+                {model.counts.nextSplit.unknown > 0 && (
+                  <button
+                    type="button"
+                    className="floor-cnt-btn floor-cnt-unknown"
+                    data-testid="floor-cnt-next-unknown"
+                    title="State could not be determined (excluded from Ready)"
+                    onClick={() => openListDrawer("next", "unknown")}
+                  >
+                    {`Unknown ${model.counts.nextSplit.unknown}`}
+                  </button>
+                )}
                 {model.counts.unmapped > 0 && (
                   <span className="floor-cnt-unmapped">{`${model.counts.unmapped} Unmapped`}</span>
                 )}
@@ -1546,8 +1858,8 @@ export function FloorView({
             </span>
             <span className="floor-empty-sub">
               {model.disconnected
-                ? "Cached project state is empty. Features, workers, and blockers will appear here once the feed reconnects."
-                : "Features, active workers, blockers, and finished work will appear here once recorded."}
+                ? "Cached project state is empty. Features, active work items, and blockers will appear here once the feed reconnects."
+                : "Features, active work items, blockers, and finished work will appear here once recorded."}
             </span>
           </div>
         )}
@@ -1645,7 +1957,16 @@ export function FloorView({
                             <div className="floor-sec-head">
                               <span className={`floor-sec-label${showUnblock ? " is-alert" : ""}`}>Unblock first</span>
                               <span className="floor-sec-meta">
-                                {showUnblock && `${model.unblock.length} open`}
+                                {showUnblock && (() => {
+                                  const unblockIncomplete = Boolean(proposalsIncomplete);
+                                  const unblockCount = formatDecideCount(model.unblock.length, 0, unblockIncomplete);
+                                  const unblockDash = isDecideCountDash(model.unblock.length, 0, unblockIncomplete);
+                                  return (
+                                    <span title={unblockIncomplete && !unblockDash ? `At least ${model.unblock.length}; some proposals couldn't be checked` : undefined}>
+                                      {`${unblockCount} open`}
+                                    </span>
+                                  );
+                                })()}
                                 {showUnblock && restoreDismissedBtn && " · "}
                                 {restoreDismissedBtn}
                               </span>
@@ -1757,7 +2078,7 @@ export function FloorView({
                   >
                     <div className="floor-sec-head">
                       <span className="floor-sec-label">Moving now</span>
-                      <span className="floor-sec-meta">{`${model.moving.length} active`}</span>
+                      <span className="floor-sec-meta">{`${model.moving.length} ${model.moving.length === 1 ? "work item moving" : "work items moving"}`}</span>
                     </div>
                     {model.moving.length > 0 ? (
                       <div className={`floor-scroll-box-wrap${!isStackedWork && scrollHidden.moving > 0 ? " has-more-cue" : ""}`}>
@@ -1959,7 +2280,7 @@ export function FloorView({
                       </div>
                     ) : (
                       <div className="floor-empty-box is-grow">
-                        <span>No active workers moving right now.</span>
+                        <span>No work items moving right now.</span>
                       </div>
                     )}
                   </section>
@@ -1973,7 +2294,7 @@ export function FloorView({
                     >
                       <div className="floor-sec-head">
                         <span className="floor-sec-label">Next up</span>
-                        <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
+                        <span className="floor-sec-meta">{nextSplitMeta}</span>
                       </div>
                       <div className={`floor-scroll-box-wrap${!isStackedWork && scrollHidden.next > 0 ? " has-more-cue" : ""}`}>
                         <div
@@ -2041,7 +2362,7 @@ export function FloorView({
                     >
                       <div className="floor-sec-head">
                         <span className="floor-sec-label">Next up</span>
-                        <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
+                        <span className="floor-sec-meta">{nextSplitMeta}</span>
                       </div>
                       <div className={`floor-scroll-box-wrap${!isStackedWork && scrollHidden.next > 0 ? " has-more-cue" : ""}`}>
                         <div
@@ -2187,7 +2508,7 @@ export function FloorView({
                     <section ref={belowNextRef} className="floor-next is-quiet-full" aria-label="Next up" data-testid="floor-next">
                       <div className="floor-sec-head">
                         <span className="floor-sec-label">Next up</span>
-                        <span className="floor-sec-meta">{`${model.nextUp.length} queued`}</span>
+                        <span className="floor-sec-meta">{nextSplitMeta}</span>
                       </div>
                       <div className={`floor-scroll-box-wrap${!isStackedWork && scrollHidden.next > 0 ? " has-more-cue" : ""}`}>
                         <div
@@ -2250,7 +2571,7 @@ export function FloorView({
                   ) : (
                     <div className="floor-empty-box is-grow is-centered">
                       <span className="floor-empty-title">Quiet day</span>
-                      <span className="floor-empty-sub">No active blockers or moving workers right now.</span>
+                      <span className="floor-empty-sub">No active blockers or moving work items right now.</span>
                     </div>
                   )}
                 </div>
@@ -2368,7 +2689,7 @@ export function FloorView({
           </div>
         )}
 
-        {/* Zone C: Slim Finish Strip (Checking -> Ready) */}
+        {/* Zone C: Slim Finish Strip (Checking -> Built) */}
         <FinishStrip
           checking={model.checkingStrip}
           ready={model.readyStrip}
@@ -2599,7 +2920,7 @@ export function FloorView({
         </aside>
       )}
 
-      {/* Overflow list drawer (+N more for Moving, Next up, What finished, Checking, or Ready) */}
+      {/* Overflow list drawer (+N more for Moving, Next up, What finished, Checking, or Built) */}
       {listDrawer && (
         <aside
           ref={drawerRef}
@@ -2615,26 +2936,53 @@ export function FloorView({
                   ? "All finished items"
                   : listDrawer === "checking"
                     ? "All checking items"
-                    : "All ready items"
+                    : "All built items"
           }
           data-testid="floor-list-drawer"
         >
           <div className="floor-drawer-head">
             <span className="floor-drawer-title">
               {listDrawer === "moving"
-                ? `Moving now (${model.moving.length})`
+                ? `Moving now (${model.moving.length} work ${model.moving.length === 1 ? "item" : "items"})`
                 : listDrawer === "next"
-                  ? `Next up (${model.nextUp.length})`
+                  ? nextDrawerFilter === "all"
+                    ? `Next up (${model.nextSplit.counts.total})`
+                    : `${FLOOR_NEXT_BUCKET_LABELS[nextDrawerFilter]} (${drawerNextItems.length})`
                   : listDrawer === "done"
                     ? `What finished (${model.finished.length})`
                     : listDrawer === "checking"
                       ? `Checking (${model.checkingStrip.length})`
-                      : `Ready (${model.readyStrip.length})`}
+                      : `Built (${model.readyStrip.length})`}
             </span>
             <button type="button" className="floor-btn" data-testid="floor-list-close" onClick={() => setListDrawer(null)}>
               Close
             </button>
           </div>
+          {listDrawer === "next" && (
+            <div className="floor-next-split-tabs" role="group" aria-label="Next up filter" data-testid="floor-next-split-tabs">
+              {(
+                [
+                  ["all", `All (${model.nextSplit.counts.total})`],
+                  ["ready", `Ready (${model.nextSplit.counts.ready})`],
+                  ["held", `Held (${model.nextSplit.counts.held})`],
+                  ["waiting", `Waiting (${model.nextSplit.counts.waiting})`],
+                  ["owner", `Yours (${model.nextSplit.counts.owner})`],
+                  ["unknown", `Unknown (${model.nextSplit.counts.unknown})`],
+                ] as [NextDrawerFilter, string][]
+              ).map(([filterKey, label]) => (
+                <button
+                  key={filterKey}
+                  type="button"
+                  aria-pressed={nextDrawerFilter === filterKey}
+                  data-testid={`floor-next-filter-${filterKey}`}
+                  className={`floor-next-split-tab${nextDrawerFilter === filterKey ? " is-active" : ""}`}
+                  onClick={() => setNextDrawerFilter(filterKey)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="floor-feed-list">
             {listDrawer === "moving" && model.moving.map(m => {
               const lastActive = formatLastActiveLabel(m.lastActiveAt ?? null, activityNow, m.stalled);
@@ -2653,19 +3001,20 @@ export function FloorView({
                 </button>
               );
             })}
-            {listDrawer === "next" && model.nextUp.map(item => (
+            {listDrawer === "next" && drawerNextItems.map(item => (
               <button
                 type="button"
                 key={item.key}
                 className="floor-feed-row"
+                data-testid={`floor-list-next-${item.dedupeKey}`}
                 onClick={() => openInspector(item.key)}
               >
                 <span className="floor-feed-top">
                   <span title={item.title}>{item.title}</span>
-                  <span className="floor-feed-time">{item.waitLabel ?? ""}</span>
+                  <span className="floor-feed-time">{item.waitLabel ?? FLOOR_NEXT_BUCKET_LABELS[item.nextBucket]}</span>
                 </span>
-                {item.detail && (
-                  <span className="floor-feed-detail">{item.detail}</span>
+                {(item.waitsOnText || item.detail) && (
+                  <span className="floor-feed-detail">{[item.waitsOnText, item.detail].filter(Boolean).join(" · ")}</span>
                 )}
               </button>
             ))}
@@ -2705,7 +3054,7 @@ export function FloorView({
               >
                 <span className="floor-feed-top">
                   <span title={chip.title}>{chip.title}</span>
-                  <span className="floor-feed-time">Ready</span>
+                  <span className="floor-feed-time">Built</span>
                 </span>
               </button>
             ))}

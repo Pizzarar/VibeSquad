@@ -51,6 +51,7 @@ for (const theme of ["dark", "light"]) {
         case "/__vibesquad/runner/status": return route.fulfill({ json: { enabled: true } });
         case "/__vibesquad/log": return route.fulfill({ json: [] });
         case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: activeDecisions, agentsOk: true } });
+        case "/__vibesquad/proposals/find": return route.fulfill({ json: { ok: true, items: [], complete: true } });
         case "/__vibesquad/return":
           if (url.searchParams.get("portfolio") !== "1") return route.fulfill({ json: { projects: [] } });
           if (digestError) return route.fulfill({ status: 503, json: {} });
@@ -181,7 +182,10 @@ for (const theme of ["dark", "light"]) {
       assert.match(await vibe.innerText(), /Desk\s+(Error|Needs you)/);
       const mainLane = home.getByTestId("home-project-efi").getByRole("button", { name: "Main Game Needs you" });
       await mainLane.waitFor();
+      // Classic Home fetches proposals via the shared poll, so settled counts are exact without "N+".
       const attention = vibe.getByRole("button", { name: /\b\d+ needs? you in VibeSquad$/ });
+      await attention.waitFor();
+      assert.notEqual(await attention.getAttribute("data-status"), "unknown");
       await attention.click();
       await page.waitForURL(url => url.searchParams.get("view") === "decisions");
       await desk.locator('[data-testid="boring-decision-feed"] article.boring-decision-card').first().waitFor();

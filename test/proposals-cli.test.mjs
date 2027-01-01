@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const root = mkdtempSync(join(tmpdir(), "vs-proposal-cli-"));
+mkdirSync(join(root, ".git"));
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 process.env.VIBESQUAD_TEAMS_FILE = join(root, "teams.json");
 writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [

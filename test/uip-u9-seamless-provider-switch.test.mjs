@@ -331,16 +331,371 @@ test("sendWithBehavior switches and sends on the staged provider", () => {
   assert.match(agentSrc, /openAgentInTab\(newId, paneOfAgent\(agent\.id\), agent\.id\)/);
 });
 
-// ─── 6. predecessor timeline stitching ───
+// ─── 6. predecessor timeline stitching & useTimeline public return contract ───
 
-test("useTimeline stitches the predecessor's tail ahead of the current entries", () => {
+async function loadUseTimelineHarness(t) {
+  const stripTypeScriptTypes = await strip(t);
+  if (!stripTypeScriptTypes) return null;
+  const start = timelineSrc.indexOf("const MAX_AUTO_PAGES =");
+  const end = timelineSrc.indexOf("\n// ─── Shared ref-counted", start);
+  assert.ok(start > 0 && end > start, "could not locate useTimeline implementation in Timeline.tsx");
+  const slice = timelineSrc.slice(start, end);
+  const stripped = stripTypeScriptTypes(slice, { mode: "strip" });
+  const moduleSource = `
+import {
+  cleanupLegacyPredMarker,
+  extractTimelinePageEntries,
+  handoffMountKey,
+  isAuthoritativeLoadMoreResponse,
+  isAuthoritativeTailResponse,
+  isConversationBoundary,
+  isSameLeadLane,
+  joinHandoffSegments,
+  leadPredecessorLinkOf,
+  MAX_CHAIN_LENGTH,
+  MAX_INITIAL_EMPTY_HOPS,
+  sameTimelineCursor,
+  segmentHasRealConversation,
+  shouldFetchPredecessor,
+  shouldShowPredecessorSegments,
+  timelinePageError,
+} from ${JSON.stringify(new URL("../src/oneChatHandoff.ts", import.meta.url).href)};
+import {
+  boundGapWindow,
+  calcMissedSeqs,
+  coalesceReplies,
+  hasMoreOf,
+  joinPages,
+  markTurnBoundary,
+  MAX_TIMELINE_ENTRIES,
+  maxEntrySeq,
+  mergeLiveItem,
+  mergeTailPage,
+  sameGapAnchor,
+  syncNeeded,
+  trimOldestEntries,
+} from ${JSON.stringify(new URL("../src/timelineFilter.ts", import.meta.url).href)};
+import { createRefreshScheduler } from ${JSON.stringify(new URL("../src/timelineRefresh.ts", import.meta.url).href)};
+import { hasOwnerReadableMessage } from ${JSON.stringify(new URL("../src/oneChatBackstage.ts", import.meta.url).href)};
+
+let __hooks = null;
+const __setHooks = (h) => { __hooks = h; };
+const useState = (init) => __hooks.useState(init);
+const useRef = (init) => __hooks.useRef(init);
+const useEffect = (fn, deps) => __hooks.useEffect(fn, deps);
+const useMemo = (fn, deps) => __hooks.useMemo(fn, deps);
+const useCallback = (fn, deps) => __hooks.useCallback(fn, deps);
+
+let __deps = null;
+const __setDeps = (d) => { __deps = d; };
+const DEMO = false;
+const demoTimeline = () => [];
+const isRunnerId = (id) => Boolean(__deps.isRunnerId?.(id));
+class RunnerRejectedError extends Error {}
+const agentRef = (id) => __deps.agentRef(id);
+const runnerFetchAgent = (id) => __deps.runnerFetchAgent(id);
+const runnerFetchTimeline = (id, opts) => __deps.runnerFetchTimeline(id, opts);
+const getPaseoState = () => __deps.getPaseoState?.() ?? { agents: new Map(), archivedAgents: new Map() };
+const noteAgentSeq = () => {};
+const noteTimelineOffers = () => {};
+const refreshDismissedCards = () => Promise.resolve();
+const perfEndPainted = () => {};
+const perfSendEvent = () => {};
+
+${stripped}
+
+export { __setHooks, __setDeps };
+`;
+  const mod = await import(`data:text/javascript,${encodeURIComponent(moduleSource)}`);
+
+  const depsEqual = (a, b) => a && b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+
+  function mount(initialArgs, deps) {
+    mod.__setDeps(deps);
+    const states = [];
+    const refs = [];
+    const memos = [];
+    const effects = [];
+    let si = 0;
+    let ri = 0;
+    let mi = 0;
+    let ei = 0;
+    let dirty = false;
+    let unmounted = false;
+    let latestArgs = initialArgs;
+    let latestResult = null;
+    const pendingEffects = [];
+
+    const hooks = {
+      useState(init) {
+        const idx = si++;
+        if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+        const setState = (next) => {
+          if (unmounted) return;
+          const prev = states[idx];
+          const val = typeof next === "function" ? next(prev) : next;
+          if (!Object.is(val, prev)) {
+            states[idx] = val;
+            dirty = true;
+          }
+        };
+        return [states[idx], setState];
+      },
+      useRef(init) {
+        const idx = ri++;
+        if (!(idx in refs)) refs[idx] = { current: init };
+        return refs[idx];
+      },
+      useMemo(fn, deps) {
+        const idx = mi++;
+        const prev = memos[idx];
+        if (!prev || !depsEqual(prev.deps, deps)) {
+          memos[idx] = { value: fn(), deps };
+        }
+        return memos[idx].value;
+      },
+      useCallback(fn, deps) {
+        return hooks.useMemo(() => fn, deps);
+      },
+      useEffect(fn, deps) {
+        const idx = ei++;
+        const prev = effects[idx];
+        if (!prev || !depsEqual(prev.deps, deps)) {
+          const entry = { deps, cleanup: prev?.cleanup };
+          effects[idx] = entry;
+          pendingEffects.push({ entry, fn });
+        }
+      },
+    };
+
+    const renderOnce = () => {
+      mod.__setHooks(hooks);
+      mod.__setDeps(deps);
+      si = 0; ri = 0; mi = 0; ei = 0;
+      dirty = false;
+      latestResult = mod.useTimeline(...latestArgs);
+    };
+
+    const flush = async (maxRenders = 32) => {
+      for (let i = 0; i < maxRenders; i++) {
+        renderOnce();
+        while (pendingEffects.length > 0) {
+          const { entry, fn } = pendingEffects.shift();
+          entry.cleanup?.();
+          const cleanup = fn();
+          entry.cleanup = typeof cleanup === "function" ? cleanup : undefined;
+        }
+        await Promise.resolve();
+        await new Promise((r) => setImmediate(r));
+        if (dirty) continue;
+        if (pendingEffects.length === 0) {
+          renderOnce();
+          if (!dirty && pendingEffects.length === 0) break;
+        }
+      }
+      return latestResult;
+    };
+
+    const update = async (nextArgs) => {
+      latestArgs = nextArgs;
+      return flush();
+    };
+
+    const unmount = () => {
+      unmounted = true;
+      for (const eff of effects) eff?.cleanup?.();
+      effects.length = 0;
+    };
+
+    return {
+      flush,
+      update,
+      unmount,
+      get result() { return latestResult; },
+    };
+  }
+
+  return { mount };
+}
+
+test("useTimeline stitches the predecessor's tail ahead of the current entries", async (t) => {
   assert.match(timelineSrc, /export function useTimeline\(agentId: string, status: string, active = true, predecessorId\?: string, switchLabel\?: string\)/);
   assert.match(timelineSrc, /type: "provider_switch"/);
   assert.match(timelineSrc, /seqStart: -1/);
   assert.match(timelineSrc, /direction: "tail", limit: 40, projection: "projected"/);
   assert.match(timelineSrc, /data-testid="tl-provider-switch-row"/);
   assert.match(timelineSrc, /Switched to \{it\.label \|\| "new provider"\}/);
-  assert.match(timelineSrc, /return \{ entries: combinedEntries, error, hasMore: totalHasMore, loadingMore, loadMore, loaded, fillGap, fillingGap, gapError \};/);
+
+  const harness = await loadUseTimelineHarness(t);
+  if (!harness) return;
+
+  const expectedKeys = [
+    "entries",
+    "error",
+    "fillGap",
+    "fillingGap",
+    "gapError",
+    "hasMore",
+    "loadMore",
+    "loaded",
+    "loadingMore",
+  ];
+
+  const makeMockDeps = (refetchImpl, beforeImpl) => {
+    const calls = [];
+    const deps = {
+      calls,
+      agentRef(id) {
+        return {
+          timeline: {
+            refetch: (opts) => {
+              calls.push({ id, opts });
+              return refetchImpl(id, opts);
+            },
+            subscribe: () => () => {},
+          },
+        };
+      },
+      runnerFetchTimeline: (id, opts) => {
+        calls.push({ id, kind: "before", opts });
+        return beforeImpl(id, opts);
+      },
+    };
+    return deps;
+  };
+
+  // 1. Happy path: predecessor tail stitched ahead of provider_switch divider and current entries, plus full public return contract.
+  {
+    const deps = makeMockDeps(async (id) => {
+      if (id === "cur-1") {
+        return { entries: [{ item: { type: "assistant_message", text: "after switch" }, seqStart: 1 }], hasOlder: false };
+      }
+      if (id === "pred-1") {
+        return { entries: [{ item: { type: "user_message", text: "before switch" }, seqStart: 0 }], hasOlder: false };
+      }
+      throw new Error(`unexpected agent ${id}`);
+    });
+    const inst = harness.mount(["cur-1", "idle", true, "pred-1", "◆ Gemini"], deps);
+    try {
+      const res = await inst.flush();
+      assert.deepEqual(Object.keys(res).sort(), expectedKeys);
+      assert.equal(res.loaded, true);
+      assert.equal(res.error, null);
+      assert.equal(res.hasMore, false);
+      assert.equal(res.loadingMore, false);
+      assert.equal(res.fillingGap, false);
+      assert.equal(res.gapError, null);
+      assert.equal(typeof res.loadMore, "function");
+      assert.equal(typeof res.fillGap, "function");
+      assert.deepEqual(
+        deps.calls.find((c) => c.id === "pred-1")?.opts,
+        { direction: "tail", limit: 40, projection: "projected" },
+      );
+      assert.deepEqual(
+        res.entries.map((e) => ({ type: e.item.type, text: e.item.text, label: e.item.label, seqStart: e.seqStart, sourceAgentId: e.sourceAgentId })),
+        [
+          { type: "user_message", text: "before switch", label: undefined, seqStart: 0, sourceAgentId: "pred-1" },
+          { type: "provider_switch", text: undefined, label: "◆ Gemini", seqStart: -1, sourceAgentId: undefined },
+          { type: "assistant_message", text: "after switch", label: undefined, seqStart: 1, sourceAgentId: undefined },
+        ],
+      );
+
+      // Default divider label when switchLabel is omitted.
+      const defaultLabelRes = await inst.update(["cur-1", "idle", true, "pred-1", undefined]);
+      assert.equal(defaultLabelRes.entries[1].item.type, "provider_switch");
+      assert.equal(defaultLabelRes.entries[1].item.label, "new provider");
+    } finally {
+      inst.unmount();
+    }
+  }
+
+  // 2. Legacy predecessor fetch error surfaces through public `error` (visibleError) and enables retry via hasMore/loadMore.
+  {
+    let predAttempts = 0;
+    const deps = makeMockDeps(async (id) => {
+      if (id === "cur-2") {
+        return { entries: [{ item: { type: "assistant_message", text: "hello" }, seqStart: 1 }], hasOlder: false };
+      }
+      predAttempts += 1;
+      if (predAttempts === 1) throw new Error("pred boom");
+      return { entries: [{ item: { type: "user_message", text: "recovered pred" }, seqStart: 0 }], hasOlder: false };
+    });
+    const inst = harness.mount(["cur-2", "idle", true, "pred-2", "◆ Codex"], deps);
+    try {
+      const failed = await inst.flush();
+      assert.deepEqual(Object.keys(failed).sort(), expectedKeys);
+      assert.equal(failed.loaded, true);
+      assert.equal(failed.error, "Failed to load previous session: pred boom");
+      assert.equal(failed.hasMore, true);
+
+      await failed.loadMore();
+      const recovered = await inst.flush();
+      assert.equal(recovered.error, null);
+      assert.equal(recovered.hasMore, false);
+      assert.equal(recovered.entries[0].item.text, "recovered pred");
+      assert.equal(recovered.entries[1].item.type, "provider_switch");
+      assert.equal(recovered.entries[1].item.label, "◆ Codex");
+    } finally {
+      inst.unmount();
+    }
+  }
+
+  // 3. Incomplete tail blocks predecessor splicing, surfaces olderError while hasMore is true, and hides stale olderError once hasMore becomes false.
+  {
+    let tailHasOlder = true;
+    const deps = makeMockDeps(
+      async (id) => {
+        if (id === "cur-3") {
+          return {
+            entries: [{ item: { type: "assistant_message", text: "tail" }, seqStart: 50 }],
+            startCursor: { epoch: "ep-1", seq: 50 },
+            hasOlder: tailHasOlder,
+          };
+        }
+        throw new Error("predecessor must not be fetched while current tail hasOlder");
+      },
+      async () => {
+        throw new Error("older boom");
+      },
+    );
+    const inst = harness.mount(["cur-3", "running", true, "pred-3", "◆ Gemini"], deps);
+    try {
+      const initial = await inst.flush();
+      assert.equal(initial.hasMore, true);
+      assert.equal(initial.error, null);
+      assert.equal(initial.entries.length, 1);
+      assert.equal(deps.calls.some((c) => c.id === "pred-3"), false);
+
+      await initial.loadMore();
+      const withOlderErr = await inst.flush();
+      assert.equal(withOlderErr.hasMore, true);
+      assert.equal(withOlderErr.error, "Failed to load older messages: older boom");
+
+      // Status transition triggers tail refetch without clearing olderError; visibleError hides it once totalHasMore is false.
+      tailHasOlder = false;
+      const tailShortened = await inst.update(["cur-3", "idle", true, undefined, undefined]);
+      assert.equal(tailShortened.hasMore, false);
+      assert.equal(tailShortened.error, null);
+    } finally {
+      inst.unmount();
+    }
+  }
+
+  // 4. Primary tail fetch failure surfaces directly through public `error` (visibleError).
+  {
+    const deps = makeMockDeps(async () => {
+      throw new Error("tail boom");
+    });
+    const inst = harness.mount(["cur-4", "idle", true], deps);
+    try {
+      const res = await inst.flush();
+      assert.deepEqual(Object.keys(res).sort(), expectedKeys);
+      assert.equal(res.loaded, true);
+      assert.match(res.error ?? "", /tail boom/);
+    } finally {
+      inst.unmount();
+    }
+  }
 });
 
 test("the provider_switch divider stays visible in the text filter", () => {

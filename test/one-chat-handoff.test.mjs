@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { computeBackstageRuns, formatBackstageSummary } from "../src/oneChatBackstage.ts";
 import {
+  cleanupLegacyPredMarker,
+  extractTimelinePageEntries,
   HANDOFF_PICKUP_LABEL,
   handoffMountKey,
   handoffPredecessorIdOf,
+  isAuthoritativeLoadMoreResponse,
+  isAuthoritativeTailResponse,
   isConversationBoundary,
   isHandoffBootEntry,
   isHandoffBootPromptText,
@@ -13,8 +17,12 @@ import {
   joinHandoffSegments,
   leadPredecessorLinkOf,
   providerSwitchLabels,
+  sameTimelineCursor,
   segmentHasRealConversation,
+  shouldFetchPredecessor,
+  shouldShowPredecessorSegments,
   stripHandoffBootEntries,
+  timelinePageError,
 } from "../src/oneChatHandoff.ts";
 import { toTimeline } from "../server/backend/runner-backend.mjs";
 
@@ -447,4 +455,111 @@ test("first-user-message boot hiding never runs on a tail page (startsAtBeginnin
     { agentId: "rn-2", isHandoffSuccessor: true, startsAtBeginning: false, entries: [realOlderMsg, reply] },
   ]);
   assert.deepEqual(joined.map((e) => e.item.text), ["Real older question on a tail page", "Answer to older question"]);
+});
+
+test("shouldFetchPredecessor and shouldShowPredecessorSegments block splicing stale predecessors into incomplete or failed tails", () => {
+  // Initial mount (loading)
+  assert.equal(shouldFetchPredecessor({ currentLoaded: false, currentLoadedMatchesAgent: false, currentHasMore: false, hasError: false }), false);
+  assert.equal(shouldShowPredecessorSegments({ currentLoaded: false, currentLoadedMatchesAgent: false, currentHasMore: false, currentEntryCount: 0, hasError: false }), false);
+
+  // Failed initial load (e.g. mobile 502): loaded=true, loadedAgentId=null, hasMore=false, hasError=true
+  assert.equal(shouldFetchPredecessor({ currentLoaded: true, currentLoadedMatchesAgent: false, currentHasMore: false, hasError: true }), false);
+  assert.equal(shouldShowPredecessorSegments({ currentLoaded: true, currentLoadedMatchesAgent: false, currentHasMore: false, currentEntryCount: 0, hasError: true }), false);
+
+  // Superseded initial load (loaded=true, loadedAgentId=null, hasMore=false, hasError=false)
+  assert.equal(shouldFetchPredecessor({ currentLoaded: true, currentLoadedMatchesAgent: false, currentHasMore: false, hasError: false }), false);
+
+  // Incomplete current tail (hasMore=true, whether after reconnect, live handoff, or MAX_TIMELINE_ENTRIES trimming)
+  assert.equal(shouldFetchPredecessor({ currentLoaded: true, currentLoadedMatchesAgent: true, currentHasMore: true, hasError: false }), false);
+  assert.equal(shouldShowPredecessorSegments({ currentLoaded: true, currentLoadedMatchesAgent: true, currentHasMore: true, currentEntryCount: 60, hasError: false }), false);
+
+  // Live handoff in-flight (keeps carried outgoing lead visible to prevent blank flash)
+  assert.equal(shouldShowPredecessorSegments({ currentLoaded: true, currentLoadedMatchesAgent: false, currentHasMore: false, currentEntryCount: 0, hasError: false }), true);
+
+  // Live handoff landed on brand-new successor (entries=[], hasMore=false)
+  assert.equal(shouldFetchPredecessor({ currentLoaded: true, currentLoadedMatchesAgent: true, currentHasMore: false, hasError: false }), true);
+  assert.equal(shouldShowPredecessorSegments({ currentLoaded: true, currentLoadedMatchesAgent: true, currentHasMore: false, currentEntryCount: 0, hasError: false }), true);
+
+  // Reached start of current lead cleanly (hasMore=false)
+  assert.equal(shouldFetchPredecessor({ currentLoaded: true, currentLoadedMatchesAgent: true, currentHasMore: false, hasError: false }), true);
+  assert.equal(shouldShowPredecessorSegments({ currentLoaded: true, currentLoadedMatchesAgent: true, currentHasMore: false, currentEntryCount: 120, hasError: false }), true);
+
+  // Current lead trimmed by MAX_TIMELINE_ENTRIES (hasMore flipped false -> true)
+  assert.equal(shouldShowPredecessorSegments({ currentLoaded: true, currentLoadedMatchesAgent: true, currentHasMore: true, currentEntryCount: 1200, hasError: false }), false);
+});
+
+test("isAuthoritativeTailResponse admits only live matching-agent latest-req responses", () => {
+  const base = {
+    alive: true,
+    targetAgentId: "rn-lead-2",
+    currentAgentId: "rn-lead-2",
+    gen: 3,
+    currentGen: 3,
+    reqId: 5,
+    latestReqId: 5,
+  };
+  // Winning current-agent response (e.g. status refetch superseding initial load)
+  assert.equal(isAuthoritativeTailResponse(base), true);
+  // Superseded initial load (older reqId)
+  assert.equal(isAuthoritativeTailResponse({ ...base, reqId: 4 }), false);
+  // Wrong-agent response after agent change
+  assert.equal(isAuthoritativeTailResponse({ ...base, targetAgentId: "rn-lead-1" }), false);
+  // Stale generation after conversation reset
+  assert.equal(isAuthoritativeTailResponse({ ...base, gen: 2 }), false);
+  // Unmounted / cleaned-up effect
+  assert.equal(isAuthoritativeTailResponse({ ...base, alive: false }), false);
+});
+
+test("cleanupLegacyPredMarker clears cancelled in-flight fetches for retry but preserves committed markers", () => {
+  // Cancelled before settling: marker clears so retry is not blocked.
+  assert.equal(cleanupLegacyPredMarker("rn-b2:rn-b1", "rn-b2:rn-b1", false), null);
+  // Committed before cleanup: marker stays set so subsequent renders do not duplicate-fetch.
+  assert.equal(cleanupLegacyPredMarker("rn-b2:rn-b1", "rn-b2:rn-b1", true), "rn-b2:rn-b1");
+  // Different fetchKey already active: cleanup for old key must not clobber newer key.
+  assert.equal(cleanupLegacyPredMarker("rn-b3:rn-b2", "rn-b2:rn-b1", false), "rn-b3:rn-b2");
+  // Already cleared: stays null.
+  assert.equal(cleanupLegacyPredMarker(null, "rn-b2:rn-b1", false), null);
+});
+
+test("extractTimelinePageEntries and timelinePageError never misread error objects or missing entries as end of history", () => {
+  assert.equal(timelinePageError({ error: "Temporary timeout" }), "Temporary timeout");
+  assert.equal(timelinePageError({ payload: { error: "Nested error" } }), "Nested error");
+  assert.equal(timelinePageError({ entries: [] }), null);
+  assert.equal(timelinePageError(null), "Invalid timeline response");
+
+  assert.deepEqual(extractTimelinePageEntries({ error: "502 upstream" }), { ok: false, error: "502 upstream" });
+  assert.deepEqual(extractTimelinePageEntries({ payload: { error: "503 busy" } }), { ok: false, error: "503 busy" });
+  assert.deepEqual(extractTimelinePageEntries({}), { ok: false, error: "the server's reply had no chat history in it" });
+  assert.deepEqual(extractTimelinePageEntries({ entries: [] }), { ok: true, entries: [] });
+  assert.deepEqual(extractTimelinePageEntries({ payload: { entries: [{ seqStart: 1 }] } }), { ok: true, entries: [{ seqStart: 1 }] });
+});
+
+test("isAuthoritativeLoadMoreResponse and sameTimelineCursor guard request ownership, identity, generation, and cursor", () => {
+  assert.equal(sameTimelineCursor({ epoch: "e1", seq: 40 }, { epoch: "e1", seq: 40 }), true);
+  assert.equal(sameTimelineCursor({ epoch: "e1", seq: 40 }, { epoch: "e1", seq: 20 }), false);
+  assert.equal(sameTimelineCursor({ epoch: "e1", seq: 40 }, { epoch: "e2", seq: 40 }), false);
+  assert.equal(sameTimelineCursor(null, null), true);
+  assert.equal(sameTimelineCursor({ epoch: "e1", seq: 40 }, null), false);
+
+  const base = {
+    reqId: 4,
+    latestReqId: 4,
+    gen: 2,
+    currentGen: 2,
+    predGen: 3,
+    currentPredGen: 3,
+    targetAgentId: "rn-lead-2",
+    currentAgentId: "rn-lead-2",
+    loadedAgentId: "rn-lead-2",
+    expectedCursor: { epoch: "runner", seq: 40 },
+    currentCursor: { epoch: "runner", seq: 40 },
+    checkCursor: true,
+  };
+  assert.equal(isAuthoritativeLoadMoreResponse(base), true);
+  assert.equal(isAuthoritativeLoadMoreResponse({ ...base, reqId: 3 }), false);
+  assert.equal(isAuthoritativeLoadMoreResponse({ ...base, gen: 1 }), false);
+  assert.equal(isAuthoritativeLoadMoreResponse({ ...base, predGen: 2 }), false);
+  assert.equal(isAuthoritativeLoadMoreResponse({ ...base, currentAgentId: "rn-lead-3" }), false);
+  assert.equal(isAuthoritativeLoadMoreResponse({ ...base, loadedAgentId: null }), false);
+  assert.equal(isAuthoritativeLoadMoreResponse({ ...base, currentCursor: { epoch: "epoch-2", seq: 0 } }), false);
 });

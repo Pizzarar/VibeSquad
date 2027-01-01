@@ -16,6 +16,11 @@ const DIST_FONTS_DIR = path.join(DIST_DIR, "fonts");
 const SHOTS_DIR = process.env.FLOOR_SHOTS_DIR || "";
 const SHOT_PREFIX = process.env.FLOOR_SHOT_PREFIX || "";
 
+
+async function openClassic(page, timeout = 20_000) {
+  await page.getByTestId("floor-page-classic").click({ timeout });
+}
+
 async function maybeShot(page, name) {
   if (!SHOTS_DIR) return;
   fs.mkdirSync(SHOTS_DIR, { recursive: true });
@@ -465,6 +470,7 @@ test("Floor reachable: all moving, next, and finished items reachable with no de
           routeHandlers: makeRoutes(fx),
           url,
         });
+        await openClassic(page);
         await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
         await page.waitForTimeout(200);
 
@@ -486,9 +492,40 @@ test("Floor reachable: all moving, next, and finished items reachable with no de
         }
 
         // Moving cards must never collapse to compact 1-row on desktop.
-        const queuedMeta = await page.locator('[data-testid="floor-next"] .floor-sec-meta').textContent();
-        const expectedNext = Number.parseInt(queuedMeta ?? "0", 10);
-        assert.ok(expectedNext >= 15, `${label}: expected >= 15 queued items, got ${queuedMeta}`);
+        const nextSplit = await page.evaluate(() => {
+          const text = (sel) => document.querySelector(sel)?.textContent?.trim() ?? null;
+          return {
+            meta: text('[data-testid="floor-next"] .floor-sec-meta') ?? "",
+            ready: text('[data-testid="floor-cnt-next-ready"]'),
+            held: text('[data-testid="floor-cnt-next-held"]'),
+            waiting: text('[data-testid="floor-cnt-next-waiting"]'),
+            owner: text('[data-testid="floor-cnt-next-owner"]'),
+            unknown: text('[data-testid="floor-cnt-next-unknown"]'),
+          };
+        });
+        const nextMetaMatch = /^Ready (\d+)(?: · Held ([1-9]\d*))?(?: · Waiting ([1-9]\d*))?(?: · Yours ([1-9]\d*))?(?: · Unknown ([1-9]\d*))?$/.exec(nextSplit.meta);
+        assert.ok(nextMetaMatch, `${label}: unexpected Next up split meta format: ${JSON.stringify(nextSplit.meta)}`);
+        const nextReady = Number(nextMetaMatch[1]);
+        const nextHeld = Number(nextMetaMatch[2] ?? 0);
+        const nextWaiting = Number(nextMetaMatch[3] ?? 0);
+        const nextOwner = Number(nextMetaMatch[4] ?? 0);
+        const nextUnknown = Number(nextMetaMatch[5] ?? 0);
+        const expectedNext = nextReady + nextHeld + nextWaiting + nextOwner + nextUnknown;
+        assert.equal(nextSplit.ready, `Ready ${nextReady}`, `${label}: header Ready count must match Next up meta`);
+        for (const [bucket, chipLabel, count] of [
+          ["held", "Held", nextHeld],
+          ["waiting", "Waiting", nextWaiting],
+          ["owner", "Yours", nextOwner],
+          ["unknown", "Unknown", nextUnknown],
+        ]) {
+          assert.equal(
+            nextSplit[bucket],
+            count > 0 ? `${chipLabel} ${count}` : null,
+            `${label}: header ${chipLabel} chip must match Next up meta (${JSON.stringify(nextSplit.meta)})`,
+          );
+        }
+        assert.ok(nextReady >= 15, `${label}: expected >= 15 Ready items, got ${JSON.stringify(nextSplit.meta)}`);
+        assert.ok(expectedNext >= 15, `${label}: expected >= 15 Next up items, got ${JSON.stringify(nextSplit.meta)}`);
         await auditBox(page, ".floor-stations-box", ".floor-station", mvCount, { label, requireFullCards: true });
         await auditBox(page, ".floor-next-box", ".floor-next-item", expectedNext, { label });
         await auditBox(page, ".floor-done-box", ".floor-fin-item", 22, { label });
@@ -587,6 +624,7 @@ test("Floor reachable: light shots and 390x844 phone check", { skip, timeout: 60
           await tab.waitFor({ state: "visible", timeout: 15_000 });
           await tab.click();
         }
+        await openClassic(page);
         await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
         await page.waitForTimeout(200);
         await maybeShot(page, `${vp.name}-${theme}.png`);
@@ -627,6 +665,7 @@ test("Floor M1: more-below cue updates when cards grow via live roster update wi
       routeHandlers: makeRoutes(fx),
       url,
     });
+    await openClassic(page);
     await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
     await page.waitForTimeout(200);
 
@@ -684,6 +723,7 @@ test("Floor M2: short window 1244x450 keeps >= 1 whole card visible per scrollpo
       routeHandlers: makeRoutes(fx),
       url,
     });
+    await openClassic(page);
     await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
     await page.waitForTimeout(250);
     await maybeShot(page, "1244x450-dark.png");
@@ -753,6 +793,7 @@ test("Moving now shows review rounds and distinct turn and feature ages on a col
         await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 20, right: 8, bottom: 16, left: 8 } });
         await page.getByRole("tab", { name: "Timeline" }).click();
       }
+      await openClassic(page);
       const moving = page.getByTestId("floor-moving");
       await moving.waitFor({ state: "visible", timeout: 15_000 });
       const more = moving.getByTestId("floor-moving-more");
@@ -780,6 +821,7 @@ test("Floor doing: sentence above bar, 2-line limit, no Last: on card, no gap wi
       routeHandlers: makeRoutes(fx),
       url,
     });
+    await openClassic(page);
     await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
     await page.waitForTimeout(200);
 
@@ -883,6 +925,7 @@ test("Floor followup M1: single Moving now card with sentence and piece chips st
       routeHandlers: makeRoutes(fx),
       url,
     });
+    await openClassic(page);
     await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
     await page.waitForTimeout(250);
     await maybeShot(page, "1244x450-dark.png");
@@ -939,313 +982,293 @@ test("Floor followup M1: single Moving now card with sentence and piece chips st
   });
 });
 
-test("Floor UX M1: short 1244x450/400 desktop scrolls only .floor-body (1 & 8 cards, light/dark, 32 map tiles); strip reachable; 1366x768 keeps nested box scroll; phone does not scroll page", { skip, timeout: 240_000 }, async (t) => {
+const UX_M1_IPHONE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
+async function checkStripAtEnd(page, label) {
+  const stripState = await page.evaluate(async () => {
+    const body = document.querySelector(".floor-body");
+    if (body) {
+      body.scrollTop = body.scrollHeight;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    }
+    const strip = document.querySelector('[data-testid="floor-finish-strip"]');
+    const win = document.querySelector(".floor-win");
+    const stationBody = document.querySelector(".shell-v2-station-body");
+    const center = document.querySelector(".shell-v2-cockpit-center");
+    const tl = document.querySelector(".shell-v2-timeline");
+    const rectBottom = (el) => (el ? Math.round(el.getBoundingClientRect().bottom) : null);
+    const stripRect = strip ? strip.getBoundingClientRect() : null;
+    return {
+      winH: window.innerHeight,
+      tlMinH: tl ? getComputedStyle(tl).minHeight : "",
+      tlBottom: rectBottom(tl),
+      winBottom: rectBottom(win),
+      bodyBottom: rectBottom(body),
+      stationBodyBottom: rectBottom(stationBody),
+      centerBottom: rectBottom(center),
+      stripTop: stripRect ? Math.round(stripRect.top) : -1,
+      stripBottom: stripRect ? Math.round(stripRect.bottom) : -1,
+      bodyScrollTop: body ? Math.round(body.scrollTop) : 0,
+      bodyMaxScroll: body ? Math.round(body.scrollHeight - body.clientHeight) : 0,
+    };
+  });
+  const visibleLimit = Math.min(
+    stripState.winH,
+    stripState.centerBottom ?? stripState.winH,
+    stripState.stationBodyBottom ?? stripState.winH,
+    stripState.winBottom ?? stripState.winH,
+    stripState.bodyBottom ?? stripState.winH,
+  );
+  assert.ok(
+    stripState.stripBottom > 0 && stripState.stripBottom <= visibleLimit + 1,
+    `UX M1 ${label}: finish strip bottom (${stripState.stripBottom}) must be inside visible container (${visibleLimit}): ${JSON.stringify(stripState)}`,
+  );
+  if (stripState.centerBottom !== null && stripState.winBottom !== null) {
+    assert.ok(
+      stripState.winBottom <= stripState.centerBottom + 1,
+      `UX M1 ${label}: .floor-win bottom (${stripState.winBottom}) must not exceed .shell-v2-cockpit-center bottom (${stripState.centerBottom}): ${JSON.stringify(stripState)}`,
+    );
+  }
+  return stripState;
+}
+
+async function wheelBoxToEnd(page, boxSel, itemSel) {
+  const point = await page.evaluate((bs) => {
+    const body = document.querySelector(".floor-body");
+    if (body) body.scrollTop = 0;
+    for (const el of document.querySelectorAll(".floor-stations-box, .floor-next-box, .floor-done-box")) {
+      el.scrollTop = 0;
+    }
+    const box = document.querySelector(bs);
+    if (!box) return null;
+    if (body && getComputedStyle(body).overflowY !== "visible") {
+      const br = box.getBoundingClientRect();
+      const fr = body.getBoundingClientRect();
+      if (br.top > fr.bottom - 40) {
+        body.scrollTop += br.top - fr.top - 12;
+      }
+    }
+    const br = box.getBoundingClientRect();
+    const fr = body ? body.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+    const visTop = Math.max(0, fr.top, br.top);
+    const visBottom = Math.min(window.innerHeight, fr.bottom, br.bottom);
+    return {
+      x: br.x + br.width / 2,
+      y: Math.max(visTop + 4, Math.min(visBottom - 4, visTop + Math.min((visBottom - visTop) / 2, 60))),
+      visTop,
+      visBottom,
+    };
+  }, boxSel);
+  await page.waitForTimeout(100);
+  assert.ok(point && point.visBottom > point.visTop + 4, `missing visible bounding box for ${boxSel} (${JSON.stringify(point)})`);
+  await page.mouse.move(point.x, point.y);
+
+  let prev = "";
+  let stagnant = 0;
+  let everFullyInWindow = false;
+  const checkLastVisible = () => page.evaluate(({ bs, is }) => {
+    const box = document.querySelector(bs);
+    const body = document.querySelector(".floor-body");
+    const items = [...(box?.querySelectorAll(is) ?? [])];
+    const last = items[items.length - 1];
+    const r = last ? last.getBoundingClientRect() : null;
+    const fr = body ? body.getBoundingClientRect() : null;
+    const visTop = fr ? Math.max(0, fr.top) : 0;
+    const visBot = fr ? Math.min(window.innerHeight, fr.bottom) : window.innerHeight;
+    const fullyInWin = Boolean(r && r.height > 0 && r.top >= visTop - 1 && r.bottom <= visBot + 1);
+    return {
+      key: `${Math.round(box?.scrollTop ?? 0)}:${Math.round(body?.scrollTop ?? 0)}`,
+      fullyInWin,
+      distanceToFit: r ? r.bottom - visBot : 0,
+    };
+  }, { bs: boxSel, is: itemSel });
+  let snap = await checkLastVisible();
+  if (snap.fullyInWin) everFullyInWindow = true;
+  for (let i = 0; i < 60; i++) {
+    // A full wheel increment can jump past the range where a tall card fits.
+    const delta = snap.distanceToFit > 0 ? Math.min(140, Math.ceil(snap.distanceToFit) + 2) : 140;
+    await page.mouse.wheel(0, delta);
+    await page.waitForTimeout(80);
+    snap = await checkLastVisible();
+    if (snap.fullyInWin) everFullyInWindow = true;
+    if (snap.key === prev) {
+      stagnant += 1;
+      if (stagnant < 3) {
+        await page.waitForTimeout(300);
+      } else {
+        break;
+      }
+    } else {
+      stagnant = 0;
+      prev = snap.key;
+    }
+  }
+
+  const end = await page.evaluate(({ bs, is }) => {
+    const box = document.querySelector(bs);
+    const body = document.querySelector(".floor-body");
+    const items = [...(box?.querySelectorAll(is) ?? [])];
+    const last = items[items.length - 1];
+    const boxCs = box ? getComputedStyle(box) : null;
+    const visibleCues = [...document.querySelectorAll(".floor-scroll-more-cue")].filter(
+      (el) => getComputedStyle(el).display !== "none" && el.getBoundingClientRect().height > 0,
+    ).length;
+    const fr = body ? body.getBoundingClientRect() : null;
+    const visTop = fr ? Math.max(0, fr.top) : 0;
+    const visBot = fr ? Math.min(window.innerHeight, fr.bottom) : window.innerHeight;
+    // Also verify explicitly scrolling the last item into view keeps it whole inside the scroller.
+    let scrollIntoViewFits = false;
+    let scrollIntoViewRect = null;
+    if (last) {
+      last.scrollIntoView({ block: "nearest", behavior: "instant" });
+      const r = last.getBoundingClientRect();
+      scrollIntoViewFits = r.height > 0 && r.top >= visTop - 1 && r.bottom <= visBot + 1;
+      scrollIntoViewRect = { top: Math.round(r.top), bottom: Math.round(r.bottom), h: Math.round(r.height), visTop: Math.round(visTop), visBot: Math.round(visBot) };
+    }
+    return {
+      bodyScrollTop: body ? Math.round(body.scrollTop) : 0,
+      bodyMaxScroll: body ? Math.round(body.scrollHeight - body.clientHeight) : 0,
+      boxOverflowY: boxCs?.overflowY ?? "",
+      boxScrollTop: box ? Math.round(box.scrollTop) : 0,
+      boxMaxScroll: box ? Math.round(box.scrollHeight - box.clientHeight) : 0,
+      lastBottom: last ? Math.round(last.getBoundingClientRect().bottom) : -1,
+      lastTop: last ? Math.round(last.getBoundingClientRect().top) : -1,
+      winH: window.innerHeight,
+      visibleCues,
+      scrollIntoViewFits,
+      scrollIntoViewRect,
+    };
+  }, { bs: boxSel, is: itemSel });
+  return { ...end, everFullyInWindow };
+}
+
+async function checkNoNestedAndNoOverlap(page, label) {
+  const state = await page.evaluate(() => {
+    const win = document.querySelector(".floor-win");
+    const body = document.querySelector(".floor-body");
+    const map = document.querySelector(".floor-map");
+    const mapScroll = document.querySelector(".floor-map-scroll");
+    const work = document.querySelector(".floor-work");
+    const workCols = [...document.querySelectorAll(".floor-work-col")];
+    const moving = document.querySelector(".floor-moving");
+    const next = document.querySelector(".floor-next");
+    const done = document.querySelector(".floor-done");
+    const strip = document.querySelector('[data-testid="floor-finish-strip"]');
+    const liveGroup = document.querySelector('[data-testid="floor-live-group"]');
+    const rect = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right), h: Math.round(r.height) };
+    };
+    const boxStates = [".floor-map", ".floor-map-scroll", ".floor-work", ".floor-work-col", ".floor-stations-box", ".floor-next-box", ".floor-done-box"]
+      .flatMap((sel) => [...document.querySelectorAll(sel)].map((el) => {
+        const cs = getComputedStyle(el);
+        return {
+          sel,
+          overflowY: cs.overflowY,
+          scrollH: Math.round(el.scrollHeight),
+          clientH: Math.round(el.clientHeight),
+        };
+      }));
+    const nestedScrollers = [...document.querySelectorAll(".floor-win *")]
+      .filter((el) => {
+        if (el.classList.contains("floor-body")) return false;
+        const cs = getComputedStyle(el);
+        const oy = cs.overflowY;
+        return (oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight + 1;
+      })
+      .map((el) => ({ cls: el.className, scrollH: Math.round(el.scrollHeight), clientH: Math.round(el.clientHeight) }));
+    const visibleCues = [...document.querySelectorAll(".floor-scroll-more-cue, .floor-below-cue")]
+      .filter((el) => getComputedStyle(el).display !== "none" && el.getBoundingClientRect().height > 0)
+      .map((el) => el.className);
+    return {
+      winW: win ? Math.round(win.getBoundingClientRect().width) : 0,
+      isStacked: work ? getComputedStyle(work).flexDirection === "column" : false,
+      bodyOverflowY: body ? getComputedStyle(body).overflowY : "",
+      bodyScrollH: body ? Math.round(body.scrollHeight) : 0,
+      bodyClientH: body ? Math.round(body.clientHeight) : 0,
+      mapBottom: map ? Math.round(map.getBoundingClientRect().bottom) : null,
+      mapScrollBottom: mapScroll ? Math.round(mapScroll.getBoundingClientRect().bottom) : null,
+      mapRect: rect(map),
+      workRect: rect(work),
+      workColRects: workCols.map(rect),
+      movingRect: rect(moving),
+      nextRect: rect(next),
+      doneRect: rect(done),
+      stripRect: rect(strip),
+      liveGroupPosition: liveGroup ? getComputedStyle(liveGroup).position : "",
+      boxStates,
+      nestedScrollers,
+      visibleCues,
+    };
+  });
+
+  assert.ok(
+    state.bodyOverflowY === "auto" || state.bodyOverflowY === "scroll",
+    `UX M1 ${label}: .floor-body must be the scroller (${state.bodyOverflowY})`,
+  );
+  assert.deepEqual(state.nestedScrollers, [], `UX M1 ${label}: no nested scroller allowed (${JSON.stringify(state.nestedScrollers)})`);
+  for (const b of state.boxStates) {
+    assert.equal(b.overflowY, "visible", `UX M1 ${label}: ${b.sel} must be overflow-y: visible (${JSON.stringify(b)})`);
+    assert.ok(b.scrollH <= b.clientH + 1, `UX M1 ${label}: ${b.sel} must take full content height (${JSON.stringify(b)})`);
+  }
+  assert.equal(state.liveGroupPosition, "static", `UX M1 ${label}: .floor-live-group must not stay sticky`);
+  assert.deepEqual(state.visibleCues, [], `UX M1 ${label}: no scroll/below cues allowed in single-scroll layout (${JSON.stringify(state.visibleCues)})`);
+
+  const checkNoOverlap = (a, b, pair) => {
+    if (!a || !b || a.h <= 0 || b.h <= 0) return;
+    const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+    const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    assert.ok(!(ox > 1 && oy > 1), `UX M1 ${label}: ${pair} overlaps (${JSON.stringify({ a, b })})`);
+  };
+  const checkOrder = (a, b, pair) => {
+    if (a && b && a.h > 0 && b.h > 0) {
+      assert.ok(a.bottom <= b.top + 1, `UX M1 ${label}: ${pair} overlaps (${JSON.stringify({ a, b })})`);
+    }
+  };
+  checkOrder(state.mapRect, state.workRect, "map -> work");
+  checkOrder(state.workRect, state.stripRect, "work -> strip");
+  checkNoOverlap(state.movingRect, state.nextRect, "moving / next");
+  checkNoOverlap(state.movingRect, state.doneRect, "moving / done");
+  checkNoOverlap(state.nextRect, state.doneRect, "next / done");
+  if (state.isStacked) {
+    checkOrder(state.movingRect, state.nextRect, "moving -> next");
+    checkOrder(state.nextRect, state.doneRect, "next -> done");
+  }
+  return state;
+}
+
+async function checkFocusedLastCard(page, label, itemSels) {
+  const results = await page.evaluate(async (sels) => {
+    const body = document.querySelector(".floor-body");
+    if (!body) return { error: "missing .floor-body" };
+    const issues = [];
+    for (const sel of sels) {
+      const items = [...document.querySelectorAll(sel)];
+      const last = items[items.length - 1];
+      if (!last) {
+        issues.push(`missing ${sel}`);
+        continue;
+      }
+      body.scrollTop = 0;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      last.focus({ preventScroll: false });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const br = body.getBoundingClientRect();
+      const ir = last.getBoundingClientRect();
+      if (ir.top < br.top - 0.5 || ir.bottom > br.bottom + 0.5) {
+        issues.push(`${sel} last card clipped when focused (item ${ir.top.toFixed(1)}..${ir.bottom.toFixed(1)}, body ${br.top.toFixed(1)}..${br.bottom.toFixed(1)})`);
+      }
+    }
+    return { issues };
+  }, itemSels);
+  if (results.error) assert.fail(`UX M1 ${label}: ${results.error}`);
+  assert.deepEqual(results.issues, [], `UX M1 ${label}: ${results.issues.join("; ")}`);
+}
+
+async function runShortViewportCases(t, cases) {
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
-    const checkStripAtEnd = async (page, label) => {
-      const stripState = await page.evaluate(async () => {
-        const body = document.querySelector(".floor-body");
-        if (body) {
-          body.scrollTop = body.scrollHeight;
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        }
-        const strip = document.querySelector('[data-testid="floor-finish-strip"]');
-        const win = document.querySelector(".floor-win");
-        const stationBody = document.querySelector(".shell-v2-station-body");
-        const center = document.querySelector(".shell-v2-cockpit-center");
-        const tl = document.querySelector(".shell-v2-timeline");
-        const rectBottom = (el) => (el ? Math.round(el.getBoundingClientRect().bottom) : null);
-        const stripRect = strip ? strip.getBoundingClientRect() : null;
-        return {
-          winH: window.innerHeight,
-          tlMinH: tl ? getComputedStyle(tl).minHeight : "",
-          tlBottom: rectBottom(tl),
-          winBottom: rectBottom(win),
-          bodyBottom: rectBottom(body),
-          stationBodyBottom: rectBottom(stationBody),
-          centerBottom: rectBottom(center),
-          stripTop: stripRect ? Math.round(stripRect.top) : -1,
-          stripBottom: stripRect ? Math.round(stripRect.bottom) : -1,
-          bodyScrollTop: body ? Math.round(body.scrollTop) : 0,
-          bodyMaxScroll: body ? Math.round(body.scrollHeight - body.clientHeight) : 0,
-        };
-      });
-      const visibleLimit = Math.min(
-        stripState.winH,
-        stripState.centerBottom ?? stripState.winH,
-        stripState.stationBodyBottom ?? stripState.winH,
-        stripState.winBottom ?? stripState.winH,
-        stripState.bodyBottom ?? stripState.winH,
-      );
-      assert.ok(
-        stripState.stripBottom > 0 && stripState.stripBottom <= visibleLimit + 1,
-        `UX M1 ${label}: finish strip bottom (${stripState.stripBottom}) must be inside visible container (${visibleLimit}): ${JSON.stringify(stripState)}`,
-      );
-      if (stripState.centerBottom !== null && stripState.winBottom !== null) {
-        assert.ok(
-          stripState.winBottom <= stripState.centerBottom + 1,
-          `UX M1 ${label}: .floor-win bottom (${stripState.winBottom}) must not exceed .shell-v2-cockpit-center bottom (${stripState.centerBottom}): ${JSON.stringify(stripState)}`,
-        );
-      }
-      return stripState;
-    };
-    const wheelBoxToEnd = async (page, boxSel, itemSel) => {
-      const point = await page.evaluate((bs) => {
-        const body = document.querySelector(".floor-body");
-        if (body) body.scrollTop = 0;
-        for (const el of document.querySelectorAll(".floor-stations-box, .floor-next-box, .floor-done-box")) {
-          el.scrollTop = 0;
-        }
-        const box = document.querySelector(bs);
-        if (!box) return null;
-        if (body && getComputedStyle(body).overflowY !== "visible") {
-          const br = box.getBoundingClientRect();
-          const fr = body.getBoundingClientRect();
-          if (br.top > fr.bottom - 40) {
-            body.scrollTop += br.top - fr.top - 12;
-          }
-        }
-        const br = box.getBoundingClientRect();
-        const fr = body ? body.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
-        const visTop = Math.max(0, fr.top, br.top);
-        const visBottom = Math.min(window.innerHeight, fr.bottom, br.bottom);
-        return {
-          x: br.x + br.width / 2,
-          y: Math.max(visTop + 4, Math.min(visBottom - 4, visTop + Math.min((visBottom - visTop) / 2, 60))),
-          visTop,
-          visBottom,
-        };
-      }, boxSel);
-      await page.waitForTimeout(100);
-      assert.ok(point && point.visBottom > point.visTop + 4, `missing visible bounding box for ${boxSel} (${JSON.stringify(point)})`);
-      await page.mouse.move(point.x, point.y);
-
-      let prev = "";
-      let stagnant = 0;
-      let everFullyInWindow = false;
-      const checkLastVisible = () => page.evaluate(({ bs, is }) => {
-        const box = document.querySelector(bs);
-        const body = document.querySelector(".floor-body");
-        const items = [...(box?.querySelectorAll(is) ?? [])];
-        const last = items[items.length - 1];
-        const r = last ? last.getBoundingClientRect() : null;
-        const fr = body ? body.getBoundingClientRect() : null;
-        const visTop = fr ? Math.max(0, fr.top) : 0;
-        const visBot = fr ? Math.min(window.innerHeight, fr.bottom) : window.innerHeight;
-        const fullyInWin = Boolean(r && r.height > 0 && r.top >= visTop - 1 && r.bottom <= visBot + 1);
-        return {
-          key: `${Math.round(box?.scrollTop ?? 0)}:${Math.round(body?.scrollTop ?? 0)}`,
-          fullyInWin,
-          distanceToFit: r ? r.bottom - visBot : 0,
-        };
-      }, { bs: boxSel, is: itemSel });
-      let snap = await checkLastVisible();
-      if (snap.fullyInWin) everFullyInWindow = true;
-      for (let i = 0; i < 60; i++) {
-        // A full wheel increment can jump past the range where a tall card fits.
-        const delta = snap.distanceToFit > 0 ? Math.min(140, Math.ceil(snap.distanceToFit) + 2) : 140;
-        await page.mouse.wheel(0, delta);
-        await page.waitForTimeout(80);
-        snap = await checkLastVisible();
-        if (snap.fullyInWin) everFullyInWindow = true;
-        if (snap.key === prev) {
-          stagnant += 1;
-          if (stagnant < 3) {
-            await page.waitForTimeout(300);
-          } else {
-            break;
-          }
-        } else {
-          stagnant = 0;
-          prev = snap.key;
-        }
-      }
-
-      const end = await page.evaluate(({ bs, is }) => {
-        const box = document.querySelector(bs);
-        const body = document.querySelector(".floor-body");
-        const items = [...(box?.querySelectorAll(is) ?? [])];
-        const last = items[items.length - 1];
-        const boxCs = box ? getComputedStyle(box) : null;
-        const visibleCues = [...document.querySelectorAll(".floor-scroll-more-cue")].filter(
-          (el) => getComputedStyle(el).display !== "none" && el.getBoundingClientRect().height > 0,
-        ).length;
-        const fr = body ? body.getBoundingClientRect() : null;
-        const visTop = fr ? Math.max(0, fr.top) : 0;
-        const visBot = fr ? Math.min(window.innerHeight, fr.bottom) : window.innerHeight;
-        // Also verify explicitly scrolling the last item into view keeps it whole inside the scroller.
-        let scrollIntoViewFits = false;
-        let scrollIntoViewRect = null;
-        if (last) {
-          last.scrollIntoView({ block: "nearest", behavior: "instant" });
-          const r = last.getBoundingClientRect();
-          scrollIntoViewFits = r.height > 0 && r.top >= visTop - 1 && r.bottom <= visBot + 1;
-          scrollIntoViewRect = { top: Math.round(r.top), bottom: Math.round(r.bottom), h: Math.round(r.height), visTop: Math.round(visTop), visBot: Math.round(visBot) };
-        }
-        return {
-          bodyScrollTop: body ? Math.round(body.scrollTop) : 0,
-          bodyMaxScroll: body ? Math.round(body.scrollHeight - body.clientHeight) : 0,
-          boxOverflowY: boxCs?.overflowY ?? "",
-          boxScrollTop: box ? Math.round(box.scrollTop) : 0,
-          boxMaxScroll: box ? Math.round(box.scrollHeight - box.clientHeight) : 0,
-          lastBottom: last ? Math.round(last.getBoundingClientRect().bottom) : -1,
-          lastTop: last ? Math.round(last.getBoundingClientRect().top) : -1,
-          winH: window.innerHeight,
-          visibleCues,
-          scrollIntoViewFits,
-          scrollIntoViewRect,
-        };
-      }, { bs: boxSel, is: itemSel });
-      return { ...end, everFullyInWindow };
-    };
-
-    const IPHONE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
-
-    const checkNoNestedAndNoOverlap = async (page, label) => {
-      const state = await page.evaluate(() => {
-        const win = document.querySelector(".floor-win");
-        const body = document.querySelector(".floor-body");
-        const map = document.querySelector(".floor-map");
-        const mapScroll = document.querySelector(".floor-map-scroll");
-        const work = document.querySelector(".floor-work");
-        const workCols = [...document.querySelectorAll(".floor-work-col")];
-        const moving = document.querySelector(".floor-moving");
-        const next = document.querySelector(".floor-next");
-        const done = document.querySelector(".floor-done");
-        const strip = document.querySelector('[data-testid="floor-finish-strip"]');
-        const liveGroup = document.querySelector('[data-testid="floor-live-group"]');
-        const rect = (el) => {
-          if (!el) return null;
-          const r = el.getBoundingClientRect();
-          return { top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right), h: Math.round(r.height) };
-        };
-        const boxStates = [".floor-map", ".floor-map-scroll", ".floor-work", ".floor-work-col", ".floor-stations-box", ".floor-next-box", ".floor-done-box"]
-          .flatMap((sel) => [...document.querySelectorAll(sel)].map((el) => {
-            const cs = getComputedStyle(el);
-            return {
-              sel,
-              overflowY: cs.overflowY,
-              scrollH: Math.round(el.scrollHeight),
-              clientH: Math.round(el.clientHeight),
-            };
-          }));
-        const nestedScrollers = [...document.querySelectorAll(".floor-win *")]
-          .filter((el) => {
-            if (el.classList.contains("floor-body")) return false;
-            const cs = getComputedStyle(el);
-            const oy = cs.overflowY;
-            return (oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight + 1;
-          })
-          .map((el) => ({ cls: el.className, scrollH: Math.round(el.scrollHeight), clientH: Math.round(el.clientHeight) }));
-        const visibleCues = [...document.querySelectorAll(".floor-scroll-more-cue, .floor-below-cue")]
-          .filter((el) => getComputedStyle(el).display !== "none" && el.getBoundingClientRect().height > 0)
-          .map((el) => el.className);
-        return {
-          winW: win ? Math.round(win.getBoundingClientRect().width) : 0,
-          isStacked: work ? getComputedStyle(work).flexDirection === "column" : false,
-          bodyOverflowY: body ? getComputedStyle(body).overflowY : "",
-          bodyScrollH: body ? Math.round(body.scrollHeight) : 0,
-          bodyClientH: body ? Math.round(body.clientHeight) : 0,
-          mapBottom: map ? Math.round(map.getBoundingClientRect().bottom) : null,
-          mapScrollBottom: mapScroll ? Math.round(mapScroll.getBoundingClientRect().bottom) : null,
-          mapRect: rect(map),
-          workRect: rect(work),
-          workColRects: workCols.map(rect),
-          movingRect: rect(moving),
-          nextRect: rect(next),
-          doneRect: rect(done),
-          stripRect: rect(strip),
-          liveGroupPosition: liveGroup ? getComputedStyle(liveGroup).position : "",
-          boxStates,
-          nestedScrollers,
-          visibleCues,
-        };
-      });
-
-      assert.ok(
-        state.bodyOverflowY === "auto" || state.bodyOverflowY === "scroll",
-        `UX M1 ${label}: .floor-body must be the scroller (${state.bodyOverflowY})`,
-      );
-      assert.deepEqual(state.nestedScrollers, [], `UX M1 ${label}: no nested scroller allowed (${JSON.stringify(state.nestedScrollers)})`);
-      for (const b of state.boxStates) {
-        assert.equal(b.overflowY, "visible", `UX M1 ${label}: ${b.sel} must be overflow-y: visible (${JSON.stringify(b)})`);
-        assert.ok(b.scrollH <= b.clientH + 1, `UX M1 ${label}: ${b.sel} must take full content height (${JSON.stringify(b)})`);
-      }
-      assert.equal(state.liveGroupPosition, "static", `UX M1 ${label}: .floor-live-group must not stay sticky`);
-      assert.deepEqual(state.visibleCues, [], `UX M1 ${label}: no scroll/below cues allowed in single-scroll layout (${JSON.stringify(state.visibleCues)})`);
-
-      const checkNoOverlap = (a, b, pair) => {
-        if (!a || !b || a.h <= 0 || b.h <= 0) return;
-        const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
-        const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
-        assert.ok(!(ox > 1 && oy > 1), `UX M1 ${label}: ${pair} overlaps (${JSON.stringify({ a, b })})`);
-      };
-      const checkOrder = (a, b, pair) => {
-        if (a && b && a.h > 0 && b.h > 0) {
-          assert.ok(a.bottom <= b.top + 1, `UX M1 ${label}: ${pair} overlaps (${JSON.stringify({ a, b })})`);
-        }
-      };
-      checkOrder(state.mapRect, state.workRect, "map -> work");
-      checkOrder(state.workRect, state.stripRect, "work -> strip");
-      checkNoOverlap(state.movingRect, state.nextRect, "moving / next");
-      checkNoOverlap(state.movingRect, state.doneRect, "moving / done");
-      checkNoOverlap(state.nextRect, state.doneRect, "next / done");
-      if (state.isStacked) {
-        checkOrder(state.movingRect, state.nextRect, "moving -> next");
-        checkOrder(state.nextRect, state.doneRect, "next -> done");
-      }
-      return state;
-    };
-
-    const checkFocusedLastCard = async (page, label, itemSels) => {
-      const results = await page.evaluate(async (sels) => {
-        const body = document.querySelector(".floor-body");
-        if (!body) return { error: "missing .floor-body" };
-        const issues = [];
-        for (const sel of sels) {
-          const items = [...document.querySelectorAll(sel)];
-          const last = items[items.length - 1];
-          if (!last) {
-            issues.push(`missing ${sel}`);
-            continue;
-          }
-          body.scrollTop = 0;
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-          last.focus({ preventScroll: false });
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-          const br = body.getBoundingClientRect();
-          const ir = last.getBoundingClientRect();
-          if (ir.top < br.top - 0.5 || ir.bottom > br.bottom + 0.5) {
-            issues.push(`${sel} last card clipped when focused (item ${ir.top.toFixed(1)}..${ir.bottom.toFixed(1)}, body ${br.top.toFixed(1)}..${br.bottom.toFixed(1)})`);
-          }
-        }
-        return { issues };
-      }, itemSels);
-      if (results.error) assert.fail(`UX M1 ${label}: ${results.error}`);
-      assert.deepEqual(results.issues, [], `UX M1 ${label}: ${results.issues.join("; ")}`);
-    };
-
-    const cases = [
-      { width: 844, height: 390, theme: "dark", mvCount: 1, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-dark-mv1.png" },
-      { width: 844, height: 390, theme: "light", mvCount: 1, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-light-mv1.png" },
-      { width: 844, height: 390, theme: "dark", mvCount: 8, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-dark-mv8.png" },
-      { width: 844, height: 390, theme: "light", mvCount: 8, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-light-mv8.png" },
-      { width: 1244, height: 450, theme: "dark", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x450-dark-mv1.png" },
-      { width: 1244, height: 450, theme: "light", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x450-light-mv1.png" },
-      { width: 1244, height: 450, theme: "dark", mvCount: 3, nextCount: 15, rep: 1, shot: "1244x450-dark-mv3.png" },
-      { width: 1244, height: 450, theme: "dark", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x450-dark-mv8.png" },
-      { width: 1244, height: 450, theme: "light", mvCount: 3, nextCount: 15, rep: 1, shot: "1244x450-light-mv3.png" },
-      { width: 1244, height: 450, theme: "light", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x450-light-mv8.png" },
-      { width: 1244, height: 450, theme: "light", mvCount: 8, nextCount: 15, rep: 2, shot: "" },
-      { width: 1244, height: 450, theme: "light", mvCount: 8, nextCount: 15, rep: 3, shot: "" },
-      { width: 1244, height: 400, theme: "dark", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x400-dark-mv1.png" },
-      { width: 1244, height: 400, theme: "light", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x400-light-mv1.png" },
-      { width: 1244, height: 400, theme: "dark", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x400-dark-mv8.png" },
-      { width: 1244, height: 400, theme: "light", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x400-light-mv8.png" },
-      { width: 2560, height: 450, theme: "dark", mvCount: 1, nextCount: 62, minTiles: 68, rep: 1, shot: "2560x450-dark-mv1-68tiles.png" },
-      { width: 2560, height: 450, theme: "dark", mvCount: 8, nextCount: 62, minTiles: 68, rep: 1, shot: "2560x450-dark-mv8-68tiles.png" },
-    ];
-
     for (const c of cases) {
       const label = `${c.width}x${c.height} theme=${c.theme} mv=${c.mvCount}${c.iPhone ? " iPhone" : ""}${c.minTiles ? ` tiles>=${c.minTiles}` : ""} rep=${c.rep}`;
       const fx = makeReachFixtures(c.mvCount, c.nextCount, 22);
@@ -1253,12 +1276,13 @@ test("Floor UX M1: short 1244x450/400 desktop scrolls only .floor-body (1 & 8 ca
         contextOptions: {
           viewport: { width: c.width, height: c.height },
           colorScheme: c.theme,
-          ...(c.iPhone ? { isMobile: true, hasTouch: true, userAgent: IPHONE_UA } : {}),
+          ...(c.iPhone ? { isMobile: true, hasTouch: true, userAgent: UX_M1_IPHONE_UA } : {}),
         },
         initScript: makeInitScript(fx.agents, c.theme),
         routeHandlers: makeRoutes(fx),
         url,
       });
+      await openClassic(page);
       await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
       await page.waitForTimeout(250);
       if (c.shot) await maybeShot(page, c.shot);
@@ -1322,101 +1346,156 @@ test("Floor UX M1: short 1244x450/400 desktop scrolls only .floor-body (1 & 8 ca
 
       await context.close();
     }
+  });
+}
 
+test("Floor UX M1: short 844x390 sideways phone scrolls only .floor-body (1 & 8 cards, light/dark)", { skip, timeout: 120_000 }, async (t) => {
+  await runShortViewportCases(t, [
+    { width: 844, height: 390, theme: "dark", mvCount: 1, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-dark-mv1.png" },
+    { width: 844, height: 390, theme: "light", mvCount: 1, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-light-mv1.png" },
+    { width: 844, height: 390, theme: "dark", mvCount: 8, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-dark-mv8.png" },
+    { width: 844, height: 390, theme: "light", mvCount: 8, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-light-mv8.png" },
+  ]);
+});
+
+test("Floor UX M1: short 1244x450 desktop scrolls only .floor-body (1 & 3 cards, light/dark)", { skip, timeout: 120_000 }, async (t) => {
+  await runShortViewportCases(t, [
+    { width: 1244, height: 450, theme: "dark", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x450-dark-mv1.png" },
+    { width: 1244, height: 450, theme: "light", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x450-light-mv1.png" },
+    { width: 1244, height: 450, theme: "dark", mvCount: 3, nextCount: 15, rep: 1, shot: "1244x450-dark-mv3.png" },
+    { width: 1244, height: 450, theme: "light", mvCount: 3, nextCount: 15, rep: 1, shot: "1244x450-light-mv3.png" },
+  ]);
+});
+
+test("Floor UX M1: short 1244x450 desktop scrolls only .floor-body (8 cards, dark/light & repeats)", { skip, timeout: 120_000 }, async (t) => {
+  await runShortViewportCases(t, [
+    { width: 1244, height: 450, theme: "dark", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x450-dark-mv8.png" },
+    { width: 1244, height: 450, theme: "light", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x450-light-mv8.png" },
+    { width: 1244, height: 450, theme: "light", mvCount: 8, nextCount: 15, rep: 2, shot: "" },
+    { width: 1244, height: 450, theme: "light", mvCount: 8, nextCount: 15, rep: 3, shot: "" },
+  ]);
+});
+
+test("Floor UX M1: short 1244x400 desktop scrolls only .floor-body (1 & 8 cards, light/dark)", { skip, timeout: 120_000 }, async (t) => {
+  await runShortViewportCases(t, [
+    { width: 1244, height: 400, theme: "dark", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x400-dark-mv1.png" },
+    { width: 1244, height: 400, theme: "light", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x400-light-mv1.png" },
+    { width: 1244, height: 400, theme: "dark", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x400-dark-mv8.png" },
+    { width: 1244, height: 400, theme: "light", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x400-light-mv8.png" },
+  ]);
+});
+
+test("Floor UX M1: wide short 2560x450 desktop scrolls only .floor-body (1 & 8 cards, >=68 map tiles)", { skip, timeout: 120_000 }, async (t) => {
+  await runShortViewportCases(t, [
+    { width: 2560, height: 450, theme: "dark", mvCount: 1, nextCount: 62, minTiles: 68, rep: 1, shot: "2560x450-dark-mv1-68tiles.png" },
+    { width: 2560, height: 450, theme: "dark", mvCount: 8, nextCount: 62, minTiles: 68, rep: 1, shot: "2560x450-dark-mv8-68tiles.png" },
+  ]);
+});
+
+test("Floor UX M1: 1244x450 desktop with 32 active map tiles leaves no nested scroller", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     // Code M2: 32 active map tiles at 1244x450 leave no nested scroller (.floor-body is the only scroller).
-    {
-      const fx = makeReachFixtures(8, 25, 22);
-      const { page, context } = await openPage({
-        contextOptions: { viewport: { width: 1244, height: 450 }, colorScheme: "dark" },
-        initScript: makeInitScript(fx.agents, "dark"),
-        routeHandlers: makeRoutes(fx),
-        url,
-      });
-      await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
-      await page.waitForTimeout(250);
-      const mapCheck = await page.evaluate(() => {
-        const tiles = document.querySelectorAll(".floor-map-grid.is-active-grid .floor-tile").length;
-        const map = document.querySelector(".floor-map");
-        const mapScroll = document.querySelector(".floor-map-scroll");
-        const liveGroup = document.querySelector('[data-testid="floor-live-group"]');
-        const nestedScrollers = [...document.querySelectorAll(".floor-win *")]
-          .filter((el) => {
-            if (el.classList.contains("floor-body")) return false;
-            const cs = getComputedStyle(el);
-            const oy = cs.overflowY;
-            return (oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight + 1;
-          })
-          .map((el) => ({ cls: el.className, scrollH: Math.round(el.scrollHeight), clientH: Math.round(el.clientHeight) }));
-        return {
-          tiles,
-          mapOverflowY: map ? getComputedStyle(map).overflowY : "",
-          mapScrollOverflowY: mapScroll ? getComputedStyle(mapScroll).overflowY : "",
-          mapScrollH: mapScroll ? Math.round(mapScroll.scrollHeight) : 0,
-          mapClientH: mapScroll ? Math.round(mapScroll.clientHeight) : 0,
-          liveGroupPosition: liveGroup ? getComputedStyle(liveGroup).position : "",
-          nestedScrollers,
-        };
-      });
-      assert.ok(mapCheck.tiles >= 32, `M2: expected >= 32 active map tiles, got ${mapCheck.tiles}`);
-      assert.equal(mapCheck.mapOverflowY, "visible", `M2: .floor-map must be overflow-y: visible (${JSON.stringify(mapCheck)})`);
-      assert.equal(mapCheck.mapScrollOverflowY, "visible", `M2: .floor-map-scroll must be overflow-y: visible (${JSON.stringify(mapCheck)})`);
-      assert.ok(mapCheck.mapScrollH <= mapCheck.mapClientH + 1, `M2: .floor-map-scroll must not clip content (${JSON.stringify(mapCheck)})`);
-      assert.equal(mapCheck.liveGroupPosition, "static", `M2: .floor-live-group must not stay sticky over .floor-body (${JSON.stringify(mapCheck)})`);
-      assert.deepEqual(mapCheck.nestedScrollers, [], `M2: 32 map tiles must leave no nested scroller (${JSON.stringify(mapCheck)})`);
-      await checkStripAtEnd(page, "1244x450-32tiles");
-      await maybeShot(page, "1244x450-dark-32tiles-end.png");
-      await context.close();
-    }
+    const fx = makeReachFixtures(8, 25, 22);
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1244, height: 450 }, colorScheme: "dark" },
+      initScript: makeInitScript(fx.agents, "dark"),
+      routeHandlers: makeRoutes(fx),
+      url,
+    });
+    await openClassic(page);
+    await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
+    await page.waitForTimeout(250);
+    const mapCheck = await page.evaluate(() => {
+      const tiles = document.querySelectorAll(".floor-map-grid.is-active-grid .floor-tile").length;
+      const map = document.querySelector(".floor-map");
+      const mapScroll = document.querySelector(".floor-map-scroll");
+      const liveGroup = document.querySelector('[data-testid="floor-live-group"]');
+      const nestedScrollers = [...document.querySelectorAll(".floor-win *")]
+        .filter((el) => {
+          if (el.classList.contains("floor-body")) return false;
+          const cs = getComputedStyle(el);
+          const oy = cs.overflowY;
+          return (oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight + 1;
+        })
+        .map((el) => ({ cls: el.className, scrollH: Math.round(el.scrollHeight), clientH: Math.round(el.clientHeight) }));
+      return {
+        tiles,
+        mapOverflowY: map ? getComputedStyle(map).overflowY : "",
+        mapScrollOverflowY: mapScroll ? getComputedStyle(mapScroll).overflowY : "",
+        mapScrollH: mapScroll ? Math.round(mapScroll.scrollHeight) : 0,
+        mapClientH: mapScroll ? Math.round(mapScroll.clientHeight) : 0,
+        liveGroupPosition: liveGroup ? getComputedStyle(liveGroup).position : "",
+        nestedScrollers,
+      };
+    });
+    assert.ok(mapCheck.tiles >= 32, `M2: expected >= 32 active map tiles, got ${mapCheck.tiles}`);
+    assert.equal(mapCheck.mapOverflowY, "visible", `M2: .floor-map must be overflow-y: visible (${JSON.stringify(mapCheck)})`);
+    assert.equal(mapCheck.mapScrollOverflowY, "visible", `M2: .floor-map-scroll must be overflow-y: visible (${JSON.stringify(mapCheck)})`);
+    assert.ok(mapCheck.mapScrollH <= mapCheck.mapClientH + 1, `M2: .floor-map-scroll must not clip content (${JSON.stringify(mapCheck)})`);
+    assert.equal(mapCheck.liveGroupPosition, "static", `M2: .floor-live-group must not stay sticky over .floor-body (${JSON.stringify(mapCheck)})`);
+    assert.deepEqual(mapCheck.nestedScrollers, [], `M2: 32 map tiles must leave no nested scroller (${JSON.stringify(mapCheck)})`);
+    await checkStripAtEnd(page, "1244x450-32tiles");
+    await maybeShot(page, "1244x450-dark-32tiles-end.png");
+    await context.close();
+  });
+});
 
+test("Floor UX M1: 1366x768 desktop keeps nested box scroll and 420px timeline min-height", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+    const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     // Taller window (1366x768): the boxes and map still scroll on their own, and .shell-v2-timeline keeps min-height: 420px.
-    {
-      const fx = makeReachFixtures(8, 25, 22);
-      const { page, context } = await openPage({
-        contextOptions: { viewport: { width: 1366, height: 768 }, colorScheme: "light" },
-        initScript: makeInitScript(fx.agents, "light"),
-        routeHandlers: makeRoutes(fx),
-        url,
-      });
-      await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
-      await page.waitForTimeout(250);
+    const fx = makeReachFixtures(8, 25, 22);
+    const { page, context } = await openPage({
+      contextOptions: { viewport: { width: 1366, height: 768 }, colorScheme: "light" },
+      initScript: makeInitScript(fx.agents, "light"),
+      routeHandlers: makeRoutes(fx),
+      url,
+    });
+    await openClassic(page);
+    await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
+    await page.waitForTimeout(250);
 
-      const tallState = await page.evaluate(() => {
-        const tl = document.querySelector(".shell-v2-timeline");
-        const mapScroll = document.querySelector(".floor-map-scroll");
-        return {
-          tlMinH: tl ? getComputedStyle(tl).minHeight : "",
-          mapScrollOverflowY: mapScroll ? getComputedStyle(mapScroll).overflowY : "",
-          boxes: [".floor-stations-box", ".floor-next-box", ".floor-done-box"].map((sel) => {
-            const el = document.querySelector(sel);
-            const cs = el ? getComputedStyle(el) : null;
-            return {
-              sel,
-              overflowY: cs?.overflowY ?? "",
-              scrollH: el ? Math.round(el.scrollHeight) : 0,
-              clientH: el ? Math.round(el.clientHeight) : 0,
-            };
-          }),
-        };
-      });
-      assert.equal(tallState.tlMinH, "420px", `1366x768: .shell-v2-timeline must keep min-height: 420px (${JSON.stringify(tallState)})`);
-      assert.equal(tallState.mapScrollOverflowY, "auto", `1366x768: .floor-map-scroll must keep overflow-y: auto (${JSON.stringify(tallState)})`);
-      for (const b of tallState.boxes) {
-        assert.equal(b.overflowY, "auto", `1366x768: ${b.sel} must keep overflow-y: auto (${JSON.stringify(tallState.boxes)})`);
-        assert.ok(b.scrollH > b.clientH + 1, `1366x768: ${b.sel} must scroll on its own (${JSON.stringify(tallState.boxes)})`);
-      }
-
-      const mvTall = await wheelBoxToEnd(page, ".floor-stations-box", ".floor-station");
-      assert.ok(mvTall.boxMaxScroll > 0 && mvTall.boxScrollTop > 0, `1366x768: wheeling over Moving now must scroll its own box (${JSON.stringify(mvTall)})`);
-      assert.equal(mvTall.bodyMaxScroll, 0, `1366x768: .floor-body must not overflow (${JSON.stringify(mvTall)})`);
-      assert.ok(mvTall.lastBottom > 0 && mvTall.lastBottom <= mvTall.winH + 1, `1366x768: last card bottom (${mvTall.lastBottom}) must end inside ${mvTall.winH}px (${JSON.stringify(mvTall)})`);
-
-      const nxTall = await wheelBoxToEnd(page, ".floor-next-box", ".floor-next-item");
-      assert.ok(nxTall.boxMaxScroll > 0 && nxTall.boxScrollTop > 0, `1366x768: wheeling over Next up must scroll its own box (${JSON.stringify(nxTall)})`);
-      assert.ok(nxTall.lastBottom > 0 && nxTall.lastBottom <= nxTall.winH + 1, `1366x768: last Next up item bottom (${nxTall.lastBottom}) must end inside ${nxTall.winH}px (${JSON.stringify(nxTall)})`);
-
-      await context.close();
+    const tallState = await page.evaluate(() => {
+      const tl = document.querySelector(".shell-v2-timeline");
+      const mapScroll = document.querySelector(".floor-map-scroll");
+      return {
+        tlMinH: tl ? getComputedStyle(tl).minHeight : "",
+        mapScrollOverflowY: mapScroll ? getComputedStyle(mapScroll).overflowY : "",
+        boxes: [".floor-stations-box", ".floor-next-box", ".floor-done-box"].map((sel) => {
+          const el = document.querySelector(sel);
+          const cs = el ? getComputedStyle(el) : null;
+          return {
+            sel,
+            overflowY: cs?.overflowY ?? "",
+            scrollH: el ? Math.round(el.scrollHeight) : 0,
+            clientH: el ? Math.round(el.clientHeight) : 0,
+          };
+        }),
+      };
+    });
+    assert.equal(tallState.tlMinH, "420px", `1366x768: .shell-v2-timeline must keep min-height: 420px (${JSON.stringify(tallState)})`);
+    assert.equal(tallState.mapScrollOverflowY, "auto", `1366x768: .floor-map-scroll must keep overflow-y: auto (${JSON.stringify(tallState)})`);
+    for (const b of tallState.boxes) {
+      assert.equal(b.overflowY, "auto", `1366x768: ${b.sel} must keep overflow-y: auto (${JSON.stringify(tallState.boxes)})`);
+      assert.ok(b.scrollH > b.clientH + 1, `1366x768: ${b.sel} must scroll on its own (${JSON.stringify(tallState.boxes)})`);
     }
 
+    const mvTall = await wheelBoxToEnd(page, ".floor-stations-box", ".floor-station");
+    assert.ok(mvTall.boxMaxScroll > 0 && mvTall.boxScrollTop > 0, `1366x768: wheeling over Moving now must scroll its own box (${JSON.stringify(mvTall)})`);
+    assert.equal(mvTall.bodyMaxScroll, 0, `1366x768: .floor-body must not overflow (${JSON.stringify(mvTall)})`);
+    assert.ok(mvTall.lastBottom > 0 && mvTall.lastBottom <= mvTall.winH + 1, `1366x768: last card bottom (${mvTall.lastBottom}) must end inside ${mvTall.winH}px (${JSON.stringify(mvTall)})`);
+
+    const nxTall = await wheelBoxToEnd(page, ".floor-next-box", ".floor-next-item");
+    assert.ok(nxTall.boxMaxScroll > 0 && nxTall.boxScrollTop > 0, `1366x768: wheeling over Next up must scroll its own box (${JSON.stringify(nxTall)})`);
+    assert.ok(nxTall.lastBottom > 0 && nxTall.lastBottom <= nxTall.winH + 1, `1366x768: last Next up item bottom (${nxTall.lastBottom}) must end inside ${nxTall.winH}px (${JSON.stringify(nxTall)})`);
+
+    await context.close();
+  });
+});
+
+test("Floor UX M1: 390x844 phone does not scroll outer page", { skip, timeout: 120_000 }, async (t) => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     // Phone: wheel/scroll past bottom of Floor must not scroll the outer document behind the app.
     const fxPhone = makeReachFixtures(8, 15, 22);
     const { page, context } = await openPage({
@@ -1428,6 +1507,7 @@ test("Floor UX M1: short 1244x450/400 desktop scrolls only .floor-body (1 & 8 ca
     const tab = page.getByRole("tab", { name: "Timeline" });
     await tab.waitFor({ state: "visible", timeout: 15_000 });
     await tab.click();
+    await openClassic(page);
     await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
     await page.waitForTimeout(200);
     const expandBtn = page.getByTestId("floor-moving-more");
@@ -1574,6 +1654,7 @@ test("Floor supervision opt-in shows one state per card with One Chat and stacks
       }
       if (width === 1440) {
         await page.goto(base);
+        await openClassic(page);
         await page.getByTestId(mapTestId).waitFor();
         assert.equal(await page.getByTestId(previewTestId).count(), 0);
         assert.equal(await page.getByTestId("floor-supervision-toggle").count(), 0);

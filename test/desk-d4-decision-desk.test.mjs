@@ -59,9 +59,9 @@ stub("DeskControllerFlip.mjs", "export const DeskControllerFlip = () => null;");
 stub("skin.mjs", `export const writeSkin = () => {};`);
 stub("useSkin.mjs", `export const useSkin = () => globalThis.__mockSkin === true; export const useSkinAttribute = () => {};`); // the old look, which these tests cover
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
-stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
+stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null; export const usePendingProposalsPoll = () => {};");
 stub("PhoneActionConfirmation.mjs", "export const PhoneActionConfirmation = () => null; export const useGrantKeyGuard = () => ({});");
-stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
+stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {}; export const useProposalIncomplete = () => null; export const setProposalIncomplete = () => {}; export const recordProposalComplete = () => {}; export const getProposalLastCompleteAt = () => null; export const useProposalLastCompleteAt = () => null; export const mergeProposalIncompleteForTeams = () => {}; export const useProposalLoadingActive = () => false; export const useProposalUnreadyKey = () => ''; export const buildIncompleteProjectSet = () => new Set();");
 stub("chatAskStore.mjs", "export const buildLocalChatOffersByProject = () => new Map(); export const useOpenChatAsks = () => []; export const useChatAsksAuthoritative = () => false; export const useChatAsksOk = () => false; export const useChatAsksUnreadable = () => 0; export const setServerChatAsks = () => {}; export const resetServerChatAsksForTest = () => {};");
 writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);
 export const UNASSIGNED = { id: "_unassigned" };
@@ -93,7 +93,7 @@ stub("DecisionCard.mjs", ``);
 stub("pinActions.mjs", `export const createQuickBugsPin = async () => null; export const dismissDecision = () => {}; export const dismissedVersion = () => 0; export const isDecisionDismissed = () => false; export const setAmbiguousChatAskBases = () => {}; export const subscribeDismissed = () => () => {};`);
 stub("paseo.mjs", `export const clearNeedsYou = async () => {}; export const forgetAskSend = () => {}; export const getAskSendIds = () => []; export const getAskSendState = () => null; export const getPaseoState = () => ({ agents: new Map() }); export const sendMessage = async () => {}; export const sendAskMessage = async () => {}; export const retryAskSend = async () => {}; export const useAskSendState = () => null; export const usePaseo = () => ({ agents: new Map(), rosterLoaded: true });`);
 stub("token-flag-text.mjs", `export const ownerNeedsYouOf = () => false;`);
-stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false; export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
+stub("userName.mjs", `export const getDeviceRole = () => "owner"; export const getLocalReadOnly = () => false; export const useDeviceRole = () => "owner"; export const useLocalReadOnly = () => getLocalReadOnly(); export const useUserName = () => "Owner";`);
 const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
 const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc + "\nexport { NewWaiver, ReviewWaivers, grantStatus, waiverScope };", { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
@@ -155,7 +155,6 @@ const rec = (name) => `(...a) => { globalThis.__calls.push(["${name}", ...a]); }
 stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; }`);
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
-stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
 stub("useNowTick.mjs", "export const useNowTick = () => Date.now();");
 stub("boringBusts.mjs", `export const bustUrl = (r) => "/ui/busts/" + r + ".png";`);
 stub("IdeaInbox.mjs", `export function IdeaInbox() { return null; } export const refreshInboxCards = () => Promise.resolve([]); export const useInboxCards = () => []; export const useFocusedInboxCard = () => null;`);

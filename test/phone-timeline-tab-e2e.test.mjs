@@ -832,9 +832,27 @@ test("H3 phone Floor: tapping Chat on Moving now card leaves Timeline and opens 
     await page.locator("#shell-v2-phone-tab-timeline").tap();
     await page.getByTestId("phone-floor-shell").waitFor();
 
-    const movingCard = page.locator('[data-testid^="floor-station-"]').first();
+    // Default split Floor: moving card opens detail drawer with Chat routing to that worker.
+    const splitCard = page.getByTestId("floor-oc-feat:phone worker chat");
+    await splitCard.waitFor({ state: "visible", timeout: 15_000 });
+    await splitCard.locator('.floor-oc-card[role="button"]').tap();
+    const drawer = page.getByTestId("floor-split-drawer");
+    await drawer.waitFor({ state: "visible", timeout: 5_000 });
+    await drawer.getByRole("button", { name: "Chat", exact: true }).tap();
+
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "rn-worker-floor-chat");
+    assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByTestId("phone-floor-shell").count(), 0, "should leave Timeline after tapping Chat from split drawer");
+
+    // Return to Timeline -> Classic Floor: inline Chat on Moving now card leaves Timeline; Open feature is omitted.
+    await page.locator("#shell-v2-phone-tab-timeline").tap();
+    await page.getByTestId("phone-floor-shell").waitFor();
+    await page.getByTestId("floor-page-classic").tap();
+
+    const movingCard = page.getByTestId("floor-station-feat:phone worker chat");
     await movingCard.waitFor({ state: "visible", timeout: 15_000 });
-    await movingCard.getByRole("button", { name: "Chat" }).tap();
+    assert.equal(await movingCard.getByRole("button", { name: /Open feature/i }).count(), 0, "Open feature should be omitted on Moving now card");
+    await movingCard.getByRole("button", { name: "Chat", exact: true }).tap();
 
     await page.waitForFunction(() => new URL(location.href).searchParams.get("agent") === "rn-worker-floor-chat");
     assert.equal(await page.locator("#shell-v2-phone-tab-chat").getAttribute("aria-selected"), "true");

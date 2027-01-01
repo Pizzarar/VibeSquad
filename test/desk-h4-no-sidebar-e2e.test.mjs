@@ -70,15 +70,18 @@ for (const theme of ["dark", "light"]) {
       const preview = homeDecide.locator(".home-list > li");
       const homeTotal = homeDecide.getByTitle("Open items");
       const badge = station.getByTestId("boring-decisions-nav-count");
+      const decide = station.getByTestId("boring-decisions-nav");
       await button(homeDecide, olderDecision).waitFor();
+      // Classic Home mounts the shared proposal poll, so the count settles from in-flight "N+" to exact "N".
+      await homeDecide.getByText(String(items.length), { exact: true }).waitFor();
       const homeCount = Number(await homeTotal.innerText());
       assert.equal(await preview.count(), items.length);
       const previewTitles = await preview.locator(".home-row-link").allTextContents();
       assert.deepEqual(previewTitles, [olderDecision, newerDecision]);
       assert.equal(await homeDecide.getByRole("button", { name: /^▸ \d+ more in Decide$/ }).count(), 0);
       assert.equal(await badge.innerText(), `· ${homeCount}`);
+      assert.equal(await decide.getAttribute("aria-label"), `Decide, ${homeCount} open`);
       assert.equal(homeCount, items.length, "Home Decide badge counts open asks only");
-      const decide = station.getByTestId("boring-decisions-nav");
       await decide.click();
       const view = page.getByTestId("boring-decisions-view");
       await view.waitFor();
@@ -89,6 +92,7 @@ for (const theme of ["dark", "light"]) {
         await view.getByTestId(`boring-decision-card-${item.id}`).waitFor();
       }
       assert.equal(await station.getByTestId("boring-decisions-nav-count").innerText(), `· ${items.length}`);
+      assert.equal(await decide.getAttribute("aria-label"), `Decide, ${items.length} open`);
       await view.getByTestId("decide-stopped-agents").waitFor();
 
       const screenshots = process.env.VS_TEST_H4_SCREENSHOTS;
@@ -190,18 +194,38 @@ test("Home project drag persists order, keeps Main pinned and rejects cross-fold
     const cards = page.locator(".home-project-card");
     const card = name => page.getByTestId(`home-project-${name}`);
     const order = () => cards.locator(".home-row-link").allTextContents();
-    const drag = async (from, to, cancel = false) => {
+    const drag = async (from, to, mode = "commit") => {
       const grip = card(from).locator(".home-drag-grip");
       await grip.scrollIntoViewIfNeeded();
+      // Keep both the target's top drop zone and the source grip inside the visible scroller bounds (headers occupy y < 89).
+      await page.evaluate(([fromId, toId]) => {
+        const scroller = document.querySelector(".boring-dashboard-wrap");
+        const fromGrip = document.querySelector(`[data-testid="home-project-${fromId}"] .home-drag-grip`);
+        const toCard = document.querySelector(`[data-testid="home-project-${toId}"]`);
+        if (!scroller || !fromGrip || !toCard) return;
+        const sr = scroller.getBoundingClientRect();
+        const tr = toCard.getBoundingClientRect();
+        const fr = fromGrip.getBoundingClientRect();
+        if (tr.top < sr.top) scroller.scrollTop -= (sr.top - tr.top) + 12;
+        else if (fr.bottom > sr.bottom) scroller.scrollTop += (fr.bottom - sr.bottom) + 12;
+      }, [from, to]);
       const source = await grip.boundingBox();
       const target = await card(to).boundingBox();
+      const dropX = target.x + target.width / 2;
+      const dropY = target.y + 8;
+      assert.ok(source.y >= 0 && source.y + source.height <= 900, `source grip out of viewport: ${JSON.stringify(source)}`);
+      assert.ok(dropY >= 89 && dropY <= 900, `target drop point out of visible scroller: ${dropY}`);
       await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2);
       await page.mouse.down();
-      await page.mouse.move(target.x + target.width / 2, target.y + 8, { steps: 8 });
-      if (cancel) {
+      await page.mouse.move(dropX, dropY, { steps: 8 });
+      const hitTestId = await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest("[data-testid]")?.getAttribute("data-testid") ?? null, [dropX, dropY]);
+      assert.equal(hitTestId, `home-project-${to}`, `pointer must land on target card ${to}`);
+      if (mode === "cancel") {
         assert.equal(await card(to).getAttribute("data-drop"), "before");
         await page.keyboard.press("Escape");
         await page.locator(`[data-testid="home-project-${to}"][data-drop]`).waitFor({ state: "detached" });
+      } else if (mode === "reject") {
+        assert.equal(await card(to).getAttribute("data-drop"), null);
       }
       await page.mouse.up();
     };
@@ -211,8 +235,8 @@ test("Home project drag persists order, keeps Main pinned and rejects cross-fold
     assert.equal(await card("Beta").getByRole("button", { name: /^▸ \d+ more$/ }).count(), 0);
     await card("Main").getByRole("button", { name: "Open Main Buddy chat" }).waitFor();
     assert.equal(await card("Main").locator(".home-drag-grip").count(), 0);
-    await drag("Beta", "Alpha", true);
-    await drag("Gamma", "Alpha");
+    await drag("Beta", "Alpha", "cancel");
+    await drag("Gamma", "Alpha", "reject");
     assert.deepEqual(await order(), ["Main", "Alpha", "Beta", "Gamma"]);
     assert.equal(saves, 0);
     await Promise.all([

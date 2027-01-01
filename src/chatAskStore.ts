@@ -19,6 +19,31 @@ export type ServerChatAsk = {
   ts?: number;
 };
 
+const EMPTY_UNREADABLE_BY_PROJECT: ReadonlyMap<string, number> = new Map();
+
+function normalizeUnreadableByProject(
+  input: ReadonlyMap<string, number> | Readonly<Record<string, unknown>> | null | undefined,
+): ReadonlyMap<string, number> {
+  if (!input) return EMPTY_UNREADABLE_BY_PROJECT;
+  const out = new Map<string, number>();
+  const record = (rawKey: string, rawVal: unknown) => {
+    const key = rawKey.trim().toLowerCase();
+    if (!key) return;
+    const count = typeof rawVal === "number" && Number.isFinite(rawVal) && rawVal > 0 ? Math.floor(rawVal) : 0;
+    if (count > 0) out.set(key, (out.get(key) ?? 0) + count);
+  };
+  if (input instanceof Map) {
+    for (const [k, v] of input) {
+      if (typeof k === "string") record(k, v);
+    }
+  } else if (typeof input === "object" && !Array.isArray(input)) {
+    for (const [k, v] of Object.entries(input)) {
+      record(k, v);
+    }
+  }
+  return out.size > 0 ? out : EMPTY_UNREADABLE_BY_PROJECT;
+}
+
 type ChatAskStoreState = {
   asks: readonly ServerChatAsk[];
   /** True when the decisions endpoint returned an authoritative `chatAsks` array (skips browser transcript scans). */
@@ -27,9 +52,11 @@ type ChatAskStoreState = {
   ok: boolean;
   /** Count of chats that could not be completely read (permanent lookup/read failures or dropped oversized lines). */
   unreadable: number;
+  /** Per-project unreadable chat counts (lowercase projectId -> count). Empty when attribution is absent/unattributed. */
+  unreadableByProject: ReadonlyMap<string, number>;
 };
 
-let state: ChatAskStoreState = { asks: [], authoritative: false, ok: false, unreadable: 0 };
+let state: ChatAskStoreState = { asks: [], authoritative: false, ok: false, unreadable: 0, unreadableByProject: EMPTY_UNREADABLE_BY_PROJECT };
 const listeners = new Set<() => void>();
 const notify = () => {
   for (const fn of listeners) fn();
@@ -39,14 +66,21 @@ const subscribe = (fn: () => void) => {
   return () => { listeners.delete(fn); };
 };
 
-export function setServerChatAsks(asks: readonly ServerChatAsk[], authoritative: boolean, ok = authoritative, unreadable = 0): void {
+export function setServerChatAsks(
+  asks: readonly ServerChatAsk[],
+  authoritative: boolean,
+  ok = authoritative,
+  unreadable = 0,
+  unreadableByProject?: ReadonlyMap<string, number> | Readonly<Record<string, unknown>> | null,
+): void {
   const safeUnreadable = typeof unreadable === "number" && Number.isFinite(unreadable) && unreadable > 0 ? Math.floor(unreadable) : 0;
-  state = { asks, authoritative, ok, unreadable: safeUnreadable };
+  const safeByProject = safeUnreadable > 0 ? normalizeUnreadableByProject(unreadableByProject) : EMPTY_UNREADABLE_BY_PROJECT;
+  state = { asks, authoritative, ok, unreadable: safeUnreadable, unreadableByProject: safeByProject };
   notify();
 }
 
 export function resetServerChatAsksForTest(): void {
-  state = { asks: [], authoritative: false, ok: false, unreadable: 0 };
+  state = { asks: [], authoritative: false, ok: false, unreadable: 0, unreadableByProject: EMPTY_UNREADABLE_BY_PROJECT };
   notify();
 }
 
@@ -68,6 +102,10 @@ export function useChatAsksOk(): boolean {
 
 export function useChatAsksUnreadable(): number {
   return useSyncExternalStore(subscribe, () => state.unreadable, () => 0);
+}
+
+export function useChatAsksUnreadableByProject(): ReadonlyMap<string, number> {
+  return useSyncExternalStore(subscribe, () => state.unreadableByProject, () => EMPTY_UNREADABLE_BY_PROJECT);
 }
 
 /**

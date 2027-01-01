@@ -645,6 +645,10 @@ function makeInitScript(agents, extra = "", theme = "dark") {
 }
 
 /** Check no page scroll, no clipped cards, and no empty region > ~160px inside .floor-body. */
+async function openClassic(page, timeout = 20_000) {
+  await page.getByTestId("floor-page-classic").click({ timeout });
+}
+
 async function checkFloorLayout(page, label) {
   const report = await page.evaluate(() => {
     const sh = document.documentElement.scrollHeight;
@@ -805,6 +809,7 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
 
       // Default opens on Floor even when legacy v1 key was "map"
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+      await openClassic(page);
       assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
 
       // Open "Other views" menu and verify all 6 views are reachable (Map, Donut, Timeline, Features, Board, Waves)
@@ -862,6 +867,7 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       // Round 13 L1: Tab from Other views to Feed closes menu without pulling focus back
       await page.getByTestId("pv-switch-floor").click();
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 10_000 });
+      await openClassic(page);
       await otherBtn.focus();
       await page.keyboard.press("ArrowDown");
       await page.getByTestId("pv-other-views-menu").waitFor({ state: "visible", timeout: 5_000 });
@@ -874,6 +880,7 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       // Switch back to Floor — Floor-scoped switch style applies
       await page.getByTestId("pv-switch-floor").click();
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 10_000 });
+      await openClassic(page);
       assert.equal(await page.evaluate((k) => localStorage.getItem(k), PROMISE_VIEW_KEY_V2), "floor");
       assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
       const floorSwitchMetrics = await readSwitchMetrics(page);
@@ -1081,6 +1088,7 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
       // Reload remembers Floor
       await page.reload({ waitUntil: "domcontentloaded" });
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+      await openClassic(page);
       assert.equal(await page.getByTestId("pv-switch-floor").getAttribute("aria-pressed"), "true");
 
       // Switch back to Map via Other views menu
@@ -1109,6 +1117,7 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
           url,
         });
         await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+        await openClassic(page);
         if (mode === "quiet") {
           await page.getByTestId("floor-approved").waitFor({ state: "visible", timeout: 10_000 });
           assert.equal(await page.getByTestId("floor-unblock").count(), 0, "Unblock takes zero space when empty");
@@ -1208,6 +1217,7 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
         url,
       });
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+      await openClassic(page);
       await page.getByTestId("floor-disconnected-banner").waitFor({ state: "visible", timeout: 10_000 });
       assert.equal(await page.getByTestId("floor-view").getAttribute("data-disconnected"), "true");
       const tickerText = await page.getByTestId("floor-ticker").textContent();
@@ -1226,6 +1236,7 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
         routeHandlers: routeListOnly(makeRoutes(fx)),
         url,
       });
+      await openClassic(page);
       await page.getByTestId("floor-empty").waitFor({ state: "visible", timeout: 20_000 });
       await page.waitForTimeout(300);
       await maybeShot(page, "1920x1080_empty.png");
@@ -1242,6 +1253,7 @@ test("Floor view: switch, persist, layout checks (normal/quiet/one-moving/busy @
         url,
       });
       await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+      await openClassic(page);
       await page.waitForTimeout(450);
       const liveToggle = page.getByTestId("floor-live-group-toggle");
       if (await liveToggle.isVisible().catch(() => false)) {
@@ -1506,6 +1518,7 @@ test("Floor finish strip never overlaps labels, caps chips with +N more drawer, 
           url,
         });
         await page.getByTestId("floor-view").waitFor({ state: "visible", timeout: 20_000 });
+        await openClassic(page);
         if (vp.forceW) {
           await page.evaluate((fw) => {
             const el = document.querySelector('[data-testid="floor-view"]');
@@ -1657,6 +1670,7 @@ test("What finished shows all 5 real finished items when there is room at 1920x1
     const init = makeInitScript(fx.agents, `${clockShim} localStorage.setItem(${JSON.stringify(PROMISE_VIEW_KEY_V2)}, "floor");`);
 
     const wide = await openPage({ contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" }, initScript: init, routeHandlers: routeListOnly(makeRoutes(fx)), url });
+    await openClassic(wide.page);
     await wide.page.getByTestId("floor-done").waitFor({ state: "visible", timeout: 20_000 });
     const wideRes = await wide.page.evaluate(() => ({
       meta: document.querySelector('[data-testid="floor-done"] .floor-sec-meta')?.textContent?.trim(),
@@ -1671,6 +1685,7 @@ test("What finished shows all 5 real finished items when there is room at 1920x1
     await wide.context.close();
 
     const tight = await openPage({ contextOptions: { viewport: { width: 1280, height: 520 }, colorScheme: "dark" }, initScript: init, routeHandlers: routeListOnly(makeRoutes(fx)), url });
+    await openClassic(tight.page);
     await tight.page.getByTestId("floor-done").waitFor({ state: "visible", timeout: 20_000 });
     const tightRes = await tight.page.evaluate(() => {
       const box = document.querySelector(".floor-done-box");
@@ -1728,6 +1743,7 @@ test("Floor parity: multi-ask rows never pick one silently and blocked rows offe
       routeHandlers: routeListOnly(makeRoutes(fx)),
       url,
     });
+    await openClassic(page);
     await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
 
     const multiRow = page.locator('[data-testid^="floor-ub-"]').filter({ hasText: "Multi ask feature" });
@@ -1821,7 +1837,8 @@ test("Paused inspector keeps Ask what happened visible without scrolling at 1280
         await tab.waitFor({ state: "visible", timeout: 15_000 });
         await tab.click();
       }
-      await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
+      await openClassic(page);
+    await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
       const row = page.locator('[data-testid^="floor-ub-"]').filter({ hasText: "Long Paused Feature" }).first();
       await row.getByRole("button", { name: "Inspect" }).click();
       const insp = page.getByTestId("floor-inspector");
@@ -1901,6 +1918,7 @@ test("round 6 M1 & UX: Live group toggle precedes its tiles in forward Tab order
       url: `${baseUrl}/?team=${P}&agent=station%3Atimeline`,
     });
     const toggle = d.page.getByTestId("floor-live-group-toggle");
+    await openClassic(d.page);
     await toggle.waitFor({ state: "visible", timeout: 20_000 });
     await toggle.focus();
     await d.page.keyboard.press("Enter");
@@ -1926,6 +1944,7 @@ test("round 6 M1 & UX: Live group toggle precedes its tiles in forward Tab order
     await tab.waitFor({ state: "visible", timeout: 15_000 });
     await tab.click();
     const cue = p.page.getByTestId("floor-map-more-cue");
+    await openClassic(p.page);
     await cue.waitFor({ state: "visible", timeout: 20_000 });
     const cueText = (await cue.textContent())?.trim() ?? "";
     assert.match(cueText, /^\+\d+ more$/, `expected "+N more" cue on phone map, got: ${cueText}`);
@@ -1986,6 +2005,7 @@ test("round 7 dismiss & PROMISE_UNAUTHORIZED browser flow: Dismiss persists acro
       url,
     });
 
+    await openClassic(page);
     await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
     const askRow = page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').filter({ hasText: "Real Ask R7" });
     await askRow.waitFor({ state: "visible", timeout: 10_000 });
@@ -2047,6 +2067,7 @@ test("round 7 dismiss & PROMISE_UNAUTHORIZED browser flow: Dismiss persists acro
 
     // Persist across reload.
     await page.reload({ waitUntil: "domcontentloaded" });
+    await openClassic(page);
     await page.getByTestId("floor-unblock-restore").waitFor({ state: "visible", timeout: 20_000 });
     assert.equal(await page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').filter({ hasText: "Feature-based Timeline" }).count(), 0, "dismiss must persist across reload");
 
@@ -2160,6 +2181,7 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
         routeHandlers: routeListOnly(makeRoutes(fx)),
         url,
       });
+      await openClassic(page);
       await page.getByTestId("floor-map").waitFor({ state: "visible", timeout: 20_000 });
       const floorText = await page.getByTestId("floor-view").innerText();
       assert.doesNotMatch(floorText, /\bStep\s+\d+\/\d+\b/, `desk ${theme}: never show Step N/M`);
@@ -2218,6 +2240,7 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
         routeHandlers: routeListOnly(makeRoutes(fx)),
         url,
       });
+      await openClassic(page);
       await page.getByTestId("floor-map").waitFor({ state: "visible", timeout: 20_000 });
       const mapCheck = await page.evaluate(() => {
         const scroller = document.querySelector(".floor-map-scroll");
@@ -2240,8 +2263,10 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
         url,
       });
       await page.getByRole("button", { name: /^Timeline$/ }).or(page.getByText("Timeline", { exact: true })).last().tap().catch(() => {});
+      await openClassic(page);
       await page.getByTestId("floor-map").waitFor({ state: "visible", timeout: 20_000 });
-      await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
+      await openClassic(page);
+    await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
       await page.waitForTimeout(300);
 
       // Dismiss one row first? No, test initial targets + Inspect/Dismiss gap first
@@ -2327,7 +2352,8 @@ test("round 8 UX checks: done/left wording, last-active cards, touch targets, fa
         routeHandlers: routeListOnly(makeRoutes(qFx)),
         url,
       });
-      await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
+      await openClassic(page);
+    await page.getByTestId("floor-unblock").waitFor({ state: "visible", timeout: 20_000 });
       const qCount = await page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').count();
       assert.equal(qCount, 6, "L1: all 6 real owner questions must be visible without expanding +N more");
       assert.equal(await page.getByTestId("floor-unblock-more").count(), 0, "L1: no +N more button should hide real owner questions");
@@ -2398,6 +2424,7 @@ test("round 11 section 4 (1920x1080): compact single-piece card shows full featu
       routeHandlers: routeListOnly(makeRoutes(r11Fx)),
       url,
     });
+    await openClassic(page);
     await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
     const bigCard = page.locator('.floor-station').filter({ hasText: "Port the tide tables" }).first();
     await bigCard.waitFor({ state: "visible", timeout: 10_000 });
@@ -2480,6 +2507,7 @@ test("round 14 M3: Undo brings back only what the latest Dismiss hid, not an ear
       routeHandlers: routeListOnly(makeRoutes(fx)),
       url,
     });
+    await openClassic(page);
     const row = page.locator(".floor-unblock-row").filter({ hasText: "Harbor Compiler" });
     await row.waitFor({ state: "visible", timeout: 20_000 });
     assert.match(await row.innerText(), /TypeScript compiler error/i);
@@ -2557,6 +2585,7 @@ test("round 16 M4 & L1: dismissing sole stopped row on quiet day keeps Restore a
       url,
     });
 
+    await openClassic(page);
     const stoppedRow = page.locator('.floor-unblock-row[data-testid^="floor-ub-"]').filter({ hasText: "Solo Quiet Stop" });
     await stoppedRow.waitFor({ state: "visible", timeout: 20_000 });
     const dismissBtn = stoppedRow.getByRole("button", { name: /Dismiss/i });
@@ -2618,6 +2647,7 @@ test("round 16 M4 & L1: dismissing sole stopped row on quiet day keeps Restore a
 
     // Reload: row stays hidden, Restore stays visible.
     await page.reload({ waitUntil: "domcontentloaded" });
+    await openClassic(page);
     await page.getByTestId("floor-unblock-restore").waitFor({ state: "visible", timeout: 20_000 });
     assert.equal(await page.getByTestId("floor-unblock-restore").count(), 1);
     assert.equal(await stoppedRow.count(), 0, "dismissed row must stay hidden across reload");
@@ -2755,6 +2785,7 @@ test("round 20 M1: failed, unparsable, and timed-out scheduler polls mark verdic
 
     const floor = page.getByTestId("floor-view");
     await floor.waitFor({ state: "visible", timeout: 20_000 });
+    await openClassic(page);
     const readyChip = floor.locator("button.floor-fs-chip.is-rdy").filter({ hasText: "Ready Unit" });
     const partChip = floor.locator("button.floor-fs-chip.is-rdy").filter({ hasText: "Built piece" });
     const banner = page.getByTestId("floor-disconnected-banner");

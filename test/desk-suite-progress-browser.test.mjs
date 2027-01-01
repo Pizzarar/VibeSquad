@@ -1611,47 +1611,43 @@ for (const width of [390, 320]) {
       const floorOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       assert.ok(floorOverflow <= 1, `phone floor overflow ${floorOverflow}px at ${width}px`);
 
-      // Piece A moving card must show BUILDING (never STALLED) while fresh suite progress is live.
-      const cardA = page.getByTestId("floor-station-work:work-a");
-      if (!(await cardA.isVisible())) {
-        const moreMoving = page.getByTestId("floor-moving-more");
-        if (await moreMoving.isVisible()) await moreMoving.click();
-      }
+      // Piece A moving card must show BUILDING (never STALLED) while fresh suite progress is live on the default split Floor.
+      const cardA = page.getByTestId("floor-oc-work:work-a");
       await cardA.waitFor({ timeout: 10_000 });
       const cardAText = await cardA.innerText();
       assert.doesNotMatch(cardAText, /\bSTALLED\b/i, `phone Floor moving card A must not read STALLED: ${cardAText}`);
       assert.match(cardAText, /\bBUILDING\b/i, `phone Floor moving card A should read BUILDING: ${cardAText}`);
 
-      // Open inspector for Piece A.
-      await cardA.click();
-      const insp = page.getByTestId("floor-inspector");
-      await insp.waitFor({ timeout: 5_000 });
-      const inspSuite = insp.locator('[data-testid="suite-progress-row"]');
-      await inspSuite.waitFor({ timeout: 5_000 });
-      assert.equal(await inspSuite.locator(".sp-headline").innerText(), "Running suite · 127 files seen");
-      const inspText = await insp.innerText();
-      assert.doesNotMatch(inspText, /\bStalled\b|\bFrozen\b|Ask what happened/i, `phone Floor inspector A must not show false Stalled/Frozen/Ask: ${inspText}`);
+      // Open default split Floor detail drawer for Piece A.
+      await cardA.locator('.floor-oc-card[role="button"]').click();
+      const drawer = page.getByTestId("floor-split-drawer");
+      await drawer.waitFor({ timeout: 5_000 });
+      const drawerSuite = drawer.locator('[data-testid="suite-progress-row"]');
+      await drawerSuite.waitFor({ timeout: 5_000 });
+      assert.equal(await drawerSuite.locator(".sp-headline").innerText(), "Running suite · 127 files seen");
+      const drawerText = await drawer.innerText();
+      assert.doesNotMatch(drawerText, /\bStalled\b|\bFrozen\b|Ask what happened/i, `phone Floor drawer A must not show false Stalled/Frozen/Ask: ${drawerText}`);
       // L1: when both agent age and suite readout are shown, label must say Last agent activity.
-      if (/Last .*activ/i.test(inspText)) {
-        assert.match(inspText, /Last agent activity:/i, `phone Floor inspector must clarify Last agent activity: ${inspText}`);
+      if (/Last .*activ/i.test(drawerText)) {
+        assert.match(drawerText, /Last agent activity:/i, `phone Floor drawer must clarify Last agent activity: ${drawerText}`);
       }
 
-      const inspOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-      assert.ok(inspOverflow <= 1, `phone floor inspector overflow ${inspOverflow}px at ${width}px`);
+      const drawerOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(drawerOverflow <= 1, `phone floor drawer overflow ${drawerOverflow}px at ${width}px`);
 
       if (SHOTS) {
         fs.mkdirSync(SHOTS, { recursive: true });
         await page.screenshot({ path: path.join(SHOTS, `phone-floor-inspector-${width}.png`) });
       }
 
-      // M3 Part B: Tap "Open feature" -> routes to native FeatureDetailView, NOT finished worker Overlord.
-      const openFeatBtn = insp.getByTestId("floor-insp-feature");
+      // M3 Part B: Tap "Try / Open" -> routes to native FeatureDetailView for exact row work-a, NOT finished worker Overlord or synthetic group key.
+      const openFeatBtn = drawer.getByTestId("floor-split-try");
       await openFeatBtn.waitFor({ timeout: 5_000 });
       await openFeatBtn.click();
       const detail = page.getByTestId("feature-detail");
       await detail.waitFor({ timeout: 10_000 });
       assert.equal(await page.getByTestId("phone-worker-finished-note").count(), 0, "must never fall through to finished worker Overlord");
-      assert.match(new URL(page.url()).searchParams.get("agent") ?? "", /^feature:/);
+      assert.equal(new URL(page.url()).searchParams.get("agent"), "feature:work:work-a", "Try / Open must target exact row key work:work-a");
       const fdSuite = detail.locator('[data-testid="suite-progress-row"]').first();
       await fdSuite.waitFor({ timeout: 10_000 });
       assert.equal(await fdSuite.locator(".sp-headline").innerText(), "Running suite · 127 files seen");
@@ -1666,16 +1662,47 @@ for (const width of [390, 320]) {
       await detail.getByTestId("fd-back").click();
       await page.getByTestId("phone-floor-shell").waitFor({ timeout: 10_000 });
 
-      // Negative cases on phone Floor: real hard error stays Failed/Ask what happened, stale/feed loss restores STALLED.
-      const errCard = page.locator(".floor-unblock-row").filter({ hasText: "Hard error task" }).first();
+      // Negative cases on default split phone Floor: real hard error stays FAILED · LEAD, stale/feed loss restores STALLED.
+      const errCard = page.getByTestId("floor-oc-work:work-err");
       await errCard.waitFor({ timeout: 5_000 });
-      await errCard.click();
+      assert.match(await errCard.innerText(), /FAILED/i, "real hard error must stay FAILED on phone Floor");
+      await errCard.locator('.floor-oc-card[role="button"]').click();
+      await drawer.waitFor({ timeout: 5_000 });
+      const errDrawerText = await drawer.innerText();
+      assert.match(errDrawerText, /FAILED|Assertion failed on live build/i, `real hard error must keep failure detail: ${errDrawerText}`);
+      await drawer.getByTestId("floor-split-drawer-close").click();
+
+      // Classic Floor tab still preserves inspector suite readout, hard-error Ask what happened, and Open feature routing.
+      const ensureClassicCardA = async () => {
+        const classicCard = page.getByTestId("floor-station-work:work-a");
+        const moreMoving = page.getByTestId("floor-moving-more");
+        await page.getByTestId("floor-moving").waitFor({ timeout: 10_000 });
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        if (await moreMoving.isVisible()) await moreMoving.click();
+        await classicCard.waitFor({ timeout: 10_000 });
+        return classicCard;
+      };
+      await page.getByTestId("floor-page-classic").click();
+      const classicCardA = await ensureClassicCardA();
+      assert.match(await classicCardA.innerText(), /\bBUILDING\b/i, "Classic Floor moving card A should read BUILDING");
+      await classicCardA.click();
+      const insp = page.getByTestId("floor-inspector");
       await insp.waitFor({ timeout: 5_000 });
-      const errInspText = await insp.innerText();
-      assert.match(errInspText, /Failed|Ask what happened/i, `real hard error must keep Failed/Ask what happened: ${errInspText}`);
+      assert.equal(await insp.locator('[data-testid="suite-progress-row"] .sp-headline').innerText(), "Running suite · 127 files seen");
+      const inspText = await insp.innerText();
+      assert.doesNotMatch(inspText, /\bStalled\b|\bFrozen\b|Ask what happened/i);
+      if (/Last .*activ/i.test(inspText)) {
+        assert.match(inspText, /Last agent activity:/i);
+      }
+      await insp.getByTestId("floor-inspector-close").click();
+      const classicErrCard = page.locator(".floor-unblock-row").filter({ hasText: "Hard error task" }).first();
+      await classicErrCard.waitFor({ timeout: 5_000 });
+      await classicErrCard.click();
+      await insp.waitFor({ timeout: 5_000 });
+      assert.match(await insp.innerText(), /Failed|Ask what happened/i, "Classic Floor hard error must keep Failed/Ask what happened");
       await insp.getByTestId("floor-inspector-close").click();
 
-      // Simulate stale holder -> quiet override drops and STALLED returns on Piece A.
+      // Simulate stale holder -> quiet override drops and STALLED returns on Piece A (Classic and default Split).
       fixture.setSuite({
         status: 200,
         body: {
@@ -1686,16 +1713,20 @@ for (const width of [390, 320]) {
         },
       });
       await page.waitForTimeout(5_600);
-      const staleCardA = page.getByTestId("floor-station-work:work-a");
-      if (!(await staleCardA.isVisible())) {
-        const moreMoving = page.getByTestId("floor-moving-more");
-        if (await moreMoving.isVisible()) await moreMoving.click();
-      }
-      await staleCardA.waitFor({ timeout: 5_000 });
-      assert.match(await staleCardA.innerText(), /\bSTALLED\b/i, "stale suite holder must restore STALLED on phone Floor");
-      await staleCardA.click();
+      const staleClassicA = await ensureClassicCardA();
+      assert.match(await staleClassicA.innerText(), /\bSTALLED\b/i, "stale suite holder must restore STALLED on Classic Floor");
+      await staleClassicA.click();
       await insp.waitFor({ timeout: 5_000 });
       assert.equal(await insp.locator('[data-testid="suite-progress-row"] .sp-headline').innerText(), "Suite holder exited before recording a result");
+      await insp.getByTestId("floor-inspector-close").click();
+
+      await page.getByTestId("floor-page-split").click();
+      const staleSplitA = page.getByTestId("floor-oc-work:work-a");
+      await staleSplitA.waitFor({ timeout: 5_000 });
+      assert.match(await staleSplitA.innerText(), /\bSTALLED\b/i, "stale suite holder must restore STALLED on default split Floor");
+      await staleSplitA.locator('.floor-oc-card[role="button"]').click();
+      await drawer.waitFor({ timeout: 5_000 });
+      assert.equal(await drawer.locator('[data-testid="suite-progress-row"] .sp-headline').innerText(), "Suite holder exited before recording a result");
     });
   });
 }
@@ -1916,17 +1947,12 @@ test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDeta
           url: baseUrl + "/?team=vibesquad",
         });
         await page.getByTestId("phone-floor-shell").waitFor({ timeout: 15_000 });
-        const cardA = page.getByTestId("floor-station-work:work-a");
-        const moreMoving = page.getByTestId("floor-moving-more");
-        await cardA.or(moreMoving).first().waitFor({ timeout: 10_000 });
-        if (!(await cardA.isVisible()) && (await moreMoving.isVisible())) {
-          await moreMoving.click();
-        }
+        const cardA = page.getByTestId("floor-oc-work:work-a");
         await cardA.waitFor({ timeout: 10_000 });
-        await cardA.click();
-        const insp = page.getByTestId("floor-inspector");
-        await insp.waitFor({ timeout: 5_000 });
-        await insp.getByTestId("floor-insp-feature").click();
+        await cardA.locator('.floor-oc-card[role="button"]').click();
+        const drawer = page.getByTestId("floor-split-drawer");
+        await drawer.waitFor({ timeout: 5_000 });
+        await drawer.getByTestId("floor-split-try").click();
 
         const detail = page.getByTestId("feature-detail");
         await detail.waitFor({ timeout: 10_000 });
@@ -2009,15 +2035,10 @@ test("browser phone (320px, 390px × dark/light) + desktop (1440px): FeatureDeta
         url: baseUrl + "/?team=vibesquad",
       });
       await page.getByTestId("phone-floor-shell").waitFor({ timeout: 15_000 });
-      const cardA = page.getByTestId("floor-station-work:work-a");
-      const moreMoving = page.getByTestId("floor-moving-more");
-      await cardA.or(moreMoving).first().waitFor({ timeout: 10_000 });
-      if (!(await cardA.isVisible()) && (await moreMoving.isVisible())) {
-        await moreMoving.click();
-      }
+      const cardA = page.getByTestId("floor-oc-work:work-a");
       await cardA.waitFor({ timeout: 10_000 });
-      await cardA.click();
-      await page.getByTestId("floor-inspector").getByTestId("floor-insp-feature").click();
+      await cardA.locator('.floor-oc-card[role="button"]').click();
+      await page.getByTestId("floor-split-drawer").getByTestId("floor-split-try").click();
       const detail = page.getByTestId("feature-detail");
       await detail.waitFor({ timeout: 10_000 });
       await detail.locator(".fd-worker-name").first().waitFor({ timeout: 10_000 });

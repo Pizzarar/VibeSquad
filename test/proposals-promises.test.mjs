@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const root = mkdtempSync(join(tmpdir(), "vs-promises-"));
+mkdirSync(join(root, ".git"));
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 process.env.VIBESQUAD_TEAMS_FILE = join(root, "teams.json");
 writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [
