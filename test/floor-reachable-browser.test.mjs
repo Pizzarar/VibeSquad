@@ -384,21 +384,27 @@ async function auditBox(page, boxSel, itemSel, expectedCount, { label, checkMore
     if (scrolls && checkMoreCue && cue) {
       const topBefore = box.scrollTop;
       cue.click();
-      await new Promise((r) => setTimeout(r, 300));
+      const scrollDeadline = performance.now() + 2_000;
+      while (box.scrollTop <= topBefore && performance.now() < scrollDeadline) {
+        await new Promise((r) => requestAnimationFrame(r));
+      }
       if (box.scrollTop <= topBefore) {
         issues.push(`clicking cue in ${boxSel} did not scroll down (${topBefore} -> ${box.scrollTop})`);
       }
-      box.scrollTop = 0;
+      box.scrollTo({ top: 0, behavior: "instant" });
       box.dispatchEvent(new Event("scroll"));
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const restoreDeadline = performance.now() + 1_000;
+      while (!section?.querySelector(".floor-scroll-more-cue") && performance.now() < restoreDeadline) {
+        await new Promise((r) => requestAnimationFrame(r));
+      }
     }
 
     // Verify every item can be scrolled into view inside the box.
+    // scrollIntoView with behavior: "instant" + getBoundingClientRect() is synchronous.
     const unreachable = [];
     for (let i = 0; i < items.length; i++) {
       const el = items[i];
       el.scrollIntoView({ block: "nearest", behavior: "instant" });
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const br = box.getBoundingClientRect();
       const ir = el.getBoundingClientRect();
       if (ir.bottom > br.bottom + 3 || ir.top < br.top - 3) {
@@ -418,15 +424,18 @@ async function auditBox(page, boxSel, itemSel, expectedCount, { label, checkMore
 
     // Scroll to bottom and verify cue is gone.
     if (scrolls && checkMoreCue) {
-      box.scrollTop = box.scrollHeight;
+      box.scrollTo({ top: box.scrollHeight, behavior: "instant" });
       box.dispatchEvent(new Event("scroll"));
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const hideDeadline = performance.now() + 1_000;
+      while (section?.querySelector(".floor-scroll-more-cue") && performance.now() < hideDeadline) {
+        await new Promise((r) => requestAnimationFrame(r));
+      }
       const cueAfter = section?.querySelector(".floor-scroll-more-cue") ?? null;
       if (cueAfter) issues.push(`cue still visible at bottom of ${boxSel}`);
     }
 
     // Reset back to top.
-    box.scrollTop = 0;
+    box.scrollTo({ top: 0, behavior: "instant" });
     box.dispatchEvent(new Event("scroll"));
     return {
       count: items.length,
@@ -456,142 +465,172 @@ test("Floor reachable: all moving, next, and finished items reachable with no de
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     const movingCounts = [1, 3, 8];
-
+    const viewportsByDpr = new Map();
     for (const vp of VIEWPORTS) {
+      const group = viewportsByDpr.get(vp.dpr) ?? [];
+      group.push(vp);
+      viewportsByDpr.set(vp.dpr, group);
+    }
+
+    for (const [dpr, vps] of viewportsByDpr) {
       for (const mvCount of movingCounts) {
         const fx = makeReachFixtures(mvCount, 15, 22);
+        const firstVp = vps[0];
         const { page, context } = await openPage({
           contextOptions: {
-            viewport: { width: vp.width, height: vp.height },
-            deviceScaleFactor: vp.dpr,
+            viewport: { width: firstVp.width, height: firstVp.height },
+            deviceScaleFactor: dpr,
             colorScheme: "dark",
           },
           initScript: makeInitScript(fx.agents, "dark"),
           routeHandlers: makeRoutes(fx),
           url,
         });
-        await openClassic(page);
-        await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
-        await page.waitForTimeout(200);
+        try {
+          await openClassic(page);
+          await page.getByTestId("floor-moving").waitFor({ state: "visible", timeout: 20_000 });
+          await page.waitForFunction(({ expectedMv, expectedDone }) => (
+            document.querySelectorAll(".floor-station").length === expectedMv
+            && document.querySelectorAll(".floor-fin-item").length === expectedDone
+            && /^Ready \d+/.test(document.querySelector('[data-testid="floor-next"] .floor-sec-meta')?.textContent?.trim() ?? "")
+          ), { expectedMv: mvCount, expectedDone: 22 }, { timeout: 20_000 });
+          await page.evaluate(async () => {
+            await document.fonts?.ready;
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          });
 
-        const label = `${vp.name} mv=${mvCount}`;
-        const pageScroll = await page.evaluate(() => ({
-          sh: document.documentElement.scrollHeight,
-          ih: window.innerHeight,
-          sw: document.documentElement.scrollWidth,
-          iw: window.innerWidth,
-          desktopMoreBtns: document.querySelectorAll('[data-testid="floor-moving-more"], [data-testid="floor-next-more"], [data-testid="floor-done-more"]').length,
-        }));
-        assert.ok(pageScroll.sh <= pageScroll.ih + 1, `${label}: vertical page scroll (${pageScroll.sh} > ${pageScroll.ih})`);
-        assert.ok(pageScroll.sw <= pageScroll.iw + 1, `${label}: horizontal page scroll (${pageScroll.sw} > ${pageScroll.iw})`);
-        assert.equal(pageScroll.desktopMoreBtns, 0, `${label}: no desktop +N more buttons allowed`);
-
-        // When mv=3 and viewport is 1244x880 or 1920x1080, capture dark shot if requested.
-        if (mvCount === 3 && (vp.name === "1244x880" || vp.name === "1920x1080")) {
-          await maybeShot(page, `${vp.name}-dark.png`);
-        }
-
-        // Moving cards must never collapse to compact 1-row on desktop.
-        const nextSplit = await page.evaluate(() => {
-          const text = (sel) => document.querySelector(sel)?.textContent?.trim() ?? null;
-          return {
-            meta: text('[data-testid="floor-next"] .floor-sec-meta') ?? "",
-            ready: text('[data-testid="floor-cnt-next-ready"]'),
-            held: text('[data-testid="floor-cnt-next-held"]'),
-            waiting: text('[data-testid="floor-cnt-next-waiting"]'),
-            owner: text('[data-testid="floor-cnt-next-owner"]'),
-            unknown: text('[data-testid="floor-cnt-next-unknown"]'),
-          };
-        });
-        const nextMetaMatch = /^Ready (\d+)(?: · Held ([1-9]\d*))?(?: · Waiting ([1-9]\d*))?(?: · Yours ([1-9]\d*))?(?: · Unknown ([1-9]\d*))?$/.exec(nextSplit.meta);
-        assert.ok(nextMetaMatch, `${label}: unexpected Next up split meta format: ${JSON.stringify(nextSplit.meta)}`);
-        const nextReady = Number(nextMetaMatch[1]);
-        const nextHeld = Number(nextMetaMatch[2] ?? 0);
-        const nextWaiting = Number(nextMetaMatch[3] ?? 0);
-        const nextOwner = Number(nextMetaMatch[4] ?? 0);
-        const nextUnknown = Number(nextMetaMatch[5] ?? 0);
-        const expectedNext = nextReady + nextHeld + nextWaiting + nextOwner + nextUnknown;
-        assert.equal(nextSplit.ready, `Ready ${nextReady}`, `${label}: header Ready count must match Next up meta`);
-        for (const [bucket, chipLabel, count] of [
-          ["held", "Held", nextHeld],
-          ["waiting", "Waiting", nextWaiting],
-          ["owner", "Yours", nextOwner],
-          ["unknown", "Unknown", nextUnknown],
-        ]) {
-          assert.equal(
-            nextSplit[bucket],
-            count > 0 ? `${chipLabel} ${count}` : null,
-            `${label}: header ${chipLabel} chip must match Next up meta (${JSON.stringify(nextSplit.meta)})`,
-          );
-        }
-        assert.ok(nextReady >= 15, `${label}: expected >= 15 Ready items, got ${JSON.stringify(nextSplit.meta)}`);
-        assert.ok(expectedNext >= 15, `${label}: expected >= 15 Next up items, got ${JSON.stringify(nextSplit.meta)}`);
-        await auditBox(page, ".floor-stations-box", ".floor-station", mvCount, { label, requireFullCards: true });
-        await auditBox(page, ".floor-next-box", ".floor-next-item", expectedNext, { label });
-        await auditBox(page, ".floor-done-box", ".floor-fin-item", 22, { label });
-
-        // Check Next up names allow up to 2 lines and never clip single-line only.
-        const nextWrapIssues = await page.evaluate(() => {
-          const issues = [];
-          for (const el of document.querySelectorAll(".floor-next-item .floor-next-name")) {
-            const cs = getComputedStyle(el);
-            if (cs.whiteSpace === "nowrap") {
-              issues.push(`nowrap on ${el.textContent?.slice(0, 24)}`);
+          for (let vIdx = 0; vIdx < vps.length; vIdx++) {
+            const vp = vps[vIdx];
+            if (vIdx > 0) {
+              await page.setViewportSize({ width: vp.width, height: vp.height });
+              await page.waitForFunction(
+                ({ w, h }) => window.innerWidth === w && window.innerHeight === h,
+                { w: vp.width, h: vp.height },
+                { timeout: 10_000 },
+              );
+              await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
             }
-          }
-          return issues;
-        });
-        assert.deepEqual(nextWrapIssues, [], `${label}: Next up wrapping issues: ${nextWrapIssues.join(", ")}`);
 
-        // Check card names use the shared feature title (exact casing) when name came from branch/unit id.
-        if (mvCount >= 2) {
-          const namesText = await page.locator(".floor-st-name").allTextContents();
-          assert.ok(namesText.includes("Tide Lock Controls"), `${label}: expected "Tide Lock Controls" in ${JSON.stringify(namesText)}`);
-          assert.ok(!namesText.some(t => /solid w42/i.test(t)), `${label}: branch name leaked in card title: ${JSON.stringify(namesText)}`);
-          const chkText = await page.locator(".floor-fs-chip.is-chk").allTextContents();
-          assert.ok(!chkText.some(t => /solid w42/i.test(t)), `${label}: branch name leaked in CHECKING strip: ${JSON.stringify(chkText)}`);
-          const pieceText = await page.locator(".floor-st-piece").allTextContents();
-          assert.ok(!pieceText.some(t => /solid w42/i.test(t)), `${label}: branch name leaked in piece chips: ${JSON.stringify(pieceText)}`);
-        }
+            const label = `${vp.name} mv=${mvCount}`;
+            const pageScroll = await page.evaluate(() => ({
+              sh: document.documentElement.scrollHeight,
+              ih: window.innerHeight,
+              sw: document.documentElement.scrollWidth,
+              iw: window.innerWidth,
+              desktopMoreBtns: document.querySelectorAll('[data-testid="floor-moving-more"], [data-testid="floor-next-more"], [data-testid="floor-done-more"]').length,
+            }));
+            assert.ok(pageScroll.sh <= pageScroll.ih + 1, `${label}: vertical page scroll (${pageScroll.sh} > ${pageScroll.ih})`);
+            assert.ok(pageScroll.sw <= pageScroll.iw + 1, `${label}: horizontal page scroll (${pageScroll.sw} > ${pageScroll.iw})`);
+            assert.equal(pageScroll.desktopMoreBtns, 0, `${label}: no desktop +N more buttons allowed`);
 
-        // Check right column share when mv >= 2 (Next up gets at least half when both long, both keep >= 2 full rows).
-        if (mvCount >= 2) {
-          const share = await page.evaluate(() => {
-            const col = document.querySelector(".floor-work-col.is-right");
-            const next = document.querySelector(".floor-next");
-            const done = document.querySelector(".floor-done");
-            const nextBox = document.querySelector(".floor-next-box");
-            const doneBox = document.querySelector(".floor-done-box");
-            if (!col || !next || !done || !nextBox || !doneBox) return null;
-            const colH = col.getBoundingClientRect().height;
-            const nextH = next.getBoundingClientRect().height;
-            const doneH = done.getBoundingClientRect().height;
-            const fullRowsVisible = (box, sel) => {
-              const br = box.getBoundingClientRect();
-              const tops = new Set();
-              for (const el of box.querySelectorAll(sel)) {
-                const r = el.getBoundingClientRect();
-                if (r.top >= br.top - 1 && r.bottom <= br.bottom + 2) {
-                  tops.add(Math.round(r.top / 4) * 4);
+            // When mv=3 and viewport is 1244x880 or 1920x1080, capture dark shot if requested.
+            if (mvCount === 3 && (vp.name === "1244x880" || vp.name === "1920x1080")) {
+              await maybeShot(page, `${vp.name}-dark.png`);
+            }
+
+            // Moving cards must never collapse to compact 1-row on desktop.
+            const nextSplit = await page.evaluate(() => {
+              const text = (sel) => document.querySelector(sel)?.textContent?.trim() ?? null;
+              return {
+                meta: text('[data-testid="floor-next"] .floor-sec-meta') ?? "",
+                ready: text('[data-testid="floor-cnt-next-ready"]'),
+                held: text('[data-testid="floor-cnt-next-held"]'),
+                waiting: text('[data-testid="floor-cnt-next-waiting"]'),
+                owner: text('[data-testid="floor-cnt-next-owner"]'),
+                unknown: text('[data-testid="floor-cnt-next-unknown"]'),
+              };
+            });
+            const nextMetaMatch = /^Ready (\d+)(?: · Held ([1-9]\d*))?(?: · Waiting ([1-9]\d*))?(?: · Yours ([1-9]\d*))?(?: · Unknown ([1-9]\d*))?$/.exec(nextSplit.meta);
+            assert.ok(nextMetaMatch, `${label}: unexpected Next up split meta format: ${JSON.stringify(nextSplit.meta)}`);
+            const nextReady = Number(nextMetaMatch[1]);
+            const nextHeld = Number(nextMetaMatch[2] ?? 0);
+            const nextWaiting = Number(nextMetaMatch[3] ?? 0);
+            const nextOwner = Number(nextMetaMatch[4] ?? 0);
+            const nextUnknown = Number(nextMetaMatch[5] ?? 0);
+            const expectedNext = nextReady + nextHeld + nextWaiting + nextOwner + nextUnknown;
+            assert.equal(nextSplit.ready, `Ready ${nextReady}`, `${label}: header Ready count must match Next up meta`);
+            for (const [bucket, chipLabel, count] of [
+              ["held", "Held", nextHeld],
+              ["waiting", "Waiting", nextWaiting],
+              ["owner", "Yours", nextOwner],
+              ["unknown", "Unknown", nextUnknown],
+            ]) {
+              assert.equal(
+                nextSplit[bucket],
+                count > 0 ? `${chipLabel} ${count}` : null,
+                `${label}: header ${chipLabel} chip must match Next up meta (${JSON.stringify(nextSplit.meta)})`,
+              );
+            }
+            assert.ok(nextReady >= 15, `${label}: expected >= 15 Ready items, got ${JSON.stringify(nextSplit.meta)}`);
+            assert.ok(expectedNext >= 15, `${label}: expected >= 15 Next up items, got ${JSON.stringify(nextSplit.meta)}`);
+            await auditBox(page, ".floor-stations-box", ".floor-station", mvCount, { label, requireFullCards: true });
+            await auditBox(page, ".floor-next-box", ".floor-next-item", expectedNext, { label });
+            await auditBox(page, ".floor-done-box", ".floor-fin-item", 22, { label });
+
+            // Check Next up names allow up to 2 lines and never clip single-line only.
+            const nextWrapIssues = await page.evaluate(() => {
+              const issues = [];
+              for (const el of document.querySelectorAll(".floor-next-item .floor-next-name")) {
+                const cs = getComputedStyle(el);
+                if (cs.whiteSpace === "nowrap") {
+                  issues.push(`nowrap on ${el.textContent?.slice(0, 24)}`);
                 }
               }
-              return tops.size;
-            };
-            return {
-              colH: Math.round(colH),
-              nextH: Math.round(nextH),
-              doneH: Math.round(doneH),
-              nextFullRows: fullRowsVisible(nextBox, ".floor-next-item"),
-              doneFullRows: fullRowsVisible(doneBox, ".floor-fin-item"),
-            };
-          });
-          assert.ok(share, `${label}: missing right column sections`);
-          assert.ok(share.nextH >= Math.floor(share.colH / 2) - 16, `${label}: Next up should get >= half of right col (${JSON.stringify(share)})`);
-          assert.ok(share.nextFullRows >= 2, `${label}: Next up should show >= 2 full rows (${JSON.stringify(share)})`);
-          assert.ok(share.doneFullRows >= 2, `${label}: What finished should show >= 2 full rows (${JSON.stringify(share)})`);
-        }
+              return issues;
+            });
+            assert.deepEqual(nextWrapIssues, [], `${label}: Next up wrapping issues: ${nextWrapIssues.join(", ")}`);
 
-        await context.close();
+            // Check card names use the shared feature title (exact casing) when name came from branch/unit id.
+            if (mvCount >= 2) {
+              const namesText = await page.locator(".floor-st-name").allTextContents();
+              assert.ok(namesText.includes("Tide Lock Controls"), `${label}: expected "Tide Lock Controls" in ${JSON.stringify(namesText)}`);
+              assert.ok(!namesText.some(t => /solid w42/i.test(t)), `${label}: branch name leaked in card title: ${JSON.stringify(namesText)}`);
+              const chkText = await page.locator(".floor-fs-chip.is-chk").allTextContents();
+              assert.ok(!chkText.some(t => /solid w42/i.test(t)), `${label}: branch name leaked in CHECKING strip: ${JSON.stringify(chkText)}`);
+              const pieceText = await page.locator(".floor-st-piece").allTextContents();
+              assert.ok(!pieceText.some(t => /solid w42/i.test(t)), `${label}: branch name leaked in piece chips: ${JSON.stringify(pieceText)}`);
+            }
+
+            // Check right column share when mv >= 2 (Next up gets at least half when both long, both keep >= 2 full rows).
+            if (mvCount >= 2) {
+              const share = await page.evaluate(() => {
+                const col = document.querySelector(".floor-work-col.is-right");
+                const next = document.querySelector(".floor-next");
+                const done = document.querySelector(".floor-done");
+                const nextBox = document.querySelector(".floor-next-box");
+                const doneBox = document.querySelector(".floor-done-box");
+                if (!col || !next || !done || !nextBox || !doneBox) return null;
+                const colH = col.getBoundingClientRect().height;
+                const nextH = next.getBoundingClientRect().height;
+                const doneH = done.getBoundingClientRect().height;
+                const fullRowsVisible = (box, sel) => {
+                  const br = box.getBoundingClientRect();
+                  const tops = new Set();
+                  for (const el of box.querySelectorAll(sel)) {
+                    const r = el.getBoundingClientRect();
+                    if (r.top >= br.top - 1 && r.bottom <= br.bottom + 2) {
+                      tops.add(Math.round(r.top / 4) * 4);
+                    }
+                  }
+                  return tops.size;
+                };
+                return {
+                  colH: Math.round(colH),
+                  nextH: Math.round(nextH),
+                  doneH: Math.round(doneH),
+                  nextFullRows: fullRowsVisible(nextBox, ".floor-next-item"),
+                  doneFullRows: fullRowsVisible(doneBox, ".floor-fin-item"),
+                };
+              });
+              assert.ok(share, `${label}: missing right column sections`);
+              assert.ok(share.nextH >= Math.floor(share.colH / 2) - 16, `${label}: Next up should get >= half of right col (${JSON.stringify(share)})`);
+              assert.ok(share.nextFullRows >= 2, `${label}: Next up should show >= 2 full rows (${JSON.stringify(share)})`);
+              assert.ok(share.doneFullRows >= 2, `${label}: What finished should show >= 2 full rows (${JSON.stringify(share)})`);
+            }
+          }
+        } finally {
+          await context.close();
+        }
       }
     }
   });
