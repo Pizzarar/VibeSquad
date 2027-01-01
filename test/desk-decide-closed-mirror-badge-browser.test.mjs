@@ -111,7 +111,8 @@ function commonRoutes({ decisions, logsByTeam, timelines, onAnswer }) {
   ];
 }
 
-test("idea-3599: Decide badge drops to 0 when an open logged mirror closes while its chat fence remains", { skip, timeout: 120_000 }, async (t) => {
+// withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522 / idea-4688).
+test("idea-3599: Decide badge drops to 0 when an open logged mirror closes while its chat fence remains", { skip }, async (t) => {
   const agents = makeAgents();
   let currentDecisions = [
     {
@@ -130,7 +131,7 @@ test("idea-3599: Decide badge drops to 0 when an open logged mirror closes while
     },
   ];
 
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
     const { page } = await openPage({
       url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
@@ -170,10 +171,10 @@ test("idea-3599: Decide badge drops to 0 when an open logged mirror closes while
   });
 });
 
-test("idea-3599: Decide badge hides a mirror closed before page load via log entries, while keeping same-wording newer ask and other open asks", { skip, timeout: 120_000 }, async (t) => {
+test("idea-3599: Decide badge hides a mirror closed before page load via log entries, while keeping same-wording newer ask and other open asks", { skip }, async (t) => {
   const agents = makeAgents();
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const { page } = await openPage({
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    const { context: ctx1, page } = await openPage({
       url: baseUrl + "/?riff=1&calm=1&team=alpha&view=decisions",
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: INIT_SCRIPT(agents),
@@ -188,18 +189,19 @@ test("idea-3599: Decide badge hides a mirror closed before page load via log ent
         onAnswer: (r) => r.fulfill({ json: { ok: true, results: [] } }),
       }),
     });
+    try {
+      await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+      await decideTitle(page, 0);
+      assert.equal(await page.locator('[data-testid^="decide-chat-ask-"][data-project-id="alpha"]').count(), 0, "One Decide hides pre-closed mirror via log");
+      const headerBadge = page.getByTestId("shell-v2-decide-open");
+      await headerBadge.waitFor({ timeout: 10_000 });
+      assert.equal(await badgeCountText(headerBadge), "0", "Decide header badge hides pre-closed mirror via log");
+    } finally {
+      await ctx1.close();
+    }
 
-    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
-    await decideTitle(page, 0);
-    assert.equal(await page.locator('[data-testid^="decide-chat-ask-"][data-project-id="alpha"]').count(), 0, "One Decide hides pre-closed mirror via log");
-    const headerBadge = page.getByTestId("shell-v2-decide-open");
-    await headerBadge.waitFor({ timeout: 10_000 });
-    assert.equal(await badgeCountText(headerBadge), "0", "Decide header badge hides pre-closed mirror via log");
-  });
-
-  // Also check with: pre-closed ask + newer same-wording ask (different sourceRef) + different open ask in beta.
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-    const { page } = await openPage({
+    // Also check with: pre-closed ask + newer same-wording ask (different sourceRef) + different open ask in beta.
+    const { context: ctx2, page: page2 } = await openPage({
       url: baseUrl + "/?riff=1&calm=1&team=alpha",
       contextOptions: { viewport: { width: 1440, height: 900 } },
       initScript: INIT_SCRIPT(agents),
@@ -220,16 +222,19 @@ test("idea-3599: Decide badge hides a mirror closed before page load via log ent
         onAnswer: (r) => r.fulfill({ json: { ok: true, results: [] } }),
       }),
     });
+    try {
+      const headerBadge = page2.getByTestId("shell-v2-decide-open");
+      await headerBadge.waitFor({ timeout: 10_000 });
+      await page2.waitForFunction(() => document.querySelector('[data-testid="shell-v2-decide-open"]')?.textContent?.includes("2"), { timeout: 10_000 });
+      assert.equal(await badgeCountText(headerBadge), "2", "newer same-wording ask + other project ask are both counted");
 
-    const headerBadge = page.getByTestId("shell-v2-decide-open");
-    await headerBadge.waitFor({ timeout: 10_000 });
-    await page.waitForFunction(() => document.querySelector('[data-testid="shell-v2-decide-open"]')?.textContent?.includes("2"), { timeout: 10_000 });
-    assert.equal(await badgeCountText(headerBadge), "2", "newer same-wording ask + other project ask are both counted");
-
-    // Open One Decide and confirm badge and page agree on 2.
-    await headerBadge.click();
-    await page.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
-    await decideTitle(page, 2);
-    assert.equal(await badgeCountText(headerBadge), "2");
+      // Open One Decide and confirm badge and page agree on 2.
+      await headerBadge.click();
+      await page2.getByTestId("boring-decision-desk").waitFor({ timeout: 10_000 });
+      await decideTitle(page2, 2);
+      assert.equal(await badgeCountText(headerBadge), "2");
+    } finally {
+      await ctx2.close();
+    }
   });
 });
