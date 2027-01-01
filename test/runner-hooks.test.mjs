@@ -82,10 +82,10 @@ async function boot({ agy = false, deps, adapter } = {}) {
   const starts = [];
   const adapters = { claude: adapter ?? fakeAdapter(starts) };
   if (agy) adapters['antigravity-cli'] = fakeAdapter(starts);
-  const runner = track(new Runner({ dir: tmp(), adapters }));
+  const home = tmp();
+  const runner = track(new Runner({ dir: path.join(home, 'agents'), adapters }));
   const server = createServer(runner, { token: 't' });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const home = tmp();
   writeDiscovery(home, { port: server.address().port, token: 't' });
   const backend = new RunnerBackend({ client: new RunnerClient({ home }), rootDir: ROOT, lanes: () => new Set(['bug-chaser']) });
   const lifecycle = await startRunnerLifecycle({ runner: backend, startWatcher: false, deps });
