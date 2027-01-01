@@ -1,4 +1,4 @@
-import { mergeWakeFields, stampWakeEvent, wakeRecord } from "./wake-record.mjs";
+import { mergeWakeFields, resolveFoldWake, stampWakeEvent, wakeRecord } from "./wake-record.mjs";
 import { agentWakeFields, mayWake } from "../server/wake-origin.mjs";
 import { painterDirectorKey, profileKey, restrictedSpawnMeta, verifiedReadOnlySpawnCaller, READ_ONLY_SPAWN_ERROR } from "../server/spawn-caller.mjs";
 // Agent supervisor: one child and one JSONL log per agent.
@@ -928,7 +928,7 @@ function projectUsage(u) {
 function foldRecord(id, st) {
   // Match agentCallerRecord even if a later config change replaced plan mode.
   const restricted = restrictedSpawnMeta(st.created.meta) || restrictedSpawnMeta(st.meta);
-  return { ...st.wake, ...(restricted ? { readOnlySpawn: true } : {}), id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === 'string' && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
+  return { ...resolveFoldWake(id, st, restricted), ...(restricted ? { readOnlySpawn: true } : {}), id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === 'string' && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
 }
 
 // idea-1144: watch-open errors that are transient (inotify instance/watch budget exhausted): retried with a capped backoff.
@@ -986,7 +986,12 @@ export class Runner {
     this._sealedSeats = new Set();
     this.store.transform = (id, ev) => {
       const row = this._sealedSeats.has(id) ? redactSeatEvent(ev) : ev;
-      return stampWakeEvent(id, row, key => this._fold(key));
+      return stampWakeEvent(id, row, key => {
+        const f = this._fold(key);
+        if (!f) return null;
+        const restricted = restrictedSpawnMeta(f.created?.meta) || restrictedSpawnMeta(f.meta);
+        return { wake: resolveFoldWake(key, f, restricted) };
+      });
     };
     this.hubLane = hubLane;
     this.folds = new Map(); // id -> log-derived status (no liveness), valid while the log file's size + mtime are unchanged
@@ -1542,23 +1547,6 @@ export class Runner {
     let t = this.tokensById.get(id);
     if (!t) { t = randomBytes(32).toString('hex'); this.tokensById.set(id, t); this._tokenAt.set(id, Date.now()); }
     return t;
-  }
-
-  // Stamp pre-deploy logs (no wakeVersion/wakeOrigins anywhere in their fold) at boot so
-  // snapshotWake accepts normal agents immediately instead of dropping wakes until the next
-  // lifecycle event, while preserving readOnlySpawn on restricted agents.
-  stampLegacyWake() {
-    const stamped = [];
-    for (const id of this.store.ids()) {
-      let f = null;
-      try { f = this.folds.get(id) ?? this._fold(id); } catch { continue; }
-      if (!f?.created || f.wake) continue;
-      const restricted = restrictedSpawnMeta(f.created.meta) || restrictedSpawnMeta(f.meta);
-      f.wake = restricted ? wakeRecord(agentWakeFields({ id, readOnlySpawn: true })) : wakeRecord();
-      f.rec = foldRecord(id, f);
-      stamped.push(id);
-    }
-    return stamped;
   }
 
   // Boot: a token for every agent that may still act (non-exited, non-archived), so agents alive across a runner restart
@@ -3019,7 +3007,6 @@ export class Runner {
     if (shouldAdmit && !shouldAdmit()) return [];
     const seats = this._recoverSeats(); // before tokens and plans: a seat is never replayed, re-tokened or resumed by a restart
     this.mintBootTokens(); // from the same pass: every agent that may still act verifies from the first request after a restart
-    this.stampLegacyWake();
     lap('tokens');
     for (const id of this.store.ids()) {
       let plan = null;
