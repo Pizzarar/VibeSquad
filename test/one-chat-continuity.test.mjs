@@ -1181,6 +1181,294 @@ test("H1 + L2 (rn-f6f89ae681c2): S3 10h 15s-tick ping-pong with stale lastProgre
   assert.match(escalations[0].text, new RegExp(jobA.workId));
 });
 
+test("idea-4675 (a): 10h 15s-tick loop with real checkpoint() writes of identical 'still blocked' progress stays at exactly 3 wakes + 1 escalation", async (t) => {
+  const { opts, sent, logs, setAgents, makeLoop } = setup(t, {
+    lanes: [
+      { id: "site", isHub: true, controller: "one-chat" },
+      { id: "art", controller: "one-chat" },
+    ],
+  });
+  let clock = 1_700_000_000_000;
+  const TICK_MS = 15_000;
+  const TEN_HOURS_TICKS = (10 * 60 * 60_000) / TICK_MS; // 2400 ticks
+
+  const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "waiting on review" }, opts);
+  await checkpointWork(jobA.workId, { summary: "still blocked", nextAction: "waiting on review" }, opts);
+  const hubLead = mkLead("lead-hub", { lane: "site", status: "idle" });
+  const artLead = mkLead("lead-art", { lane: "art", status: "idle" });
+  setAgents([hubLead, artLead]);
+
+  let pendingCheckpointAt = null;
+  let realCheckpointWrites = 0;
+  const loop = makeLoop({
+    now: () => clock,
+    rearmBaseMs: 5 * 60_000,
+    rearmMaxMs: 30 * 60_000,
+    maxWakeAttempts: 3,
+    send: async (id, text, sendOpts) => {
+      sent.push({ id, text, opts: sendOpts, at: clock });
+      if (id === "lead-art") {
+        // Mirror a woken lead saving an identical "still blocked" checkpoint ~1 min after each wake.
+        pendingCheckpointAt = clock + 60_000;
+      }
+      return { delivered: true };
+    },
+  });
+
+  for (let i = 0; i <= TEN_HOURS_TICKS; i += 1) {
+    if (pendingCheckpointAt !== null && clock >= pendingCheckpointAt) {
+      pendingCheckpointAt = null;
+      await checkpointWork(jobA.workId, { summary: "still blocked", nextAction: "waiting on review" }, opts);
+      realCheckpointWrites += 1;
+    }
+    await loop.tick();
+    clock += TICK_MS;
+  }
+
+  const normalWakes = sent.filter((s) => s.id === "lead-art");
+  const escalations = sent.filter((s) => s.id === "lead-hub");
+  assert.equal(realCheckpointWrites, 3, "lead must have written real checkpoint() after each wake");
+  assert.equal(getWork(jobA.workId, opts).checkpoints.length, 4, "initial + 3 repeated checkpoints persisted");
+  assert.equal(normalWakes.length, 3, `expected exactly 3 bounded wakes despite updatedAt/count churn, got ${normalWakes.length}`);
+  assert.match(normalWakes[1].text, /re-arm 2\/3/);
+  assert.match(normalWakes[2].text, /re-arm 3\/3/);
+  assert.equal(escalations.length, 1, "expected exactly 1 escalation");
+  assert.match(escalations[0].text, new RegExp(jobA.workId));
+  assert.equal(logs.filter((l) => l.type === "blocker" && l.text.includes("one-chat-stalled")).length, 1);
+});
+
+test("idea-4675 (b): genuine progress change (new nextAction or verificationSha) mid-run resets count to attempt 1 and re-bounds to 3 wakes + 1 escalation", async (t) => {
+  for (const [label, progressPatch] of [
+    ["nextAction", { summary: "still blocked", nextAction: "run final verification" }],
+    ["verificationSha", { summary: "still blocked", nextAction: "waiting on review", verificationSha: "deadbeef12345678" }],
+  ]) {
+    const { opts, sent, setAgents, makeLoop } = setup(t, {
+      lanes: [
+        { id: "site", isHub: true, controller: "one-chat" },
+        { id: "art", controller: "one-chat" },
+      ],
+    });
+    let clock = 1_700_000_000_000;
+    const TICK_MS = 15_000;
+    const TEN_HOURS_TICKS = (10 * 60 * 60_000) / TICK_MS;
+
+    const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "waiting on review" }, opts);
+    await checkpointWork(jobA.workId, { summary: "still blocked", nextAction: "waiting on review" }, opts);
+    setAgents([mkLead("lead-hub", { lane: "site", status: "idle" }), mkLead("lead-art", { lane: "art", status: "idle" })]);
+
+    let pendingCheckpoint = null;
+    let wakesSeen = 0;
+    let progressApplied = false;
+    const wakeEvents = [];
+    const loop = makeLoop({
+      now: () => clock,
+      rearmBaseMs: 5 * 60_000,
+      rearmMaxMs: 30 * 60_000,
+      maxWakeAttempts: 3,
+      send: async (id, text, sendOpts) => {
+        sent.push({ id, text, opts: sendOpts, at: clock });
+        if (id === "lead-art") {
+          wakesSeen += 1;
+          wakeEvents.push({ num: wakesSeen, text, at: clock });
+          if (wakesSeen === 2 && !progressApplied) {
+            progressApplied = true;
+            pendingCheckpoint = { at: clock + 60_000, patch: progressPatch };
+          } else {
+            pendingCheckpoint = { at: clock + 60_000, patch: progressApplied ? progressPatch : { summary: "still blocked", nextAction: "waiting on review" } };
+          }
+        }
+        return { delivered: true };
+      },
+    });
+
+    for (let i = 0; i <= TEN_HOURS_TICKS; i += 1) {
+      if (pendingCheckpoint && clock >= pendingCheckpoint.at) {
+        const { patch } = pendingCheckpoint;
+        pendingCheckpoint = null;
+        await checkpointWork(jobA.workId, patch, opts);
+      }
+      await loop.tick();
+      clock += TICK_MS;
+    }
+
+    const normalWakes = sent.filter((s) => s.id === "lead-art");
+    const escalations = sent.filter((s) => s.id === "lead-hub");
+    assert.equal(normalWakes.length, 5, `${label}: expected 2 wakes before change + 3 bounded wakes after reset, got ${normalWakes.length}`);
+    assert.match(wakeEvents[1].text, /re-arm 2\/3/, `${label}: wake 2 should be re-arm 2/3`);
+    assert.doesNotMatch(wakeEvents[2].text, /re-arm/, `${label}: wake 3 after genuine progress must reset to attempt 1`);
+    assert.match(wakeEvents[3].text, /re-arm 2\/3/, `${label}: wake 4 should re-arm 2/3 on new progress`);
+    assert.match(wakeEvents[4].text, /re-arm 3\/3/, `${label}: wake 5 should re-arm 3/3 on new progress`);
+    assert.equal(escalations.length, 1, `${label}: expected exactly 1 escalation after bounded retry on new progress`);
+  }
+});
+
+test("idea-4675 (c): hub-only stall is visible to distinct global Overlord or owner-visible push path with no self-send and no needs-you", async (t) => {
+  // 1) Feature Squad hub stalls while vibesquad Overlord is live -> delivered to vibesquad Overlord, no self-send.
+  {
+    const { homeDir, opts, sent, logs, setAgents, makeLoop } = setup(t, {
+      lanes: [{ id: "site", isHub: true, controller: "one-chat" }],
+    });
+    writeFileSync(
+      join(homeDir, "teams.json"),
+      JSON.stringify({
+        folders: [],
+        teams: [
+          { id: "site", name: "Site", paths: ["/tmp/site"], lanes: [{ id: "site", isHub: true, controller: "one-chat" }] },
+          { id: "vibesquad", name: "VibeSquad", paths: ["/tmp/vs"], lanes: [{ id: "vibesquad", isHub: true, controller: "one-chat" }] },
+        ],
+      }),
+      "utf8",
+    );
+    let clock = 1_700_000_000_000;
+    const jobHub = await createWork({ project: "site", lane: "site", kind: "deliver", state: "active", nextAction: "site hub stalled" }, opts);
+    const siteHubLead = mkLead("lead-site-hub", { team: "site", lane: "site", status: "idle" });
+    const globalOverlord = mkLead("lead-vs-overlord", { team: "vibesquad", lane: "vibesquad", status: "idle", cwd: "/tmp/vs" });
+    setAgents([siteHubLead, globalOverlord]);
+    const ownerNotices = [];
+    const loop = makeLoop({
+      now: () => clock,
+      rearmBaseMs: 5 * 60_000,
+      maxWakeAttempts: 2,
+      notifyOwner: async (payload) => { ownerNotices.push(payload); return { ok: true, sent: 1 }; },
+    });
+
+    assert.equal((await loop.tick())[0].attempt, 1);
+    clock += 5 * 60_000;
+    assert.equal((await loop.tick())[0].attempt, 2);
+    clock += 10 * 60_000;
+    const esc = await loop.tick();
+    assert.equal(esc.length, 1);
+    assert.equal(esc[0].action, "escalate");
+    assert.equal(esc[0].delivered, true);
+    assert.equal(esc[0].recipientId, "lead-vs-overlord");
+    assert.equal(sent.filter((s) => s.id === "lead-site-hub").length, 2, "must NEVER self-send escalation to stalled hub lead");
+    assert.equal(sent.filter((s) => s.id === "lead-vs-overlord").length, 1, "global Overlord must receive escalation once");
+    assert.match(sent.find((s) => s.id === "lead-vs-overlord").text, new RegExp(jobHub.workId));
+    assert.equal(ownerNotices.length, 0, "should not double-ping push when global Overlord received escalation");
+    assert.equal(logs.filter((l) => l.type === "needs-you").length, 0, "must never create needs-you for stall");
+
+    for (let i = 0; i < 8; i += 1) {
+      clock += 15 * 60_000;
+      assert.deepEqual(await loop.tick(), []);
+    }
+    assert.equal(sent.filter((s) => s.id === "lead-vs-overlord").length, 1);
+  }
+
+  // 2) Global hub (vibesquad/vibesquad) stalls -> delivered once via owner-visible push path, no self-send, no needs-you.
+  {
+    const { homeDir, opts, sent, logs, setAgents, makeLoop } = setup(t);
+    writeFileSync(
+      join(homeDir, "teams.json"),
+      JSON.stringify({
+        folders: [],
+        teams: [{ id: "vibesquad", name: "VibeSquad", paths: ["/tmp/vs"], lanes: [{ id: "vibesquad", isHub: true, controller: "one-chat" }] }],
+      }),
+      "utf8",
+    );
+    let clock = 1_700_000_000_000;
+    const jobOv = await createWork({ project: "vibesquad", lane: "vibesquad", kind: "deliver", state: "active", nextAction: "ov stalled" }, opts);
+    setAgents([mkLead("lead-ov", { team: "vibesquad", lane: "vibesquad", status: "idle", cwd: "/tmp/vs" })]);
+    const ownerNotices = [];
+    const loop = makeLoop({
+      now: () => clock,
+      rearmBaseMs: 5 * 60_000,
+      maxWakeAttempts: 2,
+      notifyOwner: async (payload) => { ownerNotices.push(payload); return { ok: true, sent: 1 }; },
+    });
+
+    assert.equal((await loop.tick())[0].attempt, 1);
+    clock += 5 * 60_000;
+    assert.equal((await loop.tick())[0].attempt, 2);
+    clock += 10 * 60_000;
+    const esc = await loop.tick();
+    assert.equal(esc.length, 1);
+    assert.equal(esc[0].action, "escalate");
+    assert.equal(esc[0].delivered, true);
+    assert.equal(esc[0].reason, "owner-notice");
+    assert.equal(esc[0].recipientId, "owner-push");
+    assert.equal(sent.filter((s) => s.id === "lead-ov").length, 2, "must NEVER self-send escalation to stalled Overlord");
+    assert.equal(ownerNotices.length, 1, "owner-visible notice must fire once");
+    assert.equal(ownerNotices[0].kind, "stall");
+    assert.match(ownerNotices[0].body, new RegExp(jobOv.workId));
+    assert.equal(logs.filter((l) => l.type === "needs-you").length, 0, "must never create needs-you for stall");
+    assert.ok(logs.some((l) => l.type === "blocker" && l.text.includes("owner-notice") && l.refs?.includes(jobOv.workId)));
+
+    for (let i = 0; i < 8; i += 1) {
+      clock += 15 * 60_000;
+      assert.deepEqual(await loop.tick(), []);
+    }
+    assert.equal(ownerNotices.length, 1, "must not re-notify owner after delivery");
+    assert.equal(sent.length, 2);
+  }
+});
+
+test("idea-4675 (d): failed escalation send (throw, delivered:false, and restart) logs only one blocker per episode", async (t) => {
+  const { opts, sent, logs, setAgents, makeLoop } = setup(t, {
+    lanes: [
+      { id: "site", isHub: true, controller: "one-chat" },
+      { id: "art", controller: "one-chat" },
+    ],
+  });
+  let clock = 1_700_000_000_000;
+  const jobA = await createWork({ ...scope, kind: "deliver", state: "active", nextAction: "esc fail dedup" }, opts);
+  setAgents([mkLead("lead-hub", { lane: "site", status: "idle" }), mkLead("lead-art", { lane: "art", status: "idle" })]);
+
+  let hubMode = "throw";
+  let hubAttempts = 0;
+  const buildLoop = () =>
+    makeLoop({
+      now: () => clock,
+      rearmBaseMs: 5 * 60_000,
+      maxWakeAttempts: 1,
+      sendFailBaseMs: 60_000,
+      sendFailMaxMs: 30 * 60_000,
+      send: async (id, text, sendOpts) => {
+        if (id === "lead-hub") {
+          hubAttempts += 1;
+          if (hubMode === "throw") throw new Error("runner 502");
+          if (hubMode === "false") return { delivered: false };
+        }
+        sent.push({ id, text, opts: sendOpts, at: clock });
+        return { delivered: true };
+      },
+    });
+
+  let loop = buildLoop();
+  assert.equal((await loop.tick())[0].attempt, 1);
+
+  // Attempt 1: throws -> 1 failed blocker logged.
+  clock += 5 * 60_000;
+  assert.equal((await loop.tick())[0].action, "escalate-failed");
+  assert.equal(hubAttempts, 1);
+  assert.equal(logs.filter((l) => l.type === "blocker" && l.text.includes("delivery=failed")).length, 1);
+
+  // Attempt 2: returns delivered:false after 60s backoff -> still only 1 failed blocker.
+  hubMode = "false";
+  clock += 60_000;
+  assert.equal((await loop.tick())[0].action, "escalate-failed");
+  assert.equal(hubAttempts, 2);
+  assert.equal(logs.filter((l) => l.type === "blocker" && l.text.includes("delivery=failed")).length, 1);
+
+  // Simulate server restart, then Attempt 3 throws after 120s backoff -> STILL only 1 failed blocker.
+  loop = buildLoop();
+  hubMode = "throw";
+  clock += 120_000;
+  assert.equal((await loop.tick())[0].action, "escalate-failed");
+  assert.equal(hubAttempts, 3);
+  assert.equal(logs.filter((l) => l.type === "blocker" && l.text.includes("delivery=failed")).length, 1);
+
+  // Recovery after 240s backoff delivers escalation cleanly.
+  hubMode = "ok";
+  clock += 240_000;
+  const ok = await loop.tick();
+  assert.equal(ok[0].action, "escalate");
+  assert.equal(ok[0].delivered, true);
+  assert.equal(sent.filter((s) => s.id === "lead-hub").length, 1);
+  assert.match(sent.find((s) => s.id === "lead-hub").text, new RegExp(jobA.workId));
+  assert.equal(logs.filter((l) => l.type === "blocker" && l.text.includes("delivery=failed")).length, 1);
+  assert.equal(logs.filter((l) => l.type === "blocker" && l.text.includes("delivery=delivered")).length, 1);
+});
+
 test("M1 (rn-f6f89ae681c2): hub-is-target avoids self-retrigger loop; unavailable/drained Overlord and failed alerts (502 / delivered:false) back off and deliver on recovery; production startOneChatContinuity path verified", async (t) => {
   // 1) Hub IS target: never self-sends escalation alert, marks terminal hub-is-target, no retrigger loop.
   {
