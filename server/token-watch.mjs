@@ -15,6 +15,7 @@ import {
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
   createLeadHandoffCoordinator,
+  hasCappedRetryIntent,
   isAgentNotFoundError,
   leadUsedTokens,
   loadTeamsConfig,
@@ -63,6 +64,8 @@ export function startTokenWatcher({
   compactor,
   compactCrossing,
   hardCapCompactWaitMs,
+  cappedRetryMs,
+  cappedRetryMaxAttempts,
   cooldownRetryMs = BUDDY_RESTART_DEDUPE_COOLDOWN_MS,
   restartRetryMs = 5_000,
   now = () => Date.now(),
@@ -117,7 +120,7 @@ export function startTokenWatcher({
 
   const isClosedQuotaLead = (a, quota = null) =>
     Boolean(a && !a.archivedAt && a.status === "closed" && effectiveAgentRole({ labels: a.labels ?? {} }) === "lead" &&
-      (Boolean(quota) || a.labels?.[CAPPED_HANDOFF_LABEL] === "1"));
+      (Boolean(quota) || hasCappedRetryIntent(a.labels)));
 
   // A handoff can message a successor or a worker. Recheck the initiating
   // Lead across coordinator awaits, independently of the destination.
@@ -162,6 +165,8 @@ export function startTokenWatcher({
       compactStep: (agent, opts) => leadAction(() => runCompact(agent, opts)),
       compactCrossing,
       ...(hardCapCompactWaitMs !== undefined ? { hardCapCompactWaitMs } : {}),
+      ...(cappedRetryMs !== undefined ? { cappedRetryMs } : {}),
+      ...(cappedRetryMaxAttempts !== undefined ? { cappedRetryMaxAttempts } : {}),
       getWorkerTurn: async (id) => (await runner.fetchAgent(id))?.agent,
       listAgents: async () => [...live.values()],
       // idea-2910 r3 (M1): `live` is a cache of upserts; successor lookups (capped stamp, adoption) also read the runner's roster.
@@ -369,25 +374,50 @@ export function startTokenWatcher({
   }
 
   async function evaluateSnapshot(agent, { source = "agent", recheck: isRecheck = false, afterCompactBelowCap = false, quotaExhausted = null } = {}) {
-    if (!agent?.id || agent.archivedAt) return { role: "skip" };
+    if (!agent?.id || agent.archivedAt) {
+      if (agent?.id) clearCappedRetryTimer(agent.id);
+      return { role: "skip" };
+    }
     const allowClosedLeadQuota = isClosedQuotaLead(agent, quotaExhausted);
-    if (agent.status === "closed" && !allowClosedLeadQuota) return { role: "skip" };
+    if (agent.status === "closed" && !allowClosedLeadQuota) {
+      clearCappedRetryTimer(agent.id);
+      return { role: "skip" };
+    }
     const role = allowClosedLeadQuota ? "lead" : effectiveAgentRole(agent);
     // B11a: an asleep Squad gets no automated nudge, handoff, compaction or Buddy restart (nothing is killed); the next usage
     // event after a wake evaluates it as usual.
-    if (isAsleep(agent)) return { role: "skip", asleep: true };
+    if (isAsleep(agent)) {
+      clearCappedRetryTimer(agent.id);
+      return { role: "skip", asleep: true };
+    }
     // The worker guard records metrics only, including for Review workers.
-    if ((role === "lead" || role === "brainstorm") && !canAutomate(agent.id, agent)) return { role: "skip" };
+    if ((role === "lead" || role === "brainstorm") && !canAutomate(agent.id, agent)) {
+      clearCappedRetryTimer(agent.id);
+      return { role: "skip" };
+    }
     if (role === "lead") {
       // Includes hard-cap and claim timers, and orphaned predecessor retries.
       const fresh = await automationSnapshot(agent.id, agent, { allowClosed: allowClosedLeadQuota });
-      if (!fresh) return { role: "skip" };
+      if (!fresh) {
+        clearCappedRetryTimer(agent.id);
+        return { role: "skip" };
+      }
+      if (fresh.status === "closed" && !quotaExhausted && !hasCappedRetryIntent(fresh.labels)) {
+        clearCappedRetryTimer(agent.id);
+        return { role: "skip" };
+      }
       const evalOpts = quotaExhausted ? { quotaExit: true, quotaExhausted } : undefined;
-      const result = await leadSource.run({ agent, allowClosed: allowClosedLeadQuota }, () =>
+      const result = await leadSource.run({ agent: fresh, allowClosed: allowClosedLeadQuota }, () =>
         withWakeOrigins(snapshotWake(agent.id, fresh), () => coord.evaluateLead(agent, evalOpts)));
+      if (result?.retryLabels) {
+        const cur = live.get(agent.id);
+        if (cur) live.set(agent.id, { ...cur, labels: { ...(cur.labels ?? {}), ...result.retryLabels } });
+      }
       // idea-2910 r3 (H1): a capped stamp claimed elsewhere (another process, or this one before a restart) is kept while its spawn
       // may still create. A capped lead sends no upserts of its own, so it is re-checked once that claim window is up.
       if (result?.claimPending && Number.isFinite(result.recheckInMs)) armClaimTimer(agent.id, result.recheckInMs);
+      if (result?.cappedRetryPending && Number.isFinite(result.recheckInMs)) armCappedRetryTimer(agent.id, result.recheckInMs);
+      else clearCappedRetryTimer(agent.id);
       // Re-check after an active compaction wait or the grace period for a fresh usage reading.
       const waitKind = result?.hardCapWaiting ? "hard-cap" : result?.postCompactWaiting ? "post-compact" : null;
       if (waitKind && Number.isFinite(result.recheckInMs)) armCompactWaitTimer(agent.id, waitKind, result.recheckInMs);
@@ -565,6 +595,33 @@ export function startTokenWatcher({
     t.unref?.();
     claimTimers.set(id, t);
   }
+  // M1: bounded automatic re-evaluation after all-capped refusal cooldown (no new quota event or owner action required).
+  const cappedRetryTimers = new Map(); // id -> { timer, dueAt }
+  function clearCappedRetryTimer(id) {
+    const pending = cappedRetryTimers.get(id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      cappedRetryTimers.delete(id);
+    }
+  }
+  function armCappedRetryTimer(id, ms) {
+    if (stopped) return;
+    const delay = Math.max(10, Math.ceil(ms));
+    const dueAt = now() + delay;
+    const pending = cappedRetryTimers.get(id);
+    if (pending && pending.dueAt <= dueAt) return;
+    clearCappedRetryTimer(id);
+    const timer = setTimeout(() => {
+      cappedRetryTimers.delete(id);
+      if (stopped) return;
+      const a = live.get(id);
+      if (!a || a.archivedAt) return;
+      if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); }
+      else runEvaluate(a, "agent", { planRetry: typeof runner.fetchAgent === "function" });
+    }, delay);
+    timer.unref?.();
+    cappedRetryTimers.set(id, { timer, dueAt });
+  }
   // Retry a Buddy whose auto-restart was skipped for lane cooldown once the remaining cooldown elapses.
   const cooldownTimers = new Map();
   function clearCooldownTimer(id) {
@@ -633,6 +690,7 @@ export function startTokenWatcher({
       recordedBuddyAutoCompactSeq.delete(ev.agentId);
       if (typeof coord.clearLeadAutoCompactState === "function") coord.clearLeadAutoCompactState(ev.agentId);
       clearCompactWaitTimer(ev.agentId);
+      clearCappedRetryTimer(ev.agentId);
       clearCooldownTimer(ev.agentId);
       clearRetryTimer(ev.agentId);
       if (gone && mayWake(ev)) reviveCappedPredecessor(gone, true);
@@ -701,7 +759,14 @@ export function startTokenWatcher({
       }
       reviveCappedPredecessor(agent, false);
       const isLeadQuota = Boolean(leadQuotaExit && isLeadEventAgent(agent));
-      if (ev.kind === "turn_ended" && !isLeadQuota) pendingLeadQuota.delete(agent.id);
+      if (ev.kind === "turn_ended" && !isLeadQuota) {
+        pendingLeadQuota.delete(agent.id);
+        if (ev.outcome?.kind === "completed") clearCappedRetryTimer(agent.id);
+      }
+      if (agent.archivedAt || isRetiredRole(agent.labels?.role) ||
+          (agent.status === "closed" && !isLeadQuota && !hasCappedRetryIntent(agent.labels))) {
+        clearCappedRetryTimer(agent.id);
+      }
       if (busy.has(agent.id)) {
         if (source === "roster") workers.observeWorker(agent); // still baseline a worker whose upsert is mid-evaluation (sync, never sends)
         // A quota-exhausted turn_ended often lands right behind its agent upsert while that evaluation is still in flight.
@@ -737,6 +802,8 @@ export function startTokenWatcher({
     pendingLeadQuota.clear();
     for (const t of claimTimers.values()) clearTimeout(t);
     claimTimers.clear();
+    for (const { timer } of cappedRetryTimers.values()) clearTimeout(timer);
+    cappedRetryTimers.clear();
     for (const { timer } of compactWaitTimers.values()) clearTimeout(timer);
     compactWaitTimers.clear();
     for (const t of cooldownTimers.values()) clearTimeout(t);

@@ -11,7 +11,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  CAPPED_HANDOFF_AT_LABEL,
   CAPPED_HANDOFF_LABEL,
+  CAPPED_RETRY_AT_LABEL,
+  CAPPED_RETRY_COUNT_LABEL,
+  CAPPED_RETRY_MS,
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
   LEAD_HARD_CAP_DEFAULT,
@@ -28,7 +32,65 @@ delete process.env.VS_BACKEND;
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 
 const EARLY_TOKENS = 4_500;
+const ALL_CAPPED = ["claude", "codex", "antigravity-cli", "agy-claude", "opencode", "opencode-go", "grok", "grok-sub"];
 const tick = () => new Promise((r) => setTimeout(r, 35));
+const flush = async () => {
+  for (let i = 0; i < 40; i++) await new Promise((r) => setImmediate(r));
+};
+const waitUntil = async (pred, maxRealMs = 2_000) => {
+  const start = performance.now();
+  while (!pred() && performance.now() - start < maxRealMs) {
+    await new Promise((r) => setImmediate(r));
+  }
+  await flush();
+};
+
+function makeCapsFile(providers, nowMs = Date.now()) {
+  const capped = {};
+  const ts = new Date(nowMs).toISOString();
+  for (const p of providers) capped[p] = { reason: "limit hit", updatedAt: ts };
+  return JSON.stringify({ capped });
+}
+
+function makeMockRunner(h) {
+  const snapshot = (a) => ({ wakeVersion: 1, wakeOrigins: [], ...a, labels: { ...(a?.labels ?? {}) } });
+  const listeners = new Set();
+  return {
+    subscribeEvents(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    emit(ev) {
+      if (ev.agent) ev = { ...ev, agent: snapshot(ev.agent) };
+      if (Array.isArray(ev.agents)) ev = { ...ev, agents: ev.agents.map(snapshot) };
+      for (const fn of listeners) fn(ev);
+    },
+    async fetchAgent(id) {
+      const a = h.agents.get(id);
+      return a ? { agent: snapshot(a) } : null;
+    },
+    async listAgents() { return [...h.agents.values()].map(snapshot); },
+    async updateAgent(id, { labels } = {}) {
+      const a = h.agents.get(id);
+      if (a && labels) a.labels = { ...a.labels, ...labels };
+    },
+    async updateLabelsIf(id, op) { return casLabelsOn((aid) => h.agents.get(aid))(id, op); },
+    async createAgent(p) {
+      const id = `rn-tw-succ-${h.created.length}`;
+      h.created.push({ id, ...p });
+      const next = {
+        id,
+        provider: p.config?.provider,
+        model: p.config?.model,
+        title: p.config?.title,
+        status: "idle",
+        cwd: h.dir,
+        labels: { ...p.labels },
+      };
+      h.agents.set(id, next);
+      return next;
+    },
+    async sendAgentPrompt(id, text) { h.messages.push({ id, text }); return { ok: true }; },
+    async deleteHeartbeat() {},
+  };
+}
 
 const casLabelsOn = (agentOf) => async (id, { labels, ifLabels }) => {
   const a = agentOf(id);
@@ -200,25 +262,54 @@ test("concurrent early quota exits (same and independent coordinators) spawn exa
   }
 });
 
-test("all lead providers capped on early quota exit refuses cleanly without successor, leftover stamp, or thrash", async (t) => {
-  const allCapped = ["claude", "codex", "antigravity-cli", "agy-claude", "opencode", "opencode-go", "grok", "grok-sub"];
-  const h = makeHarness(t, { oneChat: true, extraDeps: { cappedProviders: allCapped } });
+test("all lead providers capped on early quota exit retains durable recovery intent, respects cooldown, and bounds retries", async (t) => {
+  let fakeNow = Date.parse("2027-01-01T05:00:00.000Z");
+  const h = makeHarness(t, {
+    oneChat: true,
+    extraDeps: { cappedProviders: ALL_CAPPED, now: () => fakeNow, cappedRetryMaxAttempts: 3 },
+  });
   const coordinator = h.makeCoordinator();
   const lead = h.addLead("rn-lead-all-capped");
   const qe = quotaBoundaryState(lead);
 
   const first = await coordinator.evaluateLead(lead, { usedTokens: EARLY_TOKENS, quotaExit: true, quotaExhausted: qe });
-  assert.equal(first.stage, "none");
+  assert.equal(first.stage, "capped-retry");
   assert.equal(first.triggered, false);
+  assert.equal(first.cappedRetryPending, true);
+  assert.equal(first.recheckInMs, CAPPED_RETRY_MS);
+  assert.equal(first.retryAttempt, 1);
   assert.equal(h.created.length, 0, "no successor when every lead provider is capped");
   assert.equal(h.agents.get(lead.id).labels[CAPPED_HANDOFF_LABEL], "", "failed capped spawn un-stamps cleanly");
+  assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], new Date(fakeNow).toISOString(), "durable retry timestamp retained");
+  assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "1");
   assert.equal(h.agents.get(lead.id).labels["handoff-flagged"], undefined);
   assert.deepEqual(h.compactCalls, []);
 
-  // Immediate repeat within CAPPED_RETRY_MS respects cooldown and spawns nothing.
+  // Immediate repeat within CAPPED_RETRY_MS respects cooldown, spawns nothing, and reports remaining window.
+  fakeNow += 60_000;
   const second = await coordinator.evaluateLead(h.agents.get(lead.id), { usedTokens: EARLY_TOKENS, quotaExit: true, quotaExhausted: qe });
-  assert.equal(second.stage, "none");
+  assert.equal(second.stage, "capped-retry");
   assert.equal(second.triggered, false);
+  assert.equal(second.cappedRetryPending, true);
+  assert.equal(second.recheckInMs, CAPPED_RETRY_MS - 60_000);
+  assert.equal(h.created.length, 0);
+
+  // After cooldown (attempt 2, no new quota event): still all capped -> increments count and re-arms cooldown.
+  fakeNow += CAPPED_RETRY_MS;
+  const third = await coordinator.evaluateLead(h.agents.get(lead.id), { usedTokens: EARLY_TOKENS });
+  assert.equal(third.stage, "capped-retry");
+  assert.equal(third.cappedRetryPending, true);
+  assert.equal(third.retryAttempt, 2);
+  assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "2");
+
+  // After next cooldown (attempt 3 == maxAttempts): bounded retry exhausts and clears durable intent.
+  fakeNow += CAPPED_RETRY_MS;
+  const fourth = await coordinator.evaluateLead(h.agents.get(lead.id), { usedTokens: EARLY_TOKENS });
+  assert.equal(fourth.stage, "capped-retry");
+  assert.equal(fourth.cappedRetryExhausted, true);
+  assert.equal(fourth.cappedRetryPending, undefined);
+  assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "");
+  assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "");
   assert.equal(h.created.length, 0);
 });
 
@@ -342,6 +433,298 @@ test("token-watch coalesces back-to-back agent + failed quota turn_ended (even w
       assert.equal(succ.labels["vs.handoff-trigger"], "capped");
       assert.equal(handoffPredecessorIdOf(succ), lead.id);
       assert.equal(handoffMountKey(succ), handoffMountKey(lead));
+    });
+  }
+});
+
+test("L1: intentionally closed lead with orphan handoff-capped stamp alone is never revived, nor retired/archived/superseded leads", async (t) => {
+  const h = makeHarness(t, { oneChat: true, extraDeps: { cappedProviders: ["claude"] } });
+  const coordinator = h.makeCoordinator();
+
+  // 1) Intentionally closed lead carrying an orphan handoff-capped=1 stamp (expired claim timestamp, no retry intent).
+  const orphanClosed = h.addLead("rn-lead-closed-orphan", {
+    status: "closed",
+    labels: {
+      [CAPPED_HANDOFF_LABEL]: "1",
+      [CAPPED_HANDOFF_AT_LABEL]: new Date(Date.now() - CAPPED_RETRY_MS - 60_000).toISOString(),
+    },
+  });
+  const orphanRes = await coordinator.evaluateLead(orphanClosed, { usedTokens: LEAD_FLAG_DEFAULT + 5_000 });
+  assert.equal(orphanRes.stage, "retired");
+  assert.equal(orphanRes.triggered, false);
+  assert.equal(h.created.length, 0, "closed lead with orphan handoff-capped stamp alone must never be revived");
+
+  // Also verify token-watch ignores it on agent upsert, roster replay, and when its dead successor is removed.
+  writeFileSync(h.capsPath, makeCapsFile(["claude"]), "utf8");
+  const runner = makeMockRunner(h);
+  const w = startTokenWatcher({
+    runner,
+    rootDir: h.dir,
+    baseHome: h.vsHome,
+    profilesPath: h.profilesPath,
+    readEvents: () => [],
+  });
+  t.after(() => w.stop());
+  const deadSucc = {
+    id: "rn-dead-succ",
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "closed",
+    cwd: h.dir,
+    labels: { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "2", "vs.handoff-from": orphanClosed.id },
+  };
+  h.agents.set(deadSucc.id, deadSucc);
+  runner.emit({ kind: "roster", agents: [orphanClosed, deadSucc] });
+  runner.emit({ kind: "agent", agent: orphanClosed });
+  runner.emit({ kind: "remove", agentId: deadSucc.id });
+  await tick();
+  assert.equal(h.created.length, 0, "token-watch must not revive intentionally closed lead with orphan stamp");
+
+  // 2) Retired role or archivedAt even when carrying durable retry intent -> never revived.
+  const retryLabels = {
+    [CAPPED_RETRY_AT_LABEL]: new Date(Date.now() - CAPPED_RETRY_MS - 1_000).toISOString(),
+    [CAPPED_RETRY_COUNT_LABEL]: "1",
+  };
+  const retiredLead = h.addLead("rn-lead-retired-retry", { status: "error", labels: { role: "former-lead", ...retryLabels } });
+  const retiredRes = await coordinator.evaluateLead(retiredLead, { usedTokens: EARLY_TOKENS });
+  assert.equal(retiredRes.stage, "retired");
+  assert.equal(retiredRes.triggered, false);
+
+  const archivedLead = h.addLead("rn-lead-archived-retry", { status: "closed", labels: retryLabels });
+  archivedLead.archivedAt = new Date().toISOString();
+  const archivedRes = await coordinator.evaluateLead(archivedLead, { usedTokens: EARLY_TOKENS });
+  assert.equal(archivedRes.stage, "retired");
+  assert.equal(archivedRes.triggered, false);
+
+  // 3) Superseded lead (another live lead already owns the lane) -> never revived and clears durable retry intent.
+  const supersededLead = h.addLead("rn-lead-superseded", { status: "closed", labels: retryLabels });
+  const replacementLead = h.addLead("rn-lead-replacement", { provider: "codex", model: "gpt-6.3-astra", status: "idle", labels: { ord: "2" } });
+  const supRes = await coordinator.evaluateLead(supersededLead, { usedTokens: EARLY_TOKENS });
+  assert.equal(supRes.triggered, false);
+  assert.equal(supRes.supersededBy, replacementLead.id);
+  assert.equal(h.agents.get(supersededLead.id).labels[CAPPED_RETRY_AT_LABEL], "", "superseded lead clears durable retry intent");
+  assert.equal(h.created.length, 0);
+});
+
+test("L3: quota-closed and error leads at or above hardCapTokens hand off on quota exit and recover after all-capped cooldown", async (t) => {
+  for (const exitStatus of ["closed", "error"]) {
+    await t.test(`exitStatus=${exitStatus}`, async (st) => {
+      // Immediate handoff when another route is free at >= hardCapTokens.
+      const hImmediate = makeHarness(st, { oneChat: true, extraDeps: { cappedProviders: ["claude"] } });
+      const leadImm = hImmediate.addLead(`rn-lead-hc-imm-${exitStatus}`, { status: exitStatus });
+      leadImm.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 15_000, inputTokens: LEAD_HARD_CAP_DEFAULT + 15_000 };
+      const resImm = await hImmediate.makeCoordinator().evaluateLead(leadImm, {
+        usedTokens: LEAD_HARD_CAP_DEFAULT + 15_000,
+        quotaExit: true,
+        quotaExhausted: quotaBoundaryState(leadImm),
+      });
+      assert.equal(resImm.stage, "capped");
+      assert.equal(resImm.triggered, true);
+      assert.equal(hImmediate.created.length, 1);
+      assert.notEqual(hImmediate.agents.get(hImmediate.created[0].id).provider, "claude");
+
+      // All capped at >= hardCapTokens -> retains durable retry intent, then recovers after cooldown when a route clears.
+      let fakeNow = Date.parse("2027-01-01T06:00:00.000Z");
+      const hRetry = makeHarness(st, { oneChat: true, extraDeps: { now: () => fakeNow } });
+      writeFileSync(hRetry.capsPath, makeCapsFile(ALL_CAPPED, fakeNow), "utf8");
+      const lead = hRetry.addLead(`rn-lead-hc-retry-${exitStatus}`, { status: exitStatus });
+      lead.lastUsage = { contextWindowUsedTokens: LEAD_HARD_CAP_DEFAULT + 20_000, inputTokens: LEAD_HARD_CAP_DEFAULT + 20_000 };
+      const coord = hRetry.makeCoordinator();
+
+      const first = await coord.evaluateLead(lead, {
+        usedTokens: LEAD_HARD_CAP_DEFAULT + 20_000,
+        quotaExit: true,
+        quotaExhausted: quotaBoundaryState(lead),
+      });
+      assert.equal(first.stage, "capped-retry");
+      assert.equal(first.cappedRetryPending, true);
+      assert.equal(hRetry.created.length, 0);
+      assert.equal(hRetry.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], new Date(fakeNow).toISOString());
+
+      // One route clears and cooldown elapses -> hands off without a new quota event.
+      writeFileSync(hRetry.capsPath, makeCapsFile(ALL_CAPPED.filter((p) => p !== "codex"), fakeNow), "utf8");
+      fakeNow += CAPPED_RETRY_MS + 1_000;
+      const recovered = await coord.evaluateLead(hRetry.agents.get(lead.id), { usedTokens: LEAD_HARD_CAP_DEFAULT + 20_000 });
+      assert.equal(recovered.stage, "capped");
+      assert.equal(recovered.triggered, true);
+      assert.equal(hRetry.created.length, 1);
+      const succ = hRetry.agents.get(hRetry.created[0].id);
+      assert.equal(succ.provider, "codex");
+      assert.equal(handoffPredecessorIdOf(succ), lead.id);
+      assert.equal(handoffMountKey(succ), handoffMountKey(lead));
+      assert.equal(hRetry.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "");
+    });
+  }
+});
+
+test("M1 fake-clock: token-watch automatically retries after all-capped cooldown when one route clears (error, closed, and >= hardCapTokens)", async (t) => {
+  const cases = [
+    { name: "error-early", status: "error", tokens: EARLY_TOKENS },
+    { name: "closed-early", status: "closed", tokens: EARLY_TOKENS },
+    { name: "closed-hardCap", status: "closed", tokens: LEAD_HARD_CAP_DEFAULT + 12_000 },
+  ];
+  for (const tc of cases) {
+    await t.test(tc.name, async (st) => {
+      st.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2027-01-01T07:00:00.000Z") });
+      const h = makeHarness(st, { oneChat: true });
+      writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED, Date.now()), "utf8");
+      const lead = h.addLead(`rn-lead-fc-${tc.name}`, { status: tc.status });
+      lead.lastUsage = { contextWindowUsedTokens: tc.tokens, inputTokens: tc.tokens };
+      const runner = makeMockRunner(h);
+
+      const w = startTokenWatcher({
+        runner,
+        rootDir: h.dir,
+        baseHome: h.vsHome,
+        profilesPath: h.profilesPath,
+        readEvents: () => [],
+      });
+      st.after(() => w.stop());
+
+      // Verified quota failure with all routes capped -> no successor, durable retry intent saved.
+      const qe = quotaBoundaryState(lead);
+      runner.emit({
+        kind: "turn_ended",
+        agentId: lead.id,
+        agent: lead,
+        outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: qe } },
+      });
+      await waitUntil(() => Boolean(h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_AT_LABEL]));
+      assert.equal(h.created.length, 0);
+      assert.ok(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "durable retry timestamp persisted");
+      assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "1");
+
+      // Just before cooldown expires -> still no retry.
+      st.mock.timers.tick(CAPPED_RETRY_MS - 1_000);
+      await flush();
+      assert.equal(h.created.length, 0);
+
+      // One route clears (NO new quota event, NO agent upsert, NO owner action).
+      writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED.filter((p) => p !== "codex"), Date.now()), "utf8");
+
+      // Advance past cooldown -> token-watch timer automatically re-evaluates and spawns exactly one successor.
+      st.mock.timers.tick(2_000);
+      await waitUntil(() => h.created.length >= 1 && h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
+      assert.equal(h.created.length, 1, "automatic retry spawned exactly one successor after cooldown");
+      const succ = h.agents.get(h.created[0].id);
+      assert.equal(succ.provider, "codex");
+      assert.equal(succ.labels["vs.handoff-trigger"], "capped");
+      assert.equal(handoffPredecessorIdOf(succ), lead.id);
+      assert.equal(handoffMountKey(succ), handoffMountKey(lead));
+      assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "", "durable retry cleared after recovery");
+
+      // Further clock advancement never spawns duplicates.
+      st.mock.timers.tick(CAPPED_RETRY_MS * 2);
+      await flush();
+      assert.equal(h.created.length, 1);
+    });
+  }
+});
+
+test("M1 fake-clock: restart and concurrent watchers recover exactly once after cooldown", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2027-01-01T08:00:00.000Z") });
+  const h = makeHarness(t, { oneChat: true });
+  writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED, Date.now()), "utf8");
+  const lead = h.addLead("rn-lead-restart", { status: "closed" });
+  const runner1 = makeMockRunner(h);
+
+  // Watcher 1 records the verified quota failure while all routes are capped.
+  const w1 = startTokenWatcher({
+    runner: runner1,
+    rootDir: h.dir,
+    baseHome: h.vsHome,
+    profilesPath: h.profilesPath,
+    readEvents: () => [],
+  });
+  runner1.emit({
+    kind: "turn_ended",
+    agentId: lead.id,
+    agent: lead,
+    outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(lead) } },
+  });
+  await waitUntil(() => Boolean(h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_AT_LABEL]));
+  assert.equal(h.created.length, 0);
+  assert.ok(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL]);
+
+  // Simulate process restart partway through cooldown.
+  w1.stop();
+  resetLeadHandoffState();
+  t.mock.timers.tick(4 * 60 * 1000);
+
+  // Two concurrent watchers boot and receive roster replay (no new quota event).
+  const runner2 = makeMockRunner(h);
+  const runner3 = makeMockRunner(h);
+  const w2 = startTokenWatcher({ runner: runner2, rootDir: h.dir, baseHome: h.vsHome, profilesPath: h.profilesPath, readEvents: () => [] });
+  const w3 = startTokenWatcher({ runner: runner3, rootDir: h.dir, baseHome: h.vsHome, profilesPath: h.profilesPath, readEvents: () => [] });
+  t.after(() => { w2.stop(); w3.stop(); });
+
+  const persisted = h.agents.get(lead.id);
+  runner2.emit({ kind: "roster", agents: [persisted] });
+  runner3.emit({ kind: "roster", agents: [persisted] });
+  await flush();
+  assert.equal(h.created.length, 0, "still in remaining cooldown after restart");
+
+  // Clear one route and advance past the remaining 6 minutes -> exactly one successor across both watchers.
+  writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED.filter((p) => p !== "codex"), Date.now()), "utf8");
+  t.mock.timers.tick(6 * 60 * 1000 + 2_000);
+  await waitUntil(() => h.created.length >= 1);
+  assert.equal(h.created.length, 1, "restart + concurrent watchers spawn exactly one successor");
+  assert.equal(h.agents.get(h.created[0].id).provider, "codex");
+  assert.equal(handoffMountKey(h.agents.get(h.created[0].id)), handoffMountKey(lead));
+});
+
+test("M1 fake-clock: cancellation (archived, retired, superseded, asleep gate) and manual stop cancel pending automatic retry", async (t) => {
+  const cancelCases = ["archived", "retired", "superseded", "asleep", "manual-stop"];
+  for (const mode of cancelCases) {
+    await t.test(mode, async (st) => {
+      st.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2027-01-01T09:00:00.000Z") });
+      const h = makeHarness(st, { oneChat: true });
+      writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED, Date.now()), "utf8");
+      const lead = h.addLead(`rn-lead-cancel-${mode}`, { status: "error" });
+      const runner = makeMockRunner(h);
+      let asleep = false;
+
+      const w = startTokenWatcher({
+        runner,
+        rootDir: h.dir,
+        baseHome: h.vsHome,
+        profilesPath: h.profilesPath,
+        readEvents: () => [],
+        isAsleep: () => asleep,
+      });
+      st.after(() => w.stop());
+
+      runner.emit({
+        kind: "turn_ended",
+        agentId: lead.id,
+        agent: lead,
+        outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(lead) } },
+      });
+      await waitUntil(() => Boolean(h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_AT_LABEL]));
+      assert.equal(h.created.length, 0);
+      assert.ok(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL]);
+
+      // Apply cancellation condition before cooldown expires, then clear a route and advance fake clock past cooldown.
+      if (mode === "archived") {
+        h.agents.get(lead.id).archivedAt = new Date(Date.now()).toISOString();
+      } else if (mode === "retired") {
+        h.agents.get(lead.id).labels.role = "former-lead";
+      } else if (mode === "superseded") {
+        h.addLead(`rn-lead-new-${mode}`, { provider: "codex", model: "gpt-6.3-astra", status: "idle", labels: { ord: "2" } });
+      } else if (mode === "asleep") {
+        asleep = true;
+      } else if (mode === "manual-stop") {
+        w.stop();
+      }
+
+      writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED.filter((p) => p !== "codex"), Date.now()), "utf8");
+      st.mock.timers.tick(CAPPED_RETRY_MS + 5_000);
+      await flush();
+
+      assert.equal(h.created.length, 0, `${mode} must cancel pending automatic retry`);
+      if (mode === "superseded") {
+        assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "", "superseded cancellation clears durable retry intent");
+      }
     });
   }
 });

@@ -116,6 +116,31 @@ export const CAPPED_RETRY_MS = 10 * 60 * 1000;
 // process, or this one before a restart): it is never un-stamped as orphaned inside that window.
 export const CAPPED_HANDOFF_AT_LABEL = "handoff-capped-at";
 export const CAPPED_CLAIM_TTL_MS = CAPPED_RETRY_MS;
+// Durable recovery intent after a verified quota failure when all routes are capped: survives process restarts and
+// drives bounded automatic re-evaluation after CAPPED_RETRY_MS without a new quota event or owner action.
+export const CAPPED_RETRY_AT_LABEL = "handoff-capped-retry-at";
+export const CAPPED_RETRY_COUNT_LABEL = "handoff-capped-retry-count";
+export const CAPPED_RETRY_MAX_ATTEMPTS = 36;
+
+export function parseCappedRetryState(labels) {
+  const at = String(labels?.[CAPPED_RETRY_AT_LABEL] ?? "").trim();
+  const atMs = at ? Date.parse(at) : NaN;
+  if (!at || !Number.isFinite(atMs)) return null;
+  const rawCount = Number(labels?.[CAPPED_RETRY_COUNT_LABEL] ?? "");
+  const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 1;
+  return { at, atMs, count };
+}
+
+export function hasCappedRetryIntent(labels) {
+  return parseCappedRetryState(labels) !== null;
+}
+
+function isAllCappedSpawnError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (err.code === "NO_ELIGIBLE_POOL" || err.spawnRefused === true) return true;
+  const msg = String(err.message ?? "");
+  return /no eligible pool|no enabled lead provider|all .* capped/i.test(msg);
+}
 // U8 M2: claim timestamps for stage handoff stamps (hard-300, auto-250, turn-rotation) so a stale stamp left behind by a
 // crash (no in-flight spawn and no live successor) can be CAS-cleared and retried without racing an active handoff.
 export const HARD_300_AT_LABEL = "handoff-hard-300-at";
@@ -2210,6 +2235,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
   const handoffClaimTtlMs = Number.isFinite(deps.handoffClaimTtlMs) && deps.handoffClaimTtlMs >= 0
     ? deps.handoffClaimTtlMs
     : HANDOFF_CLAIM_TTL_MS;
+  const cappedRetryMs = Number.isFinite(deps.cappedRetryMs) && deps.cappedRetryMs > 0
+    ? deps.cappedRetryMs
+    : CAPPED_RETRY_MS;
+  const cappedRetryMaxAttempts = Number.isFinite(deps.cappedRetryMaxAttempts) && deps.cappedRetryMaxAttempts > 0
+    ? Math.floor(deps.cappedRetryMaxAttempts)
+    : CAPPED_RETRY_MAX_ATTEMPTS;
   const compactNoteKey = (leadId) => `${getBaseHome(getBase())}\0${leadId}`;
   const dropNoteHashCache = (leadId) => {
     if (leadId) compactNoteHashCache.delete(compactNoteKey(leadId));
@@ -2355,6 +2386,29 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const found = (await listAgents()).map((x) => x?.agent ?? x).find(match);
     if (found || typeof deps.listRosterAgents !== "function") return found ?? null;
     return ((await deps.listRosterAgents()) ?? []).map((x) => x?.agent ?? x).find(match) ?? null;
+  };
+  const otherLiveLaneLeadOf = async (lead, teamId, laneId) => {
+    const teams = loadTeamsRegistry(rootDir);
+    const foundLane = findLaneInRegistry(String(laneId || teamId || "vibesquad"), teams, teamId ? String(teamId) : "");
+    const wantTeam = String(teamId || foundLane?.team?.id || "vibesquad").trim().toLowerCase();
+    const wantLane = String(foundLane?.lane?.id || laneId || wantTeam).trim().toLowerCase();
+    const match = (a) => {
+      if (!a?.id || a.id === lead.id || a.archivedAt || a.internal || evictedSuccessors.has(a.id)) return false;
+      if (effectiveAgentRole(a) !== "lead" || isRetiredAgent(a)) return false;
+      const { teamId: aTeam, laneId: aLane } = agentTeamAndLane(a, teams);
+      return aTeam === wantTeam && aLane === wantLane;
+    };
+    try {
+      const fromLive = (await listAgents()).map((x) => x?.agent ?? x).find(match);
+      if (fromLive) return { other: fromLive };
+      if (typeof deps.listRosterAgents === "function") {
+        const fromRoster = ((await deps.listRosterAgents()) ?? []).map((x) => x?.agent ?? x).find(match);
+        if (fromRoster) return { other: fromRoster };
+      }
+      return null;
+    } catch {
+      return undefined;
+    }
   };
   const cappedSuccessorOf = async (lead, slotKey) => {
     if (sharedCappedClaims.has(lead.id) || inFlightBySlot.has(slotKey)) return { inFlight: true };
@@ -3479,8 +3533,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
       return options.quotaExit === true || qe === true;
     })();
+    const retryState = parseCappedRetryState(labels);
+    const hasQuotaRetryIntent = retryState !== null;
     const closedQuotaLead = isRetiredAgent(lead) && !lead.archivedAt && !isRetiredRole(labels.role) &&
-      lead.status === "closed" && (quotaExit || cappedHandedOff.has(lead.id) || labels[CAPPED_HANDOFF_LABEL] === "1");
+      lead.status === "closed" && (quotaExit || hasQuotaRetryIntent);
     if (isRetiredAgent(lead) && !closedQuotaLead) {
       postCompactWaitSince.delete(lead.id);
       return { stage: "retired", triggered: false };
@@ -3585,11 +3641,27 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // idea-2910: a lead past the flag whose own provider is capped can neither compact nor write its packet nor reach 250k (its
     // turns fail on the quota wall: rn-e294498aae33 idled at 186k for days). Before the compaction gate it hands off now: the
     // successor's packet is synthesized and resolveLeadProfile walks the same caps, so it starts on an available provider.
-    // Early quota exits (< flagTokens) take the same capped-handoff path only on an actual quota exit (never for an idle lead
-    // that merely happens to sit on a capped provider), or to verify/recover an existing handoff-capped stamp.
-    // Once per lead (handoff-capped label); a spawn that fails (no lead provider free) un-stamps and retries after CAPPED_RETRY_MS.
+    // Early quota exits (< flagTokens) and quota exits at/above hardCapTokens take the same capped-handoff path only on a
+    // verified quota exit or durable recovery intent (handoff-capped-retry-at), never for an idle lead or an orphan stamp on a
+    // closed lead. When all routes are capped on a verified quota failure, durable recovery intent is retained and re-evaluated
+    // boundedly after cappedRetryMs.
+    const clearCappedRetry = async (what = "capped retry clear") => {
+      if (!retryState) return false;
+      const clearPatch = { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" };
+      const pin = {
+        [CAPPED_RETRY_AT_LABEL]: [retryState.at],
+        [CAPPED_RETRY_COUNT_LABEL]: [String(labels[CAPPED_RETRY_COUNT_LABEL] ?? "").trim()],
+      };
+      const cleared = await patchLeadLabels(lead, clearPatch, { pin, what })
+        .catch((e) => { console.warn(`[vibesquad] ${what} ${lead.id}: ${e?.message ?? e}`); return false; });
+      if (cleared) labels = { ...labels, ...clearPatch };
+      return cleared;
+    };
     const hasCappedStamp = cappedHandedOff.has(lead.id) || labels[CAPPED_HANDOFF_LABEL] === "1";
-    if ((used >= flagTokens || quotaExit || hasCappedStamp) && rawUsed < hardCapTokens) {
+    const enterCappedPath =
+      (used >= flagTokens || quotaExit || hasQuotaRetryIntent || hasCappedStamp) &&
+      (rawUsed < hardCapTokens || quotaExit || hasQuotaRetryIntent);
+    if (enterCappedPath) {
       let recoveredCappedOrphan = false;
       // idea-2910 r2 (H1/M1): the stamp means "handed to a successor" only while one exists. A stamp with no spawn in flight and no
       // live successor (server restart before createAgent, successor archived before confirmTakeover, an un-stamp that lost its
@@ -3603,10 +3675,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
       if (hasCappedStamp) {
         const found = await cappedSuccessorOf(lead, slotKey);
         if (found !== null) {
+          if (hasQuotaRetryIntent && found?.successor) await clearCappedRetry("capped retry clear (successor exists)");
           return { stage: "capped", triggered: false, usedTokens: used, ...(found?.successor ? { successorId: found.successor.id } : {}), ...(found?.inFlight ? { inFlight: true } : {}) };
         }
         const stampAt = String(labels[CAPPED_HANDOFF_AT_LABEL] ?? "").trim();
-        const age = Date.now() - Date.parse(stampAt);
+        const age = nowMs() - Date.parse(stampAt);
         const claimOpen = labels[CAPPED_HANDOFF_LABEL] === "1" && Number.isFinite(age) && Math.abs(age) < CAPPED_CLAIM_TTL_MS &&
           sharedCappedSettled.get(lead.id) !== stampAt;
         if (claimOpen) {
@@ -3625,6 +3698,29 @@ export function createLeadHandoffCoordinator(deps = {}) {
           appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: `lead-capped-orphan agent=${lead.id} -> handoff-capped cleared, no live successor` });
         } catch { /* logging never blocks the recovery */ }
       }
+      // Never revive a lead that has already been superseded by another live lead in the same lane.
+      if (closedQuotaLead || quotaExit || hasQuotaRetryIntent) {
+        const otherLive = await otherLiveLaneLeadOf(lead, teamId, laneId);
+        if (otherLive?.other) {
+          cappedFailedAt.delete(lead.id);
+          if (hasQuotaRetryIntent) await clearCappedRetry("capped retry clear (superseded)");
+          return {
+            stage: "capped",
+            triggered: false,
+            usedTokens: used,
+            supersededBy: otherLive.other.id,
+            ...(hasQuotaRetryIntent ? { retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" } } : {}),
+          };
+        }
+        if (otherLive === undefined) {
+          return {
+            stage: "capped-retry",
+            triggered: false,
+            usedTokens: used,
+            ...(hasQuotaRetryIntent ? { cappedRetryPending: true, recheckInMs: cappedRetryMs, retryAttempt: retryState.count } : {}),
+          };
+        }
+      }
       // A spawn some other stage started (self, auto-250, hard-300, or one in flight for this slot) owns the handoff. A write
       // prompt or a finished slot is not a successor (H2: a lead asked to write its packet whose provider then capped can never
       // write it): those stand the capped path down only while a live successor exists.
@@ -3632,17 +3728,66 @@ export function createLeadHandoffCoordinator(deps = {}) {
         selfHandedOff.has(lead.id) || autoHandedOff250.has(lead.id) || forced300.has(lead.id) || inFlightBySlot.has(slotKey) ||
         labels["handoff-auto-250"] === "1" || labels["handoff-hard-300"] === "1";
       const handoffAsked = writePrompted250.has(lead.id) || labels["handoff-write-prompted"] === "1" || completedBySlot.has(slotKey);
-      const failedAt = cappedFailedAt.get(lead.id);
-      const cap = !otherSpawn && !(failedAt && Date.now() - failedAt < CAPPED_RETRY_MS) && (used >= flagTokens || quotaExit || recoveredCappedOrphan)
+      const now = nowMs();
+      const memFailedAt = cappedFailedAt.get(lead.id);
+      const durableFailedAt = retryState?.atMs;
+      const failedAt = Number.isFinite(durableFailedAt)
+        ? (Number.isFinite(memFailedAt) ? Math.max(memFailedAt, durableFailedAt) : durableFailedAt)
+        : (Number.isFinite(memFailedAt) ? memFailedAt : NaN);
+      const inCooldown = Number.isFinite(failedAt) && now - failedAt < cappedRetryMs;
+      if (inCooldown && (hasQuotaRetryIntent || quotaExit)) {
+        const remaining = Math.max(10, cappedRetryMs - (now - failedAt));
+        return {
+          stage: "capped-retry",
+          triggered: false,
+          usedTokens: used,
+          cappedRetryPending: true,
+          recheckInMs: remaining,
+          retryAttempt: retryState?.count ?? 1,
+        };
+      }
+      if (hasQuotaRetryIntent && !quotaExit && retryState.count >= cappedRetryMaxAttempts) {
+        cappedFailedAt.delete(lead.id);
+        await clearCappedRetry("capped retry exhausted");
+        try {
+          appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: `lead-capped-retry-exhausted agent=${lead.id} attempts=${retryState.count}` });
+        } catch { /* logging never blocks */ }
+        return {
+          stage: "capped-retry",
+          triggered: false,
+          usedTokens: used,
+          cappedRetryExhausted: true,
+          retryAttempt: retryState.count,
+          retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" },
+        };
+      }
+      const cap = !otherSpawn && !inCooldown && (used >= flagTokens || quotaExit || hasQuotaRetryIntent || recoveredCappedOrphan)
         ? (typeof deps.leadCapped === "function" ? deps.leadCapped(lead) : leadProviderCapped(lead, capOptions(), deps.profilesPath))
         : null;
-      if (cap?.capped && (!handoffAsked || (await cappedSuccessorOf(lead, slotKey)) === null)) {
+      // Once durable quota-recovery intent exists for an errored or quota-closed lead, even if its own provider cleared
+      // during cooldown it still needs a successor to resume; an active/idle lead whose own provider cleared cancels intent.
+      const ownProviderClearedForLive = hasQuotaRetryIntent && !quotaExit && !otherSpawn && !inCooldown && cap && !cap.capped &&
+        lead.status !== "closed" && lead.status !== "error";
+      if (ownProviderClearedForLive) {
+        cappedFailedAt.delete(lead.id);
+        await clearCappedRetry("capped retry clear (provider recovered)");
+        return {
+          stage: "none",
+          triggered: false,
+          usedTokens: used,
+          retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" },
+        };
+      }
+      const shouldSpawnCapped = Boolean(
+        cap?.capped || (hasQuotaRetryIntent && !otherSpawn && !inCooldown && (lead.status === "closed" || lead.status === "error")),
+      );
+      if (shouldSpawnCapped && (!handoffAsked || (await cappedSuccessorOf(lead, slotKey)) === null)) {
         // r3 (H1): the process-wide claim, taken synchronously (no await since the checks above) and before the stamp is visible:
         // a second coordinator that reads the stamp, or races this one to it, sees a spawn in flight and stands down.
         if (sharedCappedClaims.has(lead.id)) return { stage: "capped", triggered: false, usedTokens: used, inFlight: true };
         const claim = {};
         sharedCappedClaims.set(lead.id, claim);
-        const claimAt = new Date(Date.now()).toISOString();
+        const claimAt = new Date(nowMs()).toISOString();
         const flagPatch = used >= flagTokens ? { "handoff-flagged": "1" } : {};
         let stamped = false;
         cappedHandedOff.add(lead.id);
@@ -3657,7 +3802,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
             return { stage: "changed", triggered: false, usedTokens: used };
           }
           try {
-            appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: `lead-capped-handoff agent=${lead.id} provider=${lead.provider ?? "?"} used=${used} reason=${cap.reason ?? "capped"} -> successor` });
+            appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: `lead-capped-handoff agent=${lead.id} provider=${lead.provider ?? "?"} used=${used} reason=${cap?.reason ?? "quota-recovery"} -> successor` });
           } catch { /* logging never blocks the handoff */ }
           try {
             const spawned = await spawnSuccessor({
@@ -3667,17 +3812,70 @@ export function createLeadHandoffCoordinator(deps = {}) {
               forceSynthesize: true,
             });
             cappedFailedAt.delete(lead.id);
-            return { stage: "capped", triggered: true, usedTokens: used, reason: cap.reason, ...spawned };
+            if (hasQuotaRetryIntent) await clearCappedRetry("capped retry clear (succeeded)");
+            return {
+              stage: "capped",
+              triggered: true,
+              usedTokens: used,
+              reason: cap?.reason ?? "quota-recovery",
+              ...(hasQuotaRetryIntent ? { retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" } } : {}),
+              ...spawned,
+            };
           } catch (err) {
             cappedHandedOff.delete(lead.id);
-            cappedFailedAt.set(lead.id, Date.now());
-            // M1: compare-and-clear on the stamp this evaluation wrote. A write that fails or loses the compare leaves the stamp:
-            // the next evaluation finds it with no successor (above), clears it and retries once CAPPED_RETRY_MS is up.
-            const unstamped = await patchLeadLabels(lead, { [CAPPED_HANDOFF_LABEL]: "", [CAPPED_HANDOFF_AT_LABEL]: "" }, {
+            const failNow = nowMs();
+            cappedFailedAt.set(lead.id, failNow);
+            const retainRetry = (quotaExit || hasQuotaRetryIntent) && isAllCappedSpawnError(err);
+            const nextCount = (retryState?.count ?? 0) + 1;
+            const exhausted = retainRetry && nextCount >= cappedRetryMaxAttempts;
+            const retryIso = new Date(failNow).toISOString();
+            const retryPatch = retainRetry
+              ? (exhausted
+                ? { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "" }
+                : { [CAPPED_RETRY_AT_LABEL]: retryIso, [CAPPED_RETRY_COUNT_LABEL]: String(nextCount) })
+              : {};
+            // M1: compare-and-clear on the stamp this evaluation wrote, atomically persisting durable recovery intent when
+            // all routes are capped. A write that fails or loses the compare (e.g. lead retired/archived mid-flight) leaves
+            // no new retry intent.
+            const unstamped = await patchLeadLabels(lead, { [CAPPED_HANDOFF_LABEL]: "", [CAPPED_HANDOFF_AT_LABEL]: "", ...retryPatch }, {
               pin: { [CAPPED_HANDOFF_LABEL]: ["1"], [CAPPED_HANDOFF_AT_LABEL]: [claimAt] }, what: "capped un-stamp",
             }).catch((e) => { console.warn(`[vibesquad] capped un-stamp ${lead.id}: ${e?.message ?? e}`); return false; });
-            labels = { ...labels, ...flagPatch, [CAPPED_HANDOFF_LABEL]: unstamped ? "" : "1", [CAPPED_HANDOFF_AT_LABEL]: unstamped ? "" : claimAt };
+            labels = {
+              ...labels,
+              ...flagPatch,
+              [CAPPED_HANDOFF_LABEL]: unstamped ? "" : "1",
+              [CAPPED_HANDOFF_AT_LABEL]: unstamped ? "" : claimAt,
+              ...(unstamped ? retryPatch : {}),
+            };
             console.warn(`[vibesquad] capped lead handoff ${lead.id}: ${err?.message ?? err}${unstamped ? "" : " (stamp left: recovered on the next evaluation)"}`);
+            if (retainRetry) {
+              if (exhausted) {
+                try {
+                  appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: `lead-capped-retry-exhausted agent=${lead.id} attempts=${nextCount}` });
+                } catch { /* logging never blocks */ }
+                return {
+                  stage: "capped-retry",
+                  triggered: false,
+                  usedTokens: used,
+                  cappedRetryExhausted: true,
+                  retryAttempt: nextCount,
+                  reason: err?.message ?? "all-capped",
+                  ...(unstamped ? { retryLabels: retryPatch } : {}),
+                };
+              }
+              if (unstamped) {
+                return {
+                  stage: "capped-retry",
+                  triggered: false,
+                  usedTokens: used,
+                  cappedRetryPending: true,
+                  recheckInMs: cappedRetryMs,
+                  retryAttempt: nextCount,
+                  reason: err?.message ?? "all-capped",
+                  retryLabels: retryPatch,
+                };
+              }
+            }
             // falls through to the unchanged ladder below
           }
         } finally {
