@@ -2418,7 +2418,7 @@ async function specialistLifecycleOpts(opts) {
     ...(guardedArchive ? { archiveAgent: guardedArchive } : {}),
     appendLog: async (entry) => {
       try {
-        const type = entry.type === "specialist-team-opened" ? "metric" : entry.type;
+        const type = entry.type === "done" ? "done" : "metric";
         await rawAppendLog(
           {
             teamId: entry.team,

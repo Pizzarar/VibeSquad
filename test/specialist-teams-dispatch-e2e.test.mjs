@@ -350,7 +350,8 @@ test("real One Chat HTTP scheduler entrypoint drives two concurrent specialist t
   const doneB = logRows.find((r) => r.type === "done" && r.text.includes(teamBId) && r.text.includes("closed [completed]"));
   assert.ok(doneB, "Team B completion history logged");
   assert.equal(doneB.silent, true, "scheduler Team B completion history [done] line must be silent: true (M3)");
-  assert.ok(logRows.some((r) => r.type === "decision" && r.text.includes(teamFail.id) && r.text.includes("closed [failed]")));
+  assert.ok(logRows.some((r) => r.type === "metric" && r.text.includes(teamFail.id) && r.text.includes("closed [failed]")));
+  assert.equal(logRows.some((r) => r.type === "decision" && r.text.includes(teamFail.id)), false, "failed team close must never emit decision (M1)");
   assert.ok(
     teamLogRows.filter((r) => r.type === "done" && r.agent === "scheduler").every((r) => r.silent === true),
     "team log mirrors silent: true on scheduler team completion history lines",

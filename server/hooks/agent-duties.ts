@@ -60,6 +60,8 @@ import {
 import { assertTeamCanStart } from "../teams-file.mjs";
 import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import {
+  findOpenSpecialistTeamForAgent,
+  getSpecialistTeam,
   isOneChatSpecialistScope,
   recordChatDelegationOutcome,
   recordChatDelegationSpawn,
@@ -4579,7 +4581,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     const specialistLogAppend = (entry: any) => {
       const teamId = teamIdOf(entry.team, currentTeams());
-      const type = entry.type === "specialist-team-opened" ? "metric" : entry.type;
+      const type = entry.type === "done" ? "done" : "metric";
       appendLog(teamId, {
         agent: "plugin",
         lane: entry.lane || teamId,
@@ -7854,7 +7856,48 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const releaseDispatch = async ({ agentId, failed }: { agentId: string; failed?: boolean }) => {
       await slots.finish(agentId, Boolean(failed)).catch(e => log(`dispatch release failed: ${e}`));
     };
-    stops.push(server.on("agent.archived" as any, releaseDispatch));
+    const handleArchivedSpecialist = async ({ agent, agentId, failed }: { agent?: any; agentId?: string; failed?: boolean }) => {
+      const id = String(agentId || agent?.id || "").trim();
+      if (id) await releaseDispatch({ agentId: id, failed });
+      if (!id || !paseoApi) return;
+      await trackSpecialistWork((async () => {
+        const s = agent?.labels ? (agent as AgentSnap) : await snap(paseoApi, id).catch(() => null);
+        if (!s) return;
+        const labels = s.labels ?? {};
+        if (isDigestAgent(labels) || effectiveAgentRole({ labels }) !== "worker") return;
+        if (String(labels["vs.scheduler-attempt"] ?? "").trim()) return;
+        const spScope = specialistScopeFor(labels, s.cwd);
+        if (!spScope) return;
+        const team = (labels.specialistTeam ? getSpecialistTeam(spScope, labels.specialistTeam, { homeDir: baseDir() }) : null)
+          ?? findOpenSpecialistTeamForAgent(spScope, id, { homeDir: baseDir() });
+        if (!team || team.state === "closed") return;
+        const member = team.members.find((m: any) => m.agentId === id || m.memberId === id);
+        if (!member || member.status === "done") return;
+        const st = String(s.status ?? "").trim().toLowerCase();
+        const archivedStatus = member.status === "failed" || st === "error" || st === "failed" ? "failed" : "cancelled";
+        await recordChatDelegationOutcome(
+          spScope,
+          id,
+          {
+            status: archivedStatus,
+            summary: archivedStatus === "failed"
+              ? String(member.summary || (s as any).lastError || "worker archived after failure")
+              : "worker archived without done report",
+            final: true,
+          },
+          {
+            homeDir: baseDir(),
+            specialistTeamId: team.id,
+            archiveWorkers: archivedStatus !== "failed",
+            archiveAgent: archivedStatus !== "failed"
+              ? (otherId: string) => closeFinishedWorker(paseoApi!, otherId, { rethrowArchiveError: true })
+              : undefined,
+            appendLog: specialistLogAppend,
+          },
+        );
+      })().catch((e: unknown) => log(`specialist-team archive settle failed for ${id}: ${e}`)));
+    };
+    stops.push(server.on("agent.archived" as any, handleArchivedSpecialist));
     stops.push(server.on("agent.closed" as any, releaseDispatch));
 
     // ---- agent.created: auto-label, antigravity everyone-layer, first dispatch
@@ -8519,23 +8562,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       stops.push(server.on("agent.abandoned" as any, async ({ agentId }: { agentId: string }) => {
         await slots.finish(agentId, true).catch(e => log(`dispatch release failed: ${e}`));
         if (paseoApi && agentId) {
-          const s = await snap(paseoApi, agentId).catch(() => null);
-          const labels = s?.labels ?? {};
-          if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
-            const spScope = specialistScopeFor(labels, s?.cwd);
-            if (spScope) {
-              await recordChatDelegationOutcome(
-                spScope,
-                agentId,
-                { status: "failed", summary: "worker abandoned" },
-                {
-                  homeDir: baseDir(),
-                  specialistTeamId: labels.specialistTeam,
-                  appendLog: specialistLogAppend,
-                },
-              );
+          await trackSpecialistWork((async () => {
+            const s = await snap(paseoApi!, agentId).catch(() => null);
+            const labels = s?.labels ?? {};
+            if (!String(labels["vs.scheduler-attempt"] ?? "").trim()) {
+              const spScope = specialistScopeFor(labels, s?.cwd);
+              if (spScope) {
+                await recordChatDelegationOutcome(
+                  spScope,
+                  agentId,
+                  { status: "failed", summary: "worker abandoned", final: true },
+                  {
+                    homeDir: baseDir(),
+                    specialistTeamId: labels.specialistTeam,
+                    archiveWorkers: false,
+                    appendLog: specialistLogAppend,
+                  },
+                );
+              }
             }
-          }
+          })().catch((e: unknown) => log(`specialist-team abandoned settle failed for ${agentId}: ${e}`)));
         }
       }));
     } catch {
@@ -9301,8 +9347,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     type DoneAuthorKind = "digest" | "manager" | "system" | "other";
-    const SYSTEM_DONE_AUTHORS = new Set(["plugin", "scheduler", "you", "server", "vibesquad-server"]);
+    const SYSTEM_DONE_AUTHORS = new Set(["plugin", "scheduler", "server", "vibesquad-server"]);
     const VERDICT_RE = new RegExp(`^\\s*(?:UNVERIFIED\\b.*?:\\s*)?${VERDICT_PREFIX_SRC}(?:PASS|FAIL|NO-VERDICT)\\b`);
+    const DONE_AUTHOR_CACHE_TTL_MS = 60_000;
+    const DONE_AUTHOR_CACHE_MAX = 500;
+    const doneAuthorKindCache = new Map<string, { kind: DoneAuthorKind; at: number }>();
+
+    function cacheDoneAuthorKind(id: string, kind: DoneAuthorKind, now = Date.now()) {
+      if (doneAuthorKindCache.size >= DONE_AUTHOR_CACHE_MAX) {
+        const oldest = doneAuthorKindCache.keys().next().value;
+        if (oldest !== undefined) doneAuthorKindCache.delete(oldest);
+      }
+      doneAuthorKindCache.set(id, { kind, at: now });
+    }
 
     async function classifyDoneAuthorWithLookup(
       id: string,
@@ -9310,7 +9367,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       entry?: LogEntry,
     ): Promise<DoneAuthorKind> {
       const cleanId = String(id ?? "").trim();
-      if (!cleanId || SYSTEM_DONE_AUTHORS.has(cleanId.toLowerCase())) return "system";
+      const lowerId = cleanId.toLowerCase();
+      if (!cleanId || SYSTEM_DONE_AUTHORS.has(lowerId)) return "system";
+      // Owner ("you") done lines carrying a verdict credit their refs (live and restart parity).
+      if (lowerId === "you") return "other";
       const s = await lookup(cleanId).catch(() => null);
       if (s) {
         const labels = s.labels ?? {};
@@ -9341,15 +9401,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     function noteWorkerDone(entry: LogEntry, epochs?: Map<string, number>) {
       // Live/restart parity with indexDoneEntries:
       // - The author itself is always eligible (non-worker roles fall out in closeFinishedWorker / recordSpecialistReportOutcome).
-      // - Referenced ids (`refs`) are credited ONLY when the author is a digest agent, or a non-manager ("other") whose text
-      //   starts with a verdict prefix. A lead/Buddy/Overlord (or retired manager / system author) `done` line that merely refs
-      //   a worker must never close an active worker or mask a FAIL.
+      // - Referenced ids (`refs`) are credited ONLY when the author is a digest agent, or a non-manager ("other", including
+      //   owner "you") whose text starts with a verdict prefix. A lead/Buddy/Overlord (or retired manager / system author) `done`
+      //   line that merely refs a worker must never close an active worker or mask a FAIL.
       const author = String(entry.agent ?? "").trim();
-      const ownIds = author && !SYSTEM_DONE_AUTHORS.has(author.toLowerCase()) ? [author] : [];
+      const authorLower = author.toLowerCase();
+      const ownIds = author && authorLower !== "you" && !SYSTEM_DONE_AUTHORS.has(authorLower) ? [author] : [];
       const extraRefs = [...new Set(
         (entry.refs ?? [])
           .map((x) => String(x ?? "").trim())
-          .filter((x) => x && x !== author && !SYSTEM_DONE_AUTHORS.has(x.toLowerCase())),
+          .filter((x) => x && x !== author && x.toLowerCase() !== "you" && !SYSTEM_DONE_AUTHORS.has(x.toLowerCase())),
       )];
       const summary = String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
       const isFail = entryReportsFailure(entry);
@@ -9386,13 +9447,34 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
       if (ownIds.length) applyIds(ownIds, epochs);
       if (!extraRefs.length) return;
+      if (!author || SYSTEM_DONE_AUTHORS.has(authorLower)) return;
+      if (authorLower === "you") {
+        if (doneRefsCredited("other", entry)) applyIds(extraRefs, epochs);
+        return;
+      }
+      const now = Date.now();
+      const cached = doneAuthorKindCache.get(author);
+      if (cached && now - cached.at < DONE_AUTHOR_CACHE_TTL_MS) {
+        if (doneRefsCredited(cached.kind, entry)) applyIds(extraRefs, epochs);
+        return;
+      }
       const api = paseoApi;
       if (!api) return; // fail closed without a roster to verify author kind
       const refEpochs = epochs ?? new Map(extraRefs.map((id) => [id, turnEpoch.get(id) ?? 0] as const));
       void trackSpecialistWork(
         (async () => {
-          const kind = await classifyDoneAuthorWithLookup(author, (id) => snap(api, id), entry);
+          let sawSnap = false;
+          const kind = await classifyDoneAuthorWithLookup(
+            author,
+            async (id) => {
+              const s = await snap(api, id);
+              if (s) sawSnap = true;
+              return s;
+            },
+            entry,
+          );
           if (lifetime.signal.aborted) return;
+          if (sawSnap || kind === "manager") cacheDoneAuthorKind(author, kind);
           if (!doneRefsCredited(kind, entry)) return;
           applyIds(extraRefs, refEpochs);
         })().catch((e: unknown) => log(`noteWorkerDone author check failed for ${author}: ${e}`)),
