@@ -715,6 +715,7 @@ test("both mixed override directions: One Chat project with Classic lane/hub ove
         lanes: [
           { id: "proj-a", name: "Proj A Hub", hub: true, controller: "classic" },
           { id: "ui", name: "UI" },
+          { id: "billing", name: "Billing", controller: "one-chat" },
           { id: "art", name: "Art", aliases: ["artwork"], controller: "classic" },
         ],
       },
@@ -733,15 +734,20 @@ test("both mixed override directions: One Chat project with Classic lane/hub ove
     folders: [{ name: "Sleep", asleep: true }],
   };
   const agents = new Map([
-    // Direction A
+    // Direction A (project-wide One Chat: non-hub persistent seats stay retired even with explicit lane controller="one-chat")
     ["rn-a-hub-buddy", { id: "rn-a-hub-buddy", status: "idle", labels: { team: "proj-a", lane: "proj-a", role: "brainstorm" } }],
     ["rn-a-ui-lead", { id: "rn-a-ui-lead", status: "idle", labels: { team: "proj-a", lane: "ui", role: "lead" } }],
+    ["rn-a-billing-lead", { id: "rn-a-billing-lead", status: "idle", labels: { team: "proj-a", lane: "billing", role: "lead" } }],
     ["rn-a-art-alias", { id: "rn-a-art-alias", status: "idle", labels: { team: "proj-a", lane: "artwork", role: "lead" } }],
-    // Direction B
+    // Direction B (Classic project with explicit lane-only One Chat: live feature lead fires, retired/Buddy/former suppressed)
     ["rn-b-hub-lead", { id: "rn-b-hub-lead", status: "idle", labels: { team: "proj-b", lane: "proj-b", role: "lead" } }],
     ["rn-b-hub-buddy", { id: "rn-b-hub-buddy", status: "idle", labels: { team: "proj-b", lane: "proj-b", role: "brainstorm" } }],
     ["rn-b-hub-former", { id: "rn-b-hub-former", status: "idle", labels: { team: "proj-b", lane: "proj-b", role: "former-lead" } }],
     ["rn-b-ui-lead", { id: "rn-b-ui-lead", status: "idle", labels: { team: "proj-b", lane: "ui", role: "lead" } }],
+    ["rn-b-ui-buddy", { id: "rn-b-ui-buddy", status: "idle", labels: { team: "proj-b", lane: "ui", role: "brainstorm" } }],
+    ["rn-b-ui-former", { id: "rn-b-ui-former", status: "idle", labels: { team: "proj-b", lane: "ui", role: "former-lead" } }],
+    ["rn-b-ui-archived", { id: "rn-b-ui-archived", status: "closed", archivedAt: clock.t - 1000, labels: { team: "proj-b", lane: "ui", role: "lead" } }],
+    ["rn-b-ui-stray-spec", { id: "rn-b-ui-stray-spec", status: "idle", labels: { team: "proj-b", lane: "ui", role: "lead", specialistTeam: "stm_2_999999" } }],
     ["rn-b-ui-spec", { id: "rn-b-ui-spec", status: "idle", labels: { team: "proj-b", lane: "ui", role: "worker", specialistTeam: "stm_2_123456", specialistRole: "implementer" } }],
     ["rn-b-art-lead", { id: "rn-b-art-lead", status: "idle", labels: { team: "proj-b", lane: "art", role: "lead" } }],
     ["rn-b-art-buddy", { id: "rn-b-art-buddy", status: "idle", labels: { team: "proj-b", lane: "art", role: "brainstorm" } }],
@@ -764,12 +770,20 @@ test("both mixed override directions: One Chat project with Classic lane/hub ove
     "rn-b-art-buddy",
     "rn-b-art-lead",
     "rn-b-hub-lead",
+    "rn-b-ui-lead",
     "rn-b-ui-spec",
   ]);
+  const optsByAgent = new Map(backend.calls.map((c) => [c[1], c[3]]));
+  assert.deepEqual(optsByAgent.get("rn-b-ui-lead"), { serverPing: true, skipRedirect: true }, "lane-only One Chat lead does not use Classic redirect");
+  assert.deepEqual(optsByAgent.get("rn-b-art-lead"), { serverPing: true }, "Classic sibling lane keeps Classic redirect");
   assert.equal(store.logs(ids["rn-a-ui-lead"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-a-billing-lead"].id)[0].skipped, "legacy-one-chat");
   assert.equal(store.logs(ids["rn-b-hub-buddy"].id)[0].skipped, "legacy-one-chat");
   assert.equal(store.logs(ids["rn-b-hub-former"].id)[0].skipped, "legacy-one-chat");
-  assert.equal(store.logs(ids["rn-b-ui-lead"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-ui-buddy"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-ui-former"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-ui-archived"].id)[0].skipped, "legacy-one-chat");
+  assert.equal(store.logs(ids["rn-b-ui-stray-spec"].id)[0].skipped, "legacy-one-chat");
 });
 
 test("fallback identity: cwd-only lane path, cwd-only team root, parent chain, and listAgents meta.labels fallback", async () => {
@@ -1168,4 +1182,118 @@ test("Classic successor scope guard: rejects redirect for faulted registry, ambi
   await store.tick();
   const faultedOpts = new Map(backend.calls.map((c) => [c[1], c[3]]));
   assert.deepEqual(faultedOpts.get("rn-valid-classic"), { serverPing: true, skipRedirect: true }, "faulted registry fails closed on redirect");
+});
+
+test("explicit lane-only One Chat in Classic project vs project-wide One Chat: preserves lane feature lead + live specialists, suppresses Buddy/retired/closed, upgrades to project-wide retirement without resurrecting seats, and rolls back cleanly", async () => {
+  const home = mkHome();
+  const clock = { t: Date.UTC(2026, 5, 1, 12, 0, 0) };
+  let cfg = {
+    teams: [
+      {
+        id: "vs",
+        name: "VS",
+        controller: "classic",
+        lanes: [
+          { id: "vs", name: "VS Hub", hub: true },
+          { id: "feature-wave", name: "Feature Wave", controller: "one-chat" },
+          { id: "art", name: "Art" },
+        ],
+      },
+    ],
+    folders: [{ name: "Sleep", asleep: true }],
+  };
+
+  const opened = await dispatchSpecialistTeam(
+    { teamId: "vs", laneId: "feature-wave" },
+    {
+      name: "fw-spec-team",
+      members: [{ role: "lead", profile: "Implement", title: "FW Spec Lead", agentId: "rn-fw-spec-lead" }],
+    },
+    { homeDir: home, now: () => clock.t },
+  );
+  const specTeamId = opened.team.id;
+
+  const agents = new Map([
+    ["rn-hub-lead", { id: "rn-hub-lead", status: "idle", labels: { team: "vs", lane: "vs", role: "lead" } }],
+    ["rn-fw-lead", { id: "rn-fw-lead", status: "idle", labels: { team: "vs", lane: "feature-wave", role: "lead" } }],
+    ["rn-fw-buddy", { id: "rn-fw-buddy", status: "idle", labels: { team: "vs", lane: "feature-wave", role: "brainstorm" } }],
+    ["rn-fw-spec-lead", { id: "rn-fw-spec-lead", status: "idle", labels: { team: "vs", lane: "feature-wave", role: "lead", specialistTeam: specTeamId, specialistRole: "lead" } }],
+    ["rn-art-lead", { id: "rn-art-lead", status: "idle", labels: { team: "vs", lane: "art", role: "lead" } }],
+  ]);
+
+  const backend = makeFixtureBackend(agents);
+  const store = createSchedulesStore({ home, backend, now: () => clock.t, teamsConfig: () => cfg });
+
+  const sHub = store.create({ prompt: "hub", cadence: every, target: { type: "agent", agentId: "rn-hub-lead" } });
+  const sFwLead = store.create({ prompt: "fw lead", cadence: every, target: { type: "agent", agentId: "rn-fw-lead" } });
+  const sFwSelf = store.create({ prompt: "fw self beat", cadence: every, target: { type: "self", agentId: "rn-fw-lead" } });
+  const sFwBuddy = store.create({ prompt: "fw buddy", cadence: every, maxRuns: 1, target: { type: "agent", agentId: "rn-fw-buddy" } });
+  const sFwSpec = store.create({ prompt: "fw spec", cadence: every, target: { type: "agent", agentId: "rn-fw-spec-lead" } });
+  const sArt = store.create({ prompt: "art", cadence: every, target: { type: "agent", agentId: "rn-art-lead" } });
+
+  // 1) Classic project with explicit lane-only One Chat on feature-wave:
+  //    feature-wave live lead (agent + self) and live specialist fire with skipRedirect:true;
+  //    feature-wave Buddy is suppressed; Classic art and hub leads preserve Classic redirect.
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(
+    backend.calls.map((c) => `${c[1]}:${c[2]}`).sort(),
+    ["rn-art-lead:art", "rn-fw-lead:fw lead", "rn-fw-lead:fw self beat", "rn-fw-spec-lead:fw spec", "rn-hub-lead:hub"],
+  );
+  const opts1 = new Map(backend.calls.map((c) => [`${c[1]}:${c[2]}`, c[3]]));
+  assert.deepEqual(opts1.get("rn-fw-lead:fw lead"), { serverPing: true, skipRedirect: true });
+  assert.deepEqual(opts1.get("rn-fw-lead:fw self beat"), { serverPing: true, skipRedirect: true });
+  assert.deepEqual(opts1.get("rn-fw-spec-lead:fw spec"), { serverPing: true, skipRedirect: true });
+  assert.deepEqual(opts1.get("rn-art-lead:art"), { serverPing: true });
+  assert.equal(store.logs(sFwBuddy.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.get(sFwBuddy.id).runCount, 0);
+
+  // 2) Upgrade project to project-wide One Chat: non-hub feature-wave lead is now retired (no legacy seat resurrection),
+  //    while hub lead and demonstrably live temporary specialist still fire.
+  backend.calls.length = 0;
+  cfg = {
+    ...cfg,
+    teams: [{ ...cfg.teams[0], controller: "one-chat" }],
+  };
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(backend.calls.map((c) => c[1]).sort(), ["rn-fw-spec-lead", "rn-hub-lead"]);
+  assert.equal(store.logs(sFwLead.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.logs(sFwSelf.id).at(-1).skipped, "legacy-one-chat");
+  assert.equal(store.logs(sArt.id).at(-1).skipped, "legacy-one-chat");
+
+  // 3) Close specialist team: specialist lead is immediately suppressed under project-wide One Chat.
+  await closeSpecialistTeam({ teamId: "vs", laneId: "feature-wave" }, specTeamId, { outcome: "completed", summary: "done" }, { homeDir: home, now: () => clock.t });
+  backend.calls.length = 0;
+  clock.t += 60_000;
+  await store.tick();
+  assert.deepEqual(backend.calls.map((c) => c[1]), ["rn-hub-lead"]);
+  assert.equal(store.logs(sFwSpec.id).at(-1).skipped, "legacy-one-chat");
+
+  // 4) Rollback to Classic (removing lane One Chat override too): pending one-off Buddy resumes and completes,
+  //    and Classic successor redirect is restored on art and feature-wave leads.
+  backend.calls.length = 0;
+  cfg = {
+    ...cfg,
+    teams: [
+      {
+        id: "vs",
+        name: "VS",
+        controller: "classic",
+        lanes: [
+          { id: "vs", name: "VS Hub", hub: true },
+          { id: "feature-wave", name: "Feature Wave" },
+          { id: "art", name: "Art" },
+        ],
+      },
+    ],
+  };
+  clock.t += 60_000;
+  await store.tick();
+  assert.ok(backend.calls.some((c) => c[1] === "rn-fw-buddy"), "pending one-off Buddy resumes after rollback");
+  assert.equal(store.get(sFwBuddy.id).status, "completed");
+  const opts4 = new Map(backend.calls.map((c) => [`${c[1]}:${c[2]}`, c[3]]));
+  assert.deepEqual(opts4.get("rn-fw-lead:fw lead"), { serverPing: true }, "Classic redirect restored on feature-wave after rollback");
+  assert.deepEqual(opts4.get("rn-art-lead:art"), { serverPing: true }, "Classic redirect restored on art after rollback");
+  assert.equal(store.get(sHub.id).status, "active");
 });

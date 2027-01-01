@@ -14,6 +14,7 @@ import {
   findLaneInRegistry,
   isDigestAgent,
   isHubLane,
+  isLiveAgent,
   isRetiredAgent,
   isRetiredRole,
   pathHasSegments,
@@ -376,9 +377,10 @@ export function canRouteClassicSuccessor(target, teamsCfg) {
  * target points at a legacy persistent seat or former role under One Chat.
  *
  * Returns `null` when allowed, or `{ reason, team, lane, role, message }` when suppressed.
- * Preserves actual live project leads (hub lane or project-only One Chat scope), demonstrably live
- * temporary specialists in open specialist teams, digest agents, workers, explicit Classic
- * overrides, and Classic/faulted registries.
+ * Preserves actual live project leads (hub lane or project-only One Chat scope), live lane leads in
+ * explicit lane-only One Chat overrides within a Classic project, demonstrably live temporary
+ * specialists in open specialist teams, digest agents, workers, explicit Classic overrides, and
+ * Classic/faulted registries. Under project-wide One Chat, non-hub persistent seats stay retired.
  */
 export function classifyLegacyOneChatScheduleWake(target, teamsCfg, opts = {}) {
   if (!target || (target.type !== "agent" && target.type !== "self")) return null;
@@ -397,9 +399,10 @@ export function classifyLegacyOneChatScheduleWake(target, teamsCfg, opts = {}) {
   const teamHit = resolveTeam(reg, teamId);
   if (teamHit.kind !== "found") return null;
   const team = teamHit.team;
+  const projectController = projectControllerOf(team.id, reg);
   const normalizedAgent = target.agent && !target.agent.labels ? { ...target.agent, labels } : target.agent;
   const hasSpecialistLabel = Boolean(String(labels.specialistTeam ?? "").trim() || String(labels.specialistRole ?? "").trim());
-  const isLiveProjectLead = role === "lead" && !hasSpecialistLabel && !isRetiredAgent(normalizedAgent);
+  const isLiveLead = role === "lead" && !hasSpecialistLabel && isLiveAgent(normalizedAgent);
   const homeDir = opts?.homeDir ?? null;
 
   if (laneId) {
@@ -408,7 +411,7 @@ export function classifyLegacyOneChatScheduleWake(target, teamsCfg, opts = {}) {
       if (effectiveLaneController(laneHit.team, laneHit.lane) !== "one-chat") return null;
       if (isDemonstrablyLiveTemporarySpecialist(target, laneHit.team, laneHit.lane.id, homeDir)) return null;
       if (isHubLane(laneHit.team, laneHit.lane)) {
-        if (isLiveProjectLead) return null;
+        if (isLiveLead) return null;
         return {
           reason: "legacy-one-chat-hub-seat",
           team: laneHit.team.id,
@@ -417,6 +420,10 @@ export function classifyLegacyOneChatScheduleWake(target, teamsCfg, opts = {}) {
           message: `suppressed stale legacy ${role} wake in hub ${laneHit.team.id}/${laneHit.lane.id} (one-chat active)`,
         };
       }
+      // Explicit lane-only One Chat in a Classic project preserves that lane's live One Chat feature
+      // lead (matching one-chat-continuity.mjs). Under project-wide One Chat, non-hub persistent
+      // seats are retired and never resurrected (only demonstrably live temporary specialists above fire).
+      if (projectController !== "one-chat" && isLiveLead) return null;
       return {
         reason: "legacy-one-chat-non-hub-seat",
         team: laneHit.team.id,
@@ -427,12 +434,12 @@ export function classifyLegacyOneChatScheduleWake(target, teamsCfg, opts = {}) {
     }
     // Unregistered / removed legacy lane under project-level One Chat: preserve only the live project lead
     // or a demonstrably live temporary specialist in an open specialist team.
-    if (projectControllerOf(team.id, reg) !== "one-chat") return null;
+    if (projectController !== "one-chat") return null;
     if (isDemonstrablyLiveTemporarySpecialist(target, team, laneId, homeDir)) return null;
     const hasExplicitHub = (team.lanes ?? []).some((l) => l?.hub === true);
     const isProjectHubScope = !hasExplicitHub && laneId.toLowerCase() === team.id.toLowerCase();
     if (isProjectHubScope) {
-      if (isLiveProjectLead) return null;
+      if (isLiveLead) return null;
       return {
         reason: "legacy-one-chat-hub-seat",
         team: team.id,
@@ -452,10 +459,10 @@ export function classifyLegacyOneChatScheduleWake(target, teamsCfg, opts = {}) {
 
   // Project-only / no-lane seat under project-level One Chat: preserve only the live project lead
   // or a demonstrably live temporary specialist, unless an explicit hub lane has a Classic override.
-  if (projectControllerOf(team.id, reg) !== "one-chat") return null;
+  if (projectController !== "one-chat") return null;
   const hubLane = findHubLane(team);
   if (hubLane && effectiveLaneController(team, hubLane) !== "one-chat") return null;
-  if (isLiveProjectLead) return null;
+  if (isLiveLead) return null;
   if (isDemonstrablyLiveTemporarySpecialist(target, team, null, homeDir)) return null;
   return {
     reason: "legacy-one-chat-hub-seat",
@@ -607,8 +614,10 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     // Existing-agent schedules deliver server-initiated scheduled prompts. The seeded system audit creates a new agent above.
     // Preserve same-scope Classic successor routing when validated; block redirects for self heartbeats,
     // One Chat scopes, and any unvalidated/ambiguous/faulted scope.
-    const sendOpts = allowClassicRedirect ? { serverPing: true } : { serverPing: true, skipRedirect: true };
-    const delivered = await backend.sendAgentPrompt(tg.agentId, s.prompt, sendOpts);
+    const delivered = await backend.sendAgentPrompt(tg.agentId, s.prompt, {
+      serverPing: true,
+      ...(allowClassicRedirect ? {} : { skipRedirect: true }),
+    });
     const redirectedTo = allowClassicRedirect && delivered && typeof delivered === "object" ? delivered.redirectedTo : null;
     if (redirectedTo && redirectedTo !== tg.agentId) {
       return {
