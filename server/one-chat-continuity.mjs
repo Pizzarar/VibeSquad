@@ -27,11 +27,12 @@ import {
   resumePilotLead,
   safeSegment,
 } from "./lead-handoff.mjs";
-import { liveReplyLead, readReplyReceipt } from "./owner-replies.mjs";
+import { liveReplyLead, readReplyReceipt, withReplyLane } from "./owner-replies.mjs";
 import { quietHoursRefusal } from "./quiet-hours.mjs";
 import { ownerGone } from "./restart-records.mjs";
 import { allocateSlots, studioConfigWithEnv } from "./studio-allocator.mjs";
 import {
+  isOneChatWorkScope,
   isWorkWakeBlocked,
   projectPause,
   readSchedulerState,
@@ -273,19 +274,75 @@ function workProgressFingerprint(w) {
   ]);
 }
 
+function isProjectOnlyOneChatScope(teamId, laneId, reg) {
+  return (
+    laneControllerOf(teamId, laneId, { teams: reg }) !== "one-chat" &&
+    isOneChatWorkScope(teamId, laneId, { teams: reg })
+  );
+}
+
+function isLiveContinuityLead(agent, { teamId, laneId }, reg) {
+  if (!isOneChatWorkScope(teamId, laneId, { teams: reg })) return false;
+  if (laneControllerOf(teamId, laneId, { teams: reg }) === "one-chat") {
+    return liveReplyLead(agent, { teamId, laneId }, reg);
+  }
+  if (!agent || !isLiveAgent(agent) || effectiveAgentRole(agent) !== "lead") return false;
+  const id = resolveAgentIdentity(agent, { teams: reg, cwd: agent.cwd });
+  return !id.isOrphan && !id.teamMismatch && same(id.teamId, teamId) && same(id.laneId, laneId);
+}
+
+async function resumeProjectOnlyLead({
+  lead,
+  teamId,
+  laneId,
+  targetWork,
+  openWorkers,
+  refresh,
+  sendPrompt,
+  readFreshReg,
+  baseHome,
+}) {
+  if (effectiveAgentRole(lead) !== "lead") return;
+  const scope = { teamId, laneId, baseHome };
+  return withReplyLane(scope, async (lane) => {
+    const fresh = await refresh(lead.id);
+    const freshReg = readFreshReg();
+    if (fresh?.id !== lead.id || !isLiveContinuityLead(fresh, { teamId, laneId }, freshReg)) return;
+    if (isOwnerStopped(fresh)) return;
+    if (!lane.targetFor(lead.id).block) return;
+    const chips = laneChipsContext({
+      teamId,
+      laneId,
+      lead: fresh,
+      baseHome,
+      work: workRecordsForChips(targetWork),
+      openWorkers,
+    });
+    if (!chips) return;
+    return lane.deliver({
+      kind: "restart",
+      agent: fresh,
+      chips,
+      send: sendPrompt,
+      text: "Runtime restarted. Review the restored context without duplicating running work.\n",
+    });
+  });
+}
+
 function findHubLead(allAgents, teamId, reg) {
   const team = reg.find((t) => t?.id && same(t.id, teamId));
   if (!team) return { hubLaneId: null, hubLead: null };
   const hubDef = (team.lanes ?? []).find((l) => isHubLane(team, l));
-  if (!hubDef) return { hubLaneId: null, hubLead: null };
+  const hubLaneId = hubDef?.id ?? (isProjectOnlyOneChatScope(team.id, team.id, reg) ? team.id : null);
+  if (!hubLaneId) return { hubLaneId: null, hubLead: null };
   const hubLaneLeads = [];
   for (const a of allAgents) {
     if (!a || effectiveAgentRole(a) !== "lead") continue;
     const id = resolveAgentIdentity(a, { teams: reg, cwd: a.cwd });
-    if (id.isOrphan || !same(id.teamId, team.id) || !same(id.laneId, hubDef.id)) continue;
+    if (id.isOrphan || !same(id.teamId, team.id) || !same(id.laneId, hubLaneId)) continue;
     hubLaneLeads.push(a);
   }
-  return { hubLaneId: hubDef.id, hubLead: selectLiveLead(hubLaneLeads, allAgents) };
+  return { hubLaneId, hubLead: selectLiveLead(hubLaneLeads, allAgents) };
 }
 
 function formatEscalationPrompt({ teamId, laneId, leadId, attempts, failedAttempts = 0, stalledWork, queuedItems }) {
@@ -446,10 +503,10 @@ function buildTargets(allAgents, reg, state) {
     byLane.get(k).agents.push({ a, role: effectiveAgentRole(a) });
   }
 
-  // 1) Identify live One Chat feature leads per lane.
+  // 1) Identify live One Chat feature leads per lane (including project-only zero-lanes scope).
   const targets = new Map(); // laneKey -> { teamId, laneId, lead, laneAgents, work: [], workLanes: Set }
   for (const [k, lane] of byLane) {
-    if (laneControllerOf(lane.teamId, lane.laneId, { teams: reg }) !== "one-chat") continue;
+    if (!isOneChatWorkScope(lane.teamId, lane.laneId, { teams: reg })) continue;
     const lead = selectLiveLead(lane.agents.map((x) => x.a), allAgents);
     if (!lead) continue;
     targets.set(k, {
@@ -888,7 +945,7 @@ export function createOneChatContinuity({
         if (targets.has(targetKey)) continue;
         const [tKey, lKey] = targetKey.split("/");
         const team = teamById.get(tKey);
-        const stillOneChat = Boolean(team && laneControllerOf(team.id, lKey, { teams: reg }) === "one-chat");
+        const stillOneChat = Boolean(team && isOneChatWorkScope(team.id, lKey, { teams: reg }));
         if (!stillOneChat || !activeOneChatTeams.has(tKey)) sendFailures.delete(fk);
       }
     }
@@ -980,22 +1037,42 @@ export function createOneChatContinuity({
         let restartSendCalled = false;
         let restartSendResult = null;
         try {
-          const resumed = await resumePilotLead(
-            lead,
-            allAgents,
-            async (id) => {
-              if (checkDrained(id, teamId, homeDir, now())) return null;
-              const f = (await freshAgent(id)) ?? lead;
-              if (isOwnerStopped(f)) return null;
-              return f;
-            },
-            async (msg, sendOpts) => {
-              restartSendCalled = true;
-              restartSendResult = await send(lead.id, msg, { ...sendOpts, serverPing: true });
-              return restartSendResult;
-            },
-            { rootDir, baseHome },
-          );
+          const isProjectOnly = isProjectOnlyOneChatScope(teamId, laneId, reg);
+          const refreshLead = async (id) => {
+            if (checkDrained(id, teamId, homeDir, now())) return null;
+            const f = (await freshAgent(id)) ?? lead;
+            if (isOwnerStopped(f)) return null;
+            return f;
+          };
+          const sendRestart = async (msg, sendOpts) => {
+            restartSendCalled = true;
+            restartSendResult = await send(lead.id, msg, { ...sendOpts, serverPing: true });
+            return restartSendResult;
+          };
+          const resumed = isProjectOnly
+            ? (restartHasPending
+                ? await resumeProjectOnlyLead({
+                    lead,
+                    teamId,
+                    laneId,
+                    targetWork: target.work,
+                    openWorkers: initialOpenWorkers,
+                    refresh: refreshLead,
+                    sendPrompt: sendRestart,
+                    readFreshReg: () => {
+                      const cfg = readConfig() ?? { teams: [], folders: [] };
+                      return Array.isArray(cfg) ? cfg : (cfg.teams ?? []);
+                    },
+                    baseHome,
+                  })
+                : undefined)
+            : await resumePilotLead(
+                lead,
+                allAgents,
+                refreshLead,
+                sendRestart,
+                { rootDir, baseHome },
+              );
           if (resumed?.ok) {
             sendFailures.delete(restartFailKey);
             results.push({ teamId, laneId, leadId: lead.id, action: "restart-reply" });
@@ -1139,8 +1216,8 @@ export function createOneChatContinuity({
       const freshTeamsCfg = Array.isArray(freshFullConfig) ? { teams: freshFullConfig, folders: [] } : freshFullConfig;
 
       if (
-        laneControllerOf(teamId, laneId, { teams: freshReg }) !== "one-chat" ||
-        !liveReplyLead(fresh, { teamId, laneId }, freshReg) ||
+        !isOneChatWorkScope(teamId, laneId, { teams: freshReg }) ||
+        !isLiveContinuityLead(fresh, { teamId, laneId }, freshReg) ||
         !isWakeableLead(fresh) ||
         (fresh.pendingPermissions?.length ?? 0) > 0 ||
         fresh.requiresAttention === true ||
