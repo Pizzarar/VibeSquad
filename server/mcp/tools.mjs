@@ -12,9 +12,8 @@ import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
-import { BALANCE_ERROR_RE, VS_SERVER_SPAWN_ROUTE, VS_SERVER_SPAWN_TIMEOUT_MS, isRunnerId } from "../backend/runner-backend.mjs";
+import { VS_SERVER_SPAWN_ROUTE, VS_SERVER_SPAWN_TIMEOUT_MS, isRunnerId } from "../backend/runner-backend.mjs";
 import { underTestRunner } from "../test-guard.mjs";
-import { PAYMENT_REQUIRED } from "../../runner/provider-limit.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
 import { SERVER_DISCOVERY_FILE, SERVER_RECONNECT_DELAYS_MS, fetchWithLocalToken, localTokenPath, makeServerPortResolver, readLocalToken, readServerPort, retryOnConnRefused } from "../local-token.mjs";
@@ -29,7 +28,7 @@ import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { UI_PHASE_LABEL, isUiPhaseLabel } from "../provider-registry.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, armProvider, decideArm, readArmCaps } from "../exp6-arm.mjs";
 import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx.mjs";
-import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
+import { claimHoldNotice, holdText, laneSpawnHold, recordHoldNotice, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { quietHoursRefusal } from "../quiet-hours.mjs";
 import { OVERRIDE_REASON, OVERRIDE_AUTH_REF, PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
 import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, writerStampOf } from "../review-writer.mjs";
@@ -518,8 +517,9 @@ async function spawnWorker(ctx, args = {}) {
 
 // idea-820 (dups 660/825): a lane whose last FAIL_STREAK_MAX worker spawns failed at start is held (server/spawn-streak.mjs,
 // recorded by runner-backend handleLogEvent). A worker spawn into a held lane is refused; the first refused caller of each hold
-// writes one notice (claimHoldNotice): owner needs-you with gate "money" when the last error is a billing/credit/payment failure
-// (idea-4630 M1), otherwise a non-owner blocker to wake the lane's lead. Later callers only get the error. Lead/Buddy spawns never reach this (exempt).
+// writes one notice (claimHoldNotice): owner needs-you with gate "money" when the hold was classified as a billing/credit/payment
+// failure at failure time (idea-4630 M1, idea-4638), otherwise a non-owner blocker to wake the lane's lead. Later callers only get
+// the error. Lead/Buddy spawns never reach this (exempt).
 async function refuseOnLaneHold(ctx, { team, lane }) {
   const file = spawnStreakPath(ctx.env ?? process.env);
   const hold = laneSpawnHold({ team, lane }, { file });
@@ -527,16 +527,29 @@ async function refuseOnLaneHold(ctx, { team, lane }) {
   const text = holdText(lane, hold);
   // Only a caller that may write lane-level hold notices (lead, Buddy, owner shell) may claim the one notice:
   // workers must not spend the claim before a lead/Buddy/owner refusal records it.
-  // Billing/credit/402 failures are the owner `money` hard gate; all other holds stay non-owner `blocker` (idea-4630).
+  // Use the classification stored on the hold record at failure time (never re-match the truncated lastError text).
   const callerRole = clean(ctx.identity.role).toLowerCase();
   const canNotify = !callerAgentId(ctx) || callerRole === LEAD_ROLE || callerRole === "brainstorm";
-  const lastError = String(hold.lastError ?? "");
-  const isBillingHold = BALANCE_ERROR_RE.test(lastError) || PAYMENT_REQUIRED.test(lastError);
+  const isBillingHold = hold.billing === true;
   const notice = isBillingHold ? { type: "needs-you", text, gate: "money" } : { type: "blocker", text };
   if (canNotify && (await claimHoldNotice({ team, lane }, { file }))) {
     // The owner's shell has no lane of its own: log against the held lane. (An agent's entry is attributed by the server.)
-    try { await ctx.writeLog({ ...notice, ...(callerAgentId(ctx) ? {} : { team, lane }) }); }
+    let saved;
+    try { saved = await ctx.writeLog({ ...notice, ...(callerAgentId(ctx) ? {} : { team, lane }) }); }
     catch { await releaseHoldNotice({ team, lane }, { file }); } // L1: an unsent notice must not burn the hold's one claim; the refusal below still carries the reason
+    if (isBillingHold && saved && typeof saved === "object") {
+      try {
+        const teamId = clean(saved.team) || team;
+        const laneId = clean(saved.lane) || lane;
+        const agent = clean(saved.agent) || callerAgentId(ctx) || "you";
+        let decisionId = typeof saved.decisionId === "string" ? saved.decisionId.trim() : "";
+        if (!decisionId && saved.ts && saved.agent && saved.text) {
+          const { logItemId } = await import("../decisions.mjs");
+          decisionId = logItemId(teamId, saved);
+        }
+        if (decisionId) await recordHoldNotice({ team, lane, decisionId, agent, teamId, laneId }, { file });
+      } catch { /* best effort: the needs-you was already logged */ }
+    }
   }
   throw new Error(text);
 }
