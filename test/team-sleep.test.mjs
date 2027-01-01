@@ -688,7 +688,7 @@ test("runner resume observes Sleep for agents and permits explicit owner resumes
   assert.equal((await resume({ kind: "owner" }, "garden")).status, 200);
   assert.deepEqual(resumes, [
     { targetId: id, as: { caller: { id: activeCaller.id, token: activeCaller.token, viaServer: true } } },
-    { targetId: id, as: {} },
+    { targetId: id, as: { owner: true } },
   ]);
 }));
 
