@@ -112,6 +112,20 @@ test("role-only lead with explicit Neon-first order fails over to next eligible 
   assert.equal(capped.spawnCfg.model, "gpt-6.2-sol");
   assert.equal(capped.route.reason, "failover");
 
+  // rn-7c05806bd9fb M2: Gemini unavailable with live headroom readings where Claude has more headroom than Codex ->
+  // explicit order still picks next eligible explicit rung (codex), not higher-headroom claude.
+  const cappedWithHeadroom = roleSpawnConfig("lead", {
+    profilesPath: PROFILES_PATH,
+    usageList: [
+      { id: "antigravity-cli", status: "exhausted", usedPct: 100 },
+      { id: "codex", status: "ok", usedPct: 55, remainingPct: 45 },
+      { id: "claude", status: "ok", usedPct: 10, remainingPct: 90 },
+    ],
+  });
+  assert.equal(cappedWithHeadroom.spawnCfg.provider, "codex");
+  assert.equal(cappedWithHeadroom.spawnCfg.model, "gpt-6.2-sol");
+  assert.equal(cappedWithHeadroom.route.reason, "failover");
+
   // Model id cap ("gemini-4-neon") caps the Gemini pool and fails over to codex.
   const modelCap = roleSpawnProfile("lead", {
     profilesPath: PROFILES_PATH,
@@ -195,15 +209,31 @@ test("role-only specialists with explicit Neon-first order respect next eligible
     },
   });
 
-  // Planner & UX Review with explicit [agy, codex, claude] + Gemini capped -> codex/gpt-6.2-sol (not agy-claude).
+  // Planner & UX Review with explicit [agy, codex, claude] + Gemini capped -> codex/gpt-6.2-sol (not agy-claude),
+  // even when Claude has significantly higher live headroom than Codex.
   for (const role of ["Planner", "Implement", "Review", "UX Review"]) {
     const res = roleSpawnConfig(role, {
       profilesPath: PROFILES_PATH,
-      usageList: [{ id: "antigravity-cli", status: "exhausted", usedPct: 100 }],
+      usageList: [
+        { id: "antigravity-cli", status: "exhausted", usedPct: 100 },
+        { id: "codex", status: "ok", usedPct: 55, remainingPct: 45 },
+        { id: "claude", status: "ok", usedPct: 10, remainingPct: 90 },
+      ],
     });
     assert.equal(res.spawnCfg.provider, "codex", role);
     assert.equal(res.spawnCfg.model, "gpt-6.2-sol", role);
   }
+
+  // Soft-cap eligibility still applies on explicit chains: soft-capped codex (80% >= 70%) spills to healthy claude (10%).
+  const softSpill = roleSpawnConfig("Implement", {
+    profilesPath: PROFILES_PATH,
+    usageList: [
+      { id: "antigravity-cli", status: "exhausted", usedPct: 100 },
+      { id: "codex", status: "ok", usedPct: 80, remainingPct: 20 },
+      { id: "claude", status: "ok", usedPct: 10, remainingPct: 90 },
+    ],
+  });
+  assert.equal(softSpill.spawnCfg.provider, "claude");
 
   // Tier A independence preserved: Claude-written Review at tierA-security with Gemini capped -> codex,
   // and if codex is also capped, waits (never falls back to agy-claude or claude).
