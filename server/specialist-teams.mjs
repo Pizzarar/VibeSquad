@@ -1341,25 +1341,17 @@ function extractReportTimestamp(report) {
 }
 
 /**
- * Guard boot/recovery replay of a "done" report against overriding a newer failure:
+ * Guard boot/recovery replay of a member outcome against overriding a newer recorded outcome:
  * - Reject any explicit but unparseable, timezone-less, rollover, or conflicting timestamp.
- * - Reject when the live runner snapshot is currently in error/failed/abandoned/cancelled.
- * - When the member already has a non-running recorded outcome (failed/cancelled/blocked),
- *   require a valid report timestamp strictly newer than the member's recorded baseline
+ * - When the member already has a non-running recorded outcome (done/failed/cancelled/blocked),
+ *   require a valid replay timestamp strictly newer than the member's recorded baseline
  *   (fail closed on older, equal, missing, or ambiguous timestamps).
- * - When the member is still running, reject reports with a valid timestamp predating
- *   member.startedAt while preserving legacy untimestamped running-member reports.
+ * - When the member is still running, reject replays with a valid timestamp predating
+ *   member.startedAt while preserving legacy untimestamped running-member replays.
  */
-function isFreshDoneReplay(member, report, agent = null) {
+function isFreshOutcomeReplay(member, report) {
   const reportTs = extractReportTimestamp(report);
   if (reportTs.state === "ambiguous") return false;
-
-  if (agent && typeof agent === "object") {
-    const st = lower(agent.status);
-    if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") {
-      return false;
-    }
-  }
 
   if (member.status !== "running") {
     if (reportTs.state !== "valid") return false;
@@ -1376,6 +1368,21 @@ function isFreshDoneReplay(member, report, agent = null) {
     if (startedMs !== null && reportTs.ms < startedMs) return false;
   }
   return true;
+}
+
+/**
+ * Guard boot/recovery replay of a "done" report against overriding a newer failure:
+ * - Reject when the live runner snapshot is currently in error/failed/abandoned/cancelled.
+ * - Enforce the same strict freshness baseline as isFreshOutcomeReplay.
+ */
+function isFreshDoneReplay(member, report, agent = null) {
+  if (agent && typeof agent === "object") {
+    const st = lower(agent.status);
+    if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") {
+      return false;
+    }
+  }
+  return isFreshOutcomeReplay(member, report);
 }
 
 /**
@@ -1412,14 +1419,15 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
         const targetMember = targetTeam && targetTeam.state === "open"
           ? findMember(targetTeam, item.payload.agentId)
           : null;
-        if (targetMember && outcomeInput.status === "done") {
-          const hasOwnTs = ["ts", "reportedAt", "completedAt", "timestamp"].some(
-            (k) => k in outcomeInput && outcomeInput[k] !== undefined && outcomeInput[k] !== null,
-          );
+        if (targetMember) {
+          const hasOwnTs = outcomeInput && typeof outcomeInput === "object"
+            && ["ts", "reportedAt", "completedAt", "timestamp"].some(
+              (k) => k in outcomeInput && outcomeInput[k] !== undefined && outcomeInput[k] !== null,
+            );
           const replayReport = hasOwnTs
             ? outcomeInput
-            : { ...outcomeInput, ts: item.payload.ts ?? item.firstFailedAt };
-          if (!isFreshDoneReplay(targetMember, replayReport, null)) {
+            : { ...(outcomeInput && typeof outcomeInput === "object" ? outcomeInput : {}), ts: item.payload.ts ?? item.firstFailedAt };
+          if (!isFreshOutcomeReplay(targetMember, replayReport)) {
             ok = true;
           }
         }

@@ -4631,6 +4631,119 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       );
     };
 
+    const STRICT_REPORT_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i;
+    const parseStrictReportTsMs = (value: unknown): number => {
+      const s = String(value ?? "").trim();
+      if (!s || !STRICT_REPORT_TS_RE.test(s)) return NaN;
+      const ms = Date.parse(s);
+      return Number.isFinite(ms) ? ms : NaN;
+    };
+
+    const validateSilentSpecialistDone = async (
+      paseo: Paseo,
+      agentId: string,
+      entry: LogEntry | undefined,
+      scope: { teamId: string; laneId: string },
+      getSnap: (id: string) => Promise<AgentSnap | null>,
+      knownSnap?: AgentSnap | null,
+    ): Promise<{ agent: AgentSnap; reportTs: string; reportMs: number } | null> => {
+      if (!entry || entry.type !== "done" || entry.silent !== true) return null;
+      if (String(entry.agent ?? "").trim() !== agentId) return null;
+      const entryLane = String(entry.lane ?? "").trim().toLowerCase();
+      if (!entryLane || entryLane !== scope.laneId.trim().toLowerCase()) return null;
+      if (!await authorizeEntry(paseo, entry)) return null;
+      const s = knownSnap ?? await getSnap(agentId).catch(() => null);
+      if (!s) return null;
+      const labels = s.labels ?? {};
+      if (isDigestAgent(labels) || effectiveAgentRole({ labels }) !== "worker") return null;
+      if (String(labels["vs.scheduler-attempt"] ?? "").trim()) return null;
+      const spScope = specialistScopeFor(labels, s.cwd);
+      if (!spScope || spScope.teamId !== scope.teamId || spScope.laneId !== scope.laneId) return null;
+      const reportTs = String(entry.completedAt ?? entry.ts ?? "").trim();
+      const reportMs = parseStrictReportTsMs(reportTs);
+      if (!Number.isFinite(reportMs)) return null;
+      const promptMs = Date.parse(s.lastPromptAt ?? "");
+      if (Number.isFinite(promptMs) && promptMs > reportMs) return null;
+      return { agent: s, reportTs, reportMs };
+    };
+
+    const isPureChatOwnedTeam = async (
+      team: any,
+      getSnap: (id: string) => Promise<AgentSnap | null>,
+      known?: { id: string; snap: AgentSnap },
+    ): Promise<boolean> => {
+      const dispatchKey = String(team?.dispatchKey ?? "").trim();
+      if (!dispatchKey.startsWith("chat:") || dispatchKey.length <= 5) return false;
+      for (const m of team.members ?? []) {
+        if (!m.agentId) continue;
+        let peer: AgentSnap | null = null;
+        if (known && m.agentId === known.id) {
+          peer = known.snap;
+        } else {
+          try {
+            peer = await getSnap(m.agentId);
+          } catch {
+            return false; // fail closed if member ownership cannot be verified
+          }
+        }
+        if (peer && String(peer.labels?.["vs.scheduler-attempt"] ?? "").trim()) return false;
+      }
+      return true;
+    };
+
+    const recordSpecialistSilentDone = async (
+      paseo: Paseo,
+      worker: AgentSnap,
+      entry: LogEntry,
+      getSnap: (id: string) => Promise<AgentSnap | null>,
+    ) => {
+      const workerId = String(worker?.id ?? "").trim();
+      if (!workerId || entry.type !== "done" || entry.silent !== true) return;
+      const spScope = specialistScopeFor(worker.labels ?? {}, worker.cwd);
+      if (!spScope) return;
+      const valid = await validateSilentSpecialistDone(paseo, workerId, entry, spScope, getSnap, worker);
+      if (!valid) return;
+      const labels = valid.agent.labels ?? {};
+      const team = (labels.specialistTeam ? getSpecialistTeam(spScope, labels.specialistTeam, { homeDir: baseDir() }) : null)
+        ?? findOpenSpecialistTeamForAgent(spScope, workerId, { homeDir: baseDir() });
+      if (!team || team.state === "closed") return;
+      if (!await isPureChatOwnedTeam(team, getSnap, { id: workerId, snap: valid.agent })) return;
+      const member = team.members.find((m: any) => m.agentId === workerId || m.memberId === workerId);
+      if (!member || member.status === "done" || member.final === true) return;
+      const failed = entryReportsFailure(entry);
+      const startedMs = member.startedAt ? parseStrictReportTsMs(member.startedAt) : NaN;
+      if (member.startedAt && (!Number.isFinite(startedMs) || valid.reportMs < startedMs)) return;
+      if (!failed) {
+        const st = String(valid.agent.status ?? "").trim().toLowerCase();
+        if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") return;
+        if (member.status !== "running") {
+          const completedMs = parseStrictReportTsMs(member.completedAt);
+          if (!Number.isFinite(completedMs)) return;
+          const baselineMs = Number.isFinite(startedMs) ? Math.max(completedMs, startedMs) : completedMs;
+          if (!(valid.reportMs > baselineMs)) return;
+        }
+        doneReported.add(workerId);
+      }
+      const summary = String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+      await trackSpecialistWork(
+        recordChatDelegationOutcome(
+          spScope,
+          workerId,
+          {
+            status: failed ? "failed" : "done",
+            summary: summary || (failed ? "worker reported failure" : `${workerId} completed`),
+          },
+          {
+            homeDir: baseDir(),
+            specialistTeamId: team.id,
+            // Sweep owns worker archiving through its own guarded batch loop; never archive early here.
+            archiveWorkers: false,
+            appendLog: specialistLogAppend,
+          },
+        ),
+      );
+    };
+
     const reconcileAllOneChatSpecialists = async (paseo: Paseo) => {
       if (!paseo || lifetime.signal.aborted) return;
       const teams = currentTeams();
@@ -4659,27 +4772,37 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         };
         const authorKind = (id: string, entry?: LogEntry) => classifyDoneAuthorWithLookup(id, getAuthorSnap, entry);
         const doneIndex = await indexDoneEntries(teamId, authorKind).catch(() => new Map<string, LogEntry>());
-        const getDoneReport = async (agentId: string) => {
-          const entry = doneIndex.get(agentId);
-          if (!entry || entry.silent === true) return null;
-          const failed = entryReportsFailure(entry);
-          if (!failed) doneReported.add(agentId);
-          return {
-            status: failed ? ("failed" as const) : ("done" as const),
-            summary: String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300),
-          };
-        };
-        const guardedArchive = async (agentId: string) => {
-          if (!doneReported.has(agentId)) {
-            const entry = doneIndex.get(agentId);
-            if (!entry || entry.silent === true || entryReportsFailure(entry)) {
-              return { archived: false, reason: "no-done-report" };
-            }
-            doneReported.add(agentId);
-          }
-          return await closeFinishedWorker(paseo, agentId, { rethrowArchiveError: true });
-        };
         for (const scope of scopes) {
+          const getDoneReport = async (agentId: string) => {
+            const entry = doneIndex.get(agentId);
+            if (!entry) return null;
+            if (entry.silent === true) {
+              const valid = await validateSilentSpecialistDone(paseo, agentId, entry, scope, getAuthorSnap);
+              if (!valid) return null;
+            }
+            const failed = entryReportsFailure(entry);
+            if (!failed) doneReported.add(agentId);
+            const reportTs = String(entry.completedAt ?? entry.ts ?? "").trim();
+            return {
+              status: failed ? ("failed" as const) : ("done" as const),
+              summary: String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 300),
+              ...(reportTs ? { ts: reportTs } : {}),
+            };
+          };
+          const guardedArchive = async (agentId: string) => {
+            if (!doneReported.has(agentId)) {
+              const entry = doneIndex.get(agentId);
+              if (!entry || entryReportsFailure(entry)) {
+                return { archived: false, reason: "no-done-report" };
+              }
+              if (entry.silent === true) {
+                const valid = await validateSilentSpecialistDone(paseo, agentId, entry, scope, getAuthorSnap);
+                if (!valid) return { archived: false, reason: "no-done-report" };
+              }
+              doneReported.add(agentId);
+            }
+            return await closeFinishedWorker(paseo, agentId, { rethrowArchiveError: true });
+          };
           await reconcileSpecialistTeams(scope, {
             homeDir: baseDir(),
             getAgent: (id: string) => snap(paseo, id),
@@ -7871,6 +7994,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const team = (labels.specialistTeam ? getSpecialistTeam(spScope, labels.specialistTeam, { homeDir: baseDir() }) : null)
           ?? findOpenSpecialistTeamForAgent(spScope, id, { homeDir: baseDir() });
         if (!team || team.state === "closed") return;
+        if (!await isPureChatOwnedTeam(team, (peerId: string) => snap(paseoApi!, peerId), { id, snap: s })) return;
         const member = team.members.find((m: any) => m.agentId === id || m.memberId === id);
         if (!member || member.status === "done") return;
         const st = String(s.status ?? "").trim().toLowerCase();
@@ -11048,6 +11172,7 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
         }
         if (e.type !== "done") continue;
         if (e.agent && !SYSTEM_DONE_AUTHORS.has(String(e.agent).trim().toLowerCase())) credit(e.agent, e);
+        if (e.silent === true) continue; // silent [done] entries are strictly self-authored (never credit other refs)
         const refs = (e.refs ?? []).filter((r) => r && r !== e.agent && !SYSTEM_DONE_AUTHORS.has(String(r).trim().toLowerCase()));
         if (!refs.length) continue;
         const kind = await authorKind(e.agent, e);
@@ -11355,7 +11480,7 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
           if (kind === "lead" && isProtectedLeadOrBuddyLane(teamOf(fresh.labels, fresh.cwd), teams)) return false;
           return fresh.cwd === listed.cwd && ["team", "lane", "branch", "unit", AUTO_ARCHIVED_LABEL].every((k) => fresh.labels[k] === listed.labels[k]);
         };
-        type SweepCandidate = { a: AgentSnap; item: SweepItem; where: { team: string; lane: string } | null; kind: SweepKind; aged: boolean; interruptedAged?: boolean; errored?: boolean; at: number; unit: string };
+        type SweepCandidate = { a: AgentSnap; item: SweepItem; where: { team: string; lane: string } | null; kind: SweepKind; aged: boolean; interruptedAged?: boolean; errored?: boolean; at: number; unit: string; doneEntry?: LogEntry };
         const candidates: SweepCandidate[] = [];
         let scanned = 0;
         for (const listed of agents) {
@@ -11607,6 +11732,8 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
                   keep("in-grace"); // archive only after successful delivery
                   continue;
                 }
+                await recordSpecialistSilentDone(paseo, worker, entry, getAuthorSnap)
+                  .catch((e: unknown) => log(`specialist-team silent done settle failed for ${worker.id}: ${e}`));
                 done = entry;
                 at = completedAt;
               }
@@ -11691,7 +11818,7 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
             }
             unit = state.unit;
           }
-          candidates.push({ a, item, where, kind: "worker", aged, interruptedAged, errored, at, unit });
+          candidates.push({ a, item, where, kind: "worker", aged, interruptedAged, errored, at, unit, doneEntry: !aged && !interruptedAged && !errored ? done : undefined });
         }
         if (!apply) {
           for (const c of candidates) {
@@ -11816,6 +11943,10 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
                 continue;
               }
               if (lifetime.signal.aborted) break;
+              if (c.doneEntry?.silent === true && !entryReportsFailure(c.doneEntry)) {
+                await recordSpecialistSilentDone(paseo, fresh, c.doneEntry, getAuthorSnap)
+                  .catch((e: unknown) => log(`specialist-team silent done settle failed for ${c.a.id}: ${e}`));
+              }
               if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {
                 try {
                   await deps.setLabels(c.a.id, { [AUTO_ARCHIVED_LABEL]: "1" });
