@@ -1345,15 +1345,27 @@ export function createOneChatContinuity({
               console.warn(
                 `[vibesquad] one-chat-continuity: escalation send failed for ${teamId}/${laneId} -> ${freshHubLead.id} (attempt ${failInfo.count}, retry in ${Math.round(failInfo.delayMs / 1000)}s): ${errDetail}`,
               );
-              try {
-                await log({
-                  teamId,
-                  laneId,
-                  type: "blocker",
-                  text: `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} recipient=${freshHubLead.id} delivery=failed(${reason}) failCount=${failInfo.count} retryIn=${Math.round(failInfo.delayMs / 1000)}s`,
-                  refs: escWorkIds,
-                });
-              } catch {}
+              const needsInitialLog = stalledItems.some((item) => item.rec.escalationLoggedAt == null);
+              if (needsInitialLog) {
+                for (const item of stalledItems) {
+                  workNotified.set(item.wk, {
+                    ...item.rec,
+                    targetKey: k,
+                    escalationStatus: reason,
+                    escalationRecipientId: freshHubLead.id,
+                    escalationLoggedAt: tNow,
+                  });
+                }
+                try {
+                  await log({
+                    teamId,
+                    laneId,
+                    type: "blocker",
+                    text: `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} recipient=${freshHubLead.id} delivery=failed(${reason}) failCount=${failInfo.count} retryIn=${Math.round(failInfo.delayMs / 1000)}s`,
+                    refs: escWorkIds,
+                  });
+                } catch {}
+              }
               results.push({
                 teamId,
                 laneId,
