@@ -44,6 +44,7 @@ export const ONE_CHAT_CONTINUITY_BOOT_DELAY_MS = 2_000;
 export const ONE_CHAT_REARM_BASE_MS = 5 * 60_000;
 export const ONE_CHAT_REARM_MAX_MS = 30 * 60_000;
 export const ONE_CHAT_MAX_WAKE_ATTEMPTS = 3;
+export const ONE_CHAT_MAX_SEND_FAILURES = 5;
 export const ONE_CHAT_WORKER_IDLE_GRACE_MS = 2 * 60_000;
 export const ONE_CHAT_SEND_FAIL_BASE_MS = 60_000;
 export const ONE_CHAT_SEND_FAIL_MAX_MS = 30 * 60_000;
@@ -279,7 +280,7 @@ function findHubLead(allAgents, teamId, reg) {
   return { hubLaneId: hubDef.id, hubLead: selectLiveLead(hubLaneLeads, allAgents) };
 }
 
-function formatEscalationPrompt({ teamId, laneId, leadId, attempts, stalledWork, queuedItems }) {
+function formatEscalationPrompt({ teamId, laneId, leadId, attempts, failedAttempts = 0, stalledWork, queuedItems }) {
   const workDetails = stalledWork
     .slice(0, 6)
     .map((w) => {
@@ -293,7 +294,8 @@ function formatEscalationPrompt({ teamId, laneId, leadId, attempts, stalledWork,
     .join("; ");
   const more = stalledWork.length > 6 ? ` (+${stalledWork.length - 6} more)` : "";
   const queuedNote = queuedItems.length ? ` ${queuedItems.length} queued job(s) remain.` : "";
-  return `One Chat stall escalation (${teamId}/${laneId}): lead ${leadId} made no progress after ${attempts} bounded wake(s) on ${stalledWork.length} active work item(s): ${workDetails}${more}.${queuedNote} Normal wakes are paused until meaningful work progress; inspect, unblock, re-route, or hold/close.`;
+  const failNote = failedAttempts > 0 ? ` (${failedAttempts} failed delivery attempt(s))` : "";
+  return `One Chat stall escalation (${teamId}/${laneId}): lead ${leadId} made no progress after ${attempts} bounded wake(s)${failNote} on ${stalledWork.length} active work item(s): ${workDetails}${more}.${queuedNote} Normal wakes are paused until meaningful work progress; inspect, unblock, re-route, or hold/close.`;
 }
 
 function formatContinuationPrompt(unattendedActive, queuedItems, chips, { leadLaneId, attempt = 1, maxAttempts = ONE_CHAT_MAX_WAKE_ATTEMPTS } = {}) {
@@ -514,13 +516,14 @@ export function createOneChatContinuity({
   rearmBaseMs = ONE_CHAT_REARM_BASE_MS,
   rearmMaxMs = ONE_CHAT_REARM_MAX_MS,
   maxWakeAttempts = ONE_CHAT_MAX_WAKE_ATTEMPTS,
+  maxSendFailures = ONE_CHAT_MAX_SEND_FAILURES,
   workerIdleGraceMs = ONE_CHAT_WORKER_IDLE_GRACE_MS,
   sendFailBaseMs = ONE_CHAT_SEND_FAIL_BASE_MS,
   sendFailMaxMs = ONE_CHAT_SEND_FAIL_MAX_MS,
   stateFile,
 } = {}) {
   const resolvedStateFile = stateFile === undefined ? join(homeOf(baseHome), "runner", "one-chat-continuity.json") : stateFile;
-  const workNotified = new Map(); // workKey (teamId::workId) -> { targetKey, workId, leadId, fingerprint, firstAt, lastAt, attempts, escalatedAt, escalationStatus, escalationRecipientId, escalationLoggedAt }
+  const workNotified = new Map(); // workKey (teamId::workId) -> { targetKey, workId, leadId, fingerprint, firstAt, lastAt, attempts, failedAttempts, lastFailedAt, escalatedAt, escalationStatus, escalationRecipientId, escalationLoggedAt }
   const workerIdleSince = new Map(); // workerId -> ms first seen non-active (or real activity ts)
   const sendFailures = new Map(); // failKey -> { count, firstAt, lastAt, nextRetryAt, lastError }
   const unroutedLogged = new Map(); // laneKey -> { fingerprint, at }
@@ -546,15 +549,24 @@ export function createOneChatContinuity({
       const clamp = (x) => Math.min(x, startedAt);
       for (const [wk, rec] of Object.entries(doc?.workNotified ?? {})) {
         if (!rec || typeof rec.leadId !== "string" || typeof rec.fingerprint !== "string" || typeof rec.workId !== "string") continue;
-        if (!past(rec.lastAt) || !Number.isInteger(rec.attempts) || rec.attempts < 1) continue;
+        const attempts = Number.isInteger(rec.attempts) && rec.attempts >= 0 ? rec.attempts : -1;
+        const failedAttempts = Number.isInteger(rec.failedAttempts) && rec.failedAttempts >= 0 ? rec.failedAttempts : 0;
+        if (attempts < 0 || (attempts < 1 && failedAttempts < 1)) continue;
+        const lastAt = past(rec.lastAt) ? clamp(rec.lastAt) : 0;
+        const lastFailedAt = past(rec.lastFailedAt) ? clamp(rec.lastFailedAt) : null;
+        if (attempts >= 1 && !lastAt) continue;
+        if (attempts === 0 && !lastFailedAt && !past(rec.firstAt)) continue;
+        const fallbackFirst = lastAt || lastFailedAt || startedAt;
         workNotified.set(wk, {
           targetKey: typeof rec.targetKey === "string" ? rec.targetKey : "",
           workId: rec.workId,
           leadId: rec.leadId,
           fingerprint: rec.fingerprint,
-          firstAt: past(rec.firstAt) ? clamp(rec.firstAt) : clamp(rec.lastAt),
-          lastAt: clamp(rec.lastAt),
-          attempts: rec.attempts,
+          firstAt: past(rec.firstAt) ? clamp(rec.firstAt) : fallbackFirst,
+          lastAt,
+          attempts,
+          failedAttempts,
+          lastFailedAt,
           escalatedAt: past(rec.escalatedAt) ? clamp(rec.escalatedAt) : null,
           escalationStatus: typeof rec.escalationStatus === "string" ? rec.escalationStatus : null,
           escalationRecipientId: typeof rec.escalationRecipientId === "string" ? rec.escalationRecipientId : null,
@@ -627,14 +639,26 @@ export function createOneChatContinuity({
       const fp = workProgressFingerprint(w);
       const rec = workNotified.get(wk);
       if (rec && rec.leadId === leadId && rec.fingerprint === fp) {
-        if (nowMs < rec.lastAt) rec.lastAt = nowMs;
+        if (rec.lastAt > 0 && nowMs < rec.lastAt) rec.lastAt = nowMs;
+        if (rec.lastFailedAt != null && nowMs < rec.lastFailedAt) rec.lastFailedAt = nowMs;
         if (rec.escalatedAt != null) continue;
-        const delayMs = Math.min(rearmBaseMs * (2 ** Math.max(0, rec.attempts - 1)), rearmMaxMs);
-        if (nowMs - rec.lastAt < delayMs) continue;
-        if (rec.attempts >= maxWakeAttempts) {
+        const failedAttempts = rec.failedAttempts ?? 0;
+        if (failedAttempts >= maxSendFailures) {
           readyToEscalate.push({ work: w, wk, fp, rec });
+          continue;
+        }
+        if (rec.attempts > 0) {
+          const delayMs = Math.min(rearmBaseMs * (2 ** Math.max(0, rec.attempts - 1)), rearmMaxMs);
+          if (nowMs - rec.lastAt < delayMs) continue;
+          if (rec.attempts >= maxWakeAttempts) {
+            readyToEscalate.push({ work: w, wk, fp, rec });
+          } else {
+            readyToWake.push({ work: w, wk, fp, rec, nextAttempt: rec.attempts + 1 });
+          }
         } else {
-          readyToWake.push({ work: w, wk, fp, rec, nextAttempt: rec.attempts + 1 });
+          // Only failed delivery attempts so far (attempts === 0, failedAttempts < maxSendFailures):
+          // retry cadence is governed by sendFailures backoff.
+          readyToWake.push({ work: w, wk, fp, rec, nextAttempt: 1 });
         }
       } else {
         readyToWake.push({ work: w, wk, fp, rec: null, nextAttempt: 1 });
@@ -1172,7 +1196,8 @@ export function createOneChatContinuity({
         const stalledItems = freshPlan.readyToEscalate;
         const stalledWork = stalledItems.map((x) => x.work);
         const escWorkIds = stalledWork.map((w) => w.workId);
-        const maxAttemptsUsed = Math.max(...stalledItems.map((x) => x.rec.attempts));
+        const maxAttemptsUsed = Math.max(...stalledItems.map((x) => (x.rec.attempts || 0) + (x.rec.failedAttempts || 0)));
+        const maxFailedAttempts = Math.max(...stalledItems.map((x) => x.rec.failedAttempts || 0));
         const workList = stalledWork.map((w) => (same(w.lane, laneId) ? w.workId : `${w.lane}:${w.workId}`)).join(",");
         const { hubLaneId, hubLead } = findHubLead(freshAllAgents, teamId, freshReg);
         const hubIsTarget = Boolean((hubLaneId && same(laneId, hubLaneId)) || (hubLead && hubLead.id === fresh.id));
@@ -1225,6 +1250,7 @@ export function createOneChatContinuity({
           const ownerFailed = Boolean(ownerErr || Number(ownerRes?.failed) > 0);
           if (ownerDelivered) {
             sendFailures.delete(escFailKey);
+            if (freshPlan.readyToWake.length === 0) sendFailures.delete(wakeFailKey);
             for (const item of stalledItems) {
               workNotified.set(item.wk, {
                 targetKey: k,
@@ -1234,6 +1260,8 @@ export function createOneChatContinuity({
                 firstAt: item.rec.firstAt,
                 lastAt: tNow,
                 attempts: item.rec.attempts,
+                failedAttempts: item.rec.failedAttempts ?? 0,
+                lastFailedAt: item.rec.lastFailedAt ?? null,
                 escalatedAt: tNow,
                 escalationStatus: "owner-notice",
                 escalationRecipientId: "owner-push",
@@ -1337,6 +1365,8 @@ export function createOneChatContinuity({
                 firstAt: item.rec.firstAt,
                 lastAt: tNow,
                 attempts: item.rec.attempts,
+                failedAttempts: item.rec.failedAttempts ?? 0,
+                lastFailedAt: item.rec.lastFailedAt ?? null,
                 escalatedAt: tNow,
                 escalationStatus: "hub-is-target",
                 escalationRecipientId: null,
@@ -1344,6 +1374,7 @@ export function createOneChatContinuity({
               });
             }
             sendFailures.delete(escFailKey);
+            if (freshPlan.readyToWake.length === 0) sendFailures.delete(wakeFailKey);
             const escText = `one-chat-stalled lead=${fresh.id} attempts=${maxAttemptsUsed} work=${workList} delivery=skipped(hub-is-target) (no progress after bounded re-arms; manual check needed)`;
             try {
               await log({ teamId, laneId, type: "blocker", text: escText, refs: escWorkIds });
@@ -1399,6 +1430,7 @@ export function createOneChatContinuity({
               laneId,
               leadId: fresh.id,
               attempts: maxAttemptsUsed,
+              failedAttempts: maxFailedAttempts,
               stalledWork,
               queuedItems: freshQueued,
             });
@@ -1451,6 +1483,7 @@ export function createOneChatContinuity({
               });
             } else {
               sendFailures.delete(escFailKey);
+              if (freshPlan.readyToWake.length === 0) sendFailures.delete(wakeFailKey);
               for (const item of stalledItems) {
                 workNotified.set(item.wk, {
                   targetKey: k,
@@ -1460,6 +1493,8 @@ export function createOneChatContinuity({
                   firstAt: item.rec.firstAt,
                   lastAt: tNow,
                   attempts: item.rec.attempts,
+                  failedAttempts: item.rec.failedAttempts ?? 0,
+                  lastFailedAt: item.rec.lastFailedAt ?? null,
                   escalatedAt: tNow,
                   escalationStatus: "delivered",
                   escalationRecipientId: freshHubLead.id,
@@ -1517,6 +1552,25 @@ export function createOneChatContinuity({
           const reason = sendErr ? "send-error" : "not-delivered";
           const errDetail = sendErr ? (sendErr?.message ?? String(sendErr)) : "delivered:false";
           const failInfo = recordSendFailure(wakeFailKey, tNow, errDetail);
+          for (const item of wakeItems) {
+            const sameStreak = Boolean(item.rec && item.rec.leadId === fresh.id && item.rec.fingerprint === item.fp);
+            const prevFailed = sameStreak ? (item.rec.failedAttempts ?? 0) : 0;
+            workNotified.set(item.wk, {
+              targetKey: k,
+              workId: item.work.workId,
+              leadId: fresh.id,
+              fingerprint: item.fp,
+              firstAt: sameStreak ? item.rec.firstAt : tNow,
+              lastAt: sameStreak ? item.rec.lastAt : 0,
+              attempts: sameStreak ? item.rec.attempts : 0,
+              failedAttempts: prevFailed + 1,
+              lastFailedAt: tNow,
+              escalatedAt: null,
+              escalationStatus: null,
+              escalationRecipientId: null,
+              escalationLoggedAt: null,
+            });
+          }
           console.warn(
             `[vibesquad] one-chat-continuity: send failed for ${teamId}/${laneId} (${fresh.id}, attempt ${failInfo.count}, retry in ${Math.round(failInfo.delayMs / 1000)}s): ${errDetail}`,
           );
@@ -1543,6 +1597,8 @@ export function createOneChatContinuity({
             firstAt: sameStreak ? item.rec.firstAt : tNow,
             lastAt: tNow,
             attempts: item.nextAttempt,
+            failedAttempts: sameStreak ? (item.rec.failedAttempts ?? 0) : 0,
+            lastFailedAt: sameStreak ? (item.rec.lastFailedAt ?? null) : null,
             escalatedAt: null,
             escalationStatus: null,
             escalationRecipientId: null,
