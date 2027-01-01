@@ -26,12 +26,14 @@ import { patchTeamsRegistryAsync } from "../server/teams-file.mjs";
 
 const scope = { project: "site", lane: "art" };
 
-function mkLead(id, { status = "idle", resumable, lane = "art", team = "site", extraLabels = {}, ...rest } = {}) {
+function mkLead(id, { status = "idle", resumable, lane = "art", team = "site", provider = "claude", model = "claude-opus-4-6", extraLabels = {}, ...rest } = {}) {
   return {
     id,
     title: `★ Art1`,
     status,
     ...(resumable !== undefined ? { resumable } : {}),
+    provider,
+    model,
     cwd: "/tmp/site",
     labels: { team, lane, lead: lane, role: "lead", ord: "1", ...extraLabels },
     ...rest,

@@ -18,11 +18,13 @@ import { checkpointWork, createWork } from "../server/studio-scheduler.mjs";
 const TEST_TMP_ROOT = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || tmpdir();
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function mkLead(id, { status = "idle", lane = "art", team = "site", cwd = "/tmp/site", extraLabels = {} } = {}) {
+function mkLead(id, { status = "idle", lane = "art", team = "site", cwd = "/tmp/site", provider = "claude", model = "claude-opus-4-6", extraLabels = {} } = {}) {
   return {
     id,
     title: `Lead ${lane}`,
     status,
+    provider,
+    model,
     cwd,
     wakeVersion: 1,
     wakeOrigins: [],
