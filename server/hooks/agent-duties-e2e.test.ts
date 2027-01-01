@@ -5847,8 +5847,8 @@ for (const scenario of ["before bind", "mixed chunk", "immediate turn end"]) {
       plugin.watchSets.onLogEntry = (_team: string, entry: any) => { seen.push(entry.text); return []; };
       const dir = join(vsHome, "teams", "vibesquad");
       mkdirSync(dir, { recursive: true });
-      const line = (text: string, refs: any = [], type = "decision") =>
-        JSON.stringify({ ts: new Date().toISOString(), lane: "vibesquad", agent: "plugin", refs, type, text }) + "\r\n";
+      const line = (text: string, refs: any = [], type = "decision", agent = "plugin") =>
+        JSON.stringify({ ts: new Date().toISOString(), lane: "vibesquad", agent, refs, type, text }) + "\r\n";
       const ref = h.paseo.agents.ref;
       h.paseo.agents.ref = id => {
         const r = ref(id);
@@ -5859,7 +5859,7 @@ for (const scenario of ["before bind", "mixed chunk", "immediate turn end"]) {
         } };
       };
       if (scenario !== "before bind") plugin.setPaseo(h.paseo);
-      writeFileSync(join(dir, "log.jsonl"), line("first 🪲") + line("PASS", ["rn-source", worker.id], "done") +
+      writeFileSync(join(dir, "log.jsonl"), line("first 🪲") + line("PASS", ["rn-source", worker.id], "done", worker.id) +
         line("missing", ["rn-unknown"]) + line("invalid", {}) + line("last"));
       h.scanLogs(false);
       if (scenario === "before bind") {
@@ -5876,6 +5876,29 @@ for (const scenario of ["before bind", "mixed chunk", "immediate turn end"]) {
     } finally { h.stop?.(); }
   }));
 }
+
+test("r11 log scan: untrusted plugin done refs cannot claim worker completion", withEnv(async ({ vsHome, briefRoot }) => {
+  const worker = { id: "rn-report", title: "W", cwd: CWD, status: "idle", provider: "claude",
+    wakeVersion: 1, wakeOrigins: [], labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } };
+  const h = harness(new Map([[worker.id, worker], ["rn-source", { ...worker, id: "rn-source" }]]), { briefRoot, watchSets: {} });
+  try {
+    const plugin = h.stop as any;
+    const seen: string[] = [];
+    plugin.watchSets.onLogEntry = (_team: string, entry: any) => { seen.push(entry.text); return []; };
+    const dir = join(vsHome, "teams", "vibesquad");
+    mkdirSync(dir, { recursive: true });
+    plugin.setPaseo(h.paseo);
+    writeFileSync(
+      join(dir, "log.jsonl"),
+      JSON.stringify({ ts: new Date().toISOString(), lane: "vibesquad", agent: "plugin", refs: ["rn-source", worker.id], type: "done", text: "PASS" }) + "\r\n",
+    );
+    await h.scanLogs(false);
+    await h.onTurnEnded(worker);
+    await h.sweepDoneWorkers(Date.now() + 60 * 60_000);
+    assert.deepEqual(seen, ["PASS"]);
+    assert.deepEqual(h.archivedIds, []);
+  } finally { h.stop?.(); }
+}));
 
 test("r11 redirect preserves readOnlySpawn after a mode change", withEnv(async ({ briefRoot }) => {
   const agents = new Map<string, any>(["sender", "old", "new"].map((id, ord) => [id, {
