@@ -547,3 +547,194 @@ test("zero manual lane setup + no lane-at-a-time conversion: project-only scope 
   assert.equal(listSpecialistTeams({ teamId: "studio" }, { open: true }, studioOpts).length, 0);
   assert.equal(listSpecialistTeams({ teamId: "studio" }, { open: false }, studioOpts).length, 2);
 });
+
+test("idea-4731 M4: reviewer FAIL then fresh replacement PASS without respawnOf requires positive work/review evidence and preserves history & unfinished work", async (t) => {
+  const f = makeDisposableFixture(t);
+  const cmt = (await addCommitment(
+    f.scope,
+    { kind: "work", title: "Ship auth fix", sourceMsgId: "msg-m4", sourceIndex: 0 },
+    f.ledgerOpts,
+  )).commitment;
+
+  // 1. Positive case: reviewer FAIL -> implementer rework DONE (stays open) -> fresh reviewer PASS without respawnOf (same work key) -> closes [completed].
+  const { team: t1 } = await dispatchSpecialistTeam(
+    f.scope,
+    {
+      name: "Auth Review Team",
+      commitmentIds: [cmt.id],
+      members: [
+        { role: "implementer", profile: "Implement", title: "Auth Imp", job: "auth-impl", unit: "auth-fix" },
+        { role: "reviewer", profile: "Review - Codex", title: "Auth Review r1", job: "auth-review", unit: "auth-fix" },
+      ],
+    },
+    f.opts,
+  );
+  const [imp1, rev1] = t1.members;
+  await recordSpecialistMemberOutcome(f.scope, t1.id, imp1.agentId, { status: "done", sha: "1111111" }, f.opts);
+  const failRes = await recordSpecialistMemberOutcome(
+    f.scope,
+    t1.id,
+    rev1.agentId,
+    { status: "failed", sha: "1111111", verdict: "FAIL 1/0/0", summary: "Missing guard" },
+    f.opts,
+  );
+  assert.equal(failRes.autoClosed, false);
+  assert.equal(failRes.team.state, "open");
+
+  // Rework implementer joins and finishes: different role ("implementer" != "reviewer") must NOT clear reviewer failure.
+  const rework = await addSpecialistMember(
+    f.scope,
+    t1.id,
+    { role: "implementer", profile: "Implement", title: "Auth Fix r2", job: "auth-review", unit: "auth-fix" },
+    f.opts,
+  );
+  const reworkDone = await recordSpecialistMemberOutcome(
+    f.scope,
+    t1.id,
+    rework.member.agentId,
+    { status: "done", sha: "2222222", summary: "Added guard" },
+    f.opts,
+  );
+  assert.equal(reworkDone.autoClosed, false, "implementer done must not clear reviewer FAIL");
+  assert.equal(reworkDone.team.state, "open");
+
+  // Unfinished peer work stays running while fresh replacement reviewer passes -> team must stay open until peer finishes.
+  const extraWork = await addSpecialistMember(
+    f.scope,
+    t1.id,
+    { role: "tester", profile: "QA", title: "Auth Smoke Test", job: "auth-smoke", unit: "auth-fix" },
+    f.opts,
+  );
+  const rev2 = await addSpecialistMember(
+    f.scope,
+    t1.id,
+    { role: "reviewer", profile: "Review - Gemini", title: "Auth Review r2", job: "auth-review", unit: "auth-fix" },
+    f.opts,
+  );
+  assert.equal(rev2.member.supersedesAgentId, undefined, "no respawnOf/supersedesAgentId");
+  assert.equal(rev2.member.priorFailedMemberIds.includes(rev1.memberId), true);
+
+  const rev2Pass = await recordSpecialistMemberOutcome(
+    f.scope,
+    t1.id,
+    rev2.member.agentId,
+    { status: "done", sha: "2222222", verdict: "PASS 0/0/0", summary: "Guard verified" },
+    f.opts,
+  );
+  assert.equal(rev2Pass.autoClosed, false, "unfinished peer work keeps team open even after replacement reviewer passes");
+  assert.equal(rev2Pass.team.state, "open");
+
+  const smokeDone = await recordSpecialistMemberOutcome(
+    f.scope,
+    t1.id,
+    extraWork.member.agentId,
+    { status: "done", sha: "2222222", summary: "Smoke passed" },
+    f.opts,
+  );
+  assert.equal(smokeDone.autoClosed, true, "team auto-closes once replacement reviewer and remaining work complete");
+  assert.equal(smokeDone.team.state, "closed");
+  assert.equal(smokeDone.team.outcome, "completed");
+  const preservedRev1 = smokeDone.team.members.find((m) => m.agentId === rev1.agentId);
+  assert.equal(preservedRev1?.status, "failed", "failed reviewer history preserved untouched");
+  assert.equal(preservedRev1?.verdict, "FAIL 1/0/0");
+  assert.equal(f.agents.get(rev1.agentId)?.archivedAt, null, "failed reviewer not auto-archived");
+  assert.ok(f.agents.get(rev2.member.agentId)?.archivedAt, "passing replacement reviewer archived");
+
+  // 2. Negative case: array order alone (generic/different titles, no shared work key) MUST NOT clear failure.
+  const { team: t2 } = await dispatchSpecialistTeam(
+    f.scope,
+    {
+      name: "No Evidence Team",
+      members: [{ role: "reviewer", profile: "Review" }],
+    },
+    f.opts,
+  );
+  await recordSpecialistMemberOutcome(f.scope, t2.id, t2.members[0].agentId, { status: "failed", summary: "FAIL" }, f.opts);
+  const t2Next = await addSpecialistMember(
+    f.scope,
+    t2.id,
+    { role: "reviewer", profile: "Review" },
+    f.opts,
+  );
+  const t2Done = await recordSpecialistMemberOutcome(f.scope, t2.id, t2Next.member.agentId, { status: "done", summary: "PASS" }, f.opts);
+  assert.equal(t2Done.autoClosed, false, "generic default title + array order alone must not clear failure");
+  assert.equal(t2Done.team.state, "open");
+
+  // 3. Negative case: conflicting job on same branch MUST NOT clear failure.
+  const { team: t3 } = await dispatchSpecialistTeam(
+    f.scope,
+    {
+      name: "Distinct Reviews Team",
+      members: [{ role: "reviewer", profile: "Review", title: "Security Review", job: "security-review", branch: "feat-x" }],
+    },
+    f.opts,
+  );
+  await recordSpecialistMemberOutcome(f.scope, t3.id, t3.members[0].agentId, { status: "failed", summary: "FAIL security" }, f.opts);
+  const t3Ux = await addSpecialistMember(
+    f.scope,
+    t3.id,
+    { role: "reviewer", profile: "Review", title: "UX Review", job: "ux-review", branch: "feat-x" },
+    f.opts,
+  );
+  const t3UxDone = await recordSpecialistMemberOutcome(f.scope, t3.id, t3Ux.member.agentId, { status: "done", summary: "PASS ux" }, f.opts);
+  assert.equal(t3UxDone.autoClosed, false, "different review job on same branch must not clear security failure");
+  assert.equal(t3UxDone.team.state, "open");
+
+  // 4. Negative case: parallel peers started BEFORE failure MUST NOT clear failure even with same work key.
+  const { team: t4 } = await dispatchSpecialistTeam(
+    f.scope,
+    {
+      name: "Parallel Peers Team",
+      members: [
+        { role: "reviewer", profile: "Review - Codex", title: "Auth Review", job: "auth-review", unit: "auth-fix" },
+        { role: "reviewer", profile: "Review - Gemini", title: "Auth Review", job: "auth-review", unit: "auth-fix" },
+      ],
+    },
+    f.opts,
+  );
+  await recordSpecialistMemberOutcome(f.scope, t4.id, t4.members[0].agentId, { status: "failed", summary: "FAIL" }, f.opts);
+  const t4PeerDone = await recordSpecialistMemberOutcome(f.scope, t4.id, t4.members[1].agentId, { status: "done", summary: "PASS" }, f.opts);
+  assert.equal(t4PeerDone.autoClosed, false, "parallel reviewer started before failure must not clear failure");
+  assert.equal(t4PeerDone.team.state, "open");
+
+  // 5. Negative case: cancelled replacement (never passed) MUST NOT clear failure; team settles failed once both final.
+  const { team: t5 } = await dispatchSpecialistTeam(
+    f.scope,
+    {
+      name: "Cancelled Replacement Team",
+      members: [{ role: "reviewer", profile: "Review", title: "Billing Review", job: "billing-review" }],
+    },
+    f.opts,
+  );
+  await recordSpecialistMemberOutcome(f.scope, t5.id, t5.members[0].agentId, { status: "failed", summary: "FAIL", final: false }, f.opts);
+  const t5Rep = await addSpecialistMember(
+    f.scope,
+    t5.id,
+    { role: "reviewer", profile: "Review - Gemini", title: "Billing Review", job: "billing-review" },
+    f.opts,
+  );
+  await recordSpecialistMemberOutcome(f.scope, t5.id, t5Rep.member.agentId, { status: "cancelled", summary: "cancelled", final: true }, f.opts);
+  const t5Final = await recordSpecialistMemberOutcome(f.scope, t5.id, t5.members[0].agentId, { status: "failed", summary: "abandoned", final: true }, f.opts);
+  assert.equal(t5Final.autoClosed, true);
+  assert.equal(t5Final.team.outcome, "failed", "cancelled replacement must not mask prior reviewer failure");
+
+  // 6. Positive case: matching specific non-generic title (without job/unit/branch) after failure clears failure on PASS.
+  const { team: t6 } = await dispatchSpecialistTeam(
+    f.scope,
+    {
+      name: "Specific Title Team",
+      members: [{ role: "reviewer", profile: "Review - Codex", title: "Checkout Tax Review" }],
+    },
+    f.opts,
+  );
+  await recordSpecialistMemberOutcome(f.scope, t6.id, t6.members[0].agentId, { status: "failed", summary: "FAIL" }, f.opts);
+  const t6Rep = await addSpecialistMember(
+    f.scope,
+    t6.id,
+    { role: "reviewer", profile: "Review - Gemini", title: "Checkout Tax Review" },
+    f.opts,
+  );
+  const t6Pass = await recordSpecialistMemberOutcome(f.scope, t6.id, t6Rep.member.agentId, { status: "done", summary: "PASS" }, f.opts);
+  assert.equal(t6Pass.autoClosed, true);
+  assert.equal(t6Pass.team.outcome, "completed");
+});

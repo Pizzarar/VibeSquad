@@ -164,6 +164,10 @@ function normalizeMemberInput(raw, idx) {
   const memberId = clean(raw.memberId) || `m_${idx + 1}_${randomBytes(2).toString("hex")}`;
   const supersedesAgentId = clean(raw.supersedesAgentId) || null;
   const supersedesMemberId = clean(raw.supersedesMemberId) || null;
+  const job = clean(raw.job).slice(0, MAX_NAME_LEN) || null;
+  const unit = clean(raw.unit).slice(0, MAX_NAME_LEN) || null;
+  const branch = clean(raw.branch).slice(0, MAX_NAME_LEN) || null;
+  const workId = clean(raw.workId).slice(0, MAX_NAME_LEN) || null;
   return {
     memberId,
     role: role.slice(0, 64),
@@ -173,6 +177,10 @@ function normalizeMemberInput(raw, idx) {
     agentId,
     ...(supersedesAgentId ? { supersedesAgentId } : {}),
     ...(supersedesMemberId ? { supersedesMemberId } : {}),
+    ...(job ? { job } : {}),
+    ...(unit ? { unit } : {}),
+    ...(branch ? { branch } : {}),
+    ...(workId ? { workId } : {}),
   };
 }
 
@@ -183,6 +191,76 @@ function findMember(team, memberRef) {
 }
 
 const TERMINAL_MEMBER_STATES = new Set(["done", "failed", "cancelled"]);
+const WORK_IDENTITY_KEYS = Object.freeze(["workId", "job", "unit", "branch"]);
+
+function normalizedSpecificTitle(member) {
+  const title = lower(member?.title);
+  if (!title) return "";
+  const profile = lower(member?.profile);
+  const role = lower(member?.role);
+  if (title === profile || title === role || (profile && role && title === `${profile} (${role})`)) {
+    return "";
+  }
+  return title;
+}
+
+function isAddedAfterFailure(failedMember, candidate) {
+  if (!failedMember || !candidate) return false;
+  if (Array.isArray(candidate.priorFailedMemberIds)) {
+    return candidate.priorFailedMemberIds.includes(failedMember.memberId);
+  }
+  const failedAt = Date.parse(failedMember.completedAt || "");
+  const startedAt = Date.parse(candidate.startedAt || "");
+  return Number.isFinite(failedAt) && Number.isFinite(startedAt) && startedAt > failedAt;
+}
+
+/**
+ * Positive evidence that a completed (`done`) member added after a failed member replaced
+ * that failed member's same work/review without `respawnOf`. Never infers from array order
+ * alone and never allows parallel peers or conflicting work scopes to clear a failure.
+ */
+function sameWorkOrReviewReplacement(failedMember, candidate) {
+  if (!failedMember || !candidate) return false;
+  if (failedMember.memberId === candidate.memberId) return false;
+  if (failedMember.status !== "failed" || candidate.status !== "done") return false;
+  if (!isAddedAfterFailure(failedMember, candidate)) return false;
+
+  const failedRole = lower(failedMember.role);
+  const candRole = lower(candidate.role);
+  if (!failedRole || failedRole !== candRole) return false;
+
+  let hasSharedWorkKey = false;
+  for (const key of WORK_IDENTITY_KEYS) {
+    const a = lower(failedMember[key]);
+    const b = lower(candidate[key]);
+    if (a && b) {
+      if (a !== b) return false;
+      hasSharedWorkKey = true;
+    }
+  }
+  if (hasSharedWorkKey) return true;
+
+  if (Array.isArray(candidate.refs) && candidate.refs.length > 0) {
+    const refSet = new Set(candidate.refs.map(clean).filter(Boolean));
+    if (refSet.has(failedMember.memberId) || (failedMember.agentId && refSet.has(failedMember.agentId))) {
+      return true;
+    }
+  }
+
+  const failedSha = lower(failedMember.sha);
+  const candSha = lower(candidate.sha);
+  if (failedSha && candSha && failedSha === candSha) {
+    return true;
+  }
+
+  const failedTitle = normalizedSpecificTitle(failedMember);
+  const candTitle = normalizedSpecificTitle(candidate);
+  if (failedTitle && candTitle && failedTitle === candTitle) {
+    return true;
+  }
+
+  return false;
+}
 
 function activeTeamMembers(team) {
   if (!Array.isArray(team.members) || team.members.length === 0) return [];
@@ -191,7 +269,19 @@ function activeTeamMembers(team) {
     if (m.supersedesAgentId) superseded.add(m.supersedesAgentId);
     if (m.supersedesMemberId) superseded.add(m.supersedesMemberId);
   }
-  return team.members.filter(
+  const notExplicitlySuperseded = team.members.filter(
+    (m) => !superseded.has(m.memberId) && !(m.agentId && superseded.has(m.agentId)),
+  );
+  const doneCandidates = notExplicitlySuperseded.filter((m) => m.status === "done");
+  if (doneCandidates.length > 0) {
+    for (const m of notExplicitlySuperseded) {
+      if (m.status !== "failed") continue;
+      if (doneCandidates.some((cand) => sameWorkOrReviewReplacement(m, cand))) {
+        superseded.add(m.memberId);
+      }
+    }
+  }
+  return notExplicitlySuperseded.filter(
     (m) => !superseded.has(m.memberId) && !(m.agentId && superseded.has(m.agentId)),
   );
 }
@@ -341,6 +431,11 @@ export async function dispatchSpecialistTeam(scope, input, opts = {}) {
         agentId: agentId || null,
         ...(m.supersedesAgentId ? { supersedesAgentId: m.supersedesAgentId } : {}),
         ...(m.supersedesMemberId ? { supersedesMemberId: m.supersedesMemberId } : {}),
+        ...(m.job ? { job: m.job } : {}),
+        ...(m.unit ? { unit: m.unit } : {}),
+        ...(m.branch ? { branch: m.branch } : {}),
+        ...(m.workId ? { workId: m.workId } : {}),
+        priorFailedMemberIds: [],
         status: "running",
         summary: "",
         sha: null,
@@ -481,6 +576,11 @@ export async function addSpecialistMember(scope, teamRecordId, memberInput, opts
     agentId: agentId || null,
     ...(m.supersedesAgentId ? { supersedesAgentId: m.supersedesAgentId } : {}),
     ...(m.supersedesMemberId ? { supersedesMemberId: m.supersedesMemberId } : {}),
+    ...(m.job ? { job: m.job } : {}),
+    ...(m.unit ? { unit: m.unit } : {}),
+    ...(m.branch ? { branch: m.branch } : {}),
+    ...(m.workId ? { workId: m.workId } : {}),
+    priorFailedMemberIds: [],
     status: "running",
     summary: "",
     sha: null,
@@ -506,6 +606,9 @@ export async function addSpecialistMember(scope, teamRecordId, memberInput, opts
       added = false;
       return;
     }
+    nextMember.priorFailedMemberIds = team.members
+      .filter((row) => row.status === "failed" && row.memberId)
+      .map((row) => row.memberId);
     team.members.push(nextMember);
     team.updatedAt = ts;
     writeStoreAtomic(file, store);
@@ -991,7 +1094,13 @@ export async function recordChatDelegationSpawn(scope, input = {}, opts = {}) {
   const title = clean(input.title || labels.job) || `${profile} (${agentId})`;
   const role = inferSpecialistRole(profile, labels);
   const respawnOf = clean(input.respawnOf || labels.respawnOf) || null;
+  const supersedesAgentId = clean(input.supersedesAgentId || labels.supersedesAgentId || respawnOf) || null;
+  const supersedesMemberId = clean(input.supersedesMemberId || labels.supersedesMemberId) || null;
   const explicitTeamId = clean(input.specialistTeamId || labels.specialistTeam) || null;
+  const job = clean(input.job || labels.job) || null;
+  const unit = clean(input.unit || labels.unit) || null;
+  const branch = clean(input.branch || labels.branch) || null;
+  const workId = clean(input.workId || labels["vs.work-id"]) || null;
   const commitmentIds = collectCommitmentIds(labels, input.commitmentIds);
 
   try {
@@ -1007,8 +1116,8 @@ export async function recordChatDelegationSpawn(scope, input = {}, opts = {}) {
       const target = getSpecialistTeam(scope, explicitTeamId, opts);
       if (target && target.state === "open") targetTeamId = target.id;
     }
-    if (!targetTeamId && respawnOf) {
-      const prevTeam = findOpenSpecialistTeamForAgent(scope, respawnOf, opts);
+    if (!targetTeamId && supersedesAgentId) {
+      const prevTeam = findOpenSpecialistTeamForAgent(scope, supersedesAgentId, opts);
       if (prevTeam && prevTeam.state === "open") targetTeamId = prevTeam.id;
     }
 
@@ -1018,7 +1127,12 @@ export async function recordChatDelegationSpawn(scope, input = {}, opts = {}) {
       profile,
       title,
       agentId,
-      ...(respawnOf ? { supersedesAgentId: respawnOf } : {}),
+      ...(supersedesAgentId ? { supersedesAgentId } : {}),
+      ...(supersedesMemberId ? { supersedesMemberId } : {}),
+      ...(job ? { job } : {}),
+      ...(unit ? { unit } : {}),
+      ...(branch ? { branch } : {}),
+      ...(workId ? { workId } : {}),
     };
 
     if (targetTeamId) {
@@ -1032,7 +1146,7 @@ export async function recordChatDelegationSpawn(scope, input = {}, opts = {}) {
     // 3. Otherwise open a new temporary specialist team for this delegation.
     //    If respawning a worker whose prior team already settled closed, preserve linkage + commitments
     //    without mutating or deleting the closed team's durable failed/cancelled history.
-    const prevClosedTeam = respawnOf ? findLatestSpecialistTeamForAgent(scope, respawnOf, opts) : null;
+    const prevClosedTeam = supersedesAgentId ? findLatestSpecialistTeamForAgent(scope, supersedesAgentId, opts) : null;
     const inheritedCommitments = prevClosedTeam?.commitmentIds?.length
       ? normalizeStringList([...commitmentIds, ...prevClosedTeam.commitmentIds], { field: "commitmentIds" })
       : commitmentIds;
@@ -1069,12 +1183,17 @@ export async function recordChatDelegationSpawn(scope, input = {}, opts = {}) {
           title,
           labels: {
             job: labels.job,
+            unit: labels.unit,
+            branch: labels.branch,
             feature: labels.feature,
             doing: labels.doing,
             profile: labels.profile,
             respawnOf: respawnOf || undefined,
+            supersedesAgentId: supersedesAgentId || undefined,
+            supersedesMemberId: supersedesMemberId || undefined,
             specialistTeam: explicitTeamId || undefined,
             specialistTeamName: labels.specialistTeamName,
+            "vs.work-id": labels["vs.work-id"],
             "vs.promise-ref": labels["vs.promise-ref"],
             "vs.commitment-id": labels["vs.commitment-id"],
           },
