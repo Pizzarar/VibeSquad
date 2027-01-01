@@ -1171,6 +1171,94 @@ async function inspectTeamForBootReconcile(team, opts) {
   return { eligible: true, owner: "chat", snapshots };
 }
 
+const STRICT_ISO_TS_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/i;
+
+function parseStrictTimestampMs(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+  if (typeof value !== "string") return null;
+  const s = value.trim();
+  const m = STRICT_ISO_TS_RE.exec(s);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  if (m[9]) {
+    const tzHour = Number(m[10]);
+    const tzMin = Number(m[11]);
+    if (tzHour > 23 || tzMin > 59) return null;
+  }
+  // Reject calendar rollovers such as 2027-02-31.
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) {
+    return null;
+  }
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function extractReportTimestamp(report) {
+  if (!report || typeof report !== "object") return { state: "missing", ms: null };
+  const fields = ["ts", "reportedAt", "completedAt", "timestamp"];
+  let foundAny = false;
+  let resolvedMs = null;
+  for (const key of fields) {
+    if (!(key in report) || report[key] === undefined || report[key] === null) continue;
+    foundAny = true;
+    const ms = parseStrictTimestampMs(report[key]);
+    if (ms === null) return { state: "ambiguous", ms: null };
+    if (resolvedMs !== null && resolvedMs !== ms) return { state: "ambiguous", ms: null };
+    resolvedMs = ms;
+  }
+  if (!foundAny) return { state: "missing", ms: null };
+  return { state: "valid", ms: resolvedMs };
+}
+
+/**
+ * Guard boot/recovery replay of a "done" report against overriding a newer failure:
+ * - Reject any explicit but unparseable, timezone-less, rollover, or conflicting timestamp.
+ * - Reject when the live runner snapshot is currently in error/failed/abandoned/cancelled.
+ * - When the member already has a non-running recorded outcome (failed/cancelled/blocked),
+ *   require a valid report timestamp strictly newer than the member's recorded baseline
+ *   (fail closed on older, equal, missing, or ambiguous timestamps).
+ * - When the member is still running, reject reports with a valid timestamp predating
+ *   member.startedAt while preserving legacy untimestamped running-member reports.
+ */
+function isFreshDoneReplay(member, report, agent = null) {
+  const reportTs = extractReportTimestamp(report);
+  if (reportTs.state === "ambiguous") return false;
+
+  if (agent && typeof agent === "object") {
+    const st = lower(agent.status);
+    if (st === "error" || st === "failed" || st === "abandoned" || st === "cancelled" || st === "canceled") {
+      return false;
+    }
+  }
+
+  if (member.status !== "running") {
+    if (reportTs.state !== "valid") return false;
+    const completedMs = parseStrictTimestampMs(member.completedAt);
+    if (completedMs === null) return false;
+    const startedMs = member.startedAt ? parseStrictTimestampMs(member.startedAt) : null;
+    if (member.startedAt && startedMs === null) return false;
+    const baselineMs = startedMs !== null ? Math.max(completedMs, startedMs) : completedMs;
+    return reportTs.ms > baselineMs;
+  }
+
+  if (reportTs.state === "valid") {
+    const startedMs = parseStrictTimestampMs(member.startedAt);
+    if (startedMs !== null && reportTs.ms < startedMs) return false;
+  }
+  return true;
+}
+
 /**
  * Restart & failure recovery for a One Chat scope:
  * 1. Replays pending durable recovery entries (chat-spawn, chat-outcome, close, archive, history-log).
@@ -1198,14 +1286,34 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
         if (!res.error) ok = true;
         else lastErr = res.error;
       } else if (item.op === "chat-outcome" && item.payload?.agentId) {
-        const res = await recordChatDelegationOutcome(
-          scope,
-          item.payload.agentId,
-          item.payload.outcomeInput ?? { status: "done" },
-          { ...opts, specialistTeamId: item.payload.specialistTeamId || item.specialistTeamId },
-        );
-        if (!res.error) ok = true;
-        else lastErr = res.error;
+        const outcomeInput = item.payload.outcomeInput ?? { status: "done" };
+        const targetTeamId = item.payload.specialistTeamId || item.specialistTeamId || null;
+        const targetTeam = (targetTeamId ? getSpecialistTeam(scope, targetTeamId, opts) : null)
+          ?? findOpenSpecialistTeamForAgent(scope, item.payload.agentId, opts);
+        const targetMember = targetTeam && targetTeam.state === "open"
+          ? findMember(targetTeam, item.payload.agentId)
+          : null;
+        if (targetMember && outcomeInput.status === "done") {
+          const hasOwnTs = ["ts", "reportedAt", "completedAt", "timestamp"].some(
+            (k) => k in outcomeInput && outcomeInput[k] !== undefined && outcomeInput[k] !== null,
+          );
+          const replayReport = hasOwnTs
+            ? outcomeInput
+            : { ...outcomeInput, ts: item.payload.ts ?? item.firstFailedAt };
+          if (!isFreshDoneReplay(targetMember, replayReport, null)) {
+            ok = true;
+          }
+        }
+        if (!ok) {
+          const res = await recordChatDelegationOutcome(
+            scope,
+            item.payload.agentId,
+            outcomeInput,
+            { ...opts, specialistTeamId: targetTeamId },
+          );
+          if (!res.error) ok = true;
+          else lastErr = res.error;
+        }
       } else if (item.op === "close" && item.specialistTeamId) {
         await closeSpecialistTeam(scope, item.specialistTeamId, item.payload?.closeInput ?? { outcome: "cancelled" }, opts);
         ok = true;
@@ -1308,7 +1416,11 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
             report = null;
           }
         }
-        if (report && report.status === "done") {
+        const cachedSnap = inspection.snapshots.get(m.agentId);
+        const agent = cachedSnap ? cachedSnap.agent : null;
+        const agentLookupSucceeded = Boolean(cachedSnap?.ok);
+
+        if (report && report.status === "done" && isFreshDoneReplay(m, report, agent)) {
           const res = await recordChatDelegationOutcome(
             scope,
             m.agentId,
@@ -1325,10 +1437,6 @@ export async function reconcileSpecialistTeams(scope, opts = {}) {
           }
           continue;
         }
-
-        const cachedSnap = inspection.snapshots.get(m.agentId);
-        const agent = cachedSnap ? cachedSnap.agent : null;
-        const agentLookupSucceeded = Boolean(cachedSnap?.ok);
 
         if (report && report.status === "failed") {
           const st = agent ? lower(agent.status) : "";
