@@ -536,21 +536,23 @@ async function refuseOnLaneHold(ctx, { team, lane }) {
   const isBillingHold = hold.billing === true;
   const notice = isBillingHold ? { type: "needs-you", text, gate: "money" } : { type: "blocker", text };
   if (canNotify && (await claimHoldNotice({ team, lane }, { file }))) {
-    // The owner's shell has no lane of its own: log against the held lane. (An agent's entry is attributed by the server.)
+    // The owner's shell has no lane of its own: log against the held lane as "vibesquad-server" (never the owner).
+    // (An agent's entry is attributed by the server to its verified id.)
+    const callerId = callerAgentId(ctx);
     let saved;
-    try { saved = await ctx.writeLog({ ...notice, ...(callerAgentId(ctx) ? {} : { team, lane }) }); }
+    try { saved = await ctx.writeLog({ ...notice, ...(callerId ? {} : { team, lane, agent: "vibesquad-server" }) }); }
     catch { await releaseHoldNotice({ team, lane }, { file }); } // L1: an unsent notice must not burn the hold's one claim; the refusal below still carries the reason
     if (isBillingHold && saved && typeof saved === "object") {
       try {
         const teamId = clean(saved.team) || team;
         const laneId = clean(saved.lane) || lane;
-        const agent = clean(saved.agent) || callerAgentId(ctx) || "you";
+        const closeAgent = callerId ? (clean(saved.agent) || callerId) : "vibesquad-server";
         let decisionId = typeof saved.decisionId === "string" ? saved.decisionId.trim() : "";
         if (!decisionId && saved.ts && saved.agent && saved.text) {
           const { logItemId } = await import("../decisions.mjs");
           decisionId = logItemId(teamId, saved);
         }
-        if (decisionId) await recordHoldNotice({ team, lane, decisionId, agent, teamId, laneId }, { file });
+        if (decisionId) await recordHoldNotice({ team, lane, decisionId, agent: closeAgent, teamId, laneId, holdUntil: hold.until }, { file });
       } catch { /* best effort: the needs-you was already logged */ }
     }
   }

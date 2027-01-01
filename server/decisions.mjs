@@ -111,9 +111,10 @@ function isSuccessfulRestartDoneEntry(e, { ownerNames = [], agentIds = new Set()
 const CLOSER_ROLES = new Set(["lead", "brainstorm", "former-lead", "former-brainstorm"]);
 const sameText = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
 /**
- * G2 derive-time check: may the agent that wrote a `closes` entry close `item`? Its asker always; else only an agent whose
- * own record (from the runner, never entry text) is a lead or Buddy (current or former) of the item's Squad and lane. An
- * unknown agent (no record) closes nothing but its own asks.
+ * G2 derive-time check: may the agent that wrote a `closes` entry close `item`? Its asker always; the trusted server
+ * author (`vibesquad-server`) for non-button-only cards; else only an agent whose own record (from the runner, never entry
+ * text) is a lead or Buddy (current or former) of the item's Squad and lane. An unknown agent (no record) closes nothing
+ * but its own asks.
  */
 const BUTTON_ONLY_REF_RE = /^(?:remote-gui|remote-launch|review-waiver|sweep-apply|worktree-sweep-apply|catch-up-shared-main|shared-main-catchup|proposal-authorize|pairing|pair|device|mintedby):/i;
 const SENSITIVE_REF_RE = /^(?:secret|secrets|credential|credentials|token|api[-_]?key|private[-_]?key|signing[-_]?key|keystore|password|env|push|master[-_]?push|git[-_]?push|delete|remove|drop|destroy|purge|billing|money|payment|spend|charge|invoice|stripe|paypal|refund|purchase):/i;
@@ -145,6 +146,9 @@ export function mayCloseItem(agentId, item, { byId, teams = [], ownerNames = [] 
   if (ownerNames.length && isStrictOwnerName(who, { ownerNames, agentIds: new Set(byId?.keys?.() ?? []) })) return true;
   if (isButtonOnlyDecision(item)) return false;
   if (who === String(item?.askerId ?? "")) return true;
+  // Server-authored automatic closes (e.g. spawn hold cleared for a legacy owner-shell money card) may close non-button-only cards.
+  // No HTTP caller can write agent "vibesquad-server" with `closes` (agentLogFields forces caller.id; ownerCloseAgent forces the owner).
+  if (who === "vibesquad-server" && !byId?.has(who)) return true;
   const rec = byId?.get(who);
   if (!rec) return false;
   const id = resolveAgentIdentity(rec, { teams, cwd: rec.cwd });
