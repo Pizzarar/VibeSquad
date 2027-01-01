@@ -547,6 +547,28 @@ test("idea-4638 L2: 'after 402 ms' hold logs a blocker, not a money needs-you", 
   assert.equal(lead.logs.filter((l) => l.type === "blocker").length, 1);
 });
 
+test("idea-4648 M4: HTTP 402 JSON error envelope classifies as billing and logs a money needs-you hold notice", async () => {
+  const home = spawnHome();
+  const file = spawnStreakPath({ VIBESQUAD_HOME: home });
+  const now = Date.now();
+  const detail = 'API Error: 402 {"error":{"message":"This request requires more credits..."}}';
+  const worker = (id) => ({ id, createdAt: new Date(now - MIN).toISOString(), labels: { role: "worker", lane: "feat", team: "mx" } });
+  const ev = { kind: "turn_ended", outcome: { kind: "failed", error: { message: "error_during_execution: x", subtype: "error_during_execution", detail } } };
+  for (let i = 1; i <= 3; i++) {
+    const out = spawnOutcomeOf(worker(`rn-402-${i}`), ev, { at: now });
+    assert.equal(out.billing, true);
+    await noteLaneSpawnOutcome(out, { file, now });
+  }
+  const hold = laneSpawnHold({ team: "mx", lane: "feat", now }, { file });
+  assert.equal(hold?.billing, true);
+  const lead = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
+  assert.match((await callError(spawn(lead.ctx))) ?? "", /SPAWN HOLD/);
+  assert.equal(lead.logs.filter((l) => l.type === "blocker").length, 0);
+  const ny = lead.logs.filter((l) => l.type === "needs-you");
+  assert.equal(ny.length, 1);
+  assert.equal(ny[0].gate, "money");
+});
+
 test("idea-4638 L2: reduceTurn preserves numeric HTTP status and subtype on failed turn_ended error", () => {
   const t = { status: "running", errored: false };
   reduceTurn(t, { type: "error", message: "API failure", statusCode: 402, seq: 1 });

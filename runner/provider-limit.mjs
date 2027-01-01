@@ -18,7 +18,6 @@ const ERROR_PREFIX_RE = /^Error:\s*/i;
 const LEADING_HTTP_STATUS_RE = /^(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?(\d{3})\b\s*/i;
 const LEADING_STATUS_CODE_RE = /^(\d{3})\s+/;
 const DETAIL_402_RE = /^(?:(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error)\W{1,6})?402\b(?!\s*(?:ms|s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hrs|hour|hours|bytes?|kb|mb|gb|chars?|lines?|tokens?|retries|attempts)\b)(?:\W{0,3}payment required)?(?:[.!?](?:\s|$)|\s*$)/i;
-const PAYMENT_REQUIRED_MSG_RE = /^payment required(?:[.!?]|\s*$)/i;
 const CREDIT_WALL_PHRASE_RE = /^(?:(?:your\s+)?credit balance is too low(?:\s+to\s+access\s+the\s+(?:anthropic\s+)?api)?|insufficient[ _](?:account[ _])?balance|insufficient_quota|insufficient[ _]credits|(?:you(?:\s+have)?\s+)?exceeded your current quota|opencode go subscription required)(?:\s*[.!?,:;](?:\s+(?:please|add|visit|go to|upgrade|contact|check|see|this account)\b[^\r\n]*)?|\s*[·—–-]\s*(?:please|add|visit|go to|upgrade)\b[^\r\n]*|\s*)$/i;
 const CREDIT_WALL_API_RE = CREDIT_WALL_PHRASE_RE;
 
@@ -49,7 +48,7 @@ function isBillingDetailEntry(entry) {
     const body = statusMatch ? rest.slice(statusMatch[0].length).trim() : rest;
     const jsonMsg = jsonErrorMessage(body);
     if (jsonMsg !== null) {
-      return CREDIT_WALL_API_RE.test(jsonMsg) || (statusMatch?.[1] === '402' && PAYMENT_REQUIRED_MSG_RE.test(jsonMsg));
+      return statusMatch?.[1] === '402' || CREDIT_WALL_API_RE.test(jsonMsg);
     }
     return CREDIT_WALL_API_RE.test(body);
   }
@@ -64,7 +63,7 @@ function isBillingDetailEntry(entry) {
     const body = s.slice(statusJsonMatch[0].length).trim();
     const jsonMsg = jsonErrorMessage(body, { requireTypeError: true });
     if (jsonMsg !== null) {
-      return CREDIT_WALL_API_RE.test(jsonMsg) || (statusJsonMatch[1] === '402' && PAYMENT_REQUIRED_MSG_RE.test(jsonMsg));
+      return statusJsonMatch[1] === '402' || CREDIT_WALL_API_RE.test(jsonMsg);
     }
   }
 
