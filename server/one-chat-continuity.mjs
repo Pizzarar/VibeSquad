@@ -32,7 +32,7 @@ import {
 } from "./lead-handoff.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { liveReplyLead, readReplyReceipt, withReplyLane } from "./owner-replies.mjs";
-import { resolveCappedProvidersPath } from "./provider-failover.mjs";
+import { resolveCappedProvidersPath, spawnFamily } from "./provider-failover.mjs";
 import { quietHoursRefusal } from "./quiet-hours.mjs";
 import { ownerGone } from "./restart-records.mjs";
 import { allocateSlots, studioConfigWithEnv } from "./studio-allocator.mjs";
@@ -92,18 +92,25 @@ export function isOwnerStopped(agent) {
   return Boolean(agentLabel(agent, OWNER_STOPPED_LABEL));
 }
 
-export function isCappedLead(agent, { capOpts, profilesPath } = {}) {
+function trimmedString(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export function isCappedLead(agent, { capOpts, profilesPath, capLookup = leadProviderCapped } = {}) {
   if (!agent) return false;
   if (hasCappedRetryIntent(agent.labels) || hasCappedRetryIntent(agent.config?.labels)) {
     return true;
   }
-  const provider = agent.provider ?? agent.config?.provider;
-  const model = agent.model ?? agent.config?.model;
-  if (!provider && !model) return false;
+  const provider = trimmedString(agent.provider) || trimmedString(agent.config?.provider);
+  const model = trimmedString(agent.model) || trimmedString(agent.config?.model);
+  if (!provider || !model) return true;
   try {
-    return leadProviderCapped({ provider, model }, capOpts, profilesPath)?.capped === true;
+    if (!spawnFamily(provider, model)) return true;
+    const res = capLookup({ provider, model }, capOpts, profilesPath);
+    if (!res || typeof res.capped !== "boolean") return true;
+    return res.capped;
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -646,6 +653,7 @@ export function createOneChatContinuity({
   openNeedsYou,
   isDrained,
   isLeadCapped,
+  capLookup = leadProviderCapped,
   allocate = (input, opts) => allocateSlots(input, opts),
   readState = (opts) => readSchedulerState(opts),
   log = ({ teamId, laneId, type = "metric", text, refs = [] }) =>
@@ -846,30 +854,43 @@ export function createOneChatContinuity({
   };
 
   const buildCapOptions = (nowMs) => {
-    const homeDir = homeOf(baseHome);
-    const envCapsPath = env?.VIBESQUAD_CAPPED_PROVIDERS_PATH;
-    const capsPath = envCapsPath || (baseHome ? join(homeDir, "capped-providers.json") : resolveCappedProvidersPath({}));
-    const realCapFile = isForbiddenRealHome(capsPath);
-    let usageProviders = null;
     try {
+      const homeDir = homeOf(baseHome);
+      const envCapsPath = env?.VIBESQUAD_CAPPED_PROVIDERS_PATH;
+      const capsPath = envCapsPath || (baseHome ? join(homeDir, "capped-providers.json") : resolveCappedProvidersPath({}));
+      const realCapFile = isForbiddenRealHome(capsPath);
+      let usageProviders = null;
       const liveQuota = liveQuotaUsage({ home: homeDir, now: nowMs });
       if (Array.isArray(liveQuota)) usageProviders = liveQuota;
-    } catch { /* live quota optional */ }
-    return {
-      now: nowMs,
-      ...(capsPath && !realCapFile ? { cappedProvidersPath: capsPath } : {}),
-      ...(realCapFile ? { ignoreDiskCaps: true } : {}),
-      ...(usageProviders ? { usageProviders } : {}),
-    };
+      return {
+        now: nowMs,
+        ...(capsPath && !realCapFile ? { cappedProvidersPath: capsPath } : {}),
+        ...(realCapFile ? { ignoreDiskCaps: true } : {}),
+        ...(usageProviders ? { usageProviders } : {}),
+      };
+    } catch {
+      return null;
+    }
   };
 
   const checkLeadCapped = (agent, nowMs, cachedCapOpts) => {
     if (!agent) return false;
-    if (isLeadCapped) return Boolean(isLeadCapped(agent, nowMs));
-    const homeDir = homeOf(baseHome);
-    const profilesPath = !isForbiddenRealHome(homeDir) ? join(homeDir, "profiles.json") : undefined;
-    const capOpts = cachedCapOpts !== undefined ? cachedCapOpts : buildCapOptions(nowMs);
-    return isCappedLead(agent, { capOpts, profilesPath });
+    if (isLeadCapped) {
+      try {
+        return Boolean(isLeadCapped(agent, nowMs));
+      } catch {
+        return true;
+      }
+    }
+    try {
+      const homeDir = homeOf(baseHome);
+      const profilesPath = !isForbiddenRealHome(homeDir) ? join(homeDir, "profiles.json") : undefined;
+      const capOpts = cachedCapOpts !== undefined ? cachedCapOpts : buildCapOptions(nowMs);
+      if (!capOpts) return true;
+      return isCappedLead(agent, { capOpts, profilesPath, capLookup });
+    } catch {
+      return true;
+    }
   };
 
   async function evaluateHardGates({ teamId, leadLaneId, lead, laneAgents, openWorkers, targetWork, workLanes, byLane, nowMs }) {

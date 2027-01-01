@@ -18,12 +18,14 @@ import { createWork, getWork } from "../server/studio-scheduler.mjs";
 
 const TEST_TMP_ROOT = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || tmpdir();
 
-function mkProjectLead(id, { status = "idle", resumable, team = "acme", lane, cwd, extraLabels = {} } = {}) {
+function mkProjectLead(id, { status = "idle", resumable, team = "acme", lane, cwd, provider = "claude", model = "claude-opus-4-6", extraLabels = {} } = {}) {
   return {
     id,
     title: `★ Acme1`,
     status,
     ...(resumable !== undefined ? { resumable } : {}),
+    provider,
+    model,
     cwd,
     labels: {
       team,

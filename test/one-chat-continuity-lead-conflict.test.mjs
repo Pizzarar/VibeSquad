@@ -23,7 +23,7 @@ const TEST_TMP_ROOT = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || tmpdir
 
 function mkLead(
   id,
-  { team = "site", lane = "art", status = "idle", resumable, archivedAt, createdAt, extraLabels = {}, config } = {},
+  { team = "site", lane = "art", status = "idle", resumable, archivedAt, createdAt, provider = "claude", model = "claude-opus-4-6", extraLabels = {}, config } = {},
 ) {
   return {
     id,
@@ -32,6 +32,8 @@ function mkLead(
     ...(resumable !== undefined ? { resumable } : {}),
     ...(archivedAt !== undefined ? { archivedAt } : {}),
     ...(createdAt !== undefined ? { createdAt } : {}),
+    provider,
+    model,
     labels: {
       team,
       lane,
