@@ -47,7 +47,8 @@ import {
   type HostRestartReq,
   type PhoneSurface,
 } from "./phoneCockpitLogic";
-import type { Pin } from "./pins";
+import { IdeaInbox } from "./IdeaInbox";
+import { gridPinsForSquad, type Pin } from "./pins";
 import { overlordProfile, skyZonesFor } from "./skyZonesLogic";
 import { openStorybook, useStorybookMissing } from "./StorybookView";
 import { openPhoneUsage } from "./phoneUsageStore";
@@ -341,6 +342,9 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
   const savedShell = useSyncExternalStore(subscribeShell, readShell, () => "v2" as const);
   const shellV2 = vibe === "boring" && savedShell === "v2";
   const [utilityTab, setUtilityTab] = useState<"Home" | "Timeline" | "Try" | null>(() => initialPhoneLocation(shellV2).utility);
+  const [earlierWorkOpen, setEarlierWorkOpen] = useState(false);
+  const [earlierAgentId, setEarlierAgentId] = useState<string | null>(null);
+  const [inboxOpen, setInboxOpen] = useState(false);
   const utilityTabRef = useRef<"Home" | "Timeline" | "Try" | null>(utilityTab);
   utilityTabRef.current = utilityTab;
   const surfaceRef = useRef<PhoneSurface>("overlord");
@@ -1051,6 +1055,11 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
 
   const projectOneChat = view?.team.controller === "one-chat";
   const coldOneChatLandedRef = useRef(false);
+  useEffect(() => {
+    setEarlierWorkOpen(false);
+    setEarlierAgentId(null);
+    setInboxOpen(false);
+  }, [view?.team.id, projectOneChat]);
   useEffect(() => {
     if (!projectOneChat) return;
     if (surface === "buddy" || surface === "riffbot" || surface === "bugs") {
@@ -1853,9 +1862,10 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           )}
           {ownerCanFlip && vibe === "boring" && view && view.team.id !== UNASSIGNED.id && (
             <DeskControllerFlip
-              key={view.team.id}
+              key={`controller:${view.team.id}`}
               team={view.team}
               phone
+              showLegacyRevert
               onFlipped={(next) => {
                 if (next === "one-chat") {
                   setBuddyLane(null);
@@ -1863,6 +1873,26 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
                 }
               }}
             />
+          )}
+          {projectOneChat && view && (
+            <>
+              <button
+                type="button"
+                className="btn ghost phone-usage-btn"
+                data-testid="phone-earlier-work-btn"
+                onClick={() => { setMenu(false); setEarlierWorkOpen(true); }}
+              >
+                Earlier work
+              </button>
+              <button
+                type="button"
+                className="btn ghost phone-usage-btn"
+                data-testid="phone-inbox-btn"
+                onClick={() => { setMenu(false); setInboxOpen(true); }}
+              >
+                Inbox
+              </button>
+            </>
           )}
           {view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="phone" />}
           <button
@@ -1886,13 +1916,13 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
           {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => navigateFromPhoneLayers((replace) => { setMenu(false); onConference({ replace }); })}>Conference</button>}
           {shellV2 && !projectOneChat && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-open-riffbot-btn" onClick={() => pick("riffbot")}>RiffBot</button>}
           {shellV2 && !projectOneChat && zones.riffbot.member && bustRoleForAgent(zones.riffbot.member.agent) === "riffbot" && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-ask-second-model-btn" onClick={() => openPhoneCouncil(zones.riffbot.member!.agent.id, view?.team.id ?? "")}>Ask a second model</button>}
-          {vibe === "boring" && <button type="button" className="btn ghost phone-usage-btn" onClick={() => {
+          {vibe === "boring" && <button type="button" className="btn ghost phone-usage-btn" data-testid="phone-shell-toggle" title="Switch appearance only (does not change project chat settings)." onClick={() => {
             const next = shellV2 ? "classic" : "v2";
             writeSkin(next === "v2");
             writeShell(next);
             setUtilityTab(null);
             setMenu(false);
-          }}>{shellV2 ? "Back to Classic" : "Try Shell v2"}</button>}
+          }}>{shellV2 ? "Old look" : "Try Shell v2"}</button>}
           <div className="phone-provider-list" data-testid="phone-provider-toggle" role="group" aria-label="Default provider">
             <span className="phone-lanes-head">DEFAULT PROVIDER</span>
             {providerChoices.length === 0 && <p className="muted small">{NO_ACTIVE_PROVIDERS}</p>}
@@ -2252,6 +2282,66 @@ export function PhoneCockpit({ views, folders = NO_FOLDERS, teamsLoaded = true, 
         {(ownerActions > 0 || hasWaivers || feedError || shown === "decide") && tab("decide", SURFACE_LABEL.decide, ownerActions || (feedError ? 1 : 0))}
         {!projectOneChat && buddyLane && tab("buddy", `@${buddyLane}`)}
       </nav>}
+      {projectOneChat && view && earlierWorkOpen && (() => {
+        const { pinned, done } = gridPinsForSquad(view);
+        const rows = [
+          ...pinned.filter(p => p.lane.id !== view.team.id).map(pin => ({ pin, done: false })),
+          ...done.filter(p => p.lane.id !== view.team.id).map(pin => ({ pin, done: true })),
+        ];
+        const selectedMember = earlierAgentId ? view.members.find(m => m.agent.id === earlierAgentId) : undefined;
+        return (
+          <Modal
+            title={selectedMember ? (cleanTitle(selectedMember.agent.title) || "Earlier work") : "Earlier work"}
+            onClose={() => { setEarlierAgentId(null); setEarlierWorkOpen(false); }}
+            onBack={selectedMember ? () => { setEarlierAgentId(null); return false; } : undefined}
+          >
+            {selectedMember ? (
+              <div className="phone-earlier-transcript" data-testid="phone-earlier-transcript">
+                <button type="button" className="phone-back-pill" data-testid="phone-earlier-back" onClick={() => setEarlierAgentId(null)}>
+                  ← Earlier work
+                </button>
+                <AgentDrawer key={selectedMember.agent.id} agent={selectedMember.agent} chatOnly phoneChat pinDecisions onClose={() => setEarlierAgentId(null)} />
+              </div>
+            ) : (
+              <div className="phone-earlier-list" data-testid="phone-earlier-work-sheet">
+                {rows.length === 0 ? (
+                  <p className="muted small">No earlier work recorded for this project yet.</p>
+                ) : rows.map(({ pin, done: isDone }) => {
+                  const targetAgentId = pin.brainstorm?.agent.id ?? pin.lead?.agent.id ?? pin.workers[0]?.agent.id ?? null;
+                  const classicOverride = pin.lane.controller === "classic";
+                  const status = isDone ? "Done" : pin.brainstorm?.agent.status === "running" || pin.lead?.agent.status === "running" ? "Active" : targetAgentId ? "Idle" : "No transcript";
+                  return (
+                    <button
+                      key={pin.lane.id}
+                      type="button"
+                      className="phone-earlier-row"
+                      data-testid={`phone-earlier-lane-${pin.lane.id}`}
+                      disabled={!targetAgentId}
+                      onClick={() => { if (targetAgentId) setEarlierAgentId(targetAgentId); }}
+                    >
+                      <span>{pin.lane.name || pin.lane.id}</span>
+                      <span className="phone-earlier-meta">
+                        <span>{status}</span>
+                        {classicOverride && <span className="desk-override-badge">Classic override</span>}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </Modal>
+        );
+      })()}
+      {projectOneChat && view && inboxOpen && (
+        <Modal
+          title="Inbox"
+          onClose={() => setInboxOpen(false)}
+        >
+          <div data-testid="phone-inbox-sheet">
+            <IdeaInbox team={view.team} view={view} />
+          </div>
+        </Modal>
+      )}
       {councilAsk && createPortal(
         <CouncilAskModal
           agentId={councilAsk.agentId}

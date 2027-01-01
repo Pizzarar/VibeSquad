@@ -720,7 +720,7 @@ function ShellModeToggle() {
       </div>
       <div className="settings-row-control" data-testid="settings-shell-toggle" role="group" aria-label={plain ? "Old look layout" : "Shell frame"} style={{ display: "flex", gap: 6 }}>
         <button type="button" className={`btn small ${shell === "classic" ? "on" : "ghost"}`} aria-pressed={shell === "classic"} data-testid="settings-shell-back-classic" onClick={() => writeShell("classic")}>
-          Back to Classic
+          Old look
         </button>
         <button type="button" className={`btn small ${shell === "v2" ? "on" : "ghost"}`} aria-pressed={shell === "v2"} data-testid="settings-shell-v2" onClick={() => writeShell("v2")}>
           Shell v2

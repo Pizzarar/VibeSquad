@@ -278,7 +278,7 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel:not([
   inset-block-start: calc(100% + 4px);
   inset-inline-end: max(8px, env(safe-area-inset-right));
   width: min(17rem, calc(100vw - 24px));
-  max-height: min(65vh, 24rem);
+  max-height: min(80dvh, calc(100dvh - 6rem));
 }
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-bar .shell-v2-station-scroll button {
   min-height: 26px;

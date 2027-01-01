@@ -597,10 +597,33 @@ export function CardResumeControl({
  * Not the shell toggle ("Back to Classic"): this changes the project's settings for every lane, so it asks first,
  * stating the lane count and the effect, like the Hold lift.
  */
-function RevertToClassic({ project }: { project: { id: string; name: string } }) {
+export function RevertToClassic({
+  project,
+  label,
+  buttonClassName = "shell-v2-revert-button",
+  testId = "shell-v2-revert-classic",
+  className = "shell-v2-revert",
+  onReverted,
+  discloseOverrides = false,
+}: {
+  project: { id: string; name: string };
+  label?: string;
+  buttonClassName?: string;
+  testId?: string;
+  className?: string;
+  onReverted?: () => void;
+  discloseOverrides?: boolean;
+}) {
   useTeams();
   const team = TEAMS.find(t => t.id.toLowerCase() === project.id.toLowerCase());
   const { count, enabled, title } = revertState(team, project.name);
+  const classicOverrides = team?.controller === "one-chat"
+    ? (team.lanes ?? []).filter(l => l && l.controller === "classic").length
+    : 0;
+  const overrideNote = classicOverrides > 0
+    ? `${classicOverrides} lane ${classicOverrides === 1 ? "override stays" : "overrides stay"} Classic until you revert.`
+    : "";
+  const fullTitle = overrideNote ? `${title} ${overrideNote}` : title;
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<{ count: number } | null>(null);
   const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
@@ -633,6 +656,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
       if (result.ok) {
         if (result.revision) applyControllerRevert(project.id, result.revision);
         setNote({ text: revertNote(result), error: false });
+        onReverted?.();
       } else setNote({ text: `Revert failed: ${result.error}`, error: true });
       // Best effort: a failed re-read keeps the note above (e.g. "changed, check the latest") and sends nothing.
       try { await refreshTeams(); } catch { /* the note already says what happened */ }
@@ -640,17 +664,26 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
       setBusy(false);
     }
   };
+  const buttonLabel = label ?? revertLabel(count);
+  const effectText = classicOverrides > 0
+    ? `${revertConfirmText(project.name, confirming?.count ?? count)} (${classicOverrides} Classic lane ${classicOverrides === 1 ? "override" : "overrides"} will also be cleared.)`
+    : revertConfirmText(project.name, confirming?.count ?? count);
   return (
-    <div className="shell-v2-revert" data-testid="shell-v2-revert" aria-busy={busy || undefined}
+    <div className={className} data-testid="shell-v2-revert" aria-busy={busy || undefined}
       onKeyDown={event => {
         if (event.key !== "Escape") return;
         if (confirming) { event.stopPropagation(); close(); } else if (note) { event.stopPropagation(); closeNote(); }
       }}>
-      <button type="button" ref={trigger} className="shell-v2-revert-button" data-testid="shell-v2-revert-classic" data-count={count}
-        disabled={busy || !enabled} aria-expanded={confirming ? true : false} aria-haspopup="dialog" title={title}
+      <button type="button" ref={trigger} className={buttonClassName} data-testid={testId} data-count={count}
+        disabled={busy || !enabled} aria-expanded={confirming ? true : false} aria-haspopup="dialog" title={fullTitle}
         onClick={() => { setNote(null); setConfirming(confirming ? null : { count }); }}>
-        {busy ? "Reverting…" : revertLabel(count)}
+        {busy ? "Reverting…" : buttonLabel}
       </button>
+      {discloseOverrides && classicOverrides > 0 && (
+        <span className="desk-controller-overrides" data-testid="controller-overrides-note">
+          {`${classicOverrides} lane ${classicOverrides === 1 ? "override" : "overrides"} kept Classic`}
+        </span>
+      )}
       {confirming && (
         <div className="shell-v2-lift" role="alertdialog" aria-modal="true" aria-label={`Revert ${project.name} to the classic controller`}
           aria-describedby={effectId} data-testid="shell-v2-revert-confirm"
@@ -664,7 +697,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
             event.preventDefault();
             items[next].focus();
           }}>
-          <span id={effectId} data-testid="shell-v2-revert-effect">{revertConfirmText(project.name, confirming.count)}</span>
+          <span id={effectId} data-testid="shell-v2-revert-effect">{effectText}</span>
           <button type="button" data-testid="shell-v2-revert-yes" onClick={() => void run()}>Revert to classic</button>
           <button type="button" ref={cancel} data-testid="shell-v2-revert-no" onClick={close}>Keep as is</button>
         </div>
@@ -742,6 +775,7 @@ export function BoringShellV2({ project, projectOneChat = false, onNeedsProject,
     navigation: ReactNode;
     exposure: ReactNode;
     onOverview?: () => void;
+    onInbox?: () => void;
     onExitOverview?: (pushesRoute?: boolean) => void;
     /** Navigate → Project overview content shown inside the cockpit grid so the rail and station stay mounted (idea-3567). */
     overview?: ReactNode;
@@ -859,8 +893,8 @@ export function BoringShellV2({ project, projectOneChat = false, onNeedsProject,
   const agentsRunning = projectViews.some(view => (!project || view.team.id === project.id) && liveRunning(view.running, link) > 0);
   const wave = project ? feed.status?.projects[project.id.toLowerCase()]?.waveNumber : undefined;
   const waveNumber = typeof wave === "number" && Number.isSafeInteger(wave) && wave > 0 ? wave : undefined;
-  const classic = <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>;
-  const revert = owner && project && <RevertToClassic key={`revert-to-classic:${project.id}`} project={project} />;
+  const classic = <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" title="Switch appearance back to the old layout (does not change project chat settings)." onClick={onClassic}>Old look</button>;
+  const revert = owner && project && !(projectOneChat && controllerFlip) && <RevertToClassic key={`revert-to-classic:${project.id}`} project={project} />;
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
   // New look: one chat for every page, moved into place by the dock. Old looks render it inside each layout.
@@ -950,7 +984,11 @@ export function BoringShellV2({ project, projectOneChat = false, onNeedsProject,
         {crunchTeamId && <CrunchToggle key={crunchTeamId} teamId={crunchTeamId} variant="boring" showSquad />}
         {cockpit?.onOverview && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-overview"
           onClick={() => { closeMoreRef.current?.(); cockpit.onOverview?.(); }}>
-          <span>Project overview</span>
+          <span>{projectOneChat ? "Earlier work" : "Project overview"}</span>
+        </button>}
+        {projectOneChat && cockpit?.onInbox && <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-inbox"
+          onClick={() => { closeMoreRef.current?.(); cockpit.onInbox?.(); }}>
+          <span>Inbox</span>
         </button>}
         <button type="button" className="shell-v2-mock-more-action" data-testid="shell-v2-mock-old-look"
           onClick={() => { closeMoreRef.current?.(); onOldLook(); }}>

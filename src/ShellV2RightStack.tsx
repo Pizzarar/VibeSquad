@@ -578,7 +578,9 @@ export function ShellV2RightStack({ projectId, laneChat, onOpenLane, onSuccessor
   const hubFallback = target.kind !== "project-overlord" && projectId !== null;
   const noteFallback = target.kind !== "project-overlord" && target.note !== null;
   const laneCount = chatView?.lanes.filter(lane => lane.members.length > 0).length ?? 0;
-  const directingLanes = `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
+  const directingLanes = chatView?.team.controller === "one-chat"
+    ? "single project chat"
+    : `directing ${laneCount} ${laneCount === 1 ? "lane" : "lanes"}`;
   const workingCount = liveRunning(chatView ? chatView.members.filter(isWorkingAgent).length : 0, link);
   const workingAgentsLabel = link === "up"
     ? `${workingCount} ${workingCount === 1 ? "agent" : "agents"} working`

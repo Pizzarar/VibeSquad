@@ -1181,7 +1181,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   // R7-1: a deep link waiting on the roster shows a bare breadcrumb + "Opening agent…", never the default project's Overview.
   // Non-agent tabs (stations, features, wireframes) do not wait on the roster.
   const opening = !homeView && !resolveTabKind(activeAgentId) && boringDeepLinkPending({ rosterLoaded: !!rosterLoaded, activeAgentId });
-  const crumbs = opening ? [{ key: "project" as const, label: "Opening…" }] : boringBreadcrumb({ project: selView?.team.name ?? "", mode, laneLabel: splitEmptyActive ? (rightCard && panes.activePane === "right" ? rightCardName(rightCard) : "Split · pick an agent") : sel.laneId ? laneLabel : null, agentLabel: sel.agentLabel, tab: overviewTab });
+  const oneChatOverlord = selView?.team.controller === "one-chat" && mode === "chat" && sel.laneId === "_overlord";
+  const crumbs = opening ? [{ key: "project" as const, label: "Opening…" }] : boringBreadcrumb({ project: selView?.team.name ?? "", mode, laneLabel: splitEmptyActive ? (rightCard && panes.activePane === "right" ? rightCardName(rightCard) : "Split · pick an agent") : oneChatOverlord ? null : sel.laneId ? laneLabel : null, agentLabel: sel.agentLabel, tab: overviewTab });
   const [tryRequest, setTryRequest] = useState(false);
   useLayoutEffect(() => {
     if (!tryRequest || (opening && mode === "home")) return;
@@ -1380,10 +1381,17 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
     const targetOverlordId = skyZonesFor(targetView).overlord.member?.agent.id ?? null;
     if (shellV2) {
       setMode("project");
-      focusOneChat(targetOverlordId ?? undefined);
+      if (targetOverlordId) focusOneChat(targetOverlordId);
       return;
     }
     pickCore("_overlord", targetOverlordId, targetView.team.id);
+  };
+  /** Open read-only Earlier work (or Inbox) on a One Chat project, even when no direction is set. */
+  const openEarlierWork = (tab: "overview" | "inbox" = "overview") => {
+    explicitOverviewRef.current = true;
+    setOverviewTab(tab);
+    setMode("project");
+    if (shellV2) requestProjectOverview();
   };
   /** Open the project overview, or the single project conversation when One Chat is enabled on the project. */
   const openProject = (id: string) => {
@@ -1401,6 +1409,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   };
   const openProjectOverview = (id: string) => { setOverviewTab("overview", id); openProject(id); };
   const projectOneChat = view?.team.controller === "one-chat";
+  useEffect(() => {
+    if (mode !== "project") explicitOverviewRef.current = false;
+  }, [mode]);
   useEffect(() => {
     if (shellV2 || opening || mode !== "project" || !view || !projectOneChat || overviewTab !== "overview" || projectOverview || explicitOverviewRef.current) return;
     openProjectSingleChat(view, false);
@@ -1554,7 +1565,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
   const shellLaneId = mode === "chat" && sel.laneId && !sel.laneId.startsWith("_") ? sel.laneId : null;
   const controllerTeam = selView?.team.id !== UNASSIGNED.id ? selView?.team : undefined;
   const projectFlip = ownerCanFlip && controllerTeam
-    ? <DeskControllerFlip key={`controller:${controllerTeam.id}`} team={controllerTeam} compact onFlipped={next => { if (next === "one-chat" && selView) openProjectSingleChat(selView, false); }} />
+    ? <DeskControllerFlip key={`controller:${controllerTeam.id}`} team={controllerTeam} showLegacyRevert={!shellV2} onFlipped={next => {
+        if (next === "one-chat") {
+          const targetView = allViews.find(v => v.team.id === controllerTeam.id) ?? selView;
+          if (targetView) openProjectSingleChat(targetView, targetView.team.id !== activeTeamId);
+        }
+      }} />
     : null;
   const shellLaneName = (projectId: string, laneId: string) => {
     if (laneId === "_desk") return "Desk";
@@ -1792,16 +1808,25 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
       <div className="boring-topbar-lead">
         {!mockSingleBar && view && mode !== "decisions" && mode !== "usage" && mode !== "return" && mode !== "home" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
         {view && (mode === "chat" || mode === "project") && (
-          <DirectionChip project={view.team.name} direction={view.team.direction} onOpenOverview={mode === "chat" ? () => {
-            explicitOverviewRef.current = true;
-            setOverviewTab("overview");
-            if (shellV2) {
-              setMode("project");
-              requestProjectOverview();
-            } else {
-              setMode("project");
-            }
-          } : undefined} />
+          <DirectionChip project={view.team.name} direction={view.team.direction} onOpenOverview={mode === "chat" ? () => openEarlierWork("overview") : undefined} />
+        )}
+        {!shellV2 && view && mode === "chat" && projectOneChat && (
+          <>
+            {sel.laneId && sel.laneId !== "_overlord" && (
+              <button type="button" className="boring-switch-pill" data-testid="boring-back-to-chat-btn"
+                onClick={() => openProjectSingleChat(view, false)}>
+                Back to chat
+              </button>
+            )}
+            <button type="button" className="boring-switch-pill" data-testid="boring-earlier-work-btn"
+              onClick={() => openEarlierWork("overview")}>
+              Earlier work
+            </button>
+            <button type="button" className="boring-switch-pill" data-testid="boring-inbox-btn"
+              onClick={() => openEarlierWork("inbox")}>
+              {inboxCount > 0 ? `Inbox (${inboxCount})` : "Inbox"}
+            </button>
+          </>
         )}
       </div>
       {mode === "chat" && inLane && !projectOneChat && (
@@ -1919,10 +1944,21 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           <button type="button" className={`boring-switch-pill ${overviewTab === "feed" ? "on" : ""}`} data-testid="boring-tab-feed" onClick={() => setOverviewTab("feed")}>{`Standup Feed (${feedCount})`}</button>
         </div>
         <div className="boring-overview-actions">
+          {projectOneChat && view && (
+            <button type="button" className="boring-switch-pill" data-testid="boring-back-to-chat-btn"
+              onClick={() => openProjectSingleChat(view, false)}>
+              Back to chat
+            </button>
+          )}
           {ownerCanFlip && view && view.team.id !== UNASSIGNED.id &&
-            <DeskControllerFlip key={view.team.id} team={view.team} onFlipped={next => { if (next === "one-chat") openProjectSingleChat(view, false); }} />}
+            <DeskControllerFlip key={`controller:${view.team.id}`} team={view.team} showLegacyRevert={!shellV2} onFlipped={next => {
+              if (next === "one-chat") {
+                const targetView = allViews.find(v => v.team.id === view.team.id) ?? view;
+                openProjectSingleChat(targetView, targetView.team.id !== activeTeamId);
+              }
+            }} />}
           {view && view.team.id !== UNASSIGNED.id && (
-            <BoringDirectionMenu key={view.team.id} squadId={view.team.id} direction={view.team.direction}
+            <BoringDirectionMenu key={`direction:${view.team.id}`} squadId={view.team.id} direction={view.team.direction}
               ownerCanEdit={ownerCanEdit} onChange={next => saveTeamDirection(view.team.id, next)} team={view.team} />
           )}
           {!projectOneChat && <button type="button" className="boring-lane-add boring-overview-add" data-testid="boring-overview-new-lane-btn" onClick={onAddBuddy}>+ New lane</button>}
@@ -1987,7 +2023,48 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
               </div>
             )}
           </section>
-          {!projectOneChat && (
+          {projectOneChat ? (
+            <section className="boring-project-lane-strip" aria-labelledby="boring-earlier-work-heading" data-testid="boring-earlier-work">
+              <h2 id="boring-earlier-work-heading">Earlier work</h2>
+              {conversations.length === 0 && (!model.doneConversations || model.doneConversations.length === 0) ? (
+                <p className="muted">No earlier work recorded for this project yet.</p>
+              ) : (
+                <div className="boring-earlier-work-list" data-testid="boring-earlier-work-list">
+                  {[
+                    ...conversations.map(lane => ({ lane, done: false })),
+                    ...(model.doneConversations ?? []).map(lane => ({ lane, done: true })),
+                  ].map(({ lane, done }) => {
+                    const hasTranscript = Boolean(lane.brainstormId || lane.leadId || (lane.pin.workers?.length ?? 0) > 0);
+                    const hasClassicOverride = lane.pin.lane.controller === "classic";
+                    const statusText = done ? "Done" : lane.running ? "Active" : hasTranscript ? "Idle" : "No transcript";
+                    return (
+                      <button
+                        key={lane.laneId}
+                        type="button"
+                        className="boring-earlier-work-row"
+                        data-testid={`boring-earlier-lane-${lane.laneId}`}
+                        disabled={!hasTranscript}
+                        onClick={() => openLane(view, lane)}
+                      >
+                        <span className={`boring-dot ${glyphCls(lane.running ? "running" : "idle", lane.err ? "error" : lane.needsYou ? "needs-you" : null)}`} aria-hidden="true" />
+                        <span className="boring-lane-name">{lane.name}</span>
+                        {lane.code && <code className="boring-lane-code">{lane.code}</code>}
+                        {hasClassicOverride && (
+                          <span className="desk-override-badge" data-testid={`boring-earlier-override-${lane.laneId}`}>
+                            Classic override
+                          </span>
+                        )}
+                        <span className="boring-earlier-work-meta">
+                          <span>{statusText}</span>
+                          {lane.age && <span>{lane.age}</span>}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ) : (
             <section className="boring-project-lane-strip" aria-labelledby="boring-project-lanes-heading" data-testid="boring-lane-strip">
               <h2 id="boring-project-lanes-heading">Lanes</h2>
               {conversations.length === 0 && <p>No lanes yet</p>}
@@ -2096,6 +2173,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
           overview: overviewOpen ? projectView : undefined,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],
           onOverview: requestProjectOverview,
+          onInbox: () => openEarlierWork("inbox"),
           onExitOverview: exitOverviewForStation,
           navigation: <div onClick={event => {
               if ((event.target as HTMLElement).closest("button") && !event.defaultPrevented) {
@@ -2111,7 +2189,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanF
               <button type="button" onClick={() => openOverlay("search")}>Search chats</button>
               {ownerCanLeave && <button type="button" onClick={event => openShellDialog("leave", event.currentTarget.closest("details")?.querySelector("summary") ?? event.currentTarget)}>Before you leave</button>}
               {owner && <button type="button" onClick={event => openShellDialog("return", event.currentTarget.closest("details")?.querySelector("summary") ?? event.currentTarget)}>While you were away</button>}
-              <button type="button" onClick={requestProjectOverview}>Project overview</button>
+              <button type="button" onClick={() => projectOneChat ? openEarlierWork("overview") : requestProjectOverview()}>{projectOneChat ? "Earlier work" : "Project overview"}</button>
+              {projectOneChat && <button type="button" data-testid="shell-v2-menu-inbox" onClick={() => openEarlierWork("inbox")}>Inbox</button>}
               {allViews.filter(({ team }) => team.id !== shellProject.id).map(({ team }) =>
                 <button key={team.id} type="button" onClick={() => { setOverviewTab("overview", team.id); openProject(team.id); }}>{team.name || team.id}</button>)}
             </div>,

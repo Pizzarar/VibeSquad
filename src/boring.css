@@ -1309,7 +1309,7 @@ html[data-vibe="boring"][data-theme="light"] .boring-sky-grain { background-imag
 @media (prefers-reduced-motion: reduce) { html[data-vibe="boring"] .boring-sky i { transition: none; } }
 
 /* B13a: translucent graphite topbar + living-amber primary Send. */
-html[data-vibe="boring"] .boring-topbar { background: color-mix(in srgb, var(--surface-0) 75%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid color-mix(in srgb, var(--text-1) 8%, transparent); }
+html[data-vibe="boring"] .boring-topbar { position: relative; z-index: 30; background: color-mix(in srgb, var(--surface-0) 75%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid color-mix(in srgb, var(--text-1) 8%, transparent); }
 html[data-vibe="boring"] .composer .send,
 html[data-vibe="boring"] .composer-send { background: var(--living-prime); background-color: var(--living-prime); border-color: var(--living-prime); color: var(--living-on-prime); }
 html[data-vibe="boring"] .composer .send:disabled,
@@ -1886,6 +1886,98 @@ html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topba
   html[data-vibe="boring"] .boring-topbar:has([data-testid="project-controller-flip-btn"]) { gap: 6px; padding-inline: 8px; }
   html[data-vibe="boring"] .boring-topbar:has([data-testid="project-controller-flip-btn"]) .boring-topbar-actions { gap: 4px; }
   html[data-vibe="boring"] .boring-topbar:has([data-testid="project-controller-flip-btn"]) .boring-topbar-actions .boring-switch-pill { padding-inline: 4px; }
+}
+
+html[data-vibe="boring"] .desk-controller-flip-wrap { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+html[data-vibe="boring"] .desk-controller-overrides { font-size: 11px; color: var(--text-2); white-space: normal; }
+html[data-vibe="boring"] .desk-controller-flip { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; position: relative; }
+html[data-vibe="boring"] .boring-topbar .desk-controller-flip { position: static; }
+html[data-vibe="boring"] .boring-topbar .desk-controller-flip > .shell-v2-lift,
+html[data-vibe="boring"] .boring-topbar .desk-controller-flip > .shell-v2-revert-note {
+  position: absolute;
+  z-index: 40;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-start: auto;
+  inset-inline-end: 8px;
+  width: max-content;
+  max-width: min(36rem, calc(100vw - 24px));
+  box-sizing: border-box;
+}
+html[data-vibe="boring"] .boring-overview-bar { position: relative; z-index: 30; }
+html[data-vibe="boring"] .boring-overview-actions .desk-controller-flip > .shell-v2-lift,
+html[data-vibe="boring"] .boring-overview-actions .desk-controller-flip > .shell-v2-revert-note {
+  position: absolute;
+  z-index: 40;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+  width: max-content;
+  max-width: min(36rem, calc(100vw - 24px));
+  box-sizing: border-box;
+}
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip-wrap,
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+  position: static;
+}
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip > .shell-v2-lift,
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip > .shell-v2-revert-note {
+  position: static;
+  inset: auto;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  background: var(--surface-2, var(--surface-1));
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"] .phone-drawer .desk-controller-flip > .shell-v2-lift button { min-height: 36px; }
+html[data-vibe="boring"] .phone-earlier-list { display: grid; gap: 6px; }
+html[data-vibe="boring"] .phone-earlier-row {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-1);
+}
+html[data-vibe="boring"] .phone-earlier-row:disabled { opacity: 0.65; }
+html[data-vibe="boring"] .phone-earlier-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
+html[data-vibe="boring"] .boring-earlier-work-list { display: grid; gap: 6px; }
+html[data-vibe="boring"] .boring-earlier-work-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-1);
+  cursor: pointer;
+}
+html[data-vibe="boring"] .boring-earlier-work-row:hover:not(:disabled) { background: var(--surface-2); border-color: var(--border-strong); }
+html[data-vibe="boring"] .boring-earlier-work-row:disabled { opacity: 0.65; cursor: default; }
+html[data-vibe="boring"] .boring-earlier-work-meta { margin-inline-start: auto; display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--text-2); }
+html[data-vibe="boring"] .desk-override-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-2);
+  background: var(--surface-2);
 }
 
 /* Let the Classic workspace content participate directly in the main flex layout. */
