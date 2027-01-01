@@ -801,6 +801,8 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   let rosterFails = false;
   let restrictAfterScan = false;
   let restricted = false;
+  let lastUnarchiveOpts = null;
+  let verifyCalls = [];
   const rc = {
     async verifyAgent({ id, token }) {
       if (id !== 'rn-sender' || token !== 'test') return null;
@@ -809,6 +811,7 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
     async request(method, reqPath, body, opts) {
       if (method === 'GET' && reqPath === '/verify-agent') {
         const c = opts?.caller;
+        verifyCalls.push(c);
         if (c?.id === 'rn-lead' && c?.token === 'test') return { id: c.id, team: 'sq', role: 'lead', overlord: true };
         if (c?.id === 'rn-peer' && c?.token === 'test') return { id: c.id, team: 'sq', role: 'worker', profile: 'Implement' };
         throw Object.assign(new Error('forbidden'), { status: 403 });
@@ -829,6 +832,7 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
       const mUnarch = reqPath.match(/^\/agents\/([^/?]+)\/unarchive$/);
       if (method === 'POST' && mUnarch) {
         const id = decodeURIComponent(mUnarch[1]);
+        lastUnarchiveOpts = opts;
         unarchived.push(id);
         agents.get(id).archivedAt = null;
         agents.get(id).status = 'idle';
@@ -943,14 +947,52 @@ test('2067-22: sendAgentPrompt refuses to wake superseded workers, keeps unmarke
   } finally {
     backend.selfAgentCaller = origSelf;
   }
+  // Exercise the real selfAgentCaller() reading rc.caller (no stub) with force: true and with { caller: undefined }.
+  rc.caller = { id: 'rn-peer', token: 'test' };
+  try {
+    await assert.rejects(
+      () => backend.unarchiveAgent('rn-sup-1', { force: true }),
+      (err) => err?.status === 403 && !err.successorId && !String(err.message).includes('rn-succ-99'),
+    );
+    await assert.rejects(
+      () => backend.unarchiveAgent('rn-sup-1', { caller: undefined }),
+      (err) => err?.status === 403 && !err.successorId && !String(err.message).includes('rn-succ-99'),
+    );
+  } finally {
+    delete rc.caller;
+  }
+  rc.caller = { id: 'rn-lead', token: 'test' };
+  try {
+    await assert.rejects(
+      () => backend.unarchiveAgent('rn-sup-1', { force: true }),
+      { code: 'WORKER_SUPERSEDED', successorId: 'rn-succ-99' },
+    );
+    await assert.rejects(
+      () => backend.unarchiveAgent('rn-sup-1', { caller: null, force: true }),
+      { code: 'WORKER_SUPERSEDED', successorId: 'rn-succ-99' },
+    );
+    // Non-force { caller: undefined } verifies as rc.caller and does not forward { caller: undefined } (which would turn into admin bearer).
+    agents.set('rn-undef-ok', {
+      id: 'rn-undef-ok', archivedAt: '2026-12-26T00:00:00Z', status: 'closed',
+      labels: { team: 'sq', role: 'worker', 'vs.auto-archived': '1' },
+    });
+    verifyCalls = [];
+    lastUnarchiveOpts = null;
+    await backend.unarchiveAgent('rn-undef-ok', { caller: undefined });
+    assert.deepEqual(verifyCalls, [{ id: 'rn-lead', token: 'test' }]);
+    assert.equal('caller' in (lastUnarchiveOpts ?? {}), false, 'POST /unarchive omits caller so rc.caller applies');
+    assert.equal(agents.get('rn-undef-ok').archivedAt, null);
+  } finally {
+    delete rc.caller;
+  }
   assert.ok(agents.get('rn-sup-1').archivedAt, 'agent force unarchive leaves superseded worker archived');
-  assert.deepEqual(unarchived, ['rn-fallback'], 'no unarchive request was sent for a superseded worker');
+  assert.deepEqual(unarchived, ['rn-fallback', 'rn-undef-ok'], 'no unarchive request was sent for a superseded worker');
 
   await backend.unarchiveAgent('rn-sup-1', { force: true });
   assert.equal(agents.get('rn-sup-1').archivedAt, null);
   await backend.unarchiveAgent('rn-sup-2', { caller: null, force: true });
   assert.equal(agents.get('rn-sup-2').archivedAt, null);
-  assert.deepEqual(unarchived, ['rn-fallback', 'rn-sup-1', 'rn-sup-2']);
+  assert.deepEqual(unarchived, ['rn-fallback', 'rn-undef-ok', 'rn-sup-1', 'rn-sup-2']);
 
   const self = { id: 'rn-self', archivedAt: '2026-12-26T00:00:00Z', status: 'closed',
     labels: { role: 'worker', 'vs.auto-archived': '1', respawnedAs: ' rn-self ' } };

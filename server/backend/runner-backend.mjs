@@ -2977,7 +2977,12 @@ export class RunnerBackend {
         await this.assertWorkerNotSuperseded(toAgent(target), opts.authorizeRevive);
       }
       if (!opts[pairedInputRevive]) requireWake(opts);
-      return this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts));
+      return this.rc.request(
+        "POST",
+        `/agents/${encodeURIComponent(id)}/unarchive`,
+        {},
+        opts.caller !== undefined ? asCaller(opts) : mergeWakeFields(opts),
+      );
     });
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
     return { archivedAt: null };
