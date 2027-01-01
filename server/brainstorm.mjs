@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import os from "node:os";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, formatDisplayTitle, isHiddenLane, isHubLane, isLiveAgent, isRetiredAgent, laneCodeFor, loadTeamsRegistry, resolveWorktreeRootPath, topicOf } from "./identity.mjs";
 import { PLAN_HANDOFF_DEDUPE_MS, planLogFields } from "./plan-log.mjs";
-import { classifyNeedsYouGate, formatChatFyiText, isNeedsYouType, isOrdinaryNewNeedsYou, validateNeedsYouFields, validateNeedsYouSlot } from "./needs-you-fields.mjs";
+import { classifyNeedsYouGate, formatChatFyiText, isNeedsYouType, isOrdinaryNewNeedsYou, NEEDS_YOU_CHAT_FYI_MAX_TEXT, validateNeedsYouFields, validateNeedsYouSlot } from "./needs-you-fields.mjs";
 import { linesFromEnd, linesFromEndSync } from "./log-tail.mjs";
 import { assertBuddyRestartAllowed } from "./buddy-restart-auth.mjs";
 import { DEFAULT_PACK_PROFILES, findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
@@ -239,7 +239,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
   const logType = String(type || "metric");
   const fullText = String(text ?? "").trim();
   const fittedAuth = logType === "decision" ? fitReviewOverrideAuthText(fullText, MAX_LOG_TEXT) : null;
-  const maxTextLen = logType === "decision" && chatFyi === true ? 600 : MAX_LOG_TEXT;
+  const maxTextLen = logType === "decision" && chatFyi === true ? NEEDS_YOU_CHAT_FYI_MAX_TEXT : MAX_LOG_TEXT;
   const rawText = fittedAuth ?? fullText.slice(0, maxTextLen);
   if (!rawText) throw new Error("log text cannot be empty");
   const pf = planLogFields(logType, rawText, plan, pass === true);

@@ -531,6 +531,8 @@ export async function recordDecisionSupersession({ teamId, homeDir = vsHome(), c
   });
 }
 
+// Intentionally inert on pre-stamp historical logs: `ordinaryIds` only includes rows explicitly stamped
+// `gateExplicitNone: true` (via `isConfirmedOrdinaryLegacyNeedsYou`), preserving legacy uncertain asks.
 async function migrateConfirmedOrdinaryLegacyDecisions(open, ordinaryIds, { now, homeDir }) {
   if (!ordinaryIds.size) return open;
   const { appendVsLogEntry } = await import("./brainstorm.mjs");

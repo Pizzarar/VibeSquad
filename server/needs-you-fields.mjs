@@ -19,6 +19,7 @@ const logKindSet = new Set(logKinds);
 export const NEEDS_YOU_KIND_SET = new Set(NEEDS_YOU_KINDS);
 export const NEEDS_YOU_MAX_FIELD = 240;
 export const NEEDS_YOU_MAX_ALTS = 6;
+export const NEEDS_YOU_CHAT_FYI_MAX_TEXT = 600;
 export const NEEDS_YOU_CHAT_FYI_PREFIX = "FYI — going ahead on lean";
 export const NEEDS_YOU_NO_CARD_NOTICE = "no card: proceeding on lean; logged as team-log FYI decision";
 export const NEEDS_YOU_MOVED_TO_CHAT_REASON = "moved to chat";
@@ -62,15 +63,17 @@ function hasProtectedNeedsYouText({ text, summary, decides, do: leanDo, alt } = 
 }
 
 /**
- * D0a: true only for a new ordinary, reversible needs-you ask (missing or explicit "none" gate)
- * with no typed owner action, cardType, protected/sensitive ref, protected-topic wording, slot/replaces/askNonce target, or system-alert agent.
- * Explicit hard gates, invalid/ambiguous/blank gate values, malformed refs, and protected-topic wording fail closed (return false -> keep Decide card).
+ * D0a: true only for a new ordinary, reversible needs-you ask with an EXPLICIT `gate: "none"`
+ * and no typed owner action, cardType, protected/sensitive/malformed ref, protected-topic wording,
+ * slot/replaces/askNonce target, or system-alert agent.
+ * Missing/omitted gate and free-form text are NOT positive evidence that an ask is ordinary:
+ * missing gates, explicit hard gates, invalid/ambiguous/blank/legacy gates, holds/metadata,
+ * and protected topics all fail closed (return false -> keep Decision Desk card).
  */
 export function isOrdinaryNewNeedsYou({ type, gate, gateAmbiguous, kind, action, cardType, refs, slot, replaces, askNonce, agent, text, summary, decides, do: leanDo, alt } = {}) {
   if (!isNeedsYouType(type)) return false;
   if (gateAmbiguous === true) return false;
-  const gateClass = classifyNeedsYouGate(gate);
-  if (gateClass !== "missing" && gateClass !== "none") return false;
+  if (classifyNeedsYouGate(gate) !== "none") return false;
   if (String(kind ?? "").trim().toLowerCase() === "action" || action !== undefined) return false;
   if (cardType !== undefined && cardType !== null && String(cardType).trim() !== "") return false;
   if (slot || replaces || askNonce) return false;
@@ -84,6 +87,9 @@ export function isOrdinaryNewNeedsYou({ type, gate, gateAmbiguous, kind, action,
  * D0b: true only for an existing log needs-you entry explicitly stamped as confirmed ordinary (`gateExplicitNone: true` + `gate: "none"`),
  * with no typed/button-only/sensitive/slot/system-alert markers and no protected-topic wording.
  * Pre-stamp legacy rows (missing `gate` or historical flattened `gate: "none"`), invalid gates, hard gates, and protected/ambiguous entries stay actionable.
+ * Note (L1): new ordinary asks with explicit `gate: "none"` route directly to `chatFyi` decisions instead of writing `needs-you` rows,
+ * and new fail-closed rows never stamp `gateExplicitNone: true`, so stored-log migration is intentionally inert on pre-stamp historical logs
+ * to preserve legacy uncertain asks unless a row carries an explicit `gateExplicitNone: true` stamp.
  */
 export function isConfirmedOrdinaryLegacyNeedsYou(entry) {
   if (!entry || typeof entry !== "object") return false;
@@ -101,14 +107,20 @@ export function isConfirmedOrdinaryLegacyNeedsYou(entry) {
   return true;
 }
 
-/** Format the One Chat FYI note for an ordinary ask routed out of Decision Desk. */
-export function formatChatFyiText(ask, lean = "", { movedFromLegacy = false } = {}) {
+/** Format the One Chat FYI note for an ordinary ask routed out of Decision Desk, bounded to maxLen (default 600). */
+export function formatChatFyiText(ask, lean = "", { movedFromLegacy = false, maxLen = NEEDS_YOU_CHAT_FYI_MAX_TEXT } = {}) {
   const cleanAsk = norm(ask);
   const cleanLean = norm(lean);
   const base = cleanLean
     ? `${NEEDS_YOU_CHAT_FYI_PREFIX}: ${cleanLean} — ${cleanAsk}`
     : `${NEEDS_YOU_CHAT_FYI_PREFIX} — ${cleanAsk}`;
-  return movedFromLegacy ? `${base} (${NEEDS_YOU_MOVED_TO_CHAT_REASON})` : base;
+  const suffix = movedFromLegacy ? ` (${NEEDS_YOU_MOVED_TO_CHAT_REASON})` : "";
+  const full = `${base}${suffix}`;
+  if (!Number.isFinite(maxLen) || maxLen <= 0 || full.length <= maxLen) return full;
+  if (suffix && maxLen > suffix.length + 1) {
+    return `${base.slice(0, maxLen - suffix.length - 1).trimEnd()}…${suffix}`;
+  }
+  return maxLen > 1 ? `${full.slice(0, maxLen - 1).trimEnd()}…` : full.slice(0, maxLen);
 }
 
 function checkStringField(name, raw) {

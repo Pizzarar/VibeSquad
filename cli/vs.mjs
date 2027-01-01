@@ -757,7 +757,7 @@ Usage:
   vs log <type> "<text>" [--ref <ref>...]
   vs log --since-me [--limit <N>] [--peek]
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
-  vs log needs-you "<ask>" [--gate secrets|delete|money|tierA-security|irreversible|public-outward] [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; ordinary gateless/none asks route to a team-log FYI decision with no card; invalid/legacy --gate or protected topics fail safe to a card and warn; legacy master-push/scope-change stay readable on old logs; prints the Decision Desk id or FYI notice)
+  vs log needs-you "<ask>" [--gate secrets|delete|money|tierA-security|irreversible|public-outward|none] [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; explicit --gate none on an ordinary ask routes to a team-log FYI decision with no card; omitted, invalid, or legacy --gate or protected topics fail safe to a card and warn; legacy master-push/scope-change stay readable on old logs; prints the Decision Desk id or FYI notice)
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
     [--slot <key>] [--replaces <id>]   supersede open asks in the same Squad by slot key (1–64 characters from a-z, 0-9, ".", "_" and "-") or Decision Desk id, subject to --closes authorization
   vs log decision ["<why>"] --closes <decision-id|last> [--dup-of <decision-id>]   withdraw/close a Decision Desk card that is duplicate or obsolete (never counts as an owner answer/approval; last = your own newest open needs-you); the server honours it only from the card's asker, its lane's live lead or Buddy, the Squad's Overlord, or the owner
@@ -1056,7 +1056,8 @@ async function commandLog(flags) {
   const needsYou = isNeedsYouType(type)
     ? validateNeedsYouFields(type, text, {
         ...(hasNeedsYouFlags ? { decides: flags.decides, do: flags.lean, alt: flags.alt.length ? flags.alt : undefined, kind: flags.kind, action } : {}),
-        gate: flags.gate === undefined ? "none" : String(flags.gate),
+        // Preserve omitted --gate as undefined so missing gates fail closed on the server instead of fabricating gate="none".
+        ...(flags.gate !== undefined ? { gate: String(flags.gate) } : {}),
       })
     : null;
   const entry = await ctx.writeLog({

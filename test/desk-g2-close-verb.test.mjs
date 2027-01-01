@@ -226,9 +226,9 @@ test("G2: MCP report closes = last from the asker closes its card; a needs-you r
   assert.equal((await openIds()).has(asked.decisionId), false);
 });
 
-test("D0a live CLI and MCP: ordinary gateless needs-you routes to FYI decision with no card, while invalid/legacy gate or protected topic stays a card", async () => {
+test("D0a live CLI and MCP: explicit gate=none ordinary ask routes to FYI with no card; omitted, invalid, legacy gates or protected topics stay a card", async () => {
   const { NEEDS_YOU_NO_CARD_NOTICE } = await import("../server/needs-you-fields.mjs");
-  const cliFyi = await vs(["log", "needs-you", "Try rounded tabs in art lane?", "--lean", "Use 6px radius"], { who: ids.lead });
+  const cliFyi = await vs(["log", "needs-you", "Try rounded tabs in art lane?", "--gate", "none", "--lean", "Use 6px radius"], { who: ids.lead });
   assert.equal(cliFyi.status, 0, cliFyi.stderr);
   const cliEntry = cliFyi.json();
   assert.equal(cliEntry.type, "decision");
@@ -237,13 +237,27 @@ test("D0a live CLI and MCP: ordinary gateless needs-you routes to FYI decision w
   assert.ok(cliFyi.stderr.includes(NEEDS_YOU_NO_CARD_NOTICE), cliFyi.stderr);
   assert.ok(!cliFyi.stderr.includes("decision id:"), cliFyi.stderr);
 
+  const cliOmitted = await vs(["log", "needs-you", "Pushing to master now?"], { who: ids.lead });
+  assert.equal(cliOmitted.status, 0, cliOmitted.stderr);
+  const cliOmittedEntry = cliOmitted.json();
+  assert.equal(cliOmittedEntry.type, "needs-you");
+  assert.match(cliOmittedEntry.decisionId, /^ny-[0-9a-f]{20}$/);
+  assert.equal((await openIds()).has(cliOmittedEntry.decisionId), true);
+  await vs(["log", "decision", "cleanup", "--closes", cliOmittedEntry.decisionId], { who: ids.lead });
+
   const ctx = createToolContext({ env: { VS_AGENT_ID: ids.buddy, VS_AGENT_TOKEN: tokenOf(ids.buddy), VIBESQUAD_HOME: HOME, VIBESQUAD_PORT: String(vsPort) } });
-  const mcpFyi = await TOOLS.report.run(ctx, { type: "needs-you", text: "Use warmer border tone?" });
+  const mcpFyi = await TOOLS.report.run(ctx, { type: "needs-you", text: "Use warmer border tone?", gate: "none" });
   assert.equal(mcpFyi.logged, true);
   assert.equal(mcpFyi.type, "decision");
   assert.equal(mcpFyi.chatFyi, true);
   assert.equal(mcpFyi.decisionId, undefined);
   assert.equal(mcpFyi.note, NEEDS_YOU_NO_CARD_NOTICE);
+
+  const mcpOmitted = await TOOLS.report.run(ctx, { type: "needs-you", text: "Merge to master and deploy?" });
+  assert.equal(mcpOmitted.type, "needs-you");
+  assert.match(mcpOmitted.decisionId, /^ny-[0-9a-f]{20}$/);
+  assert.equal((await openIds()).has(mcpOmitted.decisionId), true);
+  await TOOLS.report.run(ctx, { type: "decision", text: "cleanup", closes: mcpOmitted.decisionId });
 
   const mcpInvalid = await TOOLS.report.run(ctx, { type: "needs-you", text: "Ship wave 4G?", gate: "master_push" });
   assert.equal(mcpInvalid.type, "needs-you");
@@ -257,13 +271,13 @@ test("D0a live CLI and MCP: ordinary gateless needs-you routes to FYI decision w
   assert.equal((await openIds()).has(mcpBlank.decisionId), true);
   await TOOLS.report.run(ctx, { type: "decision", text: "cleanup", closes: mcpBlank.decisionId });
 
-  const mcpProtected = await TOOLS.report.run(ctx, { type: "needs-you", text: "Push wave 4G to origin/master?" });
+  const mcpProtected = await TOOLS.report.run(ctx, { type: "needs-you", text: "Push wave 4G to origin/master?", gate: "none" });
   assert.equal(mcpProtected.type, "needs-you");
   assert.match(mcpProtected.decisionId, /^ny-[0-9a-f]{20}$/);
   assert.equal((await openIds()).has(mcpProtected.decisionId), true);
   await TOOLS.report.run(ctx, { type: "decision", text: "cleanup", closes: mcpProtected.decisionId });
 
-  const mcpHold = await TOOLS.report.run(ctx, { type: "needs-you", text: "SPAWN HOLD lane art: last 3 worker spawns failed at start." });
+  const mcpHold = await TOOLS.report.run(ctx, { type: "needs-you", text: "SPAWN HOLD lane art: last 3 worker spawns failed at start.", gate: "none" });
   assert.equal(mcpHold.type, "needs-you");
   assert.match(mcpHold.decisionId, /^ny-[0-9a-f]{20}$/);
   assert.equal((await openIds()).has(mcpHold.decisionId), true);

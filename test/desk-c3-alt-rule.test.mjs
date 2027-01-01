@@ -39,14 +39,20 @@ function run(args) {
   return spawnSync(process.execPath, [path.resolve("cli/vs.mjs"), "log", "needs-you", ...args, "--team", "sq", "--lane", "desk"], { env, encoding: "utf8" });
 }
 
-test("CLI: lettered ask without --alt warns and still logs (hard-gated card); gateless ordinary ask routes to FYI", async () => {
+test("CLI: lettered ask without --alt warns and still logs (hard-gated and omitted-gate cards); explicit --gate none ordinary ask routes to FYI", async () => {
   const { NEEDS_YOU_NO_CARD_NOTICE } = await import("../server/needs-you-fields.mjs");
   const r = run(["Which one: A, B, or C?", "--gate", "public-outward"]);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /warning:.*--alt/);
   assert.equal(JSON.parse(r.stdout.trim()).type, "needs-you");
 
-  const fyi = run(["Which one: A, B, or C?"]);
+  const gateless = run(["Which one: A, B, or C?"]);
+  assert.equal(gateless.status, 0, gateless.stderr);
+  assert.match(gateless.stderr, /warning:.*hard gates only/);
+  assert.match(gateless.stderr, /warning:.*--alt/);
+  assert.equal(JSON.parse(gateless.stdout.trim()).type, "needs-you");
+
+  const fyi = run(["Which one: A, B, or C?", "--gate", "none"]);
   assert.equal(fyi.status, 0, fyi.stderr);
   assert.ok(fyi.stderr.includes(NEEDS_YOU_NO_CARD_NOTICE), fyi.stderr);
   assert.doesNotMatch(fyi.stderr, /warning:/);
