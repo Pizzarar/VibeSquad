@@ -576,14 +576,45 @@ export function startTokenWatcher({
       // idea-2910 r3 (H1): a capped stamp claimed elsewhere (another process, or this one before a restart) is kept while its spawn
       // may still create. A capped lead sends no upserts of its own, so it is re-checked once that claim window is up.
       if (result?.claimPending && Number.isFinite(result.recheckInMs)) armClaimTimer(agent.id, result.recheckInMs);
+      const latest = live.get(agent.id) ?? fresh;
+      const latestLabels = result?.retryLabels
+        ? { ...(latest?.labels ?? {}), ...result.retryLabels }
+        : latest?.labels;
       if (result?.cappedRetryPending && Number.isFinite(result.recheckInMs)) {
-        const latest = live.get(agent.id) ?? fresh;
-        if (result.transportError && !hasCappedRetryIntent(latest?.labels)) transportRetryLeads.add(agent.id);
+        if (result.transportError && !hasCappedRetryIntent(latestLabels)) transportRetryLeads.add(agent.id);
         else transportRetryLeads.delete(agent.id);
         armCappedRetryTimer(agent.id, result.recheckInMs);
       } else {
         transportRetryLeads.delete(agent.id);
-        clearCappedRetryTimer(agent.id);
+        // rn-abc539a540a5 M1: never drop the retry timer while durable capped-retry intent still remains on an
+        // automatable lead (e.g. a non-quota retry refusal or CAS race that left retry labels intact).
+        const retryState = parseCappedRetryState(latestLabels);
+        const preserveDurableRetry = Boolean(
+          retryState &&
+          latest &&
+          !latest.archivedAt &&
+          !isRetiredRole(latest.labels?.role) &&
+          !isOwnerStopped(latest) &&
+          !result?.triggered &&
+          !result?.claimPending &&
+          !result?.successorId &&
+          !result?.supersededBy &&
+          !result?.inFlight &&
+          result?.stage !== "stopped" &&
+          result?.stage !== "retired"
+        );
+        if (preserveDurableRetry && isAsleep(latest)) {
+          clearCappedRetryTimer(agent.id);
+          asleepCappedRetry.add(agent.id);
+          syncWakeWatchers();
+        } else if (preserveDurableRetry && canAutomate(agent.id, latest)) {
+          const remainingMs = Number.isFinite(retryState.nextMs) && retryState.nextMs > now()
+            ? retryState.nextMs - now()
+            : cappedRetryFallbackMs;
+          armCappedRetryTimer(agent.id, remainingMs);
+        } else {
+          clearCappedRetryTimer(agent.id);
+        }
       }
       // Re-check after an active compaction wait or the grace period for a fresh usage reading.
       const waitKind = result?.hardCapWaiting ? "hard-cap" : result?.postCompactWaiting ? "post-compact" : null;

@@ -1877,3 +1877,185 @@ test("rn-3ac6cee3bc37 M3: route probe honors dispatch slots (no churn on repeate
     assert.equal(hStop.created.length, 0, "owner Stop prevents revival even after slot frees and cooldown elapses");
   });
 });
+
+test("rn-abc539a540a5 M1: non-quota refusal during durable capped retry preserves bounded timer and recovers without bypassing caps", async (t) => {
+  await t.test("MODEL_DISABLED on retry advances bounded durable retry (fast -> slow) and recovers automatically once re-enabled", async (st) => {
+    const startMs = Date.parse("2027-01-02T06:00:00.000Z");
+    st.mock.timers.enable({ apis: ["setTimeout", "Date"], now: startMs });
+    const h = makeHarness(st, { oneChat: true });
+    writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED, startMs), "utf8");
+    const lead = h.addLead("rn-lead-m1-refused-retry", { status: "idle" });
+    const baseRunner = makeMockRunner(h);
+    let modelDisabled = false;
+    let createCalls = 0;
+
+    const runner = {
+      ...baseRunner,
+      async createAgent(p) {
+        createCalls++;
+        if (modelDisabled) {
+          throw Object.assign(new Error("model disabled"), { code: "MODEL_DISABLED", status: 403, spawnRefused: true });
+        }
+        return baseRunner.createAgent(p);
+      },
+    };
+
+    const w = startTokenWatcher({
+      runner,
+      rootDir: h.dir,
+      baseHome: h.vsHome,
+      profilesPath: h.profilesPath,
+      watchCapSignals: false,
+      cappedRetryMs: 60_000,
+      cappedRetryMaxAttempts: 3,
+      cappedRetrySlowMs: 300_000,
+      now: () => Date.now(),
+      readEvents: () => [],
+    });
+    st.after(() => w.stop());
+
+    // 1. Initial verified quota exit while all providers are capped -> durable retry count=1.
+    runner.emit({
+      kind: "turn_ended",
+      agentId: lead.id,
+      agent: lead,
+      outcome: { kind: "failed", error: { message: "You've hit your limit", quota: true, quotaExhausted: quotaBoundaryState(lead) } },
+    });
+    await waitUntil(() => h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_COUNT_LABEL] === "1");
+    assert.equal(h.created.length, 0);
+
+    // 2. Codex cap clears, but model is temporarily disabled -> retry hits MODEL_DISABLED.
+    const nonCodex = ALL_CAPPED.filter((p) => p !== "codex");
+    writeFileSync(h.capsPath, makeCapsFile(nonCodex, Date.now()), "utf8");
+    modelDisabled = true;
+
+    st.mock.timers.tick(61_000);
+    await waitUntil(() => h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_COUNT_LABEL] === "2");
+    assert.equal(h.created.length, 0, "MODEL_DISABLED must not bypass refusal");
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_HANDOFF_LABEL] ?? "", "", "handoff-capped un-stamped after refusal");
+    const nextAfterAttempt2 = Date.parse(h.agents.get(lead.id).labels[CAPPED_RETRY_NEXT_LABEL]);
+    assert.ok(Number.isFinite(nextAfterAttempt2) && nextAfterAttempt2 > Date.now(), "durable next retry timestamp advanced");
+
+    // 3. Another refusal reaches cappedRetryMaxAttempts=3 -> transitions to bounded slow interval (300_000ms).
+    st.mock.timers.tick(61_000);
+    await waitUntil(() => h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_COUNT_LABEL] === "3");
+    assert.equal(h.created.length, 0);
+    const nextAfterAttempt3 = Date.parse(h.agents.get(lead.id).labels[CAPPED_RETRY_NEXT_LABEL]);
+    assert.ok(nextAfterAttempt3 - Date.now() >= 295_000, `slow mode interval persisted: ${nextAfterAttempt3 - Date.now()}ms`);
+
+    // 4. Re-enable model; inside slow cooldown nothing spins, and once slow timer elapses it recovers automatically.
+    modelDisabled = false;
+    const callsBeforeSlowWait = createCalls;
+    st.mock.timers.tick(61_000);
+    await flush();
+    assert.equal(createCalls, callsBeforeSlowWait, "slow retry cooldown respected (no fast spin)");
+    assert.equal(h.created.length, 0);
+
+    st.mock.timers.tick(245_000);
+    await waitUntil(() => h.created.length === 1 && h.agents.get(lead.id)?.labels?.[CAPPED_RETRY_AT_LABEL] === "");
+    assert.equal(h.created.length, 1, "recovered once automatically after slow retry timer fired");
+    assert.equal(h.agents.get(h.created[0].id).provider, "codex");
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "");
+  });
+
+  await t.test("coordinator returns capped-refused with cappedRetryPending=true on durable retry, respects owner Stop, and token-watch never drops timer while durable retry labels remain", async (st) => {
+    const startMs = Date.parse("2027-01-02T07:00:00.000Z");
+    st.mock.timers.enable({ apis: ["setTimeout", "Date"], now: startMs });
+    const h = makeHarness(st, { oneChat: true });
+    writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED, startMs), "utf8");
+    let refuseModel = false;
+    const coord = h.makeCoordinator({
+      now: () => Date.now(),
+      cappedRetryMs: 60_000,
+      cappedRetryMaxAttempts: 2,
+      cappedRetrySlowMs: 180_000,
+      createAgent: async (p) => {
+        if (refuseModel) {
+          throw Object.assign(new Error("model disabled"), { code: "MODEL_DISABLED", status: 403, spawnRefused: true });
+        }
+        return h.defaultCreateAgent(p);
+      },
+    });
+    const lead = h.addLead("rn-lead-m1-coord", { status: "closed" });
+
+    // Initial all-capped quota exit -> durable retry count=1.
+    const r1 = await coord.evaluateLead(lead, { usedTokens: EARLY_TOKENS, quotaExit: true, quotaExhausted: quotaBoundaryState(lead) });
+    assert.equal(r1.stage, "capped-retry");
+    assert.equal(r1.cappedRetryPending, true);
+    assert.equal(r1.retryAttempt, 1);
+
+    // Clear codex cap, enable MODEL_DISABLED refusal, advance past cooldown -> capped-refused with cappedRetryPending=true.
+    writeFileSync(h.capsPath, makeCapsFile(ALL_CAPPED.filter((p) => p !== "codex"), Date.now()), "utf8");
+    refuseModel = true;
+    st.mock.timers.tick(61_000);
+    const r2 = await coord.evaluateLead(h.agents.get(lead.id), { usedTokens: EARLY_TOKENS });
+    assert.equal(r2.stage, "capped-refused");
+    assert.equal(r2.code, "MODEL_DISABLED");
+    assert.equal(r2.cappedRetryPending, true, "existing durable retry stays pending on non-quota refusal");
+    assert.equal(r2.cappedRetrySlow, true, "bounded slow mode engages at cappedRetryMaxAttempts");
+    assert.equal(r2.recheckInMs, 180_000);
+    assert.equal(r2.retryAttempt, 2);
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_COUNT_LABEL], "2");
+    assert.equal(h.created.length, 0);
+
+    // Owner Stop clears durable retry intent and blocks further retries.
+    h.agents.get(lead.id).labels[OWNER_STOPPED_LABEL] = new Date(Date.now()).toISOString();
+    refuseModel = false;
+    st.mock.timers.tick(200_000);
+    const rStopped = await coord.evaluateLead(h.agents.get(lead.id), { usedTokens: EARLY_TOKENS });
+    assert.equal(rStopped.stage, "stopped");
+    assert.equal(h.agents.get(lead.id).labels[CAPPED_RETRY_AT_LABEL], "");
+    assert.equal(h.created.length, 0);
+
+    // token-watch defense-in-depth: if evaluateLead returns capped-refused without cappedRetryPending while
+    // durable retry labels are still present, token-watch preserves a bounded timer instead of stranding the lead.
+    const hDef = makeHarness(st, { oneChat: true });
+    const defLead = hDef.addLead("rn-lead-m1-defense", {
+      status: "idle",
+      labels: {
+        [CAPPED_RETRY_AT_LABEL]: new Date(Date.now() - 60_000).toISOString(),
+        [CAPPED_RETRY_COUNT_LABEL]: "1",
+        [CAPPED_RETRY_NEXT_LABEL]: new Date(Date.now() + 45_000).toISOString(),
+      },
+    });
+    const defRunner = makeMockRunner(hDef);
+    let evalCalls = 0;
+    const stubCoord = {
+      async evaluateLead() {
+        evalCalls++;
+        if (evalCalls === 1) {
+          return { stage: "capped-refused", triggered: false, code: "MODEL_DISABLED", reason: "model disabled" };
+        }
+        return {
+          stage: "capped",
+          triggered: true,
+          successorId: "rn-succ-def",
+          retryLabels: { [CAPPED_RETRY_AT_LABEL]: "", [CAPPED_RETRY_COUNT_LABEL]: "", [CAPPED_RETRY_NEXT_LABEL]: "" },
+        };
+      },
+    };
+    const wDef = startTokenWatcher({
+      runner: defRunner,
+      rootDir: hDef.dir,
+      baseHome: hDef.vsHome,
+      profilesPath: hDef.profilesPath,
+      coordinator: stubCoord,
+      watchCapSignals: false,
+      cappedRetryMs: 60_000,
+      now: () => Date.now(),
+      readEvents: () => [],
+    });
+    st.after(() => wDef.stop());
+
+    defRunner.emit({ kind: "agent", agent: defLead });
+    await waitUntil(() => evalCalls === 1);
+    // Timer must still be armed for the remaining ~45s from CAPPED_RETRY_NEXT_LABEL.
+    st.mock.timers.tick(46_000);
+    await waitUntil(() => evalCalls === 2);
+    assert.equal(evalCalls, 2, "token-watch preserved timer while durable retry labels remained and re-evaluated on schedule");
+    // After recovery cleared retryLabels, no further timer fires.
+    st.mock.timers.tick(120_000);
+    await flush();
+    assert.equal(evalCalls, 2, "timer cleared once durable retry intent cleared");
+  });
+});

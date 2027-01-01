@@ -4094,13 +4094,19 @@ export function createLeadHandoffCoordinator(deps = {}) {
             const transportErr = !deauthorized && !allCappedErr && isRunnerTransportError(err);
             const nonQuotaRefusal = !deauthorized && !allCappedErr && err?.spawnRefused === true;
             const retainRetry = (quotaExit || effectiveRetryIntent) && (allCappedErr || transportErr);
+            // rn-abc539a540a5 M1: when a lead already holds durable capped-retry intent and a retry hits a non-quota
+            // refusal (e.g. MODEL_DISABLED / PROVIDER_DISABLED / QUIET_HOURS), keep bounded durable retry alive
+            // instead of leaving stale retry labels with no armed timer. Initial non-quota refusals (!effectiveRetryIntent)
+            // still do not create new durable retry intent (idea-4692 L3).
+            const retainRefusedRetry = effectiveRetryIntent && nonQuotaRefusal;
+            const persistRetry = retainRetry || retainRefusedRetry;
             const nextCount = (activeRetryState?.count ?? 0) + 1;
             const schedule = computeCappedRetryDelayMs(failNow, nextCount, allCappedErr ? (err?.nextResetAt ?? null) : null);
             const nextDueMs = failNow + schedule.delayMs;
             if (!deauthorized) cappedNextDueAt.set(lead.id, nextDueMs);
             const retryIso = new Date(failNow).toISOString();
             const nextIso = new Date(nextDueMs).toISOString();
-            const retryPatch = retainRetry
+            const retryPatch = persistRetry
               ? {
                   [CAPPED_RETRY_AT_LABEL]: retryIso,
                   [CAPPED_RETRY_COUNT_LABEL]: String(nextCount),
@@ -4153,6 +4159,31 @@ export function createLeadHandoffCoordinator(deps = {}) {
               });
             }
             if (nonQuotaRefusal && (quotaExit || effectiveRetryIntent)) {
+              if (retainRefusedRetry && (unstamped || unstampTransportFailed)) {
+                if (nextCount === cappedRetryMaxAttempts) {
+                  try {
+                    appendLog(teamId, {
+                      lane: laneId,
+                      agent: lead.id,
+                      type: "metric",
+                      text: `lead-capped-retry-slow agent=${lead.id} attempts=${nextCount} intervalMs=${cappedRetrySlowMs}`,
+                    });
+                  } catch { /* logging never blocks */ }
+                }
+                return withClearedRetry({
+                  stage: "capped-refused",
+                  triggered: false,
+                  usedTokens: used,
+                  cappedRetryPending: true,
+                  recheckInMs: schedule.delayMs,
+                  retryAttempt: nextCount,
+                  ...(unstampTransportFailed ? { transportError: true } : {}),
+                  ...(schedule.slowMode ? { cappedRetrySlow: true } : {}),
+                  code: typeof err?.code === "string" ? err.code : null,
+                  reason: err?.message ?? "spawn-refused",
+                  ...(unstamped ? { retryLabels: retryPatch } : {}),
+                });
+              }
               return withClearedRetry({
                 stage: "capped-refused",
                 triggered: false,
