@@ -1529,7 +1529,7 @@ export function pilotLaneChipsFor(agent, agents = [], { rootDir = REPO_ROOT, bas
     const { teamId, laneId } = pilotLaneScope(agent, rootDir);
     return laneChipsContext({
       teamId, laneId, lead: agent, baseHome,
-      work: activeWork(teamId, laneId, baseHome),
+      work: pilotWork(teamId, laneId, baseHome),
       openWorkers: findOpenWorkersForLead(agents, agent, teamId, laneId),
     });
   } catch { return ""; }
@@ -1669,6 +1669,16 @@ function activeWork(teamId, laneId, baseHome) {
     .filter(w => w.state === "active")
     .map(({ workId, promiseRef, authRevision, verificationSha, checkpoints, nextAction, lastPlayableRef, directionRef }) => ({
       workId, promiseRef, authRevision, verificationSha, checkpointId: checkpoints?.at(-1)?.id ?? null,
+      nextAction, lastPlayableRef, directionRef,
+    }));
+}
+
+export function pilotWork(teamId, laneId, baseHome) {
+  return listWakeWork({ project: teamId, lane: laneId, homeDir: getBaseHome(baseHome) })
+    .filter(w => w.state === "active" || w.state === "queued")
+    .map(({ workId, state, dependencies, promiseRef, authRevision, verificationSha, checkpoints, nextAction, lastPlayableRef, directionRef }) => ({
+      workId, state, ...(Array.isArray(dependencies) && dependencies.length ? { dependencies } : {}),
+      promiseRef, authRevision, verificationSha, checkpointId: checkpoints?.at(-1)?.id ?? null,
       nextAction, lastPlayableRef, directionRef,
     }));
 }
@@ -2697,7 +2707,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     // B7: a one-chat pilot lane re-primes from capped, deterministic records, never the prose packet (no read, no write,
     // so a prose failure cannot block it). Classic lanes are untouched.
     const chipsLane = !!pilotLaneScope(oldLead, rootDir);
-    const work = activeWork(teamId, laneId, getBase());
+    const work = chipsLane ? pilotWork(teamId, laneId, getBase()) : activeWork(teamId, laneId, getBase());
     if (chipsLane) {
       synthesized = true; // chips already carry the work records; don't repeat them in the prompt
       // The chips block is built below, once the inherited cards are known (they sit inside the same cap).
@@ -2832,6 +2842,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       leadBoot,
     });
 
+    const activeOnlyWork = work.filter(w => !w.state || w.state === "active");
     const newLabels = {
       team: teamId,
       lane: laneId,
@@ -2839,7 +2850,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       role: "lead",
       ord: String(nextOrd),
       profile: profileName,
-      ...(work.length === 1 ? { "vs.work-id": work[0].workId, "vs.verification-sha": work[0].verificationSha ?? "" } : {}),
+      ...(activeOnlyWork.length === 1 ? { "vs.work-id": activeOnlyWork[0].workId, "vs.verification-sha": activeOnlyWork[0].verificationSha ?? "" } : {}),
       "vs.handoff-from": oldLead.id,
       "vs.handoff-trigger": trigger,
       ...(leadBoot ? { [LEAD_BOOT_LABEL]: leadBoot } : {}),
