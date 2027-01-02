@@ -380,6 +380,10 @@ export type FloorModel = {
   stateSignatures: Record<string, string>;
   /** Lookup map of every inspectable item by key. */
   inspectors: Record<string, FloorInspectorTarget>;
+  /** Promise IDs with open work (shared with floorHistorySplit so completion checks stay aligned). */
+  openWorkPromiseIds?: string[];
+  /** Promise IDs with multiple revisions in scheduler/tiles (keeps queued revisions visible in Coming). */
+  multipleRevPromiseIds?: string[];
 };
 
 export type FloorModelInput = {
@@ -400,6 +404,91 @@ const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const low = (v: unknown): string => clean(v).toLowerCase();
 const normPromiseKey = (v: unknown): string =>
   low(v).replace(/^(?:proposal|promise):/, "").replace(/@(?:\d+|\?)$/, "");
+
+export type FloorComingTileIndex = {
+  tilesByRowKey: Map<string, FloorMapTile[]>;
+  tilesByPromiseExact: Map<string, FloorMapTile[]>;
+  tilesByPromiseBare: Map<string, FloorMapTile[]>;
+  tilePromiseRevs: Map<string, Set<string>>;
+};
+
+export function isTileConfirmedFinished(t: FloorMapTile): boolean {
+  if (t.isUnmapped) return false;
+  const isLiveOrLanded = (t.tileState === "live" && t.isLive === true) || t.tileState === "landed";
+  if (!isLiveOrLanded) return false;
+  if (t.pieces.length === 0) return t.pieceCount > 0 && t.builtCount >= t.pieceCount;
+  return t.pieces.every(p => !p.hold && (p.state === "live" || p.state === "built"));
+}
+
+export function indexFloorTilesForStaleCheck(mapTiles: readonly FloorMapTile[]): FloorComingTileIndex {
+  const tilesByRowKey = new Map<string, FloorMapTile[]>();
+  const tilesByPromiseExact = new Map<string, FloorMapTile[]>();
+  const tilesByPromiseBare = new Map<string, FloorMapTile[]>();
+  const tilePromiseRevs = new Map<string, Set<string>>();
+  const pushUniqueTile = (map: Map<string, FloorMapTile[]>, k: string, tile: FloorMapTile) => {
+    if (!k) return;
+    const list = map.get(k);
+    if (list) {
+      if (!list.includes(tile)) list.push(tile);
+    } else {
+      map.set(k, [tile]);
+    }
+  };
+  for (const t of mapTiles) {
+    if (clean(t.rowKey)) pushUniqueTile(tilesByRowKey, clean(t.rowKey), t);
+    for (const p of t.pieces) {
+      if (clean(p.rowKey)) pushUniqueTile(tilesByRowKey, clean(p.rowKey), t);
+    }
+    const pmTile = /^promise:(.+)$/i.exec(clean(t.key));
+    if (pmTile) {
+      const rawProm = low(pmTile[1]);
+      const bare = normPromiseKey(rawProm);
+      pushUniqueTile(tilesByPromiseExact, rawProm, t);
+      pushUniqueTile(tilesByPromiseBare, bare, t);
+      const rev = /@(\d+|\?)$/.exec(rawProm)?.[1] ?? "";
+      let revs = tilePromiseRevs.get(bare);
+      if (!revs) { revs = new Set(); tilePromiseRevs.set(bare, revs); }
+      revs.add(rev);
+    }
+  }
+  return { tilesByRowKey, tilesByPromiseExact, tilesByPromiseBare, tilePromiseRevs };
+}
+
+/**
+ * Shared revision-aware check for whether a coming/approved row sits solely on confirmed-finished
+ * tile(s) with no open work or multiple revisions keeping it alive.
+ */
+export function isComingRowStaleOnFinishedTiles(opts: {
+  rowKey: string;
+  index: FloorComingTileIndex;
+  promisesWithOpenWork?: ReadonlySet<string>;
+  multipleRevPromiseIds?: ReadonlySet<string>;
+}): boolean {
+  const ck = clean(opts.rowKey);
+  if (!ck) return false;
+  const propMatch = /^proposal:[^:]+:[^:]+:(.+)$/i.exec(ck);
+  const pm = propMatch ?? /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(ck);
+  const rawProm = pm ? low(pm[1]) : "";
+  const pid = rawProm ? normPromiseKey(rawProm) : "";
+  const hasExplicitRev = Boolean(rawProm && /@\d+$/.test(rawProm));
+  // Guard promise-level rows before rowKey lookup so open work or queued revisions always stay visible.
+  if (pid) {
+    if (opts.promisesWithOpenWork?.has(pid)) return false;
+    if (!hasExplicitRev) {
+      if (opts.multipleRevPromiseIds?.has(pid)) return false;
+      if ((opts.index.tilePromiseRevs.get(pid)?.size ?? 0) > 1) return false;
+    }
+  }
+  const rowTiles = opts.index.tilesByRowKey.get(ck);
+  if (rowTiles?.length) return rowTiles.every(isTileConfirmedFinished);
+  if (!pid) return false;
+  if (hasExplicitRev) {
+    const exactTiles = opts.index.tilesByPromiseExact.get(rawProm);
+    return Boolean(exactTiles?.length && exactTiles.every(isTileConfirmedFinished));
+  }
+  const bareTiles = opts.index.tilesByPromiseBare.get(pid);
+  return Boolean(bareTiles?.length && bareTiles.every(isTileConfirmedFinished));
+}
 
 export function formatSyncAge(lastSyncedMs: number | null, now: number, disconnected: boolean): string {
   if (lastSyncedMs === null || !Number.isFinite(lastSyncedMs)) {
@@ -3810,13 +3899,6 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     return false;
   };
 
-  const isTileConfirmedFinished = (t: FloorMapTile): boolean => {
-    if (t.isUnmapped) return false;
-    const isLiveOrLanded = (t.tileState === "live" && t.isLive === true) || t.tileState === "landed";
-    if (!isLiveOrLanded) return false;
-    if (t.pieces.length === 0) return t.pieceCount > 0 && t.builtCount >= t.pieceCount;
-    return t.pieces.every(p => !p.hold && (p.state === "live" || p.state === "built"));
-  };
   const multipleRevPromiseIds = new Set<string>();
   const seenPromiseRevs = new Map<string, Set<string>>();
   for (const p of status?.promises ?? []) {
@@ -3830,48 +3912,14 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     revs.add(revTag);
     if (revs.size > 1) multipleRevPromiseIds.add(pid);
   }
-  const mapTilesByRowKey = new Map<string, FloorMapTile[]>();
-  const mapTilesByPromiseExact = new Map<string, FloorMapTile[]>();
-  const mapTilesByPromiseBare = new Map<string, FloorMapTile[]>();
-  const pushUniqueTile = (map: Map<string, FloorMapTile[]>, k: string, tile: FloorMapTile) => {
-    if (!k) return;
-    const list = map.get(k);
-    if (list) {
-      if (!list.includes(tile)) list.push(tile);
-    } else {
-      map.set(k, [tile]);
-    }
-  };
-  for (const t of mapTiles) {
-    if (clean(t.rowKey)) pushUniqueTile(mapTilesByRowKey, clean(t.rowKey), t);
-    for (const p of t.pieces) {
-      if (clean(p.rowKey)) pushUniqueTile(mapTilesByRowKey, clean(p.rowKey), t);
-    }
-    const pmTile = /^promise:(.+)$/i.exec(clean(t.key));
-    if (pmTile) {
-      pushUniqueTile(mapTilesByPromiseExact, low(pmTile[1]), t);
-      pushUniqueTile(mapTilesByPromiseBare, normPromiseKey(pmTile[1]), t);
-    }
-  }
-  const isComingOnConfirmedFinishedTile = (key: string): boolean => {
-    const ck = clean(key);
-    if (!ck) return false;
-    const rowTiles = mapTilesByRowKey.get(ck);
-    if (rowTiles?.length) return rowTiles.every(isTileConfirmedFinished);
-    const propMatch = /^proposal:[^:]+:[^:]+:(.+)$/i.exec(ck);
-    const pm = propMatch ?? /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(ck);
-    if (!pm) return false;
-    const rawProm = low(pm[1]);
-    const pid = normPromiseKey(rawProm);
-    if (!pid || promisesWithOpenWork.has(pid)) return false;
-    if (/@\d+$/.test(rawProm)) {
-      const exactTiles = mapTilesByPromiseExact.get(rawProm);
-      return Boolean(exactTiles?.length && exactTiles.every(isTileConfirmedFinished));
-    }
-    if (multipleRevPromiseIds.has(pid)) return false;
-    const bareTiles = mapTilesByPromiseBare.get(pid);
-    return Boolean(bareTiles?.length && bareTiles.every(isTileConfirmedFinished));
-  };
+  const comingTileIndex = indexFloorTilesForStaleCheck(mapTiles);
+  const isComingOnConfirmedFinishedTile = (key: string): boolean =>
+    isComingRowStaleOnFinishedTiles({
+      rowKey: key,
+      index: comingTileIndex,
+      promisesWithOpenWork,
+      multipleRevPromiseIds,
+    });
 
   // Next up: ONLY unstarted actionable work that can still happen (never finished/done/landed/running/cancelled items or notes).
   // Kept for approvedRaw filtering; the Next split below also classifies held, waiting (deps), owner, and unknown rows.
@@ -4595,6 +4643,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     isEmpty: mapTiles.length === 0 && unblock.length === 0 && moving.length === 0 && approved.length === 0 && nextUp.length === 0 && finished.length === 0,
     stateSignatures,
     inspectors,
+    ...(promisesWithOpenWork.size > 0 ? { openWorkPromiseIds: [...promisesWithOpenWork] } : {}),
+    ...(multipleRevPromiseIds.size > 0 ? { multipleRevPromiseIds: [...multipleRevPromiseIds] } : {}),
   };
 }
 

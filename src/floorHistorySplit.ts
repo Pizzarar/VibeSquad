@@ -11,7 +11,17 @@
 // - History restore is local-only (zero archive writes).
 // - Plain outcome names from reliable metadata, neutral fallback if unknown, technical IDs kept in detail.
 
-import { formatLastActiveLabel, type FloorMapTile, type FloorModel, type FloorMovingCard, type FloorNextBucket, type FloorNextItem, type FloorUnblockItem } from "./floorLogic.ts";
+import {
+  formatLastActiveLabel,
+  indexFloorTilesForStaleCheck,
+  isComingRowStaleOnFinishedTiles,
+  type FloorMapTile,
+  type FloorModel,
+  type FloorMovingCard,
+  type FloorNextBucket,
+  type FloorNextItem,
+  type FloorUnblockItem,
+} from "./floorLogic.ts";
 import { formatDurationShort, startOfTodayEtMs } from "./featureTimelineTiming.ts";
 import type { AgentPermissionRequest, PaseoAgent } from "./agentTypes.ts";
 import type { FeaturePiece } from "./featureGroups.ts";
@@ -1404,45 +1414,11 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
     get: (rk: string): FloorMapTile | undefined => tilesByRowKey.get(rk)?.[0],
   };
 
-  // Index tiles by exact promise key (preserving @rev safety) so stale Coming/UNKNOWN rows
-  // referencing a finished promise tile can yield to History without title guessing.
-  const tilesByPromiseExact = new Map<string, FloorMapTile[]>();
-  const tilesByPromiseBare = new Map<string, FloorMapTile[]>();
-  const tilePromiseRevs = new Map<string, Set<string>>();
-  const addTileMapRef = (map: Map<string, FloorMapTile[]>, k: string, tile: FloorMapTile) => {
-    if (!k) return;
-    const list = map.get(k) ?? [];
-    if (!list.includes(tile)) list.push(tile);
-    map.set(k, list);
-  };
-  for (const tile of model.mapTiles) {
-    const pmTile = /^promise:(.+)$/i.exec(clean(tile.key));
-    if (pmTile) {
-      const rawProm = low(pmTile[1]);
-      const bare = normPromiseId(rawProm);
-      addTileMapRef(tilesByPromiseExact, rawProm, tile);
-      addTileMapRef(tilesByPromiseBare, bare, tile);
-      const rev = /@(\d+|\?)$/.exec(rawProm)?.[1] ?? "";
-      let revs = tilePromiseRevs.get(bare);
-      if (!revs) { revs = new Set(); tilePromiseRevs.set(bare, revs); }
-      revs.add(rev);
-    }
-  }
-  const matchingTilesForComingRowKey = (rowKey: string): FloorMapTile[] => {
-    const rk = clean(rowKey);
-    if (!rk) return [];
-    const byRow = tilesByRowKey.get(rk);
-    if (byRow?.length) return byRow;
-    const propMatch = /^proposal:[^:]+:[^:]+:(.+)$/i.exec(rk);
-    const pm = propMatch ?? /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(rk);
-    if (!pm) return [];
-    const rawProm = low(pm[1]);
-    const bare = normPromiseId(rawProm);
-    if (!bare) return [];
-    if (/@\d+$/.test(rawProm)) return tilesByPromiseExact.get(rawProm) ?? [];
-    if ((tilePromiseRevs.get(bare)?.size ?? 0) > 1) return [];
-    return tilesByPromiseBare.get(bare) ?? [];
-  };
+  // Reuse the shared revision-aware tile index and stale-coming check from floorLogic.ts
+  // so Coming, Unknown header/drilldown counts, and History always agree.
+  const comingTileIndex = indexFloorTilesForStaleCheck(model.mapTiles);
+  const openWorkPromiseIds = new Set((model.openWorkPromiseIds ?? []).map(normPromiseId).filter(Boolean));
+  const multipleRevPromiseIds = new Set((model.multipleRevPromiseIds ?? []).map(normPromiseId).filter(Boolean));
 
   // Index unblock items by rowKey so genuine blockers merge beside affected moving work ONCE.
   const unblockByRowKey = new Map<string, FloorUnblockItem[]>();
@@ -1881,13 +1857,18 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
   for (const src of comingSource) {
     if (usedRowKeys.has(src.rowKey)) continue;
     // Do NOT emit a stale Coming / UNKNOWN card for a tile that is already confirmed finished
-    // (all parts Live/Built, no open/held/mixed/unknown/awaitingVerification, not unmapped).
+    // with no open work or multiple revisions keeping it alive.
     // Leave usedRowKeys / usedTileKeys untouched so it flows cleanly into History (LIVE / LANDED).
-    const candidateTiles = matchingTilesForComingRowKey(src.rowKey);
-    const allCandidateTilesFinished =
-      candidateTiles.length > 0
-      && candidateTiles.every(t => summarizeGroupEvidence(t).historyEligible);
-    if (allCandidateTilesFinished && !src.awaitingOwnerOk && !src.isHeld) {
+    if (
+      !src.awaitingOwnerOk
+      && !src.isHeld
+      && isComingRowStaleOnFinishedTiles({
+        rowKey: src.rowKey,
+        index: comingTileIndex,
+        promisesWithOpenWork: openWorkPromiseIds,
+        multipleRevPromiseIds,
+      })
+    ) {
       continue;
     }
     usedRowKeys.add(src.rowKey);
