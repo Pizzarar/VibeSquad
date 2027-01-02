@@ -662,3 +662,28 @@ test("a saved-order marker does not apply to fallback providers", () => {
   assert.deepEqual(review.providers, ROLE_TABLE.review.providers);
   assert.equal(review.providersExplicit, undefined);
 });
+
+test("Lead - Gemini high role effort does not leak onto non-lead roles built from default or migrated profiles", (t) => {
+  const dir = tmp(t);
+  const f = fixtureCopy(dir);
+  const migrated = load(f);
+  assert.equal(migrated.profiles.find((p) => p.name === "Lead - Gemini")?.thinkingOptionId, "high");
+
+  for (const [label, input] of [
+    ["default pack", []],
+    ["migrated fixture", migrated.profiles],
+  ]) {
+    const { roles } = buildRolesFromProfiles(input);
+    assert.equal(roles.lead.modes[A].effort, "high", `${label}: lead`);
+    assert.equal(roles.brainstorm.modes[A].effort, "medium", `${label}: brainstorm`);
+    assert.equal(roles.planner.modes[A].effort, "medium", `${label}: planner`);
+    assert.equal(roles.implement.modes[A].effort, "medium", `${label}: implement`);
+    assert.equal(roles["work-order"].modes[A].effort, "medium", `${label}: work-order`);
+
+    assert.equal(resolveRoute({ role: "lead", explicit: { provider: A } }, { roles }).effort, "high", `${label}: route lead`);
+    assert.equal(resolveRoute({ role: "brainstorm", explicit: { provider: A } }, { roles }).effort, "medium", `${label}: route brainstorm`);
+    assert.equal(resolveRoute({ role: "planner", explicit: { provider: A } }, { roles }).effort, "medium", `${label}: route planner`);
+    assert.equal(resolveRoute({ role: "work-order", explicit: { provider: A } }, { roles }).effort, "medium", `${label}: route work-order`);
+    assert.equal(resolveRoute({ role: "implement", stakes: "tierA-invariant", explicit: { provider: A } }, { roles }).effort, "medium", `${label}: route implement tierA`);
+  }
+});

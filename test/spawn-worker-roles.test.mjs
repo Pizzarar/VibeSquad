@@ -52,6 +52,7 @@ test("role names spawn as the role: labels.profile = role, config pre-filled fro
     ["Implement", "Implement", "antigravity-cli", "gemini-helium-high", "high"],
     ["implement", "Implement", "antigravity-cli", "gemini-helium-high", "high"],
     ["Review", "Review", "antigravity-cli", "gemini-4-neon", undefined],
+    ["Planner", "Planner", "antigravity-cli", "gemini-4-neon", "medium"],
     ["Work Order", "Work Order", "antigravity-cli", "gemini-4-neon", "medium"],
     ["Pre-check", "Pre-check", "antigravity-cli", "gemini-4-hydrogen-low", "low"],
   ];

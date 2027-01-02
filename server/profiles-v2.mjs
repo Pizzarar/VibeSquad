@@ -163,6 +163,9 @@ export function buildRolesFromProfiles(profilesInput, { leadGeminiEffortPolicy }
       }
       const m = { modeId: str(src.p.modeId) ?? fallback.modeId };
       const rawEffort = str(src.p.thinkingOptionId);
+      const srcRole = src.p.role || legacyProfileRole(src.from)?.role;
+      const inheritedRoleEffort = srcRole && srcRole !== key ? PROVIDERS[fam]?.coordinator?.roleEfforts?.[srcRole] : undefined;
+      const dropInheritedRoleEffort = Boolean(inheritedRoleEffort) && rawEffort === inheritedRoleEffort;
       const retiredRoleEffort = RETIRED_COORDINATOR_ROLE_EFFORTS[fam]?.[key];
       const dropRetired =
         !skipRetiredRoleEfforts &&
@@ -170,7 +173,7 @@ export function buildRolesFromProfiles(profilesInput, { leadGeminiEffortPolicy }
         rawEffort === retiredRoleEffort &&
         m.modeId === fallback.modeId &&
         isUnmodifiedBuiltinCoordinatorSource(src, m.modeId);
-      const effort = (dropRetired ? undefined : rawEffort) ?? fallback.effort;
+      const effort = (dropRetired || dropInheritedRoleEffort ? undefined : rawEffort) ?? fallback.effort;
       if (effort) m.effort = effort;
       if (isObj(src.p.featureValues)) m.featureValues = clone(src.p.featureValues);
       m.from = src.from;
