@@ -8,7 +8,7 @@ import {
   resolveSplitOpenFeatureKey,
   resolveSplitSuiteMatch,
 } from "../src/floorHistorySplit.ts";
-import { buildFloorModel } from "../src/floorLogic.ts";
+import { buildFloorModel, indexFloorTilesForStaleCheck, isComingRowStaleOnFinishedTiles } from "../src/floorLogic.ts";
 import { buildFeatureTimelineTiming } from "../src/featureTimelineTiming.ts";
 
 const NOW = Date.parse("2027-01-01T16:00:00Z"); // 11:00 AM ET
@@ -2319,4 +2319,54 @@ test("M2 (rn-e9532eab52b0): quiet-day approval with nextBucket held stays visibl
     now: NOW,
   });
   assert.equal(unknownSplit.coming.length, 0, "stale unknown quiet-day approval should still be cleared by finished tile");
+});
+
+test("M1 (rn-09544305c9bc): different-promise tile never hides unversioned or @? coming rows", () => {
+  const makeFinishedTile = (key, rowKey) => makeTile(key, {
+    title: "Other",
+    tileState: "landed",
+    rowKey,
+    pieces: [{ key: `${key}#p1`, title: "Part", state: "built", rowKey, agentIds: [], actionableItems: [] }],
+  });
+  const makeComing = (rowKey) => ({
+    key: `nx:${rowKey}`,
+    rowKey,
+    title: "Example",
+    detail: null,
+    waitLabel: "unknown",
+    waitsOnText: null,
+    unlocksText: null,
+    laneLabel: "Dock",
+    isApproved: false,
+    awaitingOwnerOk: false,
+    nextBucket: "unknown",
+  });
+  const check = (tile, rowKey) => ({
+    stale: isComingRowStaleOnFinishedTiles({ rowKey, index: indexFloorTilesForStaleCheck([tile]) }),
+    comingCount: buildFloorHistorySplit({
+      model: emptyFloorModel({ isEmpty: false, isQuiet: false, mapTiles: [tile], nextUp: [makeComing(rowKey)] }),
+      now: NOW,
+    }).coming.length,
+  });
+
+  // Unversioned work:promise:example must NOT be hidden by a different promise's finished tile.
+  for (const otherKey of ["promise:other@1", "promise:other"]) {
+    const res = check(makeFinishedTile(otherKey, "work:promise:example"), "work:promise:example");
+    assert.equal(res.stale, false, `${otherKey} must not mark unversioned work:promise:example stale`);
+    assert.equal(res.comingCount, 1, `${otherKey} must keep unversioned work:promise:example in Coming`);
+  }
+
+  // Unknown revision work:promise:example@? must NOT be hidden by a different promise's or numeric-rev tile.
+  for (const otherKey of ["promise:other@1", "promise:other", "promise:example@1", "promise:example@2"]) {
+    const res = check(makeFinishedTile(otherKey, "work:promise:example@?"), "work:promise:example@?");
+    assert.equal(res.stale, false, `${otherKey} must not mark work:promise:example@? stale`);
+    assert.equal(res.comingCount, 1, `${otherKey} must keep work:promise:example@? in Coming`);
+  }
+
+  // Same-promise finished tile still clears unversioned work:promise:example.
+  for (const sameKey of ["promise:example", "promise:example@1"]) {
+    const res = check(makeFinishedTile(sameKey, "work:promise:example"), "work:promise:example");
+    assert.equal(res.stale, true, `${sameKey} should mark unversioned work:promise:example stale`);
+    assert.equal(res.comingCount, 0, `${sameKey} should clear unversioned work:promise:example from Coming`);
+  }
 });

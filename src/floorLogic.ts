@@ -455,16 +455,20 @@ export function indexFloorTilesForStaleCheck(mapTiles: readonly FloorMapTile[]):
 }
 
 const tileMatchesComingRev = (t: FloorMapTile, pid: string, explicitRev: string): boolean => {
-  if (!pid || !explicitRev) return true;
+  if (!pid) return true;
   const pmTile = /^promise:(.+)$/i.exec(clean(t.key));
+  if (pmTile) {
+    const rawTileProm = low(pmTile[1]);
+    // A tile belonging to a different promise can never match this promise row, regardless of revision.
+    if (normPromiseKey(rawTileProm) !== pid) return false;
+    if (!explicitRev) return true;
+    const tileRev = /@(\d+|\?)$/.exec(rawTileProm)?.[1] ?? "";
+    if (tileRev) return tileRev === explicitRev;
+    // An unversioned tile key (single-rev collapse) cannot prove a newer revision (> 1) finished.
+    return Number(explicitRev) <= 1;
+  }
+  if (!explicitRev) return true;
   // A non-promise tile (e.g. feature:<name>) has no revision evidence and cannot prove a newer revision (> 1) finished.
-  if (!pmTile) return Number(explicitRev) <= 1;
-  const rawTileProm = low(pmTile[1]);
-  // A tile belonging to a different promise can never match this promise revision.
-  if (normPromiseKey(rawTileProm) !== pid) return false;
-  const tileRev = /@(\d+|\?)$/.exec(rawTileProm)?.[1] ?? "";
-  if (tileRev) return tileRev === explicitRev;
-  // An unversioned tile key (single-rev collapse) cannot prove a newer revision (> 1) finished.
   return Number(explicitRev) <= 1;
 };
 
@@ -484,12 +488,13 @@ export function isComingRowStaleOnFinishedTiles(opts: {
   const pm = propMatch ?? /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(ck);
   const rawProm = pm ? low(pm[1]) : "";
   const pid = rawProm ? normPromiseKey(rawProm) : "";
-  const explicitRev = rawProm ? (/@(\d+)$/.exec(rawProm)?.[1] ?? "") : "";
+  const explicitRev = rawProm ? (/@(\d+|\?)$/.exec(rawProm)?.[1] ?? "") : "";
   const hasExplicitRev = Boolean(explicitRev);
+  const hasKnownNumericRev = /^\d+$/.test(explicitRev);
   // Guard promise-level rows before rowKey lookup so open work or queued revisions always stay visible.
   if (pid) {
     if (opts.promisesWithOpenWork?.has(pid)) return false;
-    if (!hasExplicitRev) {
+    if (!hasKnownNumericRev) {
       if (opts.multipleRevPromiseIds?.has(pid)) return false;
       if ((opts.index.tilePromiseRevs.get(pid)?.size ?? 0) > 1) {
         const bareTiles = opts.index.tilesByPromiseBare.get(pid);
@@ -499,7 +504,7 @@ export function isComingRowStaleOnFinishedTiles(opts: {
   }
   const rowTiles = opts.index.tilesByRowKey.get(ck);
   if (rowTiles?.length) {
-    const relevantTiles = hasExplicitRev ? rowTiles.filter(t => tileMatchesComingRev(t, pid, explicitRev)) : rowTiles;
+    const relevantTiles = pid ? rowTiles.filter(t => tileMatchesComingRev(t, pid, explicitRev)) : rowTiles;
     return relevantTiles.length > 0 && relevantTiles.every(isTileConfirmedFinished);
   }
   if (!pid) return false;
