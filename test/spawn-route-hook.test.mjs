@@ -2684,3 +2684,135 @@ test("H1 regression (rn-bdfd6526b0f3): legacy Lead - Gemini with unset effort fa
     }
   }, USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-neon", thinkingOptionId: "high" } : p)))();
 });
+
+test("H1 regression (rn-934ed9735b76): explicit caller medium effort beats stock and saved-high Lead - Gemini profile at all stakes", async (t) => {
+  t.after(clearModelProbeCache);
+  async function advertise(models) {
+    await probeModelLists({
+      refresh: true,
+      resolveImpl: (command) => ({ file: command, args: [] }),
+      execImpl: (file, _args, _options, callback) => {
+        if (String(file).includes("agy") || String(file).includes("antigravity")) {
+          return callback(null, models.map((m) => `${m}\tModel`).join("\n") + "\n");
+        }
+        return callback(null, "");
+      },
+    });
+  }
+  const savedHighProfiles = USER_PROFILES.map((p) =>
+    p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-neon", thinkingOptionId: "high", notes: "Pinned high" } : p,
+  );
+  const stakesList = ["normal", "mechanical", "tierA-security", "tierA-invariant"];
+  const profileVariants = [
+    ["stock", USER_PROFILES],
+    ["saved-high", savedHighProfiles],
+  ];
+
+  // 1) ONLY gemini-4-neon-medium advertised: explicit caller medium passes failover and launches at medium (no NO_ELIGIBLE_POOL);
+  //    unset caller effort still fails over cleanly across all stakes.
+  await advertise(["gemini-4-neon-medium"]);
+  for (const [label, profiles] of profileVariants) {
+    await withEnv(async ({ profilesPath }) => {
+      const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+      writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+      const h = harness({ cappedProviders: {} });
+      try {
+        for (const stakes of stakesList) {
+          const out = await h.spawn(
+            { provider: A, thinkingOptionId: "medium" },
+            { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) },
+          );
+          assert.deepEqual(landed(out), row(A, "gemini-4-neon", "medium", "accept-edits"), `${label} med-only explicit medium stakes=${stakes}`);
+          assert.equal(out.labels.profile, "Lead - Gemini", `${label} med-only explicit medium profile stakes=${stakes}`);
+
+          // Omitting provider still matches Lead - Gemini and must keep explicit medium effort through launch.
+          const noProv = await h.spawn(
+            { thinkingOptionId: "medium" },
+            { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) },
+          );
+          assert.deepEqual(landed(noProv), row(A, "gemini-4-neon", "medium", "accept-edits"), `${label} med-only no-provider explicit medium stakes=${stakes}`);
+          assert.equal(noProv.labels.profile, "Lead - Gemini", `${label} med-only no-provider profile stakes=${stakes}`);
+
+          // Echoing the saved model while explicitly requesting medium effort still launches at medium.
+          const echoModel = await h.spawn(
+            { provider: A, model: "gemini-4-neon", thinkingOptionId: "medium" },
+            { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) },
+          );
+          assert.deepEqual(landed(echoModel), row(A, "gemini-4-neon", "medium", "accept-edits"), `${label} med-only echo model explicit medium stakes=${stakes}`);
+          assert.equal(echoModel.labels.profile, "Lead - Gemini", `${label} med-only echo model profile stakes=${stakes}`);
+
+          // Unset caller effort still defaults to high and fails over when only medium is advertised.
+          const unset = await h.spawn(
+            { provider: A },
+            { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) },
+          );
+          assert.notEqual(unset.config.provider, A, `${label} med-only unset effort should fail over stakes=${stakes}`);
+          assert.notEqual(unset.labels.profile, "Lead - Gemini", `${label} med-only unset effort profile stakes=${stakes}`);
+        }
+      } finally {
+        h.stop();
+      }
+    }, profiles)();
+  }
+
+  // 2) Both gemini-4-neon-medium and gemini-4-neon-high advertised: explicit caller medium selects medium (not high),
+  //    while unset caller effort defaults to high and untrusted worker caller cannot force medium.
+  await advertise(["gemini-4-neon-medium", "gemini-4-neon-high"]);
+  const untrustedWorker = { kind: "agent", id: "rn-w-untrusted", role: "worker", team: "vibesquad", lane: "vibesquad" };
+  for (const [label, profiles] of profileVariants) {
+    await withEnv(async ({ profilesPath }) => {
+      const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+      writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+      const h = harness({ cappedProviders: capMap([C, "codex"]) });
+      try {
+        for (const stakes of stakesList) {
+          const out = await h.spawn(
+            { provider: A, thinkingOptionId: "medium" },
+            { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) },
+          );
+          assert.deepEqual(landed(out), row(A, "gemini-4-neon", "medium", "accept-edits"), `${label} both explicit medium stakes=${stakes}`);
+          assert.equal(out.labels.profile, "Lead - Gemini", `${label} both explicit medium profile stakes=${stakes}`);
+
+          const unset = await h.spawn(
+            { provider: A },
+            { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) },
+          );
+          assert.deepEqual(landed(unset), row(A, "gemini-4-neon", "high", "accept-edits"), `${label} both unset high stakes=${stakes}`);
+          assert.equal(unset.labels.profile, "Lead - Gemini", `${label} both unset high profile stakes=${stakes}`);
+        }
+
+        // Untrusted caller cannot override Lead - Gemini high effort down to medium.
+        const untrusted = await h.spawnAs(
+          untrustedWorker,
+          { provider: A, thinkingOptionId: "medium" },
+          { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal" }) },
+        );
+        assert.deepEqual(landed(untrusted), row(A, "gemini-4-neon", "high", "accept-edits"), `${label} untrusted keeps high`);
+      } finally {
+        h.stop();
+      }
+    }, profiles)();
+  }
+
+  // 3) ONLY gemini-4-neon-high advertised: explicit caller medium fails over cleanly instead of launching high.
+  await advertise(["gemini-4-neon-high"]);
+  for (const [label, profiles] of profileVariants) {
+    await withEnv(async ({ profilesPath }) => {
+      const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+      writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+      const h = harness({ cappedProviders: {} });
+      try {
+        for (const stakes of ["normal", "mechanical"]) {
+          const out = await h.spawn(
+            { provider: A, thinkingOptionId: "medium" },
+            { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) },
+          );
+          assert.notEqual(out.config.provider, A, `${label} high-only explicit medium fails over stakes=${stakes}`);
+          assert.notEqual(out.labels.profile, "Lead - Gemini", `${label} high-only explicit medium profile stakes=${stakes}`);
+        }
+      } finally {
+        h.stop();
+      }
+    }, profiles)();
+  }
+});

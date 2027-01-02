@@ -5936,6 +5936,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         /** idea-3109 r6/r7: the caller's explicit model pin that failover judged by explicit eligibility (only `off` blocks). */
         let explicitModelPin = "";
         let admittedModelPin = "";
+        let admittedEffortPin = "";
         let roleRoute: {
           refusal?: Error;
           profile: any;
@@ -6624,6 +6625,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               migrateProviderModelId(matchedProfile.provider, matchedProfile.model) !== explicitModelPin) {
               admittedModelPin = explicitModelPin;
             }
+            if (!fo.failedOver && explicitEffortOnMatched && matchedProfile && profileMatch &&
+              String(matchedProfile.thinkingOptionId ?? "").trim() !== explicitEffortOnMatched) {
+              admittedEffortPin = explicitEffortOnMatched;
+            }
           }
         }
 
@@ -6886,8 +6891,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           beforeConfiguredSpawns.set(`${title}::${cwd}`, now);
           if (reqAgentId) beforeConfiguredSpawns.set(reqAgentId, now);
-          const effectiveProfile = admittedModelPin && matchedProfile.role === "lead" && !legacyFailedOver && !roleRoute && !legacyReviewMid
-            ? { ...matchedProfile, model: admittedModelPin }
+          const isAdmittedLead = Boolean(matchedProfile.role === "lead" && !legacyFailedOver && !roleRoute && !legacyReviewMid);
+          const effectiveProfile = isAdmittedLead && (admittedModelPin || admittedEffortPin)
+            ? {
+                ...matchedProfile,
+                ...(admittedModelPin ? { model: admittedModelPin } : {}),
+                ...(admittedEffortPin ? { thinkingOptionId: admittedEffortPin } : {}),
+              }
             : matchedProfile;
           // An explicitly named profile wins over the caller's provider/model/mode/thinking.
           const diffs = profileFieldDiffs(config, effectiveProfile);
@@ -6903,7 +6913,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           else delete next.model;
           if (matchedProfile.modeId) next.modeId = matchedProfile.modeId;
           else if (dropCallerFields) delete next.modeId;
-          if (matchedProfile.thinkingOptionId) next.thinkingOptionId = matchedProfile.thinkingOptionId;
+          if (effectiveProfile.thinkingOptionId) next.thinkingOptionId = effectiveProfile.thinkingOptionId;
           else if (dropCallerFields) delete next.thinkingOptionId;
           if (matchedProfile.featureValues && Object.keys(matchedProfile.featureValues).length > 0) {
             next.featureValues = { ...(next.featureValues ?? {}), ...matchedProfile.featureValues };
@@ -7043,6 +7053,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             sameProvider &&
             Boolean(callerEffort) &&
             !(roleRoute && callerEffort === String(roleRoute.profile.thinkingOptionId ?? ""));
+          const admittedLeadEffort =
+            !roleRoute &&
+            admittedEffortPin &&
+            matchedProfile?.role === "lead" &&
+            !legacyFailedOver &&
+            !legacyReviewMid
+              ? admittedEffortPin
+              : "";
           const legacyPinnedModel =
             (keepModel ? callerModel : "") ||
             (admittedModelPin && matchedProfile?.role === "lead" && !legacyFailedOver ? admittedModelPin : "");
@@ -7050,9 +7068,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             !roleRoute &&
             matchedProfile?.role === "lead" &&
             !reviewSpawn &&
-            sameProvider &&
             Boolean(callerEffort) &&
-            !legacyFailedOver;
+            !legacyFailedOver &&
+            (sameProvider || Boolean(admittedLeadEffort));
           const legacyExplicitEffort =
             keepEffort ||
             legacyLeadExplicitEffort ||
@@ -7095,10 +7113,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   ...(legacyPinnedModel ? { pinnedModel: legacyPinnedModel } : {}),
                 },
               );
-          if (keepModel || keepEffort) {
+          if (keepModel || keepEffort || admittedLeadEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;
             if (keepEffort) next.thinkingOptionId = callerEffort;
+            else if (admittedLeadEffort) next.thinkingOptionId = admittedLeadEffort;
             else if (keepModel && roleRoute && !callerEffort) {
               const admittedEffort = nonNeonLeadPinEffort(finalFamily, callerModel, {
                 role: roleRoute.route.role,
@@ -7158,7 +7177,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   meta,
                   { provider: String(next.provider ?? provider), model: next.model, effort: next.thinkingOptionId },
                   // 12-22 owner Lead 5.6 default: the legacy replay predates it, so a Lead request on Opus 5.6 is no model mismatch.
-                  { skipModel: keepModel || (leadDefaultOn && /(?:^|\/)claude-opus-5-6$/.test(String(next.model ?? ""))), skipEffort: keepEffort },
+                  { skipModel: keepModel || (leadDefaultOn && /(?:^|\/)claude-opus-5-6$/.test(String(next.model ?? ""))), skipEffort: keepEffort || legacyLeadExplicitEffort },
                 );
               }
             }
