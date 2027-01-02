@@ -5780,6 +5780,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let matchedProfile = profileMatch?.profile ?? null;
         /** The saved profile model before failover / stakes rewrites (idea-3109 r14: never an owner pin by itself). */
         const savedProfileModel = migrateProviderModelId(matchedProfile?.provider, savedProfileModelOf(matchedProfile));
+        const initialMatchedProvider = splitProviderModel(matchedProfile?.provider, matchedProfile?.model).provider;
 
         st.mark("match-profile");
         slots.refresh();
@@ -6941,7 +6942,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const diffs = profileFieldDiffs(config, effectiveProfile);
           const want = splitProviderModel(effectiveProfile.provider, effectiveProfile.model);
           const callerPm = splitProviderModel(config.provider, config.model);
-          const providerSwapped = !!want.provider && want.provider !== callerPm.provider;
+          const intendedCallerProvider = callerPm.provider || initialMatchedProvider;
+          const providerSwapped =
+            !!want.provider &&
+            ((!!intendedCallerProvider && normalizeProviderFamily(want.provider) !== normalizeProviderFamily(intendedCallerProvider)) ||
+              (!!callerPm.model && isForeignModel(want.provider, callerPm.model)));
           // A swapped provider can't keep the caller's model/mode/thinking: they belong to the old one.
           // An untrusted Lead spawn can't keep caller overrides either, even when the profile leaves a field blank.
           const dropCallerFields = providerSwapped || untrustedLeadSpawn;
@@ -6954,7 +6959,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (effectiveProfile.thinkingOptionId) next.thinkingOptionId = effectiveProfile.thinkingOptionId;
           else if (dropCallerFields || legacyFailedOver || derivedFields.includes("thinking")) delete next.thinkingOptionId;
           if (matchedProfile.featureValues && Object.keys(matchedProfile.featureValues).length > 0) {
-            next.featureValues = { ...(next.featureValues ?? {}), ...matchedProfile.featureValues };
+            next.featureValues = keepCaller && !dropCallerFields
+              ? { ...matchedProfile.featureValues, ...(next.featureValues ?? {}) }
+              : { ...(next.featureValues ?? {}), ...matchedProfile.featureValues };
           }
           changed = true;
           const clashes = diffs.filter((d) => d.caller);
@@ -6980,18 +6987,31 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               logProfileMetric(reqLabels, cwd, profileOverrideMetric(title, matchedProfile.name, d, "kept=caller"));
             }
           }
-          if (!splitProviderModel(next.provider, next.model).provider && matchedProfile.provider) {
-            const want = splitProviderModel(matchedProfile.provider, matchedProfile.model);
-            if (want.provider) {
-              next.provider = want.provider;
-              changed = true;
-            }
+          const currentPm = splitProviderModel(next.provider, next.model);
+          const matchedWant = splitProviderModel(matchedProfile.provider, matchedProfile.model);
+          const modelForeignToProfile = Boolean(
+            currentPm.model && matchedWant.provider && isForeignModel(matchedWant.provider, currentPm.model),
+          );
+          if (!currentPm.provider && matchedWant.provider && !modelForeignToProfile) {
+            next.provider = matchedWant.provider;
+            changed = true;
           }
-          if (!next.modeId && matchedProfile.modeId) {
+          const effectivePm = splitProviderModel(next.provider, next.model);
+          const onMatchedProvider =
+            !matchedWant.provider ||
+            (Boolean(effectivePm.provider) &&
+              normalizeProviderFamily(effectivePm.provider) === normalizeProviderFamily(matchedWant.provider) &&
+              !modelForeignToProfile);
+          const onMatchedFamily =
+            onMatchedProvider &&
+            (!effectivePm.model ||
+              !matchedWant.model ||
+              spawnFamily(effectivePm.provider, effectivePm.model) === spawnFamily(matchedWant.provider, matchedWant.model));
+          if (!next.modeId && matchedProfile.modeId && (!keepCaller || onMatchedProvider)) {
             next.modeId = matchedProfile.modeId;
             changed = true;
           }
-          if (!next.thinkingOptionId && matchedProfile.thinkingOptionId) {
+          if (!next.thinkingOptionId && matchedProfile.thinkingOptionId && (!keepCaller || onMatchedFamily)) {
             next.thinkingOptionId = matchedProfile.thinkingOptionId;
             changed = true;
           }

@@ -3308,3 +3308,125 @@ test("H1 regression (rn-6df058b4314b) Scenario B: normal-stakes Lead - Gemini re
     }
   }, USER_PROFILES)();
 });
+
+test("H1 regression (rn-b766da504ea8): Lead - Claude with omitted provider and profile-override=1 preserves explicit plan mode", async () => {
+  await withEnv(async () => {
+    const h = harness();
+    try {
+      const explicitProvider = await h.spawn(
+        { provider: C, modeId: "plan" },
+        { labels: LABELS("Lead - Claude", { role: "lead", stakes: "normal", "profile-override": "1" }) },
+      );
+      assert.equal(explicitProvider.config.provider, C, "explicit provider stays claude");
+      assert.equal(explicitProvider.config.modeId, "plan", "explicit provider retains plan mode");
+
+      for (const [carrier, extra] of [
+        ["label", { labels: LABELS("Lead - Claude", { role: "lead", stakes: "normal", "profile-override": "1" }) }],
+        ["env", { labels: LABELS("Lead - Claude", { role: "lead", stakes: "normal" }), env: { VS_PROFILE_OVERRIDE: "1" } }],
+      ]) {
+        const omittedProvider = await h.spawn({ modeId: "plan" }, extra);
+        assert.equal(omittedProvider.config.provider, C, `${carrier}: omitted provider resolves to claude`);
+        assert.equal(omittedProvider.config.modeId, "plan", `${carrier}: omitted provider retains read-only plan mode`);
+      }
+    } finally {
+      h.stop();
+    }
+
+    // Control: cross-provider failover from Lead - Claude to Lead - Gemini still drops Claude's plan mode.
+    const hFailover = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      const failedOver = await hFailover.spawn(
+        { modeId: "plan" },
+        { labels: LABELS("Lead - Claude", { role: "lead", stakes: "normal", "profile-override": "1" }) },
+      );
+      assert.equal(failedOver.config.provider, A, "failover moves to antigravity-cli");
+      assert.equal(failedOver.config.modeId, "accept-edits", "cross-provider failover replaces Claude plan mode with Gemini mode");
+    } finally {
+      hFailover.stop();
+    }
+  }, USER_PROFILES)();
+});
+
+test("M1 regression (rn-b766da504ea8): empty catalog cache with Lead - Gemini, profile-override=1, and omitted provider never pairs antigravity-cli with foreign claude-haiku-5-5", async (t) => {
+  t.after(clearModelProbeCache);
+  clearModelProbeCache();
+  await withEnv(async () => {
+    const h = harness();
+    try {
+      for (const [carrier, extra] of [
+        ["label", { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal", "profile-override": "1" }) }],
+        ["env", { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal" }), env: { VS_PROFILE_OVERRIDE: "1" } }],
+      ]) {
+        const out = await h.spawn({ model: "claude-haiku-5-5" }, extra);
+        assert.notEqual(out.config.provider, A, `${carrier}: must not stamp antigravity-cli onto foreign claude-haiku-5-5`);
+        assert.equal(isForeignModel(out.config.provider, out.config.model), false, `${carrier}: resulting provider/model pair must not be foreign`);
+        assert.equal(out.config.model, "claude-haiku-5-5", `${carrier}: caller model preserved`);
+        assert.equal(out.config.thinkingOptionId, undefined, `${carrier}: must not inherit Gemini Neon high effort`);
+        assert.equal(out.config.modeId, undefined, `${carrier}: must not inherit Gemini accept-edits mode`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, USER_PROFILES)();
+});
+
+test("M2 regression (rn-b766da504ea8): same-provider profile-override=1 preserves explicit caller featureValues such as shareMcp=off", async () => {
+  const profilesWithFeatures = USER_PROFILES.map((p) =>
+    p.name === "Lead - Gemini" || p.name === "Lead - Claude"
+      ? { ...p, featureValues: { shareMcp: "on", keepDefault: "yes" } }
+      : p,
+  );
+  await withEnv(async () => {
+    const h = harness();
+    try {
+      for (const [label, cfg, extra] of [
+        ["Lead - Gemini explicit provider", { provider: A, featureValues: { shareMcp: "off" } }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal", "profile-override": "1" }) }],
+        ["Lead - Gemini omitted provider", { featureValues: { shareMcp: "off" } }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal", "profile-override": "1" }) }],
+        ["Lead - Claude explicit provider", { provider: C, featureValues: { shareMcp: "off" } }, { labels: LABELS("Lead - Claude", { role: "lead", stakes: "normal", "profile-override": "1" }) }],
+        ["Lead - Claude omitted provider + env", { featureValues: { shareMcp: "off" } }, { labels: LABELS("Lead - Claude", { role: "lead", stakes: "normal" }), env: { VS_PROFILE_OVERRIDE: "1" } }],
+      ]) {
+        const out = await h.spawn(cfg, extra);
+        assert.equal(out.config.featureValues?.shareMcp, "off", `${label}: explicit shareMcp=off preserved`);
+        assert.equal(out.config.featureValues?.keepDefault, "yes", `${label}: unspecified profile feature default still applied`);
+      }
+
+      // Control: without profile-override=1, the explicit profile's featureValues win.
+      const normal = await h.spawn(
+        { provider: A, featureValues: { shareMcp: "off" } },
+        { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal" }) },
+      );
+      assert.equal(normal.config.featureValues?.shareMcp, "on", "without profile-override, profile shareMcp=on wins");
+    } finally {
+      h.stop();
+    }
+  }, profilesWithFeatures)();
+});
+
+test("M3 regression (rn-b766da504ea8): Lead - Gemini with profile-override=1 and codex/gpt-6.2-sol without caller effort does not inherit Gemini Neon high", async () => {
+  await withEnv(async () => {
+    const h = harness();
+    try {
+      for (const [carrier, extra] of [
+        ["label", { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal", "profile-override": "1" }) }],
+        ["env", { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal" }), env: { VS_PROFILE_OVERRIDE: "1" } }],
+      ]) {
+        const out = await h.spawn({ provider: "codex", model: "gpt-6.2-sol" }, extra);
+        assert.equal(out.config.provider, "codex", `${carrier}: codex provider preserved`);
+        assert.equal(out.config.model, "gpt-6.2-sol", `${carrier}: gpt-6.2-sol model preserved`);
+        assert.equal(out.config.thinkingOptionId, undefined, `${carrier}: must not inherit Gemini Neon high default`);
+        assert.equal(out.config.modeId, undefined, `${carrier}: must not inherit Gemini accept-edits mode`);
+      }
+
+      // Control: explicit medium effort is preserved.
+      const explicitMedium = await h.spawn(
+        { provider: "codex", model: "gpt-6.2-sol", thinkingOptionId: "medium" },
+        { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal", "profile-override": "1" }) },
+      );
+      assert.equal(explicitMedium.config.provider, "codex");
+      assert.equal(explicitMedium.config.model, "gpt-6.2-sol");
+      assert.equal(explicitMedium.config.thinkingOptionId, "medium");
+    } finally {
+      h.stop();
+    }
+  }, USER_PROFILES)();
+});
