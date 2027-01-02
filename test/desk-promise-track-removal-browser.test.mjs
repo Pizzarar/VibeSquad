@@ -27,7 +27,7 @@ const WORK = [
 ];
 const LANE_NEXT = { "vibesquad/desk": [{ id: "unit-a", goal: "Coming tile list with a fairly long goal so the name has to share the row", status: "todo" }] };
 
-async function visit(t, { width = 1440, height = 900, theme = "dark", url = "/?team=vibesquad&focus=1&agent=station%3Atimeline", init = "", proposal = null, lanes = [] }, body) {
+async function runVisit({ baseUrl, openPage }, { width = 1440, height = 900, theme = "dark", url = "/?team=vibesquad&focus=1&agent=station%3Atimeline", init = "", proposal = null, lanes = [] }, body) {
   const writes = [];
   const unexpected = [];
   const item = proposal && { laneId: "desk", authorizationState: "none", proposal: {
@@ -35,56 +35,63 @@ async function visit(t, { width = 1440, height = 900, theme = "dark", url = "/?t
     promise: { kind: "deliver", direction: "Lay the Timeline out for phones", spendingLimit: { maxUsd: 3.5 } },
   } };
   const status = { projects: { vibesquad: { waveNumber: 1 } }, work: WORK, laneNext: LANE_NEXT, promises: [] };
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
-    const { page } = await openPage({
-      defaultTimeout: 8000,
-      contextOptions: { viewport: { width, height }, colorScheme: theme },
-      initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");localStorage.setItem("vs.timeline.promiseView.v2","features");${init}
-        window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(AGENTS)}})});},50);} close(){} addEventListener(){} };`,
-      routeHandlers: [
-        // Catch-all first (Playwright tries the last registered route first): any write the test did not stub is recorded and refused.
-        ["**/__vibesquad/**", r => {
-          if (r.request().method() !== "GET") { unexpected.push(`${r.request().method()} ${new URL(r.request().url()).pathname}`); return r.fulfill({ status: 403, json: { ok: false } }); }
-          return r.fallback();
-        }],
-        ["**/api/teams", r => r.fulfill({ json: { teams: teams.map(team => ({ ...team, lanes: [...team.lanes, ...lanes] })), folders: [] } })],
-        // Wireframe sync: no saved screen, and a save gets 503 (the editor keeps the draft locally as "Saved here only").
-        [/\/__vibesquad\/wireframes(?:\/|\?|$)/, r => r.request().method() === "GET"
-          ? r.fulfill({ status: 404, json: { ok: false, error: "SCREEN_NOT_FOUND" } })
-          : r.fulfill({ status: 503, json: { ok: false, error: "OFFLINE" } })],
-        [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
-        // App-wide startup push-events sync (notifications.tsx), not this feature: stubbed, never reaches a server.
-        ["**/__vibesquad/settings", r => r.request().method() === "POST" ? r.fulfill({ json: { ok: true } }) : r.fallback()],
-        ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
-        ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
-        ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
-        ["**/__vibesquad/scheduler/status", r => r.fulfill({ json: status })],
-        [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: true }] } })],
-        [/\/__vibesquad\/return(?:\?|$)/, r => r.fulfill({ json: { projects: [] } })],
-        [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
-        ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
-        [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
-        [/\/__vibesquad\/proposals(?:\/|\?|$)/, r => {
-          const u = new URL(r.request().url());
-          if (r.request().method() === "POST" && u.pathname.endsWith("/proposals/authorize") && item) {
-            writes.push(r.request().postDataJSON());
-            if (writes.length === 1) { item.proposal.revision = 2; return r.fulfill({ status: 409, json: { ok: false, error: "Revision changed" } }); }
-            item.authorizationState = "authorized";
-            return r.fulfill({ json: { ok: true } });
-          }
-          if (r.request().method() !== "GET") return r.fallback();
-          if (u.pathname.endsWith("/proposals/stages")) return r.fulfill({ json: { ok: true, stages: {} } });
-          const open = item && item.authorizationState !== "authorized" ? [item] : [];
-          if (u.pathname.endsWith("/proposals/find") && !u.searchParams.has("pending") && u.searchParams.get("proposalId")) return r.fulfill({ json: item ? { ok: true, ...item } : { ok: false } });
-          if (u.pathname.endsWith("/proposals/find")) return r.fulfill({ json: { ok: true, items: open } });
-          return r.fulfill({ json: { ok: true, items: [], proposals: [] } });
-        }],
-      ],
-      url: baseUrl + url,
-    });
+  const { context, page } = await openPage({
+    defaultTimeout: 8000,
+    contextOptions: { viewport: { width, height }, colorScheme: theme },
+    initScript: `localStorage.setItem("vs.skin", "off"); localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.shell","v2");localStorage.setItem("vs.firstRunDone","1");localStorage.setItem("vs.theme","${theme}");localStorage.setItem("vs.timeline.promiseView.v2","features");${init}
+      window.EventSource = class { constructor(){ setTimeout(()=>{this.onopen&&this.onopen(); this.onmessage({data:JSON.stringify({kind:"connected"})}); this.onmessage({data:JSON.stringify({kind:"roster",agents:${JSON.stringify(AGENTS)}})});},50);} close(){} addEventListener(){} };`,
+    routeHandlers: [
+      // Catch-all first (Playwright tries the last registered route first): any write the test did not stub is recorded and refused.
+      ["**/__vibesquad/**", r => {
+        if (r.request().method() !== "GET") { unexpected.push(`${r.request().method()} ${new URL(r.request().url()).pathname}`); return r.fulfill({ status: 403, json: { ok: false } }); }
+        return r.fallback();
+      }],
+      ["**/api/teams", r => r.fulfill({ json: { teams: teams.map(team => ({ ...team, lanes: [...team.lanes, ...lanes] })), folders: [] } })],
+      // Wireframe sync: no saved screen, and a save gets 503 (the editor keeps the draft locally as "Saved here only").
+      [/\/__vibesquad\/wireframes(?:\/|\?|$)/, r => r.request().method() === "GET"
+        ? r.fulfill({ status: 404, json: { ok: false, error: "SCREEN_NOT_FOUND" } })
+        : r.fulfill({ status: 503, json: { ok: false, error: "OFFLINE" } })],
+      [/\/__vibesquad\/log(?:\?|$)/, r => r.fulfill({ json: [] })],
+      // App-wide startup push-events sync (notifications.tsx), not this feature: stubbed, never reaches a server.
+      ["**/__vibesquad/settings", r => r.request().method() === "POST" ? r.fulfill({ json: { ok: true } }) : r.fallback()],
+      ["**/__vibesquad/first-run/status", r => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+      ["**/__vibesquad/health", r => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: ["vibesquad"] } })],
+      ["**/__vibesquad/runner/status", r => r.fulfill({ json: { enabled: true } })],
+      ["**/__vibesquad/scheduler/status", r => r.fulfill({ json: status })],
+      [/\/__vibesquad\/leave(?:\?|$)/, r => r.fulfill({ json: { projects: [{ id: "vibesquad", keepBuilding: true }] } })],
+      [/\/__vibesquad\/return(?:\?|$)/, r => r.fulfill({ json: { projects: [] } })],
+      [/\/__vibesquad\/inbox(?:\?|$)/, r => r.fulfill({ json: { ok: true, cards: [] } })],
+      ["**/__vibesquad/decisions", r => r.fulfill({ json: { items: [] } })],
+      [/\/runner\/agents\/[^/]+\/timeline\?/, r => r.fulfill({ json: { entries: [], hasOlder: false } })],
+      [/\/__vibesquad\/proposals(?:\/|\?|$)/, r => {
+        const u = new URL(r.request().url());
+        if (r.request().method() === "POST" && u.pathname.endsWith("/proposals/authorize") && item) {
+          writes.push(r.request().postDataJSON());
+          if (writes.length === 1) { item.proposal.revision = 2; return r.fulfill({ status: 409, json: { ok: false, error: "Revision changed" } }); }
+          item.authorizationState = "authorized";
+          return r.fulfill({ json: { ok: true } });
+        }
+        if (r.request().method() !== "GET") return r.fallback();
+        if (u.pathname.endsWith("/proposals/stages")) return r.fulfill({ json: { ok: true, stages: {} } });
+        const open = item && item.authorizationState !== "authorized" ? [item] : [];
+        if (u.pathname.endsWith("/proposals/find") && !u.searchParams.has("pending") && u.searchParams.get("proposalId")) return r.fulfill({ json: item ? { ok: true, ...item } : { ok: false } });
+        if (u.pathname.endsWith("/proposals/find")) return r.fulfill({ json: { ok: true, items: open } });
+        return r.fulfill({ json: { ok: true, items: [], proposals: [] } });
+      }],
+    ],
+    url: baseUrl + url,
+  });
+  try {
     await body(page, { writes, unexpected });
     assert.deepEqual(unexpected, [], "no write the test did not stub");
-  });
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
+
+// withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522 / idea-4939 / idea-4959 / idea-5001).
+async function visit(t, { workTimeoutMs, ...opts }, body) {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs, chromium: pw.chromium, exe, serve: serveDist }, session => runVisit(session, opts, body));
 }
 
 const gridLayout = page => page.getByTestId("shell-v2-cockpit-grid").evaluate(grid => {
@@ -100,8 +107,8 @@ const gridLayout = page => page.getByTestId("shell-v2-cockpit-grid").evaluate(gr
   };
 });
 
-test("no Promise track column in any v2 layout (Home, Build, a station, Timeline), and no horizontal overflow at 1024/1440/1920", { skip, timeout: 120_000 }, async t => {
-  await visit(t, { url: "/?team=vibesquad&focus=1" }, async page => {
+test("no Promise track column in any v2 layout (Home, Build, a station, Timeline), and no horizontal overflow at 1024/1440/1920", { skip }, async t => {
+  await visit(t, { workTimeoutMs: 120_000, url: "/?team=vibesquad&focus=1" }, async page => {
     const noTrack = async where => {
       assert.equal(await page.getByTestId("shell-v2-track").count(), 0, `${where}: no track`);
       assert.equal(await page.locator(".shell-v2-track, .shell-v2-track-splitter").count(), 0, `${where}: no track markup`);
@@ -157,25 +164,28 @@ test("no Promise track column in any v2 layout (Home, Build, a station, Timeline
   });
 });
 
-test("an old saved vs.desk.cols.track width loads with no gap: same columns as a fresh device", { skip, timeout: 90_000 }, async t => {
-  const read = async init => {
-    let out;
-    await visit(t, { width: 1920, height: 1080, url: "/?team=vibesquad&focus=1&agent=station%3Ausage", init }, async page => {
-      await page.getByTestId("shell-v2-station-panel").waitFor();
-      await page.waitForTimeout(300);
-      out = await gridLayout(page);
-    });
-    return out;
-  };
-  const fresh = await read("");
-  const old = await read('localStorage.setItem("vs.desk.cols.track","304");localStorage.setItem("vs.desk.cols.track.v2","304");');
+test("an old saved vs.desk.cols.track width loads with no gap: same columns as a fresh device", { skip }, async t => {
+  const { fresh, old } = await withBrowserSession({ signal: t.signal, workTimeoutMs: 90_000, chromium: pw.chromium, exe, serve: serveDist }, async session => {
+    const read = async init => {
+      let out;
+      await runVisit(session, { width: 1920, height: 1080, url: "/?team=vibesquad&focus=1&agent=station%3Ausage", init }, async page => {
+        await page.getByTestId("shell-v2-station-panel").waitFor();
+        await page.waitForTimeout(300);
+        out = await gridLayout(page);
+      });
+      return out;
+    };
+    const fresh = await read("");
+    const old = await read('localStorage.setItem("vs.desk.cols.track","304");localStorage.setItem("vs.desk.cols.track.v2","304");');
+    return { fresh, old };
+  });
   assert.equal(old.template, fresh.template);
   assert.deepEqual(old.children, fresh.children);
   for (let i = 1; i < old.children.length; i++) assert.ok(old.children[i].left - old.children[i - 1].right <= 7, `gap before ${old.children[i].name}`);
 });
 
-test("Coming row Approve opens the Approve Promise dialog: undo, the revision guard and a double click each send at most one POST (stubbed)", { skip, timeout: 120_000 }, async t => {
-  await visit(t, { proposal: "prop-91" }, async (page, { writes }) => {
+test("Coming row Approve opens the Approve Promise dialog: undo, the revision guard and a double click each send at most one POST (stubbed)", { skip }, async t => {
+  await visit(t, { workTimeoutMs: 120_000, proposal: "prop-91" }, async (page, { writes }) => {
     const fx = page.getByTestId("feature-timeline");
     await fx.waitFor();
     await fx.getByTestId("fx-tile-coming").click();
@@ -234,8 +244,8 @@ test("Coming row Approve opens the Approve Promise dialog: undo, the revision gu
   });
 });
 
-test("Coming row Open opens the lane lead's chat; a row whose lane has no live lead has no Open", { skip, timeout: 90_000 }, async t => {
-  await visit(t, {}, async page => {
+test("Coming row Open opens the lane lead's chat; a row whose lane has no live lead has no Open", { skip }, async t => {
+  await visit(t, { workTimeoutMs: 90_000 }, async page => {
     const fx = page.getByTestId("feature-timeline");
     await fx.waitFor();
     await fx.getByTestId("fx-tile-coming").click();
@@ -247,8 +257,8 @@ test("Coming row Open opens the lane lead's chat; a row whose lane has no live l
   });
 });
 
-test("a card picked on the Timeline becomes the cockpit's selected card (Hold card targets it), the route the track column was", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.timeline.promiseView.v2","waves");' }, async page => {
+test("a card picked on the Timeline becomes the cockpit's selected card (Hold card targets it), the route the track column was", { skip }, async t => {
+  await visit(t, { workTimeoutMs: 90_000, init: 'localStorage.setItem("vs.timeline.view.v2","waves");localStorage.setItem("vs.timeline.promiseView.v2","waves");' }, async page => {
     const holdCard = page.getByTestId("shell-v2-hold-card");
     await holdCard.waitFor({ state: "attached" });
     const card = page.locator('[data-timeline-card="work:w-palette"]').first();
@@ -262,8 +272,8 @@ test("a card picked on the Timeline becomes the cockpit's selected card (Hold ca
   });
 });
 
-test("picking a Features row backed by scheduled work makes it the Hold card target; the Card button shows its name", { skip, timeout: 90_000 }, async t => {
-  await visit(t, {}, async page => {
+test("picking a Features row backed by scheduled work makes it the Hold card target; the Card button shows its name", { skip }, async t => {
+  await visit(t, { workTimeoutMs: 90_000 }, async page => {
     const fx = page.getByTestId("feature-timeline");
     await fx.waitFor();
     await fx.locator('.fx-row[data-feature="work:w-tile"]').waitFor();
@@ -285,8 +295,8 @@ test("picking a Features row backed by scheduled work makes it the Hold card tar
   });
 });
 
-test("after a Features pick, Navigate → Home shows the picked card and Open lane opens its lane", { skip, timeout: 90_000 }, async t => {
-  await visit(t, {}, async page => {
+test("after a Features pick, Navigate → Home shows the picked card and Open lane opens its lane", { skip }, async t => {
+  await visit(t, { workTimeoutMs: 90_000 }, async page => {
     const fx = page.getByTestId("feature-timeline");
     await fx.waitFor();
     const menu = page.locator(".shell-v2-cockpit-menu > summary");
@@ -328,8 +338,8 @@ const assertOnTop = async (locator, what) => {
   assert.ok(box.top, `${what}: on top at its centre (hit ${box.hit})`);
 };
 
-test("from Timeline, Navigate → Project overview shows the overview with the Done fold on top; Back to Cockpit brings Timeline back", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { lanes: [DONE_LANE] }, async page => {
+test("from Timeline, Navigate → Project overview shows the overview with the Done fold on top; Back to Cockpit brings Timeline back", { skip }, async t => {
+  await visit(t, { workTimeoutMs: 90_000, lanes: [DONE_LANE] }, async page => {
     await page.getByTestId("shell-v2-cockpit-grid").waitFor();
     const fx = page.getByTestId("feature-timeline");
     await fx.waitFor();
@@ -368,8 +378,8 @@ test("from Timeline, Navigate → Project overview shows the overview with the D
   });
 });
 
-test("from the overview, pressing a station button shows that station over the overview", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { lanes: [DONE_LANE] }, async page => {
+test("from the overview, pressing a station button shows that station over the overview", { skip }, async t => {
+  await visit(t, { workTimeoutMs: 90_000, lanes: [DONE_LANE] }, async page => {
     await page.getByTestId("feature-timeline").waitFor();
     await openOverview(page);
     await page.getByTestId("boring-done-lanes-toggle").waitFor();
@@ -386,8 +396,8 @@ test("from the overview, pressing a station button shows that station over the o
   });
 });
 
-test("an unsaved Wireframe draft survives Project overview and back (Back to Cockpit, and the station button)", { skip, timeout: 90_000 }, async t => {
-  await visit(t, { url: "/?team=vibesquad&focus=1&agent=station%3Awireframe", lanes: [DONE_LANE] }, async page => {
+test("an unsaved Wireframe draft survives Project overview and back (Back to Cockpit, and the station button)", { skip }, async t => {
+  await visit(t, { workTimeoutMs: 90_000, url: "/?team=vibesquad&focus=1&agent=station%3Awireframe", lanes: [DONE_LANE] }, async page => {
     // Wireframe R2 opens on the "Pick a screen" mock picker when no screen is specified; switch to Boxes to draft.
     await page.getByTestId("wf-view-boxes").click();
     const station = page.getByTestId("wireframe-station");
