@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { USAGE_LIMITS_URL, type UsageLimits, takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, shadowSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerUsageText, providerBoxes, boxCreditLines, boxSubCapLines, boxPlanStatusLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, providersWithPricingGaps, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { USAGE_LIMITS_URL, type UsageLimits, takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, shadowSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerUsageText, providerBoxes, boxCreditLines, boxSubCapLines, boxPlanStatusLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, providersWithPricingGaps, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, readScopedUsage, usageStateOnError, usageStateOnReview, usageStateOnSuccess, type ScopedUsageState, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { useDesktopSkin, useSkin } from "./useSkin";
 import { UsageMockEmpty, UsageMockView } from "./UsageMockView";
 import { AngelBezel } from "./AngelBezel";
@@ -364,8 +364,7 @@ const COLS: { key: SortKey; label: string; num: boolean }[] = [
 ];
 
 export function useUsage(squad: string | null = null): { data: UsageData | null; error: string | null; refresh: (force?: boolean) => void; applyUsageReview: (review: UsageReview | null | undefined) => void } {
-  const [data, setData] = useState<UsageData | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [state, setState] = useState<ScopedUsageState>({ squad, data: null, error: null });
   const loadRef = useRef<((force?: boolean) => void) | null>(null);
   useEffect(() => {
     let alive = true;
@@ -378,9 +377,9 @@ export function useUsage(squad: string | null = null): { data: UsageData | null;
       last = t;
       try {
         const j = (await fetchJsonTimeout(usageUrl(squad), USAGE_TIMEOUT_MS)) as UsageData;
-        if (alive) { setData(j); setError(null); }
+        if (alive) setState(usageStateOnSuccess(squad, j));
       } catch (e) {
-        if (alive) setError(String((e as Error)?.message ?? e));
+        if (alive) setState((prev) => usageStateOnError(prev, squad, String((e as Error)?.message ?? e)));
       } finally {
         inflight = false;
       }
@@ -401,8 +400,9 @@ export function useUsage(squad: string | null = null): { data: UsageData | null;
   }, [squad]);
   const refresh = useCallback((force = false) => loadRef.current?.(force), []);
   const applyUsageReview = useCallback((review: UsageReview | null | undefined) => {
-    setData((d) => (d ? withUsageReview(d, review) : d));
-  }, []);
+    setState((prev) => usageStateOnReview(prev, squad, review));
+  }, [squad]);
+  const { data, error } = readScopedUsage(state, squad);
   return { data, error, refresh, applyUsageReview };
 }
 

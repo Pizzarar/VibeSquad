@@ -40,7 +40,7 @@ function compactWindowLabel(windowLabel: string): string {
 }
 
 function shortResetEt(entry: LimitEntry, now: number): string {
-  if (entry.credit) return entry.capped ? "Top-up" : "No reset";
+  if (entry.credit) return entry.capped ? "Top-up" : entry.hasFreshData ? "No reset" : "—";
   if (!entry.hasFreshData && !entry.staleReading) return "—";
   if (entry.staleReading) return "stale";
   if (entry.resetsAtMs === null) return "—";
@@ -140,18 +140,20 @@ function toRow(entry: LimitEntry, now: number): FloorUsageRow {
 
   if (hasReading) {
     if (entry.credit) {
-      const exhausted = entry.capped || clampedLeft <= 0;
-      usedPct = Math.round(100 - clampedLeft);
+      const exhausted = entry.capped;
+      usedPct = exhausted ? 100 : Math.round(100 - clampedLeft);
       fillPct = exhausted ? 100 : usedPct;
       compactPctLabel = exhausted ? "used up" : entry.leftText;
-      detailPctLabel = entry.leftText;
+      detailPctLabel = exhausted ? "used up" : entry.leftText;
     } else {
-      usedPct = entry.capped ? 100 : Math.round(100 - clampedLeft);
-      fillPct = usedPct;
-      compactPctLabel = entry.capped ? "capped" : `${usedPct}% used`;
+      const roundedUsed = entry.capped ? 100 : Math.round(100 - clampedLeft);
+      const roundedLeft = 100 - roundedUsed;
+      usedPct = roundedUsed;
+      fillPct = roundedUsed;
+      compactPctLabel = entry.capped ? "capped" : `${roundedUsed}% used`;
       detailPctLabel = entry.capped
         ? "capped · 0% left"
-        : `${usedPct}% used · ${Math.round(clampedLeft)}% left`;
+        : `${roundedUsed}% used · ${roundedLeft}% left`;
     }
   }
 
@@ -202,6 +204,19 @@ function buildSpendSummary(data: UsageData | null | undefined, activeIds: Readon
     if (typeof p.tokens7d === "number" && Number.isFinite(p.tokens7d)) {
       weekTokens += p.tokens7d;
       hasTokensWeek = true;
+    }
+    // Flat-plan sub-accounts (e.g. OpenCode Go) are excluded from the parent row by the server:
+    // count their tokens once while keeping their API-equivalent charges out of USD spend.
+    for (const sa of p.subAccounts ?? []) {
+      if (sa.billing !== "plan") continue;
+      if (typeof sa.tokensToday === "number" && Number.isFinite(sa.tokensToday)) {
+        todayTokens += sa.tokensToday;
+        hasTokensToday = true;
+      }
+      if (typeof sa.tokens7d === "number" && Number.isFinite(sa.tokens7d)) {
+        weekTokens += sa.tokens7d;
+        hasTokensWeek = true;
+      }
     }
   }
 

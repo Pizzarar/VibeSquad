@@ -72,19 +72,15 @@ export function FloorUsageStrip({ squad = null, now, onOpenUsage }: FloorUsageSt
   );
 
   const toggleOpen = () => {
-    setOpen((prev) => {
-      const next = !prev;
-      writeStored(FLOOR_USAGE_OPEN_KEY, serializeFloorUsageOpen(next));
-      return next;
-    });
+    const next = !open;
+    setOpen(next);
+    writeStored(FLOOR_USAGE_OPEN_KEY, serializeFloorUsageOpen(next));
   };
 
   const toggleMode = () => {
-    setMode((prev) => {
-      const next: FloorUsageMode = prev === "compact" ? "table" : "compact";
-      writeStored(FLOOR_USAGE_MODE_KEY, next);
-      return next;
-    });
+    const next: FloorUsageMode = mode === "compact" ? "table" : "compact";
+    setMode(next);
+    writeStored(FLOOR_USAGE_MODE_KEY, next);
   };
 
   const expandTable = () => {
@@ -125,7 +121,7 @@ export function FloorUsageStrip({ squad = null, now, onOpenUsage }: FloorUsageSt
               {`Today ${model.spendSummary.todayText}`}
             </span>
           )}
-          {model.refreshError && model.state === "ready" && (
+          {model.refreshError && (model.state === "ready" || model.state === "empty") && (
             <button
               type="button"
               className="floor-usage-btn is-warn"
@@ -181,8 +177,15 @@ export function FloorUsageStrip({ squad = null, now, onOpenUsage }: FloorUsageSt
         )}
 
         {open && model.state === "empty" && (
-          <div className="floor-usage-quiet" data-testid="floor-usage-empty">
-            No provider limits reported yet
+          <div
+            className={`floor-usage-quiet${model.refreshError ? " is-error" : ""}`}
+            data-testid="floor-usage-empty"
+          >
+            <span>
+              {model.refreshError
+                ? "No provider limits reported yet · refresh failed"
+                : "No provider limits reported yet"}
+            </span>
           </div>
         )}
 

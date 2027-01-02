@@ -1,6 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import {
   buildFloorUsageStripModel,
   formatNarrowSummary,
@@ -8,6 +9,12 @@ import {
   parseFloorUsageOpen,
   serializeFloorUsageOpen,
 } from "../src/floorUsageStripLogic.ts";
+import {
+  readScopedUsage,
+  usageStateOnError,
+  usageStateOnReview,
+  usageStateOnSuccess,
+} from "../src/usageHelpers.ts";
 
 const NOW = Date.parse("2026-12-24T02:50:00Z"); // 9:50 PM ET
 const FRESH_AT = "2026-12-24T02:44:00Z";
@@ -211,4 +218,194 @@ test("caps compactRows and formats narrowSummary and persistence helpers", () =>
   assert.equal(parseFloorUsageOpen("false"), false);
   assert.equal(serializeFloorUsageOpen(true), "1");
   assert.equal(serializeFloorUsageOpen(false), "0");
+});
+
+test("H1: failed DeepSeek balance check never reports capped, used up, or a full bar", () => {
+  const failedCredit = { provider: "deepseek", balance: null, currency: null, checkedAt: FRESH_AT, status: "error" };
+  const opencode = prov("opencode", "OpenCode", [], {
+    credits: [failedCredit],
+    subAccounts: [
+      { id: "deepseek", prefix: "deepseek/", label: "DeepSeek API", billing: "api", status: "ok", limits: [], credits: [failedCredit], spendTodayUsd: 0, spend7dUsd: 0 },
+    ],
+  });
+  const model = buildFloorUsageStripModel({ providers: [opencode], creditThresholdUsd: 10 }, NOW);
+  assert.equal(model.cappedCount, 0);
+  assert.equal(model.rows.length, 1);
+  const row = model.rows[0];
+  assert.equal(row.credit, true);
+  assert.equal(row.capped, false);
+  assert.equal(row.hasFreshData, false);
+  assert.equal(row.fillPct, 0);
+  assert.equal(row.compactPctLabel, "—");
+  assert.equal(row.detailPctLabel, "balance check failed");
+  assert.equal(row.shortResetEt, "—");
+  assert.equal(row.statusLabel, "no data");
+  assert.equal(row.tone, "none");
+  assert.notEqual(model.summaryPill?.text, "DeepSeek API capped");
+});
+
+test("H1: confirmed positive balance with $0 threshold displays available credit instead of capped/used up", () => {
+  const credit = { provider: "deepseek", balance: 25, currency: "USD", checkedAt: FRESH_AT, status: "ok", capped: false };
+  const opencode = prov("opencode", "OpenCode", [], {
+    credits: [credit],
+    subAccounts: [
+      { id: "deepseek", prefix: "deepseek/", label: "DeepSeek API", billing: "api", status: "ok", limits: [], credits: [credit], spendTodayUsd: 0, spend7dUsd: 0 },
+    ],
+  });
+  const model = buildFloorUsageStripModel({ providers: [opencode], creditThresholdUsd: 0 }, NOW);
+  assert.equal(model.cappedCount, 0);
+  assert.equal(model.rows.length, 1);
+  const row = model.rows[0];
+  assert.equal(row.credit, true);
+  assert.equal(row.capped, false);
+  assert.equal(row.hasFreshData, true);
+  assert.equal(row.fillPct, 0);
+  assert.equal(row.compactPctLabel, "$25.00 left");
+  assert.equal(row.detailPctLabel, "$25.00 left");
+  assert.equal(row.shortResetEt, "No reset");
+  assert.equal(row.statusLabel, "ok");
+  assert.equal(row.tone, "ok");
+  assert.deepEqual(model.summaryPill, { text: "DeepSeek API $25.00 left", tone: "ok" });
+});
+
+test("M1: cached Claude 5-hour 100% reading with passed reset does not cap or collapse fresh weekly reading", () => {
+  const claude = prov("claude", "Claude", [
+    lim("claude", "5h", 100, "2026-12-24T02:40:00Z", { checkedAt: "2026-12-24T01:50:00Z" }), // reset 10m ago, read 1h ago
+    lim("claude", "weekly", 24, "2026-12-28T02:50:00Z", { checkedAt: "2026-12-24T01:50:00Z" }), // 76% left, fresh
+  ]);
+  const model = buildFloorUsageStripModel({ providers: [claude] }, NOW);
+  assert.equal(model.cappedCount, 0);
+  assert.equal(model.freshCount, 1);
+  assert.equal(model.staleCount, 1);
+  assert.deepEqual(model.summaryPill, { text: "Claude 24% used", tone: "ok" });
+
+  const weekly = model.rows.find((r) => r.windowLabel === "weekly");
+  const fiveHour = model.rows.find((r) => r.windowLabel === "5-hour");
+  assert.ok(weekly);
+  assert.ok(fiveHour);
+  assert.equal(weekly.hasFreshData, true);
+  assert.equal(weekly.capped, false);
+  assert.equal(weekly.usedPct, 24);
+  assert.equal(weekly.leftPct, 76);
+  assert.equal(weekly.detailPctLabel, "24% used · 76% left");
+  assert.equal(weekly.note, "");
+
+  assert.equal(fiveHour.hasFreshData, false);
+  assert.equal(fiveHour.staleReading, true);
+  assert.equal(fiveHour.capped, false);
+  assert.equal(fiveHour.shortResetEt, "stale");
+  assert.equal(fiveHour.statusLabel, "stale · 1h ago");
+  assert.match(fiveHour.resetText, /^Has reset/);
+});
+
+test("M2: squad-scoped usage state clears previous squad data and errors on switch and failed fetch", () => {
+  const alphaData = { providers: [prov("claude", "Claude", [], { spendTodayUsd: 42 })] };
+  const sAlpha = usageStateOnSuccess("alpha", alphaData);
+  assert.deepEqual(readScopedUsage(sAlpha, "alpha"), { data: alphaData, error: null });
+
+  // Switching to beta immediately hides alpha's cached data and errors before beta resolves.
+  assert.deepEqual(readScopedUsage(sAlpha, "beta"), { data: null, error: null });
+
+  // If beta fails after switching, alpha's spend must not leak into beta.
+  const sBetaErr = usageStateOnError(sAlpha, "beta", "502 bad gateway");
+  assert.deepEqual(readScopedUsage(sBetaErr, "beta"), { data: null, error: "502 bad gateway" });
+
+  // Same-squad refresh error retains that squad's cached data.
+  const sAlphaRefreshErr = usageStateOnError(sAlpha, "alpha", "timeout");
+  assert.deepEqual(readScopedUsage(sAlphaRefreshErr, "alpha"), { data: alphaData, error: "timeout" });
+
+  // Review updates are ignored when the active squad doesn't match the cached squad.
+  assert.equal(usageStateOnReview(sAlpha, "beta", { inFlight: true }), sAlpha);
+});
+
+test("M4: spendSummary counts flat-plan subaccount tokens once and excludes API-equivalent spend", () => {
+  const opencodePlanOnly = prov("opencode", "OpenCode", [], {
+    spendTodayUsd: 0,
+    spend7dUsd: 0,
+    tokensToday: 0,
+    tokens7d: 0,
+    subAccounts: [
+      {
+        id: "opencode-go",
+        prefix: "opencode-go/",
+        label: "OpenCode Go",
+        billing: "plan",
+        status: "ok",
+        limits: [],
+        spendTodayUsd: 18.5,
+        spend7dUsd: 92.0,
+        tokensToday: 123_000,
+        tokens7d: 456_000,
+      },
+    ],
+  });
+  const planOnly = buildFloorUsageStripModel({ providers: [opencodePlanOnly] }, NOW);
+  assert.ok(planOnly.spendSummary);
+  assert.equal(planOnly.spendSummary.todayUsd, 0);
+  assert.equal(planOnly.spendSummary.weekUsd, 0);
+  assert.equal(planOnly.spendSummary.todayTokens, 123_000);
+  assert.equal(planOnly.spendSummary.weekTokens, 456_000);
+  assert.equal(planOnly.spendSummary.todayText, "$0 · 123.0k tok");
+  assert.equal(planOnly.spendSummary.weekText, "$0 · 456.0k tok");
+
+  // Mixed API + plan: API spend/tokens are on the parent row (never double-counted), plan tokens added once.
+  const opencodeMixed = prov("opencode", "OpenCode", [], {
+    spendTodayUsd: 2.5,
+    spend7dUsd: 10.0,
+    tokensToday: 27_000,
+    tokens7d: 144_000,
+    subAccounts: [
+      {
+        id: "deepseek",
+        prefix: "deepseek/",
+        label: "DeepSeek API",
+        billing: "api",
+        status: "ok",
+        limits: [],
+        spendTodayUsd: 2.5,
+        spend7dUsd: 10.0,
+        tokensToday: 27_000,
+        tokens7d: 144_000,
+      },
+      {
+        id: "opencode-go",
+        prefix: "opencode-go/",
+        label: "OpenCode Go",
+        billing: "plan",
+        status: "ok",
+        limits: [],
+        spendTodayUsd: 18.5,
+        spend7dUsd: 92.0,
+        tokensToday: 123_000,
+        tokens7d: 456_000,
+      },
+    ],
+  });
+  const mixed = buildFloorUsageStripModel({ providers: [opencodeMixed] }, NOW);
+  assert.ok(mixed.spendSummary);
+  assert.equal(mixed.spendSummary.todayUsd, 2.5);
+  assert.equal(mixed.spendSummary.weekUsd, 10);
+  assert.equal(mixed.spendSummary.todayTokens, 150_000);
+  assert.equal(mixed.spendSummary.weekTokens, 600_000);
+  assert.equal(mixed.spendSummary.todayText, "$2.50 · 150.0k tok");
+  assert.equal(mixed.spendSummary.weekText, "$10.00 · 600.0k tok");
+});
+
+test("L1: 12.5% usage rounds once and derives complement so used + left equals 100%", () => {
+  const model = buildFloorUsageStripModel(
+    { providers: [prov("claude", "Claude", [lim("claude", "5h", 12.5, "2026-12-24T07:00:00Z")])] },
+    NOW,
+  );
+  const row = model.rows[0];
+  assert.equal(row.usedPct, 13);
+  assert.equal(row.compactPctLabel, "13% used");
+  assert.equal(row.detailPctLabel, "13% used · 87% left");
+});
+
+test("L2 & L3: FloorUsageStrip keeps toggle updaters pure and exposes Retry on empty refresh failure", () => {
+  const src = readFileSync(new URL("../src/FloorUsageStrip.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /setOpen\(\([^)]*\)\s*=>\s*\{[\s\S]*writeStored/);
+  assert.doesNotMatch(src, /setMode\(\([^)]*\)\s*=>\s*\{[\s\S]*writeStored/);
+  assert.match(src, /model\.refreshError && \(model\.state === "ready" \|\| model\.state === "empty"\)/);
+  assert.match(src, /No provider limits reported yet · refresh failed/);
 });
