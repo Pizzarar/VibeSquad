@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DEFAULT_STAKES_LADDER, loadStakesLadder, normalizeStakes, resolveStakesRoute } from "../server/stakes-ladder.mjs";
+import { resolveModelRequest } from "../server/provider-registry.mjs";
 
 const claudeProfile = { model: "claude-sonnet-5-5", thinkingOptionId: "medium" };
 
@@ -200,4 +201,66 @@ test("M2 regression (rn-51980ef62570): non-Neon model pin on Neon Lead - Gemini 
     );
     assert.equal(neon.apply, false, `${stakes} neon pin keeps Neon profile high`);
   }
+});
+
+test("M1 regression (rn-a56692f89615): legacy Lead - Gemini with unset effort resolves bare Neon to high at normal and mechanical stakes", () => {
+  const unsetLead = { role: "lead", provider: "antigravity-cli", model: "gemini-4-neon" };
+  const advertised = [{ modelId: "gemini-4-neon-medium" }, { modelId: "gemini-4-neon-high" }];
+  for (const stakes of ["normal", "mechanical", "tierA-security", "tierA-invariant"]) {
+    const pinned = resolveStakesRoute(
+      "antigravity-cli",
+      unsetLead,
+      stakes,
+      { model: true },
+      { ladder: DEFAULT_STAKES_LADDER, role: "lead", pinnedModel: "gemini-4-neon" },
+    );
+    assert.equal(pinned.apply, true, `${stakes} bare neon pin applies high effort`);
+    assert.equal(pinned.effort, "high", `${stakes} bare neon pin resolves high`);
+    assert.equal(resolveModelRequest("gemini-4-neon", advertised, pinned.effort, "antigravity-cli"), "gemini-4-neon-high");
+
+    const unpinned = resolveStakesRoute(
+      "antigravity-cli",
+      unsetLead,
+      stakes,
+      false,
+      { ladder: DEFAULT_STAKES_LADDER, role: "lead" },
+    );
+    assert.equal(unpinned.apply, true, `${stakes} unpinned neon lead applies high effort`);
+    assert.equal(unpinned.effort, "high", `${stakes} unpinned neon lead resolves high`);
+    assert.equal(resolveModelRequest("gemini-4-neon", advertised, unpinned.effort, "antigravity-cli"), "gemini-4-neon-high");
+  }
+
+  // Saved low/medium profile efforts stay untouched at normal stakes.
+  for (const savedEffort of ["low", "medium"]) {
+    const saved = resolveStakesRoute(
+      "antigravity-cli",
+      { role: "lead", provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: savedEffort },
+      "normal",
+      { model: true },
+      { ladder: DEFAULT_STAKES_LADDER, role: "lead", pinnedModel: "gemini-4-neon" },
+    );
+    assert.equal(saved.apply, false, `saved ${savedEffort} effort must not be overridden`);
+    assert.equal(saved.effort, savedEffort);
+  }
+
+  // Explicit suffixed gemini-4-neon-medium pin keeps its suffix instead of applying high.
+  const suffixed = resolveStakesRoute(
+    "antigravity-cli",
+    unsetLead,
+    "normal",
+    { model: true },
+    { ladder: DEFAULT_STAKES_LADDER, role: "lead", pinnedModel: "gemini-4-neon-medium" },
+  );
+  assert.equal(suffixed.apply, false);
+
+  // Explicit bare gemini-4-carbon pin still resolves medium.
+  const carbon = resolveStakesRoute(
+    "antigravity-cli",
+    unsetLead,
+    "normal",
+    { model: true },
+    { ladder: DEFAULT_STAKES_LADDER, role: "lead", pinnedModel: "gemini-4-carbon" },
+  );
+  assert.equal(carbon.apply, true);
+  assert.equal(carbon.effort, "medium");
 });

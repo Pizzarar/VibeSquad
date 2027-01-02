@@ -519,6 +519,128 @@ test("H1 regression (rn-bffe73a090fd): decoupled v1 and v2 migration stamps neve
   }
 });
 
+test("H1 regression (rn-a56692f89615): medium-all-1219 file with legacy gemini-4-hydrogen-medium Lead upgrades to high in both orders", async () => {
+  const { handleRolesApi } = await import("../server/roles-api.mjs");
+  const { loadProfiles } = await import("../server/profiles.mjs");
+  const builtinGemini = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const builtinBrainstorm = DEFAULT_PACK_PROFILES.find((p) => p.name === "Brainstorm - Gemini");
+  const makeHydrogenFixture = (prefix, overrides = {}) => {
+    const dir = mkdtempSync(join(TMP, prefix));
+    const path = join(dir, "profiles.json");
+    const ladderPath = join(dir, "stakes-ladder.json");
+    writeFileSync(path, JSON.stringify({
+      schemaVersion: 2,
+      roleEffortPolicy: "medium-all-1219",
+      profiles: [
+        { ...builtinGemini, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", ...overrides },
+        { ...builtinBrainstorm },
+      ],
+      roles: {
+        lead: {
+          name: "Lead",
+          prompt: builtinGemini.notes,
+          modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Lead - Gemini" } },
+        },
+        brainstorm: {
+          name: "Brainstorm",
+          prompt: builtinBrainstorm.notes,
+          modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Brainstorm - Gemini" } },
+        },
+      },
+    }));
+    return { path, ladderPath };
+  };
+
+  // (a) Opening Profiles first yields v2 Lead high.
+  {
+    const { path } = makeHydrogenFixture("neon-lead-h1-hydro-a-");
+    const loadedV1 = loadProfiles(path, { autoSeed: false, paseoProfiles: [] });
+    const leadV1 = loadedV1.profiles.find((p) => p.name === "Lead - Gemini");
+    assert.equal(leadV1.model, "gemini-4-neon");
+    assert.equal(leadV1.thinkingOptionId, "high");
+    assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "high");
+  }
+
+  // (b) Saving only Brainstorm first also upgrades v2 Lead to high (does not freeze stale medium).
+  {
+    const { path, ladderPath } = makeHydrogenFixture("neon-lead-h1-hydro-b-");
+    let reply;
+    await handleRolesApi(
+      { method: "PUT" },
+      {},
+      {
+        profilesPath: path,
+        ladderPath,
+        readBody: async () => ({
+          roles: {
+            brainstorm: {
+              name: "Brainstorm",
+              prompt: builtinBrainstorm.notes,
+              modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Brainstorm - Gemini" } },
+            },
+          },
+        }),
+        sendJson: (_res, status, body) => { reply = { status, body }; },
+      },
+    );
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body.roles.lead.modes["antigravity-cli"].effort, "high");
+    assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "high");
+    const loadedV1 = loadProfiles(path, { autoSeed: false, paseoProfiles: [] });
+    const leadV1 = loadedV1.profiles.find((p) => p.name === "Lead - Gemini");
+    assert.equal(leadV1.model, "gemini-4-neon");
+    assert.equal(leadV1.thinkingOptionId, "high");
+    assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "high");
+  }
+
+  // (c) Modified legacy hydrogen profile (custom id or custom notes) keeps v2 Lead at medium.
+  for (const [label, overrides] of [
+    ["custom-id", { id: "custom_lead_hydro" }],
+    ["custom-notes", { notes: "Owner customized hydrogen notes" }],
+    ["low-effort", { thinkingOptionId: "low" }],
+  ]) {
+    const { path } = makeHydrogenFixture(`neon-lead-h1-hydro-${label}-`, overrides);
+    assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "medium", label);
+  }
+});
+
+test("M2 regression (rn-a56692f89615): unmarked partial v2 file synthesizing missing lead drops retired Codex high to medium", () => {
+  const builtinCodex = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Codex");
+  const builtinGemini = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const dir = mkdtempSync(join(TMP, "neon-lead-m2-partial-"));
+  const unmarkedPath = join(dir, "unmarked.json");
+  writeFileSync(unmarkedPath, JSON.stringify({
+    schemaVersion: 2,
+    profiles: [
+      { ...builtinCodex, modeId: "default", thinkingOptionId: "high" },
+      { ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium" },
+    ],
+    roles: {
+      brainstorm: { name: "Brainstorm", modes: { codex: { modeId: "default", effort: "medium" } } },
+    },
+  }));
+  const unmarked = loadRoles(unmarkedPath).roles;
+  assert.equal(unmarked.lead.modes.codex.effort, "medium", "retired Codex high drops to medium");
+  assert.equal(unmarked.lead.modes["antigravity-cli"].effort, "high", "unmodified Gemini Neon medium upgrades to high");
+
+  // With v1 leadGeminiEffortPolicy stamped, Codex retired high still drops to medium while Gemini medium is preserved.
+  const stampedGeminiPath = join(dir, "stamped-gemini.json");
+  writeFileSync(stampedGeminiPath, JSON.stringify({
+    schemaVersion: 2,
+    leadGeminiEffortPolicy: "neon-lead-high-0102",
+    profiles: [
+      { ...builtinCodex, modeId: "default", thinkingOptionId: "high" },
+      { ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium" },
+    ],
+    roles: {
+      brainstorm: { name: "Brainstorm", modes: { codex: { modeId: "default", effort: "medium" } } },
+    },
+  }));
+  const stamped = loadRoles(stampedGeminiPath).roles;
+  assert.equal(stamped.lead.modes.codex.effort, "medium", "retired Codex high still drops to medium");
+  assert.equal(stamped.lead.modes["antigravity-cli"].effort, "medium", "v1-stamped Gemini medium stays medium");
+});
+
 test("idea-3086: resolveModelRequest honors requested thinkingOptionId over exact match for bracketed model IDs", () => {
   const bracketed = [{ modelId: "m[low]" }, { modelId: "m[medium]" }, { modelId: "m[high]" }];
   assert.equal(resolveModelRequest("m[medium]", bracketed, "high"), "m[high]");

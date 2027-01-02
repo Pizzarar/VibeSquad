@@ -29,6 +29,8 @@ import {
   isKnownDefaultNote,
   legacyProfileRole,
   profilesFileBody,
+  upgradeLeadCodexDefault,
+  upgradeLeadGeminiDefault,
 } from "./profiles.mjs";
 import { ROLE_TABLE, routeProviderFamily } from "./role-route.mjs";
 import { migrateModelId } from "./model-ids.mjs";
@@ -109,8 +111,16 @@ function isUnmodifiedBuiltinCoordinatorSource(src, modeId) {
   if (src.p.name !== packDef.name) return false;
   if (src.p.role && packDef.role && src.p.role !== packDef.role) return false;
   if (routeProviderFamily(src.p.provider) !== routeProviderFamily(packDef.provider)) return false;
-  if (migrateModelId(src.p.model) !== packDef.model) return false;
   if (modeId && packDef.modeId && modeId !== packDef.modeId) return false;
+  const candidate = {
+    ...src.p,
+    role: src.p.role || packDef.role,
+    provider: routeProviderFamily(src.p.provider) || src.p.provider,
+    model: migrateModelId(src.p.model),
+  };
+  upgradeLeadGeminiDefault([candidate]);
+  upgradeLeadCodexDefault([candidate]);
+  if (candidate.model !== packDef.model) return false;
   return isKnownDefaultNote(src.p.notes);
 }
 
@@ -380,7 +390,14 @@ export function normalizeRoles(rawRoles, { profiles, effortPolicy, leadGeminiEff
     }
     const builtFromProfiles = fill === undefined && Array.isArray(profiles);
     if (builtFromProfiles) fill = (built ??= buildRolesFromProfiles(profiles, { effortPolicy, leadGeminiEffortPolicy }).roles)[key];
-    if (!builtFromProfiles) fill = withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy, { profiles, leadGeminiRoleEffortPolicy });
+    // Run retired-effort cleanup for synthesized roles too (e.g. Codex high -> medium on an unmarked partial v2 file),
+    // while guarding synthesized Gemini Neon medium with v1's leadGeminiEffortPolicy instead of v2's stamp.
+    if (effortPolicy !== ROLE_EFFORT_POLICY) {
+      fill = withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy, {
+        profiles,
+        leadGeminiRoleEffortPolicy: builtFromProfiles ? leadGeminiEffortPolicy : leadGeminiRoleEffortPolicy,
+      });
+    }
     out[key] = upgradeStaleRolePrompts(key, normalizeRole(fill, def) ?? normalizeRole({}, def));
   }
   for (const [key, v] of Object.entries(byKey)) {

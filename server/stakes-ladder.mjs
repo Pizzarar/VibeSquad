@@ -93,11 +93,36 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
         review: opts.review,
         profileEffort: profile?.thinkingOptionId,
       });
+  const profileEffort = String(profile?.thinkingOptionId ?? "").trim();
+  const keepProfileLeadEffort = Boolean(
+    scopedRole === "lead" &&
+    profileEffort &&
+    !pinnedLeadEffort &&
+    (!profile?.provider || normalizeProviderFamily(profile.provider) === family),
+  );
   // idea-3109 r13 H2: a Lead never takes the mechanical (cheap) rung; it keeps its profile model like normal stakes.
   const leadMechanical = s === "mechanical" && !opts.review && (opts.role ?? profile?.role) === "lead";
   if (s === "normal" || leadMechanical) {
-    if (pinnedLeadEffort) {
-      return { stakes: s, model: undefined, effort: pinnedLeadEffort, reason: "explicit+ladder", apply: true };
+    const resolvedNormalModel = (pinnedModel || undefined) ?? profile?.model;
+    const neonLeadDefaultEffort =
+      !keep.effort &&
+      !keepProfileLeadEffort &&
+      scopedRole === "lead" &&
+      family === geminiProvider &&
+      PROVIDERS[family]?.coordinator?.roleEfforts?.lead === "high" &&
+      isNeonModel(resolvedNormalModel) &&
+      !(providerUsesThinkingSuffixes(family) && splitThinkingSuffix(resolvedNormalModel).effort)
+        ? "high"
+        : undefined;
+    const defaultLeadEffort = pinnedLeadEffort ?? neonLeadDefaultEffort;
+    if (defaultLeadEffort) {
+      return {
+        stakes: s,
+        model: undefined,
+        effort: defaultLeadEffort,
+        reason: keep.model || keep.effort ? "explicit+ladder" : "ladder",
+        apply: true,
+      };
     }
     return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false };
   }
@@ -159,13 +184,6 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
     scopedRole &&
     PROVIDERS[family]?.coordinator?.roleEfforts?.[scopedRole] === "high" &&
     (family !== geminiProvider || isNeonModel(resolvedModel)),
-  );
-  const profileEffort = String(profile?.thinkingOptionId ?? "").trim();
-  const keepProfileLeadEffort = Boolean(
-    scopedRole === "lead" &&
-    profileEffort &&
-    !pinnedLeadEffort &&
-    (!profile?.provider || normalizeProviderFamily(profile.provider) === family),
   );
   const topHigh = !opts.review && !roleDefaultHigh && stakesTier(s) === "top" && rung?.effort === "high";
   const effort = keep.effort || keepProfileLeadEffort ? undefined : pinnedLeadEffort ?? (topHigh ? "medium" : rung?.effort || undefined);
