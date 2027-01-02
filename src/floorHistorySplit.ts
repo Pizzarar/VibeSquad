@@ -653,11 +653,27 @@ function hasOpenOwnerAskItem(item: FloorOutcomeItem): boolean {
 function hasRunningWorkerItem(
   item: FloorOutcomeItem,
   agentsById: ReadonlyMap<string, FloorSplitAgentMeta> | undefined,
+  workById?: ReadonlyMap<string, FloorSplitWorkMeta>,
 ): boolean {
   if (item.motion === "moving") return true;
   if (item.nowKind === "building" || item.nowKind === "checking" || item.nowKind === "rework") return true;
   if (!agentsById) return false;
-  const ids = item.agentId ? [item.agentId, ...item.rawIds.agentIds] : item.rawIds.agentIds;
+  const ids = new Set<string>();
+  if (item.agentId) ids.add(item.agentId);
+  for (const aid of item.rawIds.agentIds) {
+    if (aid) ids.add(aid);
+  }
+  if (workById) {
+    const workIds = new Set<string>(item.rawIds.workIds.map(low).filter(Boolean));
+    const rkLow = low(item.rawIds.rowKey);
+    if (rkLow.startsWith("work:") && rkLow.length > 5) workIds.add(rkLow.slice(5));
+    for (const wid of workIds) {
+      const w = workById.get(wid);
+      for (const att of w?.dispatch?.attempts ?? []) {
+        if (att?.agentId) ids.add(att.agentId);
+      }
+    }
+  }
   for (const aid of ids) {
     if (aid && low(agentsById.get(aid)?.status) === "running") return true;
   }
@@ -670,26 +686,34 @@ function idleAgeMsForItem(
   agentsById: ReadonlyMap<string, FloorSplitAgentMeta> | undefined,
   workById: ReadonlyMap<string, FloorSplitWorkMeta>,
 ): number | null {
-  if (item.ageSinceAt !== null && Number.isFinite(item.ageSinceAt)) {
-    return Math.max(0, now - item.ageSinceAt);
-  }
-  if (item.endedAt !== null && Number.isFinite(item.endedAt)) {
-    return Math.max(0, now - item.endedAt);
-  }
   let latestTs: number | null = null;
+  const consider = (ts: number | null | undefined) => {
+    if (ts !== null && ts !== undefined && Number.isFinite(ts)) {
+      if (latestTs === null || ts > latestTs) latestTs = ts;
+    }
+  };
+  consider(item.ageSinceAt);
+  consider(item.endedAt);
   if (agentsById) {
     const ids = item.agentId ? [item.agentId, ...item.rawIds.agentIds] : item.rawIds.agentIds;
     for (const aid of ids) {
       const a = aid ? agentsById.get(aid) : undefined;
-      const ts = parseIsoMs(a?.lastActivityAt ?? a?.updatedAt ?? null);
-      if (ts !== null && (latestTs === null || ts > latestTs)) latestTs = ts;
+      if (!a) continue;
+      consider(parseIsoMs(a.lastActivityAt));
+      consider(parseIsoMs(a.updatedAt));
     }
   }
-  if (latestTs !== null) return Math.max(0, now - latestTs);
-  for (const wid of item.rawIds.workIds) {
-    const w = workById.get(low(wid));
-    const ts = parseIsoMs(w?.updatedAt ?? w?.createdAt ?? null);
-    if (ts !== null && (latestTs === null || ts > latestTs)) latestTs = ts;
+  const workIds = new Set<string>(item.rawIds.workIds.map(low).filter(Boolean));
+  const rkLow = low(item.rawIds.rowKey);
+  if (rkLow.startsWith("work:") && rkLow.length > 5) workIds.add(rkLow.slice(5));
+  for (const wid of workIds) {
+    const w = workById.get(wid);
+    if (!w) continue;
+    consider(parseIsoMs(w.updatedAt));
+    consider(parseIsoMs(w.createdAt));
+    for (const att of w.dispatch?.attempts ?? []) {
+      consider(parseIsoMs(att?.ts));
+    }
   }
   if (latestTs !== null) return Math.max(0, now - latestTs);
   return parseDurationMs(item.ageText);
@@ -711,20 +735,28 @@ function isNowItemStale(
   workById: ReadonlyMap<string, FloorSplitWorkMeta>,
 ): boolean {
   if (hasOpenOwnerAskItem(item)) return false;
-  if (hasRunningWorkerItem(item, agentsById)) return false;
+  if (hasRunningWorkerItem(item, agentsById, workById)) return false;
   if (!FOLDABLE_NOW_STALE_KINDS.has(item.nowKind)) return false;
   if (item.evidence.hasMixed) return false;
   const ageMs = idleAgeMsForItem(item, now, agentsById, workById);
   return ageMs !== null && ageMs > FLOOR_NOW_STALE_MS;
 }
 
+function isComingItemPinned(
+  item: FloorOutcomeItem,
+  agentsById: ReadonlyMap<string, FloorSplitAgentMeta> | undefined,
+  workById?: ReadonlyMap<string, FloorSplitWorkMeta>,
+): boolean {
+  return hasOpenOwnerAskItem(item) || hasRunningWorkerItem(item, agentsById, workById);
+}
+
 function isComingItemPausedOrBlocked(
   item: FloorOutcomeItem,
   pausedOrHiddenLanes: ReadonlySet<string>,
   agentsById: ReadonlyMap<string, FloorSplitAgentMeta> | undefined,
+  workById?: ReadonlyMap<string, FloorSplitWorkMeta>,
 ): boolean {
-  if (hasOpenOwnerAskItem(item)) return false;
-  if (hasRunningWorkerItem(item, agentsById)) return false;
+  if (isComingItemPinned(item, agentsById, workById)) return false;
   if (item.nowKind === "held" || item.nowKind === "blocked" || item.nowKind === "superseded") return true;
   if (item.evidence.hasHeld) return true;
   if (item.blocker?.kind === "held" || item.blocker?.kind === "blocked" || item.blocker?.kind === "superseded") return true;
@@ -1238,7 +1270,11 @@ function mergeTwoItems(a: FloorOutcomeItem, b: FloorOutcomeItem): FloorOutcomeIt
     latestChange: primary.latestChange ?? secondary.latestChange,
     sinceLastUpdate: primary.sinceLastUpdate ?? secondary.sinceLastUpdate,
     ageText: primary.ageText ?? secondary.ageText,
-    ageSinceAt: primary.ageSinceAt ?? secondary.ageSinceAt,
+    ageSinceAt:
+      primary.ageSinceAt !== null && Number.isFinite(primary.ageSinceAt)
+      && secondary.ageSinceAt !== null && Number.isFinite(secondary.ageSinceAt)
+        ? Math.max(primary.ageSinceAt, secondary.ageSinceAt)
+        : (primary.ageSinceAt ?? secondary.ageSinceAt),
     progress,
     blocker: primary.blocker ?? secondary.blocker,
     reason: primary.reason ?? secondary.reason,
@@ -2154,6 +2190,13 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
 
     const badge = src.isHeld ? "HELD" : src.nextBucket === "unknown" ? "UNKNOWN" : src.isApproved ? "APPROVED" : src.waitLabel ? src.waitLabel.toUpperCase() : "NEXT";
     const workMeta = resolveWork(null, src.rowKey);
+    const workAgentMeta = resolveAgent(null, workMeta);
+    const comingWorkIds = mergeDistinctStrings([[workMeta?.workId], tile?.workIds ?? []]);
+    const comingAgentIds = mergeDistinctStrings([
+      [workAgentMeta?.id],
+      workMeta?.dispatch?.attempts?.map(a => a.agentId) ?? [],
+      tile?.agentIds ?? [],
+    ]);
     const matchedPromise = promiseLink ? promiseIdx.byId.get(normPromiseId(promiseLink.promiseId)) ?? null : null;
     const ageSinceAt = parseIsoMs(workMeta?.updatedAt ?? workMeta?.createdAt ?? matchedPromise?.updatedAt ?? null);
     const ageText = ageSinceAt !== null
@@ -2205,7 +2248,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       historyEligible: false,
       restoredFromHistory: false,
       inspectKey: insp?.key ?? src.key,
-      agentId: null,
+      agentId: workAgentMeta?.id ?? comingAgentIds[0] ?? null,
       featureKey: insp?.featureKey ?? null,
       actionableItem: null,
       canDecide: false,
@@ -2217,8 +2260,8 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       rawIds: {
         rowKey: src.rowKey,
         tileKey: tile?.key ?? null,
-        workIds: [],
-        agentIds: [],
+        workIds: comingWorkIds,
+        agentIds: comingAgentIds,
         featureKey: insp?.featureKey ?? null,
         promiseId: promiseLink?.promiseId ?? promiseIdFromRowKey(src.rowKey),
         partId: promiseLink?.partId ?? null,
@@ -2426,8 +2469,8 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
 
     if (bucket === "history") {
       historyItems.push(item);
-      // Also surface today's confirmed outcomes in the compact Recent strip (by reference, counted separately!).
-      if (fn.endedAt !== null && Number.isFinite(fn.endedAt) && fn.endedAt >= todayStart && fn.endedAt <= now) {
+      // Also surface confirmed outcomes within the rolling 24h window in the compact Recent strip (by reference, counted separately!).
+      if (fn.endedAt !== null && Number.isFinite(fn.endedAt) && fn.endedAt <= now && now - fn.endedAt <= FLOOR_RECENT_FRESH_MS) {
         recentItems.push(item);
       }
     } else {
@@ -2813,16 +2856,19 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
   }
   const nowStaleIds = new Set(nowStale.map(it => it.id));
 
-  // Partition Coming into active upcoming vs Paused / blocked backlog (held, blocked, dormant/hidden lanes, overflow).
-  const comingActiveRaw: FloorOutcomeItem[] = [];
+  // Partition Coming into pinned active (running worker or open owner ask — never folded behind the cap),
+  // ordinary active upcoming (capped at FLOOR_COMING_ACTIVE_CAP), and Paused / blocked backlog.
+  const comingPinned: FloorOutcomeItem[] = [];
+  const comingOrdinary: FloorOutcomeItem[] = [];
   const comingBacklog: FloorOutcomeItem[] = [];
   for (const it of dedupedComing) {
-    if (isComingItemPausedOrBlocked(it, pausedOrHiddenLanes, agentsById)) comingBacklog.push(it);
-    else comingActiveRaw.push(it);
+    if (isComingItemPinned(it, agentsById, workById)) comingPinned.push(it);
+    else if (isComingItemPausedOrBlocked(it, pausedOrHiddenLanes, agentsById, workById)) comingBacklog.push(it);
+    else comingOrdinary.push(it);
   }
-  const comingActive = comingActiveRaw.slice(0, FLOOR_COMING_ACTIVE_CAP);
-  if (comingActiveRaw.length > FLOOR_COMING_ACTIVE_CAP) {
-    comingBacklog.push(...comingActiveRaw.slice(FLOOR_COMING_ACTIVE_CAP));
+  const comingActive = [...comingPinned, ...comingOrdinary.slice(0, FLOOR_COMING_ACTIVE_CAP)];
+  if (comingOrdinary.length > FLOOR_COMING_ACTIVE_CAP) {
+    comingBacklog.push(...comingOrdinary.slice(FLOOR_COMING_ACTIVE_CAP));
   }
 
   // Partition Recent into fresh (restored or within 24h, up to visible cap) vs Older outcomes (N).
@@ -2884,7 +2930,9 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
     recentRestored: recentRestoredItems.length,
     recentDisjoint,
     activeOpenTotal,
-    recentTodayConfirmed: dedupedRecentEchoes.length,
+    recentTodayConfirmed: dedupedRecentEchoes.filter(
+      it => it.endedAt !== null && Number.isFinite(it.endedAt) && it.endedAt >= todayStart && it.endedAt <= now,
+    ).length,
     historyConfirmed: dedupedHistory.length,
     allTotal: all.length,
     unlabeledCount: all.filter(it => it.unlabeledFallback).length,

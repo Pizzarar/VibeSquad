@@ -2659,3 +2659,258 @@ test("Floor signal cleanup (Recent outcomes): keeps fresh (<24h) and restored it
   assert.equal(split.counts.recentRestored, 1);
   assert.equal(split.counts.activeOpenTotal, 3, "activeOpenTotal counts fresh verify + restored, excluding stale >24h verify");
 });
+
+test("H1 regression: stale cutoff uses latest (Math.max) timestamp across activity, blocker, and scheduler updates (4h activity + 15m update stays active)", () => {
+  const HOUR = 60 * MIN;
+  const agentsById = new Map([
+    [
+      "ag-lead-fresh-blk",
+      {
+        id: "ag-lead-fresh-blk",
+        status: "idle",
+        lastActivityAt: new Date(NOW - 4 * HOUR).toISOString(),
+        updatedAt: new Date(NOW - 4 * HOUR).toISOString(),
+      },
+    ],
+    [
+      "ag-lead-agent-upd",
+      {
+        id: "ag-lead-agent-upd",
+        status: "idle",
+        lastActivityAt: new Date(NOW - 4 * HOUR).toISOString(),
+        updatedAt: new Date(NOW - 15 * MIN).toISOString(),
+      },
+    ],
+  ]);
+
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    unblock: [
+      {
+        key: "ub:fresh-sched",
+        kind: "paused",
+        tag: "BLOCKED",
+        title: "Blocker updated 15m ago after 4h old activity",
+        reason: "Waiting on upstream",
+        ageText: "4h",
+        ageSinceAt: NOW - 4 * HOUR,
+        rowKey: "work:u-fresh-sched",
+        workId: "u-fresh-sched",
+        agentId: "ag-lead-fresh-blk",
+        featureKey: null,
+        actionKind: "inspect",
+        actionLabel: "Inspect",
+        actionableItem: null,
+      },
+    ],
+  });
+
+  // Case 1: 4h-old activity + 15m-old scheduler work update -> stays active (nowActive=1, nowStale=0)
+  const split = buildFloorHistorySplit({
+    model,
+    now: NOW,
+    agentsById,
+    workItems: [
+      {
+        workId: "u-fresh-sched",
+        project: "vibesquad",
+        lane: "main",
+        updatedAt: new Date(NOW - 15 * MIN).toISOString(),
+        createdAt: new Date(NOW - 5 * HOUR).toISOString(),
+      },
+    ],
+  });
+  assert.equal(split.counts.nowActive, 1, "item with 4h activity + 15m scheduler update stays in nowActive");
+  assert.equal(split.counts.nowStale, 0, "item with 4h activity + 15m scheduler update is not folded into nowStale");
+  assert.equal(split.nowActive[0]?.id, "work:u-fresh-sched");
+
+  // Case 2: 4h-old lastActivityAt + 15m-old agent.updatedAt (no fresh work update) -> also stays active
+  const modelAgentUpd = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    unblock: [
+      {
+        key: "ub:agent-upd",
+        kind: "failed",
+        tag: "FAILED",
+        title: "Agent updated 15m ago after 4h old activity",
+        reason: "Exit code 1",
+        ageText: "4h",
+        ageSinceAt: NOW - 4 * HOUR,
+        rowKey: "work:u-agent-upd",
+        workId: "u-agent-upd",
+        agentId: "ag-lead-agent-upd",
+        featureKey: null,
+        actionKind: "inspect",
+        actionLabel: "Inspect",
+        actionableItem: null,
+      },
+    ],
+  });
+  const splitAgentUpd = buildFloorHistorySplit({ model: modelAgentUpd, now: NOW, agentsById });
+  assert.equal(splitAgentUpd.counts.nowActive, 1);
+  assert.equal(splitAgentUpd.counts.nowStale, 0);
+
+  // Case 3: Both activity and scheduler update are >2h old -> folds into nowStale
+  const splitOld = buildFloorHistorySplit({
+    model,
+    now: NOW,
+    agentsById,
+    workItems: [
+      {
+        workId: "u-fresh-sched",
+        project: "vibesquad",
+        lane: "main",
+        updatedAt: new Date(NOW - 3 * HOUR).toISOString(),
+        createdAt: new Date(NOW - 5 * HOUR).toISOString(),
+      },
+    ],
+  });
+  assert.equal(splitOld.counts.nowActive, 0);
+  assert.equal(splitOld.counts.nowStale, 1);
+});
+
+test("H2 regression: Coming cards with running workers or open owner asks never fold behind the 12-item cap", () => {
+  const nextUp = [];
+  // 13 ordinary queued Coming cards (12 fit in cap, 13th overflows to comingBacklog)
+  for (let i = 1; i <= 13; i++) {
+    nextUp.push({
+      key: `nx:ord-${i}`,
+      title: `Ordinary queued task ${String(i).padStart(2, "0")}`,
+      detail: "",
+      scopeChips: [],
+      waitKind: null,
+      waitLabel: null,
+      unlocksText: null,
+      waitsOnText: null,
+      laneLabel: "Main",
+      isApproved: false,
+      laneId: "main",
+      source: "queue",
+      rowKey: `work:ord-${i}`,
+      workId: `ord-${i}`,
+      awaitingOwnerOk: false,
+    });
+  }
+  // 14th card: linked to a running worker (via work dispatch attempt)
+  nextUp.push({
+    key: "nx:pin-running",
+    title: "Pinned running worker card",
+    detail: "",
+    scopeChips: [],
+    waitKind: null,
+    waitLabel: null,
+    unlocksText: null,
+    waitsOnText: null,
+    laneLabel: "Main",
+    isApproved: false,
+    laneId: "main",
+    source: "queue",
+    rowKey: "work:pin-running",
+    workId: "pin-running",
+    awaitingOwnerOk: false,
+  });
+
+  // 15th card: Coming tile with an open owner ask (canDecide=true, sorts after nextUp past position 12)
+  const mapTiles = [
+    {
+      ...makeTile("pin-ask-tile", {
+        rowKey: "work:pin-ask",
+        title: "Pinned open owner ask card",
+        tileState: "idle",
+        statusText: "Waiting for approval",
+        stepText: "Needs decision",
+        pieces: [{ key: "p-ask", title: "Scope", state: "idle", hold: false }],
+      }),
+      actionableItems: [{ id: "ask-coming-1", kind: "needs-you", title: "Approve rollout scope", team: "vibesquad" }],
+    },
+  ];
+
+  const agentsById = new Map([
+    ["ag-running-coming", { id: "ag-running-coming", status: "running", updatedAt: new Date(NOW - MIN).toISOString() }],
+  ]);
+  const workItems = [
+    {
+      workId: "pin-running",
+      project: "vibesquad",
+      lane: "main",
+      dispatch: { attempts: [{ agentId: "ag-running-coming", ts: new Date(NOW - MIN).toISOString() }] },
+    },
+  ];
+
+  const split = buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: true, nextUp, mapTiles }),
+    now: NOW,
+    projectId: "vibesquad",
+    agentsById,
+    workItems,
+  });
+
+  const activeIds = new Set(split.comingActive.map(it => it.id));
+  const backlogIds = new Set(split.comingBacklog.map(it => it.id));
+
+  assert.equal(activeIds.has("work:pin-running"), true, "Coming card linked to a running worker must stay in comingActive past the 12-item cap");
+  assert.equal(activeIds.has("tile:pin-ask-tile"), true, "Coming card with an open owner ask must stay in comingActive past the 12-item cap");
+  assert.equal(backlogIds.has("work:pin-running"), false);
+  assert.equal(backlogIds.has("tile:pin-ask-tile"), false);
+  assert.equal(split.counts.comingActive, 14, "2 pinned cards + 12 ordinary cards in comingActive");
+  assert.equal(split.counts.comingBacklog, 1, "only the 13th ordinary card overflows into comingBacklog");
+  assert.equal(backlogIds.has("work:ord-13"), true, "ordinary overflow card still folds into comingBacklog");
+  assert.equal(split.counts.comingActive + split.counts.comingBacklog, split.counts.coming);
+});
+
+test("M1 regression: confirmed outcome 15h earlier crossing midnight ET reaches Recent without misstating it as today", () => {
+  const HOUR = 60 * MIN;
+  // 2026-07-09 09:00 AM EDT (midnight ET was 9 hours earlier)
+  const morningEt = Date.parse("2026-07-09T13:00:00Z");
+  const fifteenHoursAgo = morningEt - 15 * HOUR; // 2026-07-08 06:00 PM EDT (previous ET calendar day, within 24h)
+  const twentySixHoursAgo = morningEt - 26 * HOUR; // outside rolling 24h window
+
+  const finished = [
+    {
+      key: "fn:prev-eve",
+      rowKey: "work:prev-eve",
+      title: "Evening landing across midnight ET",
+      isLive: true,
+      timeLabel: "6:00 PM ET",
+      endedAt: fifteenHoursAgo,
+      subLabel: "Live",
+      detailText: null,
+      reworkCount: null,
+      providerText: "Gemini",
+      partCount: 1,
+    },
+    {
+      key: "fn:too-old",
+      rowKey: "work:too-old",
+      title: "Landing from 26h ago",
+      isLive: true,
+      timeLabel: "7:00 AM ET",
+      endedAt: twentySixHoursAgo,
+      subLabel: "Live",
+      detailText: null,
+      reworkCount: null,
+      providerText: "Claude",
+      partCount: 1,
+    },
+  ];
+
+  const split = buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: true, finished }),
+    now: morningEt,
+  });
+
+  assert.equal(split.recent.some(it => it.id === "work:prev-eve"), true, "15h-ago confirmed landing crossing midnight ET reaches Recent");
+  assert.equal(split.recentFresh.some(it => it.id === "work:prev-eve"), true, "15h-ago confirmed landing stays in recentFresh");
+  assert.equal(split.recent.some(it => it.id === "work:too-old"), false, "26h-ago confirmed landing stays in History only");
+  assert.equal(split.counts.historyConfirmed, 2, "both confirmed landings stay in History");
+  assert.equal(split.counts.recentTodayConfirmed, 0, "pre-midnight ET landing is NOT counted as today");
+  assert.equal(split.counts.recentDisjoint, 0, "confirmed echoes are not double-counted in recentDisjoint");
+  assert.equal(
+    split.counts.now + split.counts.coming + split.counts.recentDisjoint + split.counts.historyConfirmed,
+    split.counts.allTotal,
+    "disjoint bucket sum invariant preserved",
+  );
+  assert.equal(split.counts.allTotal, 2);
+});

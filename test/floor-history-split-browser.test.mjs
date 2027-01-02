@@ -341,10 +341,10 @@ function makeRoutes(fx) {
       if (fs.existsSync(fpath)) return r.fulfill({ status: 200, contentType: "font/woff2", body: fs.readFileSync(fpath) });
       return r.continue();
     }],
-    ["**/api/teams", (r) => r.fulfill({ json: { teams: TEAMS, folders: [] } })],
+    ["**/api/teams", (r) => r.fulfill({ json: { teams: fx.teams ?? TEAMS, folders: [] } })],
     [/\/__vibesquad\/log(?:\?|$)/, (r) => r.fulfill({ json: [] })],
     ["**/__vibesquad/first-run/status", (r) => r.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
-    ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: [P] } })],
+    ["**/__vibesquad/health", (r) => r.fulfill({ json: { ok: true, lanEnabled: false, localAccess: "owner", allowedTeams: (fx.teams ?? TEAMS).map(t => t.id) } })],
     ["**/__vibesquad/runner/status", (r) => r.fulfill({ json: { enabled: fx.runnerUp } })],
     [/\/__vibesquad\/scheduler\/status(?:\?|$)/, (r) =>
       fx.schedulerFail
@@ -1078,6 +1078,97 @@ test("Floor history split browser matrix: busy, quiet, 137-item inventory, narro
       assert.match(await freshComing.getByTestId("floor-oc-work:wrk-share-b").innerText(), /UNKNOWN/);
       assert.match(await freshComing.getByTestId("floor-oc-work:promise:p-empty").innerText(), /UNKNOWN/);
       assert.match(await freshComing.getByTestId("floor-oc-next:dock:u-unrel-ready").innerText(), /NEXT/);
+
+      // M2 regression (Part A): emptying a drawer resets its expanded state so refilling starts collapsed.
+      compatFx.status = {
+        ...newStatus,
+        work: newStatus.work.filter(w => w.workId !== "wrk-held"),
+        promises: newStatus.promises.filter(p => p.proposalId !== "p-held"),
+        laneNext: {
+          [`${P}/dock`]: newStatus.laneNext[`${P}/dock`].filter(u => u.id !== "u-held"),
+        },
+      };
+      await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+      await backlogToggle.waitFor({ state: "detached", timeout: 10_000 });
+
+      // Refill the backlog drawer -> must start cleanly collapsed (aria-expanded="false").
+      compatFx.status = newStatus;
+      await page.evaluate(() => window.dispatchEvent(new Event("vs:scheduler-changed")));
+      await backlogToggle.waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(
+        await backlogToggle.getAttribute("aria-expanded"),
+        "false",
+        "drawer must auto-collapse when emptied and start collapsed upon refill",
+      );
+      await context.close();
+    }
+
+    // 11. M2 regression (Part B): drawer expansion state is scoped to the active squad and resets on squad switch.
+    {
+      const P2 = "shipyard";
+      const twoTeams = [
+        ...TEAMS,
+        {
+          id: P2,
+          name: "Shipyard",
+          color: "#f59e0b",
+          lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "bay", name: "Bay" }],
+        },
+      ];
+      const baseFx = makeFixtures("quiet");
+      const nowMs = Date.now();
+      const twoSquadFx = {
+        ...baseFx,
+        teams: twoTeams,
+        agents: [
+          ...baseFx.agents,
+          {
+            id: "sy-overlord",
+            provider: "gemini",
+            title: "Overlord",
+            status: "idle",
+            cwd: `/workspace/${P2}`,
+            labels: { team: P2, lane: "hub", role: "lead" },
+          },
+        ],
+        status: {
+          ok: true,
+          projects: { [P]: { waveNumber: 1 }, [P2]: { waveNumber: 1 } },
+          work: [],
+          promises: [],
+          laneNext: {
+            [`${P}/dock`]: [{ id: "hw-held-1", status: "todo", goal: "Harbor held task", hold: true }],
+            [`${P2}/bay`]: [{ id: "sy-held-1", status: "todo", goal: "Shipyard held task", hold: true }],
+          },
+          history: { generatedAt: nowMs, units: [] },
+        },
+      };
+      const { page, context } = await openPage({
+        contextOptions: { viewport: { width: 1280, height: 800 }, colorScheme: "dark" },
+        initScript: makeInitScript(twoSquadFx.agents),
+        routeHandlers: makeRoutes(twoSquadFx),
+        url,
+      });
+      await page.getByTestId("floor-split-coming").waitFor({ state: "visible", timeout: 20_000 });
+      const toggle = page.getByTestId("floor-coming-backlog-toggle");
+      await toggle.waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      await toggle.click();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+
+      // Switch active squad to Shipyard while Floor stays open -> drawer must start collapsed.
+      await page.getByRole("button", { name: /Shipyard/i }).first().click();
+      await page.waitForFunction(
+        () => /Paused \/ blocked backlog \(1\)/.test(document.querySelector('[data-testid="floor-coming-backlog-toggle"]')?.textContent ?? "")
+          && document.querySelector('[data-testid="floor-coming-backlog-toggle"]')?.getAttribute("aria-expanded") === "false",
+        undefined,
+        { timeout: 10_000 },
+      );
+      assert.equal(
+        await page.getByTestId("floor-coming-backlog-toggle").getAttribute("aria-expanded"),
+        "false",
+        "drawer expansion must reset to collapsed when switching squads",
+      );
       await context.close();
     }
   });

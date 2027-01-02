@@ -678,9 +678,61 @@ export function FloorHistorySplitView({
 }: FloorHistorySplitViewProps) {
   const [allFilter, setAllFilter] = useState<AllFilter>("all");
   const [allQuery, setAllQuery] = useState("");
-  const [nowStaleExpanded, setNowStaleExpanded] = useState(false);
-  const [comingBacklogExpanded, setComingBacklogExpanded] = useState(false);
-  const [recentOlderExpanded, setRecentOlderExpanded] = useState(false);
+  const squadScopeKey = squad ?? "";
+  const [expandedDrawers, setExpandedDrawers] = useState<{
+    squad: string;
+    nowStale: boolean;
+    comingBacklog: boolean;
+    recentOlder: boolean;
+  }>({
+    squad: squadScopeKey,
+    nowStale: false,
+    comingBacklog: false,
+    recentOlder: false,
+  });
+
+  // Scope drawer expansion to the active squad and auto-collapse any drawer whose folded list empties.
+  useEffect(() => {
+    setExpandedDrawers(prev => {
+      if (prev.squad !== squadScopeKey) {
+        return { squad: squadScopeKey, nowStale: false, comingBacklog: false, recentOlder: false };
+      }
+      const nextNowStale = data.nowStale.length === 0 ? false : prev.nowStale;
+      const nextComingBacklog = data.comingBacklog.length === 0 ? false : prev.comingBacklog;
+      const nextRecentOlder = data.recentOlder.length === 0 ? false : prev.recentOlder;
+      if (
+        nextNowStale === prev.nowStale
+        && nextComingBacklog === prev.comingBacklog
+        && nextRecentOlder === prev.recentOlder
+      ) {
+        return prev;
+      }
+      return {
+        squad: squadScopeKey,
+        nowStale: nextNowStale,
+        comingBacklog: nextComingBacklog,
+        recentOlder: nextRecentOlder,
+      };
+    });
+  }, [squadScopeKey, data.nowStale.length, data.comingBacklog.length, data.recentOlder.length]);
+
+  const nowStaleExpanded = expandedDrawers.squad === squadScopeKey && data.nowStale.length > 0 && expandedDrawers.nowStale;
+  const comingBacklogExpanded = expandedDrawers.squad === squadScopeKey && data.comingBacklog.length > 0 && expandedDrawers.comingBacklog;
+  const recentOlderExpanded = expandedDrawers.squad === squadScopeKey && data.recentOlder.length > 0 && expandedDrawers.recentOlder;
+
+  const toggleDrawer = (key: "nowStale" | "comingBacklog" | "recentOlder") => {
+    setExpandedDrawers(prev => {
+      if (prev.squad !== squadScopeKey) {
+        return {
+          squad: squadScopeKey,
+          nowStale: key === "nowStale",
+          comingBacklog: key === "comingBacklog",
+          recentOlder: key === "recentOlder",
+        };
+      }
+      return { ...prev, [key]: !prev[key] };
+    });
+  };
   const [jumpHighlightId, setJumpHighlightId] = useState<string | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const nowBodyRef = useRef<HTMLDivElement | null>(null);
@@ -751,7 +803,8 @@ export function FloorHistorySplitView({
   }), [data.nowActive]);
   const nowEmpty = data.now.length === 0;
   const comingEmpty = data.coming.length === 0;
-  const recentTodayConfirmedCount = data.recent.filter(it => it.historyEligible && !it.restoredFromHistory).length;
+  const recentTodayConfirmedCount = data.counts.recentTodayConfirmed;
+  const recent24hConfirmedCount = data.recent.filter(it => it.historyEligible && !it.restoredFromHistory).length;
   const historyUnknown = data.disconnected && data.counts.historyConfirmed === 0 && data.recent.length === 0;
   const baseComingMeta = data.counts.comingBacklog > 0
     ? `${data.counts.comingActive} upcoming · ${data.counts.comingBacklog} paused/blocked`
@@ -1017,7 +1070,7 @@ export function FloorHistorySplitView({
                             className="floor-split-fold-toggle"
                             data-testid="floor-now-stale-toggle"
                             aria-expanded={nowStaleExpanded}
-                            onClick={() => setNowStaleExpanded(v => !v)}
+                            onClick={() => toggleDrawer("nowStale")}
                           >
                             <span className="floor-split-fold-chev" aria-hidden="true">{nowStaleExpanded ? "▾" : "▸"}</span>
                             <span>{`Stale / stopped (${data.nowStale.length})`}</span>
@@ -1091,7 +1144,7 @@ export function FloorHistorySplitView({
                             className="floor-split-fold-toggle"
                             data-testid="floor-coming-backlog-toggle"
                             aria-expanded={comingBacklogExpanded}
-                            onClick={() => setComingBacklogExpanded(v => !v)}
+                            onClick={() => toggleDrawer("comingBacklog")}
                           >
                             <span className="floor-split-fold-chev" aria-hidden="true">{comingBacklogExpanded ? "▾" : "▸"}</span>
                             <span>{`Paused / blocked backlog (${data.comingBacklog.length})`}</span>
@@ -1134,7 +1187,9 @@ export function FloorHistorySplitView({
                       ? "History unknown while disconnected"
                       : recentTodayConfirmedCount > 0
                         ? `${recentTodayConfirmedCount} today · ${data.counts.historyConfirmed} total in History`
-                        : `${data.counts.historyConfirmed} in History`}
+                        : recent24hConfirmedCount > 0
+                          ? `${recent24hConfirmedCount} in 24h · ${data.counts.historyConfirmed} total in History`
+                          : `${data.counts.historyConfirmed} in History`}
                   </span>
                   <button
                     type="button"
@@ -1189,7 +1244,7 @@ export function FloorHistorySplitView({
                         className="floor-split-fold-toggle"
                         data-testid="floor-recent-older-toggle"
                         aria-expanded={recentOlderExpanded}
-                        onClick={() => setRecentOlderExpanded(v => !v)}
+                        onClick={() => toggleDrawer("recentOlder")}
                       >
                         <span className="floor-split-fold-chev" aria-hidden="true">{recentOlderExpanded ? "▾" : "▸"}</span>
                         <span>{`Older outcomes (${data.recentOlder.length})`}</span>

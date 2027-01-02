@@ -1627,6 +1627,7 @@ export function FloorView({
       <div key={floorPage} className={`floor-body${showClassicFloor && model.isEmpty ? " is-empty" : ""}`}>
         {showSplitFloor && (
           <FloorHistorySplitView
+            key={projectId || "__all__"}
             tab={floorPage}
             data={splitModel}
             activityNow={activityNow}
