@@ -5934,6 +5934,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let legacySpill: any;
         let legacyFailedOver = false;
         let legacyFailoverAppliesToCaller = false;
+        let admittedRouteAppliesToCaller = false;
         /** idea-3109 r6/r7: the caller's explicit model pin that failover judged by explicit eligibility (only `off` blocks). */
         let explicitModelPin = "";
         let admittedModelPin = "";
@@ -6488,6 +6489,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const callerPm = splitProviderModel(config.provider, config.model);
           const matchedPm = splitProviderModel(matchedProfile.provider, matchedProfile.model);
           const fuzzyOnCallerProvider = !callerPm.provider || callerPm.provider === matchedPm.provider;
+          const callerOnMatchedFamily =
+            (!callerPm.provider || callerPm.provider === matchedPm.provider) &&
+            (!callerPm.model || (
+              !isForeignModel(matchedPm.provider, callerPm.model) &&
+              spawnFamily(callerPm.provider || matchedPm.provider, callerPm.model) === spawnFamily(matchedPm.provider, matchedPm.model)
+            ));
           // idea-3109 r10b M1: caller model pins on a named profile apply to Lead profiles only; any other named
           // profile (e.g. Worker - Opus) keeps the profile's own model and the field=model override audit.
           // idea-3109 r18 H1: a staged picker choice (vs.route-override from the handoff drawer) is the owner's Lead pin even
@@ -6615,15 +6622,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             if (fo.failedOver && fo.profile) {
               const origProfile = matchedProfile;
-              const callerOnOrigFamily =
-                !callerPm.provider ||
-                (callerPm.provider === matchedPm.provider &&
-                  (!callerPm.model || spawnFamily(callerPm.provider, callerPm.model) === spawnFamily(matchedPm.provider, matchedPm.model)));
               const callerModelCappedWorker =
                 origProfile.role !== "lead" &&
                 Boolean(ownerCallerModel) &&
                 isModelCapped(ownerCallerModel, spawnFamily(matchedPm.provider, ownerCallerModel));
-              if (callerOnOrigFamily && !callerModelCappedWorker) legacyFailoverAppliesToCaller = true;
+              if (callerOnMatchedFamily && !callerModelCappedWorker) legacyFailoverAppliesToCaller = true;
               if ("softFailover" in fo && fo.softFailover && fo.reason) softFailoverReason = fo.reason;
               if (!failoverOriginName) failoverOriginName = String(matchedProfile?.name ?? "");
               matchedProfile = fo.profile;
@@ -6649,6 +6652,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               reqLabels.profile = fo.profile.name;
             } else if (fo.profile) {
               matchedProfile = fo.profile;
+              if (matchedProfile?.role === "lead" && !reviewSpawn && callerOnMatchedFamily) {
+                admittedRouteAppliesToCaller = true;
+              }
             }
             // idea-3109 r7/r8 H1 + r9 M1: failover admitted the caller's explicit pin (e.g. a Lead handoff carrying the
             // shipped Sol fallback); keep the saved profile's original model intact for audit comparisons (kept=caller)
@@ -6916,7 +6922,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         st.mark("resolve-identity-labels");
         const untrustedLeadSpawn = (leadSpawnBeforeRoleRoute || roleRoute?.route?.role === "lead") && !reviewSpawn && !await leadPinTrustedNow();
-        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver || untrustedLeadSpawn) && (!keepCaller || legacyFailoverAppliesToCaller || untrustedLeadSpawn)) {
+        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver || untrustedLeadSpawn) && (!keepCaller || legacyFailoverAppliesToCaller || admittedRouteAppliesToCaller || untrustedLeadSpawn)) {
           const now = Date.now();
           for (const [k, ts] of beforeConfiguredSpawns) {
             if (now - ts >= 30_000) beforeConfiguredSpawns.delete(k);
@@ -6943,7 +6949,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const model = want.model || (dropCallerFields ? "" : callerPm.model);
           if (model) next.model = model;
           else delete next.model;
-          if (matchedProfile.modeId) next.modeId = matchedProfile.modeId;
+          if (matchedProfile.modeId && (!keepCaller || dropCallerFields || !next.modeId)) next.modeId = matchedProfile.modeId;
           else if (dropCallerFields) delete next.modeId;
           if (effectiveProfile.thinkingOptionId) next.thinkingOptionId = effectiveProfile.thinkingOptionId;
           else if (dropCallerFields || legacyFailedOver || derivedFields.includes("thinking")) delete next.thinkingOptionId;
@@ -6972,6 +6978,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             for (const d of profileFieldDiffs(config, matchedProfile).filter((x) => x.caller)) {
               recentBeforeMismatches.set(`profile:${title}:${d.field}`, Date.now());
               logProfileMetric(reqLabels, cwd, profileOverrideMetric(title, matchedProfile.name, d, "kept=caller"));
+            }
+          }
+          if (!splitProviderModel(next.provider, next.model).provider && matchedProfile.provider) {
+            const want = splitProviderModel(matchedProfile.provider, matchedProfile.model);
+            if (want.provider) {
+              next.provider = want.provider;
+              changed = true;
             }
           }
           if (!next.modeId && matchedProfile.modeId) {
