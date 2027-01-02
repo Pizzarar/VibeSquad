@@ -254,6 +254,8 @@ export type FloorNextItem = {
   source: ComingRow["source"];
   rowKey: string;
   awaitingOwnerOk: boolean;
+  /** True when the underlying task is explicitly marked blocked (even when projected into waiting due to unresolved deps). */
+  isBlocked?: boolean;
   /** Unresolved dependency ids/names that keep this item out of Ready. */
   unresolvedDeps?: string[];
 };
@@ -4301,6 +4303,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       decideKind: nextBucket === "owner" ? "proposal" : null,
     };
 
+    const isExplicitlyBlocked = low(rawState) === "blocked" && !hold && !hasOwnerAsk && !c.awaitingOwnerOk;
     nextBucketLists[nextBucket].push({
       key,
       dedupeKey,
@@ -4318,6 +4321,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       source: c.source,
       rowKey: c.key,
       awaitingOwnerOk: c.awaitingOwnerOk || nextBucket === "owner",
+      ...(isExplicitlyBlocked ? { isBlocked: true } : {}),
       ...(unresolved.names.length > 0 ? { unresolvedDeps: unresolved.names } : {}),
     });
   };

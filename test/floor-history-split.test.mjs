@@ -2914,3 +2914,376 @@ test("M1 regression: confirmed outcome 15h earlier crossing midnight ET reaches 
   );
   assert.equal(split.counts.allTotal, 2);
 });
+
+test("H1 r2 regression: idle dispatched worker updated 12m ago keeps 4h-old lead + 4h-old dispatch blocker in nowActive", () => {
+  const HOUR = 60 * MIN;
+  const unblock = [
+    {
+      key: "ub:u-h1-r2",
+      kind: "failed",
+      tag: "BLOCKED",
+      title: "Blocker with recently active idle dispatched worker",
+      reason: "Waiting on verification follow-up",
+      ageText: "4h",
+      ageSinceAt: NOW - 4 * HOUR,
+      rowKey: "work:u-h1-r2",
+      workId: "u-h1-r2",
+      workIds: ["u-h1-r2"],
+      agentId: "ag-lead-4h",
+      featureKey: null,
+      actionKind: "inspect",
+      actionLabel: "Inspect",
+      actionableItem: null,
+    },
+  ];
+  const workItems = [
+    {
+      workId: "u-h1-r2",
+      project: "vibesquad",
+      lane: "main",
+      createdAt: new Date(NOW - 5 * HOUR).toISOString(),
+      updatedAt: new Date(NOW - 4 * HOUR).toISOString(),
+      dispatch: {
+        attempts: [
+          {
+            agentId: "ag-worker-12m",
+            ts: new Date(NOW - 4 * HOUR).toISOString(),
+            dispatchedAt: new Date(NOW - 4 * HOUR).toISOString(),
+            startedAt: new Date(NOW - 4 * HOUR).toISOString(),
+          },
+        ],
+      },
+    },
+  ];
+
+  // Probe: 4h-old lead + 4h-old dispatch + idle dispatched worker updated 12m ago -> stays in nowActive
+  const splitFreshWorker = buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: false, unblock }),
+    now: NOW,
+    projectId: "vibesquad",
+    agentsById: new Map([
+      ["ag-lead-4h", { id: "ag-lead-4h", status: "idle", updatedAt: new Date(NOW - 4 * HOUR).toISOString() }],
+      ["ag-worker-12m", { id: "ag-worker-12m", status: "idle", updatedAt: new Date(NOW - 12 * MIN).toISOString() }],
+    ]),
+    workItems,
+  });
+  assert.equal(splitFreshWorker.counts.nowActive, 1, "blocker with idle dispatched worker updated 12m ago must stay in nowActive");
+  assert.equal(splitFreshWorker.counts.nowStale, 0, "blocker must NOT fold into nowStale");
+  assert.equal(splitFreshWorker.nowActive[0].id, "work:u-h1-r2");
+
+  // Negative control: when dispatched worker is also >2h old, blocker folds into nowStale
+  const splitStaleWorker = buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: false, unblock }),
+    now: NOW,
+    projectId: "vibesquad",
+    agentsById: new Map([
+      ["ag-lead-4h", { id: "ag-lead-4h", status: "idle", updatedAt: new Date(NOW - 4 * HOUR).toISOString() }],
+      ["ag-worker-12m", { id: "ag-worker-12m", status: "idle", updatedAt: new Date(NOW - 3 * HOUR).toISOString() }],
+    ]),
+    workItems,
+  });
+  assert.equal(splitStaleWorker.counts.nowActive, 0);
+  assert.equal(splitStaleWorker.counts.nowStale, 1);
+});
+
+test("H2 r2 regression: Next row backed by a Decide-capable single-piece tile preserves canDecide, action metadata, and pinning past cap", () => {
+  const nextUp = [];
+  for (let i = 1; i <= 12; i++) {
+    nextUp.push({
+      key: `nx:ord-${i}`,
+      title: `Ordinary queued task ${String(i).padStart(2, "0")}`,
+      detail: "",
+      scopeChips: [],
+      waitKind: null,
+      waitLabel: null,
+      unlocksText: null,
+      waitsOnText: null,
+      laneLabel: "Main",
+      isApproved: false,
+      laneId: "main",
+      source: "queue",
+      rowKey: `work:ord-${i}`,
+      workId: `ord-${i}`,
+      awaitingOwnerOk: false,
+    });
+  }
+  // 13th Next row consumes its matching single-piece tile which carries an owner Decide action
+  nextUp.push({
+    key: "nx:tile-decide",
+    title: "Next row with Decide-capable tile",
+    detail: "",
+    scopeChips: [],
+    waitKind: null,
+    waitLabel: null,
+    unlocksText: null,
+    waitsOnText: null,
+    laneLabel: "Main",
+    isApproved: false,
+    laneId: "main",
+    source: "queue",
+    rowKey: "work:tile-decide",
+    workId: "tile-decide",
+    awaitingOwnerOk: false,
+  });
+  // 14th ordinary Next row should overflow into comingBacklog
+  nextUp.push({
+    key: "nx:ord-13",
+    title: "Ordinary queued task 13",
+    detail: "",
+    scopeChips: [],
+    waitKind: null,
+    waitLabel: null,
+    unlocksText: null,
+    waitsOnText: null,
+    laneLabel: "Main",
+    isApproved: false,
+    laneId: "main",
+    source: "queue",
+    rowKey: "work:ord-13",
+    workId: "ord-13",
+    awaitingOwnerOk: false,
+  });
+
+  const decideAction = { id: "ask-tile-decide-1", kind: "needs-you", title: "Approve rollout gate", team: "vibesquad" };
+  const mapTiles = [
+    {
+      ...makeTile("tile-decide", {
+        rowKey: "work:tile-decide",
+        title: "Next row with Decide-capable tile",
+        tileState: "idle",
+        statusText: "Waiting for decision",
+        stepText: "Needs decision",
+        pieces: [{ key: "p-decide", title: "Gate", state: "idle", hold: false, rowKey: "work:tile-decide", agentIds: [], actionableItems: [decideAction] }],
+      }),
+      actionableItems: [decideAction],
+    },
+  ];
+  const inspectors = {
+    "nx:tile-decide": {
+      key: "nx:tile-decide",
+      title: "Next row with Decide-capable tile",
+      badge: "Ready",
+      tone: "planned",
+      workerLabel: null,
+      stepText: null,
+      startedAt: null,
+      elapsedText: null,
+      lastLine: null,
+      reason: "Ready to start",
+      detail: null,
+      chunks: [],
+      pieces: [],
+      waitsOn: [],
+      unblocks: [],
+      featureKey: null,
+      agentId: null,
+      workId: null,
+      actionableItem: null,
+      rowKey: "work:tile-decide",
+      canDecide: false,
+      decideKind: null,
+    },
+    "tile-decide": {
+      key: "tile-decide",
+      title: "Next row with Decide-capable tile",
+      badge: "Needs you",
+      tone: "needs",
+      workerLabel: null,
+      stepText: "Needs decision",
+      startedAt: null,
+      elapsedText: null,
+      lastLine: null,
+      reason: "Approve rollout gate",
+      detail: null,
+      chunks: [],
+      pieces: [],
+      waitsOn: [],
+      unblocks: [],
+      featureKey: "tile-decide",
+      agentId: null,
+      workId: "tile-decide",
+      actionableItem: decideAction,
+      actionableItems: [decideAction],
+      rowKey: "work:tile-decide",
+      canDecide: true,
+      decideKind: "actionable",
+    },
+  };
+
+  const split = buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: true, nextUp, mapTiles, inspectors }),
+    now: NOW,
+    projectId: "vibesquad",
+  });
+
+  const decideCard = split.comingActive.find(it => it.id === "work:tile-decide");
+  assert.ok(decideCard, "Next row backed by Decide-capable single-piece tile must stay pinned in comingActive past the 12-item cap");
+  assert.equal(decideCard.canDecide, true, "canDecide must be preserved from consumed single-piece tile");
+  assert.equal(decideCard.actionableItem?.id, "ask-tile-decide-1", "actionableItem must be preserved from consumed single-piece tile");
+  assert.equal(decideCard.actionableItems?.length, 1, "actionableItems must be preserved from consumed single-piece tile");
+  assert.equal(decideCard.inspectKey, "tile-decide", "inspectKey must point to the Decide-capable tile inspector");
+  assert.equal(split.comingBacklog.some(it => it.id === "work:tile-decide"), false);
+  assert.equal(split.comingBacklog.some(it => it.id === "work:ord-13"), true, "13th ordinary Coming row still folds into comingBacklog");
+  assert.equal(split.counts.comingActive, 13, "1 pinned Decide card + 12 ordinary cards in comingActive");
+  assert.equal(split.counts.comingBacklog, 1);
+});
+
+test("M1 r2 regression (end-to-end): history-only evening landing (15h ago) and morning landing (1h ago) across ET midnight both reach Recent while ET-today counts only morning", () => {
+  const HOUR = 60 * MIN;
+  // 2026-07-09 09:00 AM EDT (midnight ET was 9h earlier)
+  const morningEt = Date.parse("2026-07-09T13:00:00Z");
+  const eveningLandedAt = morningEt - 15 * HOUR; // 2026-07-08 06:00 PM EDT (previous ET day, within 24h)
+  const morningLandedAt = morningEt - 1 * HOUR;  // 2026-07-09 08:00 AM EDT (today ET)
+  const tooOldLandedAt = morningEt - 26 * HOUR;  // outside rolling 24h
+
+  const views = [
+    {
+      team: { id: "vibesquad", name: "VibeSquad", lanes: [{ id: "main", name: "Main" }] },
+      lanes: [{ lane: { id: "main", name: "Main" }, members: [] }],
+    },
+  ];
+  const history = {
+    generatedAt: morningEt,
+    units: [
+      {
+        unit: "u-eve",
+        workId: null,
+        feature: "Evening landing across midnight ET",
+        writerStartAt: eveningLandedAt - HOUR,
+        lastEventAt: eveningLandedAt,
+        landedAt: eveningLandedAt,
+        landedSha: "aaa1111",
+      },
+      {
+        unit: "u-morn",
+        workId: null,
+        feature: "Morning landing today",
+        writerStartAt: morningLandedAt - HOUR,
+        lastEventAt: morningLandedAt,
+        landedAt: morningLandedAt,
+        landedSha: "bbb2222",
+      },
+      {
+        unit: "u-old",
+        workId: null,
+        feature: "Old landing 26h ago",
+        writerStartAt: tooOldLandedAt - HOUR,
+        lastEventAt: tooOldLandedAt,
+        landedAt: tooOldLandedAt,
+        landedSha: "ccc3333",
+      },
+    ],
+  };
+  const status = { projects: {}, work: [], promises: [] };
+
+  const timing = buildFeatureTimelineTiming({
+    status,
+    projectId: "vibesquad",
+    pending: [],
+    views,
+    now: morningEt,
+    history,
+  });
+  const floorModel = buildFloorModel({
+    timing,
+    groupsExtra: { status, projectId: "vibesquad", views, history },
+    status,
+    projectId: "vibesquad",
+    views,
+    promises: [],
+    now: morningEt,
+    disconnected: false,
+    lastSyncedMs: morningEt,
+    history,
+  });
+  const split = buildFloorHistorySplit({
+    model: floorModel,
+    now: morningEt,
+    projectId: "vibesquad",
+    views,
+  });
+
+  assert.equal(timing.finishedToday, 1, "timing.finishedToday counts only the morning ET landing");
+  assert.equal(floorModel.finishedTodayCount, 1, "floorModel.finishedTodayCount counts only the morning ET landing");
+  assert.equal(split.recent.some(it => it.title === "Evening landing across midnight ET"), true, "15h-old history-only evening landing reaches Recent end-to-end");
+  assert.equal(split.recent.some(it => it.title === "Morning landing today"), true, "1h-old history-only morning landing reaches Recent end-to-end");
+  assert.equal(split.recentFresh.some(it => it.title === "Evening landing across midnight ET"), true, "15h-old evening landing stays in recentFresh");
+  assert.equal(split.recentFresh.some(it => it.title === "Morning landing today"), true, "1h-old morning landing stays in recentFresh");
+  assert.equal(split.recent.some(it => it.title === "Old landing 26h ago"), false, "26h-old history-only landing stays out of Recent");
+  assert.equal(split.counts.recentTodayConfirmed, 1, "ET-today counter counts only the morning landing, never yesterday's");
+});
+
+test("M2 r2 regression (end-to-end): explicitly blocked task with unresolved dependency folds into comingBacklog while prerequisite and unblocked waiting task stay in comingActive", () => {
+  const views = [
+    {
+      team: { id: "vibesquad", name: "VibeSquad", lanes: [{ id: "main", name: "Main" }] },
+      lanes: [{ lane: { id: "main", name: "Main" }, members: [] }],
+    },
+  ];
+  const status = {
+    projects: {},
+    work: [],
+    promises: [],
+    laneNext: {
+      "vibesquad/main": [
+        {
+          id: "u-prereq",
+          goal: "Build prerequisite API",
+          status: "queued",
+        },
+        {
+          id: "u-blocked-dep",
+          goal: "Wire blocked downstream feature",
+          status: "blocked",
+          dependsOn: ["u-prereq"],
+        },
+        {
+          id: "u-waiting-dep",
+          goal: "Wire unblocked waiting downstream feature",
+          status: "queued",
+          dependsOn: ["u-prereq"],
+        },
+      ],
+    },
+  };
+
+  const timing = buildFeatureTimelineTiming({
+    status,
+    projectId: "vibesquad",
+    pending: [],
+    views,
+    now: NOW,
+  });
+  const floorModel = buildFloorModel({
+    timing,
+    groupsExtra: { status, projectId: "vibesquad", views },
+    status,
+    projectId: "vibesquad",
+    views,
+    promises: [],
+    now: NOW,
+    disconnected: false,
+    lastSyncedMs: NOW,
+  });
+  const blockedNext = floorModel.nextUp.find(nx => nx.rowKey === "next:main:u-blocked-dep");
+  assert.ok(blockedNext, "explicitly blocked task with unresolved dep flows through Next");
+  assert.equal(blockedNext.isBlocked, true, "explicit blocked status is preserved on FloorNextItem");
+
+  const split = buildFloorHistorySplit({
+    model: floorModel,
+    now: NOW,
+    projectId: "vibesquad",
+    views,
+  });
+
+  const activeIds = new Set(split.comingActive.map(it => it.id));
+  const backlogIds = new Set(split.comingBacklog.map(it => it.id));
+
+  assert.equal(activeIds.has("next:main:u-prereq"), true, "prerequisite stays in comingActive");
+  assert.equal(activeIds.has("next:main:u-waiting-dep"), true, "genuinely unblocked waiting task stays in comingActive");
+  assert.equal(activeIds.has("next:main:u-blocked-dep"), false, "explicitly blocked task must NOT occupy an active Coming slot");
+  assert.equal(backlogIds.has("next:main:u-blocked-dep"), true, "explicitly blocked task folds into comingBacklog");
+  const blockedCard = split.comingBacklog.find(it => it.id === "next:main:u-blocked-dep");
+  assert.equal(blockedCard?.nowKind, "blocked");
+  assert.equal(blockedCard?.badge, "BLOCKED");
+});

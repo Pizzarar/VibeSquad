@@ -275,7 +275,13 @@ export type FloorSplitWorkMeta = {
   dispatch?: {
     status?: string | null;
     reason?: string | null;
-    attempts?: readonly { agentId?: string | null; outcome?: string | null; ts?: string | null }[] | null;
+    attempts?: readonly {
+      agentId?: string | null;
+      outcome?: string | null;
+      ts?: string | null;
+      dispatchedAt?: string | null;
+      startedAt?: string | null;
+    }[] | null;
   } | null;
 };
 
@@ -694,15 +700,13 @@ function idleAgeMsForItem(
   };
   consider(item.ageSinceAt);
   consider(item.endedAt);
-  if (agentsById) {
-    const ids = item.agentId ? [item.agentId, ...item.rawIds.agentIds] : item.rawIds.agentIds;
-    for (const aid of ids) {
-      const a = aid ? agentsById.get(aid) : undefined;
-      if (!a) continue;
-      consider(parseIsoMs(a.lastActivityAt));
-      consider(parseIsoMs(a.updatedAt));
-    }
+
+  const agentIds = new Set<string>();
+  if (item.agentId) agentIds.add(item.agentId);
+  for (const aid of item.rawIds.agentIds) {
+    if (aid) agentIds.add(aid);
   }
+
   const workIds = new Set<string>(item.rawIds.workIds.map(low).filter(Boolean));
   const rkLow = low(item.rawIds.rowKey);
   if (rkLow.startsWith("work:") && rkLow.length > 5) workIds.add(rkLow.slice(5));
@@ -713,8 +717,21 @@ function idleAgeMsForItem(
     consider(parseIsoMs(w.createdAt));
     for (const att of w.dispatch?.attempts ?? []) {
       consider(parseIsoMs(att?.ts));
+      consider(parseIsoMs(att?.dispatchedAt));
+      consider(parseIsoMs(att?.startedAt));
+      if (att?.agentId) agentIds.add(att.agentId);
     }
   }
+
+  if (agentsById) {
+    for (const aid of agentIds) {
+      const a = agentsById.get(aid);
+      if (!a) continue;
+      consider(parseIsoMs(a.lastActivityAt));
+      consider(parseIsoMs(a.updatedAt));
+    }
+  }
+
   if (latestTs !== null) return Math.max(0, now - latestTs);
   return parseDurationMs(item.ageText);
 }
@@ -2042,6 +2059,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
     isApproved: boolean;
     awaitingOwnerOk: boolean;
     isHeld: boolean;
+    isBlocked: boolean;
     nextBucket: FloorNextBucket | undefined;
     orderIdx: number;
   }[] = [];
@@ -2059,6 +2077,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       isApproved: true,
       awaitingOwnerOk: false,
       isHeld: ap.nextBucket === "held",
+      isBlocked: false,
       nextBucket: ap.nextBucket,
       orderIdx: i,
     });
@@ -2077,6 +2096,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       isApproved: nx.isApproved,
       awaitingOwnerOk: nx.awaitingOwnerOk,
       isHeld: isNextHeld(nx),
+      isBlocked: Boolean(nx.isBlocked),
       nextBucket: nx.nextBucket,
       orderIdx: model.approved.length + i,
     });
@@ -2103,7 +2123,8 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
     usedRowKeys.add(src.rowKey);
 
     const tile = tileByRowKey.get(src.rowKey);
-    if (tile && tile.pieces.length <= 1) usedTileKeys.add(tile.key);
+    const consumedSingleTile = Boolean(tile && tile.pieces.length <= 1);
+    if (consumedSingleTile && tile) usedTileKeys.add(tile.key);
 
     const promiseLink = promiseIdx.resolve({
       promiseKey: promiseIdFromRowKey(src.rowKey),
@@ -2122,6 +2143,28 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
     const srcWorkMeta = resolveWork(null, src.rowKey);
     const srcScope = computeScope({ projectId: input.projectId, work: srcWorkMeta, laneId: src.laneLabel, rowKey: src.rowKey });
     const insp = model.inspectors[src.key];
+    const tileInsp = consumedSingleTile && tile ? model.inspectors[tile.key] : undefined;
+    const comingActionItems: ActionableItem[] = [];
+    const seenComingActions = new Set<string>();
+    const pushComingAction = (act: ActionableItem | null | undefined) => {
+      if (!act) return;
+      const k = actionDedupeKey(act);
+      if (k && seenComingActions.has(k)) return;
+      if (k) seenComingActions.add(k);
+      comingActionItems.push(act);
+    };
+    for (const act of insp?.actionableItems ?? []) pushComingAction(act);
+    pushComingAction(insp?.actionableItem);
+    if (consumedSingleTile && tile) {
+      for (const act of tile.actionableItems ?? []) pushComingAction(act);
+      for (const act of tileInsp?.actionableItems ?? []) pushComingAction(act);
+      pushComingAction(tileInsp?.actionableItem);
+    }
+    const tileHasDecide = consumedSingleTile && Boolean(tileInsp?.canDecide || (tile?.actionableItems?.length ?? 0) > 0 || tileInsp?.actionableItem);
+    const comingCanDecide = Boolean(insp?.canDecide || tileHasDecide || comingActionItems.length > 0);
+    const comingInspectKey = !insp?.canDecide && !insp?.actionableItem && tileHasDecide
+      ? (tileInsp?.key ?? tile?.key ?? insp?.key ?? src.key)
+      : (insp?.key ?? src.key);
     const parts = tile && tile.pieces.length >= 2 ? summarizeGroupEvidence(tile).parts : [];
     const waitNext = src.waitLabel && low(src.waitLabel) !== "queued" ? src.waitLabel : null;
     const nextStep = src.waitsOnText
@@ -2188,7 +2231,17 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       continue;
     }
 
-    const badge = src.isHeld ? "HELD" : src.nextBucket === "unknown" ? "UNKNOWN" : src.isApproved ? "APPROVED" : src.waitLabel ? src.waitLabel.toUpperCase() : "NEXT";
+    const badge = src.isHeld
+      ? "HELD"
+      : src.isBlocked
+        ? "BLOCKED"
+        : src.nextBucket === "unknown"
+          ? "UNKNOWN"
+          : src.isApproved
+            ? "APPROVED"
+            : src.waitLabel
+              ? src.waitLabel.toUpperCase()
+              : "NEXT";
     const workMeta = resolveWork(null, src.rowKey);
     const workAgentMeta = resolveAgent(null, workMeta);
     const comingWorkIds = mergeDistinctStrings([[workMeta?.workId], tile?.workIds ?? []]);
@@ -2197,6 +2250,12 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       workMeta?.dispatch?.attempts?.map(a => a.agentId) ?? [],
       tile?.agentIds ?? [],
     ]);
+    const comingAskIds = collectAskIds({
+      agent: workAgentMeta,
+      agentId: workAgentMeta?.id ?? comingAgentIds[0] ?? null,
+      actionableItems: comingActionItems,
+      rowKey: src.rowKey,
+    });
     const matchedPromise = promiseLink ? promiseIdx.byId.get(normPromiseId(promiseLink.promiseId)) ?? null : null;
     const ageSinceAt = parseIsoMs(workMeta?.updatedAt ?? workMeta?.createdAt ?? matchedPromise?.updatedAt ?? null);
     const ageText = ageSinceAt !== null
@@ -2206,13 +2265,15 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       : null;
     const waitingStep = src.isHeld
       ? "On hold"
-      : src.nextBucket === "unknown"
-        ? "State unknown"
-        : src.isApproved
-          ? "Waiting for a lead"
-          : promiseLink?.order != null
-            ? `Order #${promiseLink.order} · queued`
-            : "Queued";
+      : src.isBlocked
+        ? "Blocked"
+        : src.nextBucket === "unknown"
+          ? "State unknown"
+          : src.isApproved
+            ? "Waiting for a lead"
+            : promiseLink?.order != null
+              ? `Order #${promiseLink.order} · queued`
+              : "Queued";
     comingItems.push({
       id: src.rowKey,
       title: name.title,
@@ -2220,7 +2281,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       rawGoal: name.rawGoal,
       scope: srcScope,
       bucket: "coming",
-      nowKind: src.isHeld ? "held" : "coming",
+      nowKind: src.isHeld ? "held" : src.isBlocked ? "blocked" : "coming",
       badge,
       motion: disconnected ? "stale" : "still",
       who: src.laneLabel ?? (src.isApproved ? "Lead" : "Unassigned"),
@@ -2230,12 +2291,16 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       ageText,
       ageSinceAt,
       progress: progressFromPieces(parts),
-      blocker: src.isHeld ? { kind: "held", tag: "HELD", summary: clean(src.detail) || "Held before starting — not failed", ownerActionRequired: false } : null,
+      blocker: src.isHeld
+        ? { kind: "held", tag: "HELD", summary: clean(src.detail) || "Held before starting — not failed", ownerActionRequired: false }
+        : src.isBlocked
+          ? { kind: "blocked", tag: "BLOCKED", summary: clean(src.detail) || src.waitsOnText || "Blocked before starting", ownerActionRequired: false }
+          : null,
       nextStep,
       promiseLink,
       parts,
       evidence: {
-        label: src.isHeld ? "Held" : src.isApproved ? "Approved, unstarted" : "Pending",
+        label: src.isHeld ? "Held" : src.isBlocked ? "Blocked" : src.isApproved ? "Approved, unstarted" : "Pending",
         confirmedDone: false,
         confirmedLive: false,
         hasOpen: !src.isHeld,
@@ -2247,11 +2312,12 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       },
       historyEligible: false,
       restoredFromHistory: false,
-      inspectKey: insp?.key ?? src.key,
+      inspectKey: comingInspectKey,
       agentId: workAgentMeta?.id ?? comingAgentIds[0] ?? null,
       featureKey: insp?.featureKey ?? null,
-      actionableItem: null,
-      canDecide: false,
+      actionableItem: comingActionItems[0] ?? null,
+      ...(comingActionItems.length > 0 ? { actionableItems: comingActionItems } : {}),
+      canDecide: comingCanDecide,
       canAsk: true,
       canTry: Boolean(insp?.featureKey),
       endedAt: null,
@@ -2265,6 +2331,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
         featureKey: insp?.featureKey ?? null,
         promiseId: promiseLink?.promiseId ?? promiseIdFromRowKey(src.rowKey),
         partId: promiseLink?.partId ?? null,
+        ...(comingAskIds.length > 0 ? { askIds: comingAskIds } : {}),
       },
     });
   }
@@ -2673,7 +2740,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       timeLabel: tile.finishTimeLabel,
       comingOrder: promiseLink?.order ?? (bucket === "coming" ? 2000 : null),
       rawIds: {
-        rowKey: tileRk,
+        rowKey: tile.isUnmapped && tile.pieces.length > 1 && tileRk && usedRowKeys.has(tileRk) ? null : tileRk,
         tileKey: tile.key,
         workIds: [...tile.workIds],
         agentIds: [...tile.agentIds],

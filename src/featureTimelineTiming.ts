@@ -1428,13 +1428,15 @@ export function buildFeatureTimelineTiming(input: FeatureTimelineTimingInput): F
     });
   }
 
-  // Today's landings known only from history: one row per feature, so the features behind "finished today" can be seen.
+  // Recent landings known only from history (rolling 24h, covering ET today as well): one row per feature, so recent outcomes
+  // crossing ET midnight stay visible in Recent while ET-today counts remain strictly >= todayStartEtMs.
   // Landings of the same unit or the same feature name join (the newest name wins). A feature still on the page, or already in the
   // finished list, does not get a second row. A feature with a unit that has not landed is not finished: the plain feed keeps it open (partlyLanded).
   const team = input.views.find(v => sameStr(v.team.id, input.projectId))?.team;
   const taken = new Set([input.projectId, clean(team?.name), ...[...timeline.shown, ...timeline.quiet, ...finishedRows].map(x => x.name),
     ...[...timeline.shown, ...timeline.quiet].filter(x => x.key.startsWith("feat:")).map(x => x.key.slice(5))].map(titleKey));
-  const landedToday = completions.filter(c => c.source === "history" && c.name && c.endedAt !== null && c.endedAt >= todayStartEtMs && c.endedAt <= now)
+  const recentHistoryCutoffMs = Math.min(todayStartEtMs, now - 24 * 60 * 60 * 1000);
+  const landedToday = completions.filter(c => c.source === "history" && c.name && c.endedAt !== null && c.endedAt >= recentHistoryCutoffMs && c.endedAt <= now)
     .sort((a, b) => b.endedAt! - a.endedAt!);
   const landedTodayRows: FeatureFinishedRow[] = [];
   const landedFeatures: { names: Set<string>; units: Set<string>; recs: CompletionRec[] }[] = [];
