@@ -3522,6 +3522,11 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
       }
       entries.push({ id: readIds[i], agent: { id: readIds[i], ...(fetched[i].agent ?? {}) }, reviewed });
     }
+    const loadAgent = (aid) =>
+      ctx.withBackend({ id: aid }, async (b) => {
+        const r = await (b.fetchAgent ?? b.getAgent).call(b, aid);
+        return r?.agent ?? r;
+      });
     let pair;
     try {
       pair = await verifyPairReview(cwd, tip, entries, () =>
@@ -3529,6 +3534,7 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
           const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
           return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map((e) => e?.agent ?? e);
         }),
+        { loadAgent },
       );
     } catch (error) {
       return finishPair(GATE_EXIT.notReviewer, error.message, { results });
@@ -3583,6 +3589,11 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     const reviewed = resolveInRepo({ cwd })(sha, base);
     if (!reviewed || (reviewed !== tip && !res.covered)) return finish(GATE_EXIT.staleHash, "stale review: ambiguous SHA or invalid base..tip range");
     try {
+      const loadAgent = (aid) =>
+        ctx.withBackend({ id: aid }, async (b) => {
+          const r = await (b.fetchAgent ?? b.getAgent).call(b, aid);
+          return r?.agent ?? r;
+        });
       await verifyReview(cwd, tip, agent, () =>
         ctx.withBackend({ id }, async b => {
           const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
@@ -3591,6 +3602,7 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
           id: waiverId, reviewerId: readId, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
         }), {
           reviewed,
+          loadAgent,
           historyWaiverAudit: (hw, review) => historyWaiverAudited(readLog(identity), {
             id: hw.id, reviewerId: readId, review, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
             commits: hw.commits, writers: hw.writers,
