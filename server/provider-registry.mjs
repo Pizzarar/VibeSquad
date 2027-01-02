@@ -665,7 +665,7 @@ const providerEntries = {
     compact: { focus: false, aliases: ["agy", "antigravity"] },
     coordinator: {
       ids: { lead: "agent_profile_mvvfgdj7_7n0kl0cefr6", brainstorm: "agent_profile_mvvfejr0_bsr00nolmzo" },
-      effort: "medium", featureValues: { shareMcp: "on" },
+      effort: "medium", roleEfforts: { lead: "high" }, retiredRoleEfforts: { lead: "medium" }, featureValues: { shareMcp: "on" },
     },
     modelDrift: { thinkingSuffixes: true },
     setup: {

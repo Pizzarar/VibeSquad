@@ -499,7 +499,7 @@ test('configChangeMetric: role read through identityOf (labels role / "buddy" al
 });
 
 // idea-3109 r16 H2 (Review r2 rn-1dbbe3048c31): every runner launch re-checks the Lead model rule (server/lead-model-guard.mjs).
-const LEAD_SESSION = { sessionId: 'S1', models: { currentModelId: 'gemini-4-neon-medium', availableModels: ['gemini-4-neon-medium', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low'].map((modelId) => ({ modelId })) }, modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] } };
+const LEAD_SESSION = { sessionId: 'S1', models: { currentModelId: 'gemini-4-neon-high', availableModels: ['gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low'].map((modelId) => ({ modelId })) }, modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] } };
 const leadRunner = () => {
   const spawnImpl = acpSpawn({ session: LEAD_SESSION });
   const adapter = createAcpAdapter({ spawnImpl, provider: 'antigravity-cli', mcp: false, resolved: { file: '/bin/fake', args: [] } });

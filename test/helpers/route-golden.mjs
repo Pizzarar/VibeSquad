@@ -12,7 +12,7 @@ export const O = "opencode";
 // (trial)" exists only in the user file.
 export const GOLDEN = [
   ["Lead - Claude", "lead", C, "claude-opus-5-5", "medium", "auto"],
-  ["Lead - Gemini", "lead", A, "gemini-4-neon", "medium", "accept-edits"],
+  ["Lead - Gemini", "lead", A, "gemini-4-neon", "high", "accept-edits"],
   ["Brainstorm - Claude", "brainstorm", C, "claude-opus-5-5", "medium", "auto"],
   ["Brainstorm - Gemini", "brainstorm", A, "gemini-4-neon", "medium", "accept-edits"],
   ["Implement - Sonnet", "worker", C, "claude-sonnet-5-5", "medium", "auto"],
@@ -86,7 +86,9 @@ export function today(name, caps, stakes) {
   // medium-all r2 H2 (owner 12-19): a legacy writer / coordinator name at tierA-* drops the old ladder's /high to medium;
   // legacy Review names keep high.
   const tierAWriterHigh = isTierA && effort === "high" && !LEGACY_REVIEW_NAMES.has(name);
-  return { provider, model, effort: model === "gemini-helium-medium" ? "medium" : model === "gemini-4-hydrogen-low" ? "low" : tierAWriterHigh ? "medium" : effort, modeId };
+  // neon-lead-high: Lead - Gemini / Neon lead defaults to high effort (Brainstorm - Gemini and workers stay medium).
+  const neonLeadHigh = provider === A && model === "gemini-4-neon" && LEAD_GEMINI_HOP_NAMES.has(name);
+  return { provider, model, effort: model === "gemini-helium-medium" ? "medium" : model === "gemini-4-hydrogen-low" ? "low" : neonLeadHigh ? "high" : tierAWriterHigh ? "medium" : effort, modeId };
 }
 const LEAD_GEMINI_HOP_NAMES = new Set(["Lead", "Lead - Claude", "Lead - Gemini", "Lead - Opus", "Builder - Gemini"]);
 const PRECHECK_GEMINI_HOP_NAMES = new Set(["Pre-check - Flash", "Fast"]);

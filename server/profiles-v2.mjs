@@ -135,7 +135,15 @@ export function buildRolesFromProfiles(profilesInput) {
         continue;
       }
       const m = { modeId: str(src.p.modeId) ?? fallback.modeId };
-      const effort = str(src.p.thinkingOptionId) ?? fallback.effort;
+      const rawEffort = str(src.p.thinkingOptionId);
+      const retiredRoleEffort = RETIRED_COORDINATOR_ROLE_EFFORTS[fam]?.[key];
+      const dropRetired =
+        Boolean(retiredRoleEffort) &&
+        rawEffort === retiredRoleEffort &&
+        m.modeId === fallback.modeId &&
+        src.where === "user" &&
+        isKnownDefaultNote(src.p.notes);
+      const effort = (dropRetired ? undefined : rawEffort) ?? fallback.effort;
       if (effort) m.effort = effort;
       if (isObj(src.p.featureValues)) m.featureValues = clone(src.p.featureValues);
       m.from = src.from;
@@ -293,18 +301,31 @@ export function upgradeStaleRolePrompts(key, role) {
 // Settings saves persisted that copy. A stored mode equal to the retired default is not a user choice: drop its effort so
 // the current registry coordinator.effort applies. Any other effort (or another modeId) is a deliberate pick and wins.
 // r2 M1: the drop runs only on a file without the ROLE_EFFORT_POLICY marker. The first Settings save normalizes (drops the
-// retired copy), writes the result and stamps the marker, so a high the user saves from then on is kept on every reload.
-export const ROLE_EFFORT_POLICY = "medium-all-1219";
+// retired copy), writes the result and stamps the marker, so a user choice saved from then on is kept on every reload.
+// neon-lead-high-0102: Lead - Gemini moved from medium to high (Brainstorm - Gemini and Codex stay medium); files already
+// stamped medium-all-1219 keep any explicit Codex high saved after 12-19.
+export const ROLE_EFFORT_POLICY = "neon-lead-high-0102";
+const MEDIUM_ALL_EFFORT_POLICY = "medium-all-1219";
 const RETIRED_COORDINATOR_EFFORT = Object.fromEntries(Object.entries(PROVIDERS)
   .filter(([, p]) => p.coordinator?.retiredEffort).map(([id, p]) => [id, p.coordinator.retiredEffort]));
-function withoutRetiredCoordinatorEffort(key, fill, def) {
+const RETIRED_COORDINATOR_ROLE_EFFORTS = Object.fromEntries(Object.entries(PROVIDERS)
+  .filter(([, p]) => p.coordinator?.retiredRoleEfforts).map(([id, p]) => [id, p.coordinator.retiredRoleEfforts]));
+function withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy) {
   if ((key !== "lead" && key !== "brainstorm") || !isObj(fill?.modes)) return fill;
   let modes = fill.modes;
-  for (const [fam, effort] of Object.entries(RETIRED_COORDINATOR_EFFORT)) {
+  const drop = (fam, effort) => {
     const m = modes[fam];
-    if (!isObj(m) || m.effort !== effort || (m.modeId ?? def.modes?.[fam]?.modeId) !== def.modes?.[fam]?.modeId) continue;
+    if (!isObj(m) || m.effort !== effort || (m.modeId ?? def.modes?.[fam]?.modeId) !== def.modes?.[fam]?.modeId) return;
     const { effort: _drop, ...rest } = m;
     modes = { ...modes, [fam]: rest };
+  };
+  if (effortPolicy !== MEDIUM_ALL_EFFORT_POLICY && effortPolicy !== ROLE_EFFORT_POLICY) {
+    for (const [fam, effort] of Object.entries(RETIRED_COORDINATOR_EFFORT)) drop(fam, effort);
+  }
+  if (effortPolicy !== ROLE_EFFORT_POLICY) {
+    for (const [fam, byRole] of Object.entries(RETIRED_COORDINATOR_ROLE_EFFORTS)) {
+      if (byRole[key]) drop(fam, byRole[key]);
+    }
   }
   return modes === fill.modes ? fill : { ...fill, modes };
 }
@@ -333,7 +354,7 @@ export function normalizeRoles(rawRoles, { profiles, effortPolicy } = {}) {
       fill = { ...fill, providers: def.providers };
     }
     if (fill === undefined && Array.isArray(profiles)) fill = (built ??= buildRolesFromProfiles(profiles).roles)[key];
-    if (effortPolicy !== ROLE_EFFORT_POLICY) fill = withoutRetiredCoordinatorEffort(key, fill, def);
+    fill = withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy);
     out[key] = upgradeStaleRolePrompts(key, normalizeRole(fill, def) ?? normalizeRole({}, def));
   }
   for (const [key, v] of Object.entries(byKey)) {

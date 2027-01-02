@@ -758,6 +758,31 @@ export function upgradeLeadGeminiDefault(profiles) {
   return changed;
 }
 
+// Migrate unmodified saved Lead - Gemini profiles pinned at the previous shipped default
+// (gemini-4-neon + thinkingOptionId: "medium") to the new default effort ("high"), while preserving
+// custom IDs, custom modeId, renames, edited notes, or any other model/effort pin.
+export function upgradeLeadGeminiEffortDefault(profiles) {
+  const top = modelRowByKey("GEMINI_TOP_MODEL");
+  const def = DEFAULT_PACK_PROFILES.find(
+    (p) => p.role === "lead" && p.provider === top.provider && p.model === top.id,
+  );
+  if (!def || !def.thinkingOptionId || def.thinkingOptionId === "medium") return false;
+  let changed = false;
+  for (const profile of profiles) {
+    if (
+      profile.model !== top.id ||
+      profile.thinkingOptionId !== "medium" ||
+      !isUnmodifiedBuiltinProfile(def, profile) ||
+      !isKnownDefaultNote(profile.notes)
+    ) {
+      continue;
+    }
+    profile.thinkingOptionId = def.thinkingOptionId;
+    changed = true;
+  }
+  return changed;
+}
+
 // idea-3109: migrate unmodified built-in Lead - Codex profiles from gpt-6.3-astra to gpt-6.2-sol,
 // while preserving custom IDs, custom modeId, renames, or other model pins (r13 H1: edited notes alone still migrate).
 export function upgradeLeadCodexDefault(profiles) {
@@ -838,6 +863,7 @@ export function loadProfiles(profilesPath, options = {}) {
         if (upgradeCheapDefaults(profiles)) dirty = true;
         if (migrateRetiredProfileModels(profiles)) dirty = true;
         if (upgradeLeadGeminiDefault(profiles)) dirty = true;
+        if (upgradeLeadGeminiEffortDefault(profiles)) dirty = true;
         if (upgradeLeadCodexDefault(profiles)) dirty = true;
         if (upgradePrecheckFlashDefault(profiles)) dirty = true;
         if (upgradeNegotiatedCoordinatorModels(profiles)) dirty = true;
@@ -891,6 +917,7 @@ export function loadProfiles(profilesPath, options = {}) {
     const imported = importPaseoProfiles(paseoInfo.agentProfiles);
     upgradeCheapDefaults(imported.profiles);
     upgradeLeadGeminiDefault(imported.profiles);
+    upgradeLeadGeminiEffortDefault(imported.profiles);
     upgradeLeadCodexDefault(imported.profiles);
     upgradePrecheckFlashDefault(imported.profiles);
     if (options.autoImportPaseo === true || options.autoSeed !== false) {

@@ -1529,7 +1529,7 @@ test("idea-3109 r3 H2: saved Lead - Gemini pinned to Hydrogen falls back to Neon
   const h = harness({ cappedProviders: capMap([C, "codex"]) });
   try {
     const out = await h.spawn({ provider: C }, { labels: LABELS("Lead - Claude") });
-    assert.deepEqual(landed(out), row(A, "gemini-4-neon", "medium", "accept-edits"));
+    assert.deepEqual(landed(out), row(A, "gemini-4-neon", "high", "accept-edits"));
     assert.equal(out.labels.profile, "Lead - Gemini");
   } finally {
     h.stop();
@@ -1550,7 +1550,7 @@ test("idea-3109 r4 H1: saved Lead - Codex pinned to Astra fails over to Neon at 
     try {
       for (const stakes of ["tierA-security", "tierA-invariant"]) {
         const out = await h.spawn({ provider: "codex" }, { labels: LABELS("Lead - Codex", { role: "lead", stakes }) });
-        assert.deepEqual(landed(out), row(A, "gemini-4-neon", "medium", "accept-edits"), `sol=${solMode} stakes=${stakes}`);
+        assert.deepEqual(landed(out), row(A, "gemini-4-neon", "high", "accept-edits"), `sol=${solMode} stakes=${stakes}`);
         assert.equal(out.labels.profile, "Lead - Gemini", `sol=${solMode} stakes=${stakes}`);
       }
     } finally {
