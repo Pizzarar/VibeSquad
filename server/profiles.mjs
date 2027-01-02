@@ -400,8 +400,9 @@ function readProviderBlock(targetPath) {
 /** Top-level keys a save keeps, in file order (between `version` and `profiles`). */
 // roleEffortPolicy: profiles-v2.mjs ROLE_EFFORT_POLICY (medium-all r2 M1); dropping it would re-run the one-time migration.
 // leadGeminiEffortPolicy: one-time v1 stamp for upgradeLeadGeminiEffortDefault so an owner-saved medium survives reload.
+// leadGeminiRoleEffortPolicy: one-time v2 stamp for roles.lead so v1 and v2 migrations never suppress each other.
 export const LEAD_GEMINI_EFFORT_POLICY = "neon-lead-high-0102";
-const PROFILES_FILE_KEEP_KEYS = ["schemaVersion", "roleEffortPolicy", "leadGeminiEffortPolicy", "providers", "providerIcons", "roles"];
+const PROFILES_FILE_KEEP_KEYS = ["schemaVersion", "roleEffortPolicy", "leadGeminiEffortPolicy", "leadGeminiRoleEffortPolicy", "providers", "providerIcons", "roles"];
 
 /**
  * profiles.json body in the one key order every writer uses (version, schemaVersion, providers, providerIcons, roles,
@@ -861,9 +862,7 @@ export function loadProfiles(profilesPath, options = {}) {
       const profiles = rawList.map(normalizeProfile).filter(Boolean);
       providerOverrides = normalizeProviderOverrides(parsed);
       if (profiles.length > 0) {
-        const leadGeminiMigrated =
-          parsed?.leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY ||
-          parsed?.roleEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
+        const leadGeminiMigrated = parsed?.leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
         let dirty = upgradeStaleDefaultNotes(profiles);
         if (upgradeCheapDefaults(profiles)) dirty = true;
         if (migrateRetiredProfileModels(profiles)) dirty = true;

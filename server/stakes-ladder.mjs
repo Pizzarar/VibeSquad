@@ -50,6 +50,25 @@ export function loadStakesLadder(file = stakesLadderPath()) {
 }
 
 /**
+ * Effort to launch for an explicit non-Neon Gemini lead model pin when no caller effort was passed.
+ * Suffix-encoded pins keep their suffix effort; bare pins override unset or Neon's "high" default to
+ * coordinator.effort ("medium") while preserving an explicitly saved lower profile effort (low/medium).
+ */
+export function nonNeonLeadPinEffort(provider, pinnedModel, { role, review, profileEffort } = {}) {
+  const model = String(pinnedModel ?? "").trim();
+  if (!model || review || role !== "lead") return undefined;
+  const family = normalizeProviderFamily(provider);
+  const geminiProvider = modelRowByKey("GEMINI_TOP_MODEL").provider;
+  if (family !== geminiProvider || isNeonModel(model)) return undefined;
+  if (PROVIDERS[family]?.coordinator?.roleEfforts?.lead !== "high") return undefined;
+  const suffixEffort = providerUsesThinkingSuffixes(family) ? splitThinkingSuffix(model).effort : null;
+  if (suffixEffort) return suffixEffort;
+  const savedEffort = String(profileEffort ?? "").trim();
+  if (savedEffort && savedEffort !== "high") return undefined;
+  return PROVIDERS[family]?.coordinator?.effort ?? "medium";
+}
+
+/**
  * @param provider  provider the spawn ends up on (after failover)
  * @param profile   matched profile ({model, thinkingOptionId}) or null
  * @param stakes    raw stakes label; missing/unknown = normal
@@ -67,19 +86,18 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   const geminiProvider = modelRowByKey("GEMINI_TOP_MODEL").provider;
   const scopedRole = opts.review ? "review" : (opts.role ?? profile?.role) === "lead" ? "lead" : null;
   const pinnedModel = keep.model ? String(opts.pinnedModel ?? (typeof explicit?.model === "string" ? explicit.model : "")).trim() : "";
-  const nonNeonLeadPinEffort = (() => {
-    if (keep.effort || !pinnedModel || scopedRole !== "lead" || family !== geminiProvider) return undefined;
-    if (isNeonModel(pinnedModel)) return undefined;
-    if (PROVIDERS[family]?.coordinator?.roleEfforts?.lead !== "high") return undefined;
-    if (String(profile?.thinkingOptionId ?? "").trim() !== "high") return undefined;
-    const suffixEffort = providerUsesThinkingSuffixes(family) ? splitThinkingSuffix(pinnedModel).effort : null;
-    return suffixEffort ?? (PROVIDERS[family]?.coordinator?.effort ?? "medium");
-  })();
+  const pinnedLeadEffort = keep.effort
+    ? undefined
+    : nonNeonLeadPinEffort(family, pinnedModel, {
+        role: scopedRole,
+        review: opts.review,
+        profileEffort: profile?.thinkingOptionId,
+      });
   // idea-3109 r13 H2: a Lead never takes the mechanical (cheap) rung; it keeps its profile model like normal stakes.
   const leadMechanical = s === "mechanical" && !opts.review && (opts.role ?? profile?.role) === "lead";
   if (s === "normal" || leadMechanical) {
-    if (nonNeonLeadPinEffort) {
-      return { stakes: s, model: undefined, effort: nonNeonLeadPinEffort, reason: "explicit+ladder", apply: true };
+    if (pinnedLeadEffort) {
+      return { stakes: s, model: undefined, effort: pinnedLeadEffort, reason: "explicit+ladder", apply: true };
     }
     return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false };
   }
@@ -146,11 +164,11 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   const keepProfileLeadEffort = Boolean(
     scopedRole === "lead" &&
     profileEffort &&
-    !nonNeonLeadPinEffort &&
+    !pinnedLeadEffort &&
     (!profile?.provider || normalizeProviderFamily(profile.provider) === family),
   );
   const topHigh = !opts.review && !roleDefaultHigh && stakesTier(s) === "top" && rung?.effort === "high";
-  const effort = keep.effort || keepProfileLeadEffort ? undefined : nonNeonLeadPinEffort ?? (topHigh ? "medium" : rung?.effort || undefined);
+  const effort = keep.effort || keepProfileLeadEffort ? undefined : pinnedLeadEffort ?? (topHigh ? "medium" : rung?.effort || undefined);
   if (!model && !effort) return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false, ...(ineligible ? { ineligible: true } : {}) };
   return { stakes: s, model, effort, reason: keep.model || keep.effort ? "explicit+ladder" : "ladder", apply: true };
 }

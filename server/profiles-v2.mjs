@@ -118,9 +118,8 @@ function isUnmodifiedBuiltinCoordinatorSource(src, modeId) {
  * v1 profile list -> v2 roles (one per ROLE_TABLE key). Stored values win; the shipped pack fills a missing source
  * profile; ROLE_TABLE fills the rest. Pure. Returns {roles, sources: {role: {provider: "user"|"pack"|"table"}}}.
  */
-export function buildRolesFromProfiles(profilesInput, { effortPolicy, leadGeminiEffortPolicy } = {}) {
-  const skipRetiredRoleEfforts =
-    effortPolicy === ROLE_EFFORT_POLICY || leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
+export function buildRolesFromProfiles(profilesInput, { leadGeminiEffortPolicy } = {}) {
+  const skipRetiredRoleEfforts = leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
   const user = Array.isArray(profilesInput) ? profilesInput.filter(isObj) : [];
   const pick = (names) => {
     for (const n of names) {
@@ -328,7 +327,7 @@ const RETIRED_COORDINATOR_EFFORT = Object.fromEntries(Object.entries(PROVIDERS)
   .filter(([, p]) => p.coordinator?.retiredEffort).map(([id, p]) => [id, p.coordinator.retiredEffort]));
 const RETIRED_COORDINATOR_ROLE_EFFORTS = Object.fromEntries(Object.entries(PROVIDERS)
   .filter(([, p]) => p.coordinator?.retiredRoleEfforts).map(([id, p]) => [id, p.coordinator.retiredRoleEfforts]));
-function withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy, { profiles, leadGeminiEffortPolicy } = {}) {
+function withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy, { profiles, leadGeminiRoleEffortPolicy } = {}) {
   if ((key !== "lead" && key !== "brainstorm") || !isObj(fill?.modes)) return fill;
   let modes = fill.modes;
   const drop = (fam, effort) => {
@@ -340,7 +339,7 @@ function withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy, { profile
   if (effortPolicy !== MEDIUM_ALL_EFFORT_POLICY && effortPolicy !== ROLE_EFFORT_POLICY) {
     for (const [fam, effort] of Object.entries(RETIRED_COORDINATOR_EFFORT)) drop(fam, effort);
   }
-  if (effortPolicy !== ROLE_EFFORT_POLICY && leadGeminiEffortPolicy !== LEAD_GEMINI_EFFORT_POLICY) {
+  if (effortPolicy !== ROLE_EFFORT_POLICY && leadGeminiRoleEffortPolicy !== LEAD_GEMINI_EFFORT_POLICY) {
     for (const [fam, byRole] of Object.entries(RETIRED_COORDINATOR_ROLE_EFFORTS)) {
       if (!byRole[key]) continue;
       const m = modes[fam];
@@ -356,7 +355,7 @@ function withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy, { profile
   return modes === fill.modes ? fill : { ...fill, modes };
 }
 
-export function normalizeRoles(rawRoles, { profiles, effortPolicy, leadGeminiEffortPolicy } = {}) {
+export function normalizeRoles(rawRoles, { profiles, effortPolicy, leadGeminiEffortPolicy, leadGeminiRoleEffortPolicy } = {}) {
   const src = isObj(rawRoles) ? rawRoles : {};
   const byKey = {};
   for (const [k, v] of Object.entries(src)) {
@@ -379,8 +378,9 @@ export function normalizeRoles(rawRoles, { profiles, effortPolicy, leadGeminiEff
     if (fill?.providersExplicit !== true && Array.isArray(stored) && prior.some(order => order.length === stored.length && order.every((p, i) => p === stored[i]))) {
       fill = { ...fill, providers: def.providers };
     }
-    if (fill === undefined && Array.isArray(profiles)) fill = (built ??= buildRolesFromProfiles(profiles, { effortPolicy, leadGeminiEffortPolicy }).roles)[key];
-    fill = withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy, { profiles, leadGeminiEffortPolicy });
+    const builtFromProfiles = fill === undefined && Array.isArray(profiles);
+    if (builtFromProfiles) fill = (built ??= buildRolesFromProfiles(profiles, { effortPolicy, leadGeminiEffortPolicy }).roles)[key];
+    if (!builtFromProfiles) fill = withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy, { profiles, leadGeminiRoleEffortPolicy });
     out[key] = upgradeStaleRolePrompts(key, normalizeRole(fill, def) ?? normalizeRole({}, def));
   }
   for (const [key, v] of Object.entries(byKey)) {
@@ -430,7 +430,17 @@ export function migrateProfilesData(data) {
     effortPolicy: block.roleEffortPolicy,
     leadGeminiEffortPolicy: block.leadGeminiEffortPolicy,
   });
-  const out = profilesFileBody({ ...block, schemaVersion: PROFILES_SCHEMA_VERSION, roles }, list);
+  const out = profilesFileBody(
+    {
+      ...block,
+      schemaVersion: PROFILES_SCHEMA_VERSION,
+      ...(block.leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY
+        ? { leadGeminiRoleEffortPolicy: LEAD_GEMINI_EFFORT_POLICY }
+        : {}),
+      roles,
+    },
+    list,
+  );
   // Top-level keys profilesFileBody does not know (none today) are kept; a later profiles save drops them, as in v1.
   for (const [k, v] of Object.entries(block)) if (!(k in out)) out[k] = v;
   return { ok: true, changed: true, fromVersion, unmapped, sources, data: out };
@@ -516,6 +526,7 @@ export function loadRoles(filePath) {
   const policy = {
     ...(parsed?.roleEffortPolicy !== undefined ? { effortPolicy: parsed.roleEffortPolicy } : {}),
     ...(parsed?.leadGeminiEffortPolicy !== undefined ? { leadGeminiEffortPolicy: parsed.leadGeminiEffortPolicy } : {}),
+    ...(parsed?.leadGeminiRoleEffortPolicy !== undefined ? { leadGeminiRoleEffortPolicy: parsed.leadGeminiRoleEffortPolicy } : {}),
   };
   if (version >= PROFILES_SCHEMA_VERSION && hasRoles(parsed.roles)) {
     const roles = normalizeRoles(parsed.roles, {

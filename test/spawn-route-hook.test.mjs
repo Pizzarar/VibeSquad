@@ -2538,3 +2538,45 @@ test("M2 regression (rn-51980ef62570): legacy Lead - Gemini with explicit gemini
     }
   }, profiles)();
 });
+
+test("M1 regression (rn-bffe73a090fd): direct owner gemini-4-carbon pin with no caller effort launches at medium on both lead role and legacy Lead - Gemini (shipped and unset effort)", async () => {
+  // 1) Role route ("lead") with shipped Neon high default + direct owner gemini-4-carbon pin (no caller effort).
+  const shippedProfiles = USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-neon", thinkingOptionId: "high" } : p));
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+        const carbon = await h.spawn({ provider: A, model: "gemini-4-carbon" }, { labels: LABELS("lead", { role: "lead", stakes }) });
+        assert.deepEqual(landed(carbon), row(A, "gemini-4-carbon", "medium", "accept-edits"), `lead role carbon stakes=${stakes}`);
+        const neon = await h.spawn({ provider: A, model: "gemini-4-neon" }, { labels: LABELS("lead", { role: "lead", stakes }) });
+        assert.deepEqual(landed(neon), row(A, "gemini-4-neon", "high", "accept-edits"), `lead role neon stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, shippedProfiles)();
+
+  // 2) Legacy ("Lead - Gemini") AND role route ("lead") with NO saved profile effort + direct owner gemini-4-carbon pin.
+  const unsetProfiles = USER_PROFILES.map((p) => {
+    if (p.name !== "Lead - Gemini") return p;
+    const { thinkingOptionId: _omit, ...rest } = p;
+    return { ...rest, model: "gemini-4-neon" };
+  });
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+        const legacyCarbon = await h.spawn({ provider: A, model: "gemini-4-carbon" }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) });
+        assert.deepEqual(landed(legacyCarbon), row(A, "gemini-4-carbon", "medium", "accept-edits"), `legacy unset carbon stakes=${stakes}`);
+        const roleCarbon = await h.spawn({ provider: A, model: "gemini-4-carbon" }, { labels: LABELS("lead", { role: "lead", stakes }) });
+        assert.deepEqual(landed(roleCarbon), row(A, "gemini-4-carbon", "medium", "accept-edits"), `role unset carbon stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, unsetProfiles)();
+});

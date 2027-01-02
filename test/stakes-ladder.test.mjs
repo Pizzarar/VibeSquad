@@ -160,6 +160,7 @@ test("M1/M2 regression (rn-42805ebb2c1a): legacy Tier A lead preserves saved low
 
 test("M2 regression (rn-51980ef62570): non-Neon model pin on Neon Lead - Gemini profile does not inherit high effort", () => {
   const neonLeadProfile = { role: "lead", provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: "high" };
+  const unsetEffortProfile = { role: "lead", provider: "antigravity-cli", model: "gemini-4-neon" };
   for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
     const carbon = resolveStakesRoute(
       "antigravity-cli",
@@ -170,6 +171,16 @@ test("M2 regression (rn-51980ef62570): non-Neon model pin on Neon Lead - Gemini 
     );
     assert.equal(carbon.apply, true, stakes);
     assert.equal(carbon.effort, "medium", `${stakes} carbon pin on Neon profile should resolve medium`);
+
+    const carbonUnset = resolveStakesRoute(
+      "antigravity-cli",
+      unsetEffortProfile,
+      stakes,
+      { model: true },
+      { ladder: DEFAULT_STAKES_LADDER, role: "lead", pinnedModel: "gemini-4-carbon" },
+    );
+    assert.equal(carbonUnset.apply, true, `${stakes} carbon pin with unset profile effort should apply`);
+    assert.equal(carbonUnset.effort, "medium", `${stakes} carbon pin with unset profile effort should resolve medium`);
 
     const carbonHigh = resolveStakesRoute(
       "antigravity-cli",

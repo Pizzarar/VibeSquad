@@ -86,7 +86,7 @@ import { availableCheapModel, availableSpawnModel, effectiveModelMode, effective
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
-import { loadTierLadder, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
+import { loadTierLadder, nonNeonLeadPinEffort, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
 import { GEMINI_CHEAP_MODEL, migrateModelId, migrateProviderModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
@@ -873,9 +873,7 @@ export function loadStoredProfiles(): StoredProfile[] {
       // idea-3109 r15 H2: remember the saved model before the cosmetic Lead upgrades below rewrite the in-memory copy.
       for (const p of normalized) if (p && typeof p === "object") SAVED_PROFILE_MODEL.set(p, String(p.model ?? ""));
       upgradeLeadGeminiDefault(normalized);
-      const leadGeminiMigrated =
-        parsed?.leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY ||
-        parsed?.roleEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
+      const leadGeminiMigrated = parsed?.leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
       if (!leadGeminiMigrated) upgradeLeadGeminiEffortDefault(normalized);
       upgradeLeadCodexDefault(normalized);
       upgradePrecheckFlashDefault(normalized);
@@ -7066,6 +7064,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;
             if (keepEffort) next.thinkingOptionId = callerEffort;
+            else if (keepModel && roleRoute && !callerEffort) {
+              const admittedEffort = nonNeonLeadPinEffort(finalFamily, callerModel, {
+                role: roleRoute.route.role,
+                review: reviewSpawn,
+                profileEffort: next.thinkingOptionId,
+              });
+              if (admittedEffort) next.thinkingOptionId = admittedEffort;
+            }
             changed = true;
             const at = Date.now();
             ladderSpawns.set(`${title}::${cwd}`, at);
