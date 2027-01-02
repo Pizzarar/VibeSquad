@@ -1632,6 +1632,7 @@ export function FloorView({
             onAskOverlord={onAskOverlord ? (text) => onAskOverlord(text) : undefined}
             suiteMatch={splitSuiteMatch}
             suiteLastKnown={!suiteFeed.live || disconnected}
+            squad={projectId || null}
           />
         )}
         {supervision && (
