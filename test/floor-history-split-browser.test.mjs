@@ -1060,9 +1060,16 @@ test("Floor history split browser matrix: busy, quiet, 137-item inventory, narro
       assert.match(classicText, /Unknown 3/, "only empty + 2 shared remain Unknown (no stale Unknown)");
 
       // Switch back to Split Floor: verify recovered badges and zero stale UNKNOWN on scoped rows.
+      // Held items fold into the collapsed Paused / blocked backlog drawer by default and remain 1-click expandable.
       await page.getByTestId("floor-page-split").click();
       await page.getByTestId("floor-split-now").waitFor({ state: "visible", timeout: 10_000 });
       const freshComing = page.getByTestId("floor-split-coming");
+      const backlogToggle = freshComing.getByTestId("floor-coming-backlog-toggle");
+      await backlogToggle.waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(await backlogToggle.getAttribute("aria-expanded"), "false");
+      assert.match(await backlogToggle.innerText(), /Paused \/ blocked backlog \(1\)/);
+      await backlogToggle.click();
+      assert.equal(await backlogToggle.getAttribute("aria-expanded"), "true");
       assert.match(await freshComing.getByTestId("floor-oc-work:wrk-held").innerText(), /HELD/);
       assert.doesNotMatch(await freshComing.getByTestId("floor-oc-work:wrk-held").innerText(), /UNKNOWN/);
       assert.match(await freshComing.getByTestId("floor-oc-work:wrk-ready").innerText(), /NEXT/);

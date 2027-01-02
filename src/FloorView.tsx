@@ -744,8 +744,9 @@ export function FloorView({
         changedKeys,
         agentsById: suiteRoster.byId,
         workItems: status?.work,
+        views,
       }),
-    [model, promises, projectId, proposalsUnavailable, disconnected, lastSyncedMs, minuteBucket, restoredHistoryKeys, changedKeys, suiteRoster.byId, status?.work],
+    [model, promises, projectId, proposalsUnavailable, disconnected, lastSyncedMs, minuteBucket, restoredHistoryKeys, changedKeys, suiteRoster.byId, status?.work, views],
   );
   const splitHistoryUnknown = splitModel.disconnected && splitModel.counts.historyConfirmed === 0 && splitModel.recent.length === 0;
   const lastSyncedLabel = formatSyncAge(lastSyncedMs, now, disconnected);
@@ -1425,10 +1426,13 @@ export function FloorView({
               className={`floor-split-tab${floorPage === "split" ? " is-active" : ""}`}
               data-testid="floor-page-split"
               aria-pressed={floorPage === "split"}
+              title={splitModel.counts.currentTotal > splitModel.counts.activeOpenTotal
+                ? `${splitModel.counts.activeOpenTotal} active · ${splitModel.counts.currentTotal - splitModel.counts.activeOpenTotal} folded`
+                : undefined}
               onClick={() => changeFloorPage("split")}
             >
               <span>Floor</span>
-              <span className="floor-split-tab-count">{splitModel.counts.currentTotal}</span>
+              <span className="floor-split-tab-count">{splitModel.counts.activeOpenTotal}</span>
             </button>
             <button
               type="button"
@@ -1478,33 +1482,42 @@ export function FloorView({
           </nav>
         </div>
         <div className="floor-head-right">
-          {showSplitFloor && (
-            <span className="floor-split-summary-pills" data-testid="floor-split-counts">
-              <span><strong>{splitModel.counts.currentTotal}</strong> open</span>
-              <span>=</span>
-              <span><strong>{splitModel.counts.now}</strong> now</span>
-              <span>·</span>
-              <span><strong>{splitModel.counts.coming}</strong> coming</span>
-              {splitModel.counts.recentToVerify > 0 && (
-                <>
-                  <span>·</span>
-                  <span><strong>{splitModel.counts.recentToVerify}</strong> to verify</span>
-                </>
-              )}
-              {splitModel.counts.recentRestored > 0 && (
-                <>
-                  <span>·</span>
-                  <span><strong>{splitModel.counts.recentRestored}</strong> restored</span>
-                </>
-              )}
-              {splitModel.proposalsUnavailable && (
-                <>
-                  <span>·</span>
-                  <span data-testid="floor-split-proposals-pill">proposals <strong>—</strong></span>
-                </>
-              )}
-            </span>
-          )}
+          {showSplitFloor && (() => {
+            const foldedTotal = Math.max(0, splitModel.counts.currentTotal - splitModel.counts.activeOpenTotal);
+            return (
+              <span className="floor-split-summary-pills" data-testid="floor-split-counts">
+                <span><strong>{splitModel.counts.activeOpenTotal}</strong> open</span>
+                <span>=</span>
+                <span><strong>{splitModel.counts.nowActive}</strong> now</span>
+                <span>·</span>
+                <span><strong>{splitModel.counts.comingActive}</strong> coming</span>
+                {splitModel.counts.recentFreshToVerify > 0 && (
+                  <>
+                    <span>·</span>
+                    <span><strong>{splitModel.counts.recentFreshToVerify}</strong> to verify</span>
+                  </>
+                )}
+                {splitModel.counts.recentRestored > 0 && (
+                  <>
+                    <span>·</span>
+                    <span><strong>{splitModel.counts.recentRestored}</strong> restored</span>
+                  </>
+                )}
+                {foldedTotal > 0 && (
+                  <>
+                    <span>·</span>
+                    <span data-testid="floor-split-folded-pill"><strong>{foldedTotal}</strong> folded</span>
+                  </>
+                )}
+                {splitModel.proposalsUnavailable && (
+                  <>
+                    <span>·</span>
+                    <span data-testid="floor-split-proposals-pill">proposals <strong>—</strong></span>
+                  </>
+                )}
+              </span>
+            );
+          })()}
           {showClassicFloor && fuel && (
             <div
               className="floor-fuel"

@@ -1365,9 +1365,23 @@ export function buildFeatureTimeline({ status, projectId, pending, views, now, h
     if (!set) { set = new Set(); laneNextLaneCounts.set(uid, set); }
     set.add(l);
   }
+  // Dead non-landed TASKS.json statuses never belong in Coming or feature map tiles.
+  // ("done" stays in comingOut for groupFeatures/mapTiles and is excluded from Next/Coming in floorLogic.ts.)
+  const TERMINAL_DEAD_COMING_STATES = new Set([
+    "superseded",
+    "cancelled",
+    "canceled",
+    "dropped",
+    "obsolete",
+    "archived",
+    "completed",
+  ]);
   for (const i of comingItems) {
     // Work already under way is not coming: a laneNext unit with status "running" only names a running row (via labels.unit).
-    if (i.source === "laneNext" && low(clean(i.state)) === "running") continue;
+    // Terminal-dead TASKS.json / coming statuses never belong in Coming.
+    const comingState = low(clean(i.state));
+    if (i.source === "laneNext" && comingState === "running") continue;
+    if (comingState && TERMINAL_DEAD_COMING_STATES.has(comingState)) continue;
     const entry = i.source === "promise" ? promiseOf(i.workId) : undefined;
     // Promise record state: "landed" is done. Any promise whose row is already on the page (via its promise:<id> row,
     // a linked worker's vs.promise-ref, or one of its workIds) is dropped from coming/approved, whatever its recorded state.

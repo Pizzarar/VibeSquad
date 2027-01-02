@@ -382,6 +382,52 @@
   min-width: 0;
 }
 
+/* Compact collapsible signal-cleanup drawers (Stale / stopped, Paused / blocked backlog, Older outcomes) */
+.floor-split-fold {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.floor-split-fold-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px dashed var(--fl-line);
+  background: var(--fl-bg);
+  color: var(--fl-muted);
+  font-family: var(--fl-font-mono);
+  font-size: var(--fl-fs-xs);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.floor-split-fold-toggle:hover {
+  color: var(--fl-text);
+  border-color: var(--fl-cyan);
+  background: var(--fl-panel);
+}
+
+.floor-split-fold-toggle:focus-visible {
+  outline: 2px solid var(--fl-focus);
+  outline-offset: -2px;
+}
+
+.floor-split-fold-chev {
+  display: inline-block;
+  width: 10px;
+  flex: none;
+  text-align: center;
+}
+
+.floor-split-fold-list {
+  min-width: 0;
+}
+
 /* Outcome Card */
 .floor-oc-card {
   position: relative;

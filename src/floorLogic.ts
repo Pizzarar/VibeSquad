@@ -1065,11 +1065,26 @@ const NON_READY_WORK_STATE_SET = new Set([
   "canceled",
   "retired",
 ]);
+/** Terminal-dead TASKS.json / unit statuses that must never appear in Coming. */
+export const TERMINAL_DEAD_TASK_STATES = new Set([
+  "superseded",
+  "cancelled",
+  "canceled",
+  "dropped",
+  "obsolete",
+  "archived",
+  "done",
+  "completed",
+]);
+export function isTerminalDeadTaskState(state: unknown): boolean {
+  const st = low(state);
+  return Boolean(st && TERMINAL_DEAD_TASK_STATES.has(st));
+}
 // Terminal/active/failure states that never belong in Next at all.
 // Held, parked, paused, owner-waiting, dependency-blocked, and unknown states DO stay in the Next split
 // (outside Ready) so nothing is silently dropped or miscounted as Ready.
 const EXCLUDED_FROM_NEXT_SPLIT_STATE_SET = new Set([
-  "done",
+  ...TERMINAL_DEAD_TASK_STATES,
   "live",
   "landed",
   "merged",
@@ -1082,11 +1097,8 @@ const EXCLUDED_FROM_NEXT_SPLIT_STATE_SET = new Set([
   "started",
   "evidence-ready",
   "built",
-  "cancelled",
-  "canceled",
   "retired",
   "closed",
-  "superseded",
   "failed",
   "error",
   "errored",
@@ -2540,7 +2552,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
   const promisesWithOpenWork = new Set<string>();
   for (const w of worksById.values()) {
     const st = low(w.state);
-    if (st === "done" || st === "cancelled" || st === "canceled" || st === "retired") continue;
+    if (TERMINAL_DEAD_TASK_STATES.has(st) || st === "retired") continue;
     if (w.publish?.state === "published" || w.retired?.outcome === "merged") continue;
     const pid = normPromiseKey(w.promiseRef);
     if (pid) promisesWithOpenWork.add(pid);
@@ -3973,7 +3985,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       const wm = w as SchedulerWork & { superseded?: boolean };
       if (wm.superseded === true || w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
       const wst = low(w.state);
-      if (wst === "done" || wst === "cancelled" || wst === "canceled" || wst === "retired" || wst === "landed") return true;
+      if (TERMINAL_DEAD_TASK_STATES.has(wst) || wst === "retired" || wst === "landed") return true;
       return false;
     }
     const hits = [...(historyIndex.byWorkId.get(wid) ?? []), ...(historyIndex.byUnit.get(wid) ?? [])];

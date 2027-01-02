@@ -678,7 +678,9 @@ export function FloorHistorySplitView({
 }: FloorHistorySplitViewProps) {
   const [allFilter, setAllFilter] = useState<AllFilter>("all");
   const [allQuery, setAllQuery] = useState("");
-  const [recentExpanded, setRecentExpanded] = useState(false);
+  const [nowStaleExpanded, setNowStaleExpanded] = useState(false);
+  const [comingBacklogExpanded, setComingBacklogExpanded] = useState(false);
+  const [recentOlderExpanded, setRecentOlderExpanded] = useState(false);
   const [jumpHighlightId, setJumpHighlightId] = useState<string | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const nowBodyRef = useRef<HTMLDivElement | null>(null);
@@ -740,20 +742,22 @@ export function FloorHistorySplitView({
 
   const selectedItem = selectedId ? data.byId[selectedId] ?? null : null;
   const nowJumpIds = useMemo(() => ({
-    failed: data.now.filter(it => it.nowKind === "failed" || it.blocker?.kind === "failed").map(it => it.id),
-    blocked: data.now.filter(it => it.nowKind === "blocked" || it.blocker?.kind === "blocked").map(it => it.id),
-    stalled: data.now.filter(it => it.nowKind === "stalled" || it.blocker?.kind === "stalled").map(it => it.id),
-    held: data.now.filter(it => it.nowKind === "held" || it.blocker?.kind === "held").map(it => it.id),
-    waiting: data.now.filter(it => it.nowKind === "waiting" || it.blocker?.kind === "waiting").map(it => it.id),
-    superseded: data.now.filter(it => it.nowKind === "superseded" || it.blocker?.kind === "superseded").map(it => it.id),
-  }), [data.now]);
+    failed: data.nowActive.filter(it => it.nowKind === "failed" || it.blocker?.kind === "failed").map(it => it.id),
+    blocked: data.nowActive.filter(it => it.nowKind === "blocked" || it.blocker?.kind === "blocked").map(it => it.id),
+    stalled: data.nowActive.filter(it => it.nowKind === "stalled" || it.blocker?.kind === "stalled").map(it => it.id),
+    held: data.nowActive.filter(it => it.nowKind === "held" || it.blocker?.kind === "held").map(it => it.id),
+    waiting: data.nowActive.filter(it => it.nowKind === "waiting" || it.blocker?.kind === "waiting").map(it => it.id),
+    superseded: data.nowActive.filter(it => it.nowKind === "superseded" || it.blocker?.kind === "superseded").map(it => it.id),
+  }), [data.nowActive]);
   const nowEmpty = data.now.length === 0;
   const comingEmpty = data.coming.length === 0;
   const recentTodayConfirmedCount = data.recent.filter(it => it.historyEligible && !it.restoredFromHistory).length;
   const historyUnknown = data.disconnected && data.counts.historyConfirmed === 0 && data.recent.length === 0;
-  const baseComingMeta = data.counts.unplacedPromises > 0
-    ? `${data.counts.comingQueued} queued · ${data.counts.unplacedPromises} unplaced`
-    : `${data.counts.coming} queued`;
+  const baseComingMeta = data.counts.comingBacklog > 0
+    ? `${data.counts.comingActive} upcoming · ${data.counts.comingBacklog} paused/blocked`
+    : data.counts.unplacedPromises > 0
+      ? `${data.counts.comingQueued} queued · ${data.counts.unplacedPromises} unplaced`
+      : `${data.counts.coming} queued`;
   const comingMeta = data.proposalsUnavailable
     ? `${baseComingMeta} · proposals — (not loaded)`
     : baseComingMeta;
@@ -840,8 +844,9 @@ export function FloorHistorySplitView({
                 <div className="floor-split-col-head">
                   <h2 className="floor-split-col-title">Now</h2>
                   <span className="floor-split-col-meta" data-testid="floor-split-now-meta">
-                    <span>{`${data.counts.now} active`}</span>
+                    <span>{`${data.counts.nowActive} active`}</span>
                     {data.counts.moving > 0 && <span>{` · ${data.counts.moving} moving`}</span>}
+                    {data.counts.nowStale > 0 && <span>{` · ${data.counts.nowStale} stale`}</span>}
                     {nowJumpIds.failed.length > 0 && (
                       <>
                         <span> · </span>
@@ -954,14 +959,14 @@ export function FloorHistorySplitView({
                         </div>
                       )}
 
-                      {data.activeAndBlockers.length > 0 && (
+                      {data.activeNowAndBlockers.length > 0 && (
                         <div className="floor-split-sub" data-testid="floor-split-active">
                           <div className="floor-split-sub-head">
                             <span>Active &amp; blockers</span>
-                            <span>{data.activeAndBlockers.length}</span>
+                            <span>{data.activeNowAndBlockers.length}</span>
                           </div>
                           <ul className="floor-split-list">
-                            {data.activeAndBlockers.map(it => (
+                            {data.activeNowAndBlockers.map(it => (
                               <OutcomeCard
                                 key={it.id}
                                 item={it}
@@ -976,14 +981,14 @@ export function FloorHistorySplitView({
                         </div>
                       )}
 
-                      {data.now.filter(it => it.nowKind === "built-unverified").length > 0 && (
+                      {data.nowActive.filter(it => it.nowKind === "built-unverified").length > 0 && (
                         <div className="floor-split-sub" data-testid="floor-split-verify">
                           <div className="floor-split-sub-head is-verify">
                             <span>Built · awaiting verification</span>
-                            <span>{data.now.filter(it => it.nowKind === "built-unverified").length}</span>
+                            <span>{data.nowActive.filter(it => it.nowKind === "built-unverified").length}</span>
                           </div>
                           <ul className="floor-split-list">
-                            {data.now.filter(it => it.nowKind === "built-unverified").map(it => (
+                            {data.nowActive.filter(it => it.nowKind === "built-unverified").map(it => (
                               <OutcomeCard
                                 key={it.id}
                                 item={it}
@@ -994,6 +999,44 @@ export function FloorHistorySplitView({
                               />
                             ))}
                           </ul>
+                        </div>
+                      )}
+
+                      {data.nowActive.length === 0 && data.nowStale.length > 0 && (
+                        <div className="floor-split-empty" data-testid="floor-split-now-quiet">
+                          {data.disconnected
+                            ? "Stale data · no active items cached."
+                            : "Quiet · nothing actively moving right now."}
+                        </div>
+                      )}
+
+                      {data.nowStale.length > 0 && (
+                        <div className="floor-split-fold" data-testid="floor-now-stale-drawer">
+                          <button
+                            type="button"
+                            className="floor-split-fold-toggle"
+                            data-testid="floor-now-stale-toggle"
+                            aria-expanded={nowStaleExpanded}
+                            onClick={() => setNowStaleExpanded(v => !v)}
+                          >
+                            <span className="floor-split-fold-chev" aria-hidden="true">{nowStaleExpanded ? "▾" : "▸"}</span>
+                            <span>{`Stale / stopped (${data.nowStale.length})`}</span>
+                          </button>
+                          {nowStaleExpanded && (
+                            <ul className="floor-split-list floor-split-fold-list" data-testid="floor-now-stale-list">
+                              {data.nowStale.map(it => (
+                                <OutcomeCard
+                                  key={it.id}
+                                  item={it}
+                                  activityNow={activityNow}
+                                  selected={selectedId === it.id}
+                                  highlighted={jumpHighlightId === it.id}
+                                  onSelect={id => onSelect(selectedId === id ? null : id)}
+                                  onOpenDecide={onOpenDecide}
+                                />
+                              ))}
+                            </ul>
+                          )}
                         </div>
                       )}
                     </>
@@ -1021,19 +1064,56 @@ export function FloorHistorySplitView({
                       Nothing queued or unplaced.
                     </div>
                   ) : (
-                    <ul className="floor-split-list">
-                      {data.coming.map(it => (
-                        <OutcomeCard
-                          key={it.id}
-                          item={it}
-                          activityNow={activityNow}
-                          selected={selectedId === it.id}
-                          onSelect={id => onSelect(selectedId === id ? null : id)}
-                          onOpenDecide={onOpenDecide}
-                          compact
-                        />
-                      ))}
-                    </ul>
+                    <>
+                      {data.comingActive.length > 0 ? (
+                        <ul className="floor-split-list" data-testid="floor-coming-active-list">
+                          {data.comingActive.map(it => (
+                            <OutcomeCard
+                              key={it.id}
+                              item={it}
+                              activityNow={activityNow}
+                              selected={selectedId === it.id}
+                              onSelect={id => onSelect(selectedId === id ? null : id)}
+                              onOpenDecide={onOpenDecide}
+                              compact
+                            />
+                          ))}
+                        </ul>
+                      ) : (
+                        <div className="floor-split-empty" data-testid="floor-split-coming-quiet">
+                          No active upcoming work queued.
+                        </div>
+                      )}
+                      {data.comingBacklog.length > 0 && (
+                        <div className="floor-split-fold" data-testid="floor-coming-backlog-drawer">
+                          <button
+                            type="button"
+                            className="floor-split-fold-toggle"
+                            data-testid="floor-coming-backlog-toggle"
+                            aria-expanded={comingBacklogExpanded}
+                            onClick={() => setComingBacklogExpanded(v => !v)}
+                          >
+                            <span className="floor-split-fold-chev" aria-hidden="true">{comingBacklogExpanded ? "▾" : "▸"}</span>
+                            <span>{`Paused / blocked backlog (${data.comingBacklog.length})`}</span>
+                          </button>
+                          {comingBacklogExpanded && (
+                            <ul className="floor-split-list floor-split-fold-list" data-testid="floor-coming-backlog-list">
+                              {data.comingBacklog.map(it => (
+                                <OutcomeCard
+                                  key={it.id}
+                                  item={it}
+                                  activityNow={activityNow}
+                                  selected={selectedId === it.id}
+                                  onSelect={id => onSelect(selectedId === id ? null : id)}
+                                  onOpenDecide={onOpenDecide}
+                                  compact
+                                />
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                    </>
                   )}
                 </SplitColBody>
               </section>
@@ -1075,36 +1155,69 @@ export function FloorHistorySplitView({
                 </div>
               ) : (
                 <>
-                  <div className="floor-split-recent-grid">
-                    {(recentExpanded ? data.recent : data.recent.slice(0, 6)).map(it => (
+                  {data.recentFresh.length > 0 ? (
+                    <div className="floor-split-recent-grid" data-testid="floor-recent-fresh-grid">
+                      {data.recentFresh.map(it => (
+                        <button
+                          type="button"
+                          key={it.id}
+                          data-testid={`floor-recent-${it.id}`}
+                          className="floor-split-recent-chip"
+                          onClick={() => onSelect(selectedId === it.id ? null : it.id)}
+                        >
+                          <span className="floor-split-recent-chip-main">
+                            <span className="floor-split-recent-chip-title" title={it.title}>{it.title}</span>
+                            <span className="floor-split-recent-chip-sub">
+                              {[it.timeLabel, it.restoredFromHistory ? "kept on Floor" : it.historyEligible ? "" : it.step].filter(Boolean).join(" · ") || "—"}
+                            </span>
+                          </span>
+                          <span className={`floor-oc-pill ${pillToneClass(it)}`}>
+                            {it.badge}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="floor-split-empty" data-testid="floor-recent-quiet">
+                      No outcomes in the last 24h.
+                    </div>
+                  )}
+                  {data.recentOlder.length > 0 && (
+                    <div className="floor-split-fold" data-testid="floor-recent-older-drawer">
                       <button
                         type="button"
-                        key={it.id}
-                        data-testid={`floor-recent-${it.id}`}
-                        className="floor-split-recent-chip"
-                        onClick={() => onSelect(selectedId === it.id ? null : it.id)}
+                        className="floor-split-fold-toggle"
+                        data-testid="floor-recent-older-toggle"
+                        aria-expanded={recentOlderExpanded}
+                        onClick={() => setRecentOlderExpanded(v => !v)}
                       >
-                        <span className="floor-split-recent-chip-main">
-                          <span className="floor-split-recent-chip-title" title={it.title}>{it.title}</span>
-                          <span className="floor-split-recent-chip-sub">
-                            {[it.timeLabel, it.restoredFromHistory ? "kept on Floor" : it.historyEligible ? "" : it.step].filter(Boolean).join(" · ") || "—"}
-                          </span>
-                        </span>
-                        <span className={`floor-oc-pill ${pillToneClass(it)}`}>
-                          {it.badge}
-                        </span>
+                        <span className="floor-split-fold-chev" aria-hidden="true">{recentOlderExpanded ? "▾" : "▸"}</span>
+                        <span>{`Older outcomes (${data.recentOlder.length})`}</span>
                       </button>
-                    ))}
-                  </div>
-                  {data.recent.length > 6 && (
-                    <button
-                      type="button"
-                      className="floor-btn"
-                      data-testid="floor-recent-expand"
-                      onClick={() => setRecentExpanded(v => !v)}
-                    >
-                      {recentExpanded ? "Show fewer recent" : `Show all ${data.recent.length} recent outcomes`}
-                    </button>
+                      {recentOlderExpanded && (
+                        <div className="floor-split-recent-grid floor-split-fold-list" data-testid="floor-recent-older-list">
+                          {data.recentOlder.map(it => (
+                            <button
+                              type="button"
+                              key={it.id}
+                              data-testid={`floor-recent-${it.id}`}
+                              className="floor-split-recent-chip"
+                              onClick={() => onSelect(selectedId === it.id ? null : it.id)}
+                            >
+                              <span className="floor-split-recent-chip-main">
+                                <span className="floor-split-recent-chip-title" title={it.title}>{it.title}</span>
+                                <span className="floor-split-recent-chip-sub">
+                                  {[it.timeLabel, it.restoredFromHistory ? "kept on Floor" : it.historyEligible ? "" : it.step].filter(Boolean).join(" · ") || "—"}
+                                </span>
+                              </span>
+                              <span className={`floor-oc-pill ${pillToneClass(it)}`}>
+                                {it.badge}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   )}
                 </>
               )}

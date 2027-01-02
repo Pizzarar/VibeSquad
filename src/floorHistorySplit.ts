@@ -15,6 +15,7 @@ import {
   formatLastActiveLabel,
   indexFloorTilesForStaleCheck,
   isComingRowStaleOnFinishedTiles,
+  isTerminalDeadTaskState,
   type FloorMapTile,
   type FloorModel,
   type FloorMovingCard,
@@ -26,7 +27,17 @@ import { formatDurationShort, startOfTodayEtMs } from "./featureTimelineTiming.t
 import type { AgentPermissionRequest, PaseoAgent } from "./agentTypes.ts";
 import type { FeaturePiece } from "./featureGroups.ts";
 import type { ActionableItem } from "./featureTimelineLogic.ts";
+import { isHiddenLane, type TeamView } from "./teams.ts";
 import type { TimelinePromise } from "./timelinePromiseLogic.ts";
+
+/** Idle/stopped threshold after which non-moving Now items with no running worker fold into Stale / stopped. */
+export const FLOOR_NOW_STALE_MS = 2 * 60 * 60 * 1000;
+/** Freshness window for Recent outcomes shown upfront before folding into Older outcomes. */
+export const FLOOR_RECENT_FRESH_MS = 24 * 60 * 60 * 1000;
+/** Default visible cap for fresh Recent outcomes before folding overflow into Older outcomes. */
+export const FLOOR_RECENT_VISIBLE_CAP = 8;
+/** Default visible cap for active Coming items before folding overflow backlog into Paused / blocked backlog. */
+export const FLOOR_COMING_ACTIVE_CAP = 12;
 
 export type FloorSplitTab = "split" | "history" | "all" | "classic" | "map" | "supervision";
 
@@ -169,6 +180,10 @@ export type FloorHistorySplitCounts = {
   /** Distinct open outcomes (now + coming + recentToVerify + recentRestored), separate from allTotal. */
   currentTotal: number;
   now: number;
+  /** Active/fresh Now items pinned above the Stale / stopped drawer. */
+  nowActive: number;
+  /** Stale/stopped/errored Now items (>2h idle, no running worker, no owner ask) folded by default. */
+  nowStale: number;
   ownerAsks: number;
   /** Verified failures only (failed review/verdict, failed run, or failed restart/verify). */
   leadFailures: number;
@@ -180,16 +195,28 @@ export type FloorHistorySplitCounts = {
   moving: number;
   builtAwaitingVerification: number;
   coming: number;
+  /** Active upcoming Coming items shown upfront (non-held, active lanes, up to visible cap). */
+  comingActive: number;
+  /** Paused/held/blocked/dormant-lane/overflow Coming items folded by default. */
+  comingBacklog: number;
   /** Queued Coming cards excluding unplaced promises (comingQueued + unplacedPromises === coming). */
   comingQueued: number;
   unplacedPromises: number;
   recentOutcomes: number;
+  /** Fresh Recent outcomes shown upfront (restored or within 24h, up to visible cap). */
+  recentFresh: number;
+  /** Older/overflow Recent outcomes folded into Older outcomes (N). */
+  recentOlder: number;
   /** Unverified items shown in Recent (disjoint from now and coming). */
   recentToVerify: number;
+  /** Fresh unverified items shown upfront in Recent. */
+  recentFreshToVerify: number;
   /** Restored items shown in Recent (disjoint from now, coming, and recentToVerify). */
   recentRestored: number;
   /** Disjoint Recent count not already counted in Now, Coming, or History (recentToVerify + recentRestored). */
   recentDisjoint: number;
+  /** Active open count excluding folded stale/paused/older items (nowActive + comingActive + recentFreshToVerify + recentRestored). */
+  activeOpenTotal: number;
   /** Confirmed today items echoed in Recent (already counted in historyConfirmed, never double-counted). */
   recentTodayConfirmed: number;
   historyConfirmed: number;
@@ -205,11 +232,25 @@ export type FloorHistorySplitCounts = {
 
 export type FloorHistorySplitModel = {
   now: FloorOutcomeItem[];
+  /** Active/fresh Now items pinned upfront (owner asks, moving/checking/rework, fresh blockers, built-unverified). */
+  nowActive: FloorOutcomeItem[];
+  /** Stale/stopped/errored Now items (>2h idle, no running worker, no owner ask) folded behind Stale / stopped (N). */
+  nowStale: FloorOutcomeItem[];
   ownerAsks: FloorOutcomeItem[];
   activeAndBlockers: FloorOutcomeItem[];
+  /** Active & fresh blockers in Now (activeAndBlockers minus nowStale). */
+  activeNowAndBlockers: FloorOutcomeItem[];
   builtUnverified: FloorOutcomeItem[];
   coming: FloorOutcomeItem[];
+  /** Active upcoming Coming items shown upfront. */
+  comingActive: FloorOutcomeItem[];
+  /** Paused/held/blocked/dormant-lane/overflow Coming items folded behind Paused / blocked backlog (N). */
+  comingBacklog: FloorOutcomeItem[];
   recent: FloorOutcomeItem[];
+  /** Fresh Recent outcomes shown upfront (restored or within 24h, up to cap). */
+  recentFresh: FloorOutcomeItem[];
+  /** Older/overflow Recent outcomes folded behind Older outcomes (N). */
+  recentOlder: FloorOutcomeItem[];
   history: FloorOutcomeItem[];
   all: FloorOutcomeItem[];
   byId: Record<string, FloorOutcomeItem>;
@@ -264,6 +305,8 @@ export type FloorHistorySplitInput = {
   agentsById?: ReadonlyMap<string, FloorSplitAgentMeta>;
   /** Optional scheduler work records for blockReason / created/updated age enrichment. */
   workItems?: readonly FloorSplitWorkMeta[];
+  /** Optional team/lane views so hidden, HELD, or paused lanes fold into the Coming backlog drawer. */
+  views?: readonly TeamView[];
 };
 
 const clean = (v: unknown): string => (typeof v === "string" ? v.trim().replace(/\s+/g, " ") : "");
@@ -559,6 +602,155 @@ function buildPromiseIndex(promises: readonly TimelinePromise[] | undefined) {
 }
 
 const GENERIC_PERMISSION_RE = /^\d+\s+permission\s+requests?(?:\(s\))?$/i;
+
+const DURATION_TOKEN_RE = /(\d+)\s*(d|day|days|h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds)\b/gi;
+const PAUSED_LANE_RE = /\b(?:held|paused|dormant|parked|archived)\b/i;
+const PAUSED_TITLE_RE = /^\[?\s*(?:held|paused|dormant)\s*\]?(?:[:\s–—-]|$)/i;
+
+function parseDurationMs(text: string | null | undefined): number | null {
+  const s = clean(text);
+  if (!s) return null;
+  let total = 0;
+  let matched = false;
+  DURATION_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = DURATION_TOKEN_RE.exec(s)) !== null) {
+    const val = Number(m[1]);
+    if (!Number.isFinite(val)) continue;
+    const unit = m[2].toLowerCase();
+    matched = true;
+    if (unit.startsWith("d")) total += val * 86_400_000;
+    else if (unit.startsWith("h")) total += val * 3_600_000;
+    else if (unit.startsWith("m")) total += val * 60_000;
+    else total += val * 1_000;
+  }
+  return matched ? total : null;
+}
+
+function buildPausedOrHiddenLaneSet(views: readonly TeamView[] | undefined, projectId: string | undefined): Set<string> {
+  const set = new Set<string>();
+  const projLow = low(projectId);
+  for (const v of views ?? []) {
+    if (projLow && low(v.team?.id) !== projLow) continue;
+    for (const l of v.lanes ?? []) {
+      const lane = l?.lane;
+      if (!lane) continue;
+      const lid = low(lane.id);
+      const lname = clean(lane.name);
+      if (isHiddenLane(v.team, lane) || PAUSED_LANE_RE.test(lname)) {
+        if (lid) set.add(lid);
+        if (lname) set.add(low(lname));
+      }
+    }
+  }
+  return set;
+}
+
+function hasOpenOwnerAskItem(item: FloorOutcomeItem): boolean {
+  return item.nowKind === "owner-ask" || item.canDecide || item.blocker?.ownerActionRequired === true;
+}
+
+function hasRunningWorkerItem(
+  item: FloorOutcomeItem,
+  agentsById: ReadonlyMap<string, FloorSplitAgentMeta> | undefined,
+): boolean {
+  if (item.motion === "moving") return true;
+  if (item.nowKind === "building" || item.nowKind === "checking" || item.nowKind === "rework") return true;
+  if (!agentsById) return false;
+  const ids = item.agentId ? [item.agentId, ...item.rawIds.agentIds] : item.rawIds.agentIds;
+  for (const aid of ids) {
+    if (aid && low(agentsById.get(aid)?.status) === "running") return true;
+  }
+  return false;
+}
+
+function idleAgeMsForItem(
+  item: FloorOutcomeItem,
+  now: number,
+  agentsById: ReadonlyMap<string, FloorSplitAgentMeta> | undefined,
+  workById: ReadonlyMap<string, FloorSplitWorkMeta>,
+): number | null {
+  if (item.ageSinceAt !== null && Number.isFinite(item.ageSinceAt)) {
+    return Math.max(0, now - item.ageSinceAt);
+  }
+  if (item.endedAt !== null && Number.isFinite(item.endedAt)) {
+    return Math.max(0, now - item.endedAt);
+  }
+  let latestTs: number | null = null;
+  if (agentsById) {
+    const ids = item.agentId ? [item.agentId, ...item.rawIds.agentIds] : item.rawIds.agentIds;
+    for (const aid of ids) {
+      const a = aid ? agentsById.get(aid) : undefined;
+      const ts = parseIsoMs(a?.lastActivityAt ?? a?.updatedAt ?? null);
+      if (ts !== null && (latestTs === null || ts > latestTs)) latestTs = ts;
+    }
+  }
+  if (latestTs !== null) return Math.max(0, now - latestTs);
+  for (const wid of item.rawIds.workIds) {
+    const w = workById.get(low(wid));
+    const ts = parseIsoMs(w?.updatedAt ?? w?.createdAt ?? null);
+    if (ts !== null && (latestTs === null || ts > latestTs)) latestTs = ts;
+  }
+  if (latestTs !== null) return Math.max(0, now - latestTs);
+  return parseDurationMs(item.ageText);
+}
+
+const FOLDABLE_NOW_STALE_KINDS = new Set<FloorOutcomeNowKind>([
+  "failed",
+  "stalled",
+  "blocked",
+  "held",
+  "waiting",
+  "superseded",
+]);
+
+function isNowItemStale(
+  item: FloorOutcomeItem,
+  now: number,
+  agentsById: ReadonlyMap<string, FloorSplitAgentMeta> | undefined,
+  workById: ReadonlyMap<string, FloorSplitWorkMeta>,
+): boolean {
+  if (hasOpenOwnerAskItem(item)) return false;
+  if (hasRunningWorkerItem(item, agentsById)) return false;
+  if (!FOLDABLE_NOW_STALE_KINDS.has(item.nowKind)) return false;
+  if (item.evidence.hasMixed) return false;
+  const ageMs = idleAgeMsForItem(item, now, agentsById, workById);
+  return ageMs !== null && ageMs > FLOOR_NOW_STALE_MS;
+}
+
+function isComingItemPausedOrBlocked(
+  item: FloorOutcomeItem,
+  pausedOrHiddenLanes: ReadonlySet<string>,
+  agentsById: ReadonlyMap<string, FloorSplitAgentMeta> | undefined,
+): boolean {
+  if (hasOpenOwnerAskItem(item)) return false;
+  if (hasRunningWorkerItem(item, agentsById)) return false;
+  if (item.nowKind === "held" || item.nowKind === "blocked" || item.nowKind === "superseded") return true;
+  if (item.evidence.hasHeld) return true;
+  if (item.blocker?.kind === "held" || item.blocker?.kind === "blocked" || item.blocker?.kind === "superseded") return true;
+  if (item.badge === "HELD" || item.badge === "BLOCKED") return true;
+  const laneKey = low(item.scope?.lane);
+  if (laneKey && pausedOrHiddenLanes.has(laneKey)) return true;
+  const whoLow = low(item.who);
+  if (whoLow && (pausedOrHiddenLanes.has(whoLow) || PAUSED_LANE_RE.test(whoLow))) return true;
+  if (PAUSED_TITLE_RE.test(clean(item.title))) return true;
+  return false;
+}
+
+function recentTimestampMsForItem(
+  item: FloorOutcomeItem,
+  workById: ReadonlyMap<string, FloorSplitWorkMeta>,
+): number | null {
+  if (item.endedAt !== null && Number.isFinite(item.endedAt)) return item.endedAt;
+  if (item.ageSinceAt !== null && Number.isFinite(item.ageSinceAt)) return item.ageSinceAt;
+  let latestTs: number | null = null;
+  for (const wid of item.rawIds.workIds) {
+    const w = workById.get(low(wid));
+    const ts = parseIsoMs(w?.updatedAt ?? w?.createdAt ?? null);
+    if (ts !== null && (latestTs === null || ts > latestTs)) latestTs = ts;
+  }
+  return latestTs;
+}
 
 function parseIsoMs(raw: string | null | undefined): number | null {
   if (!raw) return null;
@@ -1856,6 +2048,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
 
   for (const src of comingSource) {
     if (usedRowKeys.has(src.rowKey)) continue;
+    if (!src.awaitingOwnerOk && isTerminalDeadTaskState(src.waitLabel)) continue;
     // Do NOT emit a stale Coming / UNKNOWN card for a tile that is already confirmed finished
     // with no open work or unfinished follow-on revisions keeping it alive.
     // Leave usedRowKeys / usedTileKeys untouched so it flows cleanly into History (LIVE / LANDED).
@@ -2609,21 +2802,66 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
   for (const it of dedupedRecentOnly) addUnique(it);
   for (const it of dedupedHistory) addUnique(it);
 
+  const pausedOrHiddenLanes = buildPausedOrHiddenLaneSet(input.views, input.projectId);
+
+  // Partition Now into active/fresh vs Stale / stopped (>2h idle/errored, no running worker, no owner ask).
+  const nowStale: FloorOutcomeItem[] = [];
+  const nowActive: FloorOutcomeItem[] = [];
+  for (const it of dedupedNow) {
+    if (isNowItemStale(it, now, agentsById, workById)) nowStale.push(it);
+    else nowActive.push(it);
+  }
+  const nowStaleIds = new Set(nowStale.map(it => it.id));
+
+  // Partition Coming into active upcoming vs Paused / blocked backlog (held, blocked, dormant/hidden lanes, overflow).
+  const comingActiveRaw: FloorOutcomeItem[] = [];
+  const comingBacklog: FloorOutcomeItem[] = [];
+  for (const it of dedupedComing) {
+    if (isComingItemPausedOrBlocked(it, pausedOrHiddenLanes, agentsById)) comingBacklog.push(it);
+    else comingActiveRaw.push(it);
+  }
+  const comingActive = comingActiveRaw.slice(0, FLOOR_COMING_ACTIVE_CAP);
+  if (comingActiveRaw.length > FLOOR_COMING_ACTIVE_CAP) {
+    comingBacklog.push(...comingActiveRaw.slice(FLOOR_COMING_ACTIVE_CAP));
+  }
+
+  // Partition Recent into fresh (restored or within 24h, up to visible cap) vs Older outcomes (N).
+  const recentFresh: FloorOutcomeItem[] = [];
+  const recentOlder: FloorOutcomeItem[] = [];
+  for (const it of dedupedRecent) {
+    if (it.restoredFromHistory) {
+      recentFresh.push(it);
+      continue;
+    }
+    const ts = recentTimestampMsForItem(it, workById);
+    const isOld = ts !== null && now - ts > FLOOR_RECENT_FRESH_MS;
+    if (!isOld && recentFresh.length < FLOOR_RECENT_VISIBLE_CAP) {
+      recentFresh.push(it);
+    } else {
+      recentOlder.push(it);
+    }
+  }
+
   const ownerAsks = dedupedNow.filter(it => it.nowKind === "owner-ask");
   const builtUnverified = [
     ...dedupedNow.filter(it => it.nowKind === "built-unverified"),
     ...dedupedRecentOnly.filter(it => !it.historyEligible && it.evidence.awaitingVerification),
   ];
   const activeAndBlockers = dedupedNow.filter(it => it.nowKind !== "owner-ask" && it.nowKind !== "built-unverified");
+  const activeNowAndBlockers = activeAndBlockers.filter(it => !nowStaleIds.has(it.id));
   const recentToVerifyItems = dedupedRecentOnly.filter(it => !it.historyEligible);
+  const recentFreshToVerify = recentFresh.filter(it => !it.historyEligible && !it.restoredFromHistory).length;
   const recentRestoredItems = dedupedRecentOnly.filter(it => it.historyEligible && it.restoredFromHistory);
   const recentDisjoint = recentToVerifyItems.length + recentRestoredItems.length;
   const currentTotal = dedupedNow.length + dedupedComing.length + recentDisjoint;
+  const activeOpenTotal = nowActive.length + comingActive.length + recentFreshToVerify + recentRestoredItems.length;
   const proposalsUnavailable = Boolean(input.proposalsUnavailable);
 
   const counts: FloorHistorySplitCounts = {
     currentTotal,
     now: dedupedNow.length,
+    nowActive: nowActive.length,
+    nowStale: nowStale.length,
     ownerAsks: ownerAsks.length,
     leadFailures: all.filter(it => it.nowKind === "failed" || it.blocker?.kind === "failed").length,
     blocked: all.filter(it => it.nowKind === "blocked" || it.blocker?.kind === "blocked").length,
@@ -2634,12 +2872,18 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
     moving: all.filter(it => it.motion === "moving").length,
     builtAwaitingVerification: builtUnverified.length,
     coming: dedupedComing.length,
+    comingActive: comingActive.length,
+    comingBacklog: comingBacklog.length,
     comingQueued: Math.max(0, dedupedComing.length - unplacedPromises),
     unplacedPromises,
     recentOutcomes: dedupedRecent.length,
+    recentFresh: recentFresh.length,
+    recentOlder: recentOlder.length,
     recentToVerify: recentToVerifyItems.length,
+    recentFreshToVerify,
     recentRestored: recentRestoredItems.length,
     recentDisjoint,
+    activeOpenTotal,
     recentTodayConfirmed: dedupedRecentEchoes.length,
     historyConfirmed: dedupedHistory.length,
     allTotal: all.length,
@@ -2651,11 +2895,18 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
 
   return {
     now: dedupedNow,
+    nowActive,
+    nowStale,
     ownerAsks,
     activeAndBlockers,
+    activeNowAndBlockers,
     builtUnverified,
     coming: dedupedComing,
+    comingActive,
+    comingBacklog,
     recent: dedupedRecent,
+    recentFresh,
+    recentOlder,
     history: dedupedHistory,
     all,
     byId,

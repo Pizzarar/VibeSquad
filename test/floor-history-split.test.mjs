@@ -2370,3 +2370,292 @@ test("M1 (rn-09544305c9bc): different-promise tile never hides unversioned or @?
     assert.equal(res.comingCount, 0, `${sameKey} should clear unversioned work:promise:example from Coming`);
   }
 });
+
+test("Floor signal cleanup (Now): pins live/moving work and fresh blockers; folds >2h idle/errored leads into nowStale without burying active workers or Decide asks", () => {
+  const HOUR = 60 * MIN;
+  const agentsById = new Map([
+    ["ag-live", { id: "ag-live", status: "running", updatedAt: new Date(NOW - 5 * MIN).toISOString(), lastMessage: "Running tests" }],
+    ["ag-old-running", { id: "ag-old-running", status: "running", updatedAt: new Date(NOW - 5 * HOUR).toISOString(), lastMessage: "Still compiling" }],
+    ["ag-dead-lead", { id: "ag-dead-lead", status: "error", updatedAt: new Date(NOW - 8 * HOUR).toISOString(), lastError: "OAuth token expired" }],
+    ["ag-stale-stall", { id: "ag-stale-stall", status: "idle", updatedAt: new Date(NOW - 4 * HOUR).toISOString(), lastMessage: "Quiet" }],
+    ["ag-fresh-fail", { id: "ag-fresh-fail", status: "error", updatedAt: new Date(NOW - 30 * MIN).toISOString(), lastError: "Exit code 1" }],
+    ["ag-old-ask", { id: "ag-old-ask", status: "idle", updatedAt: new Date(NOW - 12 * HOUR).toISOString(), lastMessage: "Waiting on owner" }],
+  ]);
+
+  const model = emptyFloorModel({
+    isQuiet: false,
+    isEmpty: false,
+    moving: [
+      {
+        key: "mv:work:live-1",
+        title: "Live feature build",
+        state: "building",
+        pillLabel: "Building",
+        workerLabel: "Builder · Gemini",
+        agentId: "ag-live",
+        stepText: "Implementing API",
+        turnStartedAt: NOW - 10 * MIN,
+        turnElapsedText: "10 min",
+        lastActiveAt: NOW - 2 * MIN,
+        lastActiveText: "active 2 min ago",
+        startedAt: NOW - 15 * MIN,
+        elapsedText: "15 min",
+        startedLabel: null,
+        doing: "Writing handlers",
+        lastLine: "All checks green",
+        chunks: [],
+        pieces: [],
+        waitsOn: [],
+        unblocks: [],
+        reworkCount: null,
+        checkRound: null,
+        failedChecks: null,
+        checkLoopLabel: null,
+        stalled: false,
+        frozenMs: null,
+        rowKey: "work:live-1",
+        workIds: ["live-1"],
+        featureKey: "feat:live-1",
+      },
+    ],
+    unblock: [
+      {
+        key: "ub:work:dead-lead",
+        kind: "failed",
+        tag: "FAILED",
+        title: "Old OAuth-expired lead",
+        reason: "Auth failed: OAuth token expired",
+        ageText: "8h",
+        ageSinceAt: NOW - 8 * HOUR,
+        rowKey: "work:dead-lead",
+        workId: "dead-lead",
+        agentId: "ag-dead-lead",
+        featureKey: null,
+        actionKind: "inspect",
+        actionLabel: "Inspect",
+        actionableItem: null,
+      },
+      {
+        key: "ub:work:stale-stall",
+        kind: "stalled",
+        tag: "STALLED",
+        title: "Stale stalled lead",
+        reason: "Worker quiet for 4h",
+        ageText: "stalled 4h",
+        ageSinceAt: null,
+        rowKey: "work:stale-stall",
+        workId: "stale-stall",
+        agentId: "ag-stale-stall",
+        featureKey: null,
+        actionKind: "inspect",
+        actionLabel: "Inspect",
+        actionableItem: null,
+      },
+      {
+        key: "ub:work:fresh-fail",
+        kind: "failed",
+        tag: "FAILED",
+        title: "Fresh test failure",
+        reason: "Tests failed with exit code 1",
+        ageText: "30m",
+        ageSinceAt: NOW - 30 * MIN,
+        rowKey: "work:fresh-fail",
+        workId: "fresh-fail",
+        agentId: "ag-fresh-fail",
+        featureKey: null,
+        actionKind: "inspect",
+        actionLabel: "Inspect",
+        actionableItem: null,
+      },
+      {
+        key: "ub:work:old-ask",
+        kind: "needs-you",
+        tag: "NEEDS YOU",
+        title: "Old hard-gate Decide ask",
+        reason: "Approve production secret rotation",
+        ageText: "12h",
+        ageSinceAt: NOW - 12 * HOUR,
+        rowKey: "work:old-ask",
+        workId: "old-ask",
+        agentId: "ag-old-ask",
+        featureKey: null,
+        actionKind: "decide",
+        actionLabel: "Decide",
+        actionableItem: { id: "ask-old-1", kind: "ask-agent", text: "Approve production secret rotation" },
+      },
+      {
+        key: "ub:work:old-running",
+        kind: "failed",
+        tag: "FAILED",
+        title: "Old blocker with running worker",
+        reason: "Waiting on long build",
+        ageText: "5h",
+        ageSinceAt: NOW - 5 * HOUR,
+        rowKey: "work:old-running",
+        workId: "old-running",
+        agentId: "ag-old-running",
+        featureKey: null,
+        actionKind: "inspect",
+        actionLabel: "Inspect",
+        actionableItem: null,
+      },
+    ],
+  });
+
+  const split = buildFloorHistorySplit({ model, now: NOW, agentsById });
+
+  const activeIds = new Set(split.nowActive.map(it => it.id));
+  const staleIds = new Set(split.nowStale.map(it => it.id));
+
+  assert.equal(activeIds.has("work:live-1"), true, "live moving work stays pinned in nowActive");
+  assert.equal(activeIds.has("work:fresh-fail"), true, "fresh failure (<2h) stays in nowActive");
+  assert.equal(activeIds.has("work:old-ask"), true, "open Decide ask is NEVER buried in nowStale even when >2h old");
+  assert.equal(activeIds.has("work:old-running"), true, "item with a running agent is NEVER buried in nowStale");
+
+  assert.equal(staleIds.has("work:dead-lead"), true, "errored lead >2h with no running worker folds into nowStale");
+  assert.equal(staleIds.has("work:stale-stall"), true, "stalled lead >2h with no running worker folds into nowStale");
+  assert.equal(staleIds.has("work:old-ask"), false);
+  assert.equal(staleIds.has("work:live-1"), false);
+
+  assert.equal(split.counts.nowActive, 4);
+  assert.equal(split.counts.nowStale, 2);
+  assert.equal(split.counts.now, 6);
+  assert.equal(split.counts.nowActive + split.counts.nowStale, split.counts.now);
+  assert.equal(split.counts.activeOpenTotal, 4, "activeOpenTotal excludes folded stale leads");
+  assert.equal(split.counts.currentTotal, 6, "currentTotal preserves full open inventory count");
+});
+
+test("Floor signal cleanup (Coming): excludes dead terminal TASKS.json statuses and folds HELD/paused/hidden-lane backlog while keeping active upcoming items", () => {
+  const projectId = "vibesquad";
+  const views = [
+    {
+      team: {
+        id: projectId,
+        name: "VibeSquad",
+        lanes: [
+          { id: "main", name: "Main Lane" },
+          { id: "art-direction", name: "Art Direction (HELD)" },
+          { id: "bug-chaser", name: "Bug Chaser", bug: true },
+          { id: "legacy-parked", name: "Legacy Lane", hidden: true },
+        ],
+      },
+      members: [],
+      lanes: [
+        { lane: { id: "main", name: "Main Lane" }, lead: null, duplicateLeads: [], brainstorm: null, duplicateBrainstorms: [], topicBrainstorms: [], members: [] },
+        { lane: { id: "art-direction", name: "Art Direction (HELD)" }, lead: null, duplicateLeads: [], brainstorm: null, duplicateBrainstorms: [], topicBrainstorms: [], members: [] },
+        { lane: { id: "bug-chaser", name: "Bug Chaser", bug: true }, lead: null, duplicateLeads: [], brainstorm: null, duplicateBrainstorms: [], topicBrainstorms: [], members: [] },
+        { lane: { id: "legacy-parked", name: "Legacy Lane", hidden: true }, lead: null, duplicateLeads: [], brainstorm: null, duplicateBrainstorms: [], topicBrainstorms: [], members: [] },
+      ],
+      needsYou: 0,
+      running: 0,
+      unsorted: [],
+    },
+  ];
+
+  const status = {
+    projects: { [projectId]: { paused: false, pausedReason: null } },
+    work: [],
+    promises: [],
+    laneNext: {
+      [`${projectId}/main`]: [
+        { id: "u-real-1", status: "todo", goal: "Ship Floor signal cleanup" },
+        { id: "u-real-2", status: "ready", goal: "Add keyboard shortcuts" },
+        { id: "u-dead-sup", status: "superseded", goal: "Old art pass v1" },
+        { id: "u-dead-can", status: "cancelled", goal: "Cancelled release desk card" },
+        { id: "u-dead-can2", status: "canceled", goal: "Canceled variant" },
+        { id: "u-dead-drop", status: "dropped", goal: "Dropped experiment" },
+        { id: "u-dead-obs", status: "obsolete", goal: "Obsolete migration" },
+        { id: "u-dead-arch", status: "archived", goal: "Archived proto" },
+        { id: "u-dead-comp", status: "completed", goal: "Completed old unit" },
+      ],
+      [`${projectId}/art-direction`]: [
+        { id: "u-held-lane-1", status: "todo", goal: "HELD lane art pass" },
+      ],
+      [`${projectId}/bug-chaser`]: [
+        { id: "u-bug-1", status: "todo", goal: "Hidden bug lane backlog item" },
+      ],
+    },
+    laneBlocked: {
+      [`${projectId}/main`]: [
+        { id: "u-held-unit", goal: "Paused migration", reason: null },
+      ],
+    },
+  };
+
+  const timing = buildFeatureTimelineTiming({
+    status,
+    views,
+    projectId,
+    pending: [],
+    now: NOW,
+  });
+  const model = buildFloorModel({
+    timing,
+    status,
+    projectId,
+    views,
+    now: NOW,
+    disconnected: false,
+    lastSyncedMs: NOW,
+  });
+
+  // Dead terminal statuses MUST NOT appear in nextUp or Coming at all.
+  const allNextKeys = model.nextUp.map(n => n.rowKey);
+  for (const deadId of ["u-dead-sup", "u-dead-can", "u-dead-can2", "u-dead-drop", "u-dead-obs", "u-dead-arch", "u-dead-comp"]) {
+    assert.equal(allNextKeys.some(k => k.includes(deadId)), false, `${deadId} must be excluded from nextUp`);
+  }
+
+  const split = buildFloorHistorySplit({ model, now: NOW, projectId, views });
+  const comingAllIds = split.coming.map(c => c.id);
+  for (const deadId of ["u-dead-sup", "u-dead-can", "u-dead-can2", "u-dead-drop", "u-dead-obs", "u-dead-arch", "u-dead-comp"]) {
+    assert.equal(comingAllIds.some(k => k.includes(deadId)), false, `${deadId} must be excluded from Coming`);
+  }
+
+  const activeComingIds = new Set(split.comingActive.map(c => c.id));
+  const backlogComingIds = new Set(split.comingBacklog.map(c => c.id));
+
+  assert.equal(activeComingIds.has("next:main:u-real-1"), true, "real upcoming item in active lane stays visible");
+  assert.equal(activeComingIds.has("next:main:u-real-2"), true, "second real upcoming item in active lane stays visible");
+  assert.equal(backlogComingIds.has("next:art-direction:u-held-lane-1"), true, "HELD lane item folds into comingBacklog");
+  assert.equal([...backlogComingIds].some(id => id.includes("u-held-unit")), true, "held unit folds into comingBacklog");
+  assert.equal(split.counts.comingActive + split.counts.comingBacklog, split.counts.coming);
+  assert.equal(split.counts.comingActive, 2);
+});
+
+test("Floor signal cleanup (Recent outcomes): keeps fresh (<24h) and restored items upfront; folds >24h and overflow outcomes into recentOlder", () => {
+  const HOUR = 60 * MIN;
+  const DAY = 24 * HOUR;
+
+  const finished = [
+    // 2 fresh built-not-live (To verify) within 24h -> recentFresh
+    { key: "fn:fresh-v1", rowKey: "work:fresh-v1", title: "Fresh verify 1", isLive: false, timeLabel: "10:30 AM ET", endedAt: NOW - 30 * MIN, subLabel: "Built, not live", detailText: null, reworkCount: null, providerText: "Gemini", partCount: 1 },
+    { key: "fn:fresh-v2", rowKey: "work:fresh-v2", title: "Fresh verify 2", isLive: false, timeLabel: "9:00 AM ET", endedAt: NOW - 2 * HOUR, subLabel: "Built, not live", detailText: null, reworkCount: null, providerText: "Claude", partCount: 1 },
+    // 2 old built-not-live (>24h ago) -> recentOlder
+    { key: "fn:old-v1", rowKey: "work:old-v1", title: "Old verify 3 days ago", isLive: false, timeLabel: "Dec 29", endedAt: NOW - 3 * DAY, subLabel: "Built, not live", detailText: null, reworkCount: null, providerText: "Gemini", partCount: 1 },
+    { key: "fn:old-v2", rowKey: "work:old-v2", title: "Old verify 2 days ago", isLive: false, timeLabel: "Dec 30", endedAt: NOW - 2 * DAY, subLabel: "Built, not live", detailText: null, reworkCount: null, providerText: "Codex", partCount: 1 },
+    // 1 restored historical item from 5 days ago -> stays in recentFresh because owner restored it
+    { key: "fn:restored-1", rowKey: "work:restored-1", title: "Owner restored item", isLive: true, timeLabel: "Dec 27", endedAt: NOW - 5 * DAY, subLabel: "Live", detailText: null, reworkCount: null, providerText: "Claude", partCount: 1 },
+  ];
+
+  const split = buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: true, finished }),
+    now: NOW,
+    restoredHistoryKeys: new Set(["work:restored-1"]),
+  });
+
+  const freshIds = new Set(split.recentFresh.map(it => it.id));
+  const olderIds = new Set(split.recentOlder.map(it => it.id));
+
+  assert.equal(freshIds.has("work:restored-1"), true, "owner-restored item always stays in recentFresh");
+  assert.equal(freshIds.has("work:fresh-v1"), true, "fresh <24h verify item stays in recentFresh");
+  assert.equal(freshIds.has("work:fresh-v2"), true, "fresh <24h verify item stays in recentFresh");
+  assert.equal(olderIds.has("work:old-v1"), true, ">24h verify item folds into recentOlder");
+  assert.equal(olderIds.has("work:old-v2"), true, ">24h verify item folds into recentOlder");
+
+  assert.equal(split.counts.recentFresh, 3);
+  assert.equal(split.counts.recentOlder, 2);
+  assert.equal(split.counts.recentFresh + split.counts.recentOlder, split.counts.recentOutcomes);
+  assert.equal(split.counts.recentFreshToVerify, 2);
+  assert.equal(split.counts.recentRestored, 1);
+  assert.equal(split.counts.activeOpenTotal, 3, "activeOpenTotal counts fresh verify + restored, excluding stale >24h verify");
+});
