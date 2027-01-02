@@ -454,6 +454,18 @@ export function indexFloorTilesForStaleCheck(mapTiles: readonly FloorMapTile[]):
   return { tilesByRowKey, tilesByPromiseExact, tilesByPromiseBare, tilePromiseRevs };
 }
 
+const tileMatchesComingRev = (t: FloorMapTile, pid: string, explicitRev: string): boolean => {
+  if (!pid || !explicitRev) return true;
+  const pmTile = /^promise:(.+)$/i.exec(clean(t.key));
+  if (!pmTile) return true;
+  const rawTileProm = low(pmTile[1]);
+  if (normPromiseKey(rawTileProm) !== pid) return true;
+  const tileRev = /@(\d+)$/.exec(rawTileProm)?.[1] ?? "";
+  if (tileRev) return tileRev === explicitRev;
+  // An unversioned tile key (single-rev collapse) cannot prove a newer revision (> 1) finished.
+  return Number(explicitRev) <= 1;
+};
+
 /**
  * Shared revision-aware check for whether a coming/approved row sits solely on confirmed-finished
  * tile(s) with no open work or multiple revisions keeping it alive.
@@ -470,7 +482,8 @@ export function isComingRowStaleOnFinishedTiles(opts: {
   const pm = propMatch ?? /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(ck);
   const rawProm = pm ? low(pm[1]) : "";
   const pid = rawProm ? normPromiseKey(rawProm) : "";
-  const hasExplicitRev = Boolean(rawProm && /@\d+$/.test(rawProm));
+  const explicitRev = rawProm ? (/@(\d+)$/.exec(rawProm)?.[1] ?? "") : "";
+  const hasExplicitRev = Boolean(explicitRev);
   // Guard promise-level rows before rowKey lookup so open work or queued revisions always stay visible.
   if (pid) {
     if (opts.promisesWithOpenWork?.has(pid)) return false;
@@ -483,7 +496,10 @@ export function isComingRowStaleOnFinishedTiles(opts: {
     }
   }
   const rowTiles = opts.index.tilesByRowKey.get(ck);
-  if (rowTiles?.length) return rowTiles.every(isTileConfirmedFinished);
+  if (rowTiles?.length) {
+    const relevantTiles = hasExplicitRev ? rowTiles.filter(t => tileMatchesComingRev(t, pid, explicitRev)) : rowTiles;
+    return relevantTiles.length > 0 && relevantTiles.every(isTileConfirmedFinished);
+  }
   if (!pid) return false;
   if (hasExplicitRev) {
     const exactTiles = opts.index.tilesByPromiseExact.get(rawProm);
@@ -3914,19 +3930,27 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     "paused",
     "blocked",
   ]);
-  const isWorkFinishedOrLanded = (rawId: string): boolean => {
+  const isWorkFinishedForRev = (rawId: string, pRev: number | null): boolean => {
     const wid = low(rawId);
     if (!wid) return false;
     const w = worksById.get(wid);
     if (w) {
+      const wRev = parseRevision((w as SchedulerWork & { authRevision?: unknown }).authRevision);
+      // An explicit mismatching authRevision means this finished work belongs to a different revision.
+      if (pRev !== null && wRev !== null && wRev !== pRev) return false;
       const wm = w as SchedulerWork & { superseded?: boolean };
       if (wm.superseded === true || w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
       const wst = low(w.state);
       if (wst === "done" || wst === "cancelled" || wst === "canceled" || wst === "retired" || wst === "landed") return true;
       return false;
     }
-    return (historyIndex.byWorkId.get(wid) ?? []).some(u => (u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0)
-      || (historyIndex.byUnit.get(wid) ?? []).some(u => (u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0);
+    const hits = [...(historyIndex.byWorkId.get(wid) ?? []), ...(historyIndex.byUnit.get(wid) ?? [])];
+    return hits.some(u => {
+      if ((u.landedAt ?? 0) <= 0 && (u.builtAt ?? 0) <= 0) return false;
+      const uRev = parseRevision(u.revision);
+      if (pRev !== null && uRev !== null && uRev !== pRev) return false;
+      return true;
+    });
   };
   const promiseEntriesByPid = new Map<string, StatusPromise[]>();
   for (const p of status?.promises ?? []) {
@@ -3937,19 +3961,51 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     if (!list) { list = []; promiseEntriesByPid.set(pid, list); }
     list.push(p);
   }
+  const finishedWorksByPid = new Map<string, SchedulerWork[]>();
+  for (const w of worksById.values()) {
+    const pid = normPromiseKey(w.promiseRef);
+    if (!pid || !isWorkFinishedForRev(w.workId, null)) continue;
+    let list = finishedWorksByPid.get(pid);
+    if (!list) { list = []; finishedWorksByPid.set(pid, list); }
+    list.push(w);
+  }
+  const finishedHistoryByPid = new Map<string, HistoryUnitRecord[]>();
+  for (const u of historyUnits) {
+    if ((u.landedAt ?? 0) <= 0 && (u.builtAt ?? 0) <= 0) continue;
+    const pid = normPromiseKey(u.promiseId);
+    if (!pid) continue;
+    let list = finishedHistoryByPid.get(pid);
+    if (!list) { list = []; finishedHistoryByPid.set(pid, list); }
+    list.push(u);
+  }
+  const hasExplicitMismatchingFinishedRev = (pid: string, pRev: number): boolean => {
+    const fw = finishedWorksByPid.get(pid) ?? [];
+    const fh = finishedHistoryByPid.get(pid) ?? [];
+    const hasMatchingRev = fw.some(w => parseRevision((w as SchedulerWork & { authRevision?: unknown }).authRevision) === pRev)
+      || fh.some(u => parseRevision(u.revision) === pRev);
+    if (hasMatchingRev) return false;
+    return fw.some(w => {
+      const r = parseRevision((w as SchedulerWork & { authRevision?: unknown }).authRevision);
+      return r !== null && r !== pRev;
+    }) || fh.some(u => {
+      const r = parseRevision(u.revision);
+      return r !== null && r !== pRev;
+    });
+  };
   const hasRevConfirmedFinishedWork = (pid: string, p: StatusPromise): boolean => {
     const pState = low(p.state);
     if (pState === "landed") return true;
     if (UNSTARTED_OR_OPEN_PROMISE_STATES.has(pState)) return false;
-    const pWorkIds = (p.workIds ?? []).map(low).filter(Boolean);
-    if (pWorkIds.length > 0) return pWorkIds.every(isWorkFinishedOrLanded);
     const pRev = parseRevision(p.revision);
+    const pWorkIds = (p.workIds ?? []).map(low).filter(Boolean);
+    if (pWorkIds.length > 0) return pWorkIds.every(wid => isWorkFinishedForRev(wid, pRev));
     if (pRev === null) return false;
     const revWorks = [...worksById.values()].filter(w => {
       if (normPromiseKey(w.promiseRef) !== pid) return false;
       return parseRevision((w as SchedulerWork & { authRevision?: unknown }).authRevision) === pRev;
     });
-    return revWorks.length > 0 && revWorks.every(w => isWorkFinishedOrLanded(w.workId));
+    if (revWorks.length > 0) return revWorks.every(w => isWorkFinishedForRev(w.workId, pRev));
+    return (finishedHistoryByPid.get(pid) ?? []).some(u => parseRevision(u.revision) === pRev);
   };
   const multipleRevPromiseIds = new Set<string>();
   for (const [pid, entries] of promiseEntriesByPid) {
@@ -3957,7 +4013,28 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       const rev = parseRevision(p.revision);
       return rev === null ? "?" : String(rev);
     }));
-    if (distinctRevs.size <= 1) continue;
+    if (distinctRevs.size <= 1) {
+      // The scheduler emits only the current authorized revision per proposal.
+      // Guard that single entry when it is unfinished for revision R > 1 (or conflicts
+      // with finished work/history tagged with a different revision) so older finished
+      // evidence never suppresses the newer revision as stale.
+      const hasUnfinishedNewerOrMismatchedRev = entries.some(p => {
+        if (hasRevConfirmedFinishedWork(pid, p)) return false;
+        const pRev = parseRevision(p.revision);
+        if (pRev === null) return false;
+        if (hasExplicitMismatchingFinishedRev(pid, pRev)) return true;
+        const pState = low(p.state);
+        const pWorkIds = (p.workIds ?? []).map(low).filter(Boolean);
+        if (pWorkIds.length > 0) return true;
+        if (pRev > 1) {
+          if (UNSTARTED_OR_OPEN_PROMISE_STATES.has(pState)) return true;
+          if (!(pState === "part-landed" && low((p as StatusPromise & { landing?: unknown }).landing) === "part-landed")) return true;
+        }
+        return false;
+      });
+      if (hasUnfinishedNewerOrMismatchedRev) multipleRevPromiseIds.add(pid);
+      continue;
+    }
     let maxNumericRev: number | null = null;
     let maxLandedRev: number | null = null;
     for (const p of entries) {

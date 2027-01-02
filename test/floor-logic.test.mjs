@@ -2115,15 +2115,17 @@ test("round 7 H1: captured live-data Next count excludes Landed, Live, Built, Re
   const m = buildFloorModel({ timing, groupsExtra: { status: scheduler, projectId: "vibesquad", views, history: scheduler.history ?? null }, status: scheduler, projectId: "vibesquad", views, promises: promisesData.promises ?? [], now, disconnected: false, lastSyncedMs: now - 2000 });
 
   // idea-4809 + idea-4829: captured 12-27 snapshot has no unitIds on its 7 promises.
-  // Two stale unlinked promises whose tiles are already confirmed landed (prop-d56fb784 Timeline Redux
-  // 15/15 live/built, prop-abb052f4 Try/Ship 3/3 live/built) are cleared from nextSplit.unknown;
-  // the 5 remaining unlinked/needs-review promises stay unknown (5 confirmed ready laneNext rows remain).
+  // One stale part-landed promise whose tile is already confirmed 15/15 live/built with no
+  // contradicting older-revision work (prop-d56fb784 Timeline Redux) is cleared from
+  // nextSplit.unknown; prop-abb052f4 (Try/Ship, rev 2 awaiting-start with no rev 2 evidence,
+  // only an untagged history unit) stays unknown alongside the 5 other unlinked/needs-review
+  // promises (5 confirmed ready laneNext rows remain).
   assert.equal(m.counts.next, 5);
   assert.equal(m.counts.nextSplit.ready, 5);
   assert.equal(m.counts.nextSplit.held, 55);
   assert.equal(m.counts.nextSplit.waiting, 0);
   assert.equal(m.counts.nextSplit.owner, 0);
-  assert.equal(m.counts.nextSplit.unknown, 5);
+  assert.equal(m.counts.nextSplit.unknown, 6);
   assert.equal(m.counts.nextSplit.total, m.nextUp.length);
   assert.equal(m.counts.next, m.nextSplit.ready.length);
   assert.equal(m.counts.live, 54);
