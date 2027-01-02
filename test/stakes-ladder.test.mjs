@@ -157,3 +157,36 @@ test("M1/M2 regression (rn-42805ebb2c1a): legacy Tier A lead preserves saved low
     assert.equal(neon.effort, "high", `${stakes} gemini-4-neon lead without saved effort defaults to high`);
   }
 });
+
+test("M2 regression (rn-51980ef62570): non-Neon model pin on Neon Lead - Gemini profile does not inherit high effort", () => {
+  const neonLeadProfile = { role: "lead", provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: "high" };
+  for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+    const carbon = resolveStakesRoute(
+      "antigravity-cli",
+      neonLeadProfile,
+      stakes,
+      { model: true },
+      { ladder: DEFAULT_STAKES_LADDER, role: "lead", pinnedModel: "gemini-4-carbon" },
+    );
+    assert.equal(carbon.apply, true, stakes);
+    assert.equal(carbon.effort, "medium", `${stakes} carbon pin on Neon profile should resolve medium`);
+
+    const carbonHigh = resolveStakesRoute(
+      "antigravity-cli",
+      neonLeadProfile,
+      stakes,
+      { model: true },
+      { ladder: DEFAULT_STAKES_LADDER, role: "lead", pinnedModel: "gemini-4-carbon-high" },
+    );
+    assert.equal(carbonHigh.effort, "high", `${stakes} suffixed carbon-high pin preserves high`);
+
+    const neon = resolveStakesRoute(
+      "antigravity-cli",
+      neonLeadProfile,
+      stakes,
+      { model: true },
+      { ladder: DEFAULT_STAKES_LADDER, role: "lead", pinnedModel: "gemini-4-neon" },
+    );
+    assert.equal(neon.apply, false, `${stakes} neon pin keeps Neon profile high`);
+  }
+});

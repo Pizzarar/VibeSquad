@@ -513,26 +513,26 @@ export function loadRoles(filePath) {
     parsed = null;
   }
   const version = parsed ? profilesSchemaVersion(parsed) : 0;
+  const policy = {
+    ...(parsed?.roleEffortPolicy !== undefined ? { effortPolicy: parsed.roleEffortPolicy } : {}),
+    ...(parsed?.leadGeminiEffortPolicy !== undefined ? { leadGeminiEffortPolicy: parsed.leadGeminiEffortPolicy } : {}),
+  };
   if (version >= PROFILES_SCHEMA_VERSION && hasRoles(parsed.roles)) {
     const roles = normalizeRoles(parsed.roles, {
       profiles: parsed.profiles,
-      effortPolicy: parsed.roleEffortPolicy,
-      leadGeminiEffortPolicy: parsed.leadGeminiEffortPolicy,
+      ...policy,
     });
     // Older unmarked built-in lists still supply eligible providers for automatic ordering.
     for (const [key, role] of Object.entries(roles)) {
       role.providersExplicit = role.providersExplicit === true || !Object.hasOwn(ROLE_TABLE, key);
     }
-    return { schemaVersion: version, roles, source: "v2" };
+    return { schemaVersion: version, roles, source: "v2", ...policy };
   }
   const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.profiles) ? parsed.profiles : null;
   if (list?.length) {
-    const roles = buildRolesFromProfiles(list, {
-      effortPolicy: parsed?.roleEffortPolicy,
-      leadGeminiEffortPolicy: parsed?.leadGeminiEffortPolicy,
-    }).roles;
+    const roles = buildRolesFromProfiles(list, policy).roles;
     for (const [key, role] of Object.entries(roles)) upgradeStaleRolePrompts(key, role);
-    return { schemaVersion: 1, roles, source: "v1" };
+    return { schemaVersion: 1, roles, source: "v1", ...policy };
   }
   return { schemaVersion: version || 0, roles: normalizeRoles({}), source: "default" };
 }

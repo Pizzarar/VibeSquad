@@ -142,7 +142,10 @@ export function reviewRouteAvailability(stakes, profilesPath, role = "review") {
 export function liveRoles(profiles, profilesPath) {
   const stored = loadRoles(profilesPath);
   if (stored.source === "v2") return stored.roles;
-  return buildRolesFromProfiles(Array.isArray(profiles) ? profiles : []).roles;
+  return buildRolesFromProfiles(Array.isArray(profiles) ? profiles : [], {
+    effortPolicy: stored.effortPolicy,
+    leadGeminiEffortPolicy: stored.leadGeminiEffortPolicy,
+  }).roles;
 }
 
 /** A spawn hint that names a ROLE (not an old profile name or alias): {key, role}. null otherwise.

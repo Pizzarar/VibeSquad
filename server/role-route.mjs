@@ -599,12 +599,21 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   if (hop) {
     // Legacy: today's routing replayed (hop profile, old per-stakes ladder on top, profile mode kept).
     const review = REVIEW_ROLES.has(found?.key);
-    const sr = resolveStakesRoute(provider, { model: hop.model, thinkingOptionId: hop.effort }, rs, false, {
-      ladder: stakesLadder && typeof stakesLadder === "object" ? stakesLadder : DEFAULT_STAKES_LADDER,
-      review,
-      role: found?.key,
-      routingModes,
-    });
+    const pinModel = !disabledOverride ? exModel : undefined;
+    const pinEffort = !disabledOverride && Boolean(exEffort);
+    const sr = resolveStakesRoute(
+      provider,
+      { model: hop.model, thinkingOptionId: hop.effort },
+      rs,
+      { model: Boolean(pinModel), effort: pinEffort },
+      {
+        ladder: stakesLadder && typeof stakesLadder === "object" ? stakesLadder : DEFAULT_STAKES_LADDER,
+        review,
+        role: found?.key,
+        routingModes,
+        ...(pinModel ? { pinnedModel: pinModel } : {}),
+      },
+    );
     const reviewMid = review && legacyReviewMidRung(hop.provider, hop.model, rs);
     model = migrateProviderModelId(provider, reviewMid ? reviewMid.model : (sr.apply && sr.model) || hop.model);
     effort = reviewMid ? reviewMid.effort : (sr.apply && sr.effort) || hop.effort;

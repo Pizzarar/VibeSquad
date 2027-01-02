@@ -2463,3 +2463,78 @@ test("M1 regression (rn-42805ebb2c1a): legacy Tier A Lead - Gemini spawn preserv
     }, profiles)();
   }
 });
+
+test("H1 regression (rn-51980ef62570): live v1 role spawn honors leadGeminiEffortPolicy for stamped medium Lead - Gemini", async () => {
+  const { DEFAULT_PACK_PROFILES } = await import("../server/profiles.mjs");
+  const builtin = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const profiles = USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? { ...builtin, model: "gemini-4-neon", thinkingOptionId: "medium" } : p));
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+        const out = await h.spawn({ provider: A }, { labels: LABELS("lead", { role: "lead", stakes }) });
+        assert.deepEqual(landed(out), row(A, "gemini-4-neon", "medium", "accept-edits"), `stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, profiles)();
+});
+
+test("M1 regression (rn-51980ef62570): legacy spawn migrates unstamped Argon Lead - Gemini to Neon high and preserves stamped medium", async () => {
+  const { DEFAULT_PACK_PROFILES } = await import("../server/profiles.mjs");
+  const builtin = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const argonLead = { ...builtin, model: "gemini-4-argon", thinkingOptionId: "medium" };
+  const profiles = USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? argonLead : p));
+
+  await withEnv(async ({ profilesPath }) => {
+    const raw = JSON.parse(readFileSync(profilesPath, "utf8"));
+    delete raw.leadGeminiEffortPolicy;
+    delete raw.roleEffortPolicy;
+    writeFileSync(profilesPath, JSON.stringify(raw), "utf8");
+    const h = harness();
+    try {
+      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+        const out = await h.spawn({ provider: A }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) });
+        assert.deepEqual(landed(out), row(A, "gemini-4-neon", "high", "accept-edits"), `unstamped stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, profiles)();
+
+  await withEnv(async ({ profilesPath }) => {
+    const raw = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...raw, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness();
+    try {
+      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+        const out = await h.spawn({ provider: A }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) });
+        assert.deepEqual(landed(out), row(A, "gemini-4-neon", "medium", "accept-edits"), `stamped stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, profiles)();
+});
+
+test("M2 regression (rn-51980ef62570): legacy Lead - Gemini with explicit gemini-4-carbon pin resolves medium (not Neon high)", async () => {
+  const profiles = USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-neon", thinkingOptionId: "high" } : p));
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness();
+    try {
+      for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+        const carbon = await h.spawn({ provider: A, model: "gemini-4-carbon" }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) });
+        assert.deepEqual(landed(carbon), row(A, "gemini-4-carbon", "medium", "accept-edits"), `carbon stakes=${stakes}`);
+        const neon = await h.spawn({ provider: A, model: "gemini-4-neon" }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) });
+        assert.deepEqual(landed(neon), row(A, "gemini-4-neon", "high", "accept-edits"), `neon stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, profiles)();
+});

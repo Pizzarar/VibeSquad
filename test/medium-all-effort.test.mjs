@@ -1,6 +1,6 @@
 // medium-all (owner 12-19 11:44 AM ET): Lead/Brainstorm and tierA writers resolve to medium; only tierA Review/UX Review stay high.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { pickModel } from "../runner/adapters/acp.mjs";
@@ -361,6 +361,57 @@ test("H2 regression (rn-42805ebb2c1a): custom-ID, custom-notes, and custom-promp
     },
   }, { effortPolicy: "medium-all-1219" });
   assert.equal(customModePrompt.lead.modes["antigravity-cli"].effort, "medium");
+});
+
+test("H2 regression (rn-51980ef62570): saving medium on medium-all-1219 v2 lead with shipped prompt and mode stamps leadGeminiEffortPolicy and reloads medium", async () => {
+  const { handleRolesApi } = await import("../server/roles-api.mjs");
+  const { loadProfiles } = await import("../server/profiles.mjs");
+  const builtinGemini = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const dir = mkdtempSync(join(TMP, "neon-lead-h2-save-"));
+  const path = join(dir, "profiles.json");
+  const ladderPath = join(dir, "stakes-ladder.json");
+  writeFileSync(path, JSON.stringify({
+    schemaVersion: 2,
+    roleEffortPolicy: "medium-all-1219",
+    profiles: [{ ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium" }],
+    roles: {
+      lead: {
+        name: "Lead",
+        prompt: builtinGemini.notes,
+        modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Lead - Gemini" } },
+      },
+    },
+  }));
+  let reply;
+  await handleRolesApi(
+    { method: "PUT" },
+    {},
+    {
+      profilesPath: path,
+      ladderPath,
+      readBody: async () => ({
+        roles: {
+          lead: {
+            name: "Lead",
+            prompt: builtinGemini.notes,
+            modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Lead - Gemini" } },
+          },
+        },
+      }),
+      sendJson: (_res, status, body) => { reply = { status, body }; },
+    },
+  );
+  assert.equal(reply.status, 200);
+  const onDisk = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(onDisk.roleEffortPolicy, "neon-lead-high-0102");
+  assert.equal(onDisk.leadGeminiEffortPolicy, "neon-lead-high-0102");
+  assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "medium");
+  assert.equal(reply.body.roles.lead.modes["antigravity-cli"].effort, "medium");
+  assert.equal(
+    loadProfiles(path, { autoSeed: false, paseoProfiles: [] }).profiles.find((p) => p.name === "Lead - Gemini").thinkingOptionId,
+    "medium",
+  );
+  assert.equal(route("lead", "normal", "antigravity-cli", { roles: loadRoles(path).roles }).effort, "medium");
 });
 
 test("idea-3086: resolveModelRequest honors requested thinkingOptionId over exact match for bracketed model IDs", () => {

@@ -652,23 +652,25 @@ test("neon-lead-high: roleSpawnProfile and leadHydrogenGuard resolve Neon lead t
   );
 });
 
-test("M2 regression (rn-42805ebb2c1a): explicit gemini-4-carbon lead pin resolves medium while gemini-4-neon resolves high", () => {
-  for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
-    const carbon = resolveRoute({
-      role: "lead",
-      stakes,
-      explicit: { provider: A, model: "gemini-4-carbon" },
-    });
-    assert.equal(carbon?.provider, A, stakes);
-    assert.equal(carbon?.model, "gemini-4-carbon", stakes);
-    assert.equal(carbon?.effort, "medium", `${stakes} gemini-4-carbon lead should default to medium`);
+test("M2 regression (rn-42805ebb2c1a / rn-51980ef62570): explicit gemini-4-carbon lead pin resolves medium while gemini-4-neon resolves high on both role and legacy routes", () => {
+  for (const role of ["lead", "Lead - Gemini"]) {
+    for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+      const carbon = resolveRoute({
+        role,
+        stakes,
+        explicit: { provider: A, model: "gemini-4-carbon" },
+      });
+      assert.equal(carbon?.provider, A, `${role} ${stakes}`);
+      assert.equal(carbon?.model, "gemini-4-carbon", `${role} ${stakes}`);
+      assert.equal(carbon?.effort, "medium", `${role} ${stakes} gemini-4-carbon lead should default to medium`);
 
-    const neon = resolveRoute({
-      role: "lead",
-      stakes,
-      explicit: { provider: A, model: "gemini-4-neon" },
-    });
-    assert.equal(neon?.model, "gemini-4-neon", stakes);
-    assert.equal(neon?.effort, "high", `${stakes} gemini-4-neon lead should default to high`);
+      const neon = resolveRoute({
+        role,
+        stakes,
+        explicit: { provider: A, model: "gemini-4-neon" },
+      });
+      assert.equal(neon?.model, "gemini-4-neon", `${role} ${stakes}`);
+      assert.equal(neon?.effort, "high", `${role} ${stakes} gemini-4-neon lead should default to high`);
+    }
   }
 });

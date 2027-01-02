@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { automaticRung, capBlocksModel, customTierLadder, modelRowByKey, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isNeonModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { automaticRung, capBlocksModel, customTierLadder, modelRowByKey, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isNeonModel, isRegionGated, providerUsesThinkingSuffixes, registryRow, splitThinkingSuffix, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { roleRungs } from "./headroom-spill.mjs";
 import { availableSpawnModel, normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
@@ -63,14 +63,29 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   const base = { stakes: s, model: profile?.model || undefined, effort: profile?.thinkingOptionId || undefined };
   const keep = explicit === true ? { model: true, effort: true } : { model: Boolean(explicit?.model), effort: Boolean(explicit?.effort) };
   if (keep.model && keep.effort) return { ...base, reason: "explicit", apply: false };
+  const family = normalizeProviderFamily(provider);
+  const geminiProvider = modelRowByKey("GEMINI_TOP_MODEL").provider;
+  const scopedRole = opts.review ? "review" : (opts.role ?? profile?.role) === "lead" ? "lead" : null;
+  const pinnedModel = keep.model ? String(opts.pinnedModel ?? (typeof explicit?.model === "string" ? explicit.model : "")).trim() : "";
+  const nonNeonLeadPinEffort = (() => {
+    if (keep.effort || !pinnedModel || scopedRole !== "lead" || family !== geminiProvider) return undefined;
+    if (isNeonModel(pinnedModel)) return undefined;
+    if (PROVIDERS[family]?.coordinator?.roleEfforts?.lead !== "high") return undefined;
+    if (String(profile?.thinkingOptionId ?? "").trim() !== "high") return undefined;
+    const suffixEffort = providerUsesThinkingSuffixes(family) ? splitThinkingSuffix(pinnedModel).effort : null;
+    return suffixEffort ?? (PROVIDERS[family]?.coordinator?.effort ?? "medium");
+  })();
   // idea-3109 r13 H2: a Lead never takes the mechanical (cheap) rung; it keeps its profile model like normal stakes.
   const leadMechanical = s === "mechanical" && !opts.review && (opts.role ?? profile?.role) === "lead";
-  if (s === "normal" || leadMechanical) return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false };
+  if (s === "normal" || leadMechanical) {
+    if (nonNeonLeadPinEffort) {
+      return { stakes: s, model: undefined, effort: nonNeonLeadPinEffort, reason: "explicit+ladder", apply: true };
+    }
+    return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false };
+  }
   const ladder = opts.ladder ?? loadStakesLadder();
-  const family = normalizeProviderFamily(provider);
   let rung = ladder[family]?.[s];
   // idea-3050: legacy Gemini lead/pre-check profiles use their registry-pinned role rungs at Tier A / mechanical unless overridden by a custom stakes ladder.
-  const geminiProvider = modelRowByKey("GEMINI_TOP_MODEL").provider;
   if (family === geminiProvider && rung?.model === DEFAULT_STAKES_LADDER[family]?.[s]?.model) {
     const models = PROVIDERS[family]?.models ?? [];
     if (profile?.role === "lead" && stakesTier(s) === "top") {
@@ -88,7 +103,6 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
       }
     }
   }
-  const scopedRole = opts.review ? "review" : (opts.role ?? profile?.role) === "lead" ? "lead" : null;
   let ineligible = false;
   if (scopedRole && stakesTier(s) === "top") {
     const eligible = (candidate) => candidate?.model && automaticRung(family, "top", scopedRole, candidate.model);
@@ -122,7 +136,7 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   // drop a /high rung to medium, like their role names (role-route.mjs launchEffort caps any top /high rung, shipped or
   // from stakes-ladder.json); Review/UX Review names and Gemini Neon leads keep high when no saved profile effort is set.
   // An explicit caller effort (keep.effort) or a saved lead profile effort (thinkingOptionId) still wins.
-  const resolvedModel = model ?? profile?.model;
+  const resolvedModel = model ?? (pinnedModel || undefined) ?? profile?.model;
   const roleDefaultHigh = Boolean(
     scopedRole &&
     PROVIDERS[family]?.coordinator?.roleEfforts?.[scopedRole] === "high" &&
@@ -132,10 +146,11 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   const keepProfileLeadEffort = Boolean(
     scopedRole === "lead" &&
     profileEffort &&
+    !nonNeonLeadPinEffort &&
     (!profile?.provider || normalizeProviderFamily(profile.provider) === family),
   );
   const topHigh = !opts.review && !roleDefaultHigh && stakesTier(s) === "top" && rung?.effort === "high";
-  const effort = keep.effort || keepProfileLeadEffort ? undefined : topHigh ? "medium" : rung?.effort || undefined;
+  const effort = keep.effort || keepProfileLeadEffort ? undefined : nonNeonLeadPinEffort ?? (topHigh ? "medium" : rung?.effort || undefined);
   if (!model && !effort) return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false, ...(ineligible ? { ineligible: true } : {}) };
   return { stakes: s, model, effort, reason: keep.model || keep.effort ? "explicit+ladder" : "ladder", apply: true };
 }

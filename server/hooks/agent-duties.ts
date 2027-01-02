@@ -77,7 +77,7 @@ import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
 import { detachLiveChildren, parentOf } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
-import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole, upgradeLeadCodexDefault, upgradeLeadGeminiDefault, upgradePrecheckFlashDefault } from "../profiles.mjs";
+import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEAD_GEMINI_EFFORT_POLICY, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole, upgradeLeadCodexDefault, upgradeLeadGeminiDefault, upgradeLeadGeminiEffortDefault, upgradePrecheckFlashDefault } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
@@ -873,6 +873,10 @@ export function loadStoredProfiles(): StoredProfile[] {
       // idea-3109 r15 H2: remember the saved model before the cosmetic Lead upgrades below rewrite the in-memory copy.
       for (const p of normalized) if (p && typeof p === "object") SAVED_PROFILE_MODEL.set(p, String(p.model ?? ""));
       upgradeLeadGeminiDefault(normalized);
+      const leadGeminiMigrated =
+        parsed?.leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY ||
+        parsed?.roleEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
+      if (!leadGeminiMigrated) upgradeLeadGeminiEffortDefault(normalized);
       upgradeLeadCodexDefault(normalized);
       upgradePrecheckFlashDefault(normalized);
       return normalized;
@@ -7016,6 +7020,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             sameProvider &&
             Boolean(callerEffort) &&
             !(roleRoute && callerEffort === String(roleRoute.profile.thinkingOptionId ?? ""));
+          const legacyPinnedModel =
+            (keepModel ? callerModel : "") ||
+            (admittedModelPin && matchedProfile?.role === "lead" && !legacyFailedOver ? admittedModelPin : "");
+          const legacyExplicitEffort = keepEffort || (Boolean(legacyPinnedModel) && sameProvider && Boolean(callerEffort));
           // Role routes: the tier ladder already applied the stakes (resolveRoute), so the old per-stakes ladder is skipped.
           const route = roleRoute
             ? {
@@ -7040,7 +7048,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 effort: undefined as string | undefined,
               }
             // idea-3382: an authorized old-name Opus/Fable pin (legacyReviewOverride) keeps its model; the rung may set effort.
-            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel || Boolean(legacyReviewOverride), effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes(), caps: modelCaps });
+            : resolveStakesRoute(
+                String(next.provider ?? provider),
+                matchedProfile,
+                stakesRaw,
+                { model: keepModel || Boolean(legacyReviewOverride) || Boolean(legacyPinnedModel), effort: legacyExplicitEffort },
+                {
+                  review: reviewSpawn,
+                  role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role,
+                  leadDefault: leadDefaultOn,
+                  routingModes: readRoutingModes(),
+                  caps: modelCaps,
+                  ...(legacyPinnedModel ? { pinnedModel: legacyPinnedModel } : {}),
+                },
+              );
           if (keepModel || keepEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;
