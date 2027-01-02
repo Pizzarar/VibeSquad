@@ -2236,3 +2236,87 @@ test("single-current-revision queued rev 2 is never suppressed by older landed r
     "finished @2 tile should clear @2 coming row",
   );
 });
+
+test("M1 (rn-e9532eab52b0): feature tile or different-promise tile never hides an explicit-revision coming row", () => {
+  const rowKeyRev2 = "work:promise:example@2";
+  const rowKeyRev1 = "work:promise:example@1";
+  const makeFinishedTile = (key, rowKey) => makeTile(key, {
+    title: "Example",
+    tileState: "landed",
+    rowKey,
+    pieces: [{ key: `${key}#p1`, title: "Part", state: "built", rowKey, agentIds: [], actionableItems: [] }],
+  });
+  const makeComing = (rowKey) => ({
+    key: `nx:${rowKey}`,
+    rowKey,
+    title: "Example",
+    detail: null,
+    waitLabel: "unknown",
+    waitsOnText: null,
+    unlocksText: null,
+    laneLabel: "Dock",
+    isApproved: false,
+    awaitingOwnerOk: false,
+    nextBucket: "unknown",
+  });
+  const run = (tile, rowKey) => buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: false, mapTiles: [tile], nextUp: [makeComing(rowKey)] }),
+    now: NOW,
+  });
+
+  // @2 row must NOT be hidden by feature:example or promise:other@* tiles.
+  assert.equal(run(makeFinishedTile("feature:example", rowKeyRev2), rowKeyRev2).coming.length, 1, "feature:example must not hide @2 row");
+  assert.equal(run(makeFinishedTile("promise:other@1", rowKeyRev2), rowKeyRev2).coming.length, 1, "promise:other@1 must not hide @2 row");
+  assert.equal(run(makeFinishedTile("promise:other@2", rowKeyRev2), rowKeyRev2).coming.length, 1, "promise:other@2 must not hide @2 row");
+  assert.equal(run(makeFinishedTile("promise:example@?", rowKeyRev2), rowKeyRev2).coming.length, 1, "promise:example@? must not hide @2 row");
+  // @2 row IS cleared by matching finished promise:example@2 tile.
+  assert.equal(run(makeFinishedTile("promise:example@2", rowKeyRev2), rowKeyRev2).coming.length, 0, "finished promise:example@2 should clear @2 row");
+
+  // @1 row must NOT be hidden by a different promise's tile or unknown revision @?.
+  assert.equal(run(makeFinishedTile("promise:other@1", rowKeyRev1), rowKeyRev1).coming.length, 1, "promise:other@1 must not hide @1 row");
+  assert.equal(run(makeFinishedTile("promise:other@2", rowKeyRev1), rowKeyRev1).coming.length, 1, "promise:other@2 must not hide @1 row");
+  assert.equal(run(makeFinishedTile("promise:example@?", rowKeyRev1), rowKeyRev1).coming.length, 1, "promise:example@? must not hide @1 row");
+  // @1 row IS cleared by matching @1, unversioned single-rev collapse, or feature tile.
+  assert.equal(run(makeFinishedTile("promise:example@1", rowKeyRev1), rowKeyRev1).coming.length, 0, "finished promise:example@1 should clear @1 row");
+  assert.equal(run(makeFinishedTile("promise:example", rowKeyRev1), rowKeyRev1).coming.length, 0, "finished unversioned promise:example should clear @1 row");
+  assert.equal(run(makeFinishedTile("feature:example", rowKeyRev1), rowKeyRev1).coming.length, 0, "finished feature:example should clear @1 row");
+});
+
+test("M2 (rn-e9532eab52b0): quiet-day approval with nextBucket held stays visible in Coming even on a finished tile", () => {
+  const rowKey = "work:promise:held-approval";
+  const finishedTile = makeTile("promise:held-approval", {
+    title: "Held Approval",
+    tileState: "landed",
+    rowKey,
+    pieces: [{ key: "ha#1", title: "Part", state: "built", rowKey, agentIds: [], actionableItems: [] }],
+  });
+  const makeApproval = (nextBucket) => ({
+    key: `ap:${rowKey}`,
+    title: "Held Approval",
+    detail: "Paused by owner",
+    scopeChips: [],
+    unlocksText: null,
+    waitsOnText: null,
+    laneLabel: "Dock",
+    waitTag: "needs a lead",
+    nextBucket,
+    laneId: "dock",
+    rowKey,
+  });
+
+  const heldSplit = buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: true, mapTiles: [finishedTile], approved: [makeApproval("held")] }),
+    now: NOW,
+  });
+  assert.equal(heldSplit.coming.length, 1, "held quiet-day approval must stay visible in Coming");
+  assert.equal(heldSplit.coming[0].badge, "HELD");
+  assert.equal(heldSplit.coming[0].nowKind, "held");
+  assert.equal(heldSplit.coming[0].nextStep, "on hold");
+
+  // Contrast: stale unknown quiet-day approval on the same finished tile is still cleared.
+  const unknownSplit = buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: true, mapTiles: [finishedTile], approved: [makeApproval("unknown")] }),
+    now: NOW,
+  });
+  assert.equal(unknownSplit.coming.length, 0, "stale unknown quiet-day approval should still be cleared by finished tile");
+});

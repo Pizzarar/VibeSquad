@@ -457,10 +457,12 @@ export function indexFloorTilesForStaleCheck(mapTiles: readonly FloorMapTile[]):
 const tileMatchesComingRev = (t: FloorMapTile, pid: string, explicitRev: string): boolean => {
   if (!pid || !explicitRev) return true;
   const pmTile = /^promise:(.+)$/i.exec(clean(t.key));
-  if (!pmTile) return true;
+  // A non-promise tile (e.g. feature:<name>) has no revision evidence and cannot prove a newer revision (> 1) finished.
+  if (!pmTile) return Number(explicitRev) <= 1;
   const rawTileProm = low(pmTile[1]);
-  if (normPromiseKey(rawTileProm) !== pid) return true;
-  const tileRev = /@(\d+)$/.exec(rawTileProm)?.[1] ?? "";
+  // A tile belonging to a different promise can never match this promise revision.
+  if (normPromiseKey(rawTileProm) !== pid) return false;
+  const tileRev = /@(\d+|\?)$/.exec(rawTileProm)?.[1] ?? "";
   if (tileRev) return tileRev === explicitRev;
   // An unversioned tile key (single-rev collapse) cannot prove a newer revision (> 1) finished.
   return Number(explicitRev) <= 1;

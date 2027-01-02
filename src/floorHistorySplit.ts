@@ -1830,7 +1830,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       laneLabel: ap.laneLabel,
       isApproved: true,
       awaitingOwnerOk: false,
-      isHeld: false,
+      isHeld: ap.nextBucket === "held",
       nextBucket: ap.nextBucket,
       orderIdx: i,
     });
