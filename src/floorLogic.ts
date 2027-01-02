@@ -3810,6 +3810,69 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     return false;
   };
 
+  const isTileConfirmedFinished = (t: FloorMapTile): boolean => {
+    if (t.isUnmapped) return false;
+    const isLiveOrLanded = (t.tileState === "live" && t.isLive === true) || t.tileState === "landed";
+    if (!isLiveOrLanded) return false;
+    if (t.pieces.length === 0) return t.pieceCount > 0 && t.builtCount >= t.pieceCount;
+    return t.pieces.every(p => !p.hold && (p.state === "live" || p.state === "built"));
+  };
+  const multipleRevPromiseIds = new Set<string>();
+  const seenPromiseRevs = new Map<string, Set<string>>();
+  for (const p of status?.promises ?? []) {
+    if (projectLow && low(p.project) !== projectLow) continue;
+    const pid = normPromiseKey(p.proposalId);
+    if (!pid) continue;
+    const rev = parseRevision(p.revision);
+    const revTag = rev === null ? "?" : String(rev);
+    let revs = seenPromiseRevs.get(pid);
+    if (!revs) { revs = new Set(); seenPromiseRevs.set(pid, revs); }
+    revs.add(revTag);
+    if (revs.size > 1) multipleRevPromiseIds.add(pid);
+  }
+  const mapTilesByRowKey = new Map<string, FloorMapTile[]>();
+  const mapTilesByPromiseExact = new Map<string, FloorMapTile[]>();
+  const mapTilesByPromiseBare = new Map<string, FloorMapTile[]>();
+  const pushUniqueTile = (map: Map<string, FloorMapTile[]>, k: string, tile: FloorMapTile) => {
+    if (!k) return;
+    const list = map.get(k);
+    if (list) {
+      if (!list.includes(tile)) list.push(tile);
+    } else {
+      map.set(k, [tile]);
+    }
+  };
+  for (const t of mapTiles) {
+    if (clean(t.rowKey)) pushUniqueTile(mapTilesByRowKey, clean(t.rowKey), t);
+    for (const p of t.pieces) {
+      if (clean(p.rowKey)) pushUniqueTile(mapTilesByRowKey, clean(p.rowKey), t);
+    }
+    const pmTile = /^promise:(.+)$/i.exec(clean(t.key));
+    if (pmTile) {
+      pushUniqueTile(mapTilesByPromiseExact, low(pmTile[1]), t);
+      pushUniqueTile(mapTilesByPromiseBare, normPromiseKey(pmTile[1]), t);
+    }
+  }
+  const isComingOnConfirmedFinishedTile = (key: string): boolean => {
+    const ck = clean(key);
+    if (!ck) return false;
+    const rowTiles = mapTilesByRowKey.get(ck);
+    if (rowTiles?.length) return rowTiles.every(isTileConfirmedFinished);
+    const propMatch = /^proposal:[^:]+:[^:]+:(.+)$/i.exec(ck);
+    const pm = propMatch ?? /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(ck);
+    if (!pm) return false;
+    const rawProm = low(pm[1]);
+    const pid = normPromiseKey(rawProm);
+    if (!pid || promisesWithOpenWork.has(pid)) return false;
+    if (/@\d+$/.test(rawProm)) {
+      const exactTiles = mapTilesByPromiseExact.get(rawProm);
+      return Boolean(exactTiles?.length && exactTiles.every(isTileConfirmedFinished));
+    }
+    if (multipleRevPromiseIds.has(pid)) return false;
+    const bareTiles = mapTilesByPromiseBare.get(pid);
+    return Boolean(bareTiles?.length && bareTiles.every(isTileConfirmedFinished));
+  };
+
   // Next up: ONLY unstarted actionable work that can still happen (never finished/done/landed/running/cancelled items or notes).
   // Kept for approvedRaw filtering; the Next split below also classifies held, waiting (deps), owner, and unknown rows.
   const isActionableNextItem = (c: ComingRow): boolean => {
@@ -3817,6 +3880,13 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     if (seenUnblockKeys.has(`ub:${c.key}`)) return false;
     const st = low(c.state);
     if (st === "held" || st === "parked" || st === "paused" || st === "blocked") return false;
+    const promiseLink = resolvePromiseUnitLink(c);
+    const effUnitId = promiseLink ? (promiseLink.linked ? promiseLink.unitId : "") : unitId;
+    const effLane = promiseLink?.linked ? promiseLink.lane : (c.laneId || laneOfKey(c.key));
+    const pu = promiseLink ? (promiseLink.linked ? promiseLink.pu : undefined) : (effUnitId ? resolvePlanUnit(effUnitId, effLane) : undefined);
+    const hold = pu?.hold === true || HELD_NEXT_STATE_SET.has(low(pu?.status));
+    const hasOwnerAsk = c.awaitingOwnerOk || OWNER_NEXT_STATE_SET.has(st) || OWNER_NEXT_STATE_SET.has(low(pu?.status));
+    if (!hasOwnerAsk && !hold && isComingOnConfirmedFinishedTile(c.key)) return false;
     return !isFinishedOrMovingNext(c.key, unitId, c.state);
   };
 
@@ -4030,12 +4100,15 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         ? (promiseLink.linked ? (pu?.status || clean(c.state)) : clean(c.state))
         : (c.state || pu?.status || "approved");
       if (promiseLink?.linked && isFinishedOrMovingNext(c.key, unitId, effectiveRawState, { lane: effLane })) continue;
+      const hold = pu?.hold === true || (promiseLink?.linked ? HELD_NEXT_STATE_SET.has(low(pu?.status)) : false);
+      const hasOwnerAsk = promiseLink?.linked ? OWNER_NEXT_STATE_SET.has(low(pu?.status)) : false;
+      if (!c.awaitingOwnerOk && !hasOwnerAsk && !hold && isComingOnConfirmedFinishedTile(c.key)) continue;
       registerNextItem({
         coming: effLane && !c.laneId ? { ...c, laneId: effLane } : c,
         unitId,
         rawState: effectiveRawState,
-        hold: pu?.hold === true || (promiseLink?.linked ? HELD_NEXT_STATE_SET.has(low(pu?.status)) : false),
-        hasOwnerAsk: promiseLink?.linked ? OWNER_NEXT_STATE_SET.has(low(pu?.status)) : false,
+        hold,
+        hasOwnerAsk,
         stateUnknown: promiseLink
           ? (!promiseLink.linked || pu?.inRunningVersion === "unknown" || low(pu?.status) === "unknown")
           : pu?.inRunningVersion === "unknown",
@@ -4071,6 +4144,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       || row?.hold === true
       || HELD_NEXT_STATE_SET.has(low(c.state))
       || HELD_NEXT_STATE_SET.has(low(pu?.status));
+    if (!c.awaitingOwnerOk && !hasOwnerAsk && !hold && isComingOnConfirmedFinishedTile(c.key)) continue;
     const stateUnknown = promiseLink
       ? (!promiseLink.linked || pu?.inRunningVersion === "unknown" || low(pu?.status) === "unknown")
       : (pu?.inRunningVersion === "unknown"

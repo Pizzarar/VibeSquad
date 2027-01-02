@@ -1404,6 +1404,46 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
     get: (rk: string): FloorMapTile | undefined => tilesByRowKey.get(rk)?.[0],
   };
 
+  // Index tiles by exact promise key (preserving @rev safety) so stale Coming/UNKNOWN rows
+  // referencing a finished promise tile can yield to History without title guessing.
+  const tilesByPromiseExact = new Map<string, FloorMapTile[]>();
+  const tilesByPromiseBare = new Map<string, FloorMapTile[]>();
+  const tilePromiseRevs = new Map<string, Set<string>>();
+  const addTileMapRef = (map: Map<string, FloorMapTile[]>, k: string, tile: FloorMapTile) => {
+    if (!k) return;
+    const list = map.get(k) ?? [];
+    if (!list.includes(tile)) list.push(tile);
+    map.set(k, list);
+  };
+  for (const tile of model.mapTiles) {
+    const pmTile = /^promise:(.+)$/i.exec(clean(tile.key));
+    if (pmTile) {
+      const rawProm = low(pmTile[1]);
+      const bare = normPromiseId(rawProm);
+      addTileMapRef(tilesByPromiseExact, rawProm, tile);
+      addTileMapRef(tilesByPromiseBare, bare, tile);
+      const rev = /@(\d+|\?)$/.exec(rawProm)?.[1] ?? "";
+      let revs = tilePromiseRevs.get(bare);
+      if (!revs) { revs = new Set(); tilePromiseRevs.set(bare, revs); }
+      revs.add(rev);
+    }
+  }
+  const matchingTilesForComingRowKey = (rowKey: string): FloorMapTile[] => {
+    const rk = clean(rowKey);
+    if (!rk) return [];
+    const byRow = tilesByRowKey.get(rk);
+    if (byRow?.length) return byRow;
+    const propMatch = /^proposal:[^:]+:[^:]+:(.+)$/i.exec(rk);
+    const pm = propMatch ?? /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(rk);
+    if (!pm) return [];
+    const rawProm = low(pm[1]);
+    const bare = normPromiseId(rawProm);
+    if (!bare) return [];
+    if (/@\d+$/.test(rawProm)) return tilesByPromiseExact.get(rawProm) ?? [];
+    if ((tilePromiseRevs.get(bare)?.size ?? 0) > 1) return [];
+    return tilesByPromiseBare.get(bare) ?? [];
+  };
+
   // Index unblock items by rowKey so genuine blockers merge beside affected moving work ONCE.
   const unblockByRowKey = new Map<string, FloorUnblockItem[]>();
   const unblockRank: Record<FloorUnblockItem["kind"], number> = {
@@ -1840,6 +1880,16 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
 
   for (const src of comingSource) {
     if (usedRowKeys.has(src.rowKey)) continue;
+    // Do NOT emit a stale Coming / UNKNOWN card for a tile that is already confirmed finished
+    // (all parts Live/Built, no open/held/mixed/unknown/awaitingVerification, not unmapped).
+    // Leave usedRowKeys / usedTileKeys untouched so it flows cleanly into History (LIVE / LANDED).
+    const candidateTiles = matchingTilesForComingRowKey(src.rowKey);
+    const allCandidateTilesFinished =
+      candidateTiles.length > 0
+      && candidateTiles.every(t => summarizeGroupEvidence(t).historyEligible);
+    if (allCandidateTilesFinished && !src.awaitingOwnerOk && !src.isHeld) {
+      continue;
+    }
     usedRowKeys.add(src.rowKey);
 
     const tile = tileByRowKey.get(src.rowKey);

@@ -2114,14 +2114,16 @@ test("round 7 H1: captured live-data Next count excludes Landed, Live, Built, Re
   const timing = buildFeatureTimelineTiming({ status: scheduler, projectId: "vibesquad", pending: [], views, now, history: scheduler.history ?? null });
   const m = buildFloorModel({ timing, groupsExtra: { status: scheduler, projectId: "vibesquad", views, history: scheduler.history ?? null }, status: scheduler, projectId: "vibesquad", views, promises: promisesData.promises ?? [], now, disconnected: false, lastSyncedMs: now - 2000 });
 
-  // idea-4809 + idea-4829: captured 12-27 snapshot has no unitIds on its 7 promises,
-  // so those 7 unlinked promises classify as unknown rather than ready (5 confirmed ready laneNext rows remain).
+  // idea-4809 + idea-4829: captured 12-27 snapshot has no unitIds on its 7 promises.
+  // Two stale unlinked promises whose tiles are already confirmed landed (prop-d56fb784 Timeline Redux
+  // 15/15 live/built, prop-abb052f4 Try/Ship 3/3 live/built) are cleared from nextSplit.unknown;
+  // the 5 remaining unlinked/needs-review promises stay unknown (5 confirmed ready laneNext rows remain).
   assert.equal(m.counts.next, 5);
   assert.equal(m.counts.nextSplit.ready, 5);
   assert.equal(m.counts.nextSplit.held, 55);
   assert.equal(m.counts.nextSplit.waiting, 0);
   assert.equal(m.counts.nextSplit.owner, 0);
-  assert.equal(m.counts.nextSplit.unknown, 7);
+  assert.equal(m.counts.nextSplit.unknown, 5);
   assert.equal(m.counts.nextSplit.total, m.nextUp.length);
   assert.equal(m.counts.next, m.nextSplit.ready.length);
   assert.equal(m.counts.live, 54);
@@ -6172,4 +6174,64 @@ test("Floor followup L1: bold/italic Markdown verdict line before sentence drops
       assert.equal(card?.doing, expected, `L1 ${via} ${JSON.stringify(input)}`);
     }
   }
+});
+
+test("stale coming/proposal entry for a landed 15-part feature is excluded from nextSplit.unknown while unlinked unknown stays visible", () => {
+  const partCount = 15;
+  const landedWork = Array.from({ length: partCount }, (_, i) => ({
+    workId: `tr-part-${i + 1}`,
+    project: P,
+    lane: "dock",
+    state: "done",
+    promiseRef: "timeline-redux",
+    nextAction: `Timeline part ${i + 1}`,
+    publish: { state: "published", finishedAt: new Date(NOW - (30 - i) * 60_000).toISOString(), sha: `abc00${i.toString(16).padStart(2, "0")}` },
+  }));
+  const historyUnits = Array.from({ length: partCount }, (_, i) => ({
+    unit: `tr-part-${i + 1}`,
+    workId: `tr-part-${i + 1}`,
+    promiseId: "timeline-redux",
+    feature: "Timeline Redux",
+    writerStartAt: NOW - (90 - i) * 60_000,
+    lastEventAt: NOW - (30 - i) * 60_000,
+    landedAt: NOW - (30 - i) * 60_000,
+    landedSha: `abc00${i.toString(16).padStart(2, "0")}`,
+    inRunningVersion: i < 10 ? true : "unknown",
+  }));
+  const status = makeStatus({
+    promises: [
+      {
+        proposalId: "timeline-redux",
+        project: P,
+        lane: "dock",
+        title: "Timeline Redux",
+        revision: 1,
+        state: "in-progress",
+        workIds: landedWork.map(w => w.workId),
+      },
+      {
+        proposalId: "mystery-future",
+        project: P,
+        lane: "dock",
+        title: "Mystery Future",
+        revision: 1,
+        state: "queued",
+        workIds: [],
+      },
+    ],
+    work: landedWork,
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      units: historyUnits,
+    },
+  });
+  const m = build({
+    status,
+    views: [makeView([{ id: "dock", name: "Dock", members: [] }])],
+  });
+  assert.equal(m.nextSplit.unknown.some(n => /Timeline Redux/i.test(n.title)), false, "landed Timeline Redux must not appear in nextSplit.unknown");
+  assert.equal(m.nextUp.some(n => /Timeline Redux/i.test(n.title)), false, "landed Timeline Redux must not appear in nextUp");
+  assert.equal(m.approved.some(a => /Timeline Redux/i.test(a.title)), false, "landed Timeline Redux must not appear in approved");
+  assert.equal(m.nextSplit.unknown.some(n => /Mystery Future/i.test(n.title)), true, "genuinely unknown promise must stay in nextSplit.unknown");
 });

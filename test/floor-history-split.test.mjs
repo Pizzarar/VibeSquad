@@ -1655,3 +1655,161 @@ test("buildFloorModel -> buildFloorHistorySplit preserves all workIds on multi-w
   assert.equal(resolveSplitOpenFeatureKey(soloSplit), "work:work-q1");
   assert.equal(resolveSplitSuiteMatch(soloSplit, matchMap)?.workId, "work-q1");
 });
+
+test("stale UNKNOWN coming item for an already-landed/live tile moves cleanly to History instead of staying on Floor", () => {
+  const trPieces = Array.from({ length: 15 }, (_, i) => ({
+    key: `tr-${i + 1}`,
+    title: `Timeline part ${i + 1}`,
+    state: i < 10 ? "live" : "built",
+    rowKey: "work:promise:timeline-redux",
+    agentIds: [],
+    actionableItems: [],
+  }));
+  const alphaPieces = Array.from({ length: 3 }, (_, i) => ({
+    key: `alpha-${i + 1}`,
+    title: `Alpha part ${i + 1}`,
+    state: "live",
+    rowKey: `work:alpha-${i + 1}`,
+    agentIds: [],
+    actionableItems: [],
+  }));
+  const model = emptyFloorModel({
+    isEmpty: false,
+    isQuiet: false,
+    mapTiles: [
+      makeTile("promise:timeline-redux", {
+        title: "Timeline Redux",
+        tileState: "landed",
+        isLive: false,
+        rowKey: "work:promise:timeline-redux",
+        pieces: trPieces,
+      }),
+      makeTile("promise:alpha-done", {
+        title: "Alpha Done",
+        tileState: "live",
+        isLive: true,
+        rowKey: "work:alpha-1",
+        pieces: alphaPieces,
+      }),
+      makeTile("mixed-keep", {
+        title: "Mixed Feature",
+        tileState: "next",
+        rowKey: "work:mixed-keep",
+        pieces: [
+          { key: "mk-1", title: "Done part", state: "live", rowKey: "work:mixed-keep", agentIds: [], actionableItems: [] },
+          { key: "mk-2", title: "Open part", state: "notStarted", rowKey: "work:mixed-keep", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("held-keep", {
+        title: "Held Feature",
+        tileState: "next",
+        rowKey: "work:held-keep",
+        pieces: [
+          { key: "hk-1", title: "Held part", state: "idle", hold: true, rowKey: "work:held-keep", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("verify-keep", {
+        title: "Built Awaiting Verify",
+        tileState: "ready",
+        rowKey: "work:verify-keep",
+        pieces: [
+          { key: "vk-1", title: "Built part", state: "built", rowKey: "work:verify-keep", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("dnc-keep", {
+        title: "No Code Feature",
+        tileState: "landed",
+        rowKey: "work:dnc-keep",
+        pieces: [
+          { key: "dnc-1", title: "Doc note", state: "doneNoCode", rowKey: "work:dnc-keep", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("unmapped", {
+        title: "Unmapped",
+        isUnmapped: true,
+        tileState: "live",
+        isLive: true,
+        rowKey: "work:unmapped-keep",
+        pieces: [
+          { key: "unm-1", title: "Mystery", state: "live", rowKey: "work:unmapped-keep", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("collide-done", {
+        title: "Collide Done",
+        tileState: "landed",
+        rowKey: "work:collide",
+        pieces: [
+          { key: "cd-1", title: "Done", state: "built", rowKey: "work:collide", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("collide-open", {
+        title: "Collide Open",
+        tileState: "next",
+        rowKey: "work:collide",
+        pieces: [
+          { key: "co-1", title: "Open", state: "notStarted", rowKey: "work:collide", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("promise:rev-prom@1", {
+        title: "Rev Prom v1",
+        tileState: "landed",
+        rowKey: "work:rev-v1",
+        pieces: [
+          { key: "rp-1", title: "Done v1", state: "built", rowKey: "work:rev-v1", agentIds: [], actionableItems: [] },
+        ],
+      }),
+      makeTile("promise:rev-prom@2", {
+        title: "Rev Prom v2",
+        tileState: "next",
+        rowKey: "work:rev-v2",
+        pieces: [
+          { key: "rp-2", title: "Open v2", state: "notStarted", rowKey: "work:rev-v2", agentIds: [], actionableItems: [] },
+        ],
+      }),
+    ],
+    nextUp: [
+      { key: "nx:work:promise:timeline-redux", rowKey: "work:promise:timeline-redux", title: "Timeline Redux", detail: null, waitLabel: "unknown", waitsOnText: null, unlocksText: null, laneLabel: "Core", isApproved: false, awaitingOwnerOk: false, nextBucket: "unknown" },
+      { key: "nx:proposal:vibesquad:core:alpha-done", rowKey: "proposal:vibesquad:core:alpha-done", title: "Alpha Done", detail: null, waitLabel: "unknown", waitsOnText: null, unlocksText: null, laneLabel: "Core", isApproved: false, awaitingOwnerOk: false, nextBucket: "unknown" },
+      { key: "nx:work:unknown-unstarted", rowKey: "work:unknown-unstarted", title: "Truly Unknown", detail: null, waitLabel: "unknown", waitsOnText: null, unlocksText: null, laneLabel: "Core", isApproved: false, awaitingOwnerOk: false, nextBucket: "unknown" },
+      { key: "nx:work:mixed-keep", rowKey: "work:mixed-keep", title: "Mixed Feature", detail: null, waitLabel: "unknown", waitsOnText: null, unlocksText: null, laneLabel: "Core", isApproved: false, awaitingOwnerOk: false, nextBucket: "unknown" },
+      { key: "nx:work:held-keep", rowKey: "work:held-keep", title: "Held Feature", detail: null, waitLabel: "unknown", waitsOnText: null, unlocksText: null, laneLabel: "Core", isApproved: false, awaitingOwnerOk: false, nextBucket: "unknown" },
+      { key: "nx:work:verify-keep", rowKey: "work:verify-keep", title: "Built Awaiting Verify", detail: null, waitLabel: "unknown", waitsOnText: null, unlocksText: null, laneLabel: "Core", isApproved: false, awaitingOwnerOk: false, nextBucket: "unknown" },
+      { key: "nx:work:dnc-keep", rowKey: "work:dnc-keep", title: "No Code Feature", detail: null, waitLabel: "unknown", waitsOnText: null, unlocksText: null, laneLabel: "Core", isApproved: false, awaitingOwnerOk: false, nextBucket: "unknown" },
+      { key: "nx:work:unmapped-keep", rowKey: "work:unmapped-keep", title: "Unmapped Live", detail: null, waitLabel: "unknown", waitsOnText: null, unlocksText: null, laneLabel: "Core", isApproved: false, awaitingOwnerOk: false, nextBucket: "unknown" },
+      { key: "nx:work:collide", rowKey: "work:collide", title: "Colliding Row", detail: null, waitLabel: "unknown", waitsOnText: null, unlocksText: null, laneLabel: "Core", isApproved: false, awaitingOwnerOk: false, nextBucket: "unknown" },
+      { key: "nx:work:promise:rev-prom", rowKey: "work:promise:rev-prom", title: "Ambiguous Rev Promise", detail: null, waitLabel: "unknown", waitsOnText: null, unlocksText: null, laneLabel: "Core", isApproved: false, awaitingOwnerOk: false, nextBucket: "unknown" },
+    ],
+  });
+
+  const split = buildFloorHistorySplit({ model, now: NOW });
+
+  // Timeline Redux & Alpha Done are cleared off Coming/Now and land cleanly in History with all parts.
+  assert.equal(split.coming.some(it => /Timeline Redux|Alpha Done/.test(it.title)), false, "landed tiles must not stay in Coming");
+  assert.equal(split.now.some(it => /Timeline Redux|Alpha Done/.test(it.title)), false, "landed tiles must not stay in Now");
+
+  const trHist = split.history.find(it => it.title === "Timeline Redux");
+  assert.ok(trHist, "Timeline Redux must appear in History");
+  assert.equal(trHist.badge, "LANDED");
+  assert.equal(trHist.parts.length, 15);
+  assert.equal(trHist.evidence.confirmedDone, true);
+
+  const alphaHist = split.history.find(it => it.title === "Alpha Done");
+  assert.ok(alphaHist, "Alpha Done must appear in History");
+  assert.equal(alphaHist.badge, "LIVE");
+  assert.equal(alphaHist.parts.length, 3);
+
+  // Every non-confirmed / truly-unknown / colliding / multi-rev item MUST stay visible on Floor.
+  for (const rk of [
+    "work:unknown-unstarted",
+    "work:mixed-keep",
+    "work:held-keep",
+    "work:verify-keep",
+    "work:dnc-keep",
+    "work:unmapped-keep",
+    "work:collide",
+    "work:promise:rev-prom",
+  ]) {
+    assert.ok(split.coming.some(it => it.id === rk), `${rk} must stay visible in Coming`);
+    assert.equal(split.history.some(it => it.rawIds.rowKey === rk), false, `${rk} must NOT enter History`);
+  }
+});
