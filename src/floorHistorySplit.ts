@@ -1857,7 +1857,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
   for (const src of comingSource) {
     if (usedRowKeys.has(src.rowKey)) continue;
     // Do NOT emit a stale Coming / UNKNOWN card for a tile that is already confirmed finished
-    // with no open work or multiple revisions keeping it alive.
+    // with no open work or unfinished follow-on revisions keeping it alive.
     // Leave usedRowKeys / usedTileKeys untouched so it flows cleanly into History (LIVE / LANDED).
     if (
       !src.awaitingOwnerOk

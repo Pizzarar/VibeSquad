@@ -1916,3 +1916,159 @@ test("queued revision 2 on landed 15-part Timeline Redux stays consistent across
   });
   assert.ok(guardedByOpenWork.coming.some(it => it.id === "work:promise:timeline-redux"), "openWorkPromiseIds must beat shared rowKey lookup");
 });
+
+test("older landed revision 1 does not keep stale UNKNOWN card once all 15 parts of revision 2 finish (M1)", () => {
+  const P = "vibesquad";
+  const partCount = 15;
+  const landedWork = Array.from({ length: partCount }, (_, i) => ({
+    workId: `tr-part-${i + 1}`,
+    project: P,
+    lane: "dock",
+    state: "done",
+    promiseRef: "timeline-redux",
+    nextAction: `Timeline part ${i + 1}`,
+    publish: { state: "published", finishedAt: new Date(NOW - (30 - i) * MIN).toISOString(), sha: `abc00${i.toString(16).padStart(2, "0")}` },
+  }));
+  const historyUnits = Array.from({ length: partCount }, (_, i) => ({
+    unit: `tr-part-${i + 1}`,
+    workId: `tr-part-${i + 1}`,
+    promiseId: "timeline-redux",
+    feature: "Timeline Redux",
+    writerStartAt: NOW - (90 - i) * MIN,
+    lastEventAt: NOW - (30 - i) * MIN,
+    landedAt: NOW - (30 - i) * MIN,
+    landedSha: `abc00${i.toString(16).padStart(2, "0")}`,
+    inRunningVersion: i < 10 ? true : "unknown",
+  }));
+  const views = [{ team: { id: P, name: "VibeSquad", lanes: [{ id: "dock", name: "Dock" }] }, lanes: [{ lane: { id: "dock", name: "Dock" }, members: [] }] }];
+
+  const runScenario = (promises, extraWork = []) => {
+    const status = {
+      generatedAt: new Date(NOW).toISOString(),
+      projects: {},
+      promises,
+      work: [...landedWork, ...extraWork],
+      history: { generatedAt: NOW, runningVersionState: "checked", units: historyUnits },
+    };
+    const timing = buildFeatureTimelineTiming({ status, projectId: P, pending: [], views, now: NOW, history: status.history });
+    const model = buildFloorModel({ timing, groupsExtra: { status, projectId: P, views, history: status.history }, status, projectId: P, views, promises: [], now: NOW, disconnected: false, lastSyncedMs: NOW - 2000 });
+    const split = buildFloorHistorySplit({ model, now: NOW, projectId: P });
+    return { model, split };
+  };
+
+  // (a) Landed rev 1 + rev 2 with stale state "in-progress" (all 15 parts landed, no newer rev).
+  const rev2InProgressDone = runScenario([
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 1, state: "landed", workIds: [] },
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 2, state: "in-progress", workIds: landedWork.map(w => w.workId) },
+  ]);
+  assert.equal(rev2InProgressDone.model.counts.nextSplit.unknown, 0);
+  assert.equal(rev2InProgressDone.model.nextSplit.unknown.length, 0);
+  assert.equal(rev2InProgressDone.model.approved.some(a => /Timeline Redux/i.test(a.title)), false);
+  assert.equal(rev2InProgressDone.model.nextUp.some(n => /Timeline Redux/i.test(n.title)), false);
+  assert.equal(rev2InProgressDone.model.multipleRevPromiseIds ?? undefined, undefined);
+  assert.equal(rev2InProgressDone.split.coming.some(it => /Timeline Redux/i.test(it.title)), false);
+  assert.ok(rev2InProgressDone.split.history.some(it => /Timeline Redux/i.test(it.title) && (it.badge === "LANDED" || it.badge === "LIVE")));
+  assert.equal(rev2InProgressDone.split.coming.length, rev2InProgressDone.model.nextUp.length);
+
+  // (b) Landed rev 1 + landed rev 2 (all 15 parts landed, no newer rev).
+  const bothLanded = runScenario([
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 1, state: "landed", workIds: [] },
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 2, state: "landed", workIds: landedWork.map(w => w.workId) },
+  ]);
+  assert.equal(bothLanded.model.counts.nextSplit.unknown, 0);
+  assert.equal(bothLanded.model.nextSplit.unknown.length, 0);
+  assert.equal(bothLanded.model.multipleRevPromiseIds ?? undefined, undefined);
+  assert.equal(bothLanded.split.coming.some(it => /Timeline Redux/i.test(it.title)), false);
+  assert.ok(bothLanded.split.history.some(it => /Timeline Redux/i.test(it.title) && (it.badge === "LANDED" || it.badge === "LIVE")));
+
+  // (c) Landed rev 1 + rev 2 with stale state "part-landed" (all 15 parts landed, no newer rev).
+  const rev2PartLandedAllDone = runScenario([
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 1, state: "landed", workIds: [] },
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 2, state: "part-landed", workIds: landedWork.map(w => w.workId) },
+  ]);
+  assert.equal(rev2PartLandedAllDone.model.counts.nextSplit.unknown, 0);
+  assert.equal(rev2PartLandedAllDone.model.multipleRevPromiseIds ?? undefined, undefined);
+  assert.equal(rev2PartLandedAllDone.split.coming.some(it => /Timeline Redux/i.test(it.title)), false);
+  assert.ok(rev2PartLandedAllDone.split.history.some(it => /Timeline Redux/i.test(it.title) && (it.badge === "LANDED" || it.badge === "LIVE")));
+
+  // (d) Older stale in-progress rev 1 superseded by explicitly landed rev 2.
+  const staleRev1NewerLandedRev2 = runScenario([
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 1, state: "in-progress", workIds: [] },
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 2, state: "landed", workIds: landedWork.map(w => w.workId) },
+  ]);
+  assert.equal(staleRev1NewerLandedRev2.model.counts.nextSplit.unknown, 0);
+  assert.equal(staleRev1NewerLandedRev2.model.multipleRevPromiseIds ?? undefined, undefined);
+  assert.equal(staleRev1NewerLandedRev2.split.coming.some(it => /Timeline Redux/i.test(it.title)), false);
+  assert.ok(staleRev1NewerLandedRev2.split.history.some(it => /Timeline Redux/i.test(it.title) && (it.badge === "LANDED" || it.badge === "LIVE")));
+
+  // (e) Landed rev 1 + queued rev 2 (empty workIds): MUST stay visible in BOTH Unknown and Coming.
+  const rev1LandedRev2Queued = runScenario([
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 1, state: "landed", workIds: landedWork.map(w => w.workId) },
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 2, state: "queued", workIds: [] },
+  ]);
+  assert.equal(rev1LandedRev2Queued.model.counts.nextSplit.unknown, 1);
+  assert.equal(rev1LandedRev2Queued.model.nextSplit.unknown.length, 1);
+  assert.deepEqual(rev1LandedRev2Queued.model.multipleRevPromiseIds, ["timeline-redux"]);
+  const queuedComing = rev1LandedRev2Queued.split.coming.find(it => it.id === "work:promise:timeline-redux");
+  assert.ok(queuedComing, "queued rev 2 after landed rev 1 must stay visible in Coming");
+  assert.equal(queuedComing.badge, "UNKNOWN");
+  assert.ok(rev1LandedRev2Queued.split.history.some(it => /Timeline Redux/i.test(it.title) && (it.badge === "LANDED" || it.badge === "LIVE")));
+  assert.equal(rev1LandedRev2Queued.split.coming.length, rev1LandedRev2Queued.model.nextUp.length);
+
+  // (f) Landed rev 1 + finished rev 2 + queued rev 3: MUST stay visible in BOTH Unknown and Coming.
+  const rev3Queued = runScenario([
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 1, state: "landed", workIds: [] },
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 2, state: "in-progress", workIds: landedWork.map(w => w.workId) },
+    { proposalId: "timeline-redux", project: P, lane: "dock", title: "Timeline Redux", revision: 3, state: "queued", workIds: [] },
+  ]);
+  assert.equal(rev3Queued.model.counts.nextSplit.unknown, 1);
+  assert.deepEqual(rev3Queued.model.multipleRevPromiseIds, ["timeline-redux"]);
+  assert.ok(rev3Queued.split.coming.some(it => it.id === "work:promise:timeline-redux" && it.badge === "UNKNOWN"));
+  assert.equal(rev3Queued.split.coming.length, rev3Queued.model.nextUp.length);
+
+  // (g) Versioned tiles: all finished allows cleanup; one unfinished blocks cleanup.
+  const finishedRev1Tile = makeTile("promise:timeline-redux@1", {
+    title: "Timeline Redux",
+    tileState: "landed",
+    isLive: false,
+    rowKey: "work:promise:timeline-redux",
+    pieces: [{ key: "tr-old", title: "Old part", state: "live", rowKey: "work:promise:timeline-redux", agentIds: [], actionableItems: [] }],
+  });
+  const finishedRev2Tile = makeTile("promise:timeline-redux@2", {
+    title: "Timeline Redux",
+    tileState: "landed",
+    isLive: false,
+    rowKey: "work:promise:timeline-redux@2",
+    pieces: [{ key: "tr-new", title: "New part", state: "built", rowKey: "work:promise:timeline-redux@2", agentIds: [], actionableItems: [] }],
+  });
+  const openRev2Tile = makeTile("promise:timeline-redux@2", {
+    title: "Timeline Redux",
+    tileState: "planned",
+    isLive: false,
+    rowKey: "work:promise:timeline-redux@2",
+    pieces: [{ key: "tr-new", title: "New part", state: "notStarted", rowKey: "work:promise:timeline-redux@2", agentIds: [], actionableItems: [] }],
+  });
+  const staleUnversionedNext = {
+    key: "nx:work:promise:timeline-redux",
+    rowKey: "work:promise:timeline-redux",
+    title: "Timeline Redux",
+    detail: null,
+    waitLabel: "unknown",
+    waitsOnText: null,
+    unlocksText: null,
+    laneLabel: "Dock",
+    isApproved: false,
+    awaitingOwnerOk: false,
+    nextBucket: "unknown",
+  };
+  const bothTilesFinished = buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: false, mapTiles: [finishedRev1Tile, finishedRev2Tile], nextUp: [staleUnversionedNext] }),
+    now: NOW,
+  });
+  assert.equal(bothTilesFinished.coming.some(it => it.id === "work:promise:timeline-redux"), false, "all-finished versioned tiles should allow stale Coming cleanup");
+  const oneTileOpen = buildFloorHistorySplit({
+    model: emptyFloorModel({ isEmpty: false, isQuiet: false, mapTiles: [finishedRev1Tile, openRev2Tile], nextUp: [staleUnversionedNext] }),
+    now: NOW,
+  });
+  assert.ok(oneTileOpen.coming.some(it => it.id === "work:promise:timeline-redux"), "unfinished versioned tile must keep Coming card visible");
+});

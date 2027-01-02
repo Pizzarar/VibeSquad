@@ -382,7 +382,7 @@ export type FloorModel = {
   inspectors: Record<string, FloorInspectorTarget>;
   /** Promise IDs with open work (shared with floorHistorySplit so completion checks stay aligned). */
   openWorkPromiseIds?: string[];
-  /** Promise IDs with multiple revisions in scheduler/tiles (keeps queued revisions visible in Coming). */
+  /** Promise IDs with open/unfinished revisions in scheduler/tiles (keeps queued follow-on revisions visible in Coming). */
   multipleRevPromiseIds?: string[];
 };
 
@@ -476,7 +476,10 @@ export function isComingRowStaleOnFinishedTiles(opts: {
     if (opts.promisesWithOpenWork?.has(pid)) return false;
     if (!hasExplicitRev) {
       if (opts.multipleRevPromiseIds?.has(pid)) return false;
-      if ((opts.index.tilePromiseRevs.get(pid)?.size ?? 0) > 1) return false;
+      if ((opts.index.tilePromiseRevs.get(pid)?.size ?? 0) > 1) {
+        const bareTiles = opts.index.tilesByPromiseBare.get(pid);
+        if (!bareTiles?.length || !bareTiles.every(isTileConfirmedFinished)) return false;
+      }
     }
   }
   const rowTiles = opts.index.tilesByRowKey.get(ck);
@@ -3899,18 +3902,79 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     return false;
   };
 
-  const multipleRevPromiseIds = new Set<string>();
-  const seenPromiseRevs = new Map<string, Set<string>>();
+  const UNSTARTED_OR_OPEN_PROMISE_STATES = new Set([
+    "queued",
+    "proposed",
+    "draft",
+    "awaiting-start",
+    "needs-owner",
+    "needs-review",
+    "held",
+    "parked",
+    "paused",
+    "blocked",
+  ]);
+  const isWorkFinishedOrLanded = (rawId: string): boolean => {
+    const wid = low(rawId);
+    if (!wid) return false;
+    const w = worksById.get(wid);
+    if (w) {
+      const wm = w as SchedulerWork & { superseded?: boolean };
+      if (wm.superseded === true || w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
+      const wst = low(w.state);
+      if (wst === "done" || wst === "cancelled" || wst === "canceled" || wst === "retired" || wst === "landed") return true;
+      return false;
+    }
+    return (historyIndex.byWorkId.get(wid) ?? []).some(u => (u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0)
+      || (historyIndex.byUnit.get(wid) ?? []).some(u => (u.landedAt ?? 0) > 0 || (u.builtAt ?? 0) > 0);
+  };
+  const promiseEntriesByPid = new Map<string, StatusPromise[]>();
   for (const p of status?.promises ?? []) {
     if (projectLow && low(p.project) !== projectLow) continue;
     const pid = normPromiseKey(p.proposalId);
     if (!pid) continue;
-    const rev = parseRevision(p.revision);
-    const revTag = rev === null ? "?" : String(rev);
-    let revs = seenPromiseRevs.get(pid);
-    if (!revs) { revs = new Set(); seenPromiseRevs.set(pid, revs); }
-    revs.add(revTag);
-    if (revs.size > 1) multipleRevPromiseIds.add(pid);
+    let list = promiseEntriesByPid.get(pid);
+    if (!list) { list = []; promiseEntriesByPid.set(pid, list); }
+    list.push(p);
+  }
+  const hasRevConfirmedFinishedWork = (pid: string, p: StatusPromise): boolean => {
+    const pState = low(p.state);
+    if (pState === "landed") return true;
+    if (UNSTARTED_OR_OPEN_PROMISE_STATES.has(pState)) return false;
+    const pWorkIds = (p.workIds ?? []).map(low).filter(Boolean);
+    if (pWorkIds.length > 0) return pWorkIds.every(isWorkFinishedOrLanded);
+    const pRev = parseRevision(p.revision);
+    if (pRev === null) return false;
+    const revWorks = [...worksById.values()].filter(w => {
+      if (normPromiseKey(w.promiseRef) !== pid) return false;
+      return parseRevision((w as SchedulerWork & { authRevision?: unknown }).authRevision) === pRev;
+    });
+    return revWorks.length > 0 && revWorks.every(w => isWorkFinishedOrLanded(w.workId));
+  };
+  const multipleRevPromiseIds = new Set<string>();
+  for (const [pid, entries] of promiseEntriesByPid) {
+    const distinctRevs = new Set(entries.map(p => {
+      const rev = parseRevision(p.revision);
+      return rev === null ? "?" : String(rev);
+    }));
+    if (distinctRevs.size <= 1) continue;
+    let maxNumericRev: number | null = null;
+    let maxLandedRev: number | null = null;
+    for (const p of entries) {
+      const rev = parseRevision(p.revision);
+      if (rev === null) continue;
+      if (maxNumericRev === null || rev > maxNumericRev) maxNumericRev = rev;
+      if (low(p.state) === "landed" && (maxLandedRev === null || rev > maxLandedRev)) maxLandedRev = rev;
+    }
+    // Only keep the promise guarded when at least one relevant revision is unfinished
+    // (older landed revisions or older entries superseded by a newer landed revision never block cleanup).
+    const hasUnfinishedRelevantRev = entries.some(p => {
+      if (hasRevConfirmedFinishedWork(pid, p)) return false;
+      const rev = parseRevision(p.revision);
+      if (rev !== null && maxLandedRev !== null && maxLandedRev === maxNumericRev && rev < maxLandedRev) return false;
+      return true;
+    });
+    if (hasUnfinishedRelevantRev) multipleRevPromiseIds.add(pid);
   }
   const comingTileIndex = indexFloorTilesForStaleCheck(mapTiles);
   const isComingOnConfirmedFinishedTile = (key: string): boolean =>
