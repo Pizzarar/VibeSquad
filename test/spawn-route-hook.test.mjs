@@ -3015,3 +3015,100 @@ test("H2 regression (rn-4bbf132ef73d): Tier A Review - Gemini with explicit medi
     }
   }, USER_PROFILES)();
 });
+
+test("H1 regression (rn-61578dbcda83): Art Director - Gemini and Brainstorm - Gemini admit and launch Carbon/low overrides together", async (t) => {
+  t.after(clearModelProbeCache);
+  await probeModelLists({
+    refresh: true,
+    resolveImpl: (command) => ({ file: command, args: [] }),
+    execImpl: (file, _args, _options, callback) => {
+      if (String(file).includes("agy") || String(file).includes("antigravity")) {
+        return callback(null, "gemini-4-carbon-low\tGemini 4 Carbon Low\ngemini-4-neon-medium\tGemini 4 Neon Medium\n");
+      }
+      return callback(null, "");
+    },
+  });
+  await withEnv(async () => {
+    const h = harness({ cappedProviders: capMap([C, "codex", O]) });
+    try {
+      const targets = [
+        { profile: "Art Director - Gemini", role: "worker" },
+        { profile: "Brainstorm - Gemini", role: "brainstorm" },
+      ];
+      for (const { profile, role } of targets) {
+        // Case 1: Tier A stakes without profile-override=1 (both with explicit provider and with provider omitted)
+        for (const stakes of ["tierA-security", "tierA-invariant"]) {
+          for (const cfg of [
+            { provider: A, model: "gemini-4-carbon", thinkingOptionId: "low" },
+            { model: "gemini-4-carbon", thinkingOptionId: "low" },
+          ]) {
+            const out = await h.spawn(cfg, { labels: LABELS(profile, { role, stakes }) });
+            assert.equal(out.config.provider, A, `${profile} tierA provider stakes=${stakes} prov=${cfg.provider ?? "(omitted)"}`);
+            assert.equal(out.config.model, "gemini-4-carbon", `${profile} tierA model stakes=${stakes} prov=${cfg.provider ?? "(omitted)"}`);
+            assert.equal(out.config.thinkingOptionId, "low", `${profile} tierA effort stakes=${stakes} prov=${cfg.provider ?? "(omitted)"}`);
+            assert.equal(out.labels.profile, profile, `${profile} tierA profile stakes=${stakes}`);
+          }
+        }
+        // Case 2: Normal stakes with profile-override=1 (both label and env carrier)
+        const labelOverride = await h.spawn(
+          { provider: A, model: "gemini-4-carbon", thinkingOptionId: "low" },
+          { labels: LABELS(profile, { role, stakes: "normal", "profile-override": "1" }) },
+        );
+        assert.equal(labelOverride.config.provider, A, `${profile} normal label override provider`);
+        assert.equal(labelOverride.config.model, "gemini-4-carbon", `${profile} normal label override model`);
+        assert.equal(labelOverride.config.thinkingOptionId, "low", `${profile} normal label override effort`);
+        assert.equal(labelOverride.labels.profile, profile, `${profile} normal label override profile`);
+
+        const envOverride = await h.spawn(
+          { provider: A, model: "gemini-4-carbon", thinkingOptionId: "low" },
+          { labels: LABELS(profile, { role, stakes: "normal" }), env: { VS_PROFILE_OVERRIDE: "1" } },
+        );
+        assert.equal(envOverride.config.provider, A, `${profile} normal env override provider`);
+        assert.equal(envOverride.config.model, "gemini-4-carbon", `${profile} normal env override model`);
+        assert.equal(envOverride.config.thinkingOptionId, "low", `${profile} normal env override effort`);
+        assert.equal(envOverride.labels.profile, profile, `${profile} normal env override profile`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, USER_PROFILES)();
+});
+
+test("M1 regression (rn-61578dbcda83): Review - Gemini with explicit medium and omitted provider launches medium when only Neon medium is advertised", async (t) => {
+  t.after(clearModelProbeCache);
+  await probeModelLists({
+    refresh: true,
+    resolveImpl: (command) => ({ file: command, args: [] }),
+    execImpl: (file, _args, _options, callback) => {
+      if (String(file).includes("agy") || String(file).includes("antigravity")) {
+        return callback(null, "gemini-4-neon-medium\tGemini 4 Neon Medium\n");
+      }
+      return callback(null, "");
+    },
+  });
+  await withEnv(async () => {
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        // Explicit medium with omitted provider -> admitted and launches medium
+        const out = await h.spawn(
+          { thinkingOptionId: "medium" },
+          { labels: LABELS("Review - Gemini", { role: "worker", stakes, "vs.writer-family": "claude" }) },
+        );
+        assert.equal(out.config.provider, A, `review-gemini omitted provider stakes=${stakes}`);
+        assert.equal(out.config.model, "gemini-4-neon", `review-gemini omitted provider model stakes=${stakes}`);
+        assert.equal(out.config.thinkingOptionId, "medium", `review-gemini omitted provider effort stakes=${stakes}`);
+        assert.equal(out.labels.profile, "Review - Gemini", `review-gemini omitted provider profile stakes=${stakes}`);
+
+        // Omitted effort still defaults to high (refused when only Neon medium is advertised)
+        await assert.rejects(
+          () => h.spawn({}, { labels: LABELS("Review - Gemini", { role: "worker", stakes, "vs.writer-family": "claude" }) }),
+          (err) => err?.code === "NO_ELIGIBLE_POOL",
+          `review-gemini default effort still requires high stakes=${stakes}`,
+        );
+      }
+    } finally {
+      h.stop();
+    }
+  }, USER_PROFILES)();
+});

@@ -6519,14 +6519,25 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             (fuzzyOnCallerProvider || Boolean(overrideOnMatched))
               ? String(config.thinkingOptionId ?? "").trim()
               : "";
-          // Pass a caller's explicit effort to failover availability whenever the hook will honor it over the
-          // ladder (tiered stakes or profile-override), so e.g. Tier A Review - Gemini with explicit medium is not
-          // checked against the ladder's high effort. Keep admittedEffortPin scoped to leads above.
-          const callerEffortKept =
+          // Pass a caller's explicit model and effort to failover availability whenever the hook will honor them over the
+          // profile or stakes ladder (tiered stakes or profile-override), so admission validates the caller's actual
+          // model+effort pair together (e.g. Carbon/low on Art Director - Gemini or Brainstorm - Gemini, or Tier A
+          // Review - Gemini with explicit medium). Keep admittedModelPin/admittedEffortPin scoped to leads below.
+          const callerOverrideKept =
             (normalizeStakes(stakesRaw) !== "normal" || keepCaller) &&
-            !derivedFields.includes("thinking") &&
             fuzzyOnCallerProvider &&
-            (matchedProfile.role !== "lead" || reviewSpawn || trustedLeadPin)
+            (matchedProfile.role !== "lead" || reviewSpawn || trustedLeadPin);
+          const callerModelKept =
+            callerOverrideKept &&
+            (matchedProfile.role !== "lead" || reviewSpawn) &&
+            Boolean(ownerCallerModel) &&
+            spawnFamily(matchedProfile.provider, ownerCallerModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
+            !isForeignModel(matchedProfile.provider, ownerCallerModel) &&
+            !isModelCapped(ownerCallerModel, spawnFamily(matchedProfile.provider, ownerCallerModel))
+              ? ownerCallerModel
+              : "";
+          const callerEffortKept =
+            callerOverrideKept && !derivedFields.includes("thinking")
               ? String(config.thinkingOptionId ?? "").trim()
               : "";
           const failoverExplicitEffort = explicitEffortOnMatched || callerEffortKept;
@@ -6545,6 +6556,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             (overrideOnMatched === callerModelOnMatched || callerNonNeonEffort
               ? availableSpawnModel(matchedPm.provider, callerModelOnMatched, pinCheckEffort) !== null
               : !unavailableCallerModel)) explicitModelPin = callerModelOnMatched;
+          const failoverExplicitModel = explicitModelPin || callerModelKept;
           if (legacyReviewPinned) {
             // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
             // families by soft-line or quota logic; refuse with a clear error when hard-capped.
@@ -6580,7 +6592,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name, slots, modality: config.modality ?? reqLabels.modality,
-              ...(explicitModelPin ? { explicitModel: explicitModelPin } : {}),
+              ...(failoverExplicitModel ? { explicitModel: failoverExplicitModel } : {}),
               ...(failoverExplicitEffort ? { explicitEffort: failoverExplicitEffort } : {}),
               ...(fuzzyOnCallerProvider && unavailableCallerModel &&
                 (!wasExplicit || normalizeStakes(stakesRaw) !== "normal" || reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE)
@@ -7031,7 +7043,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const callerRoute = normalizeProviderFamily(provider);
           const callerFamily =
             ROUTE_POOLS[modelFamily]?.direct || poolOfRun(callerRoute, rawModel) ? spawnFamily(provider, rawModel) : callerRoute;
-          const sameProvider = finalFamily === callerFamily;
+          const profileChoseProvider =
+            !roleRoute && !callerRoute && Boolean(matchedProfile) && !legacyFailedOver && (!modelFamily || modelFamily === finalFamily);
+          const sameProvider = finalFamily === callerFamily || profileChoseProvider;
           // Direct, hosted and runner-native routes can share model IDs without sharing model overrides.
           const crossesHostedRoute = HOSTED_POOLS.some(([id, { runner, direct }]) =>
             (finalFamily === runner && modelFamily === direct) || (finalFamily === direct && modelFamily === id));
