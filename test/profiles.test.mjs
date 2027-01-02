@@ -1392,6 +1392,26 @@ test("neon-lead-high: built-in Lead - Gemini defaults to high, unmodified saved 
     assert.equal(persisted.thinkingOptionId, "high");
     const second = loadProfiles(env.profilesPath, { paseoProfiles: [], autoSeed: false });
     assert.equal(second.profiles[0].thinkingOptionId, "high");
+
+    // H1 regression (rn-42805ebb2c1a): saving built-in Lead - Gemini back to medium (shipped notes & modeId) persists across reloads.
+    saveProfiles({ profile: { ...builtinGemini, thinkingOptionId: "medium" } }, env.profilesPath);
+    const reloadedMedium = loadProfiles(env.profilesPath, { paseoProfiles: [], autoSeed: false });
+    assert.equal(reloadedMedium.profiles[0].thinkingOptionId, "medium", "owner-saved medium persists after migration");
+    const persistedMedium = JSON.parse(readFileSync(env.profilesPath, "utf8"));
+    assert.equal(persistedMedium.profiles[0].thinkingOptionId, "medium");
+    assert.equal(persistedMedium.leadGeminiEffortPolicy, "neon-lead-high-0102");
+
+    // Saving directly onto an unstamped file also stamps and preserves medium on reload.
+    const env2 = makeTempEnv();
+    try {
+      mkdirSync(join(env2.dir, ".vibesquad"), { recursive: true });
+      writeFileSync(env2.profilesPath, JSON.stringify({ version: 1, profiles: [oldDefault] }), "utf8");
+      saveProfiles({ profiles: [oldDefault] }, env2.profilesPath);
+      const afterReload = loadProfiles(env2.profilesPath, { paseoProfiles: [], autoSeed: false });
+      assert.equal(afterReload.profiles[0].thinkingOptionId, "medium", "owner-saved medium on unstamped file persists across reload");
+    } finally {
+      env2.cleanup();
+    }
   } finally {
     env.cleanup();
   }

@@ -399,7 +399,9 @@ function readProviderBlock(targetPath) {
 
 /** Top-level keys a save keeps, in file order (between `version` and `profiles`). */
 // roleEffortPolicy: profiles-v2.mjs ROLE_EFFORT_POLICY (medium-all r2 M1); dropping it would re-run the one-time migration.
-const PROFILES_FILE_KEEP_KEYS = ["schemaVersion", "roleEffortPolicy", "providers", "providerIcons", "roles"];
+// leadGeminiEffortPolicy: one-time v1 stamp for upgradeLeadGeminiEffortDefault so an owner-saved medium survives reload.
+export const LEAD_GEMINI_EFFORT_POLICY = "neon-lead-high-0102";
+const PROFILES_FILE_KEEP_KEYS = ["schemaVersion", "roleEffortPolicy", "leadGeminiEffortPolicy", "providers", "providerIcons", "roles"];
 
 /**
  * profiles.json body in the one key order every writer uses (version, schemaVersion, providers, providerIcons, roles,
@@ -525,8 +527,8 @@ function saveRoutingModes(profilesPath, update) {
   return settings;
 }
 
-function writeProfilesFile(targetPath, profiles) {
-  const block = readProviderBlock(targetPath);
+function writeProfilesFile(targetPath, profiles, blockPatch) {
+  const block = blockPatch ? { ...readProviderBlock(targetPath), ...blockPatch } : readProviderBlock(targetPath);
   writeSettingsAtomic(targetPath, profilesFileBody(block, profiles));
   clearConfigWarning(targetPath);
 }
@@ -568,7 +570,7 @@ export function seedDefaultPack(profilesPath, { beforeWrite } = {}) {
   const targetPath = getProfilesPath(profilesPath);
   const profiles = DEFAULT_PACK_PROFILES.map((p) => normalizeProfile(p));
   beforeWrite?.(profiles, targetPath);
-  writeProfilesFile(targetPath, profiles);
+  writeProfilesFile(targetPath, profiles, { leadGeminiEffortPolicy: LEAD_GEMINI_EFFORT_POLICY });
   return {
     ok: true,
     path: targetPath,
@@ -859,11 +861,18 @@ export function loadProfiles(profilesPath, options = {}) {
       const profiles = rawList.map(normalizeProfile).filter(Boolean);
       providerOverrides = normalizeProviderOverrides(parsed);
       if (profiles.length > 0) {
+        const leadGeminiMigrated =
+          parsed?.leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY ||
+          parsed?.roleEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
         let dirty = upgradeStaleDefaultNotes(profiles);
         if (upgradeCheapDefaults(profiles)) dirty = true;
         if (migrateRetiredProfileModels(profiles)) dirty = true;
         if (upgradeLeadGeminiDefault(profiles)) dirty = true;
-        if (upgradeLeadGeminiEffortDefault(profiles)) dirty = true;
+        let stampedLeadGeminiEffort = false;
+        if (!leadGeminiMigrated && upgradeLeadGeminiEffortDefault(profiles)) {
+          dirty = true;
+          stampedLeadGeminiEffort = true;
+        }
         if (upgradeLeadCodexDefault(profiles)) dirty = true;
         if (upgradePrecheckFlashDefault(profiles)) dirty = true;
         if (upgradeNegotiatedCoordinatorModels(profiles)) dirty = true;
@@ -883,7 +892,11 @@ export function loadProfiles(profilesPath, options = {}) {
           if (merged && upgradePrecheckFlashDefault(profiles)) dirty = true;
         }
         if (dirty && !options.readOnly) {
-          writeProfilesFile(targetPath, profiles);
+          writeProfilesFile(
+            targetPath,
+            profiles,
+            stampedLeadGeminiEffort ? { leadGeminiEffortPolicy: LEAD_GEMINI_EFFORT_POLICY } : undefined,
+          );
         }
         // Built-ins shipped after this file was written (e.g. UX Reviewer - Opus) show up in lists and pickers.
         // Opt-in (listBuiltins) for list/picker callers; in-memory only, never written back, so stored (possibly edited) profiles are untouched.
@@ -930,7 +943,7 @@ export function loadProfiles(profilesPath, options = {}) {
           }
         }
       }
-      writeProfilesFile(targetPath, mergedProfiles);
+      writeProfilesFile(targetPath, mergedProfiles, { leadGeminiEffortPolicy: LEAD_GEMINI_EFFORT_POLICY });
       return {
         exists: true,
         needsSetup: false,
@@ -1017,7 +1030,7 @@ export function saveProfiles(input, profilesPath, { beforeWrite } = {}) {
     throw new Error("Expected { profiles: [...] } or { profile: {...} }");
   }
   beforeWrite?.(nextProfiles, targetPath);
-  writeProfilesFile(targetPath, nextProfiles);
+  writeProfilesFile(targetPath, nextProfiles, { leadGeminiEffortPolicy: LEAD_GEMINI_EFFORT_POLICY });
   return {
     ok: true,
     path: targetPath,

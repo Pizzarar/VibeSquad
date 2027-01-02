@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { automaticRung, capBlocksModel, customTierLadder, modelRowByKey, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { automaticRung, capBlocksModel, customTierLadder, modelRowByKey, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isNeonModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { roleRungs } from "./headroom-spill.mjs";
 import { availableSpawnModel, normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
@@ -120,11 +120,22 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   const model = keep.model || isRegionGated(rung?.model) ? undefined : rung?.model || undefined;
   // medium-all r2 H2 (owner 12-19): legacy writer and coordinator names (Lead, Brainstorm, Implement - Sonnet...) at tierA
   // drop a /high rung to medium, like their role names (role-route.mjs launchEffort caps any top /high rung, shipped or
-  // from stakes-ladder.json); Review/UX Review names and coordinators whose registry roleEfforts default is high
-  // (e.g. Gemini Neon lead) keep high. An explicit caller effort (keep.effort) still wins.
-  const roleDefaultHigh = Boolean(scopedRole && PROVIDERS[family]?.coordinator?.roleEfforts?.[scopedRole] === "high");
+  // from stakes-ladder.json); Review/UX Review names and Gemini Neon leads keep high when no saved profile effort is set.
+  // An explicit caller effort (keep.effort) or a saved lead profile effort (thinkingOptionId) still wins.
+  const resolvedModel = model ?? profile?.model;
+  const roleDefaultHigh = Boolean(
+    scopedRole &&
+    PROVIDERS[family]?.coordinator?.roleEfforts?.[scopedRole] === "high" &&
+    (family !== geminiProvider || isNeonModel(resolvedModel)),
+  );
+  const profileEffort = String(profile?.thinkingOptionId ?? "").trim();
+  const keepProfileLeadEffort = Boolean(
+    scopedRole === "lead" &&
+    profileEffort &&
+    (!profile?.provider || normalizeProviderFamily(profile.provider) === family),
+  );
   const topHigh = !opts.review && !roleDefaultHigh && stakesTier(s) === "top" && rung?.effort === "high";
-  const effort = keep.effort ? undefined : topHigh ? "medium" : rung?.effort || undefined;
+  const effort = keep.effort || keepProfileLeadEffort ? undefined : topHigh ? "medium" : rung?.effort || undefined;
   if (!model && !effort) return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false, ...(ineligible ? { ineligible: true } : {}) };
   return { stakes: s, model, effort, reason: keep.model || keep.effort ? "explicit+ladder" : "ladder", apply: true };
 }

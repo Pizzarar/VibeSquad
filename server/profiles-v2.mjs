@@ -21,6 +21,7 @@
 import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import {
   DEFAULT_PACK_PROFILES,
+  LEAD_GEMINI_EFFORT_POLICY,
   LEGACY_PROFILE_ALIASES,
   PROFILES_SCHEMA_VERSION,
   getProfilesPath,
@@ -30,6 +31,7 @@ import {
   profilesFileBody,
 } from "./profiles.mjs";
 import { ROLE_TABLE, routeProviderFamily } from "./role-route.mjs";
+import { migrateModelId } from "./model-ids.mjs";
 import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PRE_CODEX_ROLE_CHAINS, PRE_1216_ROLE_CHAINS, PRE_GROK_REVIEW_CHAIN, PRE_3109_LEAD_CHAIN, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { TIERS } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
@@ -98,11 +100,27 @@ function findV1(list, name) {
   );
 }
 
+/** True only when a user v1 coordinator profile is an unmodified copy of the shipped built-in profile. */
+function isUnmodifiedBuiltinCoordinatorSource(src, modeId) {
+  if (!src || src.where !== "user" || !isObj(src.p)) return false;
+  const packDef = DEFAULT_PACK_PROFILES.find((d) => d.name === src.from);
+  if (!packDef) return false;
+  if (src.p.id && packDef.id && src.p.id !== packDef.id) return false;
+  if (src.p.name !== packDef.name) return false;
+  if (src.p.role && packDef.role && src.p.role !== packDef.role) return false;
+  if (routeProviderFamily(src.p.provider) !== routeProviderFamily(packDef.provider)) return false;
+  if (migrateModelId(src.p.model) !== packDef.model) return false;
+  if (modeId && packDef.modeId && modeId !== packDef.modeId) return false;
+  return isKnownDefaultNote(src.p.notes);
+}
+
 /**
  * v1 profile list -> v2 roles (one per ROLE_TABLE key). Stored values win; the shipped pack fills a missing source
  * profile; ROLE_TABLE fills the rest. Pure. Returns {roles, sources: {role: {provider: "user"|"pack"|"table"}}}.
  */
-export function buildRolesFromProfiles(profilesInput) {
+export function buildRolesFromProfiles(profilesInput, { effortPolicy, leadGeminiEffortPolicy } = {}) {
+  const skipRetiredRoleEfforts =
+    effortPolicy === ROLE_EFFORT_POLICY || leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
   const user = Array.isArray(profilesInput) ? profilesInput.filter(isObj) : [];
   const pick = (names) => {
     for (const n of names) {
@@ -138,11 +156,11 @@ export function buildRolesFromProfiles(profilesInput) {
       const rawEffort = str(src.p.thinkingOptionId);
       const retiredRoleEffort = RETIRED_COORDINATOR_ROLE_EFFORTS[fam]?.[key];
       const dropRetired =
+        !skipRetiredRoleEfforts &&
         Boolean(retiredRoleEffort) &&
         rawEffort === retiredRoleEffort &&
         m.modeId === fallback.modeId &&
-        src.where === "user" &&
-        isKnownDefaultNote(src.p.notes);
+        isUnmodifiedBuiltinCoordinatorSource(src, m.modeId);
       const effort = (dropRetired ? undefined : rawEffort) ?? fallback.effort;
       if (effort) m.effort = effort;
       if (isObj(src.p.featureValues)) m.featureValues = clone(src.p.featureValues);
@@ -310,7 +328,7 @@ const RETIRED_COORDINATOR_EFFORT = Object.fromEntries(Object.entries(PROVIDERS)
   .filter(([, p]) => p.coordinator?.retiredEffort).map(([id, p]) => [id, p.coordinator.retiredEffort]));
 const RETIRED_COORDINATOR_ROLE_EFFORTS = Object.fromEntries(Object.entries(PROVIDERS)
   .filter(([, p]) => p.coordinator?.retiredRoleEfforts).map(([id, p]) => [id, p.coordinator.retiredRoleEfforts]));
-function withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy) {
+function withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy, { profiles, leadGeminiEffortPolicy } = {}) {
   if ((key !== "lead" && key !== "brainstorm") || !isObj(fill?.modes)) return fill;
   let modes = fill.modes;
   const drop = (fam, effort) => {
@@ -322,15 +340,23 @@ function withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy) {
   if (effortPolicy !== MEDIUM_ALL_EFFORT_POLICY && effortPolicy !== ROLE_EFFORT_POLICY) {
     for (const [fam, effort] of Object.entries(RETIRED_COORDINATOR_EFFORT)) drop(fam, effort);
   }
-  if (effortPolicy !== ROLE_EFFORT_POLICY) {
+  if (effortPolicy !== ROLE_EFFORT_POLICY && leadGeminiEffortPolicy !== LEAD_GEMINI_EFFORT_POLICY) {
     for (const [fam, byRole] of Object.entries(RETIRED_COORDINATOR_ROLE_EFFORTS)) {
-      if (byRole[key]) drop(fam, byRole[key]);
+      if (!byRole[key]) continue;
+      const m = modes[fam];
+      if (!isObj(m) || m.effort !== byRole[key] || (m.modeId ?? def.modes?.[fam]?.modeId) !== def.modes?.[fam]?.modeId) continue;
+      const effectivePrompt = typeof m.prompt === "string" ? m.prompt : fill.prompt;
+      if (effectivePrompt !== undefined && !isKnownDefaultNote(effectivePrompt)) continue;
+      const srcName = str(m.from) ?? ROLE_MODE_SOURCES[key]?.[fam]?.[0];
+      const userSrc = srcName && Array.isArray(profiles) ? findV1(profiles, srcName) : null;
+      if (userSrc && !isUnmodifiedBuiltinCoordinatorSource({ p: userSrc, from: srcName, where: "user" }, m.modeId ?? def.modes?.[fam]?.modeId)) continue;
+      drop(fam, byRole[key]);
     }
   }
   return modes === fill.modes ? fill : { ...fill, modes };
 }
 
-export function normalizeRoles(rawRoles, { profiles, effortPolicy } = {}) {
+export function normalizeRoles(rawRoles, { profiles, effortPolicy, leadGeminiEffortPolicy } = {}) {
   const src = isObj(rawRoles) ? rawRoles : {};
   const byKey = {};
   for (const [k, v] of Object.entries(src)) {
@@ -353,8 +379,8 @@ export function normalizeRoles(rawRoles, { profiles, effortPolicy } = {}) {
     if (fill?.providersExplicit !== true && Array.isArray(stored) && prior.some(order => order.length === stored.length && order.every((p, i) => p === stored[i]))) {
       fill = { ...fill, providers: def.providers };
     }
-    if (fill === undefined && Array.isArray(profiles)) fill = (built ??= buildRolesFromProfiles(profiles).roles)[key];
-    fill = withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy);
+    if (fill === undefined && Array.isArray(profiles)) fill = (built ??= buildRolesFromProfiles(profiles, { effortPolicy, leadGeminiEffortPolicy }).roles)[key];
+    fill = withoutRetiredCoordinatorEffort(key, fill, def, effortPolicy, { profiles, leadGeminiEffortPolicy });
     out[key] = upgradeStaleRolePrompts(key, normalizeRole(fill, def) ?? normalizeRole({}, def));
   }
   for (const [key, v] of Object.entries(byKey)) {
@@ -399,8 +425,11 @@ export function migrateProfilesData(data) {
   if (fromVersion === PROFILES_SCHEMA_VERSION && hasRoles(data?.roles)) {
     return { ok: true, changed: false, fromVersion, unmapped, data };
   }
-  const { roles, sources } = buildRolesFromProfiles(list);
   const block = Array.isArray(data) ? {} : { ...data };
+  const { roles, sources } = buildRolesFromProfiles(list, {
+    effortPolicy: block.roleEffortPolicy,
+    leadGeminiEffortPolicy: block.leadGeminiEffortPolicy,
+  });
   const out = profilesFileBody({ ...block, schemaVersion: PROFILES_SCHEMA_VERSION, roles }, list);
   // Top-level keys profilesFileBody does not know (none today) are kept; a later profiles save drops them, as in v1.
   for (const [k, v] of Object.entries(block)) if (!(k in out)) out[k] = v;
@@ -485,7 +514,11 @@ export function loadRoles(filePath) {
   }
   const version = parsed ? profilesSchemaVersion(parsed) : 0;
   if (version >= PROFILES_SCHEMA_VERSION && hasRoles(parsed.roles)) {
-    const roles = normalizeRoles(parsed.roles, { profiles: parsed.profiles, effortPolicy: parsed.roleEffortPolicy });
+    const roles = normalizeRoles(parsed.roles, {
+      profiles: parsed.profiles,
+      effortPolicy: parsed.roleEffortPolicy,
+      leadGeminiEffortPolicy: parsed.leadGeminiEffortPolicy,
+    });
     // Older unmarked built-in lists still supply eligible providers for automatic ordering.
     for (const [key, role] of Object.entries(roles)) {
       role.providersExplicit = role.providersExplicit === true || !Object.hasOwn(ROLE_TABLE, key);
@@ -494,7 +527,10 @@ export function loadRoles(filePath) {
   }
   const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.profiles) ? parsed.profiles : null;
   if (list?.length) {
-    const roles = buildRolesFromProfiles(list).roles;
+    const roles = buildRolesFromProfiles(list, {
+      effortPolicy: parsed?.roleEffortPolicy,
+      leadGeminiEffortPolicy: parsed?.leadGeminiEffortPolicy,
+    }).roles;
     for (const [key, role] of Object.entries(roles)) upgradeStaleRolePrompts(key, role);
     return { schemaVersion: 1, roles, source: "v1" };
   }

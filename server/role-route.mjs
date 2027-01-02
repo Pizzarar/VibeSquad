@@ -13,7 +13,7 @@ import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProf
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, availableCheapModel, nextQuotaResetAt, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isModelCap, providerUsesThinkingSuffixes, splitThinkingSuffix } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_KEYS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, hostedPoolAllowsRole, modeRow, modelRowByKey, registryRow, routingMode, rungModels, poolOfRun, sharedPoolAllows, isNeonModel, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel, capBlocksModel, isModelCap, providerUsesThinkingSuffixes, splitThinkingSuffix } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -397,13 +397,28 @@ function resolveRouteAt({ role, lane, profilesPath, routingModes, stakes, kind, 
   // r2 H1: applied to the availability check too (choice / pinned below), so the variant looked up is the one launched.
   const modeOf = pool => roleDef?.modes?.[pool] ?? (ROUTE_POOLS[pool] ? roleDef?.modes?.[ROUTE_POOLS[pool].runner] : undefined) ?? {};
   const launchEffort = (pool, rungEffort, rungModel) => {
-    const eff = rungEffort ?? modeOf(pool).effort;
+    const modeEffort = modeOf(pool).effort;
+    const eff = rungEffort ?? modeEffort;
+    // Neon lead high default applies only to gemini-4-neon (bare or gemini-4-neon-*);
+    // explicit non-Neon pins on antigravity-cli (e.g. gemini-4-carbon) fall back to coordinator.effort ("medium").
+    const nonNeonRoleHigh =
+      coordinator &&
+      found?.key === "lead" &&
+      PROVIDERS[pool]?.coordinator?.roleEfforts?.lead === "high" &&
+      typeof rungModel === "string" && rungModel.trim() !== "" &&
+      !isNeonModel(rungModel);
+    if (nonNeonRoleHigh && eff === "high" && (rungEffort === undefined || modeEffort === "high")) {
+      return PROVIDERS[pool]?.coordinator?.effort ?? "medium";
+    }
+    const modeFallback = nonNeonRoleHigh && modeEffort === "high"
+      ? PROVIDERS[pool]?.coordinator?.effort ?? "medium"
+      : modeEffort ?? "medium";
     const topHigh = eff === "high" && tier === "top";
     // Keep high when an exact mid Implement rung encodes it in its registry id (e.g. gemini-helium-high).
     const exactMidHigh = found?.key === "implement" && tier === "mid" && eff === "high"
       && typeof rungModel === "string" && rungModel.endsWith("-high")
       && registryRow(rungModel)?.id === rungModel;
-    return topHigh && coordinator ? modeOf(pool).effort ?? "medium"
+    return topHigh && coordinator ? modeFallback
       : topHigh && !REVIEW_ROLES.has(found?.key) ? "medium"
       : found?.key === "implement" && eff === "high" && !exactMidHigh ? "medium"
       : eff;

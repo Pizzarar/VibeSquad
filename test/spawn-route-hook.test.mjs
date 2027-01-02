@@ -2444,3 +2444,22 @@ test("custom worker route stamps its resolved profile roleKey", withEnv(async ()
     assert.match(out.labels[ROUTE_LABEL], /\brole=implement\b/);
   } finally { h.stop(); }
 }, [{ name: "Custom Builder", provider: C, role: "worker", roleKey: "implement", model: "claude-sonnet-5-5" }]));
+
+test("M1 regression (rn-42805ebb2c1a): legacy Tier A Lead - Gemini spawn preserves saved low and medium profile effort", async () => {
+  for (const savedEffort of ["low", "medium"]) {
+    const profiles = USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? { ...p, thinkingOptionId: savedEffort } : p));
+    await withEnv(async ({ profilesPath }) => {
+      const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+      writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+      const h = harness();
+      try {
+        for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+          const out = await h.spawn({ provider: A }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) });
+          assert.deepEqual(landed(out), row(A, "gemini-4-neon", savedEffort, "accept-edits"), `saved=${savedEffort} stakes=${stakes}`);
+        }
+      } finally {
+        h.stop();
+      }
+    }, profiles)();
+  }
+});

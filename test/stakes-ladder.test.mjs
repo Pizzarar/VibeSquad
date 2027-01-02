@@ -124,3 +124,36 @@ test("override file merges rungs; bad file falls back to defaults", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("M1/M2 regression (rn-42805ebb2c1a): legacy Tier A lead preserves saved low/medium effort and scopes high default to gemini-4-neon", () => {
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    // M1: explicit saved profile effort on legacy Lead - Gemini is preserved at Tier A.
+    for (const savedEffort of ["low", "medium"]) {
+      const r = resolveStakesRoute(
+        "antigravity-cli",
+        { role: "lead", provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: savedEffort },
+        stakes,
+        false,
+        { ladder: DEFAULT_STAKES_LADDER, role: "lead" },
+      );
+      assert.equal(r.effort, undefined, `${stakes} saved=${savedEffort} must not overwrite thinkingOptionId`);
+    }
+    // M2: explicit gemini-4-carbon lead pin with no effort gets medium; gemini-4-neon gets high.
+    const carbon = resolveStakesRoute(
+      "antigravity-cli",
+      { role: "lead", provider: "antigravity-cli", model: "gemini-4-carbon" },
+      stakes,
+      { model: true },
+      { ladder: DEFAULT_STAKES_LADDER, role: "lead" },
+    );
+    assert.equal(carbon.effort, "medium", `${stakes} gemini-4-carbon lead defaults to medium`);
+    const neon = resolveStakesRoute(
+      "antigravity-cli",
+      { role: "lead", provider: "antigravity-cli", model: "gemini-4-neon" },
+      stakes,
+      false,
+      { ladder: DEFAULT_STAKES_LADDER, role: "lead" },
+    );
+    assert.equal(neon.effort, "high", `${stakes} gemini-4-neon lead without saved effort defaults to high`);
+  }
+});

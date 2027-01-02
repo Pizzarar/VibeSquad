@@ -249,7 +249,7 @@ export function saveProviderChain({ roles, providers }, profilesPath, lock) {
     throw httpError(409, "Cannot migrate profiles.json safely. Check its schema and roles before editing chains.");
   }
   const doc = migration.data;
-  const current = normalizeRoles(doc.roles, { profiles: doc.profiles, effortPolicy: doc.roleEffortPolicy });
+  const current = normalizeRoles(doc.roles, { profiles: doc.profiles, effortPolicy: doc.roleEffortPolicy, leadGeminiEffortPolicy: doc.leadGeminiEffortPolicy });
   const before = {};
   const after = {};
   for (const rawKey of roles) {
@@ -295,7 +295,7 @@ export function saveRoles(patch, profilesPath) {
   }
   const parsed = readJson(path);
   // r2 M1: an unmarked file drops the retired Codex coordinator copy here, once; the write below stamps the marker.
-  const next = normalizeRoles(parsed.roles, { profiles: parsed.profiles, effortPolicy: parsed.roleEffortPolicy });
+  const next = normalizeRoles(parsed.roles, { profiles: parsed.profiles, effortPolicy: parsed.roleEffortPolicy, leadGeminiEffortPolicy: parsed.leadGeminiEffortPolicy });
   for (const [rawKey, raw] of Object.entries(patch)) {
     const key = roleKeyOf(rawKey);
     if (!ROLE_KEY_RE.test(key) || RESERVED_KEYS.has(key)) throw bad(`Role key "${rawKey}" is not allowed (a-z, 0-9 and -)`);

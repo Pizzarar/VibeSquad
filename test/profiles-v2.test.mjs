@@ -211,7 +211,7 @@ test("saving a profile into a v2 file keeps schemaVersion + roles (no downgrade)
   const before = JSON.parse(readFileSync(f, "utf8"));
   saveProfiles({ profile: { name: "Lead - Claude", notes: "edited" } }, f);
   const after = JSON.parse(readFileSync(f, "utf8"));
-  assert.deepEqual(Object.keys(after), ["version", "schemaVersion", "roles", "profiles"]);
+  assert.deepEqual(Object.keys(after), ["version", "schemaVersion", "leadGeminiEffortPolicy", "roles", "profiles"]);
   assert.equal(after.schemaVersion, 2);
   assert.deepEqual(after.roles, before.roles);
   assert.equal(after.profiles.find((p) => p.name === "Lead - Claude").notes, "edited");
@@ -221,7 +221,7 @@ test("saving a profile into a v2 file keeps schemaVersion + roles (no downgrade)
   writeFileSync(f, JSON.stringify(withIcons), "utf8");
   saveProfiles({ profile: { name: "Lead - Gemini", notes: "x" } }, f);
   const again = JSON.parse(readFileSync(f, "utf8"));
-  assert.deepEqual(Object.keys(again), ["version", "schemaVersion", "providers", "roles", "profiles"]);
+  assert.deepEqual(Object.keys(again), ["version", "schemaVersion", "leadGeminiEffortPolicy", "providers", "roles", "profiles"]);
   assert.deepEqual(again.roles, before.roles);
 });
 

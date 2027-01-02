@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { pickModel } from "../runner/adapters/acp.mjs";
-import { loadRoles } from "../server/profiles-v2.mjs";
+import { buildRolesFromProfiles, loadRoles, migrateProfilesData, normalizeRoles } from "../server/profiles-v2.mjs";
+import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { AGY_CLAUDE_FAMILY, PROVIDERS, resolveModelRequest } from "../server/provider-registry.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
 import { saveRoles } from "../server/roles-api.mjs";
@@ -303,6 +304,63 @@ test("saved v2 modes: medium-all-1219 keeps explicit Codex high while migrating 
   assert.equal(after.lead.modes["antigravity-cli"].effort, "medium");
   assert.equal(route("lead", "normal", "antigravity-cli", { roles: after }).effort, "medium");
   assert.equal(after.lead.modes.codex.effort, "high");
+});
+
+test("H2 regression (rn-42805ebb2c1a): custom-ID, custom-notes, and custom-prompt Lead - Gemini overrides stay medium in v1/v2 migration", () => {
+  const builtinGemini = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const customId = { ...builtinGemini, id: "custom_lead_gem_med", model: "gemini-4-neon", thinkingOptionId: "medium" };
+  const customNotes = { ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium", notes: "Owner customized Lead Gemini notes" };
+
+  // 1) Custom-ID Lead - Gemini stays medium in v1 buildRolesFromProfiles, migrateProfilesData, loadRoles, and normalizeRoles.
+  const builtCustomId = buildRolesFromProfiles([customId]).roles;
+  assert.equal(builtCustomId.lead.modes["antigravity-cli"].effort, "medium");
+  const migCustomId = migrateProfilesData({ version: 1, profiles: [customId] });
+  assert.equal(migCustomId.data.roles.lead.modes["antigravity-cli"].effort, "medium");
+  const normCustomId = normalizeRoles(migCustomId.data.roles, { profiles: migCustomId.data.profiles });
+  assert.equal(normCustomId.lead.modes["antigravity-cli"].effort, "medium");
+
+  const dir = mkdtempSync(join(TMP, "neon-lead-h2-"));
+  const customIdPath = join(dir, "custom-id.json");
+  writeFileSync(customIdPath, JSON.stringify({ version: 1, profiles: [customId] }));
+  assert.equal(loadRoles(customIdPath).roles.lead.modes["antigravity-cli"].effort, "medium");
+  writeFileSync(customIdPath, JSON.stringify(migCustomId.data));
+  assert.equal(loadRoles(customIdPath).roles.lead.modes["antigravity-cli"].effort, "medium");
+
+  // 2) Built-in Lead - Gemini with custom notes stays medium across v1, v2 migration, loadRoles, and normalizeRoles.
+  const builtCustomNotes = buildRolesFromProfiles([customNotes]).roles;
+  assert.equal(builtCustomNotes.lead.modes["antigravity-cli"].effort, "medium");
+  const migCustomNotes = migrateProfilesData({ version: 1, profiles: [customNotes] });
+  assert.equal(migCustomNotes.data.roles.lead.modes["antigravity-cli"].effort, "medium");
+  const normCustomNotes = normalizeRoles(migCustomNotes.data.roles, { profiles: migCustomNotes.data.profiles });
+  assert.equal(normCustomNotes.lead.modes["antigravity-cli"].effort, "medium");
+  const customNotesPath = join(dir, "custom-notes.json");
+  writeFileSync(customNotesPath, JSON.stringify(migCustomNotes.data));
+  assert.equal(loadRoles(customNotesPath).roles.lead.modes["antigravity-cli"].effort, "medium");
+
+  // 3) Existing v2 lead role saved under medium-all-1219 with a custom prompt keeps medium.
+  const customPromptPath = join(dir, "custom-prompt.json");
+  writeFileSync(customPromptPath, JSON.stringify({
+    schemaVersion: 2,
+    roleEffortPolicy: "medium-all-1219",
+    profiles: [],
+    roles: {
+      lead: {
+        name: "Lead",
+        prompt: "Owner custom lead prompt",
+        modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Lead - Gemini" } },
+      },
+    },
+  }));
+  assert.equal(loadRoles(customPromptPath).roles.lead.modes["antigravity-cli"].effort, "medium");
+  // Per-mode custom prompt also keeps medium even if role prompt is a shipped note.
+  const customModePrompt = normalizeRoles({
+    lead: {
+      name: "Lead",
+      prompt: builtinGemini.notes,
+      modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", prompt: "Mode-specific custom prompt", from: "Lead - Gemini" } },
+    },
+  }, { effortPolicy: "medium-all-1219" });
+  assert.equal(customModePrompt.lead.modes["antigravity-cli"].effort, "medium");
 });
 
 test("idea-3086: resolveModelRequest honors requested thinkingOptionId over exact match for bracketed model IDs", () => {

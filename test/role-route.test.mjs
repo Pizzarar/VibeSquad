@@ -651,3 +651,24 @@ test("neon-lead-high: roleSpawnProfile and leadHydrogenGuard resolve Neon lead t
     null,
   );
 });
+
+test("M2 regression (rn-42805ebb2c1a): explicit gemini-4-carbon lead pin resolves medium while gemini-4-neon resolves high", () => {
+  for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+    const carbon = resolveRoute({
+      role: "lead",
+      stakes,
+      explicit: { provider: A, model: "gemini-4-carbon" },
+    });
+    assert.equal(carbon?.provider, A, stakes);
+    assert.equal(carbon?.model, "gemini-4-carbon", stakes);
+    assert.equal(carbon?.effort, "medium", `${stakes} gemini-4-carbon lead should default to medium`);
+
+    const neon = resolveRoute({
+      role: "lead",
+      stakes,
+      explicit: { provider: A, model: "gemini-4-neon" },
+    });
+    assert.equal(neon?.model, "gemini-4-neon", stakes);
+    assert.equal(neon?.effort, "high", `${stakes} gemini-4-neon lead should default to high`);
+  }
+});
