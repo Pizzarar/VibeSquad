@@ -740,7 +740,8 @@ const realDispatch = f => {
       f.git("-C", cwd, "-c", "user.name=U", "-c", "user.email=u@example.org", "commit", "-qm", id);
     }
     agents.set(id, { id, labels: { ...labels, profile, role: "worker" },
-      provider: writer ? "codex" : "claude", model: writer ? "gpt-5.4" : "claude-sonnet-5-5" });
+      provider: writer ? "codex" : "claude", model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+      chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false } });
     return { id };
   };
   const backend = {

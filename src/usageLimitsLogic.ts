@@ -80,8 +80,17 @@ function tone(leftPct: number, capped: boolean): LimitTone {
 
 type Source = { label: string; bars: BoxBar[]; capReason: string };
 
+function isLimitResetPassed(limit: ProviderLimit | undefined, now: number): boolean {
+  const reset = limit?.resetsAt ? Date.parse(limit.resetsAt) : NaN;
+  return Number.isFinite(reset) && reset <= now;
+}
+
 function planEntries(box: ProviderBox, src: Source, limits: readonly ProviderLimit[], now: number): LimitEntry[] {
-  const fresh = src.bars.filter((b) => b.kind === "limit" && !b.stale).map((bar): LimitEntry => {
+  const fresh = src.bars.filter((b) => {
+    if (b.kind !== "limit" || b.stale) return false;
+    const limit = limits.find((l) => `${l.provider}|${l.window}` === b.key);
+    return !isLimitResetPassed(limit, now);
+  }).map((bar): LimitEntry => {
     const limit = limits.find((l) => `${l.provider}|${l.window}` === bar.key);
     const reset = limit?.resetsAt ? Date.parse(limit.resetsAt) : NaN;
     const resetsAtMs = Number.isFinite(reset) ? reset : null;
@@ -118,18 +127,27 @@ export function buildLimitEntries(boxes: readonly ProviderBox[], now: number): L
       const bars = src.bars.filter((b) => !seen.has(b.key));
       for (const b of bars) {
         seen.add(b.key);
-        if (b.kind === "limit" && !b.stale) freshKeys.add(b.key);
+        const limit = limits.find((l) => `${l.provider}|${l.window}` === b.key);
+        if (b.kind === "limit" && !b.stale && !isLimitResetPassed(limit, now)) freshKeys.add(b.key);
       }
       const rows = planEntries(box, { ...src, bars }, limits, now);
       if (rows.length) groups.push(rows);
       for (const b of bars) {
         if (b.kind !== "credit" || b.stale) continue;
         const label = src.label.replace(/ credit$/i, "");
+        const failed = Boolean(b.creditFailed) && !b.capped;
+        const depleted = Boolean(b.capped || b.creditDepleted || (!b.creditFailed && b.leftText === "exhausted"));
+        const noMeter = !failed && !depleted && !b.creditReference;
+        const entryTone: LimitTone = failed ? "none" : noMeter ? "ok" : tone(b.leftPct, depleted);
         groups.push([{
           key: `${box.id}|${src.label}|${b.key}`, providerId: box.id, providerLabel: label, windowLabel: "prepaid balance",
-          hasFreshData: true, credit: true, leftPct: b.leftPct, leftText: b.capped || b.leftPct <= 0 ? "used up" : b.leftText, capped: b.capped || b.leftPct <= 0,
-          resetsAtMs: null, resetText: b.capped || b.leftPct <= 0 ? "Does not reset. Needs a top-up." : "Does not reset", runsOutAtMs: null,
-          blockedNote: "", note: "", tone: tone(b.leftPct, b.capped),
+          hasFreshData: !failed, credit: true, leftPct: b.leftPct,
+          leftText: depleted ? "used up" : b.leftText,
+          capped: depleted,
+          resetsAtMs: null,
+          resetText: depleted ? "Does not reset. Needs a top-up." : failed ? "Balance check failed" : "Does not reset",
+          runsOutAtMs: null,
+          blockedNote: "", note: failed ? "Balance check failed" : "", tone: entryTone,
         }]);
         shown++;
       }
@@ -138,10 +156,15 @@ export function buildLimitEntries(boxes: readonly ProviderBox[], now: number): L
     const staleRows: LimitEntry[] = [];
     const seenStale = new Set<string>();
     for (const src of sources) {
-      const bars = src.bars.filter((b) => b.kind === "limit" && b.stale && !seenStale.has(b.key) && !freshKeys.has(b.key));
+      const bars = src.bars.filter((b) => {
+        if (b.kind !== "limit" || seenStale.has(b.key) || freshKeys.has(b.key)) return false;
+        const limit = limits.find((l) => `${l.provider}|${l.window}` === b.key);
+        return b.stale || isLimitResetPassed(limit, now);
+      });
       for (const bar of bars) {
         seenStale.add(bar.key);
         const limit = limits.find((l) => `${l.provider}|${l.window}` === bar.key);
+        const resetPassed = isLimitResetPassed(limit, now);
         const reset = limit?.resetsAt ? Date.parse(limit.resetsAt) : NaN;
         const resetsAtMs = Number.isFinite(reset) ? reset : null;
         const checked = limit?.checkedAt ? Date.parse(limit.checkedAt) : NaN;
@@ -160,7 +183,7 @@ export function buildLimitEntries(boxes: readonly ProviderBox[], now: number): L
           credit: false,
           leftPct,
           leftText: bar.leftText,
-          capped: bar.capped,
+          capped: resetPassed ? false : bar.capped,
           resetsAtMs,
           resetText: resetText(resetsAtMs, now),
           runsOutAtMs: null,

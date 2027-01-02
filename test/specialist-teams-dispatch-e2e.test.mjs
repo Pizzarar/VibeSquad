@@ -186,6 +186,14 @@ test("real One Chat HTTP scheduler entrypoint drives two concurrent specialist t
       labels: { ...labels, profile, role: "worker" },
       provider: writer ? "codex" : "claude",
       model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+      chainProvenance: {
+        createdRespawnOf: null,
+        respawnOfMalformed: false,
+        respawnOfMutated: false,
+        createdRespawnedAs: false,
+        respawnedAsMutated: false,
+        targetStampSeen: false,
+      },
     });
     return { id };
   };

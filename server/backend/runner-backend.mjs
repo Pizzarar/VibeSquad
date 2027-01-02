@@ -282,7 +282,9 @@ export function toAgent(rec) {
   // Normal review evidence belongs to the immutable runner log only. Project
   // the same agent as before for verdict checks and server attestation, which
   // interpret a visible tip/base as a binding Tier A assignment.
-  if (labels["vs.review-evidence"] === "usage" && labels.stakes === "normal") {
+  if (labels["vs.review-evidence"] === "usage" && labels.stakes === "normal" &&
+      !String(labels["vs.review-target"] ?? "").trim() &&
+      !String(labels["vs.review-git-common-dir"] ?? "").trim()) {
     for (const key of REVIEW_STAMPS) delete labels[key];
   }
   labels.backend = "runner";
@@ -324,6 +326,7 @@ export function toAgent(rec) {
     ...usageFields(rec.usage),
     ...(Number.isInteger(rec.turns) && rec.turns >= 0 ? { turns: rec.turns } : {}),
     ...(Number.isSafeInteger(rec.lastSeq) && rec.lastSeq >= 0 ? { lastSeq: rec.lastSeq } : {}),
+    ...(rec.chainProvenance ? { chainProvenance: rec.chainProvenance } : {}),
     createdAt: iso(rec.createdAt),
     updatedAt: iso(rec.updatedAt ?? rec.createdAt),
     lastActivityAt: iso(rec.updatedAt ?? rec.createdAt),
@@ -443,6 +446,7 @@ export function newFoldState() {
     tools: new Map(), // R4-1: open tool calls, same reducer as the runner's own fold
     turns: 0,
     bgHeld: false, // idea-631: idle, but the runner holds its park on a background shell (park-held) until a new status/park/exit
+    chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, lastRespawnedAs: null, targetStampSeen: false },
   };
 }
 
@@ -461,10 +465,46 @@ export function feedFoldLine(st, line) {
   if (e.type !== "meta" && e.type !== "archive") st.lastLiveTs = e.ts;
   if (e.type === "input" || e.type === "created") st.lastPromptTs = e.ts;
   if (isTurnProgressEvent(e)) st.lastProgressTs = e.ts;
-  if (e.type === "created") { st.created = { provider: e.provider, model: e.model, cwd: e.cwd, ts: e.ts, readOnlySpawn: restrictedSpawnMeta(e.meta) }; Object.assign(st.meta, e.meta); }
+  const cp = st.chainProvenance ?? (st.chainProvenance = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, lastRespawnedAs: null, targetStampSeen: false });
+  const hasTarget = (l) => Boolean(l && typeof l === "object" && (
+    String(l["vs.review-evidence"] ?? "").trim().toLowerCase() === "target" ||
+    String(l["vs.review-target"] ?? "").trim() !== "" ||
+    String(l["vs.review-git-common-dir"] ?? "").trim() !== ""
+  ));
+  if (e.type === "created") {
+    st.created = { provider: e.provider, model: e.model, cwd: e.cwd, ts: e.ts, readOnlySpawn: restrictedSpawnMeta(e.meta) };
+    Object.assign(st.meta, e.meta);
+    const cl = e.meta?.labels;
+    if (cl && typeof cl === "object") {
+      if (hasTarget(cl)) cp.targetStampSeen = true;
+      if (Object.hasOwn(cl, "respawnOf") && cl.respawnOf != null && cl.respawnOf !== "") {
+        if (typeof cl.respawnOf === "string" && cl.respawnOf.trim()) cp.createdRespawnOf = cl.respawnOf.trim();
+        else cp.respawnOfMalformed = true;
+      }
+      if (Object.hasOwn(cl, "respawnedAs") && cl.respawnedAs != null && cl.respawnedAs !== "") {
+        cp.createdRespawnedAs = true;
+        if (typeof cl.respawnedAs === "string" && cl.respawnedAs.trim()) cp.lastRespawnedAs = cl.respawnedAs.trim();
+        else cp.respawnedAsMutated = true;
+      }
+    }
+  }
   else if (e.type === "meta") {
     if (st.offered?.efforts?.length && e.patch?.model !== undefined && e.patch.model !== (st.meta.model ?? st.created?.model)) {
       st.offered = { ...st.offered, efforts: [] };
+    }
+    const pl = e.patch?.labels;
+    if (pl && typeof pl === "object") {
+      if (hasTarget(pl)) cp.targetStampSeen = true;
+      if (Object.hasOwn(pl, "respawnOf")) cp.respawnOfMutated = true;
+      if (Object.hasOwn(pl, "respawnedAs")) {
+        const raw = pl.respawnedAs;
+        if (typeof raw !== "string" || !raw.trim()) cp.respawnedAsMutated = true;
+        else {
+          const next = raw.trim();
+          if (cp.lastRespawnedAs && cp.lastRespawnedAs !== next) cp.respawnedAsMutated = true;
+          cp.lastRespawnedAs = next;
+        }
+      }
     }
     Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
   }
@@ -514,6 +554,15 @@ export function finishFold(id, st, home, env, liveness) {
     !st.sessionId.startsWith("-");
   const { created, meta } = st;
   const restricted = Boolean(created.readOnlySpawn || restrictedSpawnMeta(meta));
+  const cp = st.chainProvenance;
+  const chainProvenance = cp ? {
+    createdRespawnOf: cp.createdRespawnOf ?? null,
+    respawnOfMalformed: cp.respawnOfMalformed === true,
+    respawnOfMutated: cp.respawnOfMutated === true,
+    createdRespawnedAs: cp.createdRespawnedAs === true,
+    respawnedAsMutated: cp.respawnedAsMutated === true,
+    targetStampSeen: cp.targetStampSeen === true,
+  } : undefined;
   return toAgent({
     ...resolveFoldWake(id, st, restricted), readOnlySpawn: restricted, id, provider: created.provider, model: meta.model ?? created.model, cwd: created.cwd, meta, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === "string" && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === "boolean" ? { compactSupported: st.compactSupported } : {}),
     status: st.exited ? "exited" : status, createdAt: created.ts, updatedAt: st.hasLast ? st.lastTs : undefined, archivedAt: st.archivedAt,
@@ -521,6 +570,7 @@ export function finishFold(id, st, home, env, liveness) {
     lastPromptAt: st.lastPromptTs ?? null, lastProgressAt: st.lastProgressTs ?? null,
     usage: st.usage, turns: st.turns ?? 0, pendingPermissions: [...st.perms.values()], resumable, openTool: oldestOpenTool(st.tools), bgHeld: st.bgHeld === true && status === "idle" && !st.exited,
     ...(status === "queued" && !st.exited && st.queued ? { queued: st.queued } : {}),
+    ...(chainProvenance ? { chainProvenance } : {}),
   });
 }
 

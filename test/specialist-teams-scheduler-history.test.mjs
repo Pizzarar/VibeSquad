@@ -437,6 +437,7 @@ test("M4 real dispatchUnit: journaled earlier Review FAIL survives later Review 
       labels: { ...args.labels, profile: args.profile, role: "worker" },
       provider: writer ? "codex" : "claude",
       model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+      chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false },
     });
     return { id };
   };
@@ -562,6 +563,7 @@ test("M4 real dispatchUnit: journaled earlier Review spawn AND FAIL both survive
       labels: { ...args.labels, profile: args.profile, role: "worker" },
       provider: writer ? "codex" : "claude",
       model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+      chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false },
     });
     return { id };
   };
@@ -1427,6 +1429,7 @@ test("rn-04785d96ee6a M2: resumed dispatchUnit recovers missing specialist team 
               id: "rn-res-rev",
               provider: "openai",
               model: "gpt-5.4",
+              chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false },
               labels: {
                 "vs.scheduler-attempt": "s2",
                 "vs.work-id": work.workId,
@@ -1936,6 +1939,7 @@ test("rn-e82ee6c60028 M1: syncSchedulerSpawn adds missing member when dispatchSp
               id: "rn-m1-rev",
               provider: "openai",
               model: "gpt-5.4",
+              chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false },
               labels: {
                 "vs.scheduler-attempt": "s2",
                 "vs.work-id": work.workId,

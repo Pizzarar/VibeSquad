@@ -657,6 +657,333 @@ export function reviewVerdict(text) {
 const isDeltaStamp = (agent) => agent?.labels?.["vs.review-evidence"] === "delta";
 const isNonCodeStamp = (agent) => agent?.labels?.["vs.review-evidence"] === "non-code";
 
+/** W1: any full or partial target-scoped review stamp on an agent record. */
+export function isTargetStamp(agent) {
+  if (agent?.chainProvenance?.targetStampSeen === true) return true;
+  const labels = agent?.labels;
+  if (!labels || typeof labels !== "object") return false;
+  return String(labels["vs.review-evidence"] ?? "").trim().toLowerCase() === "target" ||
+    Boolean(String(labels["vs.review-target"] ?? "").trim()) ||
+    Boolean(String(labels["vs.review-git-common-dir"] ?? "").trim());
+}
+
+/** W1: any full or partial target-scoped evidence marker on a recorded/attested verdict entry. */
+export function isTargetVerdictRecord(record) {
+  if (!record || typeof record !== "object") return false;
+  const nonEmpty = (v) => Boolean(String(v ?? "").trim());
+  const isTargetEv = (v) => String(v ?? "").trim().toLowerCase() === "target";
+  return record.targetOnly === true ||
+    record.target_only === true ||
+    nonEmpty(record.reviewTarget) ||
+    nonEmpty(record.review_target) ||
+    nonEmpty(record["vs.review-target"]) ||
+    nonEmpty(record.reviewGitCommonDir) ||
+    nonEmpty(record.review_git_common_dir) ||
+    nonEmpty(record["vs.review-git-common-dir"]) ||
+    isTargetEv(record.reviewEvidence) ||
+    isTargetEv(record.review_evidence) ||
+    isTargetEv(record["vs.review-evidence"]);
+}
+
+function validateChainProvenance(prov) {
+  if (!prov || typeof prov !== "object" || Array.isArray(prov)) return false;
+  if (prov.createdRespawnOf !== null && (typeof prov.createdRespawnOf !== "string" || !prov.createdRespawnOf.trim())) {
+    return false;
+  }
+  return (
+    typeof prov.respawnOfMalformed === "boolean" &&
+    typeof prov.respawnOfMutated === "boolean" &&
+    typeof prov.createdRespawnedAs === "boolean" &&
+    typeof prov.respawnedAsMutated === "boolean" &&
+    typeof prov.targetStampSeen === "boolean"
+  );
+}
+
+function checkReviewerNodeScope(nodeId, node, roleLabel = "reviewer", { requireProvenance = true } = {}) {
+  if (!node || typeof node !== "object") {
+    return { ok: false, reason: "incomplete", detail: `unreadable ${roleLabel} record${nodeId ? ` (${nodeId})` : ""}` };
+  }
+  if (isTargetStamp(node)) {
+    return { ok: false, reason: "target-scoped", detail: `target-scoped ${roleLabel}${nodeId ? ` (${nodeId})` : ""}` };
+  }
+  if (node.labels != null && (typeof node.labels !== "object" || Array.isArray(node.labels))) {
+    return { ok: false, reason: "ambiguous", detail: `malformed labels on ${nodeId || roleLabel}` };
+  }
+  const hasProv = Object.hasOwn(node, "chainProvenance") && node.chainProvenance !== undefined;
+  if (!hasProv) {
+    if (requireProvenance) {
+      return { ok: false, reason: "incomplete", detail: `missing chainProvenance on ${nodeId || roleLabel}` };
+    }
+  } else {
+    const prov = node.chainProvenance;
+    if (!validateChainProvenance(prov)) {
+      return { ok: false, reason: "ambiguous", detail: `malformed chainProvenance on ${nodeId || roleLabel}` };
+    }
+    if (prov.targetStampSeen === true) {
+      return { ok: false, reason: "target-scoped", detail: `target-scoped ${roleLabel}${nodeId ? ` (${nodeId})` : ""}` };
+    }
+    if (prov.respawnOfMalformed === true) {
+      return { ok: false, reason: "ambiguous", detail: `malformed created respawnOf on ${nodeId || roleLabel}` };
+    }
+    if (prov.respawnOfMutated === true) {
+      return { ok: false, reason: "ambiguous", detail: `mutated respawnOf metadata on ${nodeId || roleLabel}` };
+    }
+    if (prov.createdRespawnedAs === true || prov.respawnedAsMutated === true) {
+      return { ok: false, reason: "ambiguous", detail: `mutated respawnedAs metadata on ${nodeId || roleLabel}` };
+    }
+    const rawCurRespawnOf = node.labels && Object.hasOwn(node.labels, "respawnOf") ? node.labels.respawnOf : undefined;
+    if (rawCurRespawnOf != null && rawCurRespawnOf !== "" && (typeof rawCurRespawnOf !== "string" || !rawCurRespawnOf.trim())) {
+      return { ok: false, reason: "ambiguous", detail: `malformed respawnOf label on ${nodeId || roleLabel}` };
+    }
+    const curRespawnOf = typeof rawCurRespawnOf === "string" ? rawCurRespawnOf.trim() : "";
+    const createdRespawnOf = typeof prov.createdRespawnOf === "string" ? prov.createdRespawnOf.trim() : "";
+    if (createdRespawnOf !== curRespawnOf) {
+      return { ok: false, reason: "ambiguous", detail: `respawnOf provenance mismatch on ${nodeId || roleLabel}` };
+    }
+  }
+  if (node.labels && Object.hasOwn(node.labels, "respawnedAs")) {
+    const rawFwd = node.labels.respawnedAs;
+    if (rawFwd != null && rawFwd !== "" && (typeof rawFwd !== "string" || !rawFwd.trim())) {
+      return { ok: false, reason: "ambiguous", detail: `malformed respawnedAs label on ${nodeId || roleLabel}` };
+    }
+  }
+  return null;
+}
+
+function checkReviewerLinkScope(curId, cur, ancId, ancAgent, opts = {}) {
+  if (!ancAgent || typeof ancAgent !== "object") {
+    return { ok: false, reason: "incomplete", detail: `missing respawnOf ancestor ${ancId}` };
+  }
+  if (ancAgent.id && String(ancAgent.id).trim() !== ancId) {
+    return { ok: false, reason: "ambiguous", detail: `respawnOf ancestor id mismatch (${ancId} vs ${ancAgent.id})` };
+  }
+  const ancCheck = checkReviewerNodeScope(ancId, ancAgent, "ancestor", opts);
+  if (ancCheck) return ancCheck;
+  const teamOf = (a) => String(a?.team ?? a?.labels?.team ?? "").trim().toLowerCase();
+  const laneOf = (a) => String(a?.lane ?? a?.labels?.lane ?? "").trim().toLowerCase();
+  const cTeam = teamOf(cur);
+  const aTeam = teamOf(ancAgent);
+  if ((cTeam || aTeam) && cTeam !== aTeam) {
+    return { ok: false, reason: "ambiguous", detail: `cross-team respawnOf link (${curId || "reviewer"} -> ${ancId})` };
+  }
+  const cLane = laneOf(cur);
+  const aLane = laneOf(ancAgent);
+  if (cLane && aLane && cLane !== aLane) {
+    return { ok: false, reason: "ambiguous", detail: `cross-lane respawnOf link (${curId || "reviewer"} -> ${ancId})` };
+  }
+  const rawFwd = ancAgent?.labels?.respawnedAs;
+  if (rawFwd != null && rawFwd !== "") {
+    if (typeof rawFwd !== "string") {
+      return { ok: false, reason: "ambiguous", detail: `malformed respawnedAs label on ancestor ${ancId}` };
+    }
+    const fwdId = rawFwd.trim();
+    if (curId && fwdId && fwdId !== curId) {
+      return { ok: false, reason: "ambiguous", detail: `conflicting respawnedAs on ancestor ${ancId} (${fwdId} !== ${curId})` };
+    }
+  }
+  return null;
+}
+
+function initScopeRoots({ agent, id = "", knownAgents = null, extraRoots = null }) {
+  const roots = [{ id: String(id || agent?.id || "").trim(), agent }];
+  if (Array.isArray(extraRoots)) {
+    for (const r of extraRoots) {
+      if (!r) continue;
+      const rid = String(r.id || r.agent?.id || "").trim();
+      roots.push({ id: rid, agent: r.agent });
+    }
+  }
+  const cache = new Map();
+  if (knownAgents instanceof Map) {
+    for (const [k, v] of knownAgents.entries()) {
+      const nk = String(k ?? "").trim();
+      if (nk && v && typeof v === "object") cache.set(nk, v);
+    }
+  }
+  for (const r of roots) {
+    if (r.id && r.agent && typeof r.agent === "object") cache.set(r.id, r.agent);
+  }
+  return { roots, cache };
+}
+
+function nextRespawnAncestor(cur, curId, pathSeen, hops, limit) {
+  const labels = cur?.labels;
+  const hasKey = Boolean(labels && typeof labels === "object" && !Array.isArray(labels) && Object.hasOwn(labels, "respawnOf"));
+  const rawAnc = hasKey ? labels.respawnOf : undefined;
+  let ancId = "";
+  if (rawAnc != null && rawAnc !== "") {
+    if (typeof rawAnc !== "string") {
+      return { error: { ok: false, reason: "ambiguous", detail: `malformed respawnOf label on ${curId || "reviewer"}` } };
+    }
+    ancId = rawAnc.trim();
+    if (!ancId) {
+      return { error: { ok: false, reason: "ambiguous", detail: `blank respawnOf label on ${curId || "reviewer"}` } };
+    }
+  } else {
+    const createdAnc = typeof cur?.chainProvenance?.createdRespawnOf === "string"
+      ? cur.chainProvenance.createdRespawnOf.trim()
+      : "";
+    if (!createdAnc) return { done: true };
+    ancId = createdAnc;
+  }
+  if (pathSeen.has(ancId)) {
+    return { error: { ok: false, reason: "ambiguous", detail: `respawnOf cycle at ${ancId}` } };
+  }
+  if (hops >= limit) {
+    return { error: { ok: false, reason: "incomplete", detail: `respawnOf chain exceeds ${limit} hops` } };
+  }
+  return { ancId };
+}
+
+/**
+ * W1 H1: consolidated reviewer-chain scope verification shared across CLI (`vs verdict`),
+ * server digest (`digestLogRecord`), inline completion/recovery, push-guard, Floor, earned-trust, and shadow-review.
+ * Walks `respawnOf` predecessors without stopping at forward-visited nodes and fails closed on
+ * target-scoped stamps, runner-provenance mutations, cross-scope links, unreadable/missing ancestors,
+ * cycles, hop overflow, or conflicting links.
+ */
+export async function verifyReviewerChainScope({
+  agent,
+  id = "",
+  loadAgent,
+  maxHops = 8,
+  knownAgents = null,
+  extraRoots = null,
+  requireProvenance = true,
+} = {}) {
+  const { roots, cache } = initScopeRoots({ agent, id, knownAgents, extraRoots });
+  const limit = Number.isInteger(maxHops) && maxHops >= 0 ? maxHops : 8;
+  const nodeOpts = { requireProvenance: requireProvenance !== false };
+  let firstErr = null;
+  for (const { id: rootId, agent: rootAgent } of roots) {
+    const rootErr = checkReviewerNodeScope(rootId, rootAgent, "reviewer", nodeOpts);
+    if (rootErr) {
+      if (rootErr.reason === "target-scoped") return rootErr;
+      if (!firstErr) firstErr = rootErr;
+      if (!rootAgent || typeof rootAgent !== "object") continue;
+    }
+    const pathSeen = new Set();
+    if (rootId) pathSeen.add(rootId);
+    let cur = rootAgent;
+    let curId = rootId;
+    let hops = 0;
+    while (true) {
+      const step = nextRespawnAncestor(cur, curId, pathSeen, hops, limit);
+      if (step.done) break;
+      if (step.error) {
+        if (!firstErr) firstErr = step.error;
+        break;
+      }
+      const { ancId } = step;
+      pathSeen.add(ancId);
+      hops++;
+      let ancAgent;
+      if (cache.has(ancId)) {
+        ancAgent = cache.get(ancId);
+      } else {
+        if (typeof loadAgent !== "function") {
+          if (!firstErr) firstErr = { ok: false, reason: "incomplete", detail: `cannot verify respawnOf ancestor ${ancId}` };
+          break;
+        }
+        try {
+          const loaded = await loadAgent(ancId);
+          ancAgent = loaded?.agent ?? loaded ?? null;
+        } catch {
+          if (!firstErr) firstErr = { ok: false, reason: "incomplete", detail: `unreadable respawnOf ancestor ${ancId}` };
+          break;
+        }
+        cache.set(ancId, ancAgent);
+      }
+      const linkErr = checkReviewerLinkScope(curId, cur, ancId, ancAgent, nodeOpts);
+      if (linkErr) {
+        if (linkErr.reason === "target-scoped") return linkErr;
+        if (!firstErr) firstErr = linkErr;
+        if (!ancAgent || typeof ancAgent !== "object") break;
+      }
+      cur = ancAgent;
+      curId = ancId;
+    }
+  }
+  if (firstErr) return firstErr;
+  return { ok: true, reason: "ordinary" };
+}
+
+/** Synchronous counterpart of `verifyReviewerChainScope` for synchronous consumers (Floor, earned-trust). */
+export function verifyReviewerChainScopeSync({
+  agent,
+  id = "",
+  loadAgent,
+  maxHops = 8,
+  knownAgents = null,
+  extraRoots = null,
+  requireProvenance = true,
+} = {}) {
+  const { roots, cache } = initScopeRoots({ agent, id, knownAgents, extraRoots });
+  const limit = Number.isInteger(maxHops) && maxHops >= 0 ? maxHops : 8;
+  const nodeOpts = { requireProvenance: requireProvenance !== false };
+  let firstErr = null;
+  for (const { id: rootId, agent: rootAgent } of roots) {
+    const rootErr = checkReviewerNodeScope(rootId, rootAgent, "reviewer", nodeOpts);
+    if (rootErr) {
+      if (rootErr.reason === "target-scoped") return rootErr;
+      if (!firstErr) firstErr = rootErr;
+      if (!rootAgent || typeof rootAgent !== "object") continue;
+    }
+    const pathSeen = new Set();
+    if (rootId) pathSeen.add(rootId);
+    let cur = rootAgent;
+    let curId = rootId;
+    let hops = 0;
+    while (true) {
+      const step = nextRespawnAncestor(cur, curId, pathSeen, hops, limit);
+      if (step.done) break;
+      if (step.error) {
+        if (!firstErr) firstErr = step.error;
+        break;
+      }
+      const { ancId } = step;
+      pathSeen.add(ancId);
+      hops++;
+      let ancAgent;
+      if (cache.has(ancId)) {
+        ancAgent = cache.get(ancId);
+      } else {
+        if (typeof loadAgent !== "function") {
+          if (!firstErr) firstErr = { ok: false, reason: "incomplete", detail: `cannot verify respawnOf ancestor ${ancId}` };
+          break;
+        }
+        try {
+          const loaded = loadAgent(ancId);
+          ancAgent = loaded?.agent ?? loaded ?? null;
+        } catch {
+          if (!firstErr) firstErr = { ok: false, reason: "incomplete", detail: `unreadable respawnOf ancestor ${ancId}` };
+          break;
+        }
+        cache.set(ancId, ancAgent);
+      }
+      const linkErr = checkReviewerLinkScope(curId, cur, ancId, ancAgent, nodeOpts);
+      if (linkErr) {
+        if (linkErr.reason === "target-scoped") return linkErr;
+        if (!firstErr) firstErr = linkErr;
+        if (!ancAgent || typeof ancAgent !== "object") break;
+      }
+      cur = ancAgent;
+      curId = ancId;
+    }
+  }
+  if (firstErr) return firstErr;
+  return { ok: true, reason: "ordinary" };
+}
+
+/** Shared isolated digest prefix for target-scoped or unverified-chain reviewers. Returns null when ordinary. */
+export function formatIsolatedReviewerDigest(summary, { agent = null, chainScope = null } = {}) {
+  const target = isTargetStamp(agent) || chainScope?.reason === "target-scoped";
+  if (!target && (!chainScope || chainScope.ok)) return null;
+  const clean = String(summary ?? "").trim();
+  if (target) return `TARGET-SCOPED (isolated review): ${clean}`;
+  return `UNVERIFIED (unverified reviewer chain - ${chainScope.reason}): ${clean}`;
+}
+
 const HEX_COMMIT_RE = /^[0-9a-f]{7,64}$/;
 
 /** idea-3834: two commit SHAs (full or >=7-char hex prefix) agree when both are valid hex and one prefixes the other. */
@@ -669,6 +996,8 @@ function shaPrefixMatch(a, b) {
 
 /** A reviewer stamped for a particular range cannot attest a different one. */
 function matchesStamp(agent, review) {
+  // W1: a target-scoped review (including partial target stamps) never attests an ordinary code or plan verdict.
+  if (isTargetStamp(agent)) return false;
   if (review.kind === "plan") return true;
   // idea-3162 / rn-3e2c7f16c1ab H1: a narrowed Tier A delta review (hook-only stamp) never attests a tip.
   // idea-2719 / idea-3175: a zero-commit non-code review (hook-only stamp) never attests a code tip either.
@@ -789,7 +1118,7 @@ export const GATE_EXIT = { pass: 0, fail: 1, noVerdict: 2, staleHash: 3, notRevi
  * { ok, path, reason }, and the result is on `covered`. Without it, or when it says no, a different hash is stale as before.
  * idea-2946: below Tier A the CLI's `covers` also accepts a patch-equivalent cherry-pick/rebase (path "patch-equivalent",
  * server/review-equivalence.mjs reviewPatchEquivalent); the reason then reads "PASS ... via patch-equivalent of <sha>". */
-export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", planSha, covers }) {
+export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", planSha, covers, chainScope }) {
   let covered = null;
   const out = (code, reason, review = null) => ({ code, ok: code === GATE_EXIT.pass, line: review?.line ?? "", reason, review, covered });
   if (!isReviewerAgent(agent)) {
@@ -834,6 +1163,12 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
   }
   if (review.kind === "code" && isNonCodeStamp(agent)) {
     return out(GATE_EXIT.staleHash, "non-code review: a zero-commit non-code review cannot attest a code tip", review);
+  }
+  if (isTargetStamp(agent) || chainScope?.reason === "target-scoped") {
+    return out(GATE_EXIT.staleHash, "target-scoped review: a target-scoped review cannot attest an ordinary code or plan verdict", review);
+  }
+  if (chainScope && !chainScope.ok && review.verdict !== "FAIL") {
+    return out(GATE_EXIT.staleHash, `unverified reviewer chain (${chainScope.reason}): ${chainScope.detail || "incomplete or ambiguous replacement history cannot attest an ordinary verdict"}`, review);
   }
   if (!matchesStamp(agent, review)) {
     return out(GATE_EXIT.staleHash, "stale review: verdict differs from the assigned review range", review);
@@ -911,12 +1246,13 @@ function reviewEvidence(labels) {
  * reviewer (isReviewerAgent, the same rule as `vs verdict`) and its own final carries a verdict line, else null. Server-only:
  * verbatimDigestText stores it as the entry's `verdict` field; the log endpoints never read a `verdict` from the request.
  */
-export function attestedVerdict({ worker, workerText }) {
-  if (!isReviewerAgent(worker)) return null;
+export function attestedVerdict({ worker, workerText, chainScope }) {
+  if (!isReviewerAgent(worker) || isTargetStamp(worker) || chainScope?.reason === "target-scoped") return null;
   const match = effectiveVerdict(workerText);
   // Historical failures remain blocking. Only typed PASS lines can clear a failure.
   if (!match) return null;
   if (match.verdict.verdict === "PASS") {
+    if (chainScope && !chainScope.ok) return null;
     const review = typedReview(match);
     if (!review || !matchesStamp(worker, review)) return null;
   }
@@ -945,6 +1281,7 @@ export function attestedVerdict({ worker, workerText }) {
   return {
     reviewer: String(worker?.id ?? ""), profile, line: match.line,
     ...reviewEvidence(worker?.labels),
+    ...(chainScope?.ok === true && chainScope?.reason === "ordinary" && { chain_scope: "ordinary" }),
     ...(unit && { unit }),
     ...(assignedTip && { assigned_tip: assignedTip }),
     ...(attempt && { attempt }),
@@ -978,13 +1315,19 @@ export function entryVerdict(entry) {
     ? rawStartedAt
     : (typeof rawStartedAt === "string" ? Date.parse(rawStartedAt) : NaN);
   const startedAt = Number.isFinite(startedMs) && startedMs >= 0 ? new Date(startedMs).toISOString() : "";
+  const reviewTarget = text(att.review_target) || text(att.reviewTarget) || text(att["vs.review-target"]);
+  const targetOnly = isTargetVerdictRecord(att);
+  const chainScope = text(att.chain_scope || att.chainScope).toLowerCase();
   const base = { verdict: v.verdict, hash: v.hash.toLowerCase(), line, reviewer: String(att.reviewer), v,
     ...(text(att.branch) && { branch: text(att.branch) }),
     ...(unit && { unit }),
     ...(assignedTip && { assignedTip }),
     ...(attempt && { attempt }),
     ...(startedAt && { startedAt }),
-    ...(text(att.review_base) && { reviewBase: text(att.review_base).toLowerCase() }) };
+    ...(text(att.review_base) && { reviewBase: text(att.review_base).toLowerCase() }),
+    ...(reviewTarget && { reviewTarget }),
+    ...(targetOnly && { targetOnly: true }),
+    ...(!targetOnly && chainScope === "ordinary" && { chainScope: "ordinary" }) };
   if (att.mode !== "pair") return base;
   const writers = typeof att.review_writers === "string" && att.review_writers.trim()
     ? att.review_writers.split("+").map((w) => w.trim()).filter(Boolean)
@@ -1012,7 +1355,7 @@ export function recordedVerdictsForTip(entries, tip, { resolve } = {}) {
   const out = [];
   for (const e of entries ?? []) {
     const r = entryVerdict(e);
-    if (!r || !t.startsWith(r.hash) || !namesTip(r.hash, r.verdict === "PASS" ? r.v.base : undefined)) continue;
+    if (!r || isTargetVerdictRecord(r) || !t.startsWith(r.hash) || !namesTip(r.hash, r.verdict === "PASS" ? r.v.base : undefined)) continue;
     out.push({
       verdict: r.verdict,
       line: r.line,
@@ -1033,7 +1376,7 @@ const isFullHexSha = (s) => /^[0-9a-f]{40,64}$/.test(String(s ?? "").toLowerCase
 const tsOf = (v) => Date.parse(v?.ts ?? "") || 0;
 
 function collectPairState(records, targetTip = "") {
-  const list = (records ?? []).filter(Boolean);
+  const list = (records ?? []).filter((r) => Boolean(r) && !isTargetVerdictRecord(r));
   const target = String(targetTip ?? "").trim().toLowerCase();
   const ordered = list
     .map((v, i) => ({ v, i, at: tsOf(v) }))
@@ -1190,9 +1533,9 @@ export function latestRecordedVerdict(entries, tip, { resolve } = {}) {
  * FAIL; a PASS needs the whole message to pass evaluateVerdictGate on the tip. `ts`: when the message was written (epoch ms
  * or ISO). Returns { verdict, line, ts (ISO), agent: null, reviewer, source: "runner" } or null.
  */
-export function runnerRecordVerdict({ agent, lastMessage, tip, resolve, ts = null } = {}) {
+export function runnerRecordVerdict({ agent, lastMessage, tip, resolve, ts = null, chainScope } = {}) {
   const t = String(tip ?? "").trim().toLowerCase();
-  if (!/^[0-9a-f]{7,64}$/.test(t) || !isReviewerAgent(agent)) return null;
+  if (!/^[0-9a-f]{7,64}$/.test(t) || !isReviewerAgent(agent) || isTargetStamp(agent) || chainScope?.reason === "target-scoped") return null;
   const namesTip = (hash, base) => {
     const h = String(hash ?? "").toLowerCase();
     if (isDocsTarget(h) || !/^[0-9a-f]{7,64}$/.test(h) || !t.startsWith(h)) return false;
@@ -1219,7 +1562,8 @@ export function runnerRecordVerdict({ agent, lastMessage, tip, resolve, ts = nul
   const out = (verdict, line) => ({ verdict, line, ts: when && !Number.isNaN(when.getTime()) ? when.toISOString() : null, agent: null, reviewer: String(agent?.id ?? ""), source: "runner", ...stampFields, ...pairFields });
   const fail = mine.find((x) => x.verdict.verdict === "FAIL");
   if (fail) return out("FAIL", fail.line);
-  const gate = evaluateVerdictGate({ agent, lastMessage, tip: t });
+  if (chainScope && !chainScope.ok) return null;
+  const gate = evaluateVerdictGate({ agent, lastMessage, tip: t, chainScope });
   if (!gate.ok || !namesTip(gate.review.sha, gate.review.base)) return null;
   return out("PASS", gate.line);
 }

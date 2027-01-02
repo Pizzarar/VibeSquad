@@ -133,7 +133,19 @@ async function backendEvents(events, agent) {
   return out;
 }
 
-function fakeRunner({ id, provider, model, cwd = LINKED_WT, labels = {}, timeline, status = "idle", archivedAt = null }) {
+function runnerChainProvenance(labels = {}) {
+  const raw = typeof labels?.respawnOf === "string" ? labels.respawnOf.trim() : "";
+  return {
+    createdRespawnOf: raw || null,
+    respawnOfMalformed: false,
+    respawnOfMutated: false,
+    createdRespawnedAs: false,
+    respawnedAsMutated: false,
+    targetStampSeen: false,
+  };
+}
+
+function fakeRunner({ id, provider, model, cwd = LINKED_WT, labels = {}, timeline, status = "idle", archivedAt = null, omitChainProvenance = false }) {
   const agents = new Map();
   const timelines = new Map();
   const created = [];
@@ -174,6 +186,7 @@ function fakeRunner({ id, provider, model, cwd = LINKED_WT, labels = {}, timelin
         model: config.model,
         status: "running",
         labels: { ...l },
+        ...(!omitChainProvenance ? { chainProvenance: runnerChainProvenance(l) } : {}),
         archivedAt: null,
       };
       agents.set(nid, a);
@@ -190,7 +203,17 @@ function fakeRunner({ id, provider, model, cwd = LINKED_WT, labels = {}, timelin
     async cancelAgent() {},
     async deleteHeartbeat() {},
   };
-  agents.set(id, { id, title: "Bug7 · 1101-test", cwd, provider, model, status, labels: fullLabels, archivedAt });
+  agents.set(id, {
+    id,
+    title: "Bug7 · 1101-test",
+    cwd,
+    provider,
+    model,
+    status,
+    labels: fullLabels,
+    ...(!omitChainProvenance ? { chainProvenance: runnerChainProvenance(fullLabels) } : {}),
+    archivedAt,
+  });
   timelines.set(id, timeline.map((r, i) => ({ ...r, seqStart: i + 1, seqEnd: i + 1 })));
   return { backend, agents, timelines, created };
 }
@@ -734,6 +757,27 @@ test("1101-12: L2 — superseded worker is archived after a mid-run resume; vs v
   assert.equal(code, 0, err);
   assert.match(err, new RegExp(`rn-l2-old was resumed as ${newId}`));
   assert.equal(out.split("\n")[0], `PASS 0/0/0 ${tip.slice(0, 8)}`);
+
+  // Negative control (Hub1395 M1): missing chainProvenance on resumed successor fails closed.
+  const fNoProv = fakeRunner({
+    id: "rn-l2-old-noprov",
+    provider: "antigravity-cli",
+    model: "claude-opus-5-5-high",
+    labels: { profile: "Review", stakes: "normal", writer: "codex" },
+    timeline: MIDRUN_TIMELINE(AGY_NOTICE),
+    omitChainProvenance: true,
+  });
+  await emitQuotaWall(fNoProv, "rn-l2-old-noprov", AGY_NOTICE, { cappedProviders: [AGY_CLAUDE_FAMILY] });
+  const newNoProvId = fNoProv.created[0].id;
+  fNoProv.timelines.set(newNoProvId, [{ item: { type: "user_message", text: "resume" } }, { item: { type: "assistant_message", text: `PASS 0/0/0 ${tip.slice(0, 8)}` } }]);
+  const noProvBackend = {
+    fetchAgent: async (aid) => ({ agent: await fNoProv.backend.getAgent(aid) }),
+    fetchAgentTimeline: async (aid) => fNoProv.backend.fetchAgentTimeline(aid),
+  };
+  let noProvErr = "";
+  const noProvCode = await commandVerdict({ _: ["rn-l2-old-noprov"], branch: "HEAD", cwd: LINKED_WT }, () => ({ withBackend: (_o, fn) => fn(noProvBackend) }), { out: () => {}, err: (x) => (noProvErr += x) });
+  assert.equal(noProvCode, 3, noProvErr);
+  assert.match(noProvErr, /REFUSED: unverified reviewer chain \(incomplete\): missing chainProvenance/);
 });
 
 test("1101-13: L3 — a sanctuary worktree created by a shell tool call (detail.input.command) is found for a main-checkout worker", async () => {

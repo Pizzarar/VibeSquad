@@ -90,7 +90,8 @@ async function fixture({ mainline = false, riskyPath = false } = {}) {
     const writer = profile === "Implement";
     if (writer) commit();
     agents.set(id, { id, labels: { ...labels, profile, role: "worker" },
-      provider: writer ? "codex" : "claude", model: writer ? "gpt-5.4" : "claude-sonnet-5-5" });
+      provider: writer ? "codex" : "claude", model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+      chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false } });
     return { id };
   };
   opts.backend = {

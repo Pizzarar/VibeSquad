@@ -2114,14 +2114,18 @@ test("round 7 H1: captured live-data Next count excludes Landed, Live, Built, Re
   const timing = buildFeatureTimelineTiming({ status: scheduler, projectId: "vibesquad", pending: [], views, now, history: scheduler.history ?? null });
   const m = buildFloorModel({ timing, groupsExtra: { status: scheduler, projectId: "vibesquad", views, history: scheduler.history ?? null }, status: scheduler, projectId: "vibesquad", views, promises: promisesData.promises ?? [], now, disconnected: false, lastSyncedMs: now - 2000 });
 
-  // idea-4809 + idea-4829: captured 12-27 snapshot has no unitIds on its 7 promises,
-  // so those 7 unlinked promises classify as unknown rather than ready (5 confirmed ready laneNext rows remain).
+  // idea-4809 + idea-4829: captured 12-27 snapshot has no unitIds on its 7 promises.
+  // One stale part-landed promise whose tile is already confirmed 15/15 live/built with no
+  // contradicting older-revision work (prop-d56fb784 Timeline Redux) is cleared from
+  // nextSplit.unknown; prop-abb052f4 (Try/Ship, rev 2 awaiting-start with no rev 2 evidence,
+  // only an untagged history unit) stays unknown alongside the 5 other unlinked/needs-review
+  // promises (5 confirmed ready laneNext rows remain).
   assert.equal(m.counts.next, 5);
   assert.equal(m.counts.nextSplit.ready, 5);
   assert.equal(m.counts.nextSplit.held, 55);
   assert.equal(m.counts.nextSplit.waiting, 0);
   assert.equal(m.counts.nextSplit.owner, 0);
-  assert.equal(m.counts.nextSplit.unknown, 7);
+  assert.equal(m.counts.nextSplit.unknown, 6);
   assert.equal(m.counts.nextSplit.total, m.nextUp.length);
   assert.equal(m.counts.next, m.nextSplit.ready.length);
   assert.equal(m.counts.live, 54);
@@ -4323,7 +4327,7 @@ test("round 14 M1: archiving a reviewer preserves recorded verdicts without lett
     branchUnitCount: 1,
     reviewVerdicts: {
       "r-fail": { line: `FAIL 0/1/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/m1-pass", profile: "Review" },
-      "r-pass-gone": { line: `PASS 0/0/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/m1-pass", profile: "Review - Opus" },
+      "r-pass-gone": { line: `PASS 0/0/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/m1-pass", profile: "Review - Opus", chainScope: "ordinary" },
     },
   });
   assert.equal(passArchived.state, "ready", "archiving the passer must keep ready");
@@ -4880,7 +4884,7 @@ test("round 17 M2: two units on shared branch keep unit-labeled PASS/FAIL scoped
   // Unit-labeled PASS for unit A on a shared branch
   const passA = mkRev("r-a-pass", { unit: "u-a", "vs.review-branch": "feat/r17-shared", "vs.review-tip": tip }, 10);
   const passVerdicts = {
-    "r-a-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/r17-shared", profile: "Review", unit: "u-a" },
+    "r-a-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/r17-shared", profile: "Review", unit: "u-a", chainScope: "ordinary" },
   };
   assert.equal(evalUnit("u-a", [passA], passVerdicts).state, "ready", "live unit-a PASS is Ready");
   assert.equal(evalUnit("u-b", [passA], passVerdicts).state, "needs-review", "live unit-a PASS leaves unit-b untouched");
@@ -5029,7 +5033,7 @@ test("round 18: listed vs archived parity table, M2, M3, M4, and M1 cold/warm cl
       input: {
         pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18", inRunningVersion: false },
         matchedWorks: [work("crane", "feat/r18", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 2,
-        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review", chainScope: "ordinary" } },
       },
       members: [mkRev("r1", { unit: "crane", "vs.review-branch": "feat/r18", "vs.review-tip": tip1 }, 5)],
       expect: { state: "ready", isReady: true, reviewNote: undefined },
@@ -5049,7 +5053,7 @@ test("round 18: listed vs archived parity table, M2, M3, M4, and M1 cold/warm cl
       input: {
         pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-one", inRunningVersion: false },
         matchedWorks: [work("crane", "feat/r18-one", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 1,
-        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-one", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-one", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review", chainScope: "ordinary" } },
       },
       members: [mkRev("r1", { "vs.review-branch": "feat/r18-one", "vs.review-tip": tip1 }, 5)],
       expect: { state: "ready", isReady: true, reviewNote: undefined },
@@ -5089,7 +5093,7 @@ test("round 18: listed vs archived parity table, M2, M3, M4, and M1 cold/warm cl
       input: {
         pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-title", inRunningVersion: false },
         matchedWorks: [work("crane", "feat/r18-title", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 2,
-        reviewVerdicts: { "r-title": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-title", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000 } },
+        reviewVerdicts: { "r-title": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-title", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000, chainScope: "ordinary" } },
       },
       members: [mkRev("r-title", { unit: "crane", "vs.review-branch": "feat/r18-title", "vs.review-tip": tip1 }, 5, { title: "Review - Gemini", noProfile: true })],
       expect: { state: "ready", isReady: true, reviewNote: undefined },
@@ -5110,7 +5114,7 @@ test("round 18: listed vs archived parity table, M2, M3, M4, and M1 cold/warm cl
         pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-at", inRunningVersion: false },
         matchedWorks: [work("crane", "feat/r18-at", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 1,
         reviewVerdicts: {
-          "r-good": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 10 * 60_000, branch: "feat/r18-at", unit: "crane", assignedTip: tip1, startedAt: NOW - 15 * 60_000, profile: "Review" },
+          "r-good": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 10 * 60_000, branch: "feat/r18-at", unit: "crane", assignedTip: tip1, startedAt: NOW - 15 * 60_000, profile: "Review", chainScope: "ordinary" },
           "r-bad": { line: `FAIL 1/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-at", unit: "crane", assignedTip: tip0, startedAt: NOW - 10 * 60_000, profile: "Review" },
         },
       },
@@ -5313,7 +5317,7 @@ test("round 19: three independent sources, one evaluation path, and stale/unread
   }), { agentType: "review" });
   const attest = (m, verb, min, target = tip, counts = verb === "PASS" ? "0/0/0" : "0/1/0") => ({
     type: "done", agent: m.agent.id, ts: iso(min),
-    verdict: attestedVerdict({ worker: m.agent, workerText: `${verb} ${counts} ${target}` }),
+    verdict: attestedVerdict({ worker: m.agent, workerText: `${verb} ${counts} ${target}`, chainScope: { ok: true, reason: "ordinary" } }),
   });
   let cache = emptyReviewVerdictCache(P);
   const writeLog = (...lines) => {
@@ -6172,4 +6176,64 @@ test("Floor followup L1: bold/italic Markdown verdict line before sentence drops
       assert.equal(card?.doing, expected, `L1 ${via} ${JSON.stringify(input)}`);
     }
   }
+});
+
+test("stale coming/proposal entry for a landed 15-part feature is excluded from nextSplit.unknown while unlinked unknown stays visible", () => {
+  const partCount = 15;
+  const landedWork = Array.from({ length: partCount }, (_, i) => ({
+    workId: `tr-part-${i + 1}`,
+    project: P,
+    lane: "dock",
+    state: "done",
+    promiseRef: "timeline-redux",
+    nextAction: `Timeline part ${i + 1}`,
+    publish: { state: "published", finishedAt: new Date(NOW - (30 - i) * 60_000).toISOString(), sha: `abc00${i.toString(16).padStart(2, "0")}` },
+  }));
+  const historyUnits = Array.from({ length: partCount }, (_, i) => ({
+    unit: `tr-part-${i + 1}`,
+    workId: `tr-part-${i + 1}`,
+    promiseId: "timeline-redux",
+    feature: "Timeline Redux",
+    writerStartAt: NOW - (90 - i) * 60_000,
+    lastEventAt: NOW - (30 - i) * 60_000,
+    landedAt: NOW - (30 - i) * 60_000,
+    landedSha: `abc00${i.toString(16).padStart(2, "0")}`,
+    inRunningVersion: i < 10 ? true : "unknown",
+  }));
+  const status = makeStatus({
+    promises: [
+      {
+        proposalId: "timeline-redux",
+        project: P,
+        lane: "dock",
+        title: "Timeline Redux",
+        revision: 1,
+        state: "in-progress",
+        workIds: landedWork.map(w => w.workId),
+      },
+      {
+        proposalId: "mystery-future",
+        project: P,
+        lane: "dock",
+        title: "Mystery Future",
+        revision: 1,
+        state: "queued",
+        workIds: [],
+      },
+    ],
+    work: landedWork,
+    history: {
+      generatedAt: NOW,
+      runningVersionState: "checked",
+      units: historyUnits,
+    },
+  });
+  const m = build({
+    status,
+    views: [makeView([{ id: "dock", name: "Dock", members: [] }])],
+  });
+  assert.equal(m.nextSplit.unknown.some(n => /Timeline Redux/i.test(n.title)), false, "landed Timeline Redux must not appear in nextSplit.unknown");
+  assert.equal(m.nextUp.some(n => /Timeline Redux/i.test(n.title)), false, "landed Timeline Redux must not appear in nextUp");
+  assert.equal(m.approved.some(a => /Timeline Redux/i.test(a.title)), false, "landed Timeline Redux must not appear in approved");
+  assert.equal(m.nextSplit.unknown.some(n => /Mystery Future/i.test(n.title)), true, "genuinely unknown promise must stay in nextSplit.unknown");
 });

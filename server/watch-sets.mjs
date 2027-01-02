@@ -28,7 +28,7 @@ import { isDigestAgent, isRetiredRole } from "./identity.mjs";
 import { legacyProfileRole } from "./legacy-profile-roles.mjs";
 // rn-f1a71bf4c7cd L1: reportsFailure is the shared failure rule (with agent-duties' archive sweep): a FAIL / NO-VERDICT report,
 // including a lowercase compact `verdict fail crit=1 ...`, is never a covered PASS.
-import { VERDICT_PREFIX_SRC, entryVerdict, isReviewerAgent, reportsFailure, reviewEnvStopReason, reviewVerdict, stripUnverifiedPrefix, untypedFailLine } from "./verdict.mjs";
+import { VERDICT_PREFIX_SRC, entryVerdict, isReviewerAgent, isTargetStamp, reportsFailure, reviewEnvStopReason, reviewVerdict, stripUnverifiedPrefix, untypedFailLine, verifyReviewerChainScope, verifyReviewerChainScopeSync } from "./verdict.mjs";
 // idea-3893: from the leaf restart-records.mjs, like lead-handoff.mjs, so a broken restart-coord.mjs cannot crash `vs` at startup.
 import { listRestartRecords } from "./restart-records.mjs";
 
@@ -474,6 +474,7 @@ function retargetSets({ from, to, reason } = {}, now) {
         delete item.finalText;
         delete item.finalChecked;
         delete item.agentRole;
+        delete item.chainScope;
         item.retargeted = [...(Array.isArray(item.retargeted) ? item.retargeted : []), { from: src, to: dst, at: iso(now), ...(reason ? { reason: oneLine(reason, 80) } : {}) }];
         changed = true;
       }
@@ -891,8 +892,11 @@ function itemLabel(item) {
 // (e.g. `**PASS 0/2/0 abc1234 reviewer=Review** — ok` -> `**PASS 0/2/0 abc1234**`).
 const STAMP_IN_BOLD_RE = /^([ \t]*(?:(?:[-*+]|\d{1,3}[.)]|#{1,6})[ \t]+)?(?:[Vv][Ee][Rr][Dd][Ii][Cc][Tt][ \t]*:[ \t]*)?(\*\*|__)(?:(?!\2)[^\r\n])+)[ \t]+reviewer=(?:(?!\2)[^\r\n\u2014:])+\2(?=[ \t]*(?:[\u2014:]|$))/;
 
+const TARGET_SCOPED_PREFIX_RE = /^(\s*)TARGET-SCOPED\b[^:\n]*:\s*/gm;
+
 function stripDigestStamp(report) {
   return stripUnverifiedPrefix(report)
+    .replace(TARGET_SCOPED_PREFIX_RE, "$1")
     .split(/\r?\n/)
     .map((line) => {
       const m = STAMP_IN_BOLD_RE.exec(line);
@@ -927,12 +931,18 @@ function logPlanVerdict(entry, ref) {
   return verdict?.kind === "plan" ? verdict : null;
 }
 
+const UNVERIFIED_CHAIN_REPORT_RE = /^\s*UNVERIFIED\s*\(\s*(?:unverified reviewer chain\b|worker report unreadable\b)[^:\n]*\)\s*:/i;
+const TARGET_SCOPED_REPORT_RE = /^\s*TARGET-SCOPED\b[^:\n]*:/i;
+
 /**
  * The agent's own final is authoritative, even when unparseable. An attested
  * verdict takes priority over the digest's summary if the timeline is missing.
  */
 export function itemVerdict(item) {
   if (item?.kind !== "agent") return null;
+  const reportText = String(item.report ?? "");
+  const targetScoped = TARGET_SCOPED_REPORT_RE.test(reportText) || item.chainScope === "target-scoped";
+  const unverifiedChain = UNVERIFIED_CHAIN_REPORT_RE.test(reportText) || item.chainScope === "incomplete" || item.chainScope === "ambiguous";
   // An orphan-sweep report ("UNVERIFIED (digest failed): FAIL 1/0/3 <sha>") still carries the final's verdict line.
   const source = item.final ?? item.verdictLine ?? stripDigestStamp(item.report);
   const v = watchReviewVerdict(source);
@@ -946,6 +956,7 @@ export function itemVerdict(item) {
     const fail = untypedFailLine(source) ?? (item.final == null && item.verdictLine == null ? untypedFailLine(item.report) : null);
     return fail ? `FAIL (untyped) ${oneLine(fail, 120)}` : null;
   }
+  if (v.verdict === "PASS" && (unverifiedChain || targetScoped)) return null;
   const prefix = v.kind === "plan" ? "plan:" : v.base ? v.base + ".." : "";
   return `${v.verdict} ${v.high}/${v.medium}/${v.low} ${prefix}${v.sha}`;
 }
@@ -1135,6 +1146,20 @@ export function stepSet(set, ctx) {
       } else if (role) {
         if (role !== item.agentRole) item.agentRole = role;
       } else delete item.agentRole; // re-resolve each observation: a null result clears a stale role
+      if (rec) {
+        let scope = rec.chainScope;
+        if (!scope && (role === "review" || (rec.agent && (isTargetStamp(rec.agent) || Object.hasOwn(rec.agent, "chainProvenance"))))) {
+          const known = new Map();
+          for (const [aid, obs] of ctx.agents.entries()) {
+            if (obs?.agent) known.set(aid, obs.agent);
+          }
+          const res = verifyReviewerChainScopeSync({ agent: rec.agent ?? rec, id: item.ref, knownAgents: known });
+          scope = res.ok ? "ok" : res.reason;
+        }
+        if (scope) {
+          if (scope !== item.chainScope) item.chainScope = scope;
+        } else delete item.chainScope;
+      }
     }
     if (item.state === "done") continue; // sticky
     // Restart resume: until the runner snapshot of a stalled-idle worker loads, classifyItem would read it as never-seen
@@ -1412,6 +1437,31 @@ export function createWatchEngine({
     if (a.profile) o.profile = String(a.profile);
     if (a.role) o.role = String(a.role);
     if (a.title) o.title = String(a.title);
+    const snap = { ...(o.agent ?? {}), id: String(a.id) };
+    if (a.labels) snap.labels = a.labels;
+    if (a.profile) snap.profile = String(a.profile);
+    if (a.role) snap.role = String(a.role);
+    if (a.title) snap.title = String(a.title);
+    if (a.team) snap.team = String(a.team);
+    if (a.lane) snap.lane = String(a.lane);
+    if (Object.hasOwn(a, "chainProvenance") && a.chainProvenance !== undefined) snap.chainProvenance = a.chainProvenance;
+    for (const k of [
+      "targetOnly",
+      "target_only",
+      "reviewTarget",
+      "review_target",
+      "vs.review-target",
+      "reviewGitCommonDir",
+      "review_git_common_dir",
+      "vs.review-git-common-dir",
+      "reviewEvidence",
+      "review_evidence",
+      "vs.review-evidence",
+    ]) {
+      if (Object.hasOwn(a, k) && a[k] !== undefined) snap[k] = a[k];
+    }
+    o.agent = snap;
+    delete o.chainScope;
     if (activity || o.lastEventAt === undefined) o.lastEventAt = t;
   }
 
@@ -1729,6 +1779,28 @@ export function createWatchEngine({
     ))) {
       lastIdleLogScan = t;
       if (!rescanned) scanLogTails(0, true);
+    }
+    // Hub1395 L1: verify reviewer chain scope (including respawnOf ancestors via getAgent) before stepSet, so raw
+    // item.final PASS from an unverified or target-scoped reviewer is suppressed even before a digest entry lands.
+    const knownAgents = new Map();
+    for (const [aid, obs] of agents.entries()) {
+      if (obs?.agent) knownAgents.set(aid, obs.agent);
+    }
+    for (const ref of refs) {
+      const o = agents.get(ref);
+      if (!o) continue;
+      const role = agentVerdictRole(o);
+      if (role !== "review" && !(o.agent && (isTargetStamp(o.agent) || Object.hasOwn(o.agent, "chainProvenance")))) {
+        delete o.chainScope;
+        continue;
+      }
+      const scope = await verifyReviewerChainScope({
+        agent: o.agent ?? o,
+        id: ref,
+        loadAgent: getAgent ? (id) => getAgent(id) : undefined,
+        knownAgents,
+      });
+      o.chainScope = scope.ok ? "ok" : scope.reason;
     }
     const valid = new Map();
     for (const ref of refs) {

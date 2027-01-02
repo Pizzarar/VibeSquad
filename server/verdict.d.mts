@@ -38,6 +38,41 @@ export type ReviewVerdict = {
   sha: string;
 } & ({ kind: "code"; base: string | null } | { kind: "plan"; base: null });
 export function reviewVerdict(text: unknown): ReviewVerdict | null;
+export type ChainProvenance = {
+  createdRespawnOf?: string | null;
+  respawnOfMalformed?: boolean;
+  respawnOfMutated?: boolean;
+  createdRespawnedAs?: boolean;
+  respawnedAsMutated?: boolean;
+  targetStampSeen?: boolean;
+};
+export function isTargetStamp(agent: { labels?: Record<string, unknown>; chainProvenance?: ChainProvenance | null } | null | undefined): boolean;
+export function isTargetVerdictRecord(record: unknown): boolean;
+export type ReviewerChainScope =
+  | { ok: true; reason: "ordinary" }
+  | { ok: false; reason: "target-scoped" | "incomplete" | "ambiguous"; detail: string };
+export function verifyReviewerChainScope(args?: {
+  agent?: { id?: string; team?: string | null; lane?: string | null; labels?: Record<string, unknown>; chainProvenance?: ChainProvenance | null } | null;
+  id?: string;
+  loadAgent?: (id: string) => unknown;
+  maxHops?: number;
+  knownAgents?: Map<string, unknown> | null;
+  extraRoots?: Array<{ id?: string; agent?: { id?: string; team?: string | null; lane?: string | null; labels?: Record<string, unknown>; chainProvenance?: ChainProvenance | null } | null }> | null;
+  requireProvenance?: boolean;
+}): Promise<ReviewerChainScope>;
+export function verifyReviewerChainScopeSync(args?: {
+  agent?: { id?: string; team?: string | null; lane?: string | null; labels?: Record<string, unknown>; chainProvenance?: ChainProvenance | null } | null;
+  id?: string;
+  loadAgent?: (id: string) => unknown;
+  maxHops?: number;
+  knownAgents?: Map<string, unknown> | null;
+  extraRoots?: Array<{ id?: string; agent?: { id?: string; team?: string | null; lane?: string | null; labels?: Record<string, unknown>; chainProvenance?: ChainProvenance | null } | null }> | null;
+  requireProvenance?: boolean;
+}): ReviewerChainScope;
+export function formatIsolatedReviewerDigest(summary: unknown, opts?: {
+  agent?: { labels?: Record<string, unknown>; chainProvenance?: ChainProvenance | null } | null;
+  chainScope?: ReviewerChainScope | null;
+}): string | null;
 export function isDocsTarget(token: unknown): boolean;
 export function firstLine(text: unknown): string;
 export function nonReviewerVerdictText(text: unknown): string;
@@ -55,6 +90,7 @@ export type AttestedVerdict = {
   line: string;
   branch: string | null;
   writer_family: string | null;
+  chain_scope?: "ordinary";
   unit?: string;
   assigned_tip?: string;
   attempt?: string;
@@ -74,6 +110,7 @@ export type AttestedVerdict = {
 export function attestedVerdict(args: {
   worker: { id?: string; provider?: string | null; model?: string | null; title?: string | null; profile?: string | null; role?: string | null; createdAt?: string | number | null; labels?: Record<string, unknown> } | null | undefined;
   workerText: unknown;
+  chainScope?: ReviewerChainScope | null;
 }): AttestedVerdict | null;
 export function entryVerdict(entry: unknown): {
   verdict: "PASS" | "FAIL";
@@ -91,6 +128,9 @@ export function entryVerdict(entry: unknown): {
   writers?: string[];
   reviewBase?: string;
   reviewTip?: string;
+  reviewTarget?: string;
+  targetOnly?: boolean;
+  chainScope?: "ordinary";
 } | null;
 export function recordedVerdictsForTip(entries: unknown, tip: unknown, opts?: { resolve?: (hash: string, base?: string) => string }): unknown[];
 export function resolveTipVerdict(records: unknown, targetTip?: unknown): { verdict: "PASS" | "FAIL"; line: string; ts: string | null; agent: string | null; reviewer: string; source?: string; mode?: "pair"; reviewers?: string[]; families?: string[]; coveredFrom?: string } | null;
@@ -101,6 +141,7 @@ export function evaluateVerdictGate(args: {
   tip?: unknown;
   branch?: string;
   planSha?: string;
+  chainScope?: ReviewerChainScope | null;
 }): { code: number; ok: boolean; line: string; reason: string; review: ReviewVerdict | null };
 export const VERDICT_STATUS: readonly ["pass", "fail", "unreadable", "stale", "unchecked"];
 export type VerdictStatus = (typeof VERDICT_STATUS)[number];

@@ -46,6 +46,14 @@ const run = (id, provider, model, extra = {}) => ({
   status: "idle",
   title: "Bug · unit",
   labels: { role: "worker", profile: "Implement", team: "vibesquad", lane: "bug-chaser" },
+  chainProvenance: {
+    createdRespawnOf: null,
+    respawnOfMalformed: false,
+    respawnOfMutated: false,
+    createdRespawnedAs: false,
+    respawnedAsMutated: false,
+    targetStampSeen: false,
+  },
   ...extra,
 });
 const CLAUDE = run("rn-claude1", "claude", "claude-opus-5-5");
@@ -3154,6 +3162,7 @@ test("idea-2719 / idea-3175: zero-commit atUpstream worktree gets non-code scope
       provider: "claude",
       model: "claude-opus-5-5",
       cwd: wt,
+      chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false },
       labels: { stakes: "normal", "vs.review-tip": tip, "vs.review-base": "", "vs.review-branch": "unit-plan-review", "vs.review-evidence": "non-code" },
     };
     await assert.rejects(() => verifyReview(wt, tip, nonCodeAgent, async () => []), /Non-code review cannot attest a code tip|Tier A requires/);

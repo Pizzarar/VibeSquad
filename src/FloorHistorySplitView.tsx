@@ -17,6 +17,7 @@ import {
 import { formatDurationShort } from "./featureTimelineTiming";
 import { SuiteProgressRow } from "./SuiteProgress.tsx";
 import type { MatchedSuiteProgress } from "./suiteProgressStore.ts";
+import { FloorUsageStrip } from "./FloorUsageStrip";
 import "./floorHistorySplit.css";
 
 type AllFilter = "all" | "now" | "coming" | "verify" | "history" | "unlabeled";
@@ -40,6 +41,8 @@ export type FloorHistorySplitViewProps = {
   onAskOverlord?: (text: string) => void;
   suiteMatch?: MatchedSuiteProgress | null;
   suiteLastKnown?: boolean;
+  squad?: string | null;
+  onOpenUsage?: () => void;
 };
 
 function pillToneClass(item: FloorOutcomeItem): string {
@@ -670,6 +673,8 @@ export function FloorHistorySplitView({
   onAskOverlord,
   suiteMatch = null,
   suiteLastKnown = false,
+  squad = null,
+  onOpenUsage,
 }: FloorHistorySplitViewProps) {
   const [allFilter, setAllFilter] = useState<AllFilter>("all");
   const [allQuery, setAllQuery] = useState("");
@@ -1033,6 +1038,9 @@ export function FloorHistorySplitView({
                 </SplitColBody>
               </section>
             </div>
+
+            {/* Quick-view usage strip (compact meter bars + expandable table) */}
+            <FloorUsageStrip squad={squad} now={activityNow} onOpenUsage={onOpenUsage} />
 
             {/* Compact recent outcomes below Now + Coming */}
             <section className="floor-split-recent" aria-label="Recent outcomes" data-testid="floor-split-recent">

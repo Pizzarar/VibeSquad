@@ -112,12 +112,12 @@
 }
 
 .floor-split-scroll.is-split {
-  overflow-y: hidden;
+  overflow-y: auto;
 }
 
 .floor-split-scroll.is-split .floor-split-columns {
-  flex: 1 1 0;
-  min-height: 0;
+  flex: 1 0 200px;
+  min-height: 200px;
   align-items: stretch;
 }
 
@@ -185,8 +185,9 @@
 }
 
 .floor-split-scroll.is-split .floor-split-recent {
-  flex: 0 0 auto;
-  max-height: 170px;
+  flex: 0 1 auto;
+  min-height: 72px;
+  max-height: min(170px, 26vh);
   overflow-y: auto;
 }
 

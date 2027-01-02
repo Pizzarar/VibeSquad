@@ -124,6 +124,7 @@ test("M3 real dispatchUnit failed writes on scheduler-spawn & scheduler-outcome 
       labels: { ...args.labels, profile: args.profile, role: "worker" },
       provider: writer ? "codex" : "claude",
       model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+      chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false },
     });
     return { id };
   };
@@ -280,6 +281,7 @@ test("M3 RETRY_CAP scheduler-outcome failed write recovers after restart as fail
       labels: { ...args.labels, profile: args.profile, role: "worker" },
       provider: writer ? "codex" : "claude",
       model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+      chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false },
     });
     return { id };
   };

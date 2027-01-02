@@ -342,8 +342,14 @@ test("/vs-log: a digest's done entry is rewritten in code from the worker's own 
 
 test("idea-883 /vs-log: only a digest of a reviewer gets the server-attested `verdict` field; a body `verdict` is never stored", async () => {
   const rev = await worker("Findings below.\nPASS 0/0/1 abc1234", { profile: "Review - Gemini" });
+  const revAgent = (await backend.fetchAgent(rev))?.agent;
   const e1 = await digestLog(digestFor(rev), "PASS: clean");
-  assert.deepEqual(e1.verdict, { reviewer: rev, profile: "Review - Gemini", line: "PASS 0/0/1 abc1234", branch: null, writer_family: null, findings: [] });
+  assert.deepEqual(e1.verdict, {
+    reviewer: rev, profile: "Review - Gemini", line: "PASS 0/0/1 abc1234", branch: null, writer_family: null,
+    chain_scope: "ordinary",
+    ...(revAgent?.createdAt ? { started_at: new Date(revAgent.createdAt).toISOString() } : {}),
+    findings: [],
+  });
   // The digest's own words never become the attested line: a FAIL reviewer stays FAIL however the digest reads.
   const failing = await worker("FAIL 1/0/0 abc1234 race", { profile: "Review - Gemini" });
   assert.equal((await digestLog(digestFor(failing), "PASS 0/0/0 abc1234 all good")).verdict.line, "FAIL 1/0/0 abc1234 race");
@@ -369,10 +375,46 @@ test("idea-2770: /vs-log preserves review evidence and ignores digest claims abo
     "vs.review-branch": "unit-2770", "vs.review-writers": "codex+gemini",
     branch: "stale", "vs.writer-family": "codex",
   } });
+  const revAgent = (await backend.fetchAgent(rev))?.agent;
   const entry = await digestLog(digestFor(rev), "FAIL: branch=other writer_family=claude");
   assert.deepEqual(entry.verdict, {
     reviewer: rev, profile: "Review", line, branch: "unit-2770", writer_family: "codex+gemini",
+    chain_scope: "ordinary",
+    ...(revAgent?.createdAt ? { started_at: new Date(revAgent.createdAt).toISOString() } : {}),
     findings: [{ severity: "H", category: "security" }],
+  });
+});
+
+test("rn-10edfc60aaae M1: /vs-log persists chain_scope and attested Floor metadata (unit, assigned_tip, attempt, started_at, review_base)", async () => {
+  const base = "1".repeat(40);
+  const tip = "2".repeat(40);
+  const line = `PASS 0/0/0 ${base}..${tip}`;
+  const rev = await worker(line, {
+    profile: "Review - Gemini",
+    labels: {
+      unit: "unit-m1",
+      "vs.review-branch": "unit-m1-branch",
+      "vs.review-base": base,
+      "vs.review-tip": tip,
+      "vs.scheduler-attempt": "att-m1-1",
+      "vs.review-writers": "claude",
+    },
+  });
+  const revAgent = (await backend.fetchAgent(rev))?.agent;
+  const entry = await digestLog(digestFor(rev), "PASS: all good");
+  assert.deepEqual(entry.verdict, {
+    reviewer: rev,
+    profile: "Review - Gemini",
+    line,
+    branch: "unit-m1-branch",
+    writer_family: "claude",
+    chain_scope: "ordinary",
+    unit: "unit-m1",
+    assigned_tip: tip,
+    attempt: "att-m1-1",
+    ...(revAgent?.createdAt ? { started_at: new Date(revAgent.createdAt).toISOString() } : {}),
+    review_base: base,
+    findings: [],
   });
 });
 
@@ -391,9 +433,10 @@ test("idea-2804: digest reads only final-turn assistant rows and refetches a cut
   const assistant = text => ({ item: { type: "assistant_message", text } });
   const prompt = { item: { type: "user_message", text: fail } };
   const tool = { item: { type: "tool_call", text: fail } };
+  const cleanProv = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
   const digest = (entries, profile = "Review", truncated = false) =>
     digestLogRecord({ digest: true, digestFor: "rn-split" }, "done", "PASS: checked", {
-      fetchAgent: async () => ({ labels: { profile } }),
+      fetchAgent: async () => ({ labels: { profile }, chainProvenance: cleanProv }),
       fetchAgentTimeline: async (_id, { limit }) => ({
         entries: limit ? entries.slice(-limit) : entries,
         hasOlder: truncated || entries.length > limit,
@@ -710,9 +753,10 @@ test("vs verdict (idea-177 L1): a verdict message buried under a long tool tail 
   git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "c1");
   const tip = git("rev-parse", "HEAD");
   const tail = Array.from({ length: 120 }, (_, i) => ({ item: { type: "tool_call", name: `t${i}` } }));
+  const cleanProv = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
   const mk = (msg) => ({
     withBackend: (_o, fn) => fn({
-      fetchAgent: async () => ({ agent: { id: "rn-r", title: "Review", labels: { profile: "Review - Gemini" } } }),
+      fetchAgent: async () => ({ agent: { id: "rn-r", title: "Review", labels: { profile: "Review - Gemini" }, chainProvenance: cleanProv } }),
       // honours `limit` like the real backend: only the newest N entries
       fetchAgentTimeline: async (_id, opts = {}) => {
         const all = Array.isArray(msg) ? msg : [...(msg ? [{ item: { type: "assistant_message", text: msg } }] : []), ...tail];

@@ -32,7 +32,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { checkPushedSyntax, checkStagedSyntax, failClosed, formatSyntaxRefusal, GIT_MAX_BUFFER } from "./syntax-guard.mjs";
-import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, incompletePairCoverage, isUnitMergeSubject, newestVerdict, parseVerdictLine, recordedVerdictsForTip, resolveTipVerdict, reviewTurnText, runnerRecordVerdict } from "./verdict.mjs";
+import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, incompletePairCoverage, isTargetStamp, isTargetVerdictRecord, isUnitMergeSubject, newestVerdict, parseVerdictLine, recordedVerdictsForTip, resolveTipVerdict, reviewTurnText, runnerRecordVerdict, verifyReviewerChainScope } from "./verdict.mjs";
 import { reviewAliases, reviewCoversTip } from "./review-equivalence.mjs";
 
 export const GUARDED_REFS = Object.freeze(["refs/heads/master", "refs/heads/main"]);
@@ -338,7 +338,7 @@ export function readRecordedVerdicts({ tips = [], home = verdictHome(), squads =
   const directList = (t) => [
     ...recordedVerdictsForTip(logs.get(t) ?? [], t, { resolve }),
     ...(runnerAll?.get(t) ?? (runner?.get(t) ? [runner.get(t)] : [])),
-  ];
+  ].filter((v) => !isTargetVerdictRecord(v));
   const direct = (t) => resolveTipVerdict(directList(t), t);
   const fn = (tip) => {
     const t = String(tip ?? "").toLowerCase();
@@ -449,6 +449,36 @@ export async function readRunnerVerdicts({ tips = [], home = verdictHome(), squa
   }
   const runnerDir = path.join(home, "runner");
   const seen = new Set();
+  const foldedAgents = new Map();
+  const loadRunnerAgent = (ancId) => {
+    if (!RUNNER_FILE_RE.test(`${ancId}.jsonl`)) return null;
+    if (foldedAgents.has(ancId)) return foldedAgents.get(ancId);
+    for (const s of RUNNER_LOG_DIRS) {
+      const f = path.join(runnerDir, s, `${ancId}.jsonl`);
+      let raw;
+      try {
+        raw = fs.readFileSync(f, "utf8");
+      } catch (err) {
+        if (err?.code === "ENOENT") continue;
+        // Live read error (non-ENOENT) must fail closed, never fall back to an archived copy.
+        foldedAgents.set(ancId, null);
+        return null;
+      }
+      const af = rb.newFoldState();
+      for (const line of raw.split("\n")) {
+        if (!line) continue;
+        rb.feedFoldLine(af, line);
+      }
+      const folded = rb.finishFold(ancId, af, runnerDir, env, null);
+      const safeFolded = af.invalidLine
+        ? (folded && isTargetStamp(folded) ? folded : null)
+        : (folded ?? null);
+      foldedAgents.set(ancId, safeFolded);
+      return safeFolded;
+    }
+    foldedAgents.set(ancId, null);
+    return null;
+  };
   for (const sub of RUNNER_LOG_DIRS) {
     let names = [];
     try {
@@ -482,16 +512,22 @@ export async function readRunnerVerdicts({ tips = [], home = verdictHome(), squa
       const events = [];
       for (const line of text.split("\n")) {
         if (!line) continue;
-        let e;
+        let ev;
         try {
-          e = JSON.parse(line);
+          ev = JSON.parse(line);
         } catch {
+          fold.invalidLine = true;
           continue;
         }
-        events.push(e);
+        if (typeof ev?.type !== "string") {
+          fold.invalidLine = true;
+          continue;
+        }
         rb.feedFoldLine(fold, line);
+        events.push(ev);
       }
       const agent = rb.finishFold(id, fold, runnerDir, env, null);
+      foldedAgents.set(id, fold.invalidLine ? (agent && isTargetStamp(agent) ? agent : null) : (agent ?? null));
       const team = squadDir(agent?.labels?.team);
       if (!agent || !team || !teams.has(team)) continue;
       const lastMessage = reviewTurnText(rb.toTimeline(events)) ?? "";
@@ -500,8 +536,14 @@ export async function readRunnerVerdicts({ tips = [], home = verdictHome(), squa
       if (!hit.length) continue;
       let ts = null;
       for (let i = events.length - 1; i >= 0; i--) if (events[i]?.type === "output") { ts = events[i].ts ?? null; break; }
+      const scopeCheck = await verifyReviewerChainScope({ id, agent, loadAgent: loadRunnerAgent });
+      const chainScope = scopeCheck.reason === "target-scoped"
+        ? scopeCheck
+        : fold.invalidLine
+          ? { ok: false, reason: "incomplete", detail: `torn runner log (${id})` }
+          : scopeCheck;
       for (const t of hit) {
-        const v = runnerRecordVerdict({ agent, lastMessage, tip: t, resolve, ts });
+        const v = runnerRecordVerdict({ agent, lastMessage, tip: t, resolve, ts, chainScope });
         if (v) {
           out.set(t, newestVerdict(out.get(t) ?? null, v));
           if (allOut) {

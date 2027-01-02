@@ -13,7 +13,7 @@
 
 // @ts-expect-error The shared JS module has no declarations.
 import { familyLabel, lineageOfModel } from "../server/provider-registry.mjs";
-import { reviewVerdict } from "../server/verdict.mjs";
+import { isTargetStamp, isTargetVerdictRecord, reviewVerdict, verifyReviewerChainScopeSync } from "../server/verdict.mjs";
 // @ts-expect-error Zero-dep shared redactor has no declarations.
 import { boundHeadText, redactSecrets } from "../runner/redact-secrets.mjs";
 import {
@@ -380,6 +380,10 @@ export type FloorModel = {
   stateSignatures: Record<string, string>;
   /** Lookup map of every inspectable item by key. */
   inspectors: Record<string, FloorInspectorTarget>;
+  /** Promise IDs with open work (shared with floorHistorySplit so completion checks stay aligned). */
+  openWorkPromiseIds?: string[];
+  /** Promise IDs with open/unfinished revisions in scheduler/tiles (keeps queued follow-on revisions visible in Coming). */
+  multipleRevPromiseIds?: string[];
 };
 
 export type FloorModelInput = {
@@ -400,6 +404,117 @@ const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const low = (v: unknown): string => clean(v).toLowerCase();
 const normPromiseKey = (v: unknown): string =>
   low(v).replace(/^(?:proposal|promise):/, "").replace(/@(?:\d+|\?)$/, "");
+
+export type FloorComingTileIndex = {
+  tilesByRowKey: Map<string, FloorMapTile[]>;
+  tilesByPromiseExact: Map<string, FloorMapTile[]>;
+  tilesByPromiseBare: Map<string, FloorMapTile[]>;
+  tilePromiseRevs: Map<string, Set<string>>;
+};
+
+export function isTileConfirmedFinished(t: FloorMapTile): boolean {
+  if (t.isUnmapped) return false;
+  const isLiveOrLanded = (t.tileState === "live" && t.isLive === true) || t.tileState === "landed";
+  if (!isLiveOrLanded) return false;
+  if (t.pieces.length === 0) return t.pieceCount > 0 && t.builtCount >= t.pieceCount;
+  return t.pieces.every(p => !p.hold && (p.state === "live" || p.state === "built"));
+}
+
+export function indexFloorTilesForStaleCheck(mapTiles: readonly FloorMapTile[]): FloorComingTileIndex {
+  const tilesByRowKey = new Map<string, FloorMapTile[]>();
+  const tilesByPromiseExact = new Map<string, FloorMapTile[]>();
+  const tilesByPromiseBare = new Map<string, FloorMapTile[]>();
+  const tilePromiseRevs = new Map<string, Set<string>>();
+  const pushUniqueTile = (map: Map<string, FloorMapTile[]>, k: string, tile: FloorMapTile) => {
+    if (!k) return;
+    const list = map.get(k);
+    if (list) {
+      if (!list.includes(tile)) list.push(tile);
+    } else {
+      map.set(k, [tile]);
+    }
+  };
+  for (const t of mapTiles) {
+    if (clean(t.rowKey)) pushUniqueTile(tilesByRowKey, clean(t.rowKey), t);
+    for (const p of t.pieces) {
+      if (clean(p.rowKey)) pushUniqueTile(tilesByRowKey, clean(p.rowKey), t);
+    }
+    const pmTile = /^promise:(.+)$/i.exec(clean(t.key));
+    if (pmTile) {
+      const rawProm = low(pmTile[1]);
+      const bare = normPromiseKey(rawProm);
+      pushUniqueTile(tilesByPromiseExact, rawProm, t);
+      pushUniqueTile(tilesByPromiseBare, bare, t);
+      const rev = /@(\d+|\?)$/.exec(rawProm)?.[1] ?? "";
+      let revs = tilePromiseRevs.get(bare);
+      if (!revs) { revs = new Set(); tilePromiseRevs.set(bare, revs); }
+      revs.add(rev);
+    }
+  }
+  return { tilesByRowKey, tilesByPromiseExact, tilesByPromiseBare, tilePromiseRevs };
+}
+
+const tileMatchesComingRev = (t: FloorMapTile, pid: string, explicitRev: string): boolean => {
+  if (!pid) return true;
+  const pmTile = /^promise:(.+)$/i.exec(clean(t.key));
+  if (pmTile) {
+    const rawTileProm = low(pmTile[1]);
+    // A tile belonging to a different promise can never match this promise row, regardless of revision.
+    if (normPromiseKey(rawTileProm) !== pid) return false;
+    if (!explicitRev) return true;
+    const tileRev = /@(\d+|\?)$/.exec(rawTileProm)?.[1] ?? "";
+    if (tileRev) return tileRev === explicitRev;
+    // An unversioned tile key (single-rev collapse) cannot prove a newer revision (> 1) finished.
+    return Number(explicitRev) <= 1;
+  }
+  if (!explicitRev) return true;
+  // A non-promise tile (e.g. feature:<name>) has no revision evidence and cannot prove a newer revision (> 1) finished.
+  return Number(explicitRev) <= 1;
+};
+
+/**
+ * Shared revision-aware check for whether a coming/approved row sits solely on confirmed-finished
+ * tile(s) with no open work or multiple revisions keeping it alive.
+ */
+export function isComingRowStaleOnFinishedTiles(opts: {
+  rowKey: string;
+  index: FloorComingTileIndex;
+  promisesWithOpenWork?: ReadonlySet<string>;
+  multipleRevPromiseIds?: ReadonlySet<string>;
+}): boolean {
+  const ck = clean(opts.rowKey);
+  if (!ck) return false;
+  const propMatch = /^proposal:[^:]+:[^:]+:(.+)$/i.exec(ck);
+  const pm = propMatch ?? /^(?:work:)?(?:promise|proposal):(.+)$/i.exec(ck);
+  const rawProm = pm ? low(pm[1]) : "";
+  const pid = rawProm ? normPromiseKey(rawProm) : "";
+  const explicitRev = rawProm ? (/@(\d+|\?)$/.exec(rawProm)?.[1] ?? "") : "";
+  const hasExplicitRev = Boolean(explicitRev);
+  const hasKnownNumericRev = /^\d+$/.test(explicitRev);
+  // Guard promise-level rows before rowKey lookup so open work or queued revisions always stay visible.
+  if (pid) {
+    if (opts.promisesWithOpenWork?.has(pid)) return false;
+    if (!hasKnownNumericRev) {
+      if (opts.multipleRevPromiseIds?.has(pid)) return false;
+      if ((opts.index.tilePromiseRevs.get(pid)?.size ?? 0) > 1) {
+        const bareTiles = opts.index.tilesByPromiseBare.get(pid);
+        if (!bareTiles?.length || !bareTiles.every(isTileConfirmedFinished)) return false;
+      }
+    }
+  }
+  const rowTiles = opts.index.tilesByRowKey.get(ck);
+  if (rowTiles?.length) {
+    const relevantTiles = pid ? rowTiles.filter(t => tileMatchesComingRev(t, pid, explicitRev)) : rowTiles;
+    return relevantTiles.length > 0 && relevantTiles.every(isTileConfirmedFinished);
+  }
+  if (!pid) return false;
+  if (hasExplicitRev) {
+    const exactTiles = opts.index.tilesByPromiseExact.get(rawProm);
+    return Boolean(exactTiles?.length && exactTiles.every(isTileConfirmedFinished));
+  }
+  const bareTiles = opts.index.tilesByPromiseBare.get(pid);
+  return Boolean(bareTiles?.length && bareTiles.every(isTileConfirmedFinished));
+}
 
 export function formatSyncAge(lastSyncedMs: number | null, now: number, disconnected: boolean): string {
   if (lastSyncedMs === null || !Number.isFinite(lastSyncedMs)) {
@@ -737,11 +852,28 @@ export function indexReviewEvidence(input: { matchedWorks: readonly SchedulerWor
       if (entry.branch) push(byBranch, entry.branch, entry); else if (entry.unit) push(byUnitNoBranch, entry.unit, entry);
     }
   }
+  const membersById = new Map<string, Member["agent"]>();
+  for (const m of input.allMembers) if (m?.agent?.id) membersById.set(m.agent.id, m.agent);
+  const scopeOf = (agent: Member["agent"]) =>
+    verifyReviewerChainScopeSync({ id: agent.id, agent, knownAgents: membersById, requireProvenance: false });
+  const recordHasVerifiedOrdinaryScope = (rec: unknown): boolean => {
+    const raw = (rec as { chainScope?: unknown } | null)?.chainScope;
+    if (typeof raw === "string") return raw.trim().toLowerCase() === "ordinary";
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const obj = raw as { ok?: unknown; reason?: unknown; scope?: unknown };
+      return obj.ok === true && (obj.reason === "ordinary" || obj.scope === "ordinary");
+    }
+    return false;
+  };
   const seenRecords = new Set<string>();
   for (const [id, rec] of Object.entries(input.reviewVerdicts ?? {})) {
-    if (!rec || typeof rec.line !== "string" || !rec.line.trim() || isUxReviewProfile(rec.profile)) continue;
+    if (!rec || typeof rec.line !== "string" || !rec.line.trim() || isUxReviewProfile(rec.profile) || isTargetVerdictRecord(rec)) continue;
+    const memberAgent = membersById.get(id);
+    const scope = memberAgent ? scopeOf(memberAgent) : null;
+    if (scope?.reason === "target-scoped") continue;
     const rv = reviewVerdict(rec.line);
     if (!rv || rv.kind !== "code" || !low(rv.sha)) continue;
+    if (rv.verdict === "PASS" && (scope ? !scope.ok : !recordHasVerifiedOrdinaryScope(rec))) continue;
     seenRecords.add(id);
     const recAttempt = clean(rec.attempt), doneAt = reviewVerdictDoneAt(rec);
     const validAt = typeof doneAt === "number" && Number.isFinite(doneAt) && doneAt >= 0 ? doneAt : undefined;
@@ -764,7 +896,7 @@ export function indexReviewEvidence(input: { matchedWorks: readonly SchedulerWor
   }
   for (const m of input.allMembers) {
     const id = m.agent.id;
-    if (seenRecords.has(id) || attemptAgents.has(id) || !isReviewerMember(m)) continue;
+    if (seenRecords.has(id) || attemptAgents.has(id) || !isReviewerMember(m) || scopeOf(m.agent).reason === "target-scoped") continue;
     const l = (m.agent.labels ?? {}) as Record<string, string>, schedAtt = clean(l["vs.scheduler-attempt"]);
     if (schedAtt && attemptById.has(schedAtt)) continue;
     const branch = low(l["vs.review-branch"]) || low(l.branch);
@@ -780,11 +912,17 @@ export function indexReviewEvidence(input: { matchedWorks: readonly SchedulerWor
   return { byBranch, byUnitNoBranch };
 }
 
-function memberFailedReview(m: Member, reviewVerdicts?: SchedulerStatus["reviewVerdicts"]): boolean {
+function memberFailedReview(
+  m: Member,
+  reviewVerdicts?: SchedulerStatus["reviewVerdicts"],
+  membersById?: Map<string, Member["agent"]>,
+): boolean {
+  const known = membersById ?? new Map([[m.agent.id, m.agent]]);
+  if (verifyReviewerChainScopeSync({ id: m.agent.id, agent: m.agent, knownAgents: known, requireProvenance: false }).reason === "target-scoped") return false;
   if (m.agent.status === "error") return true;
   if (m.agent.status === "running") return false;
   const rec = reviewVerdicts?.[m.agent.id];
-  if (!rec || typeof rec.line !== "string" || !rec.line.trim()) return false;
+  if (!rec || typeof rec.line !== "string" || !rec.line.trim() || isTargetVerdictRecord(rec)) return false;
   return reviewVerdict(rec.line)?.verdict === "FAIL";
 }
 
@@ -1521,8 +1659,10 @@ function reviewLoopForRow(
     const branch = memberBranchOf(m);
     if (branch) branches.add(branch);
   }
+  const membersById = new Map<string, Member["agent"]>();
+  for (const m of allMembers) if (m?.agent?.id) membersById.set(m.agent.id, m.agent);
   for (const m of allMembers) {
-    if (!isReviewerMember(m) || attemptAgents.has(m.agent.id)) continue;
+    if (!isReviewerMember(m) || attemptAgents.has(m.agent.id) || verifyReviewerChainScopeSync({ id: m.agent.id, agent: m.agent, knownAgents: membersById, requireProvenance: false }).reason === "target-scoped") continue;
     const labels = m.agent.labels ?? {};
     if (attemptIds.has(clean(labels["vs.scheduler-attempt"]))) continue;
     const unit = low(labels.unit);
@@ -1531,7 +1671,7 @@ function reviewLoopForRow(
       : rowAgents.has(m.agent.id) || branches.has(memberBranchOf(m));
     if (!matches) continue;
     reviewAttempts++;
-    if (memberFailedReview(m, reviewVerdicts)) failedReviews++;
+    if (memberFailedReview(m, reviewVerdicts, membersById)) failedReviews++;
   }
 
   if (reviewAttempts < 2 && failedReviews < 1) {
@@ -3810,6 +3950,150 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     return false;
   };
 
+  const UNSTARTED_OR_OPEN_PROMISE_STATES = new Set([
+    "queued",
+    "proposed",
+    "draft",
+    "awaiting-start",
+    "needs-owner",
+    "needs-review",
+    "held",
+    "parked",
+    "paused",
+    "blocked",
+  ]);
+  const isWorkFinishedForRev = (rawId: string, pRev: number | null): boolean => {
+    const wid = low(rawId);
+    if (!wid) return false;
+    const w = worksById.get(wid);
+    if (w) {
+      const wRev = parseRevision((w as SchedulerWork & { authRevision?: unknown }).authRevision);
+      // An explicit mismatching authRevision means this finished work belongs to a different revision.
+      if (pRev !== null && wRev !== null && wRev !== pRev) return false;
+      const wm = w as SchedulerWork & { superseded?: boolean };
+      if (wm.superseded === true || w.publish?.state === "published" || w.retired?.outcome === "merged") return true;
+      const wst = low(w.state);
+      if (wst === "done" || wst === "cancelled" || wst === "canceled" || wst === "retired" || wst === "landed") return true;
+      return false;
+    }
+    const hits = [...(historyIndex.byWorkId.get(wid) ?? []), ...(historyIndex.byUnit.get(wid) ?? [])];
+    return hits.some(u => {
+      if ((u.landedAt ?? 0) <= 0 && (u.builtAt ?? 0) <= 0) return false;
+      const uRev = parseRevision(u.revision);
+      if (pRev !== null && uRev !== null && uRev !== pRev) return false;
+      return true;
+    });
+  };
+  const promiseEntriesByPid = new Map<string, StatusPromise[]>();
+  for (const p of status?.promises ?? []) {
+    if (projectLow && low(p.project) !== projectLow) continue;
+    const pid = normPromiseKey(p.proposalId);
+    if (!pid) continue;
+    let list = promiseEntriesByPid.get(pid);
+    if (!list) { list = []; promiseEntriesByPid.set(pid, list); }
+    list.push(p);
+  }
+  const finishedWorksByPid = new Map<string, SchedulerWork[]>();
+  for (const w of worksById.values()) {
+    const pid = normPromiseKey(w.promiseRef);
+    if (!pid || !isWorkFinishedForRev(w.workId, null)) continue;
+    let list = finishedWorksByPid.get(pid);
+    if (!list) { list = []; finishedWorksByPid.set(pid, list); }
+    list.push(w);
+  }
+  const finishedHistoryByPid = new Map<string, HistoryUnitRecord[]>();
+  for (const u of historyUnits) {
+    if ((u.landedAt ?? 0) <= 0 && (u.builtAt ?? 0) <= 0) continue;
+    const pid = normPromiseKey(u.promiseId);
+    if (!pid) continue;
+    let list = finishedHistoryByPid.get(pid);
+    if (!list) { list = []; finishedHistoryByPid.set(pid, list); }
+    list.push(u);
+  }
+  const hasExplicitMismatchingFinishedRev = (pid: string, pRev: number): boolean => {
+    const fw = finishedWorksByPid.get(pid) ?? [];
+    const fh = finishedHistoryByPid.get(pid) ?? [];
+    const hasMatchingRev = fw.some(w => parseRevision((w as SchedulerWork & { authRevision?: unknown }).authRevision) === pRev)
+      || fh.some(u => parseRevision(u.revision) === pRev);
+    if (hasMatchingRev) return false;
+    return fw.some(w => {
+      const r = parseRevision((w as SchedulerWork & { authRevision?: unknown }).authRevision);
+      return r !== null && r !== pRev;
+    }) || fh.some(u => {
+      const r = parseRevision(u.revision);
+      return r !== null && r !== pRev;
+    });
+  };
+  const hasRevConfirmedFinishedWork = (pid: string, p: StatusPromise): boolean => {
+    const pState = low(p.state);
+    if (pState === "landed") return true;
+    if (UNSTARTED_OR_OPEN_PROMISE_STATES.has(pState)) return false;
+    const pRev = parseRevision(p.revision);
+    const pWorkIds = (p.workIds ?? []).map(low).filter(Boolean);
+    if (pWorkIds.length > 0) return pWorkIds.every(wid => isWorkFinishedForRev(wid, pRev));
+    if (pRev === null) return false;
+    const revWorks = [...worksById.values()].filter(w => {
+      if (normPromiseKey(w.promiseRef) !== pid) return false;
+      return parseRevision((w as SchedulerWork & { authRevision?: unknown }).authRevision) === pRev;
+    });
+    if (revWorks.length > 0) return revWorks.every(w => isWorkFinishedForRev(w.workId, pRev));
+    return (finishedHistoryByPid.get(pid) ?? []).some(u => parseRevision(u.revision) === pRev);
+  };
+  const multipleRevPromiseIds = new Set<string>();
+  for (const [pid, entries] of promiseEntriesByPid) {
+    const distinctRevs = new Set(entries.map(p => {
+      const rev = parseRevision(p.revision);
+      return rev === null ? "?" : String(rev);
+    }));
+    if (distinctRevs.size <= 1) {
+      // The scheduler emits only the current authorized revision per proposal.
+      // Guard that single entry when it is unfinished for revision R > 1 (or conflicts
+      // with finished work/history tagged with a different revision) so older finished
+      // evidence never suppresses the newer revision as stale.
+      const hasUnfinishedNewerOrMismatchedRev = entries.some(p => {
+        if (hasRevConfirmedFinishedWork(pid, p)) return false;
+        const pRev = parseRevision(p.revision);
+        if (pRev === null) return false;
+        if (hasExplicitMismatchingFinishedRev(pid, pRev)) return true;
+        const pState = low(p.state);
+        const pWorkIds = (p.workIds ?? []).map(low).filter(Boolean);
+        if (pWorkIds.length > 0) return true;
+        if (pRev > 1) {
+          if (UNSTARTED_OR_OPEN_PROMISE_STATES.has(pState)) return true;
+          if (!(pState === "part-landed" && low((p as StatusPromise & { landing?: unknown }).landing) === "part-landed")) return true;
+        }
+        return false;
+      });
+      if (hasUnfinishedNewerOrMismatchedRev) multipleRevPromiseIds.add(pid);
+      continue;
+    }
+    let maxNumericRev: number | null = null;
+    let maxLandedRev: number | null = null;
+    for (const p of entries) {
+      const rev = parseRevision(p.revision);
+      if (rev === null) continue;
+      if (maxNumericRev === null || rev > maxNumericRev) maxNumericRev = rev;
+      if (low(p.state) === "landed" && (maxLandedRev === null || rev > maxLandedRev)) maxLandedRev = rev;
+    }
+    // Only keep the promise guarded when at least one relevant revision is unfinished
+    // (older landed revisions or older entries superseded by a newer landed revision never block cleanup).
+    const hasUnfinishedRelevantRev = entries.some(p => {
+      if (hasRevConfirmedFinishedWork(pid, p)) return false;
+      const rev = parseRevision(p.revision);
+      if (rev !== null && maxLandedRev !== null && maxLandedRev === maxNumericRev && rev < maxLandedRev) return false;
+      return true;
+    });
+    if (hasUnfinishedRelevantRev) multipleRevPromiseIds.add(pid);
+  }
+  const comingTileIndex = indexFloorTilesForStaleCheck(mapTiles);
+  const isComingOnConfirmedFinishedTile = (key: string): boolean =>
+    isComingRowStaleOnFinishedTiles({
+      rowKey: key,
+      index: comingTileIndex,
+      promisesWithOpenWork,
+      multipleRevPromiseIds,
+    });
+
   // Next up: ONLY unstarted actionable work that can still happen (never finished/done/landed/running/cancelled items or notes).
   // Kept for approvedRaw filtering; the Next split below also classifies held, waiting (deps), owner, and unknown rows.
   const isActionableNextItem = (c: ComingRow): boolean => {
@@ -3817,6 +4101,13 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     if (seenUnblockKeys.has(`ub:${c.key}`)) return false;
     const st = low(c.state);
     if (st === "held" || st === "parked" || st === "paused" || st === "blocked") return false;
+    const promiseLink = resolvePromiseUnitLink(c);
+    const effUnitId = promiseLink ? (promiseLink.linked ? promiseLink.unitId : "") : unitId;
+    const effLane = promiseLink?.linked ? promiseLink.lane : (c.laneId || laneOfKey(c.key));
+    const pu = promiseLink ? (promiseLink.linked ? promiseLink.pu : undefined) : (effUnitId ? resolvePlanUnit(effUnitId, effLane) : undefined);
+    const hold = pu?.hold === true || HELD_NEXT_STATE_SET.has(low(pu?.status));
+    const hasOwnerAsk = c.awaitingOwnerOk || OWNER_NEXT_STATE_SET.has(st) || OWNER_NEXT_STATE_SET.has(low(pu?.status));
+    if (!hasOwnerAsk && !hold && isComingOnConfirmedFinishedTile(c.key)) return false;
     return !isFinishedOrMovingNext(c.key, unitId, c.state);
   };
 
@@ -4030,12 +4321,15 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
         ? (promiseLink.linked ? (pu?.status || clean(c.state)) : clean(c.state))
         : (c.state || pu?.status || "approved");
       if (promiseLink?.linked && isFinishedOrMovingNext(c.key, unitId, effectiveRawState, { lane: effLane })) continue;
+      const hold = pu?.hold === true || (promiseLink?.linked ? HELD_NEXT_STATE_SET.has(low(pu?.status)) : false);
+      const hasOwnerAsk = promiseLink?.linked ? OWNER_NEXT_STATE_SET.has(low(pu?.status)) : false;
+      if (!c.awaitingOwnerOk && !hasOwnerAsk && !hold && isComingOnConfirmedFinishedTile(c.key)) continue;
       registerNextItem({
         coming: effLane && !c.laneId ? { ...c, laneId: effLane } : c,
         unitId,
         rawState: effectiveRawState,
-        hold: pu?.hold === true || (promiseLink?.linked ? HELD_NEXT_STATE_SET.has(low(pu?.status)) : false),
-        hasOwnerAsk: promiseLink?.linked ? OWNER_NEXT_STATE_SET.has(low(pu?.status)) : false,
+        hold,
+        hasOwnerAsk,
         stateUnknown: promiseLink
           ? (!promiseLink.linked || pu?.inRunningVersion === "unknown" || low(pu?.status) === "unknown")
           : pu?.inRunningVersion === "unknown",
@@ -4071,6 +4365,7 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
       || row?.hold === true
       || HELD_NEXT_STATE_SET.has(low(c.state))
       || HELD_NEXT_STATE_SET.has(low(pu?.status));
+    if (!c.awaitingOwnerOk && !hasOwnerAsk && !hold && isComingOnConfirmedFinishedTile(c.key)) continue;
     const stateUnknown = promiseLink
       ? (!promiseLink.linked || pu?.inRunningVersion === "unknown" || low(pu?.status) === "unknown")
       : (pu?.inRunningVersion === "unknown"
@@ -4521,6 +4816,8 @@ export function buildFloorModel(input: FloorModelInput): FloorModel {
     isEmpty: mapTiles.length === 0 && unblock.length === 0 && moving.length === 0 && approved.length === 0 && nextUp.length === 0 && finished.length === 0,
     stateSignatures,
     inspectors,
+    ...(promisesWithOpenWork.size > 0 ? { openWorkPromiseIds: [...promisesWithOpenWork] } : {}),
+    ...(multipleRevPromiseIds.size > 0 ? { multipleRevPromiseIds: [...multipleRevPromiseIds] } : {}),
   };
 }
 

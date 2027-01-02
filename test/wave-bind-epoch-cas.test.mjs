@@ -673,6 +673,14 @@ test("live wave-loop create, dispatch, and merge with mid-spawn ok clears spawnC
       labels: { ...labels, profile, role: "worker" },
       provider: writer ? "codex" : "claude",
       model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+      chainProvenance: {
+        createdRespawnOf: null,
+        respawnOfMalformed: false,
+        respawnOfMutated: false,
+        createdRespawnedAs: false,
+        respawnedAsMutated: false,
+        targetStampSeen: false,
+      },
     });
     return { id };
   };
@@ -1338,6 +1346,14 @@ test("M1/M2: cancel failure keeps spawnClaim cancel-pending, refuses grants, sur
       labels: { ...labels, profile, role: "worker" },
       provider: writer ? "codex" : "claude",
       model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+      chainProvenance: {
+        createdRespawnOf: null,
+        respawnOfMalformed: false,
+        respawnOfMutated: false,
+        createdRespawnedAs: false,
+        respawnedAsMutated: false,
+        targetStampSeen: false,
+      },
     });
     return { id };
   };
@@ -2644,6 +2660,14 @@ test("real-wiring(no opts.spawnWorker): HTTP work dispatch, wave tick, retry/res
           provider: writer ? "codex" : "claude",
           model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
           cwd: config?.cwd,
+          chainProvenance: {
+            createdRespawnOf: null,
+            respawnOfMalformed: false,
+            respawnOfMutated: false,
+            createdRespawnedAs: false,
+            respawnedAsMutated: false,
+            targetStampSeen: false,
+          },
         };
         agents.set(id, agent);
         return agent;

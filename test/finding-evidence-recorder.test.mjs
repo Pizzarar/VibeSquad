@@ -397,6 +397,14 @@ test(
         JSON.stringify({ v: 1, findings: ["F1", "F2"], dispositions: [] }),
         "```",
       ].join("\n");
+      const ordinaryChainProvenance = {
+        createdRespawnOf: null,
+        respawnOfMalformed: false,
+        respawnOfMutated: false,
+        createdRespawnedAs: false,
+        respawnedAsMutated: false,
+        targetStampSeen: false,
+      };
       const rev1 = {
         id: "rn-rev-1",
         title: "Usa1 · Review - Gemini",
@@ -404,6 +412,7 @@ test(
         role: "worker",
         cwd: git.wtDir,
         status: "idle",
+        chainProvenance: { ...ordinaryChainProvenance },
         labels: {
           team: "vibesquad",
           lane: "usage",
@@ -450,6 +459,7 @@ test(
         role: "worker",
         cwd: git.wtDir,
         status: "idle",
+        chainProvenance: { ...ordinaryChainProvenance },
         labels: {
           team: "vibesquad",
           lane: "usage",
@@ -812,6 +822,14 @@ test(
       role: "worker",
       cwd: git.wtDir,
       status: "idle",
+      chainProvenance: {
+        createdRespawnOf: null,
+        respawnOfMalformed: false,
+        respawnOfMutated: false,
+        createdRespawnedAs: false,
+        respawnedAsMutated: false,
+        targetStampSeen: false,
+      },
       labels: {
         team: "vibesquad",
         lane: "usage",
@@ -882,7 +900,21 @@ test(
     // 1. digestLogRecord stays verdict-only
     const fakeBackend = {
       async fetchAgent() {
-        return { agent: { id: "rn-rev-api", profile: "Review - Gemini", labels: { profile: "Review - Gemini" } } };
+        return {
+          agent: {
+            id: "rn-rev-api",
+            profile: "Review - Gemini",
+            labels: { profile: "Review - Gemini" },
+            chainProvenance: {
+              createdRespawnOf: null,
+              respawnOfMalformed: false,
+              respawnOfMutated: false,
+              createdRespawnedAs: false,
+              respawnedAsMutated: false,
+              targetStampSeen: false,
+            },
+          },
+        };
       },
       async fetchAgentTimeline() {
         return { entries: projectCompletedTurn(workerText, 15) };

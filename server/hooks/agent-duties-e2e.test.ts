@@ -2217,6 +2217,14 @@ test(
 test(
   "idea-218 (SPAWN_LEAKS #5): reviewer workers log attested verdicts with R2 reviewer= stamp or NO-VERDICT inline (0 digest spawns, 0 UNVERIFIED)",
   withEnv(async ({ vsHome, briefRoot }) => {
+    const ordinaryChainProvenance = {
+      createdRespawnOf: null,
+      respawnOfMalformed: false,
+      respawnOfMutated: false,
+      createdRespawnedAs: false,
+      respawnedAsMutated: false,
+      targetStampSeen: false,
+    };
     const revOk: any = {
       id: "w-rev-ok",
       title: "Review",
@@ -2225,6 +2233,7 @@ test(
       provider: "antigravity-cli",
       model: "gemini-4-neon",
       labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "review", profile: "Review", "vs.model": "gemini-4-neon" },
+      chainProvenance: { ...ordinaryChainProvenance },
     };
     const revNoV: any = {
       id: "w-rev-nov",
@@ -2234,6 +2243,7 @@ test(
       provider: "antigravity-cli",
       model: "gemini-4-neon",
       labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "review", profile: "Review - Gemini" },
+      chainProvenance: { ...ordinaryChainProvenance },
     };
     const agents = new Map<string, any>([
       ["w-rev-ok", revOk],
@@ -2264,6 +2274,7 @@ test(
       reviewer: "w-rev-ok",
       profile: "Review",
       line: "PASS 0/0/1 abc1234",
+      chain_scope: "ordinary",
       branch: null,
       writer_family: null,
       findings: [],

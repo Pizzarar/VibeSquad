@@ -1,7 +1,7 @@
 import { requireWake, wakeFields, withExactWakeOrigins } from "./wake-origin.mjs";
 import { wakeRecord } from "../runner/wake-record.mjs";
 import { execFileSync } from "node:child_process";
-import { entryVerdict, evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "./verdict.mjs";
+import { entryVerdict, evaluateVerdictGate, GATE_EXIT, isTargetVerdictRecord, reviewTurnText, verifyReviewerChainScope } from "./verdict.mjs";
 import { repoRoot, resolveInRepo } from "./push-guard.mjs";
 import { briefRefOk, laneWorkingDir, resolveProjectPath } from "./brief-path.mjs";
 import { inspectReview, verifyReview } from "./review-risk.mjs";
@@ -1086,7 +1086,7 @@ function processVerdictLine(rawLine, verdicts) {
   let entry;
   try { entry = JSON.parse(rawLine); } catch { return; }
   const rv = entryVerdict(entry);
-  if (!rv) return;
+  if (!rv || isTargetVerdictRecord(rv) || isTargetVerdictRecord(entry.verdict)) return;
   const reviewer = rv.reviewer.trim();
   if (!reviewer) return;
   const v = rv.v;
@@ -1104,6 +1104,7 @@ function processVerdictLine(rawLine, verdicts) {
   const attempt = typeof rv.attempt === "string" && rv.attempt.trim() ? rv.attempt.trim() : undefined;
   const rawStarted = rv.startedAt !== undefined ? Date.parse(rv.startedAt) : NaN;
   const startedAt = Number.isFinite(rawStarted) && rawStarted >= 0 ? rawStarted : undefined;
+  const chainScope = rv.chainScope === "ordinary" ? "ordinary" : undefined;
   const rec = {
     line,
     at,
@@ -1114,6 +1115,7 @@ function processVerdictLine(rawLine, verdicts) {
     ...(assignedTip ? { assignedTip } : {}),
     ...(attempt ? { attempt } : {}),
     ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(chainScope ? { chainScope } : {}),
   };
   const prev = Object.hasOwn(verdicts, reviewer) ? verdicts[reviewer] : null;
   // Forward scan: >= keeps the later line in the file on equal completion times.
@@ -2435,13 +2437,35 @@ async function unitReview(d, step, agent, backend) {
     refuseDispatch("STALE_VERDICT");
   const timeline = await backend.fetchAgentTimeline(agent.id, { direction: "tail", projection: "projected" });
   const lastMessage = reviewTurnText(timeline) ?? "";
-  const gate = evaluateVerdictGate({ agent, lastMessage, tip: step.tip, branch: d.branch });
+  let cachedRoster = null;
+  const loadRoster = async () => {
+    if (!cachedRoster) {
+      const roster = await backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
+      cachedRoster = (Array.isArray(roster) ? roster : roster?.entries ?? []).map(e => e?.agent ?? e).filter(Boolean);
+    }
+    return cachedRoster;
+  };
+  const directLoad = typeof backend.fetchAgent === "function"
+    ? (id) => backend.fetchAgent(id)
+    : typeof backend.getAgent === "function"
+      ? (id) => backend.getAgent(id)
+      : null;
+  const loadAgent = async (aid) => {
+    if (directLoad) {
+      const r = await directLoad(aid);
+      return r?.agent ?? r ?? null;
+    }
+    const roster = await loadRoster();
+    return roster.find(a => a?.id === aid) ?? null;
+  };
+  const chainScope = await verifyReviewerChainScope({ id: agent.id, agent, loadAgent });
+  const gate = evaluateVerdictGate({ agent, lastMessage, tip: step.tip, branch: d.branch, chainScope });
   if (gate.code === GATE_EXIT.noVerdict) return { outcome: "unparseable" };
   const { review } = gate;
   if (!review?.base || !base.startsWith(review.base) ||
       resolveInRepo({ cwd: d.cwd })(review.sha, review.base) !== step.tip ||
       ![GATE_EXIT.pass, GATE_EXIT.fail].includes(gate.code)) {
-    if (step.outcome || !review?.base || gate.code !== GATE_EXIT.staleHash) refuseDispatch("STALE_VERDICT");
+    if (step.outcome || !review?.base || gate.code !== GATE_EXIT.staleHash || !chainScope.ok) refuseDispatch("STALE_VERDICT");
     return { outcome: "unparseable", reason: "STALE_VERDICT" };
   }
   if (!gate.ok) return { outcome: "failed", review, feedback: lastMessage.slice(0, 8000) };
@@ -2449,10 +2473,8 @@ async function unitReview(d, step, agent, backend) {
     if (step.outcome) refuseDispatch("OPEN_FINDINGS");
     return { outcome: "failed", reason: "OPEN_FINDINGS", review, feedback: lastMessage.slice(0, 8000) };
   }
-  await verifyReview(d.cwd, step.tip, agent, async () => {
-    const roster = await backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
-    return (Array.isArray(roster) ? roster : roster.entries).map(e => e.agent ?? e);
-  });
+  if (!chainScope.ok || chainScope.reason !== "ordinary") refuseDispatch("STALE_VERDICT");
+  await verifyReview(d.cwd, step.tip, agent, loadRoster, undefined, { loadAgent });
   return { outcome: "passed", review };
 }
 

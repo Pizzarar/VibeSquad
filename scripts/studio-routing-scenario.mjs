@@ -85,8 +85,20 @@ export async function routingRun(f) {
       const writer = a.profile === "Implement";
       if (writer) commit();
       const model = writer ? "gpt-5.4" : "claude-sonnet-5-5";
-      agents.set(id, { id, labels: { ...a.labels, profile: a.profile, role: "worker" },
-        provider: modelRowOf(model).provider, model });
+      agents.set(id, {
+        id,
+        labels: { ...a.labels, profile: a.profile, role: "worker" },
+        provider: modelRowOf(model).provider,
+        model,
+        chainProvenance: {
+          createdRespawnOf: null,
+          respawnOfMalformed: false,
+          respawnOfMutated: false,
+          createdRespawnedAs: false,
+          respawnedAsMutated: false,
+          targetStampSeen: false,
+        },
+      });
       return { id };
     }
     const backend = {

@@ -1,11 +1,11 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, isCleanMerge, noopMergePairs, loadRepoRedirectRoots, loadRunWorktrees, partitionRunsByRepo, reviewScope, runLogNamesBranch, runLogShowsGitCommit, readRunActivity, MAX_BRANCH_COMMITS, UPSTREAM_MAINLINES } from "./review-writer-evidence.mjs";
+import { defaultGit, defaultGitResult, isCleanMerge, noopMergePairs, loadRepoRedirectRoots, loadRunWorktrees, partitionRunsByRepo, reviewScope, runLogNamesBranch, runLogShowsGitCommit, readRunActivity, MAX_BRANCH_COMMITS, UPSTREAM_MAINLINES } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, pairReviewVerdict, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { parseHistoryWaiverStamp } from "./review-waiver.mjs";
 import { pairReviewWriters } from "./review-rule.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
-import { parseVerdictLine } from "./verdict.mjs";
+import { isTargetStamp, parseVerdictLine, verifyReviewerChainScope } from "./verdict.mjs";
 
 /** @returns {Promise<ReturnType<typeof reviewRisk> & { base: string, tip: string, branch: string, range: string[], narrowed?: boolean, nonCode?: boolean }>} */
 export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPaths = true } = {}) {
@@ -459,7 +459,8 @@ export function reviewStamp(review, writers) {
 async function coversStampedBase(cwd, stampedBase, base) {
   if (!base || typeof stampedBase !== "string" || !/^[0-9a-f]{40,64}$/.test(stampedBase)) return false;
   if (stampedBase === base) return true;
-  return (await defaultGit(cwd, ["merge-base", "--is-ancestor", stampedBase, base])) === "";
+  const r = await defaultGitResult(cwd, ["merge-base", "--is-ancestor", stampedBase, base]);
+  return r.code === 0;
 }
 
 /**
@@ -468,7 +469,7 @@ async function coversStampedBase(cwd, stampedBase, base) {
  * after a fast-forward or a clean upstream merge). The stamp then has to match `reviewed`'s own scope, while stakes and writer
  * evidence are still checked on `tip`. Fail closed: a `reviewed` that is not an ancestor of `tip` refuses.
  */
-export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined, { reviewed = tip, historyWaiverAudit = undefined } = {}) {
+export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined, { reviewed = tip, historyWaiverAudit = undefined, loadAgent = undefined } = {}) {
   const labels = agent.labels ?? {};
   // idea-3583: a mode=pair reviewer can never stand alone, at any stakes (normal/mechanical return early below).
   const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);
@@ -478,6 +479,28 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   // idea-2719 / idea-3175: the hook-only, meta-protected non-code stamp (zero-commit atUpstream review) never attests a code tip.
   if (labels["vs.review-evidence"] === "non-code") {
     throw new Error("Non-code review cannot attest a code tip");
+  }
+  // W1: target-scoped reviews (including partial target stamps) and unverified replacement histories never attest master/main at any stakes.
+  if (isTargetStamp(agent)) {
+    throw new Error("Target-scoped review cannot attest master/main");
+  }
+  let cachedAgents = null;
+  const getAgents = async () => {
+    if (!cachedAgents) {
+      const list = typeof loadAgents === "function" ? await loadAgents() : [];
+      cachedAgents = Array.isArray(list) ? list : [];
+    }
+    return cachedAgents;
+  };
+  const resolveAgent = typeof loadAgent === "function"
+    ? loadAgent
+    : async (aid) => (await getAgents()).find(a => a?.id === aid) ?? null;
+  const chainScope = await verifyReviewerChainScope({ id: agent?.id, agent, loadAgent: resolveAgent });
+  if (!chainScope.ok || chainScope.reason !== "ordinary") {
+    if (chainScope.reason === "target-scoped") {
+      throw new Error("Target-scoped review cannot attest master/main");
+    }
+    throw new Error(`Unverified reviewer chain (${chainScope.reason}): ${chainScope.detail || "incomplete or ambiguous replacement history"}`);
   }
   const scopeLabels = { ...labels, branch: labels["vs.review-branch"] };
   const review = await inspectReview(cwd, scopeLabels, tip);
@@ -509,7 +532,7 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
     }
     historyWaiverOpts = { waivedCommits: hw.commits, waivedWriters: hw.writers };
   }
-  const writers = await promiseWriters(cwd, labels, review, await loadAgents(), unitCwd, historyWaiverOpts);
+  const writers = await promiseWriters(cwd, labels, review, await getAgents(), unitCwd, historyWaiverOpts);
   // Both stamps are hook-only and protected against metadata edits. Recheck
   // their scope against the CLI target and the server's audited consumption.
   if (stamp?.mode === "waived") {
@@ -539,14 +562,33 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
  * writer families. Accepted only when the set of reviewer families covers every writer family
  * present (so each writer family is reviewed by a different present family). Fails closed.
  */
-export async function verifyPairReview(cwd, tip, entries, loadAgents) {
+export async function verifyPairReview(cwd, tip, entries, loadAgents, { loadAgent = undefined } = {}) {
   if (!Array.isArray(entries) || entries.length < 2) {
     throw new Error("pair review requires at least two reviewers from different writer families");
   }
+  let cachedAgents = null;
+  const getAgents = async () => {
+    if (!cachedAgents) {
+      const list = typeof loadAgents === "function" ? await loadAgents() : [];
+      cachedAgents = Array.isArray(list) ? list : [];
+    }
+    return cachedAgents;
+  };
+  const resolveAgent = typeof loadAgent === "function"
+    ? loadAgent
+    : async (aid) => (await getAgents()).find(a => a?.id === aid) ?? null;
   const seenIds = new Set();
   for (const e of entries) {
     const id = String(e?.id ?? e?.agent?.id ?? "").trim();
     if (!id || seenIds.has(id)) throw new Error("pair review requires distinct reviewer agents");
+    if (isTargetStamp(e?.agent)) throw new Error("Target-scoped review cannot attest pair review");
+    const chainScope = await verifyReviewerChainScope({ id, agent: e?.agent, loadAgent: resolveAgent });
+    if (!chainScope.ok || chainScope.reason !== "ordinary") {
+      if (chainScope.reason === "target-scoped") {
+        throw new Error("Target-scoped review cannot attest pair review");
+      }
+      throw new Error(`Unverified reviewer chain (${chainScope.reason}): ${chainScope.detail || "incomplete or ambiguous replacement history"}`);
+    }
     seenIds.add(id);
   }
   const firstLabels = entries[0].agent?.labels ?? {};
@@ -558,7 +600,7 @@ export async function verifyPairReview(cwd, tip, entries, loadAgents) {
   if (!review.base || !review.tip) {
     throw new Error("pair review requires a verifiable full branch base");
   }
-  const agents = await loadAgents();
+  const agents = await getAgents();
   const unitCwd = typeof entries[0].agent?.cwd === "string" ? entries[0].agent.cwd.trim() : "";
   const evidencedWriters = await promiseWriters(cwd, firstLabels, review, agents, unitCwd);
   const pairEvidenced = pairReviewWriters(evidencedWriters, { stakes: review.stakes });
@@ -571,7 +613,8 @@ export async function verifyPairReview(cwd, tip, entries, loadAgents) {
     const labels = agent?.labels ?? {};
     if (reviewed !== tip || labels["vs.review-tip"] !== tip || labels["vs.review-base"] !== review.base ||
         labels["vs.review-branch"] !== review.branch || REVIEW_RANGE_LABEL_KEYS.some(key => labels[key]) ||
-        labels["vs.review-evidence"] === "delta" || labels["vs.review-evidence"] === "non-code") {
+        labels["vs.review-evidence"] === "delta" || labels["vs.review-evidence"] === "non-code" ||
+        isTargetStamp(agent)) {
       throw new Error("pair review requires full-range review of this exact tip by every reviewer");
     }
     if (review.elevated && labels.stakes !== review.stakes) {

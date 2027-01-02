@@ -55,7 +55,8 @@ async function dispatchFixture(kind) {
     if (profile === "Implement") commit();
     agents.set(id, { id, labels: { ...labels, profile, role: "worker" },
       provider: profile === "Implement" ? "codex" : "claude",
-      model: profile === "Implement" ? "gpt-5.4" : "claude-sonnet-5-5" });
+      model: profile === "Implement" ? "gpt-5.4" : "claude-sonnet-5-5",
+      chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false } });
     return { id };
   };
   opts.backend = {
