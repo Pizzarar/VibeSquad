@@ -2913,3 +2913,105 @@ test("M1 regression (rn-eac8b88d8fb9): Start Overlord marks cached profile effor
     }
   }, savedHighProfiles)();
 });
+
+test("H1 regression (rn-4bbf132ef73d): provider-switch profile-override applies same-provider Carbon medium -> Neon high failover", async (t) => {
+  t.after(clearModelProbeCache);
+  await probeModelLists({
+    refresh: true,
+    resolveImpl: (command) => ({ file: command, args: [] }),
+    execImpl: (file, _args, _options, callback) => {
+      if (String(file).includes("agy") || String(file).includes("antigravity")) {
+        return callback(null, "gemini-4-neon-high\tGemini 4 Neon High\n");
+      }
+      return callback(null, "");
+    },
+  });
+  const savedCarbonProfiles = USER_PROFILES.map((p) =>
+    p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-carbon", thinkingOptionId: "medium", notes: "Saved Carbon" } : p,
+  );
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        // Label profile-override=1 with saved Carbon medium + explicit medium (with and without explicit Carbon model)
+        for (const extraConfig of [{}, { model: "gemini-4-carbon" }]) {
+          const out = await h.spawn(
+            { provider: A, thinkingOptionId: "medium", ...extraConfig },
+            { labels: LABELS("Lead - Gemini", { role: "lead", stakes, "profile-override": "1" }) },
+          );
+          assert.deepEqual(landed(out), row(A, "gemini-4-neon", "high", "accept-edits"), `label override stakes=${stakes} model=${extraConfig.model ?? "(saved)"}`);
+          assert.equal(out.labels.profile, "Lead - Gemini");
+        }
+        // Env VS_PROFILE_OVERRIDE=1 (exact AgentDrawer provider-switch carrier)
+        const drawerOut = await h.spawn(
+          { provider: A, model: "gemini-4-carbon", thinkingOptionId: "medium" },
+          { labels: LABELS("Lead - Gemini", { role: "lead", stakes }), env: { VS_PROFILE_OVERRIDE: "1" } },
+        );
+        assert.deepEqual(landed(drawerOut), row(A, "gemini-4-neon", "high", "accept-edits"), `env override stakes=${stakes}`);
+        assert.equal(drawerOut.labels.profile, "Lead - Gemini");
+      }
+    } finally {
+      h.stop();
+    }
+  }, savedCarbonProfiles)();
+
+  // Non-failover profile-override=1 still keeps an available explicit drawer override untouched.
+  await probeModelLists({
+    refresh: true,
+    resolveImpl: (command) => ({ file: command, args: [] }),
+    execImpl: (file, _args, _options, callback) => {
+      if (String(file).includes("agy") || String(file).includes("antigravity")) {
+        return callback(null, "gemini-4-carbon-medium\tGemini 4 Carbon Medium\ngemini-4-neon-high\tGemini 4 Neon High\n");
+      }
+      return callback(null, "");
+    },
+  });
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      const kept = await h.spawn(
+        { provider: A, model: "gemini-4-carbon", thinkingOptionId: "medium" },
+        { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "tierA-security", "profile-override": "1" }) },
+      );
+      assert.deepEqual(landed(kept), row(A, "gemini-4-carbon", "medium", "accept-edits"));
+      assert.equal(kept.labels.profile, "Lead - Gemini");
+    } finally {
+      h.stop();
+    }
+  }, USER_PROFILES)();
+});
+
+test("H2 regression (rn-4bbf132ef73d): Tier A Review - Gemini with explicit medium is admitted when only Neon medium is advertised", async (t) => {
+  t.after(clearModelProbeCache);
+  await probeModelLists({
+    refresh: true,
+    resolveImpl: (command) => ({ file: command, args: [] }),
+    execImpl: (file, _args, _options, callback) => {
+      if (String(file).includes("agy") || String(file).includes("antigravity")) {
+        return callback(null, "gemini-4-neon-medium\tGemini 4 Neon Medium\n");
+      }
+      return callback(null, "");
+    },
+  });
+  await withEnv(async () => {
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const out = await h.spawn(
+          { provider: A, thinkingOptionId: "medium" },
+          { labels: LABELS("Review - Gemini", { role: "worker", stakes, "vs.writer-family": "claude" }) },
+        );
+        assert.equal(out.config.provider, A, `review-gemini admitted stakes=${stakes}`);
+        assert.equal(out.config.model, "gemini-4-neon", `review-gemini model stakes=${stakes}`);
+        assert.equal(out.config.thinkingOptionId, "medium", `review-gemini effort stakes=${stakes}`);
+        assert.equal(out.labels.profile, "Review - Gemini", `review-gemini profile stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, USER_PROFILES)();
+});

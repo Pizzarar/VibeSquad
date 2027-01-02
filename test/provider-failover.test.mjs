@@ -659,3 +659,22 @@ test("H1 regression (rn-bdfd6526b0f3): failover checks effective routed lead eff
     }
   }
 });
+
+test("H2 regression (rn-4bbf132ef73d): Tier A Review - Gemini admits explicit medium when only Neon medium is advertised", () => {
+  const medOnly = {
+    "antigravity-cli": { models: [{ id: "gemini-4-neon-medium" }] },
+    claude: { models: [{ id: "claude-opus-5-6" }] },
+    codex: { models: [{ id: "gpt-6.2-sol" }] },
+  };
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    const res = resolveProfileWithFailover("Review - Gemini", DEFAULT_PACK_PROFILES, [], {
+      stakes,
+      explicitEffort: "medium",
+      ignoreDiskCaps: true,
+      cappedProviders: { claude: { capped: true }, codex: { capped: true } },
+      advertisedModels: medOnly,
+    });
+    assert.equal(res.failedOver, false, `review-gemini explicit medium stakes=${stakes}`);
+    assert.equal(res.profile?.name, "Review - Gemini", `review-gemini profile stakes=${stakes}`);
+  }
+});

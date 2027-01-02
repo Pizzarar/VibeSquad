@@ -96,6 +96,7 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   const profileEffort = String(profile?.thinkingOptionId ?? "").trim();
   const keepProfileLeadEffort = Boolean(
     scopedRole === "lead" &&
+    family === geminiProvider &&
     profileEffort &&
     !pinnedLeadEffort &&
     (!profile?.provider || normalizeProviderFamily(profile.provider) === family),

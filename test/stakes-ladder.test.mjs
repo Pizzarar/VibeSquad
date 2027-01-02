@@ -264,3 +264,39 @@ test("M1 regression (rn-a56692f89615): legacy Lead - Gemini with unset effort re
   assert.equal(carbon.apply, true);
   assert.equal(carbon.effort, "medium");
 });
+
+test("M1 regression (rn-4bbf132ef73d): non-Gemini legacy Lead uses custom stakes-ladder effort while saved Gemini Lead effort stays", () => {
+  const customLadder = {
+    ...DEFAULT_STAKES_LADDER,
+    claude: {
+      ...DEFAULT_STAKES_LADDER.claude,
+      "tierA-security": { model: "claude-opus-5-5", effort: "low" },
+      "tierA-invariant": { model: "claude-opus-5-5", effort: "low" },
+    },
+    "antigravity-cli": {
+      ...DEFAULT_STAKES_LADDER["antigravity-cli"],
+      "tierA-security": { model: "gemini-4-neon", effort: "high" },
+      "tierA-invariant": { model: "gemini-4-neon", effort: "high" },
+    },
+  };
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    const claudeLead = resolveStakesRoute(
+      "claude",
+      { role: "lead", provider: "claude", model: "claude-opus-5-6", thinkingOptionId: "medium" },
+      stakes,
+      false,
+      { ladder: customLadder, role: "lead" },
+    );
+    assert.equal(claudeLead.apply, true, `${stakes} Lead - Claude applies custom rung`);
+    assert.equal(claudeLead.effort, "low", `${stakes} Lead - Claude respects custom Tier A effort low`);
+
+    const geminiSavedLead = resolveStakesRoute(
+      "antigravity-cli",
+      { role: "lead", provider: "antigravity-cli", model: "gemini-4-neon", thinkingOptionId: "medium" },
+      stakes,
+      false,
+      { ladder: customLadder, role: "lead" },
+    );
+    assert.equal(geminiSavedLead.effort, undefined, `${stakes} saved Lead - Gemini medium still stays medium`);
+  }
+});

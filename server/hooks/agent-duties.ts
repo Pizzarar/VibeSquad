@@ -6519,6 +6519,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             (fuzzyOnCallerProvider || Boolean(overrideOnMatched))
               ? String(config.thinkingOptionId ?? "").trim()
               : "";
+          // Pass a caller's explicit effort to failover availability whenever the hook will honor it over the
+          // ladder (tiered stakes or profile-override), so e.g. Tier A Review - Gemini with explicit medium is not
+          // checked against the ladder's high effort. Keep admittedEffortPin scoped to leads above.
+          const callerEffortKept =
+            (normalizeStakes(stakesRaw) !== "normal" || keepCaller) &&
+            !derivedFields.includes("thinking") &&
+            fuzzyOnCallerProvider &&
+            (matchedProfile.role !== "lead" || reviewSpawn || trustedLeadPin)
+              ? String(config.thinkingOptionId ?? "").trim()
+              : "";
+          const failoverExplicitEffort = explicitEffortOnMatched || callerEffortKept;
           const callerNonNeonEffort = callerModelOnMatched
             ? nonNeonLeadPinEffort(matchedPm.provider, callerModelOnMatched, {
                 role: matchedProfile.role,
@@ -6570,7 +6581,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               kind: kindRaw,
               role: matchedProfile.name, slots, modality: config.modality ?? reqLabels.modality,
               ...(explicitModelPin ? { explicitModel: explicitModelPin } : {}),
-              ...(explicitEffortOnMatched ? { explicitEffort: explicitEffortOnMatched } : {}),
+              ...(failoverExplicitEffort ? { explicitEffort: failoverExplicitEffort } : {}),
               ...(fuzzyOnCallerProvider && unavailableCallerModel &&
                 (!wasExplicit || normalizeStakes(stakesRaw) !== "normal" || reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE)
                 ? { requestedModel: rawCallerModel } : {}),
@@ -6884,7 +6895,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         st.mark("resolve-identity-labels");
         const untrustedLeadSpawn = (leadSpawnBeforeRoleRoute || roleRoute?.route?.role === "lead") && !reviewSpawn && !await leadPinTrustedNow();
-        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver || untrustedLeadSpawn) && (!keepCaller || untrustedLeadSpawn)) {
+        const sameFamilyLegacyFailover =
+          legacyFailedOver &&
+          Boolean(config.provider && matchedProfile && matchedProfile.provider) &&
+          spawnFamily(String(config.provider), config.model) === spawnFamily(String(matchedProfile!.provider), matchedProfile!.model);
+        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver || untrustedLeadSpawn) && (!keepCaller || sameFamilyLegacyFailover || untrustedLeadSpawn)) {
           const now = Date.now();
           for (const [k, ts] of beforeConfiguredSpawns) {
             if (now - ts >= 30_000) beforeConfiguredSpawns.delete(k);
