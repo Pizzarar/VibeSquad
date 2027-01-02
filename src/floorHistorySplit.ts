@@ -11,7 +11,17 @@
 // - History restore is local-only (zero archive writes).
 // - Plain outcome names from reliable metadata, neutral fallback if unknown, technical IDs kept in detail.
 
-import { formatLastActiveLabel, type FloorMapTile, type FloorModel, type FloorMovingCard, type FloorNextBucket, type FloorNextItem, type FloorUnblockItem } from "./floorLogic.ts";
+import {
+  formatLastActiveLabel,
+  indexFloorTilesForStaleCheck,
+  isComingRowStaleOnFinishedTiles,
+  type FloorMapTile,
+  type FloorModel,
+  type FloorMovingCard,
+  type FloorNextBucket,
+  type FloorNextItem,
+  type FloorUnblockItem,
+} from "./floorLogic.ts";
 import { formatDurationShort, startOfTodayEtMs } from "./featureTimelineTiming.ts";
 import type { AgentPermissionRequest, PaseoAgent } from "./agentTypes.ts";
 import type { FeaturePiece } from "./featureGroups.ts";
@@ -1404,6 +1414,12 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
     get: (rk: string): FloorMapTile | undefined => tilesByRowKey.get(rk)?.[0],
   };
 
+  // Reuse the shared revision-aware tile index and stale-coming check from floorLogic.ts
+  // so Coming, Unknown header/drilldown counts, and History always agree.
+  const comingTileIndex = indexFloorTilesForStaleCheck(model.mapTiles);
+  const openWorkPromiseIds = new Set((model.openWorkPromiseIds ?? []).map(normPromiseId).filter(Boolean));
+  const multipleRevPromiseIds = new Set((model.multipleRevPromiseIds ?? []).map(normPromiseId).filter(Boolean));
+
   // Index unblock items by rowKey so genuine blockers merge beside affected moving work ONCE.
   const unblockByRowKey = new Map<string, FloorUnblockItem[]>();
   const unblockRank: Record<FloorUnblockItem["kind"], number> = {
@@ -1814,7 +1830,7 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
       laneLabel: ap.laneLabel,
       isApproved: true,
       awaitingOwnerOk: false,
-      isHeld: false,
+      isHeld: ap.nextBucket === "held",
       nextBucket: ap.nextBucket,
       orderIdx: i,
     });
@@ -1840,6 +1856,21 @@ export function buildFloorHistorySplit(input: FloorHistorySplitInput): FloorHist
 
   for (const src of comingSource) {
     if (usedRowKeys.has(src.rowKey)) continue;
+    // Do NOT emit a stale Coming / UNKNOWN card for a tile that is already confirmed finished
+    // with no open work or unfinished follow-on revisions keeping it alive.
+    // Leave usedRowKeys / usedTileKeys untouched so it flows cleanly into History (LIVE / LANDED).
+    if (
+      !src.awaitingOwnerOk
+      && !src.isHeld
+      && isComingRowStaleOnFinishedTiles({
+        rowKey: src.rowKey,
+        index: comingTileIndex,
+        promisesWithOpenWork: openWorkPromiseIds,
+        multipleRevPromiseIds,
+      })
+    ) {
+      continue;
+    }
     usedRowKeys.add(src.rowKey);
 
     const tile = tileByRowKey.get(src.rowKey);
