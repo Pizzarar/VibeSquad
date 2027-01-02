@@ -1657,6 +1657,10 @@ export type BoxBar = {
   leftText: string;
   resetText: string; resetTitle?: string;
   creditReference?: string;
+  /** For kind==="credit": true when balance check succeeded with balance <= 0. */
+  creditDepleted?: boolean;
+  /** For kind==="credit": true when balance check failed or balance is non-finite. */
+  creditFailed?: boolean;
   stale: boolean; capped: boolean; etaText: string;
 };
 export const fillBarTone = (usedPct: number) => usedPct >= 90 ? "red" : usedPct >= 70 ? "amber" : "teal";
@@ -1739,13 +1743,17 @@ function creditBar(c: CreditRow, thresholdUsd: number, now: number): BoxBar {
   const ok = c.status === "ok" && typeof c.balance === "number" && Number.isFinite(c.balance);
   const bal = ok ? (c.balance as number) : 0;
   const capped = Boolean(c.capped);
+  const depleted = ok && bal <= 0;
+  const hasMeter = ok && thresholdUsd > 0;
   const low = ok && bal < thresholdUsd;
   return {
     key: `credit|${c.provider}`, window: "credit", kind: "credit",
-    leftPct: ok && thresholdUsd > 0 ? Math.max(0, Math.min(100, (bal / thresholdUsd) * 100)) : 0,
-    leftText: !ok ? "balance check failed" : bal <= 0 ? "exhausted" : `${formatCreditBalance(bal, c.currency)} left`,
-    resetText: capped ? (ok && bal <= 0 ? `balance ${formatCreditBalance(bal, c.currency)} · alerts paused` : "capped · alerts paused") : low ? `below ${formatCreditThreshold(thresholdUsd, c.currency)} line` : "no reset",
-    creditReference: ok && thresholdUsd > 0 ? formatCreditThreshold(thresholdUsd, c.currency) : undefined,
+    leftPct: hasMeter ? Math.max(0, Math.min(100, (bal / thresholdUsd) * 100)) : ok && bal > 0 ? 100 : 0,
+    leftText: !ok ? "balance check failed" : depleted ? "exhausted" : `${formatCreditBalance(bal, c.currency)} left`,
+    resetText: capped ? (depleted ? `balance ${formatCreditBalance(bal, c.currency)} · alerts paused` : "capped · alerts paused") : low ? `below ${formatCreditThreshold(thresholdUsd, c.currency)} line` : "no reset",
+    creditReference: hasMeter ? formatCreditThreshold(thresholdUsd, c.currency) : undefined,
+    ...(depleted ? { creditDepleted: true } : {}),
+    ...(!ok ? { creditFailed: true } : {}),
     stale: boxLimitStale({ window: "credit", checkedAt: c.checkedAt }, now), capped, etaText: "",
   };
 }
@@ -2022,4 +2030,23 @@ export function stormsRecent(storms: readonly SpawnStorm[], now: number, days = 
   const cut = now - days * 86400_000;
   const recent = sorted.filter((s) => Date.parse(s.lastAt) >= cut).length;
   return { sorted, recent, older: sorted.length - recent };
+}
+
+/** Squad-scoped cache/error state for useUsage so switching squads never carries another squad's spend or errors. */
+export type ScopedUsageState = { squad: string | null; data: UsageData | null; error: string | null };
+
+export function readScopedUsage(state: ScopedUsageState, squad: string | null): { data: UsageData | null; error: string | null } {
+  return state.squad === squad ? { data: state.data, error: state.error } : { data: null, error: null };
+}
+
+export function usageStateOnSuccess(squad: string | null, data: UsageData): ScopedUsageState {
+  return { squad, data, error: null };
+}
+
+export function usageStateOnError(prev: ScopedUsageState, squad: string | null, error: string): ScopedUsageState {
+  return { squad, data: prev.squad === squad ? prev.data : null, error };
+}
+
+export function usageStateOnReview(prev: ScopedUsageState, squad: string | null, review: UsageReview | null | undefined): ScopedUsageState {
+  return prev.squad === squad && prev.data ? { ...prev, data: withUsageReview(prev.data, review) } : prev;
 }
