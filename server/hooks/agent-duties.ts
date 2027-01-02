@@ -6510,12 +6510,28 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               throw routingModeRefusal(requestedProfileName || matchedProfile.name, `${pinPool}/${callerModelOnMatched}`, reason, "off");
             }
           }
+          const explicitEffortOnMatched =
+            matchedProfile.role === "lead" &&
+            !reviewSpawn &&
+            trustedLeadPin &&
+            !derivedFields.includes("thinking") &&
+            (fuzzyOnCallerProvider || Boolean(overrideOnMatched))
+              ? String(config.thinkingOptionId ?? "").trim()
+              : "";
+          const callerNonNeonEffort = callerModelOnMatched
+            ? nonNeonLeadPinEffort(matchedPm.provider, callerModelOnMatched, {
+                role: matchedProfile.role,
+                review: reviewSpawn,
+                profileEffort: matchedProfile.thinkingOptionId,
+              })
+            : undefined;
+          const pinCheckEffort = explicitEffortOnMatched || callerNonNeonEffort || config.thinkingOptionId;
           // idea-3109 r6 M1 + idea-3161 H1: an explicit, available, non-model-capped pin on the matched profile's own
           // provider is judged by explicit eligibility, so the automatic stakes-ladder rung cannot fail it over to
           // another family. A model-capped pin is dropped so failover / stakes routing hops to an uncapped model.
           if (callerModelOnMatched && !isModelCapped(callerModelOnMatched, spawnFamily(matchedPm.provider, callerModelOnMatched)) &&
-            (overrideOnMatched === callerModelOnMatched
-              ? availableSpawnModel(matchedPm.provider, callerModelOnMatched, config.thinkingOptionId) !== null
+            (overrideOnMatched === callerModelOnMatched || callerNonNeonEffort
+              ? availableSpawnModel(matchedPm.provider, callerModelOnMatched, pinCheckEffort) !== null
               : !unavailableCallerModel)) explicitModelPin = callerModelOnMatched;
           if (legacyReviewPinned) {
             // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
@@ -6553,6 +6569,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               kind: kindRaw,
               role: matchedProfile.name, slots, modality: config.modality ?? reqLabels.modality,
               ...(explicitModelPin ? { explicitModel: explicitModelPin } : {}),
+              ...(explicitEffortOnMatched ? { explicitEffort: explicitEffortOnMatched } : {}),
               ...(fuzzyOnCallerProvider && unavailableCallerModel &&
                 (!wasExplicit || normalizeStakes(stakesRaw) !== "normal" || reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE)
                 ? { requestedModel: rawCallerModel } : {}),
@@ -7010,9 +7027,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             throw routingModeRefusal(requestedProfileName || matchedProfile?.name || "spawn", `${finalFamily}/${callerModel}`, reason, "off");
           }
           const callerModelCapped = Boolean(callerModel) && isModelCapped(callerModel, finalFamily);
+          const callerPinEffort =
+            callerEffort ||
+            nonNeonLeadPinEffort(finalFamily, callerModel, {
+              role: roleRoute ? roleRoute.route.role : (legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role),
+              review: reviewSpawn,
+              profileEffort: next.thinkingOptionId,
+            }) ||
+            "";
           const keepModel =
             ladderActive && sameProvider && !roleRoute?.explicitCapped && !callerModelCapped && Boolean(callerModel) &&
-            availableSpawnModel(finalFamily, callerModel, callerEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
+            availableSpawnModel(finalFamily, callerModel, callerPinEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
           const keepEffort =
             ladderActive &&
             sameProvider &&
@@ -7021,7 +7046,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const legacyPinnedModel =
             (keepModel ? callerModel : "") ||
             (admittedModelPin && matchedProfile?.role === "lead" && !legacyFailedOver ? admittedModelPin : "");
-          const legacyExplicitEffort = keepEffort || (Boolean(legacyPinnedModel) && sameProvider && Boolean(callerEffort));
+          const legacyLeadExplicitEffort =
+            !roleRoute &&
+            matchedProfile?.role === "lead" &&
+            !reviewSpawn &&
+            sameProvider &&
+            Boolean(callerEffort) &&
+            !legacyFailedOver;
+          const legacyExplicitEffort =
+            keepEffort ||
+            legacyLeadExplicitEffort ||
+            (Boolean(legacyPinnedModel) && sameProvider && Boolean(callerEffort));
           // Role routes: the tier ladder already applied the stakes (resolveRoute), so the old per-stakes ladder is skipped.
           const route = roleRoute
             ? {

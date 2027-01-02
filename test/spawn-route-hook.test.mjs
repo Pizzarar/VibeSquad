@@ -2580,3 +2580,107 @@ test("M1 regression (rn-bffe73a090fd): direct owner gemini-4-carbon pin with no 
     }
   }, unsetProfiles)();
 });
+
+test("H1 regression (rn-bdfd6526b0f3): legacy Lead - Gemini with unset effort fails over cleanly when only gemini-4-neon-medium is advertised", async (t) => {
+  t.after(clearModelProbeCache);
+  async function advertise(models) {
+    await probeModelLists({
+      refresh: true,
+      resolveImpl: (command) => ({ file: command, args: [] }),
+      execImpl: (file, _args, _options, callback) => {
+        if (String(file).includes("agy") || String(file).includes("antigravity")) {
+          return callback(null, models.map((m) => `${m}\tModel`).join("\n") + "\n");
+        }
+        return callback(null, "");
+      },
+    });
+  }
+  const unsetProfiles = USER_PROFILES.map((p) => {
+    if (p.name !== "Lead - Gemini") return p;
+    const { thinkingOptionId: _omit, ...rest } = p;
+    return { ...rest, model: "gemini-4-neon" };
+  });
+  const savedMedProfiles = USER_PROFILES.map((p) =>
+    p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-neon", thinkingOptionId: "medium" } : p,
+  );
+  const stakesList = ["normal", "mechanical", "tierA-security", "tierA-invariant"];
+
+  // 1) Unset profile effort + ONLY gemini-4-neon-medium advertised => fails over cleanly (never crashes with model-unavailable).
+  await advertise(["gemini-4-neon-medium"]);
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: {} });
+    try {
+      for (const stakes of stakesList) {
+        const out = await h.spawn({ provider: A }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) });
+        assert.notEqual(out.config.provider, A, `legacy unset med-only should fail over stakes=${stakes}`);
+        assert.notEqual(out.labels.profile, "Lead - Gemini", `legacy unset med-only profile stakes=${stakes}`);
+
+        const roleOut = await h.spawn({ provider: A }, { labels: LABELS("lead", { role: "lead", stakes }) });
+        assert.notEqual(roleOut.config.provider, A, `lead role med-only should skip gemini stakes=${stakes}`);
+      }
+      // Explicit caller effort=medium on unset-effort Lead - Gemini keeps Gemini and launches at medium.
+      const explicitMed = await h.spawn(
+        { provider: A, thinkingOptionId: "medium" },
+        { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal" }) },
+      );
+      assert.deepEqual(landed(explicitMed), row(A, "gemini-4-neon", "medium", "accept-edits"));
+      assert.equal(explicitMed.labels.profile, "Lead - Gemini");
+    } finally {
+      h.stop();
+    }
+  }, unsetProfiles)();
+
+  // 2) Unset profile effort + gemini-4-neon-high advertised => keeps Lead - Gemini and launches at high.
+  await advertise(["gemini-4-neon-medium", "gemini-4-neon-high"]);
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      for (const stakes of stakesList) {
+        const out = await h.spawn({ provider: A }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) });
+        assert.deepEqual(landed(out), row(A, "gemini-4-neon", "high", "accept-edits"), `legacy unset high stakes=${stakes}`);
+        assert.equal(out.labels.profile, "Lead - Gemini", `legacy unset high stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, unsetProfiles)();
+
+  // 3) Saved profile effort=medium + ONLY gemini-4-neon-medium advertised => keeps Lead - Gemini and launches at medium.
+  await advertise(["gemini-4-neon-medium"]);
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      for (const stakes of stakesList) {
+        const out = await h.spawn({ provider: A }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) });
+        assert.deepEqual(landed(out), row(A, "gemini-4-neon", "medium", "accept-edits"), `saved med stakes=${stakes}`);
+        assert.equal(out.labels.profile, "Lead - Gemini", `saved med stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, savedMedProfiles)();
+
+  // 4) Non-Neon gemini-4-carbon pin with derived high profile effort checks medium (does not crash when only high is advertised).
+  await advertise(["gemini-4-carbon-high", "gemini-4-neon-high"]);
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      const out = await h.spawn(
+        { provider: A, model: "gemini-4-carbon", thinkingOptionId: "high" },
+        { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal", "vs.profile-derived": "thinking" }) },
+      );
+      assert.deepEqual(landed(out), row(A, "gemini-4-neon", "high", "accept-edits"));
+      assert.equal(out.labels.profile, "Lead - Gemini");
+    } finally {
+      h.stop();
+    }
+  }, USER_PROFILES.map((p) => (p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-neon", thinkingOptionId: "high" } : p)))();
+});

@@ -29,6 +29,7 @@ import {
   findProfile,
   toPaseoSpawnConfig,
 } from "../server/profiles.mjs";
+import { resolveRoute } from "../server/role-route.mjs";
 import { spawnEnvFor } from "../src/spawn-env.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -544,5 +545,117 @@ test("idea-3109 r6 H1: an ineligible saved primary does not hide the shipped sam
     assert.equal(res.refusal, undefined, `astra=${astraMode}`);
     assert.equal(res.profile?.provider, "codex", `astra=${astraMode}`);
     assert.equal(res.profile?.model, "gpt-6.2-sol", `astra=${astraMode}`);
+  }
+});
+
+test("H1 regression (rn-bdfd6526b0f3): failover checks effective routed lead effort before catalog availability", () => {
+  const unsetProfiles = DEFAULT_PACK_PROFILES.map((p) => {
+    if (p.name !== "Lead - Gemini") return p;
+    const { thinkingOptionId: _omit, ...rest } = p;
+    return { ...rest, model: "gemini-4-neon" };
+  });
+  const savedMedProfiles = DEFAULT_PACK_PROFILES.map((p) =>
+    p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-neon", thinkingOptionId: "medium" } : p,
+  );
+  const savedHighProfiles = DEFAULT_PACK_PROFILES.map((p) =>
+    p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-neon", thinkingOptionId: "high" } : p,
+  );
+  const medOnly = {
+    "antigravity-cli": { models: [{ id: "gemini-4-neon-medium" }] },
+    claude: { models: [{ id: "claude-opus-5-6" }] },
+  };
+  const withHigh = {
+    "antigravity-cli": { models: [{ id: "gemini-4-neon-medium" }, { id: "gemini-4-neon-high" }] },
+    claude: { models: [{ id: "claude-opus-5-6" }] },
+  };
+  const carbonHighOnly = {
+    "antigravity-cli": { models: [{ id: "gemini-4-carbon-high" }, { id: "gemini-4-neon-high" }] },
+    claude: { models: [{ id: "claude-opus-5-6" }] },
+  };
+  const carbonMedOnly = {
+    "antigravity-cli": { models: [{ id: "gemini-4-carbon-medium" }, { id: "gemini-4-neon-high" }] },
+    claude: { models: [{ id: "claude-opus-5-6" }] },
+  };
+  const stakesList = ["normal", "mechanical", "tierA-security", "tierA-invariant"];
+  for (const stakes of stakesList) {
+    // 1) Unset profile effort + only gemini-4-neon-medium advertised => effective effort is high => fails over cleanly.
+    const failed = resolveProfileWithFailover("Lead - Gemini", unsetProfiles, [], {
+      stakes,
+      ignoreDiskCaps: true,
+      advertisedModels: medOnly,
+    });
+    assert.equal(failed.failedOver, true, `unset med-only stakes=${stakes}`);
+    assert.equal(failed.reason, "model-unavailable: gemini-4-neon", `unset med-only stakes=${stakes}`);
+    assert.notEqual(failed.profile?.provider, "antigravity-cli", `unset med-only stakes=${stakes}`);
+
+    // Lead role route agrees: antigravity-cli is excluded when only gemini-4-neon-medium is advertised.
+    const roleRoute = resolveRoute({
+      role: "lead",
+      stakes,
+      advertisedModels: medOnly,
+      caps: ["claude", "agy-claude", "codex", "opencode", "grok-sub"],
+    });
+    assert.equal(roleRoute.spill?.exclusions?.["antigravity-cli"], "inactive-or-role-tier", `role route stakes=${stakes}`);
+    const legacyRoleRoute = resolveRoute({ role: "Lead - Gemini", stakes, advertisedModels: medOnly });
+    assert.equal(legacyRoleRoute.spill?.exclusions?.["antigravity-cli"], "model-unavailable", `legacy role route stakes=${stakes}`);
+
+    // 2) Failover into Lead - Gemini also excludes it when only gemini-4-neon-medium is advertised.
+    const intoGemini = resolveProfileWithFailover("Lead - Claude", unsetProfiles, [], {
+      stakes,
+      ignoreDiskCaps: true,
+      cappedProviders: { claude: { capped: true } },
+      advertisedModels: medOnly,
+    });
+    assert.equal(intoGemini.failedOver, true, `into gemini stakes=${stakes}`);
+    assert.equal(intoGemini.spill?.exclusions?.["Lead - Gemini"], "model-unavailable", `into gemini stakes=${stakes}`);
+
+    // 3) Unset profile effort + gemini-4-neon-high advertised => no failover.
+    const keptHigh = resolveProfileWithFailover("Lead - Gemini", unsetProfiles, [], {
+      stakes,
+      ignoreDiskCaps: true,
+      advertisedModels: withHigh,
+    });
+    assert.equal(keptHigh.failedOver, false, `unset high advertised stakes=${stakes}`);
+    assert.equal(keptHigh.profile?.name, "Lead - Gemini", `unset high advertised stakes=${stakes}`);
+
+    // 4) Explicitly saved medium profile effort + only gemini-4-neon-medium advertised => no failover.
+    const keptMed = resolveProfileWithFailover("Lead - Gemini", savedMedProfiles, [], {
+      stakes,
+      ignoreDiskCaps: true,
+      advertisedModels: medOnly,
+    });
+    assert.equal(keptMed.failedOver, false, `saved medium stakes=${stakes}`);
+    assert.equal(keptMed.profile?.name, "Lead - Gemini", `saved medium stakes=${stakes}`);
+
+    // 5) Explicit caller effort=medium on unset-effort profile + only gemini-4-neon-medium advertised => no failover.
+    const keptExplicitMed = resolveProfileWithFailover("Lead - Gemini", unsetProfiles, [], {
+      stakes,
+      explicitEffort: "medium",
+      ignoreDiskCaps: true,
+      advertisedModels: medOnly,
+    });
+    assert.equal(keptExplicitMed.failedOver, false, `explicit effort medium stakes=${stakes}`);
+    assert.equal(keptExplicitMed.profile?.name, "Lead - Gemini", `explicit effort medium stakes=${stakes}`);
+
+    // 6) Explicit non-Neon gemini-4-carbon pin resolves medium (even when profile is unset or saved high).
+    for (const [label, profs] of [["unset", unsetProfiles], ["high", savedHighProfiles]]) {
+      const carbonFail = resolveProfileWithFailover("Lead - Gemini", profs, [], {
+        stakes,
+        explicitModel: "gemini-4-carbon",
+        ignoreDiskCaps: true,
+        advertisedModels: carbonHighOnly,
+      });
+      assert.equal(carbonFail.failedOver, true, `carbon high-only ${label} stakes=${stakes}`);
+      assert.equal(carbonFail.reason, "model-unavailable: gemini-4-carbon", `carbon high-only ${label} stakes=${stakes}`);
+
+      const carbonKeep = resolveProfileWithFailover("Lead - Gemini", profs, [], {
+        stakes,
+        explicitModel: "gemini-4-carbon",
+        ignoreDiskCaps: true,
+        advertisedModels: carbonMedOnly,
+      });
+      assert.equal(carbonKeep.failedOver, false, `carbon med-only ${label} stakes=${stakes}`);
+      assert.equal(carbonKeep.profile?.name, "Lead - Gemini", `carbon med-only ${label} stakes=${stakes}`);
+    }
   }
 });
