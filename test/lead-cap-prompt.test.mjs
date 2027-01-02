@@ -126,7 +126,7 @@ test(
     vsCap(capFile, "codex");
     const gemini = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile });
     const { provider, model, thinkingOptionId } = gemini.spawnCfg;
-    assert.deepEqual([gemini.profileName, provider, model, thinkingOptionId], ["Lead - Gemini", "antigravity-cli", "gemini-4-neon", "medium"]);
+    assert.deepEqual([gemini.profileName, provider, model, thinkingOptionId], ["Lead - Gemini", "antigravity-cli", "gemini-4-neon", "high"]);
     assert.deepEqual(gemini.failover, { from: "Lead - Claude", to: "Lead - Gemini", reason: "claude status is exhausted" });
 
     vsCap(capFile, "antigravity-cli");

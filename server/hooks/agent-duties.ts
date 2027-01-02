@@ -77,7 +77,7 @@ import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
 import { detachLiveChildren, parentOf } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
-import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole, upgradeLeadCodexDefault, upgradeLeadGeminiDefault, upgradePrecheckFlashDefault } from "../profiles.mjs";
+import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, LEAD_GEMINI_EFFORT_POLICY, LEGACY_PROFILE_ALIASES, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, TIER_A_PRECHECK_RULE, deriveRole, legacyProfileRole, upgradeLeadCodexDefault, upgradeLeadGeminiDefault, upgradeLeadGeminiEffortDefault, upgradePrecheckFlashDefault } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { isSeatTranscript } from "../../runner/seat-transcript.mjs";
@@ -86,7 +86,7 @@ import { availableCheapModel, availableSpawnModel, effectiveModelMode, effective
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
-import { loadTierLadder, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
+import { loadTierLadder, nonNeonLeadPinEffort, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
 import { GEMINI_CHEAP_MODEL, migrateModelId, migrateProviderModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
@@ -876,6 +876,8 @@ export function loadStoredProfiles(): StoredProfile[] {
       // idea-3109 r15 H2: remember the saved model before the cosmetic Lead upgrades below rewrite the in-memory copy.
       for (const p of normalized) if (p && typeof p === "object") SAVED_PROFILE_MODEL.set(p, String(p.model ?? ""));
       upgradeLeadGeminiDefault(normalized);
+      const leadGeminiMigrated = parsed?.leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
+      if (!leadGeminiMigrated) upgradeLeadGeminiEffortDefault(normalized);
       upgradeLeadCodexDefault(normalized);
       upgradePrecheckFlashDefault(normalized);
       return normalized;
@@ -5798,6 +5800,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let matchedProfile = profileMatch?.profile ?? null;
         /** The saved profile model before failover / stakes rewrites (idea-3109 r14: never an owner pin by itself). */
         const savedProfileModel = migrateProviderModelId(matchedProfile?.provider, savedProfileModelOf(matchedProfile));
+        const initialMatchedProvider = splitProviderModel(matchedProfile?.provider, matchedProfile?.model).provider;
 
         st.mark("match-profile");
         slots.refresh();
@@ -5951,9 +5954,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           availableSpawnModel(callerSelection.provider, rawCallerModel, config.thinkingOptionId) === null;
         let legacySpill: any;
         let legacyFailedOver = false;
+        let legacyFailoverAppliesToCaller = false;
+        let admittedRouteAppliesToCaller = false;
         /** idea-3109 r6/r7: the caller's explicit model pin that failover judged by explicit eligibility (only `off` blocks). */
         let explicitModelPin = "";
         let admittedModelPin = "";
+        let admittedEffortPin = "";
         let roleRoute: {
           refusal?: Error;
           profile: any;
@@ -6504,6 +6510,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const callerPm = splitProviderModel(config.provider, config.model);
           const matchedPm = splitProviderModel(matchedProfile.provider, matchedProfile.model);
           const fuzzyOnCallerProvider = !callerPm.provider || callerPm.provider === matchedPm.provider;
+          const callerOnMatchedFamily =
+            (!callerPm.provider || callerPm.provider === matchedPm.provider) &&
+            (!callerPm.model || (
+              !isForeignModel(matchedPm.provider, callerPm.model) &&
+              spawnFamily(callerPm.provider || matchedPm.provider, callerPm.model) === spawnFamily(matchedPm.provider, matchedPm.model)
+            ));
           // idea-3109 r10b M1: caller model pins on a named profile apply to Lead profiles only; any other named
           // profile (e.g. Worker - Opus) keeps the profile's own model and the field=model override audit.
           // idea-3109 r18 H1: a staged picker choice (vs.route-override from the handoff drawer) is the owner's Lead pin even
@@ -6515,7 +6527,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             (!overridePm.provider || overridePm.provider === matchedPm.provider)
             ? migrateProviderModelId(matchedPm.provider, overridePm.model) : "";
           const leadPinModel = trustedLeadPin ? (ownerCallerModel || overrideOnMatched) : "";
-          const callerModelOnMatched = matchedProfile.role === "lead" && leadPinModel && (callerPm.provider === matchedPm.provider || overrideOnMatched) &&
+          const callerModelOnMatched = matchedProfile.role === "lead" && leadPinModel && (fuzzyOnCallerProvider || overrideOnMatched) &&
             spawnFamily(matchedProfile.provider, leadPinModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
             !isForeignModel(matchedProfile.provider, leadPinModel) ? leadPinModel : "";
           // idea-3109 r7/r8 M1: an explicit pin on an `off` model is refused before catalog availability and before
@@ -6528,13 +6540,50 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               throw routingModeRefusal(requestedProfileName || matchedProfile.name, `${pinPool}/${callerModelOnMatched}`, reason, "off");
             }
           }
+          const explicitEffortOnMatched =
+            matchedProfile.role === "lead" &&
+            !reviewSpawn &&
+            trustedLeadPin &&
+            !derivedFields.includes("thinking") &&
+            (fuzzyOnCallerProvider || Boolean(overrideOnMatched))
+              ? String(config.thinkingOptionId ?? "").trim()
+              : "";
+          // Pass a caller's explicit model and effort to failover availability whenever the hook will honor them over the
+          // profile or stakes ladder (tiered stakes or profile-override), so admission validates the caller's actual
+          // model+effort pair together (e.g. Carbon/low on Art Director - Gemini or Brainstorm - Gemini, or Tier A
+          // Review - Gemini with explicit medium). Keep admittedModelPin/admittedEffortPin scoped to leads below.
+          const callerOverrideKept =
+            (normalizeStakes(stakesRaw) !== "normal" || keepCaller) &&
+            fuzzyOnCallerProvider &&
+            (matchedProfile.role !== "lead" || reviewSpawn || trustedLeadPin);
+          const callerModelKept =
+            callerOverrideKept &&
+            (matchedProfile.role !== "lead" || reviewSpawn) &&
+            Boolean(ownerCallerModel) &&
+            spawnFamily(matchedProfile.provider, ownerCallerModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
+            !isForeignModel(matchedProfile.provider, ownerCallerModel) &&
+            !isModelCapped(ownerCallerModel, spawnFamily(matchedProfile.provider, ownerCallerModel))
+              ? ownerCallerModel
+              : "";
+          const callerEffortKept =
+            callerOverrideKept && !derivedFields.includes("thinking")
+              ? String(config.thinkingOptionId ?? "").trim()
+              : "";
+          const failoverExplicitEffort = explicitEffortOnMatched || callerEffortKept;
+          const callerNonNeonEffort = callerModelOnMatched
+            ? nonNeonLeadPinEffort(matchedPm.provider, callerModelOnMatched, {
+                role: matchedProfile.role,
+                review: reviewSpawn,
+                profileEffort: matchedProfile.thinkingOptionId,
+              })
+            : undefined;
+          const pinCheckEffort = explicitEffortOnMatched || callerNonNeonEffort || config.thinkingOptionId;
           // idea-3109 r6 M1 + idea-3161 H1: an explicit, available, non-model-capped pin on the matched profile's own
           // provider is judged by explicit eligibility, so the automatic stakes-ladder rung cannot fail it over to
           // another family. A model-capped pin is dropped so failover / stakes routing hops to an uncapped model.
           if (callerModelOnMatched && !isModelCapped(callerModelOnMatched, spawnFamily(matchedPm.provider, callerModelOnMatched)) &&
-            (overrideOnMatched === callerModelOnMatched
-              ? availableSpawnModel(matchedPm.provider, callerModelOnMatched, config.thinkingOptionId) !== null
-              : !unavailableCallerModel)) explicitModelPin = callerModelOnMatched;
+            availableSpawnModel(matchedPm.provider, callerModelOnMatched, pinCheckEffort) !== null) explicitModelPin = callerModelOnMatched;
+          const failoverExplicitModel = explicitModelPin || callerModelKept;
           if (legacyReviewPinned) {
             // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
             // families by soft-line or quota logic; refuse with a clear error when hard-capped.
@@ -6570,7 +6619,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name, slots, modality: config.modality ?? reqLabels.modality,
-              ...(explicitModelPin ? { explicitModel: explicitModelPin } : {}),
+              ...(failoverExplicitModel ? { explicitModel: failoverExplicitModel } : {}),
+              ...(failoverExplicitEffort ? { explicitEffort: failoverExplicitEffort } : {}),
               ...(fuzzyOnCallerProvider && unavailableCallerModel &&
                 (!wasExplicit || normalizeStakes(stakesRaw) !== "normal" || reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE)
                 ? { requestedModel: rawCallerModel } : {}),
@@ -6592,6 +6642,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               legacyReviewReserved = isTemporaryExclusion(legacySpill?.exclusions?.[spawnFamily(matchedProfile.provider, matchedProfile.model)]);
             }
             if (fo.failedOver && fo.profile) {
+              const origProfile = matchedProfile;
+              const callerModelCappedWorker =
+                origProfile.role !== "lead" &&
+                Boolean(ownerCallerModel) &&
+                isModelCapped(ownerCallerModel, spawnFamily(matchedPm.provider, ownerCallerModel));
+              if (callerOnMatchedFamily && !callerModelCappedWorker) legacyFailoverAppliesToCaller = true;
               if ("softFailover" in fo && fo.softFailover && fo.reason) softFailoverReason = fo.reason;
               if (!failoverOriginName) failoverOriginName = String(matchedProfile?.name ?? "");
               matchedProfile = fo.profile;
@@ -6617,6 +6673,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               reqLabels.profile = fo.profile.name;
             } else if (fo.profile) {
               matchedProfile = fo.profile;
+              if (matchedProfile?.role === "lead" && !reviewSpawn && callerOnMatchedFamily) {
+                admittedRouteAppliesToCaller = true;
+              }
             }
             // idea-3109 r7/r8 H1 + r9 M1: failover admitted the caller's explicit pin (e.g. a Lead handoff carrying the
             // shipped Sol fallback); keep the saved profile's original model intact for audit comparisons (kept=caller)
@@ -6624,6 +6683,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (!fo.failedOver && explicitModelPin && matchedProfile && profileMatch &&
               migrateProviderModelId(matchedProfile.provider, matchedProfile.model) !== explicitModelPin) {
               admittedModelPin = explicitModelPin;
+            }
+            if (!fo.failedOver && explicitEffortOnMatched && matchedProfile && profileMatch &&
+              String(matchedProfile.thinkingOptionId ?? "").trim() !== explicitEffortOnMatched) {
+              admittedEffortPin = explicitEffortOnMatched;
             }
           }
         }
@@ -6880,21 +6943,30 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         st.mark("resolve-identity-labels");
         const untrustedLeadSpawn = (leadSpawnBeforeRoleRoute || roleRoute?.route?.role === "lead") && !reviewSpawn && !await leadPinTrustedNow();
-        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver || untrustedLeadSpawn) && (!keepCaller || untrustedLeadSpawn)) {
+        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver || untrustedLeadSpawn) && (!keepCaller || legacyFailoverAppliesToCaller || admittedRouteAppliesToCaller || untrustedLeadSpawn)) {
           const now = Date.now();
           for (const [k, ts] of beforeConfiguredSpawns) {
             if (now - ts >= 30_000) beforeConfiguredSpawns.delete(k);
           }
           beforeConfiguredSpawns.set(`${title}::${cwd}`, now);
           if (reqAgentId) beforeConfiguredSpawns.set(reqAgentId, now);
-          const effectiveProfile = admittedModelPin && matchedProfile.role === "lead" && !legacyFailedOver && !roleRoute && !legacyReviewMid
-            ? { ...matchedProfile, model: admittedModelPin }
+          const isAdmittedLead = Boolean(matchedProfile.role === "lead" && !legacyFailedOver && !roleRoute && !legacyReviewMid);
+          const effectiveProfile = isAdmittedLead && (admittedModelPin || admittedEffortPin)
+            ? {
+                ...matchedProfile,
+                ...(admittedModelPin ? { model: admittedModelPin } : {}),
+                ...(admittedEffortPin ? { thinkingOptionId: admittedEffortPin } : {}),
+              }
             : matchedProfile;
           // An explicitly named profile wins over the caller's provider/model/mode/thinking.
           const diffs = profileFieldDiffs(config, effectiveProfile);
           const want = splitProviderModel(effectiveProfile.provider, effectiveProfile.model);
           const callerPm = splitProviderModel(config.provider, config.model);
-          const providerSwapped = !!want.provider && want.provider !== callerPm.provider;
+          const intendedCallerProvider = callerPm.provider || initialMatchedProvider;
+          const providerSwapped =
+            !!want.provider &&
+            ((!!intendedCallerProvider && normalizeProviderFamily(want.provider) !== normalizeProviderFamily(intendedCallerProvider)) ||
+              (!!callerPm.model && isForeignModel(want.provider, callerPm.model)));
           // A swapped provider can't keep the caller's model/mode/thinking: they belong to the old one.
           // An untrusted Lead spawn can't keep caller overrides either, even when the profile leaves a field blank.
           const dropCallerFields = providerSwapped || untrustedLeadSpawn;
@@ -6902,12 +6974,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const model = want.model || (dropCallerFields ? "" : callerPm.model);
           if (model) next.model = model;
           else delete next.model;
-          if (matchedProfile.modeId) next.modeId = matchedProfile.modeId;
+          if (matchedProfile.modeId && (!keepCaller || dropCallerFields || !next.modeId)) next.modeId = matchedProfile.modeId;
           else if (dropCallerFields) delete next.modeId;
-          if (matchedProfile.thinkingOptionId) next.thinkingOptionId = matchedProfile.thinkingOptionId;
-          else if (dropCallerFields) delete next.thinkingOptionId;
+          if (effectiveProfile.thinkingOptionId) next.thinkingOptionId = effectiveProfile.thinkingOptionId;
+          else if (dropCallerFields || legacyFailedOver || derivedFields.includes("thinking")) delete next.thinkingOptionId;
           if (matchedProfile.featureValues && Object.keys(matchedProfile.featureValues).length > 0) {
-            next.featureValues = { ...(next.featureValues ?? {}), ...matchedProfile.featureValues };
+            next.featureValues = keepCaller && !dropCallerFields
+              ? { ...matchedProfile.featureValues, ...(next.featureValues ?? {}) }
+              : { ...(next.featureValues ?? {}), ...matchedProfile.featureValues };
           }
           changed = true;
           const clashes = diffs.filter((d) => d.caller);
@@ -6933,11 +7007,31 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               logProfileMetric(reqLabels, cwd, profileOverrideMetric(title, matchedProfile.name, d, "kept=caller"));
             }
           }
-          if (!next.modeId && matchedProfile.modeId) {
+          const currentPm = splitProviderModel(next.provider, next.model);
+          const matchedWant = splitProviderModel(matchedProfile.provider, matchedProfile.model);
+          const modelForeignToProfile = Boolean(
+            currentPm.model && matchedWant.provider && isForeignModel(matchedWant.provider, currentPm.model),
+          );
+          if (!currentPm.provider && matchedWant.provider && !modelForeignToProfile) {
+            next.provider = matchedWant.provider;
+            changed = true;
+          }
+          const effectivePm = splitProviderModel(next.provider, next.model);
+          const onMatchedProvider =
+            !matchedWant.provider ||
+            (Boolean(effectivePm.provider) &&
+              normalizeProviderFamily(effectivePm.provider) === normalizeProviderFamily(matchedWant.provider) &&
+              !modelForeignToProfile);
+          const onMatchedFamily =
+            onMatchedProvider &&
+            (!effectivePm.model ||
+              !matchedWant.model ||
+              spawnFamily(effectivePm.provider, effectivePm.model) === spawnFamily(matchedWant.provider, matchedWant.model));
+          if (!next.modeId && matchedProfile.modeId && (!keepCaller || onMatchedProvider)) {
             next.modeId = matchedProfile.modeId;
             changed = true;
           }
-          if (!next.thinkingOptionId && matchedProfile.thinkingOptionId) {
+          if (!next.thinkingOptionId && matchedProfile.thinkingOptionId && (!keepCaller || onMatchedFamily)) {
             next.thinkingOptionId = matchedProfile.thinkingOptionId;
             changed = true;
           }
@@ -7007,7 +7101,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const callerRoute = normalizeProviderFamily(provider);
           const callerFamily =
             ROUTE_POOLS[modelFamily]?.direct || poolOfRun(callerRoute, rawModel) ? spawnFamily(provider, rawModel) : callerRoute;
-          const sameProvider = finalFamily === callerFamily;
+          const profileChoseProvider =
+            !roleRoute && !callerRoute && Boolean(matchedProfile) && !legacyFailedOver && (!modelFamily || modelFamily === finalFamily);
+          const sameProvider = finalFamily === callerFamily || profileChoseProvider;
           // Direct, hosted and runner-native routes can share model IDs without sharing model overrides.
           const crossesHostedRoute = HOSTED_POOLS.some(([id, { runner, direct }]) =>
             (finalFamily === runner && modelFamily === direct) || (finalFamily === direct && modelFamily === id));
@@ -7028,14 +7124,45 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             throw routingModeRefusal(requestedProfileName || matchedProfile?.name || "spawn", `${finalFamily}/${callerModel}`, reason, "off");
           }
           const callerModelCapped = Boolean(callerModel) && isModelCapped(callerModel, finalFamily);
+          const callerPinEffort =
+            callerEffort ||
+            nonNeonLeadPinEffort(finalFamily, callerModel, {
+              role: roleRoute ? roleRoute.route.role : (legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role),
+              review: reviewSpawn,
+              profileEffort: next.thinkingOptionId,
+            }) ||
+            "";
           const keepModel =
-            ladderActive && sameProvider && !roleRoute?.explicitCapped && !callerModelCapped && Boolean(callerModel) &&
-            availableSpawnModel(finalFamily, callerModel, callerEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
+            ladderActive && sameProvider && !legacyFailedOver && !roleRoute?.explicitCapped && !callerModelCapped && Boolean(callerModel) &&
+            availableSpawnModel(finalFamily, callerModel, callerPinEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
           const keepEffort =
             ladderActive &&
             sameProvider &&
+            !legacyFailedOver &&
             Boolean(callerEffort) &&
             !(roleRoute && callerEffort === String(roleRoute.profile.thinkingOptionId ?? ""));
+          const admittedLeadEffort =
+            !roleRoute &&
+            admittedEffortPin &&
+            matchedProfile?.role === "lead" &&
+            !legacyFailedOver &&
+            !legacyReviewMid
+              ? admittedEffortPin
+              : "";
+          const legacyPinnedModel =
+            (keepModel ? callerModel : "") ||
+            (admittedModelPin && matchedProfile?.role === "lead" && !legacyFailedOver ? admittedModelPin : "");
+          const legacyLeadExplicitEffort =
+            !roleRoute &&
+            matchedProfile?.role === "lead" &&
+            !reviewSpawn &&
+            Boolean(callerEffort) &&
+            !legacyFailedOver &&
+            (sameProvider || Boolean(admittedLeadEffort));
+          const legacyExplicitEffort =
+            keepEffort ||
+            legacyLeadExplicitEffort ||
+            (Boolean(legacyPinnedModel) && sameProvider && !legacyFailedOver && Boolean(callerEffort));
           // Role routes: the tier ladder already applied the stakes (resolveRoute), so the old per-stakes ladder is skipped.
           const route = roleRoute
             ? {
@@ -7060,11 +7187,33 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 effort: undefined as string | undefined,
               }
             // idea-3382: an authorized old-name Opus/Fable pin (legacyReviewOverride) keeps its model; the rung may set effort.
-            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel || Boolean(legacyReviewOverride), effort: keepEffort }, { review: reviewSpawn, role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role, leadDefault: leadDefaultOn, routingModes: readRoutingModes(), caps: modelCaps });
-          if (keepModel || keepEffort) {
+            : resolveStakesRoute(
+                String(next.provider ?? provider),
+                matchedProfile,
+                stakesRaw,
+                { model: keepModel || Boolean(legacyReviewOverride) || Boolean(legacyPinnedModel), effort: legacyExplicitEffort },
+                {
+                  review: reviewSpawn,
+                  role: legacyProfileRole(requestedProfileName)?.role ?? matchedProfile?.role,
+                  leadDefault: leadDefaultOn,
+                  routingModes: readRoutingModes(),
+                  caps: modelCaps,
+                  ...(legacyPinnedModel ? { pinnedModel: legacyPinnedModel } : {}),
+                },
+              );
+          if (keepModel || keepEffort || admittedLeadEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;
             if (keepEffort) next.thinkingOptionId = callerEffort;
+            else if (admittedLeadEffort) next.thinkingOptionId = admittedLeadEffort;
+            else if (keepModel && roleRoute && !callerEffort) {
+              const admittedEffort = nonNeonLeadPinEffort(finalFamily, callerModel, {
+                role: roleRoute.route.role,
+                review: reviewSpawn,
+                profileEffort: next.thinkingOptionId,
+              });
+              if (admittedEffort) next.thinkingOptionId = admittedEffort;
+            }
             changed = true;
             const at = Date.now();
             ladderSpawns.set(`${title}::${cwd}`, at);
@@ -7116,7 +7265,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   meta,
                   { provider: String(next.provider ?? provider), model: next.model, effort: next.thinkingOptionId },
                   // 12-22 owner Lead 5.6 default: the legacy replay predates it, so a Lead request on Opus 5.6 is no model mismatch.
-                  { skipModel: keepModel || (leadDefaultOn && /(?:^|\/)claude-opus-5-6$/.test(String(next.model ?? ""))), skipEffort: keepEffort },
+                  { skipModel: keepModel || (leadDefaultOn && /(?:^|\/)claude-opus-5-6$/.test(String(next.model ?? ""))), skipEffort: keepEffort || legacyLeadExplicitEffort },
                 );
               }
             }

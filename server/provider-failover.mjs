@@ -1322,13 +1322,32 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     ...Object.keys(readCappedProviders(checkOpts)).filter(isModelCap),
   ];
   const modelCapped = (model, pool) => Boolean(model && modelCaps.some(cap => capBlocksModel(cap, model, pool)));
-  const stakesRouteFor = p => stakesLadder
-    ? resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder, review, role: legacyProfileRoleKey, routingModes: checkOpts.routingModes, caps: modelCaps })
-    : null;
+  const explicitModel = opts.explicitModel ? migrateProviderModelId(stored.provider, opts.explicitModel) : "";
+  const explicitEffort = typeof opts.explicitEffort === "string" ? opts.explicitEffort.trim() : "";
+  const stakesRouteFor = (p, pinnedModel = "") => {
+    // Lead effort defaults (e.g. Gemini Neon high, non-Neon lead pin medium) apply at normal stakes too, not only tiered stakes.
+    if (!stakesLadder && p.role !== "lead" && legacyProfileRoleKey !== "lead") return null;
+    const explicit = p === profile && (pinnedModel || explicitEffort)
+      ? { model: Boolean(pinnedModel), effort: Boolean(explicitEffort) }
+      : false;
+    return resolveStakesRoute(p.provider, p, opts.stakes, explicit, {
+      ...(stakesLadder ? { ladder: stakesLadder } : {}),
+      review,
+      role: legacyProfileRoleKey,
+      routingModes: checkOpts.routingModes,
+      caps: modelCaps,
+      ...(pinnedModel ? { pinnedModel } : {}),
+    });
+  };
   const targetModel = p => migrateProviderModelId(p.provider, stakesRouteFor(p)?.model || p.model);
+  // Check catalog availability against the effective launch effort (routed/default/pinned), not only the saved profile effort.
+  const effectiveEffort = p => {
+    if (p === profile && explicitEffort) return explicitEffort;
+    const sr = stakesRouteFor(p, p === profile ? explicitModel : "");
+    return sr?.apply && sr.effort ? sr.effort : p.thinkingOptionId;
+  };
   // idea-3109 r6 M1: a caller's explicit model pin on the requested profile's own provider is governed by explicit
   // eligibility (only `off` blocks), not by the automatic stakes-ladder rung.
-  const explicitModel = opts.explicitModel ? migrateProviderModelId(stored.provider, opts.explicitModel) : "";
   const blocked = p => {
     if (explicitModel && p === profile) return isModelHardDisabled(p.provider, explicitModel, checkOpts);
     const sr = stakesRouteFor(p);
@@ -1338,7 +1357,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     if (sr?.apply && sr.model && model !== p.model) return isModelAutoDisabled(p.provider, model, checkOpts);
     return isProfileDisabled(p, checkOpts) || (model !== p.model && isModelAutoDisabled(p.provider, model, checkOpts));
   };
-  const available = (p, model = p.model) => availableCheapModel(p.provider, model, p.thinkingOptionId, {
+  const available = (p, model = p.model) => availableCheapModel(p.provider, model, effectiveEffort(p), {
     advertisedModels: advertisements, caps: modelCaps, routingModes: checkOpts.routingModes,
   }) !== null;
   const primaryModel = opts.requestedModel || explicitModel || targetModel(profile);
@@ -1424,7 +1443,11 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     }
   }
 
-  const forcedTier = stakesTier(opts.stakes);
+  // idea-3109 r13 H2: a Lead never downshifts to cheap/mechanical rungs (matches role-route.mjs and resolveStakesRoute).
+  const effectiveStakes = !review && legacyProfileRoleKey === "lead" && stakesTier(opts.stakes) === "cheap"
+    ? "normal"
+    : opts.stakes;
+  const forcedTier = stakesTier(effectiveStakes);
   const roleFit = b => b.role === "*" || b.role === legacyProfileRoleKey;
   const allowedBelowTop = b => ["normal", "mid", "cheap", "mechanical"].includes(b.stakes);
   const cheapFit = b => b.stakes === "cheap" || b.stakes === "mechanical";

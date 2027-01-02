@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, RETIRED_MODEL_IDS, migrateModelId } from "../server/model-ids.mjs";
-import { DEFAULT_PACK_PROFILES, loadProfiles, migrateRetiredProfileModels } from "../server/profiles.mjs";
+import { DEFAULT_PACK_PROFILES, LEAD_GEMINI_EFFORT_POLICY, loadProfiles, migrateRetiredProfileModels } from "../server/profiles.mjs";
 import { DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, loadStakesLadder, loadTierLadder } from "../server/stakes-ladder.mjs";
 
 const FIXTURE = new URL("./fixtures/profiles-v1-2026-11-17.json", import.meta.url);
@@ -92,7 +92,9 @@ test("loadProfiles migrates the 2026-11-17 user file (temp copy): 5 Argon -> Neo
     for (let i = 0; i < before.profiles.length; i++) {
       const b = before.profiles[i];
       const a = after.profiles[i];
-      const want = argon.includes(b.name) ? { ...b, model: "gemini-4-neon" }
+      const want = b.name === "Lead - Gemini"
+        ? { ...b, model: "gemini-4-neon", thinkingOptionId: "high" }
+        : argon.includes(b.name) ? { ...b, model: "gemini-4-neon" }
         : b.model === "gemini-3.8-flash" ? { ...b, model: GEMINI_CHEAP_MODEL } : b; // r2: a stored flash profile moves to the cheap tier
       assert.deepEqual({ ...a, notes: undefined }, { ...want, notes: undefined }, b.name);
     }
@@ -101,9 +103,16 @@ test("loadProfiles migrates the 2026-11-17 user file (temp copy): 5 Argon -> Neo
       res.profiles.filter((p) => argon.includes(p.name)).map((p) => p.model),
       argon.map(() => "gemini-4-neon"),
     );
-    // Thinking/mode/featureValues kept: the effort still rides on thinkingOptionId.
+    // Unmodified Lead - Gemini migrates Argon -> Neon and upgrades its effort default from medium -> high
+    // (stamping leadGeminiEffortPolicy); the other 4 Argon profiles keep their original thinkingOptionId byte-for-byte.
+    assert.equal(after.leadGeminiEffortPolicy, LEAD_GEMINI_EFFORT_POLICY);
     const lead = after.profiles.find((p) => p.name === "Lead - Gemini");
-    assert.deepEqual([lead.provider, lead.thinkingOptionId, lead.modeId], ["antigravity-cli", "medium", "accept-edits"]);
+    assert.deepEqual([lead.provider, lead.model, lead.thinkingOptionId, lead.modeId], ["antigravity-cli", "gemini-4-neon", "high", "accept-edits"]);
+    for (const name of argon.filter((n) => n !== "Lead - Gemini")) {
+      const b = before.profiles.find((p) => p.name === name);
+      const a = after.profiles.find((p) => p.name === name);
+      assert.equal(a.thinkingOptionId, b.thinkingOptionId, `${name} thinkingOptionId kept`);
+    }
 
     // Second load: nothing to migrate, file bytes unchanged.
     const bytes = readFileSync(file, "utf8");

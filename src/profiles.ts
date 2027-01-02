@@ -590,6 +590,7 @@ type RegistryRoleModes = {
   roleModes?: Readonly<Partial<Record<RoleKey, string>>>;
   roleEffort?: string;
   cheapEffort?: string;
+  coordinator?: { effort?: string; roleEfforts?: Readonly<Partial<Record<RoleKey, string>>> };
 };
 const demoRole = (key: RoleKey, name: string, tier: Tier, prompt: string, mcpExtras?: string[]): RoleDef => ({
   name,
@@ -597,10 +598,15 @@ const demoRole = (key: RoleKey, name: string, tier: Tier, prompt: string, mcpExt
   providers: [...ROLE_PROVIDER_CHAINS[key]],
   prompt,
   ...(mcpExtras ? { mcpExtras } : {}),
-  modes: Object.fromEntries(Object.values<RegistryRoleModes>(PROVIDERS).map((p) => [p.id, {
-    modeId: p.roleModes?.[key] ?? p.roleMode ?? p.modes[0]?.[0] ?? "default",
-    effort: tier === "cheap" ? p.cheapEffort ?? "low" : p.roleEffort ?? "medium",
-  }])),
+  modes: Object.fromEntries(Object.values<RegistryRoleModes>(PROVIDERS).map((p) => {
+    const coordinatorEffort = key === "lead" || key === "brainstorm"
+      ? (p.coordinator?.roleEfforts?.[key] ?? p.coordinator?.effort)
+      : undefined;
+    return [p.id, {
+      modeId: p.roleModes?.[key] ?? p.roleMode ?? p.modes[0]?.[0] ?? "default",
+      effort: tier === "cheap" ? p.cheapEffort ?? "low" : coordinatorEffort ?? p.roleEffort ?? "medium",
+    }];
+  })),
 });
 export const DEMO_ROLES: RolesMap = {
   lead: demoRole("lead", "Lead", "top", "You are the lane lead. Plan, delegate, merge. Never implement what a worker can.", ["playwright"]),

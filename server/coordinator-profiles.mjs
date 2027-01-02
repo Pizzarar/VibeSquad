@@ -142,7 +142,7 @@ export function coordinatorProfiles(registry = PROVIDERS) {
       // Lead request takes Opus 5.6, at spawn time (lead-handoff currentLeadModel), so a worker or Buddy naming it is unchanged.
       const top = registry === PROVIDERS && !coordinator.negotiateModel
         ? roleRungs(provider, "top", role, DEFAULT_TIER_LADDER[provider]?.top, { selectModel: (m) => (leadRequestOnlyModel(m) ? null : m) })[0] : null;
-      const effort = coordinator.effort ?? roleEffort;
+      const effort = coordinator.roleEfforts?.[role] ?? coordinator.effort ?? roleEffort;
       return {
         id: coordinator.ids?.[role] ?? `agent_profile_${role}_${provider}`,
         name: profileName(role, label),

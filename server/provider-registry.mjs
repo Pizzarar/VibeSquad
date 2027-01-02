@@ -665,7 +665,7 @@ const providerEntries = {
     compact: { focus: false, aliases: ["agy", "antigravity"] },
     coordinator: {
       ids: { lead: "agent_profile_mvvfgdj7_7n0kl0cefr6", brainstorm: "agent_profile_mvvfejr0_bsr00nolmzo" },
-      effort: "medium", featureValues: { shareMcp: "on" },
+      effort: "medium", roleEfforts: { lead: "high" }, retiredRoleEfforts: { lead: "medium" }, featureValues: { shareMcp: "on" },
     },
     modelDrift: { thinkingSuffixes: true },
     setup: {
@@ -1305,6 +1305,12 @@ export function isRegionGated(rowOrModelId) {
 
 export const THINKING_SUFFIX_ORDER = Object.freeze(["minimal", "low", "medium", "high", "xhigh", "max"]);
 export const THINKING_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max)$/i;
+
+/** True when a model id refers to Gemini 4 Neon (bare `gemini-4-neon`, prefixed, or effort-suffixed `gemini-4-neon-*`). */
+export function isNeonModel(model) {
+  const bare = String(model ?? "").trim().split("/").pop() ?? "";
+  return /^gemini-4-neon(?:-|$)/i.test(bare);
+}
 
 /** Whether a provider encodes thinking/effort as a dash suffix on its model ids (e.g. agy: gemini-4-neon-high). */
 export function providerUsesThinkingSuffixes(provider) {

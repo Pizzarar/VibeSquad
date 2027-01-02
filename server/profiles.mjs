@@ -399,7 +399,10 @@ function readProviderBlock(targetPath) {
 
 /** Top-level keys a save keeps, in file order (between `version` and `profiles`). */
 // roleEffortPolicy: profiles-v2.mjs ROLE_EFFORT_POLICY (medium-all r2 M1); dropping it would re-run the one-time migration.
-const PROFILES_FILE_KEEP_KEYS = ["schemaVersion", "roleEffortPolicy", "providers", "providerIcons", "roles"];
+// leadGeminiEffortPolicy: one-time v1 stamp for upgradeLeadGeminiEffortDefault so an owner-saved medium survives reload.
+// leadGeminiRoleEffortPolicy: one-time v2 stamp for roles.lead so v1 and v2 migrations never suppress each other.
+export const LEAD_GEMINI_EFFORT_POLICY = "neon-lead-high-0102";
+const PROFILES_FILE_KEEP_KEYS = ["schemaVersion", "roleEffortPolicy", "leadGeminiEffortPolicy", "leadGeminiRoleEffortPolicy", "providers", "providerIcons", "roles"];
 
 /**
  * profiles.json body in the one key order every writer uses (version, schemaVersion, providers, providerIcons, roles,
@@ -525,8 +528,8 @@ function saveRoutingModes(profilesPath, update) {
   return settings;
 }
 
-function writeProfilesFile(targetPath, profiles) {
-  const block = readProviderBlock(targetPath);
+function writeProfilesFile(targetPath, profiles, blockPatch) {
+  const block = blockPatch ? { ...readProviderBlock(targetPath), ...blockPatch } : readProviderBlock(targetPath);
   writeSettingsAtomic(targetPath, profilesFileBody(block, profiles));
   clearConfigWarning(targetPath);
 }
@@ -568,7 +571,7 @@ export function seedDefaultPack(profilesPath, { beforeWrite } = {}) {
   const targetPath = getProfilesPath(profilesPath);
   const profiles = DEFAULT_PACK_PROFILES.map((p) => normalizeProfile(p));
   beforeWrite?.(profiles, targetPath);
-  writeProfilesFile(targetPath, profiles);
+  writeProfilesFile(targetPath, profiles, { leadGeminiEffortPolicy: LEAD_GEMINI_EFFORT_POLICY });
   return {
     ok: true,
     path: targetPath,
@@ -758,6 +761,31 @@ export function upgradeLeadGeminiDefault(profiles) {
   return changed;
 }
 
+// Migrate unmodified saved Lead - Gemini profiles pinned at the previous shipped default
+// (gemini-4-neon + thinkingOptionId: "medium") to the new default effort ("high"), while preserving
+// custom IDs, custom modeId, renames, edited notes, or any other model/effort pin.
+export function upgradeLeadGeminiEffortDefault(profiles) {
+  const top = modelRowByKey("GEMINI_TOP_MODEL");
+  const def = DEFAULT_PACK_PROFILES.find(
+    (p) => p.role === "lead" && p.provider === top.provider && p.model === top.id,
+  );
+  if (!def || !def.thinkingOptionId || def.thinkingOptionId === "medium") return false;
+  let changed = false;
+  for (const profile of profiles) {
+    if (
+      profile.model !== top.id ||
+      profile.thinkingOptionId !== "medium" ||
+      !isUnmodifiedBuiltinProfile(def, profile) ||
+      !isKnownDefaultNote(profile.notes)
+    ) {
+      continue;
+    }
+    profile.thinkingOptionId = def.thinkingOptionId;
+    changed = true;
+  }
+  return changed;
+}
+
 // idea-3109: migrate unmodified built-in Lead - Codex profiles from gpt-6.3-astra to gpt-6.2-sol,
 // while preserving custom IDs, custom modeId, renames, or other model pins (r13 H1: edited notes alone still migrate).
 export function upgradeLeadCodexDefault(profiles) {
@@ -834,10 +862,16 @@ export function loadProfiles(profilesPath, options = {}) {
       const profiles = rawList.map(normalizeProfile).filter(Boolean);
       providerOverrides = normalizeProviderOverrides(parsed);
       if (profiles.length > 0) {
+        const leadGeminiMigrated = parsed?.leadGeminiEffortPolicy === LEAD_GEMINI_EFFORT_POLICY;
         let dirty = upgradeStaleDefaultNotes(profiles);
         if (upgradeCheapDefaults(profiles)) dirty = true;
         if (migrateRetiredProfileModels(profiles)) dirty = true;
         if (upgradeLeadGeminiDefault(profiles)) dirty = true;
+        let stampedLeadGeminiEffort = false;
+        if (!leadGeminiMigrated && upgradeLeadGeminiEffortDefault(profiles)) {
+          dirty = true;
+          stampedLeadGeminiEffort = true;
+        }
         if (upgradeLeadCodexDefault(profiles)) dirty = true;
         if (upgradePrecheckFlashDefault(profiles)) dirty = true;
         if (upgradeNegotiatedCoordinatorModels(profiles)) dirty = true;
@@ -857,7 +891,11 @@ export function loadProfiles(profilesPath, options = {}) {
           if (merged && upgradePrecheckFlashDefault(profiles)) dirty = true;
         }
         if (dirty && !options.readOnly) {
-          writeProfilesFile(targetPath, profiles);
+          writeProfilesFile(
+            targetPath,
+            profiles,
+            stampedLeadGeminiEffort ? { leadGeminiEffortPolicy: LEAD_GEMINI_EFFORT_POLICY } : undefined,
+          );
         }
         // Built-ins shipped after this file was written (e.g. UX Reviewer - Opus) show up in lists and pickers.
         // Opt-in (listBuiltins) for list/picker callers; in-memory only, never written back, so stored (possibly edited) profiles are untouched.
@@ -891,6 +929,7 @@ export function loadProfiles(profilesPath, options = {}) {
     const imported = importPaseoProfiles(paseoInfo.agentProfiles);
     upgradeCheapDefaults(imported.profiles);
     upgradeLeadGeminiDefault(imported.profiles);
+    upgradeLeadGeminiEffortDefault(imported.profiles);
     upgradeLeadCodexDefault(imported.profiles);
     upgradePrecheckFlashDefault(imported.profiles);
     if (options.autoImportPaseo === true || options.autoSeed !== false) {
@@ -903,7 +942,7 @@ export function loadProfiles(profilesPath, options = {}) {
           }
         }
       }
-      writeProfilesFile(targetPath, mergedProfiles);
+      writeProfilesFile(targetPath, mergedProfiles, { leadGeminiEffortPolicy: LEAD_GEMINI_EFFORT_POLICY });
       return {
         exists: true,
         needsSetup: false,
@@ -990,7 +1029,7 @@ export function saveProfiles(input, profilesPath, { beforeWrite } = {}) {
     throw new Error("Expected { profiles: [...] } or { profile: {...} }");
   }
   beforeWrite?.(nextProfiles, targetPath);
-  writeProfilesFile(targetPath, nextProfiles);
+  writeProfilesFile(targetPath, nextProfiles, { leadGeminiEffortPolicy: LEAD_GEMINI_EFFORT_POLICY });
   return {
     ok: true,
     path: targetPath,

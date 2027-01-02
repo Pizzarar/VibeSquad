@@ -244,11 +244,11 @@ test('Antigravity prefers Helium Medium, then advertised Hydrogen Low and Neon L
 // (approved by the runner guard) whose catalog lost Helium never sets Hydrogen; it lands on Neon and the runner records it.
 test('idea-3109 r17 H1: a Lead whose Helium left the ACP catalog never session/set_model Hydrogen; an owner pin still does', async () => {
   for (const [labels, expected] of [
-    [{ role: 'lead' }, 'gemini-4-neon-medium'],
+    [{ role: 'lead' }, 'gemini-4-neon-high'],
     [{ role: 'worker' }, 'gemini-4-hydrogen-low'],
     [{ role: 'lead', 'vs.lead-pin': 'gemini-4-hydrogen-low' }, 'gemini-4-hydrogen-low'],
   ]) {
-    const models = ['gemini-4-neon-medium', 'gemini-4-hydrogen-low'];
+    const models = ['gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-hydrogen-low'];
     const spawnImpl = fakeSpawn((m, child) => {
       if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
       if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: {

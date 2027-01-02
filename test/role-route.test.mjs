@@ -27,6 +27,7 @@ const OPUS_MED = row(C, "claude-opus-5-5", "medium", "auto");
 const SOL_MED = row("codex", "gpt-6.2-sol", "medium", "default");
 const SONNET_MED = row(C, "claude-sonnet-5-5", "medium", "auto");
 const NEON_AE = row(A, "gemini-4-neon", "medium", "accept-edits");
+const NEON_LEAD_AE = row(A, "gemini-4-neon", "high", "accept-edits");
 const HELIUM_HIGH_AE = row(A, "gemini-helium-high", "high", "accept-edits");
 const NEON_DEF = row(A, "gemini-4-neon", "medium", "default");
 const DSP = row(O, "deepseek/deepseek-v4-pro", "high", "build");
@@ -200,7 +201,7 @@ test("done check: capped claude + Lead -> codex Sol, then antigravity Neon (idea
     assert.deepEqual([r.tier, r.reason, r.capped], ["top", "failover", false]);
   }
   const gem = resolveRoute({ role: "lead", stakes: "normal", caps: [C, "codex"] });
-  assert.deepEqual(pick(gem), NEON_AE);
+  assert.deepEqual(pick(gem), NEON_LEAD_AE);
   assert.deepEqual([gem.tier, gem.reason, gem.capped], ["top", "failover", false]);
 });
 
@@ -355,7 +356,7 @@ test("all providers capped -> first preference kept, reason all-capped, capped=t
   const r = resolveRoute({ role: "review", caps: [A, AGY, C, O, "codex", OPENCODE_GO_POOL, GROK_SUB_POOL] });
   assert.deepEqual([r.provider, r.model, r.reason, r.capped], [A, "gemini-4-neon", "all-capped", true]);
   const l = resolveRoute({ role: "Lead - Gemini", caps: [A, C, "codex", O] });
-  assert.deepEqual([pick(l), l.reasons, l.capped], [row(A, "gemini-4-neon", "medium", "accept-edits"), ["legacy-name", "all-capped"], true]);
+  assert.deepEqual([pick(l), l.reasons, l.capped], [NEON_LEAD_AE, ["legacy-name", "all-capped"], true]);
 });
 
 test("ladder inputs are honoured and the resolver never mutates them", () => {
@@ -590,7 +591,7 @@ test("idea-3109 r3 M1: legacy Lead route diagnostic includes Codex ahead of Gemi
       );
     }
     const neonMeta = legacyRouteMeta(name, { stakes: "normal", caps: [C, "codex"] });
-    assert.deepEqual(pick(neonMeta.route), NEON_AE, `${name} claude+codex capped -> Neon`);
+    assert.deepEqual(pick(neonMeta.route), NEON_LEAD_AE, `${name} claude+codex capped -> Neon`);
   }
 });
 
@@ -617,5 +618,59 @@ test("idea-3109 r12 M1: legacy Lead - Sonnet with Sonnet off and Opus active rep
   for (const stakes of ["normal", "tierA-security"]) {
     const route = resolveRoute({ role: "Lead - Sonnet", stakes, routingModes });
     assert.equal(`${route.provider}/${route.model}`, "claude/claude-opus-5-5", stakes);
+  }
+});
+
+test("neon-lead-high: roleSpawnProfile and leadHydrogenGuard resolve Neon lead to high effort while keeping non-lead Neon roles medium", async () => {
+  const { leadHydrogenGuard } = await import("../server/lead-model-guard.mjs");
+  const byRole = roleSpawnProfile("lead", { caps: [C, "codex"] });
+  assert.equal(byRole.profile?.provider, A);
+  assert.equal(byRole.profile?.model, "gemini-4-neon");
+  assert.equal(byRole.profile?.thinkingOptionId, "high");
+  assert.equal(byRole.route?.effort, "high");
+
+  const byLegacy = resolveRoute({ role: "Lead - Gemini", caps: [] });
+  assert.equal(byLegacy?.provider, A);
+  assert.equal(byLegacy?.model, "gemini-4-neon");
+  assert.equal(byLegacy?.effort, "high");
+
+  const bs = roleSpawnProfile("brainstorm", { caps: [C, "codex"] });
+  assert.equal(bs.profile?.model, "gemini-4-neon");
+  assert.equal(bs.profile?.thinkingOptionId, "medium");
+
+  const rev = roleSpawnProfile("review", { override: { provider: A, model: "gemini-4-neon" } });
+  assert.equal(rev.profile?.thinkingOptionId, "medium");
+
+  assert.deepEqual(
+    leadHydrogenGuard({ lead: true, model: "gemini-4-hydrogen-medium", effort: "medium", ownerPins: [] }),
+    { model: "gemini-4-neon", effort: "high" },
+  );
+  // Explicit owner Hydrogen pin keeps its exact model and effort.
+  assert.equal(
+    leadHydrogenGuard({ lead: true, model: "gemini-4-hydrogen-medium", effort: "medium", ownerPins: ["gemini-4-hydrogen-medium"] }),
+    null,
+  );
+});
+
+test("M2 regression (rn-42805ebb2c1a / rn-51980ef62570): explicit gemini-4-carbon lead pin resolves medium while gemini-4-neon resolves high on both role and legacy routes", () => {
+  for (const role of ["lead", "Lead - Gemini"]) {
+    for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
+      const carbon = resolveRoute({
+        role,
+        stakes,
+        explicit: { provider: A, model: "gemini-4-carbon" },
+      });
+      assert.equal(carbon?.provider, A, `${role} ${stakes}`);
+      assert.equal(carbon?.model, "gemini-4-carbon", `${role} ${stakes}`);
+      assert.equal(carbon?.effort, "medium", `${role} ${stakes} gemini-4-carbon lead should default to medium`);
+
+      const neon = resolveRoute({
+        role,
+        stakes,
+        explicit: { provider: A, model: "gemini-4-neon" },
+      });
+      assert.equal(neon?.model, "gemini-4-neon", `${role} ${stakes}`);
+      assert.equal(neon?.effort, "high", `${role} ${stakes} gemini-4-neon lead should default to high`);
+    }
   }
 });

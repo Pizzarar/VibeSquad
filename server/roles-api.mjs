@@ -18,7 +18,7 @@ import { readCappedProviders } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { reviewableWriterFamilies } from "./review-eligibility.mjs";
 import { quotaSnapshot, disabledRoutes } from "./spawn-route.mjs";
-import { DEFAULT_PACK_PROFILES, getProfilesPath, loadProfiles, normalizeProfile, profilesFileBody } from "./profiles.mjs";
+import { DEFAULT_PACK_PROFILES, LEAD_GEMINI_EFFORT_POLICY, getProfilesPath, loadProfiles, normalizeProfile, profilesFileBody } from "./profiles.mjs";
 import { ROLE_EFFORT_POLICY, backupProfilesFile, buildRolesFromProfiles, loadRoles, migrateProfilesData, migrateProfilesFile, normalizeRole, normalizeRoles, roleKeyOf } from "./profiles-v2.mjs";
 import { ROLE_TABLE, isHiddenRole } from "./role-route.mjs";
 import { DEFAULT_TIER_LADDER, TIERS, cleanRung, loadTierLadder, routeProviderFamily, stakesLadderPath } from "./stakes-ladder.mjs";
@@ -249,7 +249,12 @@ export function saveProviderChain({ roles, providers }, profilesPath, lock) {
     throw httpError(409, "Cannot migrate profiles.json safely. Check its schema and roles before editing chains.");
   }
   const doc = migration.data;
-  const current = normalizeRoles(doc.roles, { profiles: doc.profiles, effortPolicy: doc.roleEffortPolicy });
+  const current = normalizeRoles(doc.roles, {
+    profiles: doc.profiles,
+    effortPolicy: doc.roleEffortPolicy,
+    leadGeminiEffortPolicy: doc.leadGeminiEffortPolicy,
+    leadGeminiRoleEffortPolicy: doc.leadGeminiRoleEffortPolicy,
+  });
   const before = {};
   const after = {};
   for (const rawKey of roles) {
@@ -295,7 +300,12 @@ export function saveRoles(patch, profilesPath) {
   }
   const parsed = readJson(path);
   // r2 M1: an unmarked file drops the retired Codex coordinator copy here, once; the write below stamps the marker.
-  const next = normalizeRoles(parsed.roles, { profiles: parsed.profiles, effortPolicy: parsed.roleEffortPolicy });
+  const next = normalizeRoles(parsed.roles, {
+    profiles: parsed.profiles,
+    effortPolicy: parsed.roleEffortPolicy,
+    leadGeminiEffortPolicy: parsed.leadGeminiEffortPolicy,
+    leadGeminiRoleEffortPolicy: parsed.leadGeminiRoleEffortPolicy,
+  });
   for (const [rawKey, raw] of Object.entries(patch)) {
     const key = roleKeyOf(rawKey);
     if (!ROLE_KEY_RE.test(key) || RESERVED_KEYS.has(key)) throw bad(`Role key "${rawKey}" is not allowed (a-z, 0-9 and -)`);
@@ -312,7 +322,19 @@ export function saveRoles(patch, profilesPath) {
     else delete role.providersExplicit;
     next[key] = role;
   }
-  writeSettingsAtomic(path, profilesFileBody({ ...parsed, schemaVersion: 2, roleEffortPolicy: ROLE_EFFORT_POLICY, roles: next }, parsed.profiles));
+  writeSettingsAtomic(
+    path,
+    profilesFileBody(
+      {
+        ...parsed,
+        schemaVersion: 2,
+        roleEffortPolicy: ROLE_EFFORT_POLICY,
+        leadGeminiRoleEffortPolicy: LEAD_GEMINI_EFFORT_POLICY,
+        roles: next,
+      },
+      parsed.profiles,
+    ),
+  );
   return next;
 }
 
@@ -376,10 +398,15 @@ export function saveLadder(patch, ladderPath = stakesLadderPath()) {
  * next list, so only role-mapped fields of old-name profiles count (custom profiles and model-only edits pass).
  */
 export function legacyProfilesConflict(nextProfiles, profilesPath) {
-  if (loadRoles(profilesPath).source !== "v2") return [];
+  const loaded = loadRoles(profilesPath);
+  if (loaded.source !== "v2") return [];
+  const policy = {
+    effortPolicy: loaded.effortPolicy,
+    leadGeminiEffortPolicy: loaded.leadGeminiEffortPolicy,
+  };
   const norm = (list) => (Array.isArray(list) ? list.map((p) => normalizeProfile(p)).filter(Boolean) : []);
-  const before = buildRolesFromProfiles(norm(loadProfiles(profilesPath, { autoSeed: false }).profiles)).roles;
-  const after = buildRolesFromProfiles(norm(nextProfiles)).roles;
+  const before = buildRolesFromProfiles(norm(loadProfiles(profilesPath, { autoSeed: false }).profiles), policy).roles;
+  const after = buildRolesFromProfiles(norm(nextProfiles), policy).roles;
   return Object.keys(before)
     .filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]))
     .map((k) => before[k]?.name ?? k);

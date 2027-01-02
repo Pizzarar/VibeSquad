@@ -1,5 +1,5 @@
 import { PREAMBLE } from "../server/conference-room.mjs";
-import { findProfileOrFallback, normalizeProfile } from "../server/profiles.mjs";
+import { findProfileOrFallback, normalizeProfile, upgradeLeadGeminiEffortDefault } from "../server/profiles.mjs";
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "../server/coordinator-profiles.mjs";
 import { MERGE_SUITE_GUIDANCE, OWNER_DECISION_GUIDANCE, PARALLEL_DISPATCH_GUIDANCE, REVIEW_REPAIR_GUIDANCE } from "../server/dispatch-guidance.mjs";
 import { leadContextNote } from "../server/lead-thresholds.mjs";
@@ -194,7 +194,11 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
       const wantModel = paseoProf.name === "Pre-check - Flash"
         ? "gemini-4-hydrogen-low"
         : paseoProf.model;
-      const wantThinking = paseoProf.name === "Pre-check - Flash" ? "low" : paseoProf.thinkingOptionId;
+      const wantThinking = paseoProf.name === "Pre-check - Flash"
+        ? "low"
+        : paseoProf.name === "Lead - Gemini"
+          ? "high"
+          : paseoProf.thinkingOptionId;
       assert.equal(vsSpawn.model, wantModel);
       assert.equal(vsSpawn.modeId, paseoProf.modeId);
       assert.equal(vsSpawn.thinkingOptionId, wantThinking);
@@ -1343,5 +1347,72 @@ test("idea-3057 M1+M3: loadProfiles Paseo import and merge run upgradePrecheckFl
     assert.equal(pre?.thinkingOptionId, "low");
   } finally {
     envMerge.cleanup();
+  }
+});
+
+test("neon-lead-high: built-in Lead - Gemini defaults to high, unmodified saved medium migrates idempotently, custom/other profiles stay unchanged", () => {
+  const builtinGemini = PACK.find((p) => p.name === "Lead - Gemini");
+  assert.deepEqual([builtinGemini.model, builtinGemini.thinkingOptionId], ["gemini-4-neon", "high"]);
+
+  // Non-lead Neon roles and non-Neon leads keep their existing defaults.
+  for (const name of ["Brainstorm - Gemini", "Review - Gemini", "Art Director - Gemini"]) {
+    const p = PACK.find((x) => x.name === name);
+    assert.deepEqual([p.model, p.thinkingOptionId], ["gemini-4-neon", "medium"], name);
+  }
+  assert.deepEqual([PACK.find((x) => x.name === "Lead - Claude").thinkingOptionId, PACK.find((x) => x.name === "Lead - Codex").thinkingOptionId, PACK.find((x) => x.name === "Lead - OpenCode").thinkingOptionId], ["medium", "medium", "high"]);
+
+  const env = makeTempEnv();
+  try {
+    const oldDefault = { ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium" };
+    const editedNotes = { ...builtinGemini, id: builtinGemini.id, name: "Lead - Gemini", model: "gemini-4-neon", thinkingOptionId: "medium", notes: "Owner customized notes" };
+    const customId = { ...builtinGemini, id: "custom_lead_gem_med", model: "gemini-4-neon", thinkingOptionId: "medium" };
+    const customMode = { ...builtinGemini, id: "custom_lead_gem_mode", modeId: "default", model: "gemini-4-neon", thinkingOptionId: "medium" };
+    const renamed = { ...builtinGemini, id: "custom_lead_gem_ren", name: "My Gemini Lead", model: "gemini-4-neon", thinkingOptionId: "medium" };
+    const explicitLow = { ...builtinGemini, id: "custom_lead_gem_low", model: "gemini-4-neon", thinkingOptionId: "low" };
+    const otherModel = { ...builtinGemini, id: "custom_lead_gem_carb", model: "gemini-4-carbon", thinkingOptionId: "medium" };
+
+    // Direct helper check: migrates only the unmodified built-in, and is idempotent on repeat.
+    const arr = [structuredClone(oldDefault), structuredClone(editedNotes), structuredClone(customId), structuredClone(customMode), structuredClone(renamed), structuredClone(explicitLow), structuredClone(otherModel)];
+    assert.equal(upgradeLeadGeminiEffortDefault(arr), true);
+    assert.equal(arr[0].thinkingOptionId, "high");
+    assert.equal(arr[1].thinkingOptionId, "medium", "edited notes preserved");
+    assert.equal(arr[2].thinkingOptionId, "medium", "custom ID preserved");
+    assert.equal(arr[3].thinkingOptionId, "medium", "custom modeId preserved");
+    assert.equal(arr[4].thinkingOptionId, "medium", "renamed profile preserved");
+    assert.equal(arr[5].thinkingOptionId, "low", "explicit low preserved");
+    assert.equal(arr[6].thinkingOptionId, "medium", "other model preserved");
+    assert.equal(upgradeLeadGeminiEffortDefault(arr), false, "second call is a no-op");
+
+    // End-to-end via loadProfiles persistence (only the single unmodified built-in row on disk).
+    mkdirSync(join(env.dir, ".vibesquad"), { recursive: true });
+    writeFileSync(env.profilesPath, JSON.stringify({ version: 1, profiles: [oldDefault] }), "utf8");
+    const first = loadProfiles(env.profilesPath, { paseoProfiles: [], autoSeed: false });
+    assert.equal(first.profiles[0].thinkingOptionId, "high");
+    const persisted = JSON.parse(readFileSync(env.profilesPath, "utf8")).profiles[0];
+    assert.equal(persisted.thinkingOptionId, "high");
+    const second = loadProfiles(env.profilesPath, { paseoProfiles: [], autoSeed: false });
+    assert.equal(second.profiles[0].thinkingOptionId, "high");
+
+    // H1 regression (rn-42805ebb2c1a): saving built-in Lead - Gemini back to medium (shipped notes & modeId) persists across reloads.
+    saveProfiles({ profile: { ...builtinGemini, thinkingOptionId: "medium" } }, env.profilesPath);
+    const reloadedMedium = loadProfiles(env.profilesPath, { paseoProfiles: [], autoSeed: false });
+    assert.equal(reloadedMedium.profiles[0].thinkingOptionId, "medium", "owner-saved medium persists after migration");
+    const persistedMedium = JSON.parse(readFileSync(env.profilesPath, "utf8"));
+    assert.equal(persistedMedium.profiles[0].thinkingOptionId, "medium");
+    assert.equal(persistedMedium.leadGeminiEffortPolicy, "neon-lead-high-0102");
+
+    // Saving directly onto an unstamped file also stamps and preserves medium on reload.
+    const env2 = makeTempEnv();
+    try {
+      mkdirSync(join(env2.dir, ".vibesquad"), { recursive: true });
+      writeFileSync(env2.profilesPath, JSON.stringify({ version: 1, profiles: [oldDefault] }), "utf8");
+      saveProfiles({ profiles: [oldDefault] }, env2.profilesPath);
+      const afterReload = loadProfiles(env2.profilesPath, { paseoProfiles: [], autoSeed: false });
+      assert.equal(afterReload.profiles[0].thinkingOptionId, "medium", "owner-saved medium on unstamped file persists across reload");
+    } finally {
+      env2.cleanup();
+    }
+  } finally {
+    env.cleanup();
   }
 });

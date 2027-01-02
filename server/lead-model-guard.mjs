@@ -6,7 +6,8 @@
 // re-checks every launch with it (runner/runner.mjs _start, setConfig) from the recorded pin label below.
 export const LEAD_HYDROGEN_RE = /^gemini-4-hydrogen(?:-|$)/i;
 export const LEAD_GEMINI_MODEL = "gemini-4-neon";
-export const LEAD_GEMINI_EFFORT = "medium";
+export const LEAD_GEMINI_EFFORT = "high";
+const HYDROGEN_PIN_FALLBACK_EFFORT = "medium";
 /** Hook-only, protected: the Hydrogen model the owner (or the Overlord) pinned on this Lead. Only the spawn hook (owner or
  * Overlord caller) and an owner config change (runner setConfig, admin, source != profile-enforce) write it. */
 export const LEAD_PIN_LABEL = "vs.lead-pin";
@@ -16,8 +17,8 @@ const bare = (model) => String(model ?? "").trim().split("/").pop() ?? "";
 /** @param {string} model */
 const prefixOf = (model) => (model.includes("/") ? model.slice(0, model.lastIndexOf("/") + 1) : "");
 /** @param {string} model gemini-4-hydrogen-<effort> carries its effort in the id. */
-const hydrogenEffort = (model, fallback = LEAD_GEMINI_EFFORT) =>
-  /-(low|medium|high)$/i.exec(model)?.[1]?.toLowerCase() ?? (String(fallback || "").trim().toLowerCase() || LEAD_GEMINI_EFFORT);
+const hydrogenEffort = (model, fallback = HYDROGEN_PIN_FALLBACK_EFFORT) =>
+  /-(low|medium|high)$/i.exec(model)?.[1]?.toLowerCase() ?? (String(fallback || "").trim().toLowerCase() || HYDROGEN_PIN_FALLBACK_EFFORT);
 
 export const isLeadHydrogen = (model) => LEAD_HYDROGEN_RE.test(bare(model));
 

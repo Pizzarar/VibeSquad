@@ -1,10 +1,11 @@
 // medium-all (owner 12-19 11:44 AM ET): Lead/Brainstorm and tierA writers resolve to medium; only tierA Review/UX Review stay high.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { pickModel } from "../runner/adapters/acp.mjs";
-import { loadRoles } from "../server/profiles-v2.mjs";
+import { buildRolesFromProfiles, loadRoles, migrateProfilesData, normalizeRoles } from "../server/profiles-v2.mjs";
+import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { AGY_CLAUDE_FAMILY, PROVIDERS, resolveModelRequest } from "../server/provider-registry.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
 import { saveRoles } from "../server/roles-api.mjs";
@@ -18,9 +19,10 @@ const HERMETIC = { routingModes: {}, caps: [], advertisedModels: {} };
 const route = (role, stakes, pool, opts) => resolveRoute({ role, stakes, lane: "feat", ...HERMETIC, explicit: { provider: pool } }, opts);
 const eff = (role, stakes, pool) => route(role, stakes, pool).effort;
 
-test("lead and brainstorm resolve medium on every pool, at normal and tierA stakes", () => {
+test("lead and brainstorm resolve medium on every pool except Neon lead (high), at normal and tierA stakes", () => {
   for (const pool of POOLS) for (const role of ["lead", "brainstorm"]) for (const stakes of ["normal", "tierA-security", "tierA-invariant"]) {
-    assert.equal(eff(role, stakes, pool), "medium", `${role}/${stakes}/${pool}`);
+    const want = role === "lead" && pool === "antigravity-cli" ? "high" : "medium";
+    assert.equal(eff(role, stakes, pool), want, `${role}/${stakes}/${pool}`);
   }
 });
 
@@ -84,11 +86,11 @@ test("launch: Neon with every variant advertised launches the variant of the rou
       assert.equal(r.model, "gemini-4-neon");
       assert.equal(pickModel(r.model, adv, r.effort), `gemini-4-neon-${r.effort}`, `${role}/${stakes}`);
     }
-    // idea-3109: Lead on Gemini is Neon at medium (hydrogen only via an explicit owner pin).
+    // idea-3109 + neon-lead-high: Lead on Gemini is Neon at high (hydrogen only via an explicit owner pin).
     const leadRoute = route("lead", stakes, "antigravity-cli");
     assert.equal(leadRoute.model, "gemini-4-neon");
-    assert.equal(leadRoute.effort, "medium");
-    assert.equal(pickModel(leadRoute.model, adv, leadRoute.effort), "gemini-4-neon-medium");
+    assert.equal(leadRoute.effort, "high");
+    assert.equal(pickModel(leadRoute.model, adv, leadRoute.effort), "gemini-4-neon-high");
   }
   // No effort keeps the old medium-first pick; an effort the catalog lacks is unavailable, never another effort (r2 H1).
   assert.equal(pickModel("gemini-4-neon", adv), "gemini-4-neon-medium");
@@ -148,9 +150,13 @@ test("saved v2 modes: a genuine user effort still wins", () => {
   assert.equal(route("brainstorm", "normal", "codex", { roles }).effort, "low");
 });
 
-test("mechanical stakes never resolve high for any role", () => {
+test("mechanical stakes never resolve high for any role except Neon lead (never downshifts)", () => {
   for (const pool of POOLS) for (const role of ["implement", "planner", "review", "ux-review", "lead", "brainstorm"]) {
-    assert.notEqual(eff(role, "mechanical", pool), "high", `${role}/${pool}`);
+    if (role === "lead" && pool === "antigravity-cli") {
+      assert.equal(eff(role, "mechanical", pool), "high", `${role}/${pool}`);
+    } else {
+      assert.notEqual(eff(role, "mechanical", pool), "high", `${role}/${pool}`);
+    }
   }
 });
 
@@ -263,6 +269,376 @@ test("saved v2 modes: a save that leaves a stale retired default untouched still
   saveRoles({ implement: { prompt: "x" } }, path);
   assert.equal(loadRoles(path).roles.lead.modes.codex.effort, "medium");
   assert.equal(route("lead", "normal", "codex", { roles: loadRoles(path).roles }).effort, "medium");
+});
+
+test("saved v2 modes: medium-all-1219 keeps explicit Codex high while migrating stale Gemini lead medium to high; new save keeps Gemini lead medium", () => {
+  const dir = mkdtempSync(join(TMP, "neon-lead-high-save-"));
+  const path = join(dir, "profiles.json");
+  writeFileSync(path, JSON.stringify({
+    schemaVersion: 2,
+    roleEffortPolicy: "medium-all-1219",
+    profiles: [],
+    roles: {
+      lead: {
+        name: "Lead",
+        modes: {
+          codex: { modeId: "default", effort: "high" },
+          "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Lead - Gemini" },
+        },
+      },
+      brainstorm: {
+        name: "Brainstorm",
+        modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Brainstorm - Gemini" } },
+      },
+    },
+  }));
+  const before = loadRoles(path).roles;
+  assert.equal(before.lead.modes.codex.effort, "high", "explicit Codex high saved under medium-all-1219 stays high");
+  assert.equal(before.lead.modes["antigravity-cli"].effort, "high", "stale Gemini lead medium migrates to high");
+  assert.equal(before.brainstorm.modes["antigravity-cli"].effort, "medium", "Brainstorm - Gemini stays medium");
+  assert.equal(route("lead", "normal", "antigravity-cli", { roles: before }).effort, "high");
+
+  // Once saved under neon-lead-high-0102, an explicit Gemini lead medium survives reload.
+  saveRoles({ lead: { modes: { codex: { modeId: "default", effort: "high" }, "antigravity-cli": { modeId: "accept-edits", effort: "medium" } } } }, path);
+  const after = loadRoles(path).roles;
+  assert.equal(after.lead.modes["antigravity-cli"].effort, "medium");
+  assert.equal(route("lead", "normal", "antigravity-cli", { roles: after }).effort, "medium");
+  assert.equal(after.lead.modes.codex.effort, "high");
+});
+
+test("H2 regression (rn-42805ebb2c1a): custom-ID, custom-notes, and custom-prompt Lead - Gemini overrides stay medium in v1/v2 migration", () => {
+  const builtinGemini = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const customId = { ...builtinGemini, id: "custom_lead_gem_med", model: "gemini-4-neon", thinkingOptionId: "medium" };
+  const customNotes = { ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium", notes: "Owner customized Lead Gemini notes" };
+
+  // 1) Custom-ID Lead - Gemini stays medium in v1 buildRolesFromProfiles, migrateProfilesData, loadRoles, and normalizeRoles.
+  const builtCustomId = buildRolesFromProfiles([customId]).roles;
+  assert.equal(builtCustomId.lead.modes["antigravity-cli"].effort, "medium");
+  const migCustomId = migrateProfilesData({ version: 1, profiles: [customId] });
+  assert.equal(migCustomId.data.roles.lead.modes["antigravity-cli"].effort, "medium");
+  const normCustomId = normalizeRoles(migCustomId.data.roles, { profiles: migCustomId.data.profiles });
+  assert.equal(normCustomId.lead.modes["antigravity-cli"].effort, "medium");
+
+  const dir = mkdtempSync(join(TMP, "neon-lead-h2-"));
+  const customIdPath = join(dir, "custom-id.json");
+  writeFileSync(customIdPath, JSON.stringify({ version: 1, profiles: [customId] }));
+  assert.equal(loadRoles(customIdPath).roles.lead.modes["antigravity-cli"].effort, "medium");
+  writeFileSync(customIdPath, JSON.stringify(migCustomId.data));
+  assert.equal(loadRoles(customIdPath).roles.lead.modes["antigravity-cli"].effort, "medium");
+
+  // 2) Built-in Lead - Gemini with custom notes stays medium across v1, v2 migration, loadRoles, and normalizeRoles.
+  const builtCustomNotes = buildRolesFromProfiles([customNotes]).roles;
+  assert.equal(builtCustomNotes.lead.modes["antigravity-cli"].effort, "medium");
+  const migCustomNotes = migrateProfilesData({ version: 1, profiles: [customNotes] });
+  assert.equal(migCustomNotes.data.roles.lead.modes["antigravity-cli"].effort, "medium");
+  const normCustomNotes = normalizeRoles(migCustomNotes.data.roles, { profiles: migCustomNotes.data.profiles });
+  assert.equal(normCustomNotes.lead.modes["antigravity-cli"].effort, "medium");
+  const customNotesPath = join(dir, "custom-notes.json");
+  writeFileSync(customNotesPath, JSON.stringify(migCustomNotes.data));
+  assert.equal(loadRoles(customNotesPath).roles.lead.modes["antigravity-cli"].effort, "medium");
+
+  // 3) Existing v2 lead role saved under medium-all-1219 with a custom prompt keeps medium.
+  const customPromptPath = join(dir, "custom-prompt.json");
+  writeFileSync(customPromptPath, JSON.stringify({
+    schemaVersion: 2,
+    roleEffortPolicy: "medium-all-1219",
+    profiles: [],
+    roles: {
+      lead: {
+        name: "Lead",
+        prompt: "Owner custom lead prompt",
+        modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Lead - Gemini" } },
+      },
+    },
+  }));
+  assert.equal(loadRoles(customPromptPath).roles.lead.modes["antigravity-cli"].effort, "medium");
+  // Per-mode custom prompt also keeps medium even if role prompt is a shipped note.
+  const customModePrompt = normalizeRoles({
+    lead: {
+      name: "Lead",
+      prompt: builtinGemini.notes,
+      modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", prompt: "Mode-specific custom prompt", from: "Lead - Gemini" } },
+    },
+  }, { effortPolicy: "medium-all-1219" });
+  assert.equal(customModePrompt.lead.modes["antigravity-cli"].effort, "medium");
+});
+
+test("H2 regression (rn-51980ef62570): saving medium on medium-all-1219 v2 lead with shipped prompt and mode stamps leadGeminiRoleEffortPolicy and reloads medium", async () => {
+  const { handleRolesApi } = await import("../server/roles-api.mjs");
+  const { loadProfiles } = await import("../server/profiles.mjs");
+  const builtinGemini = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const dir = mkdtempSync(join(TMP, "neon-lead-h2-save-"));
+  const path = join(dir, "profiles.json");
+  const ladderPath = join(dir, "stakes-ladder.json");
+  writeFileSync(path, JSON.stringify({
+    schemaVersion: 2,
+    roleEffortPolicy: "medium-all-1219",
+    profiles: [{ ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium" }],
+    roles: {
+      lead: {
+        name: "Lead",
+        prompt: builtinGemini.notes,
+        modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Lead - Gemini" } },
+      },
+    },
+  }));
+  let reply;
+  await handleRolesApi(
+    { method: "PUT" },
+    {},
+    {
+      profilesPath: path,
+      ladderPath,
+      readBody: async () => ({
+        roles: {
+          lead: {
+            name: "Lead",
+            prompt: builtinGemini.notes,
+            modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Lead - Gemini" } },
+          },
+        },
+      }),
+      sendJson: (_res, status, body) => { reply = { status, body }; },
+    },
+  );
+  assert.equal(reply.status, 200);
+  const onDisk = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(onDisk.roleEffortPolicy, "neon-lead-high-0102");
+  assert.equal(onDisk.leadGeminiRoleEffortPolicy, "neon-lead-high-0102");
+  assert.equal(onDisk.leadGeminiEffortPolicy, undefined);
+  assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "medium");
+  assert.equal(reply.body.roles.lead.modes["antigravity-cli"].effort, "medium");
+  assert.equal(route("lead", "normal", "antigravity-cli", { roles: loadRoles(path).roles }).effort, "medium");
+  // v1 migration stays independent until v1 itself is saved or migrated.
+  assert.equal(
+    loadProfiles(path, { autoSeed: false, paseoProfiles: [] }).profiles.find((p) => p.name === "Lead - Gemini").thinkingOptionId,
+    "high",
+  );
+  const afterV1 = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(afterV1.leadGeminiEffortPolicy, "neon-lead-high-0102");
+  assert.equal(afterV1.leadGeminiRoleEffortPolicy, "neon-lead-high-0102");
+  assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "medium");
+});
+
+test("H1 regression (rn-bffe73a090fd): decoupled v1 and v2 migration stamps never suppress each other in either order", async () => {
+  const { handleRolesApi } = await import("../server/roles-api.mjs");
+  const { loadProfiles } = await import("../server/profiles.mjs");
+  const builtinGemini = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const builtinBrainstorm = DEFAULT_PACK_PROFILES.find((p) => p.name === "Brainstorm - Gemini");
+  const makeMediumAllFixture = (prefix) => {
+    const dir = mkdtempSync(join(TMP, prefix));
+    const path = join(dir, "profiles.json");
+    const ladderPath = join(dir, "stakes-ladder.json");
+    writeFileSync(path, JSON.stringify({
+      schemaVersion: 2,
+      roleEffortPolicy: "medium-all-1219",
+      profiles: [
+        { ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium" },
+        { ...builtinBrainstorm },
+      ],
+      roles: {
+        lead: {
+          name: "Lead",
+          prompt: builtinGemini.notes,
+          modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Lead - Gemini" } },
+        },
+        brainstorm: {
+          name: "Brainstorm",
+          prompt: builtinBrainstorm.notes,
+          modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Brainstorm - Gemini" } },
+        },
+      },
+    }));
+    return { path, ladderPath };
+  };
+
+  // (a) Open Profiles first -> v1 upgrades to high, AND subsequent loadRoles() resolves v2 lead to high (not medium).
+  {
+    const { path } = makeMediumAllFixture("neon-lead-h1-a-");
+    const loadedV1 = loadProfiles(path, { autoSeed: false, paseoProfiles: [] });
+    assert.equal(loadedV1.profiles.find((p) => p.name === "Lead - Gemini").thinkingOptionId, "high");
+    const onDisk = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(onDisk.leadGeminiEffortPolicy, "neon-lead-high-0102");
+    assert.equal(onDisk.leadGeminiRoleEffortPolicy, undefined);
+    const loadedV2 = loadRoles(path);
+    assert.equal(loadedV2.roles.lead.modes["antigravity-cli"].effort, "high");
+    assert.equal(route("lead", "normal", "antigravity-cli", { roles: loadedV2.roles }).effort, "high");
+  }
+
+  // (b) Save ONLY brainstorm first -> v2 lead stays high, AND subsequent loadProfiles() upgrades v1 Lead - Gemini to high.
+  {
+    const { path, ladderPath } = makeMediumAllFixture("neon-lead-h1-b-");
+    let reply;
+    await handleRolesApi(
+      { method: "PUT" },
+      {},
+      {
+        profilesPath: path,
+        ladderPath,
+        readBody: async () => ({
+          roles: {
+            brainstorm: {
+              name: "Brainstorm",
+              prompt: builtinBrainstorm.notes,
+              modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Brainstorm - Gemini" } },
+            },
+          },
+        }),
+        sendJson: (_res, status, body) => { reply = { status, body }; },
+      },
+    );
+    assert.equal(reply.status, 200);
+    const afterSave = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(afterSave.roleEffortPolicy, "neon-lead-high-0102");
+    assert.equal(afterSave.leadGeminiRoleEffortPolicy, "neon-lead-high-0102");
+    assert.equal(afterSave.leadGeminiEffortPolicy, undefined);
+    assert.equal(route("lead", "normal", "antigravity-cli", { roles: loadRoles(path).roles }).effort, "high");
+    const loadedV1 = loadProfiles(path, { autoSeed: false, paseoProfiles: [] });
+    assert.equal(loadedV1.profiles.find((p) => p.name === "Lead - Gemini").thinkingOptionId, "high");
+    const afterV1 = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(afterV1.leadGeminiEffortPolicy, "neon-lead-high-0102");
+    assert.equal(afterV1.leadGeminiRoleEffortPolicy, "neon-lead-high-0102");
+  }
+
+  // (c) Pure v1 file with stamped medium migrates to v2 keeping medium AND stamps leadGeminiRoleEffortPolicy.
+  {
+    const dir = mkdtempSync(join(TMP, "neon-lead-h1-c-"));
+    const path = join(dir, "profiles.json");
+    const v1Doc = {
+      version: 1,
+      leadGeminiEffortPolicy: "neon-lead-high-0102",
+      profiles: [{ ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium" }],
+    };
+    const mig = migrateProfilesData(v1Doc);
+    assert.equal(mig.ok, true);
+    assert.equal(mig.data.leadGeminiEffortPolicy, "neon-lead-high-0102");
+    assert.equal(mig.data.leadGeminiRoleEffortPolicy, "neon-lead-high-0102");
+    writeFileSync(path, JSON.stringify(mig.data));
+    assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "medium");
+    assert.equal(route("lead", "normal", "antigravity-cli", { roles: loadRoles(path).roles }).effort, "medium");
+  }
+});
+
+test("H1 regression (rn-a56692f89615): medium-all-1219 file with legacy gemini-4-hydrogen-medium Lead upgrades to high in both orders", async () => {
+  const { handleRolesApi } = await import("../server/roles-api.mjs");
+  const { loadProfiles } = await import("../server/profiles.mjs");
+  const builtinGemini = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const builtinBrainstorm = DEFAULT_PACK_PROFILES.find((p) => p.name === "Brainstorm - Gemini");
+  const makeHydrogenFixture = (prefix, overrides = {}) => {
+    const dir = mkdtempSync(join(TMP, prefix));
+    const path = join(dir, "profiles.json");
+    const ladderPath = join(dir, "stakes-ladder.json");
+    writeFileSync(path, JSON.stringify({
+      schemaVersion: 2,
+      roleEffortPolicy: "medium-all-1219",
+      profiles: [
+        { ...builtinGemini, model: "gemini-4-hydrogen-medium", thinkingOptionId: "medium", ...overrides },
+        { ...builtinBrainstorm },
+      ],
+      roles: {
+        lead: {
+          name: "Lead",
+          prompt: builtinGemini.notes,
+          modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Lead - Gemini" } },
+        },
+        brainstorm: {
+          name: "Brainstorm",
+          prompt: builtinBrainstorm.notes,
+          modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Brainstorm - Gemini" } },
+        },
+      },
+    }));
+    return { path, ladderPath };
+  };
+
+  // (a) Opening Profiles first yields v2 Lead high.
+  {
+    const { path } = makeHydrogenFixture("neon-lead-h1-hydro-a-");
+    const loadedV1 = loadProfiles(path, { autoSeed: false, paseoProfiles: [] });
+    const leadV1 = loadedV1.profiles.find((p) => p.name === "Lead - Gemini");
+    assert.equal(leadV1.model, "gemini-4-neon");
+    assert.equal(leadV1.thinkingOptionId, "high");
+    assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "high");
+  }
+
+  // (b) Saving only Brainstorm first also upgrades v2 Lead to high (does not freeze stale medium).
+  {
+    const { path, ladderPath } = makeHydrogenFixture("neon-lead-h1-hydro-b-");
+    let reply;
+    await handleRolesApi(
+      { method: "PUT" },
+      {},
+      {
+        profilesPath: path,
+        ladderPath,
+        readBody: async () => ({
+          roles: {
+            brainstorm: {
+              name: "Brainstorm",
+              prompt: builtinBrainstorm.notes,
+              modes: { "antigravity-cli": { modeId: "accept-edits", effort: "medium", from: "Brainstorm - Gemini" } },
+            },
+          },
+        }),
+        sendJson: (_res, status, body) => { reply = { status, body }; },
+      },
+    );
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body.roles.lead.modes["antigravity-cli"].effort, "high");
+    assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "high");
+    const loadedV1 = loadProfiles(path, { autoSeed: false, paseoProfiles: [] });
+    const leadV1 = loadedV1.profiles.find((p) => p.name === "Lead - Gemini");
+    assert.equal(leadV1.model, "gemini-4-neon");
+    assert.equal(leadV1.thinkingOptionId, "high");
+    assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "high");
+  }
+
+  // (c) Modified legacy hydrogen profile (custom id or custom notes) keeps v2 Lead at medium.
+  for (const [label, overrides] of [
+    ["custom-id", { id: "custom_lead_hydro" }],
+    ["custom-notes", { notes: "Owner customized hydrogen notes" }],
+    ["low-effort", { thinkingOptionId: "low" }],
+  ]) {
+    const { path } = makeHydrogenFixture(`neon-lead-h1-hydro-${label}-`, overrides);
+    assert.equal(loadRoles(path).roles.lead.modes["antigravity-cli"].effort, "medium", label);
+  }
+});
+
+test("M2 regression (rn-a56692f89615): unmarked partial v2 file synthesizing missing lead drops retired Codex high to medium", () => {
+  const builtinCodex = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Codex");
+  const builtinGemini = DEFAULT_PACK_PROFILES.find((p) => p.name === "Lead - Gemini");
+  const dir = mkdtempSync(join(TMP, "neon-lead-m2-partial-"));
+  const unmarkedPath = join(dir, "unmarked.json");
+  writeFileSync(unmarkedPath, JSON.stringify({
+    schemaVersion: 2,
+    profiles: [
+      { ...builtinCodex, modeId: "default", thinkingOptionId: "high" },
+      { ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium" },
+    ],
+    roles: {
+      brainstorm: { name: "Brainstorm", modes: { codex: { modeId: "default", effort: "medium" } } },
+    },
+  }));
+  const unmarked = loadRoles(unmarkedPath).roles;
+  assert.equal(unmarked.lead.modes.codex.effort, "medium", "retired Codex high drops to medium");
+  assert.equal(unmarked.lead.modes["antigravity-cli"].effort, "high", "unmodified Gemini Neon medium upgrades to high");
+
+  // With v1 leadGeminiEffortPolicy stamped, Codex retired high still drops to medium while Gemini medium is preserved.
+  const stampedGeminiPath = join(dir, "stamped-gemini.json");
+  writeFileSync(stampedGeminiPath, JSON.stringify({
+    schemaVersion: 2,
+    leadGeminiEffortPolicy: "neon-lead-high-0102",
+    profiles: [
+      { ...builtinCodex, modeId: "default", thinkingOptionId: "high" },
+      { ...builtinGemini, model: "gemini-4-neon", thinkingOptionId: "medium" },
+    ],
+    roles: {
+      brainstorm: { name: "Brainstorm", modes: { codex: { modeId: "default", effort: "medium" } } },
+    },
+  }));
+  const stamped = loadRoles(stampedGeminiPath).roles;
+  assert.equal(stamped.lead.modes.codex.effort, "medium", "retired Codex high still drops to medium");
+  assert.equal(stamped.lead.modes["antigravity-cli"].effort, "medium", "v1-stamped Gemini medium stays medium");
 });
 
 test("idea-3086: resolveModelRequest honors requested thinkingOptionId over exact match for bracketed model IDs", () => {
