@@ -6914,7 +6914,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (matchedProfile.modeId) next.modeId = matchedProfile.modeId;
           else if (dropCallerFields) delete next.modeId;
           if (effectiveProfile.thinkingOptionId) next.thinkingOptionId = effectiveProfile.thinkingOptionId;
-          else if (dropCallerFields) delete next.thinkingOptionId;
+          else if (dropCallerFields || legacyFailedOver || derivedFields.includes("thinking")) delete next.thinkingOptionId;
           if (matchedProfile.featureValues && Object.keys(matchedProfile.featureValues).length > 0) {
             next.featureValues = { ...(next.featureValues ?? {}), ...matchedProfile.featureValues };
           }
@@ -7046,11 +7046,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }) ||
             "";
           const keepModel =
-            ladderActive && sameProvider && !roleRoute?.explicitCapped && !callerModelCapped && Boolean(callerModel) &&
+            ladderActive && sameProvider && !legacyFailedOver && !roleRoute?.explicitCapped && !callerModelCapped && Boolean(callerModel) &&
             availableSpawnModel(finalFamily, callerModel, callerPinEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
           const keepEffort =
             ladderActive &&
             sameProvider &&
+            !legacyFailedOver &&
             Boolean(callerEffort) &&
             !(roleRoute && callerEffort === String(roleRoute.profile.thinkingOptionId ?? ""));
           const admittedLeadEffort =
@@ -7074,7 +7075,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const legacyExplicitEffort =
             keepEffort ||
             legacyLeadExplicitEffort ||
-            (Boolean(legacyPinnedModel) && sameProvider && Boolean(callerEffort));
+            (Boolean(legacyPinnedModel) && sameProvider && !legacyFailedOver && Boolean(callerEffort));
           // Role routes: the tier ladder already applied the stakes (resolveRoute), so the old per-stakes ladder is skipped.
           const route = roleRoute
             ? {

@@ -268,6 +268,7 @@ test("O3: spinUpOverlord uses the registry Lead profile, bumps ord, and refuses 
   const v = view([withCwd(member("buddy", "brainstorm"), "C:/hub"), { ...member("old", "lead", { status: "closed" }), agent: { ...member("old", "lead").agent, status: "closed", labels: { lane: "sq1", ord: "3" } } }]);
   let req;
   await spinUpOverlord(v, { spawn: async (r) => ((req = r), { id: "x" }), profile: overlordProfile(v, profileState, "Lead - Gemini") });
+  assert.equal(req.labels["vs.profile-derived"], "model,thinking");
   assert.equal(req.provider, "antigravity-cli");
   assert.equal(req.labels.ord, "4");
   await assert.rejects(() => spinUpOverlord(view([member("buddy", "brainstorm")]), { spawn: async () => ({ id: "x" }), profile }), /No project folder found/);

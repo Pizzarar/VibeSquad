@@ -1797,7 +1797,7 @@ test("idea-3109 r11 H1: UI default Overlord launch (skyZonesLogic Lead - Claude 
         profile: leadClaude,
         spawn: async (req) => {
           assert.equal(req.model, "claude-opus-5-5", tag);
-          assert.equal(req.labels["vs.profile-derived"], "model", tag);
+          assert.equal(req.labels["vs.profile-derived"], leadClaude.thinkingOptionId ? "model,thinking" : "model", tag);
           const { labels, prompt: _p, approvalPolicy: _a, sandbox: _s, shareMcp: _m, ...config } = req;
           out = await h.spawn(config, { labels, env: spawnEnvFor(labels, req.provider) })
             .catch((e) => assert.fail(`${tag}: ${e.code} ${e.message}`));
@@ -2815,4 +2815,101 @@ test("H1 regression (rn-934ed9735b76): explicit caller medium effort beats stock
       }
     }, profiles)();
   }
+});
+
+test("H1 regression (rn-eac8b88d8fb9): same-provider Carbon medium -> Neon high failover does not reapply caller medium at Tier A", async (t) => {
+  t.after(clearModelProbeCache);
+  await probeModelLists({
+    refresh: true,
+    resolveImpl: (command) => ({ file: command, args: [] }),
+    execImpl: (file, _args, _options, callback) => {
+      if (String(file).includes("agy") || String(file).includes("antigravity")) {
+        return callback(null, "gemini-4-neon-high\tGemini 4 Neon High\n");
+      }
+      return callback(null, "");
+    },
+  });
+  const savedCarbonProfiles = USER_PROFILES.map((p) =>
+    p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-carbon", thinkingOptionId: "medium", notes: "Saved Carbon" } : p,
+  );
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      for (const stakes of ["normal", "mechanical", "tierA-security", "tierA-invariant"]) {
+        const out = await h.spawn(
+          { provider: A, thinkingOptionId: "medium" },
+          { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) },
+        );
+        assert.deepEqual(landed(out), row(A, "gemini-4-neon", "high", "accept-edits"), `carbon->neon high stakes=${stakes}`);
+        assert.equal(out.labels.profile, "Lead - Gemini", `carbon->neon profile stakes=${stakes}`);
+      }
+    } finally {
+      h.stop();
+    }
+  }, savedCarbonProfiles)();
+});
+
+test("M1 regression (rn-eac8b88d8fb9): Start Overlord marks cached profile effort as profile-derived so server-saved high wins", async (t) => {
+  t.after(clearModelProbeCache);
+  await probeModelLists({
+    refresh: true,
+    resolveImpl: (command) => ({ file: command, args: [] }),
+    execImpl: (file, _args, _options, callback) => {
+      if (String(file).includes("agy") || String(file).includes("antigravity")) {
+        return callback(null, "gemini-4-neon-medium\tGemini 4 Neon Medium\ngemini-4-neon-high\tGemini 4 Neon High\n");
+      }
+      return callback(null, "");
+    },
+  });
+  const savedHighProfiles = USER_PROFILES.map((p) =>
+    p.name === "Lead - Gemini" ? { ...p, model: "gemini-4-neon", thinkingOptionId: "high", notes: "Saved high" } : p,
+  );
+  const cachedMediumProfile = {
+    name: "Lead - Gemini",
+    provider: A,
+    model: "gemini-4-neon",
+    modeId: "accept-edits",
+    thinkingOptionId: "medium",
+    owner: true,
+  };
+  const hubView = {
+    team: { id: "vibesquad", name: "VibeSquad", color: "#fff", lanes: [] },
+    lanes: [],
+    members: [{
+      agent: { id: "buddy", title: "buddy", status: "idle", updatedAt: "2026-12-21T00:00:00Z", archivedAt: null, labels: { lane: "vibesquad" }, createdAt: "2026-12-21T00:00:00Z", cwd: CWD },
+      attention: null, kind: "brainstorm", agentType: "brainstorm", laneId: "vibesquad",
+    }],
+  };
+  await withEnv(async ({ profilesPath }) => {
+    const existing = JSON.parse(readFileSync(profilesPath, "utf8"));
+    writeFileSync(profilesPath, JSON.stringify({ ...existing, leadGeminiEffortPolicy: "neon-lead-high-0102" }), "utf8");
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      let out;
+      await spinUpOverlord(hubView, {
+        profile: cachedMediumProfile,
+        spawn: async (req) => {
+          assert.equal(req.thinkingOptionId, "medium");
+          assert.equal(req.labels["vs.profile-derived"], "model,thinking");
+          const { labels, prompt: _p, approvalPolicy: _a, sandbox: _s, shareMcp: _m, ...config } = req;
+          out = await h.spawn(config, { labels, env: spawnEnvFor(labels, req.provider) });
+          return { id: "overlord-m1" };
+        },
+      });
+      assert.deepEqual(landed(out), row(A, "gemini-4-neon", "high", "accept-edits"));
+      assert.equal(out.labels.profile, "Lead - Gemini");
+
+      // Genuine explicit caller medium (without thinking in vs.profile-derived) is still respected.
+      const explicit = await h.spawn(
+        { provider: A, model: "gemini-4-neon", thinkingOptionId: "medium", title: "Overlord" },
+        { labels: LABELS("Lead - Gemini", { role: "lead", "vs.profile-derived": "model" }) },
+      );
+      assert.deepEqual(landed(explicit), row(A, "gemini-4-neon", "medium", "accept-edits"));
+      assert.equal(explicit.labels.profile, "Lead - Gemini");
+    } finally {
+      h.stop();
+    }
+  }, savedHighProfiles)();
 });

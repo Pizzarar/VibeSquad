@@ -199,10 +199,12 @@ async function doSpinUp(view: TeamView, hub: Pin, deps: Parameters<typeof spinUp
   const p = deps.profile;
   if (!p) throw new Error("No active Lead provider");
   const squad = view.team.id;
-  // idea-3109 r11 H1: the model is the Lead profile's own default, not a user pick. `vs.profile-derived` keeps the spawn hook
-  // from treating it as an explicit pin, so an `off`/manual-only default model fails over (Opus -> Sol -> Neon).
+  // idea-3109 r11 H1 / rn-eac8b88d8fb9 M1: model and thinking are the Lead profile's own defaults, not user picks.
+  // `vs.profile-derived` keeps the spawn hook from treating them as explicit pins, so an `off`/manual-only default model
+  // fails over (Opus -> Sol -> Neon) and a stale cached effort does not override the server-saved profile effort.
+  const derived = ["model", ...(p.thinkingOptionId ? ["thinking"] : [])].join(",");
   const labels: Record<string, string> = {
-    team: squad, lane, lead: lane, role: "lead", profile: p.name, ord: String(ord), "vs.profile-derived": "model",
+    team: squad, lane, lead: lane, role: "lead", profile: p.name, ord: String(ord), "vs.profile-derived": derived,
     ...(p.auto ? { [LEAD_PROFILE_AUTO_LABEL]: "1" } : p.owner ? { [LEAD_PROFILE_OWNER_LABEL]: "1" } : {}),
     ...(p.auto && p.wanted ? { [LEAD_FAILOVER_FROM_LABEL]: p.wanted } : {}),
   };
