@@ -2487,10 +2487,11 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
     assert.ok(metricLines(env.vsHome).some(t => t.startsWith(metrics) && paths.every(p => t.includes(p))), metricLines(env.vsHome).join("\n"));
     assert.ok(out.config.systemPrompt.includes(base + ".." + tip));
     const { commandVerdict } = await import("../cli/vs.mjs");
+    const ordinaryChain = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
     const run = async (changes = {}, record = out.config, roster = agents, hash = tip) => {
       let err = "";
       const backend = {
-        fetchAgent: async () => ({ agent: { ...record, title: "Review", labels: { ...labels, ...changes } } }),
+        fetchAgent: async () => ({ agent: { ...record, title: "Review", chainProvenance: ordinaryChain, labels: { ...labels, ...changes } } }),
         fetchAgentTimeline: async () => ({ entries: [{ item: { type: "assistant_message", text: "PASS 0/0/0 " + hash } }] }),
         listAgents: async () => roster,
       };
@@ -2588,11 +2589,12 @@ test("W3: a post-merge review uses the full fork and rejects a narrowed range", 
     assert.equal(out.labels["vs.review-tip"], tip);
     assert.equal(out.labels["vs.review-writers"], "claude+gemini");
     assert.equal(out.labels.reviewRange, undefined);
-    await verifyReview(repo, tip, { ...out.config, labels: out.labels }, async () => agents);
+    const ordinaryChain = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
+    await verifyReview(repo, tip, { ...out.config, labels: out.labels, chainProvenance: ordinaryChain }, async () => agents);
     // Solid62 M2: the hook-only delta evidence stamp is never Tier A, even with a full-fork base/tip stamp.
-    await assert.rejects(() => verifyReview(repo, tip, { ...out.config, labels: { ...out.labels, "vs.review-evidence": "delta" } },
+    await assert.rejects(() => verifyReview(repo, tip, { ...out.config, labels: { ...out.labels, "vs.review-evidence": "delta" }, chainProvenance: ordinaryChain },
       async () => agents), /full-promise review/);
-    const narrowed = { ...out.config, labels: { ...out.labels, "vs.review-base": geminiSha } };
+    const narrowed = { ...out.config, labels: { ...out.labels, "vs.review-base": geminiSha }, chainProvenance: ordinaryChain };
     await assert.rejects(() => verifyReview(repo, tip, narrowed, async () => agents), /verifiable full branch base/);
     await assert.rejects(() => spawn(`${tip}..${tip}`), /verifiable full branch base/);
     evGit(repo, ["update-ref", "refs/remotes/origin/master", tip]);
@@ -2758,7 +2760,8 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     assert.ok(out.config.systemPrompt.includes(base + ".." + tip));
     assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver used mode=waived family=claude")));
     await assert.rejects(spawn(), refusal);
-    const reviewer = { ...out.config, labels: out.labels, id: out.id };
+    const ordinaryChain = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
+    const reviewer = { ...out.config, labels: out.labels, id: out.id, chainProvenance: ordinaryChain };
     await h.created(reviewer);
     await h.created(reviewer);
     assert.equal(cards.length, 1);
@@ -2801,7 +2804,8 @@ test("idea-2739: waived UX Review spends one branch grant and queues one spot-ch
     assert.equal(out.labels["vs.review-tip"], evGit(repo, ["rev-parse", "HEAD"]));
     assert.equal(out.labels["vs.review-base"], evGit(repo, ["rev-parse", "master"]));
     await assert.rejects(spawn(), REFUSED);
-    const reviewer = { ...out.config, labels: out.labels, id: out.id };
+    const ordinaryChain = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
+    const reviewer = { ...out.config, labels: out.labels, id: out.id, chainProvenance: ordinaryChain };
     const { isReviewerAgent } = await import("../server/verdict.mjs");
     assert.equal(isReviewerAgent(reviewer), false);
     await h.created(reviewer);
@@ -3283,8 +3287,9 @@ test("idea-2990: post-merge UX Review of an FF-landed tip succeeds at stakes=nor
       }),
       { code: "REVIEW_WAITS_WRITER_FAMILY" },
     );
+    const ordinaryChain = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
     await assert.rejects(
-      () => verifyReview(repo, tip, { ...uxOut.config, labels: uxOut.labels }, async () => []),
+      () => verifyReview(repo, tip, { ...uxOut.config, labels: uxOut.labels, chainProvenance: ordinaryChain }, async () => []),
       /verifiable full branch base/,
     );
   } finally { h.stop?.(); }
@@ -3416,7 +3421,8 @@ test("idea-3379: tierA-invariant Claude self-review admitted by the hook passes 
     assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "claude", JSON.stringify(out.config));
     assert.match(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), new RegExp(`mode=(cross|self) .*tip=${tip}`));
     assert.equal(out.labels["vs.review-tip"], tip);
-    const record = { ...out.config, labels: out.labels };
+    const ordinaryChain = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
+    const record = { ...out.config, labels: out.labels, chainProvenance: ordinaryChain };
     await verifyReview(repo, tip, record, async () => agents);
     const { [CLAUDE_CROSS_LABEL]: _drop, ...stripped } = out.labels;
     await assert.rejects(verifyReview(repo, tip, { ...record, labels: stripped }, async () => agents), /reviewer-ineligible=claude/);
@@ -3516,7 +3522,8 @@ test("idea-2719 / idea-3175: Review spawn at origin/master (0 commits ahead) sta
     assert.equal(out.labels["vs.review-evidence"], "non-code");
     assert.equal(toAgent({ meta: { labels: out.labels } }).labels["vs.review-evidence"], "non-code");
     // Code PASS is refused by evaluateVerdictGate and verifyReview; plan PASS is accepted by evaluateVerdictGate.
-    const agent = { ...out.config, id: "rn-plan-2719", title: "Review · plan", labels: out.labels };
+    const ordinaryChain = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
+    const agent = { ...out.config, id: "rn-plan-2719", title: "Review · plan", labels: out.labels, chainProvenance: ordinaryChain };
     assert.equal(evaluateVerdictGate({ agent, lastMessage: `PASS 0/0/0 ${tip.slice(0, 8)}`, tip }).code, GATE_EXIT.staleHash);
     await assert.rejects(() => verifyReview(wt, tip, agent, async () => []), /Non-code review cannot attest a code tip/);
     const planSha = "b".repeat(64);

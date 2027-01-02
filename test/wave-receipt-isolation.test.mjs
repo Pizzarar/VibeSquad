@@ -3182,3 +3182,66 @@ test("rn-91ecc56c4f24 L1: Floor indexReviewEvidence denies PASS credit to off-ro
   assert.equal(offVerifiedPass.byBranch.get("unit-l1-a")?.[0]?.verdict, "pass");
   assert.equal(offVerifiedPass.byBranch.get("unit-l1-b")?.[0]?.verdict, "pass");
 });
+
+test("rn-10edfc60aaae M1: appendVsLogEntry persists chain_scope and attested Floor fields so an off-roster reviewer keeps Floor PASS credit", async () => {
+  const { appendVsLogEntry } = await import("../server/brainstorm.mjs");
+  const { schedulerStatus } = await import("../server/studio-scheduler.mjs");
+  const { indexReviewEvidence } = await import("../src/floorLogic.ts");
+
+  const home = tmp("vs-m1-log-");
+  const passLine = `PASS 0/0/0 ${BASE}..${TIP}`;
+  const worker = {
+    id: "rn-m1-archived-rev",
+    provider: "gemini",
+    model: "gemini-2.5-pro",
+    createdAt: "2026-12-28T11:00:00.000Z",
+    labels: {
+      role: "worker",
+      profile: "Review - Gemini",
+      unit: "u-m1",
+      "vs.review-branch": "unit-m1",
+      "vs.review-base": BASE,
+      "vs.review-tip": TIP,
+      "vs.review-writers": "claude",
+    },
+  };
+  const verdict = attestedVerdict({ worker, workerText: passLine, chainScope: { ok: true, reason: "ordinary" } });
+  assert.equal(verdict?.chain_scope, "ordinary");
+
+  const { entry } = appendVsLogEntry(
+    {
+      teamId: "sq-m1",
+      laneId: "lane-m1",
+      agent: "rn-digest-m1",
+      type: "done",
+      text: `${passLine} reviewer=Review - Gemini`,
+      refs: [worker.id],
+      verdict,
+    },
+    { homeDir: home },
+  );
+  assert.equal(entry.verdict?.chain_scope, "ordinary");
+  assert.equal(entry.verdict?.unit, "u-m1");
+  assert.equal(entry.verdict?.assigned_tip, TIP);
+  assert.equal(entry.verdict?.review_base, BASE);
+  assert.equal(entry.verdict?.started_at, "2026-12-28T11:00:00.000Z");
+
+  const status = schedulerStatus({ project: "sq-m1", homeDir: home, home, verdictsRev: "" });
+  const rec = status.reviewVerdicts?.[worker.id];
+  assert.ok(rec, "studio status must surface persisted /vs-log reviewVerdict");
+  assert.equal(rec.chainScope, "ordinary");
+  assert.equal(rec.unit, "u-m1");
+  assert.equal(rec.assignedTip, TIP);
+
+  // Reviewer has left the roster (allMembers: []): Floor indexReviewEvidence must still grant PASS credit.
+  const idx = indexReviewEvidence({
+    matchedWorks: [],
+    allMembers: [],
+    reviewVerdicts: status.reviewVerdicts,
+  });
+  const entries = idx.byBranch.get("unit-m1") ?? [];
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].verdict, "pass");
+  assert.equal(entries[0].unit, "u-m1");
+  assert.equal(entries[0].assignedTip, TIP);
+});

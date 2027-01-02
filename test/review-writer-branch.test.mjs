@@ -182,6 +182,7 @@ test("idea-2841 M1: a gone writer whose log never names the branch is not hidden
   // So a gemini (same-family) reviewer stamped with the claude-only writer set is refused at tierA-security.
   const reviewer = {
     id: "rn-rv0000000002", provider: "antigravity-cli", model: "gemini-4-neon", cwd: f.main,
+    chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false },
     labels: { role: "worker", profile: "Review", stakes: review.stakes, "vs.review-tip": review.tip,
       "vs.review-base": review.base, "vs.review-branch": "onechat-c", "vs.review-writers": "claude" },
   };

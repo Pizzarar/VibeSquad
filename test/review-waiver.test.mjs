@@ -1004,15 +1004,17 @@ test("idea-2909: end-to-end unexplained Tier A commit waived by owner passes ind
     labels: reviewerLabels, ...scope, commits: hw.commits, writers: hw.writers,
   });
 
+  const ordinaryChain = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
+
   // Independent Gemini reviewer PASSES verifyReview.
   await verifyReview(repo, tip, {
-    id: "rn-rev-gemini", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, labels: reviewerLabels,
+    id: "rn-rev-gemini", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, labels: reviewerLabels, chainProvenance: ordinaryChain,
   }, async () => [], undefined, { historyWaiverAudit: auditFn });
 
   // Same-family Claude reviewer is STILL REFUSED (Tier A security independence preserved!).
   await assert.rejects(
     verifyReview(repo, tip, {
-      id: "rn-rev-gemini", provider: "claude", model: "claude-opus-5-5", cwd: repo, labels: reviewerLabels,
+      id: "rn-rev-gemini", provider: "claude", model: "claude-opus-5-5", cwd: repo, labels: reviewerLabels, chainProvenance: ordinaryChain,
     }, async () => [], undefined, { historyWaiverAudit: auditFn }),
     /reviewer-ineligible=claude/,
   );
@@ -1020,7 +1022,7 @@ test("idea-2909: end-to-end unexplained Tier A commit waived by owner passes ind
   // Unaudited / forged history waiver is REFUSED.
   await assert.rejects(
     verifyReview(repo, tip, {
-      id: "rn-rev-gemini", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, labels: reviewerLabels,
+      id: "rn-rev-gemini", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, labels: reviewerLabels, chainProvenance: ordinaryChain,
     }, async () => [], undefined, { historyWaiverAudit: () => false }),
     /Unverified Tier A writer-history waiver/,
   );
@@ -1030,7 +1032,7 @@ test("idea-2909: end-to-end unexplained Tier A commit waived by owner passes ind
   await assert.rejects(
     verifyReview(repo, tip, {
       id: "rn-rev-gemini", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo,
-      labels: { ...reviewerLabels, "vs.review-history-waiver": noneStamp },
+      labels: { ...reviewerLabels, "vs.review-history-waiver": noneStamp }, chainProvenance: ordinaryChain,
     }, async () => [], undefined, { historyWaiverAudit: () => true }),
     /Unverified Tier A writer-history waiver/,
   );
@@ -1120,10 +1122,12 @@ test("Solid444 H1: Gemini cherry-pick + Claude run refuses empty waivedWriters a
     labels: reviewerLabels, ...scope, commits: hw.commits, writers: hw.writers,
   });
 
+  const ordinaryChain = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
+
   // Gemini reviewer MUST be refused (was the waived cherry-pick's writer).
   await assert.rejects(
     verifyReview(repo, tip, {
-      id: "rn-rev-codex", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, labels: reviewerLabels,
+      id: "rn-rev-codex", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, labels: reviewerLabels, chainProvenance: ordinaryChain,
     }, async () => [claudeRun], undefined, { historyWaiverAudit: auditFn }),
     /reviewer-ineligible=gemini/,
   );
@@ -1131,13 +1135,13 @@ test("Solid444 H1: Gemini cherry-pick + Claude run refuses empty waivedWriters a
   // Claude reviewer MUST also be refused (wrote commit 2).
   await assert.rejects(
     verifyReview(repo, tip, {
-      id: "rn-rev-codex", provider: "claude", model: "claude-opus-5-5", cwd: repo, labels: reviewerLabels,
+      id: "rn-rev-codex", provider: "claude", model: "claude-opus-5-5", cwd: repo, labels: reviewerLabels, chainProvenance: ordinaryChain,
     }, async () => [claudeRun], undefined, { historyWaiverAudit: auditFn }),
     /reviewer-ineligible=claude/,
   );
 
   // Independent Codex reviewer PASSES.
   await verifyReview(repo, tip, {
-    id: "rn-rev-codex", provider: "codex", model: "gpt-6.3-astra", cwd: repo, labels: reviewerLabels,
+    id: "rn-rev-codex", provider: "codex", model: "gpt-6.3-astra", cwd: repo, labels: reviewerLabels, chainProvenance: ordinaryChain,
   }, async () => [claudeRun], undefined, { historyWaiverAudit: auditFn });
 });

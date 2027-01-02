@@ -228,6 +228,44 @@ function recentPlanHandoff(laneLogPath, entry) {
   return null;
 }
 
+function serializeAttestedVerdict(verdict) {
+  const cleanStr = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  const chainScope = cleanStr(verdict.chain_scope)?.toLowerCase() === "ordinary" ? "ordinary" : null;
+  const unit = cleanStr(verdict.unit);
+  const assignedTip = cleanStr(verdict.assigned_tip);
+  const attempt = cleanStr(verdict.attempt);
+  const rawStarted = verdict.started_at;
+  const startedMs = typeof rawStarted === "number" && Number.isFinite(rawStarted) && rawStarted >= 0
+    ? rawStarted
+    : (typeof rawStarted === "string" ? Date.parse(rawStarted) : NaN);
+  const startedAt = Number.isFinite(startedMs) && startedMs >= 0 ? new Date(startedMs).toISOString() : null;
+  const reviewBase = cleanStr(verdict.review_base);
+  const pairMeta = verdict.mode === "pair"
+    ? {
+        mode: "pair",
+        reviewer_family: cleanStr(verdict.reviewer_family),
+        review_base: reviewBase,
+        review_tip: cleanStr(verdict.review_tip),
+        review_writers: cleanStr(verdict.review_writers),
+      }
+    : {};
+  return {
+    reviewer: String(verdict.reviewer),
+    profile: verdict.profile ? String(verdict.profile) : null,
+    line: String(verdict.line),
+    branch: verdict.branch ?? null,
+    writer_family: verdict.writer_family ?? null,
+    ...(chainScope ? { chain_scope: chainScope } : {}),
+    ...(unit ? { unit } : {}),
+    ...(assignedTip ? { assigned_tip: assignedTip } : {}),
+    ...(attempt ? { attempt } : {}),
+    ...(startedAt ? { started_at: startedAt } : {}),
+    ...(reviewBase ? { review_base: reviewBase } : {}),
+    ...pairMeta,
+    findings: Array.isArray(verdict.findings) ? verdict.findings : [],
+  };
+}
+
 // idea-883: `verdict` is the server-attested reviewer verdict from digestLogRecord (vibesquad-api);
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
 // G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
@@ -303,14 +341,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
         ...(actionAudit ? { actionAudit } : {}), // Internal owner-action runner only.
         ...(actionRefusal ? { actionRefusal } : {}),
         ...(logType === "done" && verdict?.reviewer && verdict?.line
-          ? { verdict: {
-              reviewer: String(verdict.reviewer),
-              profile: verdict.profile ? String(verdict.profile) : null,
-              line: String(verdict.line),
-              branch: verdict.branch ?? null,
-              writer_family: verdict.writer_family ?? null,
-              findings: verdict.findings ?? [],
-            } }
+          ? { verdict: serializeAttestedVerdict(verdict) }
           : {}),
         ...(logType === "decision" && Array.isArray(closes) && closes.length
           ? {
