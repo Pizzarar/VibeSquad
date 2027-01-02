@@ -5933,6 +5933,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           availableSpawnModel(callerSelection.provider, rawCallerModel, config.thinkingOptionId) === null;
         let legacySpill: any;
         let legacyFailedOver = false;
+        let legacyFailoverAppliesToCaller = false;
         /** idea-3109 r6/r7: the caller's explicit model pin that failover judged by explicit eligibility (only `off` blocks). */
         let explicitModelPin = "";
         let admittedModelPin = "";
@@ -6498,7 +6499,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             (!overridePm.provider || overridePm.provider === matchedPm.provider)
             ? migrateProviderModelId(matchedPm.provider, overridePm.model) : "";
           const leadPinModel = trustedLeadPin ? (ownerCallerModel || overrideOnMatched) : "";
-          const callerModelOnMatched = matchedProfile.role === "lead" && leadPinModel && (callerPm.provider === matchedPm.provider || overrideOnMatched) &&
+          const callerModelOnMatched = matchedProfile.role === "lead" && leadPinModel && (fuzzyOnCallerProvider || overrideOnMatched) &&
             spawnFamily(matchedProfile.provider, leadPinModel) === spawnFamily(matchedProfile.provider, matchedProfile.model) &&
             !isForeignModel(matchedProfile.provider, leadPinModel) ? leadPinModel : "";
           // idea-3109 r7/r8 M1: an explicit pin on an `off` model is refused before catalog availability and before
@@ -6553,9 +6554,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // provider is judged by explicit eligibility, so the automatic stakes-ladder rung cannot fail it over to
           // another family. A model-capped pin is dropped so failover / stakes routing hops to an uncapped model.
           if (callerModelOnMatched && !isModelCapped(callerModelOnMatched, spawnFamily(matchedPm.provider, callerModelOnMatched)) &&
-            (overrideOnMatched === callerModelOnMatched || callerNonNeonEffort
-              ? availableSpawnModel(matchedPm.provider, callerModelOnMatched, pinCheckEffort) !== null
-              : !unavailableCallerModel)) explicitModelPin = callerModelOnMatched;
+            availableSpawnModel(matchedPm.provider, callerModelOnMatched, pinCheckEffort) !== null) explicitModelPin = callerModelOnMatched;
           const failoverExplicitModel = explicitModelPin || callerModelKept;
           if (legacyReviewPinned) {
             // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
@@ -6615,6 +6614,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               legacyReviewReserved = isTemporaryExclusion(legacySpill?.exclusions?.[spawnFamily(matchedProfile.provider, matchedProfile.model)]);
             }
             if (fo.failedOver && fo.profile) {
+              const origProfile = matchedProfile;
+              const callerOnOrigFamily =
+                !callerPm.provider ||
+                (callerPm.provider === matchedPm.provider &&
+                  (!callerPm.model || spawnFamily(callerPm.provider, callerPm.model) === spawnFamily(matchedPm.provider, matchedPm.model)));
+              const callerModelCappedWorker =
+                origProfile.role !== "lead" &&
+                Boolean(ownerCallerModel) &&
+                isModelCapped(ownerCallerModel, spawnFamily(matchedPm.provider, ownerCallerModel));
+              if (callerOnOrigFamily && !callerModelCappedWorker) legacyFailoverAppliesToCaller = true;
               if ("softFailover" in fo && fo.softFailover && fo.reason) softFailoverReason = fo.reason;
               if (!failoverOriginName) failoverOriginName = String(matchedProfile?.name ?? "");
               matchedProfile = fo.profile;
@@ -6907,11 +6916,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         st.mark("resolve-identity-labels");
         const untrustedLeadSpawn = (leadSpawnBeforeRoleRoute || roleRoute?.route?.role === "lead") && !reviewSpawn && !await leadPinTrustedNow();
-        const sameFamilyLegacyFailover =
-          legacyFailedOver &&
-          Boolean(config.provider && matchedProfile && matchedProfile.provider) &&
-          spawnFamily(String(config.provider), config.model) === spawnFamily(String(matchedProfile!.provider), matchedProfile!.model);
-        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver || untrustedLeadSpawn) && (!keepCaller || sameFamilyLegacyFailover || untrustedLeadSpawn)) {
+        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver || untrustedLeadSpawn) && (!keepCaller || legacyFailoverAppliesToCaller || untrustedLeadSpawn)) {
           const now = Date.now();
           for (const [k, ts] of beforeConfiguredSpawns) {
             if (now - ts >= 30_000) beforeConfiguredSpawns.delete(k);

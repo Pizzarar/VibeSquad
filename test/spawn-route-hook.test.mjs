@@ -3112,3 +3112,92 @@ test("M1 regression (rn-61578dbcda83): Review - Gemini with explicit medium and 
     }
   }, USER_PROFILES)();
 });
+
+test("H1 regression (rn-cea5645ed553): Lead - Gemini with profile-override=1 applies cross-provider Codex fallback when only Neon medium is advertised", async (t) => {
+  t.after(clearModelProbeCache);
+  await probeModelLists({
+    refresh: true,
+    resolveImpl: (command) => ({ file: command, args: [] }),
+    execImpl: (file, _args, _options, callback) => {
+      if (String(file).includes("agy") || String(file).includes("antigravity")) {
+        return callback(null, "gemini-4-neon-medium\tGemini 4 Neon Medium\n");
+      }
+      if (String(file).includes("codex")) {
+        return callback(null, "gpt-6.2-sol\tGPT 6.2 Sol\n");
+      }
+      return callback(null, "");
+    },
+  });
+  await withEnv(async () => {
+    const h = harness({ cappedProviders: capMap([C]) });
+    try {
+      const baseline = await h.spawn(
+        { provider: A, model: "gemini-4-neon", thinkingOptionId: "high" },
+        { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal" }) },
+      );
+      assert.equal(baseline.config.provider, "codex");
+      assert.equal(baseline.config.model, "gpt-6.2-sol");
+      assert.equal(baseline.labels.profile, "Lead - Codex");
+
+      for (const [label, cfg, extra] of [
+        ["explicit agy provider", { provider: A }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal", "profile-override": "1" }) }],
+        ["explicit agy neon high", { provider: A, model: "gemini-4-neon", thinkingOptionId: "high" }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal", "profile-override": "1" }) }],
+        ["omitted provider", {}, { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal", "profile-override": "1" }) }],
+        ["env VS_PROFILE_OVERRIDE=1", { provider: A, model: "gemini-4-neon", thinkingOptionId: "high" }, { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal" }), env: { VS_PROFILE_OVERRIDE: "1" } }],
+      ]) {
+        const out = await h.spawn(cfg, extra);
+        assert.equal(out.config.provider, "codex", `${label}: provider`);
+        assert.equal(out.config.model, baseline.config.model, `${label}: model`);
+        assert.equal(out.config.thinkingOptionId, baseline.config.thinkingOptionId, `${label}: effort`);
+        assert.equal(out.labels.profile, "Lead - Codex", `${label}: profile`);
+      }
+
+      // Explicit healthy foreign provider with profile-override=1 is still preserved untouched.
+      const foreign = await h.spawn(
+        { provider: "codex", model: "gpt-6.2-sol", thinkingOptionId: "medium" },
+        { labels: LABELS("Lead - Gemini", { role: "lead", stakes: "normal", "profile-override": "1" }) },
+      );
+      assert.equal(foreign.config.provider, "codex");
+      assert.equal(foreign.config.model, "gpt-6.2-sol");
+      assert.equal(foreign.config.thinkingOptionId, "medium");
+    } finally {
+      h.stop();
+    }
+  }, USER_PROFILES)();
+});
+
+test("M1 regression (rn-cea5645ed553): Tier A Lead - Gemini requesting Carbon with omitted provider admits and launches Carbon medium", async (t) => {
+  t.after(clearModelProbeCache);
+  await probeModelLists({
+    refresh: true,
+    resolveImpl: (command) => ({ file: command, args: [] }),
+    execImpl: (file, _args, _options, callback) => {
+      if (String(file).includes("agy") || String(file).includes("antigravity")) {
+        return callback(null, "gemini-4-carbon-medium\tGemini 4 Carbon Medium\n");
+      }
+      return callback(null, "");
+    },
+  });
+  await withEnv(async () => {
+    const h = harness({ cappedProviders: capMap([C, "codex"]) });
+    try {
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const explicitProv = await h.spawn(
+          { provider: A, model: "gemini-4-carbon" },
+          { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) },
+        );
+        assert.deepEqual(landed(explicitProv), row(A, "gemini-4-carbon", "medium", "accept-edits"), `explicit provider stakes=${stakes}`);
+        assert.equal(explicitProv.labels.profile, "Lead - Gemini");
+
+        const omittedProv = await h.spawn(
+          { model: "gemini-4-carbon" },
+          { labels: LABELS("Lead - Gemini", { role: "lead", stakes }) },
+        );
+        assert.deepEqual(landed(omittedProv), landed(explicitProv), `omitted provider matches explicit provider stakes=${stakes}`);
+        assert.equal(omittedProv.labels.profile, "Lead - Gemini");
+      }
+    } finally {
+      h.stop();
+    }
+  }, USER_PROFILES)();
+});
