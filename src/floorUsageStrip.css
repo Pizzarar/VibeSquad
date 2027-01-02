@@ -2,9 +2,8 @@
  * Reuses --fl-* tokens for dark violet / neon-chrome & light theme parity. */
 
 .floor-usage-strip {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
-  min-height: 0;
   border: 1px solid var(--fl-line);
   border-top: 2px solid var(--fl-violet);
   background: var(--fl-well);
@@ -15,8 +14,9 @@
   padding: 5px 9px;
 }
 
+/* Bound height on .floor-usage-table-wrap instead of clipping the outer strip. */
 .floor-usage-strip.is-table {
-  max-height: min(290px, 38vh);
+  max-height: none;
 }
 
 .floor-usage-strip.is-collapsed {
@@ -312,10 +312,9 @@
 
 /* Expanded inline quick-view table */
 .floor-usage-table-wrap {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
-  min-height: 0;
-  max-height: min(220px, 28vh);
+  max-height: clamp(120px, 28vh, 220px);
   overflow: auto;
   border: 1px solid var(--fl-line);
   background: var(--fl-panel);
@@ -492,7 +491,7 @@
   }
 
   .floor-usage-table-wrap {
-    max-height: min(200px, 28vh);
+    max-height: clamp(120px, 28vh, 200px);
   }
 }
 

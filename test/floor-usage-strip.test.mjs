@@ -409,3 +409,46 @@ test("L2 & L3: FloorUsageStrip keeps toggle updaters pure and exposes Retry on e
   assert.match(src, /model\.refreshError && \(model\.state === "ready" \|\| model\.state === "empty"\)/);
   assert.match(src, /No provider limits reported yet · refresh failed/);
 });
+
+function cssRuleBody(css, selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = css.match(new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`));
+  assert.ok(match, `expected CSS rule for ${selector}`);
+  return match[1];
+}
+
+test("M1 (r2): short split panes keep Usage strip non-shrinking and expanded table readable", () => {
+  const stripCss = readFileSync(new URL("../src/floorUsageStrip.css", import.meta.url), "utf8");
+  const splitCss = readFileSync(new URL("../src/floorHistorySplit.css", import.meta.url), "utf8");
+
+  const splitScroll = cssRuleBody(splitCss, ".floor-split-scroll.is-split");
+  assert.match(splitScroll, /overflow-y:\s*auto\s*;/);
+
+  const splitColumns = cssRuleBody(splitCss, ".floor-split-scroll.is-split .floor-split-columns");
+  assert.match(splitColumns, /min-height:\s*200px\s*;/);
+
+  const splitRecent = cssRuleBody(splitCss, ".floor-split-scroll.is-split .floor-split-recent");
+  assert.match(splitRecent, /min-height:\s*72px\s*;/);
+
+  const strip = cssRuleBody(stripCss, ".floor-usage-strip");
+  assert.match(strip, /flex:\s*0\s+0\s+auto\s*;/);
+  assert.doesNotMatch(strip, /flex-shrink:\s*1\b/);
+  assert.doesNotMatch(strip, /min-height:\s*0\b/);
+
+  const stripTable = cssRuleBody(stripCss, ".floor-usage-strip.is-table");
+  assert.match(stripTable, /max-height:\s*none\s*;/);
+
+  const tableWrap = cssRuleBody(stripCss, ".floor-usage-table-wrap");
+  assert.match(tableWrap, /flex:\s*0\s+0\s+auto\s*;/);
+  assert.match(tableWrap, /overflow:\s*auto\s*;/);
+  const clampMatch = tableWrap.match(/max-height:\s*clamp\(\s*(\d+)px\s*,\s*28vh\s*,\s*(\d+)px\s*\)\s*;/);
+  assert.ok(clampMatch, "expected clamp(<min>px, 28vh, <max>px) max-height on .floor-usage-table-wrap");
+  assert.ok(Number(clampMatch[1]) >= 120, `expected lower bound >= 120px, got ${clampMatch[1]}px`);
+  assert.ok(Number(clampMatch[2]) <= 220, `expected upper bound <= 220px, got ${clampMatch[2]}px`);
+
+  const narrowMatches = [...stripCss.matchAll(/\.floor-usage-table-wrap\s*\{([^}]*)\}/g)];
+  assert.equal(narrowMatches.length, 2, "expected base and narrow-container .floor-usage-table-wrap rules");
+  const narrowClamp = narrowMatches[1][1].match(/max-height:\s*clamp\(\s*(\d+)px\s*,\s*28vh\s*,\s*(\d+)px\s*\)\s*;/);
+  assert.ok(narrowClamp, "expected clamp() max-height in narrow-container .floor-usage-table-wrap");
+  assert.ok(Number(narrowClamp[1]) >= 120, `expected narrow lower bound >= 120px, got ${narrowClamp[1]}px`);
+});
