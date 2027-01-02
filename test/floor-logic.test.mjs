@@ -4327,7 +4327,7 @@ test("round 14 M1: archiving a reviewer preserves recorded verdicts without lett
     branchUnitCount: 1,
     reviewVerdicts: {
       "r-fail": { line: `FAIL 0/1/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/m1-pass", profile: "Review" },
-      "r-pass-gone": { line: `PASS 0/0/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/m1-pass", profile: "Review - Opus" },
+      "r-pass-gone": { line: `PASS 0/0/0 ${tip}`, at: NOW - 5 * 60_000, branch: "feat/m1-pass", profile: "Review - Opus", chainScope: "ordinary" },
     },
   });
   assert.equal(passArchived.state, "ready", "archiving the passer must keep ready");
@@ -4884,7 +4884,7 @@ test("round 17 M2: two units on shared branch keep unit-labeled PASS/FAIL scoped
   // Unit-labeled PASS for unit A on a shared branch
   const passA = mkRev("r-a-pass", { unit: "u-a", "vs.review-branch": "feat/r17-shared", "vs.review-tip": tip }, 10);
   const passVerdicts = {
-    "r-a-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/r17-shared", profile: "Review", unit: "u-a" },
+    "r-a-pass": { line: `PASS 0/0/0 ${tip}`, at: NOW - 10 * 60_000, branch: "feat/r17-shared", profile: "Review", unit: "u-a", chainScope: "ordinary" },
   };
   assert.equal(evalUnit("u-a", [passA], passVerdicts).state, "ready", "live unit-a PASS is Ready");
   assert.equal(evalUnit("u-b", [passA], passVerdicts).state, "needs-review", "live unit-a PASS leaves unit-b untouched");
@@ -5033,7 +5033,7 @@ test("round 18: listed vs archived parity table, M2, M3, M4, and M1 cold/warm cl
       input: {
         pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18", inRunningVersion: false },
         matchedWorks: [work("crane", "feat/r18", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 2,
-        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review", chainScope: "ordinary" } },
       },
       members: [mkRev("r1", { unit: "crane", "vs.review-branch": "feat/r18", "vs.review-tip": tip1 }, 5)],
       expect: { state: "ready", isReady: true, reviewNote: undefined },
@@ -5053,7 +5053,7 @@ test("round 18: listed vs archived parity table, M2, M3, M4, and M1 cold/warm cl
       input: {
         pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-one", inRunningVersion: false },
         matchedWorks: [work("crane", "feat/r18-one", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 1,
-        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-one", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review" } },
+        reviewVerdicts: { "r1": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-one", assignedTip: tip1, startedAt: NOW - 10 * 60_000, profile: "Review", chainScope: "ordinary" } },
       },
       members: [mkRev("r1", { "vs.review-branch": "feat/r18-one", "vs.review-tip": tip1 }, 5)],
       expect: { state: "ready", isReady: true, reviewNote: undefined },
@@ -5093,7 +5093,7 @@ test("round 18: listed vs archived parity table, M2, M3, M4, and M1 cold/warm cl
       input: {
         pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-title", inRunningVersion: false },
         matchedWorks: [work("crane", "feat/r18-title", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 2,
-        reviewVerdicts: { "r-title": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-title", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000 } },
+        reviewVerdicts: { "r-title": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-title", unit: "crane", assignedTip: tip1, startedAt: NOW - 10 * 60_000, chainScope: "ordinary" } },
       },
       members: [mkRev("r-title", { unit: "crane", "vs.review-branch": "feat/r18-title", "vs.review-tip": tip1 }, 5, { title: "Review - Gemini", noProfile: true })],
       expect: { state: "ready", isReady: true, reviewNote: undefined },
@@ -5114,7 +5114,7 @@ test("round 18: listed vs archived parity table, M2, M3, M4, and M1 cold/warm cl
         pieceKey: "next:core:crane", planUnit: { id: "crane", status: "done", branch: "feat/r18-at", inRunningVersion: false },
         matchedWorks: [work("crane", "feat/r18-at", tip1)], historyUnits: baseHist("crane"), branchUnitCount: 1,
         reviewVerdicts: {
-          "r-good": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 10 * 60_000, branch: "feat/r18-at", unit: "crane", assignedTip: tip1, startedAt: NOW - 15 * 60_000, profile: "Review" },
+          "r-good": { line: `PASS 0/0/0 ${tip1}`, at: NOW - 10 * 60_000, branch: "feat/r18-at", unit: "crane", assignedTip: tip1, startedAt: NOW - 15 * 60_000, profile: "Review", chainScope: "ordinary" },
           "r-bad": { line: `FAIL 1/0/0 ${tip1}`, at: NOW - 5 * 60_000, branch: "feat/r18-at", unit: "crane", assignedTip: tip0, startedAt: NOW - 10 * 60_000, profile: "Review" },
         },
       },
@@ -5317,7 +5317,7 @@ test("round 19: three independent sources, one evaluation path, and stale/unread
   }), { agentType: "review" });
   const attest = (m, verb, min, target = tip, counts = verb === "PASS" ? "0/0/0" : "0/1/0") => ({
     type: "done", agent: m.agent.id, ts: iso(min),
-    verdict: attestedVerdict({ worker: m.agent, workerText: `${verb} ${counts} ${target}` }),
+    verdict: attestedVerdict({ worker: m.agent, workerText: `${verb} ${counts} ${target}`, chainScope: { ok: true, reason: "ordinary" } }),
   });
   let cache = emptyReviewVerdictCache(P);
   const writeLog = (...lines) => {

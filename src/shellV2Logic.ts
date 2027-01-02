@@ -199,6 +199,7 @@ export type SchedulerReviewVerdict = {
   assignedTip?: string;
   attempt?: string;
   startedAt?: number;
+  chainScope?: string | { ok: boolean; reason?: string; scope?: string };
 };
 
 export type ReviewVerdictCache = {
@@ -384,7 +385,7 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
     const rawEntries = Object.entries(rawReviewVerdicts);
     for (const [id, entry] of rawEntries) {
       if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const e = entry as { line?: unknown; at?: unknown; doneAt?: unknown; branch?: unknown; profile?: unknown; unit?: unknown; assignedTip?: unknown; attempt?: unknown; startedAt?: unknown };
+      const e = entry as { line?: unknown; at?: unknown; doneAt?: unknown; branch?: unknown; profile?: unknown; unit?: unknown; assignedTip?: unknown; attempt?: unknown; startedAt?: unknown; chainScope?: unknown };
       if (typeof e.line !== "string" || !e.line.trim() || /[\r\n]/.test(e.line)) continue;
       if (typeof e.at !== "number" || !Number.isFinite(e.at) || e.at < 0) continue;
       const doneAt = typeof e.doneAt === "number" && Number.isFinite(e.doneAt) && e.doneAt >= 0 && e.doneAt !== e.at ? e.doneAt : undefined;
@@ -394,6 +395,7 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
       const assignedTip = typeof e.assignedTip === "string" && e.assignedTip.trim() ? e.assignedTip.trim().toLowerCase() : undefined;
       const attempt = typeof e.attempt === "string" && e.attempt.trim() ? e.attempt.trim() : undefined;
       const startedAt = typeof e.startedAt === "number" && Number.isFinite(e.startedAt) && e.startedAt >= 0 ? e.startedAt : undefined;
+      const chainScope = typeof e.chainScope === "string" && e.chainScope.trim().toLowerCase() === "ordinary" ? "ordinary" : undefined;
       reviewVerdicts[id] = {
         line: e.line,
         at: e.at,
@@ -404,6 +406,7 @@ export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
         ...(assignedTip ? { assignedTip } : {}),
         ...(attempt ? { attempt } : {}),
         ...(startedAt !== undefined ? { startedAt } : {}),
+        ...(chainScope ? { chainScope } : {}),
       };
     }
     if (rawEntries.length > 0 && Object.keys(reviewVerdicts).length === 0) droppedAllInvalidVerdicts = true;

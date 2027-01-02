@@ -856,6 +856,15 @@ export function indexReviewEvidence(input: { matchedWorks: readonly SchedulerWor
   for (const m of input.allMembers) if (m?.agent?.id) membersById.set(m.agent.id, m.agent);
   const scopeOf = (agent: Member["agent"]) =>
     verifyReviewerChainScopeSync({ id: agent.id, agent, knownAgents: membersById, requireProvenance: false });
+  const recordHasVerifiedOrdinaryScope = (rec: unknown): boolean => {
+    const raw = (rec as { chainScope?: unknown } | null)?.chainScope;
+    if (typeof raw === "string") return raw.trim().toLowerCase() === "ordinary";
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const obj = raw as { ok?: unknown; reason?: unknown; scope?: unknown };
+      return obj.ok === true && (obj.reason === "ordinary" || obj.scope === "ordinary");
+    }
+    return false;
+  };
   const seenRecords = new Set<string>();
   for (const [id, rec] of Object.entries(input.reviewVerdicts ?? {})) {
     if (!rec || typeof rec.line !== "string" || !rec.line.trim() || isUxReviewProfile(rec.profile) || isTargetVerdictRecord(rec)) continue;
@@ -864,7 +873,7 @@ export function indexReviewEvidence(input: { matchedWorks: readonly SchedulerWor
     if (scope?.reason === "target-scoped") continue;
     const rv = reviewVerdict(rec.line);
     if (!rv || rv.kind !== "code" || !low(rv.sha)) continue;
-    if (scope && !scope.ok && rv.verdict === "PASS") continue;
+    if (rv.verdict === "PASS" && (scope ? !scope.ok : !recordHasVerifiedOrdinaryScope(rec))) continue;
     seenRecords.add(id);
     const recAttempt = clean(rec.attempt), doneAt = reviewVerdictDoneAt(rec);
     const validAt = typeof doneAt === "number" && Number.isFinite(doneAt) && doneAt >= 0 ? doneAt : undefined;

@@ -1281,6 +1281,7 @@ export function attestedVerdict({ worker, workerText, chainScope }) {
   return {
     reviewer: String(worker?.id ?? ""), profile, line: match.line,
     ...reviewEvidence(worker?.labels),
+    ...(chainScope?.ok === true && chainScope?.reason === "ordinary" && { chain_scope: "ordinary" }),
     ...(unit && { unit }),
     ...(assignedTip && { assigned_tip: assignedTip }),
     ...(attempt && { attempt }),
@@ -1316,6 +1317,7 @@ export function entryVerdict(entry) {
   const startedAt = Number.isFinite(startedMs) && startedMs >= 0 ? new Date(startedMs).toISOString() : "";
   const reviewTarget = text(att.review_target) || text(att.reviewTarget) || text(att["vs.review-target"]);
   const targetOnly = isTargetVerdictRecord(att);
+  const chainScope = text(att.chain_scope || att.chainScope).toLowerCase();
   const base = { verdict: v.verdict, hash: v.hash.toLowerCase(), line, reviewer: String(att.reviewer), v,
     ...(text(att.branch) && { branch: text(att.branch) }),
     ...(unit && { unit }),
@@ -1324,7 +1326,8 @@ export function entryVerdict(entry) {
     ...(startedAt && { startedAt }),
     ...(text(att.review_base) && { reviewBase: text(att.review_base).toLowerCase() }),
     ...(reviewTarget && { reviewTarget }),
-    ...(targetOnly && { targetOnly: true }) };
+    ...(targetOnly && { targetOnly: true }),
+    ...(!targetOnly && chainScope === "ordinary" && { chainScope: "ordinary" }) };
   if (att.mode !== "pair") return base;
   const writers = typeof att.review_writers === "string" && att.review_writers.trim()
     ? att.review_writers.split("+").map((w) => w.trim()).filter(Boolean)

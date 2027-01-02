@@ -489,6 +489,15 @@ test("W1 verifyReview & verifyPairReview: reject full and partial target stamps 
     }
   }
 
+  const okProv = (createdRespawnOf = null) => ({
+    createdRespawnOf,
+    respawnOfMalformed: false,
+    respawnOfMutated: false,
+    createdRespawnedAs: false,
+    respawnedAsMutated: false,
+    targetStampSeen: false,
+  });
+
   // Positive controls for verifyReview: ordinary mechanical, normal, and tierA-security (independent reviewer) pass.
   for (const stakes of ["mechanical", "normal", "tierA-security"]) {
     const agent = {
@@ -496,6 +505,7 @@ test("W1 verifyReview & verifyPairReview: reject full and partial target stamps 
       provider: "codex",
       model: "gpt-5.4",
       cwd: repo,
+      chainProvenance: okProv(),
       labels: {
         role: "worker",
         profile: "Review - Codex",
@@ -510,7 +520,7 @@ test("W1 verifyReview & verifyPairReview: reject full and partial target stamps 
   }
 
   // verifyPairReview: valid pair control vs target-stamped member rejection.
-  const pairMember = (id, provider, model, family, extraLabels = {}) => ({
+  const pairMember = (id, provider, model, family, extraLabels = {}, extraAgent = {}) => ({
     id,
     reviewed: tip,
     agent: {
@@ -518,6 +528,8 @@ test("W1 verifyReview & verifyPairReview: reject full and partial target stamps 
       provider,
       model,
       cwd: repo,
+      chainProvenance: okProv(),
+      ...extraAgent,
       labels: {
         role: "worker",
         profile: `Review - ${family}`,
@@ -874,7 +886,16 @@ test("W1 M1 E2E: studio-scheduler excludes target-scoped verdict records from or
   const statusMixed = schedulerStatus({ homeDir: home, project: "sq", verdictsRev: "" });
   assert.deepEqual(Object.keys(statusMixed.reviewVerdicts ?? {}), ["rn-ord-rev"]);
   assert.equal(statusMixed.reviewVerdicts["rn-ord-rev"].line, codeMsg);
-  const floorMixed = indexReviewEvidence({ matchedWorks: [], allMembers: [], reviewVerdicts: statusMixed.reviewVerdicts });
+  const ordMember = {
+    agentType: "review",
+    agent: {
+      id: "rn-ord-rev",
+      title: "Review - Gemini",
+      status: "idle",
+      labels: { role: "worker", profile: "Review - Gemini", unit: "w1-unit", "vs.review-branch": "unit-w1", "vs.review-tip": TIP },
+    },
+  };
+  const floorMixed = indexReviewEvidence({ matchedWorks: [], allMembers: [ordMember], reviewVerdicts: statusMixed.reviewVerdicts });
   const branchEntries = floorMixed.byBranch.get("unit-w1") ?? [];
   assert.equal(branchEntries.length, 1);
   assert.equal(branchEntries[0].verdict, "pass");
@@ -1165,7 +1186,19 @@ test("W1 Hub1321 M1: Floor roster fallback excludes target-scoped reviewers (non
     },
   }));
 
-  const evidenceIndex = indexReviewEvidence({ matchedWorks: [], allMembers: targetMembers, reviewVerdicts });
+  const ordMember = {
+    agentType: "review",
+    agent: {
+      id: "rn-ord-pass",
+      title: "Review - Gemini",
+      status: "idle",
+      createdAt: new Date(1000).toISOString(),
+      updatedAt: new Date(1500).toISOString(),
+      labels: { role: "worker", profile: "Review - Gemini", unit: "m1-unit", "vs.review-branch": "unit-m1", "vs.review-tip": TIP },
+    },
+  };
+  const allMembers = [ordMember, ...targetMembers];
+  const evidenceIndex = indexReviewEvidence({ matchedWorks: [], allMembers, reviewVerdicts });
   const entries = evidenceIndex.byBranch.get("unit-m1") ?? [];
   assert.equal(entries.length, 1, "target-scoped roster members must be excluded from Floor review evidence");
   assert.equal(entries[0].key, "rn-ord-pass");
@@ -1180,7 +1213,7 @@ test("W1 Hub1321 M1: Floor roster fallback excludes target-scoped reviewers (non
     runningVersionState: "not-applicable",
     workRunning: new Map(),
     workRunningByKey: new Map(),
-    allMembers: targetMembers,
+    allMembers,
     worksById: new Map(),
     branchUnitCount: 1,
     reviewVerdicts,
@@ -2842,4 +2875,310 @@ test("3795-scope Hub1395 L1/L2: pre-digest raw item.final PASS from unverified o
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("rn-91ecc56c4f24 H1: studio unitReview (dispatchUnit), verifyReview, and verifyPairReview refuse unverified or target-scoped ancestor chains while ordinary chains pass", async () => {
+  const { allocateSlots, checkStudioSpawnGate } = await import("../server/studio-allocator.mjs");
+  const { createWork, dispatchUnit, getWork } = await import("../server/studio-scheduler.mjs");
+  const { upsertProposal, authorizeProposalBuild } = await import("../server/proposals.mjs");
+  const { verifyPairReview, verifyReview } = await import("../server/review-risk.mjs");
+  const { CLAUDE_CROSS_LABEL, claudeCrossLabelText } = await import("../server/review-writer.mjs");
+
+  const okProv = (createdRespawnOf = null) => ({
+    createdRespawnOf,
+    respawnOfMalformed: false,
+    respawnOfMutated: false,
+    createdRespawnedAs: false,
+    respawnedAsMutated: false,
+    targetStampSeen: false,
+  });
+
+  // 1. Direct verifyReview & verifyPairReview checks (missing/mutated chainProvenance, target-scoped ancestor, ordinary successor).
+  const repoDir = tmp("vs-rn91-verify-");
+  const git = (cwd, ...args) => execFileSync("git", [
+    "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+    ...args,
+  ], { cwd, encoding: "utf8" }).trim();
+  git(repoDir, "init", "-q", "-b", "master");
+  writeFileSync(path.join(repoDir, "app.txt"), "base\n");
+  git(repoDir, "add", "app.txt");
+  git(repoDir, "commit", "-qm", "base");
+  const base = git(repoDir, "rev-parse", "HEAD");
+  git(repoDir, "update-ref", "refs/remotes/origin/master", base);
+  git(repoDir, "checkout", "-q", "-b", "unit-rn91");
+  writeFileSync(path.join(repoDir, "app.txt"), "c1\n");
+  git(repoDir, "add", "app.txt");
+  git(repoDir, "commit", "-qm", "c1");
+  const mid = git(repoDir, "rev-parse", "HEAD");
+  writeFileSync(path.join(repoDir, "app.txt"), "c2\n");
+  git(repoDir, "add", "app.txt");
+  git(repoDir, "commit", "-qm", "c2");
+  const tip = git(repoDir, "rev-parse", "HEAD");
+
+  const nowIso = new Date().toISOString();
+  const writerA = { id: "rn-w-cl", provider: "claude", model: "claude-sonnet-4-6", cwd: repoDir, status: "idle", createdAt: new Date(Date.now() - 60_000).toISOString(), updatedAt: nowIso, labels: { role: "worker", profile: "Implement", branch: "unit-rn91" } };
+  const writerB = { id: "rn-w-ge", provider: "antigravity-cli", model: "gemini-4-neon-high", cwd: repoDir, status: "idle", createdAt: new Date(Date.now() - 60_000).toISOString(), updatedAt: nowIso, labels: { role: "worker", profile: "Implement", branch: "unit-rn91" } };
+
+  const targetAnc = {
+    id: "rn-tgt-anc",
+    provider: "codex",
+    model: "gpt-5.4",
+    cwd: repoDir,
+    status: "idle",
+    chainProvenance: { ...okProv(), targetStampSeen: true },
+    labels: { role: "worker", profile: "Review - Codex", "vs.review-target": "pr:99", respawnedAs: "rn-succ-tgt" },
+  };
+  const ordAnc = {
+    id: "rn-ord-anc",
+    provider: "codex",
+    model: "gpt-5.4",
+    cwd: repoDir,
+    status: "idle",
+    chainProvenance: okProv(),
+    labels: { role: "worker", profile: "Review - Codex", respawnedAs: "rn-succ-ord" },
+  };
+  const singleBaseLabels = {
+    role: "worker",
+    profile: "Review - Codex",
+    stakes: "normal",
+    "vs.review-branch": "unit-rn91",
+    "vs.review-base": base,
+    "vs.review-tip": mid,
+    "vs.review-writers": "claude",
+  };
+  const roster = [writerA, writerB, targetAnc, ordAnc];
+
+  await assert.rejects(
+    () => verifyReview(repoDir, mid, { id: "rn-no-prov", provider: "codex", model: "gpt-5.4", cwd: repoDir, labels: singleBaseLabels }, async () => roster),
+    /Unverified reviewer chain \(incomplete\): missing chainProvenance on rn-no-prov/,
+  );
+  await assert.rejects(
+    () => verifyReview(repoDir, mid, { id: "rn-mut-prov", provider: "codex", model: "gpt-5.4", cwd: repoDir, chainProvenance: { ...okProv(), respawnOfMutated: true }, labels: singleBaseLabels }, async () => roster),
+    /Unverified reviewer chain \(ambiguous\): mutated respawnOf metadata on rn-mut-prov/,
+  );
+  await assert.rejects(
+    () => verifyReview(repoDir, mid, { id: "rn-succ-tgt", provider: "codex", model: "gpt-5.4", cwd: repoDir, chainProvenance: okProv("rn-tgt-anc"), labels: { ...singleBaseLabels, respawnOf: "rn-tgt-anc" } }, async () => roster),
+    /Target-scoped review cannot attest master\/main/,
+  );
+  // Positive control: verified ordinary successor chain passes verifyReview.
+  await verifyReview(repoDir, mid, { id: "rn-succ-ord", provider: "codex", model: "gpt-5.4", cwd: repoDir, chainProvenance: okProv("rn-ord-anc"), labels: { ...singleBaseLabels, respawnOf: "rn-ord-anc" } }, async () => roster);
+
+  // Pair review checks (missing/mutated provenance, target-scoped ancestor, ordinary successor).
+  const mkPair = (id, provider, model, family, extraLabels = {}, extraAgent = {}) => ({
+    id,
+    reviewed: tip,
+    agent: {
+      id,
+      provider,
+      model,
+      cwd: repoDir,
+      chainProvenance: okProv(),
+      ...extraAgent,
+      labels: {
+        role: "worker",
+        profile: `Review - ${family}`,
+        stakes: "normal",
+        "vs.review-branch": "unit-rn91",
+        "vs.review-base": base,
+        "vs.review-tip": tip,
+        "vs.review-writers": "claude+gemini",
+        [CLAUDE_CROSS_LABEL]: claudeCrossLabelText({
+          family,
+          reviewer: id,
+          mode: "pair",
+          model,
+          writers: ["claude", "gemini"],
+          scope: "pair",
+          branch: "unit-rn91",
+          tip,
+        }),
+        ...extraLabels,
+      },
+    },
+  });
+  const pairA = mkPair("rn-pa-ok", "claude", "claude-sonnet-4-6", "claude");
+  const pairBMissingProv = mkPair("rn-pb-noprov", "antigravity-cli", "gemini-4-neon-high", "gemini", {}, { chainProvenance: undefined });
+  delete pairBMissingProv.agent.chainProvenance;
+  const pairBMutProv = mkPair("rn-pb-mut", "antigravity-cli", "gemini-4-neon-high", "gemini", {}, { chainProvenance: { ...okProv(), respawnOfMutated: true } });
+  const pairBTgtSucc = mkPair("rn-succ-tgt", "antigravity-cli", "gemini-4-neon-high", "gemini", { respawnOf: "rn-tgt-anc" }, { chainProvenance: okProv("rn-tgt-anc") });
+  const pairBOrdSucc = mkPair("rn-succ-ord", "antigravity-cli", "gemini-4-neon-high", "gemini", { respawnOf: "rn-ord-anc" }, { chainProvenance: okProv("rn-ord-anc") });
+
+  await assert.rejects(() => verifyPairReview(repoDir, tip, [pairA, pairBMissingProv], async () => roster), /Unverified reviewer chain \(incomplete\)/);
+  await assert.rejects(() => verifyPairReview(repoDir, tip, [pairA, pairBMutProv], async () => roster), /Unverified reviewer chain \(ambiguous\)/);
+  await assert.rejects(() => verifyPairReview(repoDir, tip, [pairA, pairBTgtSucc], async () => roster), /Target-scoped review cannot attest pair review/);
+  const pairOk = await verifyPairReview(repoDir, tip, [pairA, pairBOrdSucc], async () => roster);
+  assert.equal(pairOk.ok, true);
+
+  // 2. End-to-end studio-scheduler dispatchUnit / unitReview checks.
+  const runScenario = async (mode) => {
+    const homeDir = tmp(`vs-rn91-home-${mode}-`);
+    const cwd = tmp(`vs-rn91-cwd-${mode}-`);
+    git(cwd, "init", "-q", "-b", "feature");
+    writeFileSync(path.join(cwd, ".git/info/exclude"), "/docs/lanes/\n");
+    git(cwd, "commit", "-qm", "init", "--allow-empty");
+    const sBase = git(cwd, "rev-parse", "HEAD");
+    git(cwd, "switch", "-qc", "unit-draw");
+    writeFileSync(path.join(homeDir, "teams.json"), JSON.stringify({
+      teams: [{ id: "studio", paths: [cwd], lanes: [{ id: "draw", controller: "one-chat" }] }],
+    }));
+    const opts = { homeDir, rootDir: cwd, appendLog() {}, releaseWorkersFn() {} };
+    const owner = { kind: "owner", id: "owner" };
+    const promise = { kind: "deliver", direction: "Draw", accountableLead: "lead", acceptanceScene: "Open", completionCondition: "Renders", spendingLimit: { maxTokens: 10 } };
+    upsertProposal("studio", "draw", { id: "menu", title: "Menu", promise }, owner, cwd);
+    authorizeProposalBuild("studio", "draw", { proposalId: "menu", revision: 1, targetSha: sBase }, owner, cwd);
+    const { workId } = await createWork({ project: "studio", lane: "draw", kind: "deliver", promiseRef: "proposal:menu", nextAction: "Add menu", directionRef: "decision-1" }, opts);
+    await allocateSlots(opts);
+
+    const agents = new Map();
+    if (mode === "target-ancestor") {
+      agents.set("rn-anc-tgt", {
+        id: "rn-anc-tgt",
+        status: "idle",
+        provider: "claude",
+        model: "claude-sonnet-5-5",
+        chainProvenance: { ...okProv(), targetStampSeen: true },
+        labels: { profile: "Review", role: "worker", team: "studio", lane: "draw", "vs.review-target": "pr:77" },
+      });
+    } else if (mode === "ordinary-successor") {
+      agents.set("rn-anc-ord", {
+        id: "rn-anc-ord",
+        status: "idle",
+        provider: "claude",
+        model: "claude-sonnet-5-5",
+        chainProvenance: okProv(),
+        labels: { profile: "Review", role: "worker", team: "studio", lane: "draw" },
+      });
+    }
+
+    let seq = 0;
+    opts.spawnWorker = async (args) => {
+      seq += 1;
+      const { profile, labels } = args;
+      const gate = checkStudioSpawnGate({ ...opts, role: "worker", team: "studio", lane: "draw", profile, workId, dispatchAttempt: labels["vs.scheduler-attempt"] });
+      assert.equal(gate.allowed, true, gate.code);
+      const id = `rn-s-${seq}`;
+      const writer = profile === "Implement";
+      if (writer) git(cwd, "commit", "-qm", "work", "--allow-empty");
+      const agent = {
+        id,
+        status: "idle",
+        provider: writer ? "codex" : "claude",
+        model: writer ? "gpt-5.4" : "claude-sonnet-5-5",
+        labels: { ...labels, profile, role: "worker" },
+      };
+      if (!writer) {
+        if (mode === "missing-prov") {
+          // Intentionally omit chainProvenance.
+        } else if (mode === "mutated-prov") {
+          agent.chainProvenance = { ...okProv(), respawnOfMutated: true };
+        } else if (mode === "target-ancestor") {
+          agent.labels.respawnOf = "rn-anc-tgt";
+          agent.chainProvenance = okProv("rn-anc-tgt");
+        } else if (mode === "ordinary-successor") {
+          agent.labels.respawnOf = "rn-anc-ord";
+          agent.chainProvenance = okProv("rn-anc-ord");
+        }
+      } else {
+        agent.chainProvenance = okProv();
+      }
+      agents.set(id, agent);
+      return { id };
+    };
+    opts.backend = {
+      getAgent: async (id) => agents.get(id) ?? null,
+      listAgents: async () => [...agents.values()],
+      waitForFinish: async (id) => ({ status: "idle", agent: agents.get(id) }),
+      fetchAgentTimeline: async () => ({
+        entries: [{ item: { type: "assistant_message", text: `PASS 0/0/0 ${sBase}..${git(cwd, "rev-parse", "HEAD")}` } }],
+      }),
+    };
+
+    const run = () => dispatchUnit(workId, { cwd, targetBranch: "feature" }, opts);
+    if (mode === "ordinary-successor") {
+      const receipt = await run();
+      assert.equal(receipt.ok, true, "verified ordinary successor chain must pass dispatchUnit");
+      assert.equal(getWork(workId, opts).dispatch.attempts.at(-1).outcome, "passed");
+    } else {
+      await assert.rejects(run, { code: "STALE_VERDICT" }, `dispatchUnit must refuse ${mode}`);
+      const w = getWork(workId, opts);
+      assert.notEqual(w.dispatch.attempts.at(-1).outcome, "passed", `${mode} must never mark review attempt passed`);
+      assert.equal(w.verificationSha ?? null, null, `${mode} must not set verificationSha`);
+    }
+  };
+
+  for (const mode of ["missing-prov", "mutated-prov", "target-ancestor", "ordinary-successor"]) {
+    await runScenario(mode);
+  }
+});
+
+test("rn-91ecc56c4f24 L1: Floor indexReviewEvidence denies PASS credit to off-roster reviewVerdicts without verified ordinary chainScope while preserving FAIL visibility", async () => {
+  const { evaluateUnitTruth, indexReviewEvidence } = await import("../src/floorLogic.ts");
+  const passLine = `PASS 0/0/0 ${BASE}..${TIP}`;
+  const failLine = `FAIL 1/0/0 ${BASE}..${TIP}`;
+
+  // 1. Off-roster PASS without chainScope -> refused (no PASS credit, unit not Ready).
+  const offPassOnly = indexReviewEvidence({
+    matchedWorks: [],
+    allMembers: [],
+    reviewVerdicts: {
+      "rn-off-pass": { line: passLine, branch: "unit-l1", unit: "u-l1", assignedTip: TIP, profile: "Review - Gemini", doneAt: 2000 },
+    },
+  });
+  assert.equal(offPassOnly.byBranch.get("unit-l1"), undefined, "off-roster PASS without verified chainScope must not be indexed");
+
+  const truthOffPass = evaluateUnitTruth({
+    pieceKey: "u-l1",
+    pieceState: "built",
+    planUnit: { id: "u-l1", branch: "unit-l1", status: "done" },
+    matchedWorks: [{ workId: "u-l1", state: "done", writerProvenance: [{ sha: TIP }], dispatch: { branch: "unit-l1", attempts: [{ profile: "implement", tip: TIP, ts: new Date(500).toISOString() }] } }],
+    historyUnits: [],
+    runningVersionState: "not-applicable",
+    workRunning: new Map(),
+    workRunningByKey: new Map(),
+    allMembers: [],
+    worksById: new Map(),
+    branchUnitCount: 1,
+    pieceAgentIds: new Set(),
+    reviewVerdicts: {
+      "rn-off-pass": { line: passLine, branch: "unit-l1", unit: "u-l1", assignedTip: TIP, profile: "Review - Gemini", doneAt: 2000 },
+    },
+    evidenceIndex: offPassOnly,
+  });
+  assert.equal(truthOffPass.isReady, false, "off-roster PASS must not mark unit Ready");
+
+  // 2. Off-roster PASS with non-ordinary chainScope -> refused.
+  const offUnverifiedScope = indexReviewEvidence({
+    matchedWorks: [],
+    allMembers: [],
+    reviewVerdicts: {
+      "rn-off-inc": { line: passLine, branch: "unit-l1", unit: "u-l1", doneAt: 2000, chainScope: { ok: false, reason: "incomplete" } },
+      "rn-off-tgt": { line: passLine, branch: "unit-l1", unit: "u-l1", doneAt: 2100, chainScope: "target-scoped" },
+    },
+  });
+  assert.equal(offUnverifiedScope.byBranch.get("unit-l1"), undefined, "off-roster PASS with non-ordinary chainScope must not be indexed");
+
+  // 3. Off-roster FAIL without chainScope -> preserved for FAIL visibility!
+  const offFail = indexReviewEvidence({
+    matchedWorks: [],
+    allMembers: [],
+    reviewVerdicts: {
+      "rn-off-fail": { line: failLine, branch: "unit-l1", unit: "u-l1", assignedTip: TIP, profile: "Review - Gemini", doneAt: 2200 },
+    },
+  });
+  const failEntries = offFail.byBranch.get("unit-l1") ?? [];
+  assert.equal(failEntries.length, 1, "off-roster FAIL must remain visible");
+  assert.equal(failEntries[0].verdict, "fail");
+  assert.equal(failEntries[0].key, "rn-off-fail");
+
+  // 4. Positive controls: off-roster PASS with verified ordinary chainScope OR on-roster ordinary reviewer -> indexed as pass.
+  const offVerifiedPass = indexReviewEvidence({
+    matchedWorks: [],
+    allMembers: [],
+    reviewVerdicts: {
+      "rn-off-ord-str": { line: passLine, branch: "unit-l1-a", unit: "u-l1-a", doneAt: 2300, chainScope: "ordinary" },
+      "rn-off-ord-obj": { line: passLine, branch: "unit-l1-b", unit: "u-l1-b", doneAt: 2400, chainScope: { ok: true, reason: "ordinary" } },
+    },
+  });
+  assert.equal(offVerifiedPass.byBranch.get("unit-l1-a")?.[0]?.verdict, "pass");
+  assert.equal(offVerifiedPass.byBranch.get("unit-l1-b")?.[0]?.verdict, "pass");
 });

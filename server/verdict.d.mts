@@ -90,6 +90,7 @@ export type AttestedVerdict = {
   line: string;
   branch: string | null;
   writer_family: string | null;
+  chain_scope?: "ordinary";
   unit?: string;
   assigned_tip?: string;
   attempt?: string;
@@ -129,6 +130,7 @@ export function entryVerdict(entry: unknown): {
   reviewTip?: string;
   reviewTarget?: string;
   targetOnly?: boolean;
+  chainScope?: "ordinary";
 } | null;
 export function recordedVerdictsForTip(entries: unknown, tip: unknown, opts?: { resolve?: (hash: string, base?: string) => string }): unknown[];
 export function resolveTipVerdict(records: unknown, targetTip?: unknown): { verdict: "PASS" | "FAIL"; line: string; ts: string | null; agent: string | null; reviewer: string; source?: string; mode?: "pair"; reviewers?: string[]; families?: string[]; coveredFrom?: string } | null;
