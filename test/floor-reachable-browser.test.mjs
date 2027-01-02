@@ -461,8 +461,9 @@ const VIEWPORTS = [
   { name: "1920x1080-z150", width: 1280, height: 720, dpr: 1.5 },
 ];
 
-test("Floor reachable: all moving, next, and finished items reachable with no desktop hiding or page scroll", { skip, timeout: 120_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+// withBrowserSession starts workTimeoutMs after slot acquisition so queue waits never consume the test budget (idea-4522 / idea-4939 / idea-4959).
+test("Floor reachable: all moving, next, and finished items reachable with no desktop hiding or page scroll", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     const movingCounts = [1, 3, 8];
     const viewportsByDpr = new Map();
@@ -636,8 +637,8 @@ test("Floor reachable: all moving, next, and finished items reachable with no de
   });
 });
 
-test("Floor reachable: light shots and 390x844 phone check", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor reachable: light shots and 390x844 phone check", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     const fx = makeReachFixtures(3, 15, 22);
 
@@ -687,8 +688,8 @@ test("Floor reachable: light shots and 390x844 phone check", { skip, timeout: 60
   });
 });
 
-test("Floor M1: more-below cue updates when cards grow via live roster update without count change", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor M1: more-below cue updates when cards grow via live roster update without count change", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     const fx = makeReachFixtures(3, 15, 22);
     // Start with no doing text and no lastMessage so all 3 cards fit cleanly at 1244x930.
@@ -752,8 +753,8 @@ test("Floor M1: more-below cue updates when cards grow via live roster update wi
   });
 });
 
-test("Floor M2: short window 1244x450 keeps >= 1 whole card visible per scrollport and scrolls Floor body", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor M2: short window 1244x450 keeps >= 1 whole card visible per scrollport and scrolls Floor body", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     const fx = makeReachFixtures(3, 15, 22);
     const { page, context } = await openPage({
@@ -802,8 +803,8 @@ test("Floor M2: short window 1244x450 keeps >= 1 whole card visible per scrollpo
   });
 });
 
-test("Moving now shows review rounds and distinct turn and feature ages on a cold Timeline load", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Moving now shows review rounds and distinct turn and feature ages on a cold Timeline load", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const fx = makeReachFixtures(1, 0, 0);
     const [work] = fx.status.work;
     const worker = fx.agents.find((agent) => agent.labels?.unit === work.workId);
@@ -849,8 +850,8 @@ test("Moving now shows review rounds and distinct turn and feature ages on a col
   });
 });
 
-test("Floor doing: sentence above bar, 2-line limit, no Last: on card, no gap without doing, inspector keeps both", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor doing: sentence above bar, 2-line limit, no Last: on card, no gap without doing, inspector keeps both", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     const fx = makeReachFixtures(3, 15, 22);
     linkMovingSteps(fx, "solid-w42-restart-mutex");
@@ -936,8 +937,8 @@ test("Floor doing: sentence above bar, 2-line limit, no Last: on card, no gap wi
   });
 });
 
-test("Floor followup M1: single Moving now card with sentence and piece chips stays whole at 1244x450", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor followup M1: single Moving now card with sentence and piece chips stays whole at 1244x450", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     const fx = makeReachFixtures(1, 15, 22);
     const worker = fx.agents.find((a) => a.labels?.role === "worker");
@@ -1305,8 +1306,8 @@ async function checkFocusedLastCard(page, label, itemSels) {
   assert.deepEqual(results.issues, [], `UX M1 ${label}: ${results.issues.join("; ")}`);
 }
 
-async function runShortViewportCases(t, cases) {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+async function runShortViewportCases(t, cases, workTimeoutMs = 120_000) {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     for (const c of cases) {
       const label = `${c.width}x${c.height} theme=${c.theme} mv=${c.mvCount}${c.iPhone ? " iPhone" : ""}${c.minTiles ? ` tiles>=${c.minTiles}` : ""} rep=${c.rep}`;
@@ -1388,51 +1389,51 @@ async function runShortViewportCases(t, cases) {
   });
 }
 
-test("Floor UX M1: short 844x390 sideways phone scrolls only .floor-body (1 & 8 cards, light/dark)", { skip, timeout: 120_000 }, async (t) => {
+test("Floor UX M1: short 844x390 sideways phone scrolls only .floor-body (1 & 8 cards, light/dark)", { skip }, async (t) => {
   await runShortViewportCases(t, [
     { width: 844, height: 390, theme: "dark", mvCount: 1, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-dark-mv1.png" },
     { width: 844, height: 390, theme: "light", mvCount: 1, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-light-mv1.png" },
     { width: 844, height: 390, theme: "dark", mvCount: 8, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-dark-mv8.png" },
     { width: 844, height: 390, theme: "light", mvCount: 8, nextCount: 15, rep: 1, iPhone: true, shot: "844x390-light-mv8.png" },
-  ]);
+  ], 120_000);
 });
 
-test("Floor UX M1: short 1244x450 desktop scrolls only .floor-body (1 & 3 cards, light/dark)", { skip, timeout: 120_000 }, async (t) => {
+test("Floor UX M1: short 1244x450 desktop scrolls only .floor-body (1 & 3 cards, light/dark)", { skip }, async (t) => {
   await runShortViewportCases(t, [
     { width: 1244, height: 450, theme: "dark", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x450-dark-mv1.png" },
     { width: 1244, height: 450, theme: "light", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x450-light-mv1.png" },
     { width: 1244, height: 450, theme: "dark", mvCount: 3, nextCount: 15, rep: 1, shot: "1244x450-dark-mv3.png" },
     { width: 1244, height: 450, theme: "light", mvCount: 3, nextCount: 15, rep: 1, shot: "1244x450-light-mv3.png" },
-  ]);
+  ], 120_000);
 });
 
-test("Floor UX M1: short 1244x450 desktop scrolls only .floor-body (8 cards, dark/light & repeats)", { skip, timeout: 120_000 }, async (t) => {
+test("Floor UX M1: short 1244x450 desktop scrolls only .floor-body (8 cards, dark/light & repeats)", { skip }, async (t) => {
   await runShortViewportCases(t, [
     { width: 1244, height: 450, theme: "dark", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x450-dark-mv8.png" },
     { width: 1244, height: 450, theme: "light", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x450-light-mv8.png" },
     { width: 1244, height: 450, theme: "light", mvCount: 8, nextCount: 15, rep: 2, shot: "" },
     { width: 1244, height: 450, theme: "light", mvCount: 8, nextCount: 15, rep: 3, shot: "" },
-  ]);
+  ], 120_000);
 });
 
-test("Floor UX M1: short 1244x400 desktop scrolls only .floor-body (1 & 8 cards, light/dark)", { skip, timeout: 120_000 }, async (t) => {
+test("Floor UX M1: short 1244x400 desktop scrolls only .floor-body (1 & 8 cards, light/dark)", { skip }, async (t) => {
   await runShortViewportCases(t, [
     { width: 1244, height: 400, theme: "dark", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x400-dark-mv1.png" },
     { width: 1244, height: 400, theme: "light", mvCount: 1, nextCount: 15, rep: 1, shot: "1244x400-light-mv1.png" },
     { width: 1244, height: 400, theme: "dark", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x400-dark-mv8.png" },
     { width: 1244, height: 400, theme: "light", mvCount: 8, nextCount: 15, rep: 1, shot: "1244x400-light-mv8.png" },
-  ]);
+  ], 120_000);
 });
 
-test("Floor UX M1: wide short 2560x450 desktop scrolls only .floor-body (1 & 8 cards, >=68 map tiles)", { skip, timeout: 120_000 }, async (t) => {
+test("Floor UX M1: wide short 2560x450 desktop scrolls only .floor-body (1 & 8 cards, >=68 map tiles)", { skip }, async (t) => {
   await runShortViewportCases(t, [
     { width: 2560, height: 450, theme: "dark", mvCount: 1, nextCount: 62, minTiles: 68, rep: 1, shot: "2560x450-dark-mv1-68tiles.png" },
     { width: 2560, height: 450, theme: "dark", mvCount: 8, nextCount: 62, minTiles: 68, rep: 1, shot: "2560x450-dark-mv8-68tiles.png" },
-  ]);
+  ], 120_000);
 });
 
-test("Floor UX M1: 1244x450 desktop with 32 active map tiles leaves no nested scroller", { skip, timeout: 120_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor UX M1: 1244x450 desktop with 32 active map tiles leaves no nested scroller", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     // Code M2: 32 active map tiles at 1244x450 leave no nested scroller (.floor-body is the only scroller).
     const fx = makeReachFixtures(8, 25, 22);
@@ -1480,8 +1481,8 @@ test("Floor UX M1: 1244x450 desktop with 32 active map tiles leaves no nested sc
   });
 });
 
-test("Floor UX M1: 1366x768 desktop keeps nested box scroll and 420px timeline min-height", { skip, timeout: 120_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor UX M1: 1366x768 desktop keeps nested box scroll and 420px timeline min-height", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const url = `${baseUrl}/?team=${P}&agent=station%3Atimeline`;
     // Taller window (1366x768): the boxes and map still scroll on their own, and .shell-v2-timeline keeps min-height: 420px.
     const fx = makeReachFixtures(8, 25, 22);
@@ -1533,8 +1534,8 @@ test("Floor UX M1: 1366x768 desktop keeps nested box scroll and 420px timeline m
   });
 });
 
-test("Floor UX M1: 390x844 phone does not scroll outer page", { skip, timeout: 120_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor UX M1: 390x844 phone does not scroll outer page", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 120_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     // Phone: wheel/scroll past bottom of Floor must not scroll the outer document behind the app.
     const fxPhone = makeReachFixtures(8, 15, 22);
     const { page, context } = await openPage({
@@ -1571,8 +1572,8 @@ test("Floor UX M1: 390x844 phone does not scroll outer page", { skip, timeout: 1
   });
 });
 
-test("Floor supervision opt-in shows one state per card with One Chat and stacks on phone", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor supervision opt-in shows one state per card with One Chat and stacks on phone", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const now = Date.parse("2026-12-31T17:00:00Z");
     const fx = makeReachFixtures(8, 12, 21, now);
     linkMovingSteps(fx, "solid-w42-restart-mutex");
@@ -1887,8 +1888,8 @@ test("Floor supervision opt-in shows one state per card with One Chat and stacks
   });
 });
 
-test("Floor supervision fits dense variable-height cards at 1440 chat-open and reaches overflow rows", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Floor supervision fits dense variable-height cards at 1440 chat-open and reaches overflow rows", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const now = Date.parse("2026-12-31T17:00:00Z");
     const fx = makeReachFixtures(8, 12, 21, now);
     fx.status.laneFeatureUnits = { [`${P}/dock`]: [] };
@@ -1978,8 +1979,8 @@ test("Floor supervision fits dense variable-height cards at 1440 chat-open and r
   });
 });
 
-test("Supervision Project Map uses the Floor body height and scrolls to the last phone tile", { skip, timeout: 60_000 }, async (t) => {
-  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
+test("Supervision Project Map uses the Floor body height and scrolls to the last phone tile", { skip }, async (t) => {
+  await withBrowserSession({ signal: t.signal, workTimeoutMs: 60_000, chromium: pw.chromium, exe, serve: serveDist }, async ({ baseUrl, openPage }) => {
     const fx = makeReachFixtures(6, 44, 0);
     for (const { width, height, theme } of [
       { width: 1440, height: 900, theme: "dark" },
