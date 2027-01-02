@@ -14,7 +14,7 @@ import { inQuietWindow, readQuietHoursConfig } from "./quiet-hours.mjs";
 import { loadRegistry, registryFault } from "./registry-resolve.mjs";
 import { projectPause, readSchedulerState } from "./studio-scheduler.mjs";
 import { directionOf, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
-import { entryVerdict } from "./verdict.mjs";
+import { entryVerdict, extractVerdictLine, isTargetVerdictRecord } from "./verdict.mjs";
 
 const DAY_MS = 24 * 60 * 60_000;
 const ISO_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/i;
@@ -104,8 +104,11 @@ function meaningfulChanges(entries, since) {
     const merge = entry.type === "merge" || (["done", "decision", "metric"].includes(entry.type) &&
       /^(?:(?:PASS|\[merge\])[:\s]+)?(?:merge[ds]?\b|merged\b)/i.test(text));
     const recorded = entry.type === "done" ? entryVerdict(entry) : null;
+    if (isTargetVerdictRecord(entry) || isTargetVerdictRecord(entry.verdict) || isTargetVerdictRecord(recorded)) continue;
+    if (entry.type === "done" && /^(?:TARGET-SCOPED|UNVERIFIED)\b/i.test(text)) continue;
+    const unattestedReviewerText = entry.type === "done" && !recorded && (Boolean(extractVerdictLine(text)) || /\breviewer=/i.test(text));
     const pass = entry.type === "done" && (
-      recorded ? recorded.verdict === "PASS" : (entry.pass === true || /\bPASS\b/.test(text))
+      recorded ? recorded.verdict === "PASS" : (!unattestedReviewerText && (entry.pass === true || /\bPASS\b/.test(text)))
     );
     if (!merge && !pass) continue;
     const plan = PLAN_PATH_RE.test(entry.plan ?? "") ? entry.plan :

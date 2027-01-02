@@ -363,7 +363,7 @@ export const PROTECTED_META_KEYS = [...MODE_KEYS, 'model', 'role', 'lane', 'team
 // Squad's Overlord: a Buddy-spawned Lead has it stripped (spawnMetaForAgent); the hook sanitizes the other two. No agent patches them later.
 export const LEAD_ROUTING_LABELS = ['vs.profile-auto', 'vs.failover-from', 'vs.route-override', 'vs.profile-owner', LEAD_MODEL_PICK_LABEL];
 const LEAD_PIN_CARRIERS = ['vs.route-override', LEAD_PIN_LABEL];
-export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence', 'vs.review-history-waiver'];
+export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence', 'vs.review-history-waiver', 'vs.review-target', 'vs.review-git-common-dir'];
 // Shadow reviews are excluded from earned trust. A caller must never be able
 // to hide the first attempt, either at spawn or with a later metadata patch.
 const SHADOW_LABELS = ['vs.shadow-trial', 'vs.shadow', 'shadow'];
@@ -952,7 +952,16 @@ function projectUsage(u) {
 function foldRecord(id, st) {
   // Match agentCallerRecord even if a later config change replaced plan mode.
   const restricted = restrictedSpawnMeta(st.created.meta) || restrictedSpawnMeta(st.meta);
-  return { ...resolveFoldWake(id, st, restricted), ...(restricted ? { readOnlySpawn: true } : {}), id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === 'string' && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools) };
+  const cp = st.chainProvenance;
+  const chainProvenance = cp ? {
+    createdRespawnOf: cp.createdRespawnOf ?? null,
+    respawnOfMalformed: cp.respawnOfMalformed === true,
+    respawnOfMutated: cp.respawnOfMutated === true,
+    createdRespawnedAs: cp.createdRespawnedAs === true,
+    respawnedAsMutated: cp.respawnedAsMutated === true,
+    targetStampSeen: cp.targetStampSeen === true,
+  } : undefined;
+  return { ...resolveFoldWake(id, st, restricted), ...(restricted ? { readOnlySpawn: true } : {}), id, provider: st.created.provider, model: st.meta.model ?? st.created.model, cwd: st.created.cwd, meta: { ...st.meta }, turns: st.turns ?? 0, usage: projectUsage(st.usage), lastSeq: st.lastSeq, createdAt: st.created.ts, updatedAt: st.lastTs, ...(st.offered ? { offered: st.offered } : {}), ...(typeof st.sessionId === 'string' && st.sessionId ? { sessionId: st.sessionId } : {}), ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}), archivedAt: st.archivedAt, exit: st.exit, ...(st.status === 'queued' ? { queued: { ahead: st.ahead ?? 0 } } : {}), openTool: oldestOpenTool(st.tools), ...(chainProvenance ? { chainProvenance } : {}) };
 }
 
 // idea-1144: watch-open errors that are transient (inotify instance/watch budget exhausted): retried with a capped backoff.

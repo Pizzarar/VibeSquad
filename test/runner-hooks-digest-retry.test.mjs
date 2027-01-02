@@ -41,7 +41,19 @@ const until = async (fn, ms, what) => {
 /**
  * A fake runner backend for driving agent-duties hooks (inline digesting + watch pings + waitForFinish tests).
  */
-function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · thing', workerProfile = undefined, workerRole = undefined, workerModel = undefined, workerLabels = {}, workerFinal = 'PASS: built thing', workerStatus = 'idle' } = {}) {
+function runnerChainProvenance(labels = {}) {
+  const raw = typeof labels?.respawnOf === 'string' ? labels.respawnOf.trim() : '';
+  return {
+    createdRespawnOf: raw || null,
+    respawnOfMalformed: false,
+    respawnOfMutated: false,
+    createdRespawnedAs: false,
+    respawnedAsMutated: false,
+    targetStampSeen: false,
+  };
+}
+
+function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · thing', workerProfile = undefined, workerRole = undefined, workerModel = undefined, workerLabels = {}, workerFinal = 'PASS: built thing', workerStatus = 'idle', omitWorkerProvenance = false } = {}) {
   const agents = new Map();
   const timelines = new Map();
   const archived = [];
@@ -92,7 +104,7 @@ function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · 
     async createAgent({ config, prompt, labels }) {
       const id = `rn-dig-${agents.size}`;
       created.push({ id, config, prompt, labels });
-      agents.set(id, { id, title: config.title, cwd: config.cwd, provider: config.provider, modeId: config.modeId, status: 'idle', labels: { ...labels }, archivedAt: null, createdAt: new Date().toISOString() });
+      agents.set(id, { id, title: config.title, cwd: config.cwd, provider: config.provider, modeId: config.modeId, status: 'idle', labels: { ...labels }, chainProvenance: runnerChainProvenance(labels), archivedAt: null, createdAt: new Date().toISOString() });
       timelines.set(id, []);
       push(id, { type: 'user_message', text: prompt });
       void playTurn(id);
@@ -115,6 +127,7 @@ function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · 
     async cancelAgent() {},
     async deleteHeartbeat() {},
   };
+  const fullWorkerLabels = { team: 'vibesquad', lane: 'bug-chaser', role: 'worker', job: 'j', ...workerLabels };
   agents.set(workerId, {
     id: workerId,
     wakeVersion: 1, wakeOrigins: [],
@@ -125,7 +138,8 @@ function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · 
     ...(workerProfile !== undefined ? { profile: workerProfile } : {}),
     ...(workerRole !== undefined ? { role: workerRole } : {}),
     status: workerStatus,
-    labels: { team: 'vibesquad', lane: 'bug-chaser', role: 'worker', job: 'j', ...workerLabels },
+    labels: fullWorkerLabels,
+    ...(!omitWorkerProvenance ? { chainProvenance: runnerChainProvenance(fullWorkerLabels) } : {}),
     archivedAt: null,
   });
   timelines.set(workerId, []);
@@ -996,5 +1010,45 @@ test('no-verdict-label M1: broad history prefixes/suffixes and wholesale quote s
   ]) {
     const d = formatInlineDigest(msg, impl);
     assert.ok(d && d.startsWith('FAIL:'), `${msg} -> ${d}`);
+  }
+});
+
+test('Hub1395 M1 negative control: reviewer without chainProvenance fails closed (UNVERIFIED PASS unattested, FAIL preserved)', async () => {
+  const passId = 'rn-rev-m1-noprov-pass';
+  const fPass = fakeRunner([], passId, {
+    workerTitle: 'Bug1 · review',
+    workerModel: 'gemini-4-pro',
+    workerLabels: { profile: 'Review', 'vs.model': 'gemini-4-pro' },
+    workerFinal: 'PASS 0/0/1 abc1234\nMinor nit on docs.',
+    omitWorkerProvenance: true,
+  });
+  const hostPass = await createRunnerHookHost(fPass.backend, { startWatcher: false, pollMs: 20 });
+  try {
+    await hostPass.emit('agent.turn_ended', { agent: await fPass.backend.getAgent(passId), turnId: '1', outcome: { kind: 'completed' } });
+    const done = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(passId));
+    assert.equal(done.length, 1);
+    assert.equal(done[0].text, 'UNVERIFIED (unverified reviewer chain - incomplete): PASS 0/0/1 abc1234');
+    assert.equal(done[0].verdict, undefined, 'unverified reviewer PASS must remain unattested');
+  } finally {
+    hostPass.dispose();
+  }
+
+  const failId = 'rn-rev-m1-noprov-fail';
+  const fFail = fakeRunner([], failId, {
+    workerTitle: 'Bug1 · review',
+    workerModel: 'gemini-4-pro',
+    workerLabels: { profile: 'Review', 'vs.model': 'gemini-4-pro' },
+    workerFinal: 'FAIL 1/0/0 abc1234\nH1: broken invariant.',
+    omitWorkerProvenance: true,
+  });
+  const hostFail = await createRunnerHookHost(fFail.backend, { startWatcher: false, pollMs: 20 });
+  try {
+    await hostFail.emit('agent.turn_ended', { agent: await fFail.backend.getAgent(failId), turnId: '1', outcome: { kind: 'completed' } });
+    const done = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(failId));
+    assert.equal(done.length, 1);
+    assert.match(done[0].text, /^UNVERIFIED \(unverified reviewer chain - incomplete\): FAIL 1\/0\/0 abc1234/);
+    assert.equal(done[0].verdict?.line, 'FAIL 1/0/0 abc1234', 'unverified reviewer FAIL must stay attested as negative evidence');
+  } finally {
+    hostFail.dispose();
   }
 });

@@ -182,27 +182,41 @@ function makeMixedFixture({ stakes = "normal", fileA = "notes-a.txt", fileB = "n
   return { dir, vsHome, repo, base, mid, tip, agents, spawn, queuedCards, cleanup };
 }
 
-function pairAgent({ id, provider, model, family, reviewer, base, tip, branch = "unit-pair", writers = ["claude", "gemini"], stakes = "normal", cwd, mode = "pair" }) {
+function runnerChainProvenance(labels = {}) {
+  const raw = typeof labels?.respawnOf === "string" ? labels.respawnOf.trim() : "";
+  return {
+    createdRespawnOf: raw || null,
+    respawnOfMalformed: false,
+    respawnOfMutated: false,
+    createdRespawnedAs: false,
+    respawnedAsMutated: false,
+    targetStampSeen: false,
+  };
+}
+
+function pairAgent({ id, provider, model, family, reviewer, base, tip, branch = "unit-pair", writers = ["claude", "gemini"], stakes = "normal", cwd, mode = "pair", omitProvenance = false }) {
   const stamp = claudeCrossLabelText({ family, reviewer, mode, model, writers, scope: "range", branch, tip });
+  const labels = {
+    team: "vibesquad",
+    lane: "vibesquad",
+    role: "worker",
+    profile: "Review",
+    stakes,
+    branch,
+    "vs.review-base": base,
+    "vs.review-tip": tip,
+    "vs.review-branch": branch,
+    "vs.review-writers": writers.join("+"),
+    [CLAUDE_CROSS_LABEL]: stamp,
+  };
   return {
     id,
     provider,
     model,
     cwd,
     title: `Review - ${family}`,
-    labels: {
-      team: "vibesquad",
-      lane: "vibesquad",
-      role: "worker",
-      profile: "Review",
-      stakes,
-      branch,
-      "vs.review-base": base,
-      "vs.review-tip": tip,
-      "vs.review-branch": branch,
-      "vs.review-writers": writers.join("+"),
-      [CLAUDE_CROSS_LABEL]: stamp,
-    },
+    labels,
+    ...(!omitProvenance ? { chainProvenance: runnerChainProvenance(labels) } : {}),
   };
 }
 
@@ -549,6 +563,34 @@ test("attestedVerdict, resolveTipVerdict and push-guard: single mode=pair PASS i
     const logTwo = readRecordedVerdicts({ tips: [fx.tip], home: fx.vsHome, squads: ["vibesquad"], resolve });
     assert.equal(logTwo(fx.tip)?.verdict, "PASS");
     assert.equal(resolveTipVerdict([], fx.tip), null);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("Hub1395 M1 negative control: pair vs verdict refuses when a reviewer is missing chainProvenance", async () => {
+  const fx = makeMixedFixture({ stakes: "normal" });
+  try {
+    const cla = pairAgent({ id: "rn-np-c", provider: "claude", model: "claude-sonnet-5-5", family: "claude", reviewer: "sonnet", base: fx.base, tip: fx.tip, cwd: fx.repo });
+    const gemNoProv = pairAgent({ id: "rn-np-g", provider: "antigravity-cli", model: "gemini-4-neon-high", family: "gemini", reviewer: "neon", base: fx.base, tip: fx.tip, cwd: fx.repo, omitProvenance: true });
+    const map = new Map([
+      [cla.id, { agent: cla, msg: `PASS 0/0/0 ${fx.tip}` }],
+      [gemNoProv.id, { agent: gemNoProv, msg: `PASS 0/0/0 ${fx.tip}` }],
+    ]);
+    let err = "";
+    const code = await commandVerdict(
+      { _: [cla.id, gemNoProv.id], branch: "unit-pair", cwd: fx.repo },
+      () => ({
+        withBackend: (_o, fn) => fn({
+          fetchAgent: async (id) => map.get(id)?.agent,
+          fetchAgentTimeline: async (id) => ({ entries: [{ item: { type: "assistant_message", text: map.get(id)?.msg ?? "" } }] }),
+          listAgents: async () => ({ entries: fx.agents.map((agent) => ({ agent })) }),
+        }),
+      }),
+      { out: () => {}, err: (s) => { err += s; } },
+    );
+    assert.equal(code, 3, err);
+    assert.match(err, /REFUSED: unverified reviewer chain \(incomplete\): missing chainProvenance on rn-np-g/);
   } finally {
     fx.cleanup();
   }

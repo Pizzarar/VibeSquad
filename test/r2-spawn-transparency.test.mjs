@@ -337,8 +337,9 @@ test("hook: no final model drops a caller's stale vs.model; a respawn never inhe
 });
 
 test("digest reviewer stamp names the model: `reviewer=<profile> · <actual model>`; the attested verdict keeps the bare profile", async () => {
+  const chainProvenance = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
   const mk = (labels, model) => ({
-    fetchAgent: async () => ({ agent: { id: "rn-rev", title: "Review", model, labels: { role: "worker", ...labels } } }),
+    fetchAgent: async () => ({ agent: { id: "rn-rev", title: "Review", model, labels: { role: "worker", ...labels }, chainProvenance } }),
     fetchAgentTimeline: async () => ({ entries: [{ item: { type: "assistant_message", text: "PASS 0/0/1 abc1234\nlooks fine" } }] }),
   });
   const caller = { id: "rn-dig", digest: true, digestFor: "rn-rev" };

@@ -75,6 +75,14 @@ test("idea-2834/2817: vs verdict gives the same Tier A verdict from the writer w
       const reviewer = {
         id: "rn-review1", provider: "antigravity-cli", model: "gemini-4-neon", cwd: writerWt, status: "idle", title: "Review unit",
         labels: { role: "worker", profile: "Review", team: "vibesquad", lane: "bug-chaser", ...reviewStamp(review, writers) },
+        chainProvenance: {
+          createdRespawnOf: null,
+          respawnOfMalformed: false,
+          respawnOfMutated: false,
+          createdRespawnedAs: false,
+          respawnedAsMutated: false,
+          targetStampSeen: false,
+        },
       };
       const message = `PASS 0/0/0 ${tip}`;
 
@@ -83,6 +91,12 @@ test("idea-2834/2817: vs verdict gives the same Tier A verdict from the writer w
         assert.equal(res.code, GATE_EXIT.pass, `${cwd}\n${res.err}`);
         assert.ok(res.out.includes(`vs verdict: PASS on unit-r2 tip ${tip.slice(0, 12)}`), res.out);
       }
+
+      // Negative control (Hub1395 M1): missing chainProvenance fails closed even when writer history is complete.
+      const { chainProvenance: _omitProv, ...unverifiedReviewer } = reviewer;
+      const unvRes = await verdict(writerWt, unverifiedReviewer, [writer], message);
+      assert.equal(unvRes.code, GATE_EXIT.staleHash, unvRes.err);
+      assert.match(unvRes.err, /REFUSED: unverified reviewer chain \(incomplete\): missing chainProvenance on rn-review1/);
 
       // Missing writer history still refuses from every checkout.
       for (const cwd of [writerWt, mergeWt, main]) {

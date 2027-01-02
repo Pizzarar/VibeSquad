@@ -7,6 +7,7 @@ import { withFileLock } from "./file-lock.mjs";
 import { prepareShadow } from "./shadow-review.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome, writeSettingsAtomic } from "./user-settings.mjs";
+import { isTargetStamp, isTargetVerdictRecord } from "./verdict.mjs";
 
 const file = home => join(home, "shadow-trials.json");
 const dimensions = ["repo", "area", "stakes", "writerLine"];
@@ -38,6 +39,10 @@ function indexSnapshot(data) {
     if (!id(r?.unitId) || !bool(r.eligible) || !bool(r.clean) || !strings(r.bugIds) ||
         !strings(r.excludedReasons) || ![null, "PASS", "FAIL"].includes(r.verdict) ||
         !(count(r.high) || (!r.eligible && r.high === null))) return;
+    if (isTargetVerdictRecord(r) || isTargetStamp(r)) {
+      if (r.eligible) return;
+      continue;
+    }
     const entry = groups.get(r.groupId);
     if (!entry && !r.eligible && !r.groupId) continue;
     if (!entry || !sameGroup(entry.group, r) || entry.units.has(r.unitId)) return;

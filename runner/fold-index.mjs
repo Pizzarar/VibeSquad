@@ -46,7 +46,11 @@ const TRANSIENT = ['EPERM', 'EACCES', 'EBUSY']; // win32: the file is mid-rename
 
 /** Empty fold state. `offset` is the end of the last complete line folded. */
 export function newFold() {
-  return { created: null, lastSeq: undefined, lastTs: undefined, status: 'unknown', turns: 0, usage: null, perms: new Map(), tools: new Map(), meta: null, archivedAt: null, exit: null, offset: 0, ...newSpecFold() };
+  return {
+    created: null, lastSeq: undefined, lastTs: undefined, status: 'unknown', turns: 0, usage: null, perms: new Map(), tools: new Map(), meta: null, archivedAt: null, exit: null, offset: 0,
+    chainProvenance: { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, lastRespawnedAs: null, targetStampSeen: false },
+    ...newSpecFold(),
+  };
 }
 
 // The resume paths' part of the fold (idea-307): what Runner._parkedSpec / _lostSpec / _unstartedPlan / _cutTurn used to
@@ -81,9 +85,28 @@ function newSpecFold() {
  */
 export function foldEvent(st, e) {
   foldWake(st, e);
+  const cp = st.chainProvenance ?? (st.chainProvenance = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, lastRespawnedAs: null, targetStampSeen: false });
+  const hasTarget = (l) => Boolean(l && typeof l === 'object' && (
+    String(l['vs.review-evidence'] ?? '').trim().toLowerCase() === 'target' ||
+    String(l['vs.review-target'] ?? '').trim() !== '' ||
+    String(l['vs.review-git-common-dir'] ?? '').trim() !== ''
+  ));
   if (!st.created) {
     if (e.systemPrompt !== undefined) { const { systemPrompt, ...c } = e; st.created = c; } else st.created = e;
     st.meta = { ...e.meta };
+    const cl = e.meta?.labels;
+    if (cl && typeof cl === 'object') {
+      if (hasTarget(cl)) cp.targetStampSeen = true;
+      if (Object.hasOwn(cl, 'respawnOf') && cl.respawnOf != null && cl.respawnOf !== '') {
+        if (typeof cl.respawnOf === 'string' && cl.respawnOf.trim()) cp.createdRespawnOf = cl.respawnOf.trim();
+        else cp.respawnOfMalformed = true;
+      }
+      if (Object.hasOwn(cl, 'respawnedAs') && cl.respawnedAs != null && cl.respawnedAs !== '') {
+        cp.createdRespawnedAs = true;
+        if (typeof cl.respawnedAs === 'string' && cl.respawnedAs.trim()) cp.lastRespawnedAs = cl.respawnedAs.trim();
+        else cp.respawnedAsMutated = true;
+      }
+    }
   }
   if (!(Number.isSafeInteger(e.seq) && (st.lastSeq === undefined || e.seq > st.lastSeq))) st.seqMono = false;
   st.lastSeq = e.seq;
@@ -193,6 +216,20 @@ export function foldEvent(st, e) {
     if (e.patch?.labels && Object.hasOwn(e.patch.labels, 'vs.owner-stopped') && String(e.patch.labels['vs.owner-stopped'] ?? '').trim() !== '') {
       if (Number.isSafeInteger(e.seq) && e.seq > (st.ownerStopEventSeq ?? 0)) st.ownerStopEventSeq = e.seq;
     }
+    const pl = e.patch?.labels;
+    if (pl && typeof pl === 'object') {
+      if (hasTarget(pl)) cp.targetStampSeen = true;
+      if (Object.hasOwn(pl, 'respawnOf')) cp.respawnOfMutated = true;
+      if (Object.hasOwn(pl, 'respawnedAs')) {
+        const raw = pl.respawnedAs;
+        if (typeof raw !== 'string' || !raw.trim()) cp.respawnedAsMutated = true;
+        else {
+          const next = raw.trim();
+          if (cp.lastRespawnedAs && cp.lastRespawnedAs !== next) cp.respawnedAsMutated = true;
+          cp.lastRespawnedAs = next;
+        }
+      }
+    }
     Object.assign(st.meta, e.patch, e.patch?.labels ? { labels: { ...st.meta.labels, ...e.patch.labels } } : {});
   }
   else if (e.type === 'owner-action') {
@@ -223,7 +260,7 @@ export function saveFold(st) {
     created: st.created, lastSeq: st.lastSeq, lastTs: st.lastTs, lastActivityTs: st.lastActivityTs, status: st.status, ahead: st.ahead, turns: st.turns ?? 0, usage: st.usage,
     perms: [...st.perms], tools: [...st.tools], meta: st.meta, sessionId: st.sessionId, offered: st.offered,
     ...(typeof st.compactSupported === 'boolean' ? { compactSupported: st.compactSupported } : {}),
-    archivedAt: st.archivedAt, exit: st.exit, offset: st.offset,
+    archivedAt: st.archivedAt, exit: st.exit, offset: st.offset, chainProvenance: st.chainProvenance,
     seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending, ownerInputs: [...st.ownerInputs], ownerStopEventSeq: st.ownerStopEventSeq ?? 0, ownerOrderSeq: st.ownerOrderSeq ?? 0, ownerStopSeq: st.ownerStopSeq ?? 0, ownerResumeSeq: st.ownerResumeSeq ?? 0,
   };
 }
@@ -267,6 +304,15 @@ export function loadFold(o) {
   if (o.lastStatus !== null && o.lastStatus.seq !== undefined && !Number.isSafeInteger(o.lastStatus.seq)) throw new Error('bad spec fold');
   if (o.park !== null && (typeof o.park.prompt !== 'boolean' || (o.park.resendRules !== undefined && typeof o.park.resendRules !== 'boolean') || (o.park.resendPrimer !== undefined && o.park.resendPrimer !== true))) throw new Error('bad spec fold');
   if (o.lastState !== null && typeof o.lastState !== 'string') throw new Error('bad spec fold'); // a non-string status already fails o.status
+  if (!isObj(o.chainProvenance) ||
+      (o.chainProvenance.createdRespawnOf !== null && typeof o.chainProvenance.createdRespawnOf !== 'string') ||
+      typeof o.chainProvenance.respawnOfMalformed !== 'boolean' ||
+      typeof o.chainProvenance.respawnOfMutated !== 'boolean' ||
+      typeof o.chainProvenance.createdRespawnedAs !== 'boolean' ||
+      typeof o.chainProvenance.respawnedAsMutated !== 'boolean' ||
+      (o.chainProvenance.lastRespawnedAs !== null && typeof o.chainProvenance.lastRespawnedAs !== 'string') ||
+      typeof o.chainProvenance.targetStampSeen !== 'boolean') throw new Error('bad provenance fold');
+  st.chainProvenance = { ...o.chainProvenance };
   st.seqMono = o.seqMono;
   st.archived = o.archived;
   st.park = o.park;

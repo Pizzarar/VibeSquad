@@ -195,7 +195,8 @@ import { isLeadHydrogen, LEAD_PIN_LABEL, leadHydrogenGuard } from "../lead-model
 import { completedTurnText, createWatchEngine, deliveredWatchFinals, finalsTextFor, maskVerdictWords, openWatchScope, retargetWatchesAsync, verdictBlock } from "../watch-sets.mjs";
 import { RELEASE_LANE } from "../release-gate.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, BLOCKED_ENV_TAG, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, isDocsTarget, isReviewerAgent, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewEnvStopReason, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, BLOCKED_ENV_TAG, CONTRADICTORY_PASS_TAG, contradictoryPass, digestVerdictText, entryVerdict, extractVerdictLine, failureDigestLabel, failureVerdictLine, formatIsolatedReviewerDigest, isDocsTarget, isReviewerAgent, isTargetStamp, lastTurnAssistantText, nonReviewerVerdictText, parseContinueSignal, parseVerdictLine, reportsFailure, reviewEnvStopReason, reviewTurnText, reviewVerdict, stripUnverifiedPrefix, UNTYPED_FAIL_TAG, VERDICT_LINE_RE, VERDICT_PREFIX_SRC, verifyReviewerChainScope } from "../verdict.mjs";
+import type { ReviewerChainScope } from "../verdict.mjs";
 import { mayWake, wakeFields, withWakeOrigins, withoutWakeOrigins, withExactWakeOrigins, resolveWakeSources, runnerWakeRefs, snapshotWake, formatWakeOrigin } from "../wake-origin.mjs";
 import { findCompletedTurnAssistant } from "../backend/runner-backend.mjs";
 import {
@@ -380,6 +381,8 @@ export function upstreamRespawnPlan(
   { ageMs = 0, role = "", quota = false }: { ageMs?: number; role?: string; quota?: boolean } = {},
 ): { prompt: string } | { skip: string } {
   if (labels["vs.scheduler-attempt"]) return { skip: "scheduler-owned" };
+  // W1: no trusted target-scoped continuation exists yet; decline automatic replacement so failover cannot strip target scope.
+  if (isTargetStamp({ labels })) return { skip: "target-scoped-review" };
   if (labels[RESPAWN_OF_LABEL]) return { skip: "already-a-respawn" };
   if (labels[RESPAWNED_AS_LABEL]) return { skip: "already-respawned" };
   if (role !== "worker" || isDigestAgent(labels)) return { skip: `role-${role || "unknown"}` };
@@ -1643,13 +1646,14 @@ function isFillerReportLine(line: string): boolean {
 export function formatInlineDigest(
   last: string,
   worker?: InlineDigestWorker | null,
-  opts?: { finalMessage?: string; includeFindings?: boolean; maxChars?: number },
+  opts?: { finalMessage?: string; includeFindings?: boolean; maxChars?: number; chainScope?: ReviewerChainScope | null },
 ): string | null {
   const reviewer = isReviewerAgent(worker);
+  const targetScoped = reviewer && (isTargetStamp(worker) || opts?.chainScope?.reason === "target-scoped");
   const header = inlineDigestText(last, worker, opts);
   if (!header) return null;
   let safeHeader = header;
-  if (!reportsFailure(safeHeader)) {
+  if (!targetScoped && !reportsFailure(safeHeader)) {
     // rn-50c9aed38f39 M1 / idea-3584: any FAIL attempt in the body (except a strictly interior typed `FAIL H/M/L <sha-or-range>`
     // audit row for non-reviewers) is never digested into a passing label. Reviewers still scan the full turn.
     const scanText = reviewer ? String(last ?? "") : nonReviewerVerdictText(last);
@@ -1778,7 +1782,7 @@ export function buildReviewMediumsCard(input: {
 function inlineDigestText(
   last: string,
   worker?: InlineDigestWorker | null,
-  opts?: { finalMessage?: string; includeFindings?: boolean; maxChars?: number },
+  opts?: { finalMessage?: string; includeFindings?: boolean; maxChars?: number; chainScope?: ReviewerChainScope | null },
 ): string | null {
   const raw = String(last ?? "").trim();
   if (!raw) return null;
@@ -1793,9 +1797,22 @@ function inlineDigestText(
     const displayLines = opts?.finalMessage !== undefined
       ? String(opts.finalMessage ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
       : lines;
+    const targetScoped = isTargetStamp(worker) || opts?.chainScope?.reason === "target-scoped";
+    const unverifiedChain = !targetScoped && Boolean(opts?.chainScope && !opts.chainScope.ok);
+    if (targetScoped) {
+      const firstLine = displayLines.find((l) => !INLINE_PURE_HEADING_RE.test(l)) ?? displayLines[0] ?? "isolated review";
+      const isolated = formatIsolatedReviewerDigest(firstLine, { agent: worker, chainScope: opts?.chainScope })!;
+      return capDigestLine(isolated);
+    }
     const continueStep = parseContinueSignal(opts?.finalMessage ?? "") || parseContinueSignal(raw);
     const rawVerdictLine = extractVerdictLine(raw);
-    const verdictLine = continueStep && rawVerdictLine && parseVerdictLine(rawVerdictLine)?.verdict === "PASS"
+    const parsedVerdict = rawVerdictLine ? parseVerdictLine(rawVerdictLine) : null;
+    if (unverifiedChain && parsedVerdict?.verdict !== "FAIL") {
+      const firstLine = displayLines.find((l) => !INLINE_PURE_HEADING_RE.test(l)) ?? displayLines[0] ?? "isolated review";
+      const isolated = formatIsolatedReviewerDigest(firstLine, { agent: worker, chainScope: opts?.chainScope })!;
+      return capDigestLine(isolated);
+    }
+    const verdictLine = continueStep && parsedVerdict?.verdict === "PASS"
       ? null
       : rawVerdictLine;
     if (verdictLine) {
@@ -1806,6 +1823,9 @@ function inlineDigestText(
         reviewer: true,
         profile: stamp,
       }).text;
+      if (unverifiedChain) {
+        return capDigestLine(formatIsolatedReviewerDigest(stamped, { agent: worker, chainScope: opts?.chainScope })!);
+      }
       if (stamped.length > INLINE_DIGEST_MAX) {
         return stamped.slice(0, INLINE_DIGEST_MAX - 1).trimEnd() + "…";
       }
@@ -8788,6 +8808,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       };
       const skip = (reason: string) => metric(`result=skipped reason=${reason} agent=${deadId} provider=${fromFam}`);
       if (!where) return skip("no-team");
+      // W1: decline automatic replacement for target-stamped reviews before creating a successor that would lose target scope.
+      if (isTargetStamp({ labels }) || isTargetStamp(me) || isTargetStamp(agent)) return skip("target-scoped-review");
       // A lead/user cancel or archive never respawns (acp.mjs already drops upstream on cancel/kill; this covers a late archive).
       if (me?.archivedAt || labels[AUTO_ARCHIVED_LABEL] === "1") return skip("archived");
       if (isWorkerBusy(me)) return skip(`revived(${me?.status})`); // someone already sent it a new prompt
@@ -9112,7 +9134,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           persistDigestedTurn(workerId, null);
           return;
         }
-        const workerDesc: InlineDigestWorker = {
+        const workerDesc: InlineDigestWorker & { chainProvenance?: unknown } = {
           id: workerId,
           title: fresh?.title ?? worker.title ?? null,
           profile: fresh?.profile ?? worker.profile ?? null,
@@ -9120,13 +9142,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           model: fresh?.model ?? worker.model ?? null,
           createdAt: fresh?.createdAt ?? worker.createdAt ?? null,
           labels,
+          ...(fresh && Object.hasOwn(fresh, "chainProvenance") ? { chainProvenance: (fresh as any).chainProvenance } : {}),
         };
         const isRev = isReviewerAgent(workerDesc);
+        const chainScope = isRev
+          ? await verifyReviewerChainScope({
+              id: workerId,
+              agent: workerDesc as any,
+              loadAgent: (ancId) => snap(paseo, ancId),
+            })
+          : null;
         const parts = isRev ? await lastReviewTurnParts(paseo, workerId, false, tid || null) : null;
         const last = parts ? parts.full : await lastAssistantText(paseo, workerId, false, false, true);
         const text = formatInlineDigest(last, workerDesc, {
           ...(parts ? { finalMessage: parts.final } : {}),
-          ...(isRev ? { includeFindings: true } : {}),
+          ...(isRev ? { includeFindings: true, chainScope } : {}),
         });
         if (!text) {
           const reason = !last.trim() ? "empty assistant text" : "suppressed by inline digest";
@@ -9135,7 +9165,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
         const continueStep = isRev ? (parseContinueSignal(parts?.final ?? "") || parseContinueSignal(last)) : null;
-        const rawVerdict = attestedVerdict({ worker: workerDesc, workerText: last });
+        const rawVerdict = attestedVerdict({ worker: workerDesc as any, workerText: last, chainScope });
         const verdict = rawVerdict && (!continueStep || entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL")
           ? rawVerdict
           : null;
@@ -11668,10 +11698,15 @@ ${detail}` : text, refs: [d.setId, ...runnerWakeRefs(d.set)] };
               const parts = await lastReviewTurnParts(paseo, worker.id, true);
               if (!parts.full) return { kind: "interrupted", raw: parts.final || "" };
               if (isInterruptedMessage(parts.full)) return { kind: "interrupted", raw: parts.full };
-              const digest = formatInlineDigest(parts.full, worker, { finalMessage: parts.final, includeFindings: true });
+              const chainScope = await verifyReviewerChainScope({
+                id: worker.id,
+                agent: worker as any,
+                loadAgent: (ancId) => snap(paseo, ancId),
+              });
+              const digest = formatInlineDigest(parts.full, worker, { finalMessage: parts.final, includeFindings: true, chainScope });
               if (!digest) return { kind: "no-work", raw: parts.full };
               const continueStep = parseContinueSignal(parts.final) || parseContinueSignal(parts.full);
-              const rawVerdict = attestedVerdict({ worker, workerText: parts.full });
+              const rawVerdict = attestedVerdict({ worker: worker as any, workerText: parts.full, chainScope });
               const verdict = rawVerdict && (!continueStep || entryVerdict({ type: "done", verdict: rawVerdict })?.verdict === "FAIL")
                 ? rawVerdict
                 : undefined;

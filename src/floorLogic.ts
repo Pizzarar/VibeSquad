@@ -13,7 +13,7 @@
 
 // @ts-expect-error The shared JS module has no declarations.
 import { familyLabel, lineageOfModel } from "../server/provider-registry.mjs";
-import { reviewVerdict } from "../server/verdict.mjs";
+import { isTargetStamp, isTargetVerdictRecord, reviewVerdict, verifyReviewerChainScopeSync } from "../server/verdict.mjs";
 // @ts-expect-error Zero-dep shared redactor has no declarations.
 import { boundHeadText, redactSecrets } from "../runner/redact-secrets.mjs";
 import {
@@ -852,11 +852,19 @@ export function indexReviewEvidence(input: { matchedWorks: readonly SchedulerWor
       if (entry.branch) push(byBranch, entry.branch, entry); else if (entry.unit) push(byUnitNoBranch, entry.unit, entry);
     }
   }
+  const membersById = new Map<string, Member["agent"]>();
+  for (const m of input.allMembers) if (m?.agent?.id) membersById.set(m.agent.id, m.agent);
+  const scopeOf = (agent: Member["agent"]) =>
+    verifyReviewerChainScopeSync({ id: agent.id, agent, knownAgents: membersById, requireProvenance: false });
   const seenRecords = new Set<string>();
   for (const [id, rec] of Object.entries(input.reviewVerdicts ?? {})) {
-    if (!rec || typeof rec.line !== "string" || !rec.line.trim() || isUxReviewProfile(rec.profile)) continue;
+    if (!rec || typeof rec.line !== "string" || !rec.line.trim() || isUxReviewProfile(rec.profile) || isTargetVerdictRecord(rec)) continue;
+    const memberAgent = membersById.get(id);
+    const scope = memberAgent ? scopeOf(memberAgent) : null;
+    if (scope?.reason === "target-scoped") continue;
     const rv = reviewVerdict(rec.line);
     if (!rv || rv.kind !== "code" || !low(rv.sha)) continue;
+    if (scope && !scope.ok && rv.verdict === "PASS") continue;
     seenRecords.add(id);
     const recAttempt = clean(rec.attempt), doneAt = reviewVerdictDoneAt(rec);
     const validAt = typeof doneAt === "number" && Number.isFinite(doneAt) && doneAt >= 0 ? doneAt : undefined;
@@ -879,7 +887,7 @@ export function indexReviewEvidence(input: { matchedWorks: readonly SchedulerWor
   }
   for (const m of input.allMembers) {
     const id = m.agent.id;
-    if (seenRecords.has(id) || attemptAgents.has(id) || !isReviewerMember(m)) continue;
+    if (seenRecords.has(id) || attemptAgents.has(id) || !isReviewerMember(m) || scopeOf(m.agent).reason === "target-scoped") continue;
     const l = (m.agent.labels ?? {}) as Record<string, string>, schedAtt = clean(l["vs.scheduler-attempt"]);
     if (schedAtt && attemptById.has(schedAtt)) continue;
     const branch = low(l["vs.review-branch"]) || low(l.branch);
@@ -895,11 +903,17 @@ export function indexReviewEvidence(input: { matchedWorks: readonly SchedulerWor
   return { byBranch, byUnitNoBranch };
 }
 
-function memberFailedReview(m: Member, reviewVerdicts?: SchedulerStatus["reviewVerdicts"]): boolean {
+function memberFailedReview(
+  m: Member,
+  reviewVerdicts?: SchedulerStatus["reviewVerdicts"],
+  membersById?: Map<string, Member["agent"]>,
+): boolean {
+  const known = membersById ?? new Map([[m.agent.id, m.agent]]);
+  if (verifyReviewerChainScopeSync({ id: m.agent.id, agent: m.agent, knownAgents: known, requireProvenance: false }).reason === "target-scoped") return false;
   if (m.agent.status === "error") return true;
   if (m.agent.status === "running") return false;
   const rec = reviewVerdicts?.[m.agent.id];
-  if (!rec || typeof rec.line !== "string" || !rec.line.trim()) return false;
+  if (!rec || typeof rec.line !== "string" || !rec.line.trim() || isTargetVerdictRecord(rec)) return false;
   return reviewVerdict(rec.line)?.verdict === "FAIL";
 }
 
@@ -1636,8 +1650,10 @@ function reviewLoopForRow(
     const branch = memberBranchOf(m);
     if (branch) branches.add(branch);
   }
+  const membersById = new Map<string, Member["agent"]>();
+  for (const m of allMembers) if (m?.agent?.id) membersById.set(m.agent.id, m.agent);
   for (const m of allMembers) {
-    if (!isReviewerMember(m) || attemptAgents.has(m.agent.id)) continue;
+    if (!isReviewerMember(m) || attemptAgents.has(m.agent.id) || verifyReviewerChainScopeSync({ id: m.agent.id, agent: m.agent, knownAgents: membersById, requireProvenance: false }).reason === "target-scoped") continue;
     const labels = m.agent.labels ?? {};
     if (attemptIds.has(clean(labels["vs.scheduler-attempt"]))) continue;
     const unit = low(labels.unit);
@@ -1646,7 +1662,7 @@ function reviewLoopForRow(
       : rowAgents.has(m.agent.id) || branches.has(memberBranchOf(m));
     if (!matches) continue;
     reviewAttempts++;
-    if (memberFailedReview(m, reviewVerdicts)) failedReviews++;
+    if (memberFailedReview(m, reviewVerdicts, membersById)) failedReviews++;
   }
 
   if (reviewAttempts < 2 && failedReviews < 1) {

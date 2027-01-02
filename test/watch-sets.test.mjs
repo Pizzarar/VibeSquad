@@ -3915,9 +3915,11 @@ for (const source of ["live log", "missed log event", "latest turn", "plan PASS"
     try {
       const ref = "rn-plan-review";
       const clock = { t: T0 };
+      const okProv = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
       const snap = {
         ...cleanSnapshot(ref),
         status: "idle", labels: { role: "worker", profile: "Review" },
+        chainProvenance: okProv,
         lastPromptAt: iso(T0 - 3_000), lastProgressAt: iso(T0 - 1_000),
       };
       const { engine, delivered } = engineFor(sb, {
@@ -4297,9 +4299,10 @@ test("idea-1126 completion ping: mixed roles keep NO VERDICT for reviewers, pre-
     const refs = ["im-1", "pl-1", "rv-pass", "rv-none", "pc-none", "uk-none"];
     const { id } = addWatch({ owner: "lead-1", items: refs.map((ref) => ({ kind: "agent", ref })) }, { home: sb.home, now: T0 });
     const { engine, clock } = engineFor(sb);
+    const okProv = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
     engine.onRunnerEvent(agentEv("im-1", "idle", { labels: { role: "worker", profile: "Implement" } }));
     engine.onRunnerEvent(agentEv("pl-1", "idle", { labels: { role: "worker", profile: "Planner - Sonnet" } }));
-    engine.onRunnerEvent(agentEv("rv-pass", "idle", { labels: { role: "worker", profile: "Review - Gemini" } }));
+    engine.onRunnerEvent(agentEv("rv-pass", "idle", { labels: { role: "worker", profile: "Review - Gemini" }, chainProvenance: okProv }));
     engine.onRunnerEvent(agentEv("rv-none", "idle", { labels: { role: "worker", profile: "Review - Sonnet" } }));
     engine.onRunnerEvent(agentEv("pc-none", "idle", { labels: { role: "worker", profile: "Pre-check - Flash" } }));
     engine.onRunnerEvent(agentEv("uk-none", "idle")); // unknown profile: fail safe
@@ -5185,10 +5188,11 @@ test("idea-3585: watch completion line skips mid-turn narration before the verdi
     const pass = "PASS 0/0/4 823839cd8..cef871aa2";
     const fullTurn = `Release files are display-only. Now check the tests.\n${pass}\nAll findings resolved.`;
     const { engine, delivered } = engineFor(sb, { clock, getAgent: cleanSnapshot, lastMessage: async () => fullTurn });
-    engine.onRunnerEvent(agentEv("rn-252", "running", { labels: { role: "worker", profile: "Review" } }));
+    const okProv = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
+    engine.onRunnerEvent(agentEv("rn-252", "running", { labels: { role: "worker", profile: "Review" }, chainProvenance: okProv }));
     addWatch({ owner: "lead-1", items: [{ kind: "agent", ref: "rn-252" }] }, { home: sb.home, now: clock.t });
     clock.t += 1000;
-    engine.onRunnerEvent(agentEv("rn-252", "idle", { labels: { role: "worker", profile: "Review" } }));
+    engine.onRunnerEvent(agentEv("rn-252", "idle", { labels: { role: "worker", profile: "Review" }, chainProvenance: okProv }));
     engine.onRunnerEvent({ kind: "turn_ended", agentId: "rn-252" });
     await engine.tick();
     assert.equal(delivered.length, 1);

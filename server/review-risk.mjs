@@ -1,11 +1,11 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, isCleanMerge, noopMergePairs, loadRepoRedirectRoots, loadRunWorktrees, partitionRunsByRepo, reviewScope, runLogNamesBranch, runLogShowsGitCommit, readRunActivity, MAX_BRANCH_COMMITS, UPSTREAM_MAINLINES } from "./review-writer-evidence.mjs";
+import { defaultGit, defaultGitResult, isCleanMerge, noopMergePairs, loadRepoRedirectRoots, loadRunWorktrees, partitionRunsByRepo, reviewScope, runLogNamesBranch, runLogShowsGitCommit, readRunActivity, MAX_BRANCH_COMMITS, UPSTREAM_MAINLINES } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, pairReviewVerdict, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { parseHistoryWaiverStamp } from "./review-waiver.mjs";
 import { pairReviewWriters } from "./review-rule.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
-import { parseVerdictLine } from "./verdict.mjs";
+import { isTargetStamp, parseVerdictLine } from "./verdict.mjs";
 
 /** @returns {Promise<ReturnType<typeof reviewRisk> & { base: string, tip: string, branch: string, range: string[], narrowed?: boolean, nonCode?: boolean }>} */
 export async function inspectReview(cwd, labels, expectedTip = "", { elevateOnPaths = true } = {}) {
@@ -459,7 +459,8 @@ export function reviewStamp(review, writers) {
 async function coversStampedBase(cwd, stampedBase, base) {
   if (!base || typeof stampedBase !== "string" || !/^[0-9a-f]{40,64}$/.test(stampedBase)) return false;
   if (stampedBase === base) return true;
-  return (await defaultGit(cwd, ["merge-base", "--is-ancestor", stampedBase, base])) === "";
+  const r = await defaultGitResult(cwd, ["merge-base", "--is-ancestor", stampedBase, base]);
+  return r.code === 0;
 }
 
 /**
@@ -478,6 +479,10 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   // idea-2719 / idea-3175: the hook-only, meta-protected non-code stamp (zero-commit atUpstream review) never attests a code tip.
   if (labels["vs.review-evidence"] === "non-code") {
     throw new Error("Non-code review cannot attest a code tip");
+  }
+  // W1: target-scoped reviews (including partial target stamps) never attest master/main at any stakes.
+  if (isTargetStamp(agent)) {
+    throw new Error("Target-scoped review cannot attest master/main");
   }
   const scopeLabels = { ...labels, branch: labels["vs.review-branch"] };
   const review = await inspectReview(cwd, scopeLabels, tip);
@@ -547,6 +552,7 @@ export async function verifyPairReview(cwd, tip, entries, loadAgents) {
   for (const e of entries) {
     const id = String(e?.id ?? e?.agent?.id ?? "").trim();
     if (!id || seenIds.has(id)) throw new Error("pair review requires distinct reviewer agents");
+    if (isTargetStamp(e?.agent)) throw new Error("Target-scoped review cannot attest pair review");
     seenIds.add(id);
   }
   const firstLabels = entries[0].agent?.labels ?? {};
@@ -571,7 +577,8 @@ export async function verifyPairReview(cwd, tip, entries, loadAgents) {
     const labels = agent?.labels ?? {};
     if (reviewed !== tip || labels["vs.review-tip"] !== tip || labels["vs.review-base"] !== review.base ||
         labels["vs.review-branch"] !== review.branch || REVIEW_RANGE_LABEL_KEYS.some(key => labels[key]) ||
-        labels["vs.review-evidence"] === "delta" || labels["vs.review-evidence"] === "non-code") {
+        labels["vs.review-evidence"] === "delta" || labels["vs.review-evidence"] === "non-code" ||
+        isTargetStamp(agent)) {
       throw new Error("pair review requires full-range review of this exact tip by every reviewer");
     }
     if (review.elevated && labels.stakes !== review.stakes) {

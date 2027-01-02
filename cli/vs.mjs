@@ -44,7 +44,7 @@ import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof,
 import { historyWaiverAudited, waiverAudited } from "../server/review-waiver.mjs";
 import { canonicalOverrideLane, formatReviewOverrideAuth, formatReviewOverrideWindowAuth, resolveOverrideUntil } from "../server/route-override.mjs";
 import { verifyPairReview, verifyReview } from "../server/review-risk.mjs";
-import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTurnText } from "../server/verdict.mjs";
+import { CROSS_LABEL, evaluateVerdictGate, GATE_EXIT, parseCrossStamp, reviewTurnText, verifyReviewerChainScope } from "../server/verdict.mjs";
 import { reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
@@ -3432,17 +3432,59 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
   const fetchOne = async (targetId) => ctx.withBackend({ id: targetId }, async (b) => {
     // idea-1101 L2: a reviewer cut by a quota wall mid-run was resumed as another agent (labels.respawnedAs): its verdict is the
     // successor's. Follow the chain (bounded); the successor passes the same reviewer + hash checks as any other.
+    // W1 H1: verify the full replacement history via the shared chain-scope verifier so scoped, incomplete, or ambiguous
+    // histories can never attest ordinary approval.
+    const loadAgent = async (aid) => {
+      const r = await (b.fetchAgent ?? b.getAgent).call(b, aid);
+      return r?.agent ?? r;
+    };
     let cur = targetId;
-    let rec = await (b.fetchAgent ?? b.getAgent).call(b, cur);
+    let curAgent = await loadAgent(cur);
+    const forwardVisited = new Set([cur]);
+    const forwardNodes = [{ id: cur, agent: curAgent }];
+    const knownAgents = new Map();
+    if (curAgent && typeof curAgent === "object") knownAgents.set(cur, curAgent);
+    let forwardScopeError = null;
     for (let hop = 0; hop < 3; hop++) {
-      const next = String((rec?.agent ?? rec)?.labels?.respawnedAs ?? "").trim();
-      if (!next || next === cur) break;
+      const rawNext = curAgent?.labels?.respawnedAs;
+      if (rawNext == null || rawNext === "") break;
+      if (typeof rawNext !== "string" || !rawNext.trim()) {
+        forwardScopeError = { ok: false, reason: "ambiguous", detail: `malformed respawnedAs label on ${cur}` };
+        break;
+      }
+      const next = rawNext.trim();
+      if (next === cur || forwardVisited.has(next)) {
+        forwardScopeError = { ok: false, reason: "ambiguous", detail: `respawnedAs cycle at ${next}` };
+        break;
+      }
+      forwardVisited.add(next);
       err(`vs verdict: ${cur} was resumed as ${next} (respawnedAs); reading ${next}\n`);
+      const prev = cur;
       cur = next;
-      rec = await (b.fetchAgent ?? b.getAgent).call(b, cur);
+      curAgent = await loadAgent(cur);
+      forwardNodes.push({ id: cur, agent: curAgent });
+      if (curAgent && typeof curAgent === "object") knownAgents.set(cur, curAgent);
+      if (!curAgent || typeof curAgent !== "object") {
+        if (!forwardScopeError) forwardScopeError = { ok: false, reason: "incomplete", detail: `missing respawnedAs successor ${cur}` };
+        break;
+      }
+      if (String(curAgent?.labels?.respawnOf ?? "").trim() !== prev && !forwardScopeError) {
+        forwardScopeError = { ok: false, reason: "ambiguous", detail: `uncorroborated respawnedAs link (${prev} -> ${cur})` };
+      }
     }
+    if (!forwardScopeError && curAgent?.labels?.respawnedAs != null && curAgent.labels.respawnedAs !== "") {
+      forwardScopeError = { ok: false, reason: "incomplete", detail: `respawnedAs chain exceeds 3 hops at ${cur}` };
+    }
+    const verified = await verifyReviewerChainScope({
+      id: cur,
+      agent: curAgent,
+      loadAgent,
+      knownAgents,
+      extraRoots: forwardNodes,
+    });
+    const chainScope = verified.ok && forwardScopeError ? forwardScopeError : verified;
     const tl = await (b.fetchAgentTimeline ?? b.getAgentTimeline).call(b, cur, { direction: "tail", projection: "projected" }); // no limit (as the digest path): a long tool tail must not hide the verdict message
-    return { agent: rec?.agent ?? rec, lastMessage: reviewTurnText(tl) ?? "", readId: cur };
+    return { agent: curAgent, lastMessage: reviewTurnText(tl) ?? "", readId: cur, chainScope };
   });
   if (ids.length >= 2) {
     const tip = revParse(branch, cwd);
@@ -3463,8 +3505,8 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     if (new Set(readIds).size !== readIds.length) {
       return finishPair(GATE_EXIT.notReviewer, "pair review requires distinct reviewer agents");
     }
-    const results = fetched.map(({ agent, lastMessage, readId }) =>
-      evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch }),
+    const results = fetched.map(({ agent, lastMessage, readId, chainScope }) =>
+      evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch, chainScope }),
     );
     const failed = results.find((r) => r.code === GATE_EXIT.fail);
     if (failed) return finishPair(GATE_EXIT.fail, failed.reason, { results });
@@ -3496,7 +3538,7 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     }
     return finishPair(GATE_EXIT.pass, `PASS (pair: ${pair.reviewers.join("+")}) on ${branch} tip ${tip.slice(0, 12)}`, { pair, results });
   }
-  const { agent, lastMessage, readId } = await fetchOne(id);
+  const { agent, lastMessage, readId, chainScope } = await fetchOne(id);
   const tip = plan ? "" : revParse(branch, cwd);
   const planSha = plan ? planDigest(path.resolve(cwd, plan)) : undefined;
   // idea-2834: a review of an earlier commit still covers the tip after a fast-forward or a clean upstream merge, by the same
@@ -3521,7 +3563,7 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     const equivalent = reviewPatchEquivalent({ reviewed, candidate: tip, base, upstream, cwd });
     return equivalent.ok ? equivalent : { ...direct, reason: `${direct.reason}; ${equivalent.reason}` };
   };
-  const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch, planSha, covers });
+  const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch, planSha, covers, chainScope });
   const finish = (code, reason) => {
     const ok = code === GATE_EXIT.pass;
     if (flags.json) {

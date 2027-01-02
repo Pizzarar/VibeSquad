@@ -22,7 +22,7 @@ import { sharedRunnerBackend, isRunnerId, listRunnerAgents, readRunnerCwd, readR
 import { readDiscovery, runnerHome } from "./backend/runner-client.mjs";
 import { bootingHolder } from "../runner/lock.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
-import { attestedVerdict, digestVerdictText, isReviewerAgent, reviewTurnText, VERDICT_WRITER_CAPABILITY } from "./verdict.mjs";
+import { attestedVerdict, digestVerdictText, formatIsolatedReviewerDigest, isReviewerAgent, isTargetStamp, reviewTurnText, VERDICT_WRITER_CAPABILITY, verifyReviewerChainScope } from "./verdict.mjs";
 import { drainedLogRefusal, isDrainedFeedback } from "./restart-coord.mjs";
 import { abortRestartRequest, createRestartRequest, formatRequestStatus, readRestartRequest, syncRepoRoot } from "./restart-request.mjs";
 import { isHubLane } from "./lane-pure.mjs";
@@ -680,8 +680,22 @@ export async function digestLogRecord(caller, type, text, backend) {
     // spawn-time `vs.model` label is only the fallback for a record that carries no model.
     const actualModel = [worker?.model, worker?.labels?.["vs.model"], worker?.labels?.model].map((v) => String(v ?? "").trim()).find(Boolean) ?? "";
     const stamp = profile && actualModel ? `${profile} · ${actualModel}` : profile;
+    const chainScope = reviewer
+      ? await verifyReviewerChainScope({
+          id: worker?.id ?? id,
+          agent: worker,
+          loadAgent: async (ancId) => {
+            const r = await (b.fetchAgent ?? b.getAgent).call(b, ancId);
+            return r?.agent ?? r;
+          },
+        })
+      : { ok: true, reason: "ordinary" };
+    const verdict = attestedVerdict({ worker: { ...worker, id: worker?.id ?? id }, workerText, chainScope });
     const out = digestVerdictText({ workerText, digestText: text, reviewer, profile: stamp }).text;
-    const verdict = attestedVerdict({ worker: { ...worker, id: worker?.id ?? id }, workerText });
+    const isolatedText = reviewer ? formatIsolatedReviewerDigest(verdict ? out : text, { agent: worker, chainScope }) : null;
+    if (isolatedText) {
+      return { text: isolatedText, verdict, isolated: !verdict };
+    }
     return { text: out, verdict };
   } catch (err) {
     const why = unreadableCause(err);
@@ -1122,7 +1136,7 @@ async function handleLog(req, res, opts = {}) {
         verdict: rec.verdict,
         refs: who.refs,
         plan, // idea-454: validated + auto-filled in appendVsLogEntry (handoff/done only)
-        pass: pass === true,
+        pass: rec.isolated ? false : pass === true,
         summary,
         decides,
         do: leanDo,
@@ -2067,7 +2081,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
           verdict: rec.verdict,
           refs: who.refs,
           plan: body.plan, // idea-454: validated + auto-filled in appendVsLogEntry (handoff/done only)
-          pass: body.pass === true,
+          pass: rec.isolated ? false : body.pass === true,
           summary: body.summary,
           decides: body.decides,
           do: body.do,

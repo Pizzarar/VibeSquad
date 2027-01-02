@@ -391,9 +391,10 @@ test("idea-2804: digest reads only final-turn assistant rows and refetches a cut
   const assistant = text => ({ item: { type: "assistant_message", text } });
   const prompt = { item: { type: "user_message", text: fail } };
   const tool = { item: { type: "tool_call", text: fail } };
+  const cleanProv = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
   const digest = (entries, profile = "Review", truncated = false) =>
     digestLogRecord({ digest: true, digestFor: "rn-split" }, "done", "PASS: checked", {
-      fetchAgent: async () => ({ labels: { profile } }),
+      fetchAgent: async () => ({ labels: { profile }, chainProvenance: cleanProv }),
       fetchAgentTimeline: async (_id, { limit }) => ({
         entries: limit ? entries.slice(-limit) : entries,
         hasOlder: truncated || entries.length > limit,
@@ -710,9 +711,10 @@ test("vs verdict (idea-177 L1): a verdict message buried under a long tool tail 
   git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "c1");
   const tip = git("rev-parse", "HEAD");
   const tail = Array.from({ length: 120 }, (_, i) => ({ item: { type: "tool_call", name: `t${i}` } }));
+  const cleanProv = { createdRespawnOf: null, respawnOfMalformed: false, respawnOfMutated: false, createdRespawnedAs: false, respawnedAsMutated: false, targetStampSeen: false };
   const mk = (msg) => ({
     withBackend: (_o, fn) => fn({
-      fetchAgent: async () => ({ agent: { id: "rn-r", title: "Review", labels: { profile: "Review - Gemini" } } }),
+      fetchAgent: async () => ({ agent: { id: "rn-r", title: "Review", labels: { profile: "Review - Gemini" }, chainProvenance: cleanProv } }),
       // honours `limit` like the real backend: only the newest N entries
       fetchAgentTimeline: async (_id, opts = {}) => {
         const all = Array.isArray(msg) ? msg : [...(msg ? [{ item: { type: "assistant_message", text: msg } }] : []), ...tail];

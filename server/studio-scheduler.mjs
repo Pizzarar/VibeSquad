@@ -1,7 +1,7 @@
 import { requireWake, wakeFields, withExactWakeOrigins } from "./wake-origin.mjs";
 import { wakeRecord } from "../runner/wake-record.mjs";
 import { execFileSync } from "node:child_process";
-import { entryVerdict, evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "./verdict.mjs";
+import { entryVerdict, evaluateVerdictGate, GATE_EXIT, isTargetVerdictRecord, reviewTurnText } from "./verdict.mjs";
 import { repoRoot, resolveInRepo } from "./push-guard.mjs";
 import { briefRefOk, laneWorkingDir, resolveProjectPath } from "./brief-path.mjs";
 import { inspectReview, verifyReview } from "./review-risk.mjs";
@@ -1086,7 +1086,7 @@ function processVerdictLine(rawLine, verdicts) {
   let entry;
   try { entry = JSON.parse(rawLine); } catch { return; }
   const rv = entryVerdict(entry);
-  if (!rv) return;
+  if (!rv || isTargetVerdictRecord(rv) || isTargetVerdictRecord(entry.verdict)) return;
   const reviewer = rv.reviewer.trim();
   if (!reviewer) return;
   const v = rv.v;

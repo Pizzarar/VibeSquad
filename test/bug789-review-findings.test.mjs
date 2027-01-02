@@ -82,7 +82,19 @@ const REV_DESC = {
   labels: { role: "worker", profile: "Review", "vs.model": "gemini-4-pro" },
 };
 
-function makeFakeBackend({ reviewerId, reviewerText, reviewerLabels = {}, leadId = "lead-1" } = {}) {
+function runnerChainProvenance(labels = {}) {
+  const raw = typeof labels?.respawnOf === "string" ? labels.respawnOf.trim() : "";
+  return {
+    createdRespawnOf: raw || null,
+    respawnOfMalformed: false,
+    respawnOfMutated: false,
+    createdRespawnedAs: false,
+    respawnedAsMutated: false,
+    targetStampSeen: false,
+  };
+}
+
+function makeFakeBackend({ reviewerId, reviewerText, reviewerLabels = {}, reviewerChainProvenance, omitReviewerProvenance = false, leadId = "lead-1" } = {}) {
   const agents = new Map();
   const timelines = new Map();
   const sends = [];
@@ -108,6 +120,15 @@ function makeFakeBackend({ reviewerId, reviewerText, reviewerLabels = {}, leadId
     labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", profile: "Lead" },
     createdAt: new Date(Date.now() - 60_000).toISOString(),
   });
+  const fullReviewerLabels = {
+    team: "vibesquad",
+    lane: "bug-chaser",
+    role: "worker",
+    job: "review",
+    profile: "Review",
+    "vs.model": "gemini-4-pro",
+    ...reviewerLabels,
+  };
   addAgent({
     id: reviewerId, wakeVersion: 1, wakeOrigins: [],
     title: "Bug789 · review changes",
@@ -116,15 +137,8 @@ function makeFakeBackend({ reviewerId, reviewerText, reviewerLabels = {}, leadId
     provider: "antigravity-cli",
     model: "gemini-4-pro",
     archivedAt: null,
-    labels: {
-      team: "vibesquad",
-      lane: "bug-chaser",
-      role: "worker",
-      job: "review",
-      profile: "Review",
-      "vs.model": "gemini-4-pro",
-      ...reviewerLabels,
-    },
+    labels: fullReviewerLabels,
+    ...(!omitReviewerProvenance ? { chainProvenance: reviewerChainProvenance ?? runnerChainProvenance(fullReviewerLabels) } : {}),
     createdAt: new Date(Date.now() - 30_000).toISOString(),
   });
   push(reviewerId, { type: "user_message", text: "Review the branch." });
@@ -1190,3 +1204,28 @@ for (const path of ["done sweep", "digest sweep", "ad hoc", "mixed", "missing", 
     } finally { host.dispose(); }
   });
 }
+
+test("Hub1395 M1 negative control: reviewer without chainProvenance fails closed (UNVERIFIED, no attestation, no Mediums card)", async () => {
+  clearTeamLog();
+  const revId = "rn-rev-m1-noprov";
+  const tip = "d34db33f00000000000000000000000000000001";
+  const beforeCards = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums" && c.text.includes(revId)).length;
+  const f = makeFakeBackend({
+    reviewerId: revId,
+    reviewerText: `PASS 0/1/0 ${tip}\nM1: server/x.mjs:10 minor issue`,
+    reviewerLabels: { "vs.review-tip": tip, "vs.review-branch": "bug-m1-noprov" },
+    omitReviewerProvenance: true,
+  });
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20, log: () => {} });
+  try {
+    await host.emit("agent.turn_ended", { agent: await f.backend.getAgent(revId), turnId: "1", outcome: { kind: "completed" } });
+    const done = readTeamLog().filter((e) => e.type === "done" && (e.refs ?? []).includes(revId));
+    assert.equal(done.length, 1);
+    assert.match(done[0].text, /^UNVERIFIED \(unverified reviewer chain - incomplete\): PASS 0\/1\/0 /);
+    assert.equal(done[0].verdict, undefined, "unverified reviewer PASS must stay unattested");
+    const afterCards = readInboxCards(VS_HOME).filter((c) => c.source === "review-mediums" && c.text.includes(revId)).length;
+    assert.equal(afterCards, beforeCards, "unverified reviewer PASS must not file a Mediums inbox card");
+  } finally {
+    host.dispose();
+  }
+});

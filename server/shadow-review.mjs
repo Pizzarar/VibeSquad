@@ -14,7 +14,8 @@ import { canonicalFamily, registryRow } from "./provider-registry.mjs";
 import { eligibleReviewersForWriter } from "./review-eligibility.mjs";
 import { defaultGit, MAX_RUN_LOG_BYTES, reviewScope, sameRepoAsRuns } from "./review-writer-evidence.mjs";
 import { STAKES_VALUES } from "./stakes-ladder.mjs";
-import { isReviewerAgent, reviewVerdict } from "./verdict.mjs";
+import { isReviewerAgent, isTargetStamp, reviewVerdict, verifyReviewerChainScope } from "./verdict.mjs";
+import { feedFoldLine, finishFold, newFoldState } from "./backend/runner-backend.mjs";
 
 const fullSha = s => typeof s === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(s);
 const countsOf = ({ high, medium, low }) => ({ high, medium, low });
@@ -23,15 +24,56 @@ const countsOf = ({ high, medium, low }) => ({ high, medium, low });
 // Join to the original review turn, never the latest response on a reused run.
 async function evidence(home, row, git) {
   if (!fullSha(row.tip) || !/^rn-[a-zA-Z0-9_-]{1,61}$/.test(row.reviewerId)) return;
+  const runnerDir = join(home, "runner");
+  const foldedCache = new Map();
+  const loadRunnerAgent = async (ancId) => {
+    if (!/^rn-[a-zA-Z0-9_-]{1,61}$/.test(String(ancId ?? ""))) return null;
+    if (foldedCache.has(ancId)) return foldedCache.get(ancId);
+    for (const d of ["agents", "agents-archive"]) {
+      const f = join(runnerDir, d, ancId + ".jsonl");
+      try {
+        if ((await stat(f)).size > MAX_RUN_LOG_BYTES) { foldedCache.set(ancId, null); return null; }
+        const raw = await readFile(f, "utf8");
+        const st = newFoldState();
+        for (const line of raw.split("\n")) {
+          if (!line) continue;
+          feedFoldLine(st, line);
+          if (st.invalidLine) break;
+        }
+        const folded = st.invalidLine ? null : finishFold(ancId, st, runnerDir, process.env, null);
+        foldedCache.set(ancId, folded ?? null);
+        return folded ?? null;
+      } catch (err) {
+        if (err?.code === "ENOENT") continue;
+        foldedCache.set(ancId, null);
+        return null;
+      }
+    }
+    foldedCache.set(ancId, null);
+    return null;
+  };
   for (const dir of ["agents", "agents-archive"]) {
-    const file = join(home, "runner", dir, row.reviewerId + ".jsonl");
+    const file = join(runnerDir, dir, row.reviewerId + ".jsonl");
     try {
       if ((await stat(file)).size > MAX_RUN_LOG_BYTES) return;
-      const lines = (await readFile(file, "utf8")).trim().split("\n");
+      const raw = await readFile(file, "utf8");
+      const lines = raw.trim().split("\n");
+      const fold = newFoldState();
+      for (const line of lines) {
+        if (!line) continue;
+        feedFoldLine(fold, line);
+        if (fold.invalidLine) return;
+      }
+      const foldedAgent = finishFold(row.reviewerId, fold, runnerDir, process.env, null);
+      if (!foldedAgent) return;
+      foldedCache.set(row.reviewerId, foldedAgent);
+      const chainScope = await verifyReviewerChainScope({ id: row.reviewerId, agent: foldedAgent, loadAgent: loadRunnerAgent });
+      if (!chainScope.ok) return;
       const created = JSON.parse(lines[0]);
       const labels = created.meta?.labels ?? {};
       if (created.type !== "created" || !isAbsolute(created.cwd) || !isReviewerAgent(created.meta) ||
-          labels["vs.shadow-trial"] || (labels["vs.review-tip"] && labels["vs.review-tip"] !== row.tip)) return;
+          labels["vs.shadow-trial"] || isTargetStamp({ labels }) ||
+          (labels["vs.review-tip"] && labels["vs.review-tip"] !== row.tip)) return;
       let model = created.model, output = "", previous = 0;
       for (const line of lines.slice(1)) {
         const event = JSON.parse(line);

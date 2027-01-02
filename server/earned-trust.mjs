@@ -10,7 +10,8 @@ import { readInboxCards } from "./inbox.mjs";
 import { classifyRisk, STAKES_VALUES } from "./risk-classifier.mjs";
 import { branchWriterRuns, familyModelKeyOf, reviewBranchesOf, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS } from "./review-writer.mjs";
 import { clearConfigWarning, recordConfigWarning } from "./user-settings.mjs";
-import { entryVerdict, isDocsTarget, isReviewerAgent, parseVerdictLine, reviewVerdict } from "./verdict.mjs";
+import { entryVerdict, isDocsTarget, isReviewerAgent, isTargetStamp, isTargetVerdictRecord, parseVerdictLine, reviewVerdict, verifyReviewerChainScopeSync } from "./verdict.mjs";
+import { feedFoldLine, finishFold, newFoldState } from "./backend/runner-backend.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 
 const threshold = 10;
@@ -123,6 +124,34 @@ function created(file, buffer) {
 function collectUnits(home) {
   const seen = new Set(), units = new Map();
   const buffer = Buffer.allocUnsafe(2 ** 20);
+  const runnerDir = join(home, "runner");
+  const foldedCache = new Map();
+  const loadRunnerAgent = (ancId) => {
+    if (!/^rn-[\w-]+$/.test(String(ancId ?? ""))) return null;
+    if (foldedCache.has(ancId)) return foldedCache.get(ancId);
+    for (const sub of ["agents", "agents-archive"]) {
+      const f = join(runnerDir, sub, `${ancId}.jsonl`);
+      let raw;
+      try {
+        raw = readFileSync(f, "utf8");
+      } catch (err) {
+        if (err?.code === "ENOENT") continue;
+        foldedCache.set(ancId, null);
+        return null;
+      }
+      const st = newFoldState();
+      for (const line of raw.split("\n")) {
+        if (!line) continue;
+        feedFoldLine(st, line);
+        if (st.invalidLine) break;
+      }
+      const folded = st.invalidLine ? null : finishFold(ancId, st, runnerDir, process.env, null);
+      foldedCache.set(ancId, folded ?? null);
+      return folded ?? null;
+    }
+    foldedCache.set(ancId, null);
+    return null;
+  };
   for (const sub of ["agents", "agents-archive"]) {
     const dir = join(home, "runner", sub);
     const names = sub === "agents" ? readdirSync(dir) : optional(() => readdirSync(dir), []);
@@ -134,13 +163,20 @@ function collectUnits(home) {
       seen.add(name);
       const { meta = {}, provider, model, cwd, ts } = opening.event;
       const { labels = {} } = meta;
-      if (labels["vs.shadow-trial"] || labels["vs.shadow"] || labels.shadow || labels.digestFor) continue;
+      if (labels["vs.shadow-trial"] || labels["vs.shadow"] || labels.shadow || labels.digestFor || isTargetStamp({ labels })) continue;
       const agent = { ...meta, labels, provider, model: meta.model ?? model, cwd, id: name.slice(0, -6), file, at: iso(ts) };
       const team = meta.team || labels.team, lane = meta.lane || labels.lane;
       const review = isReviewerAgent(agent);
       const stamped = labels["vs.review-branch"];
       // UX and other non-code profiles can have a Tier A stamp too.
       if (stamped && !review) continue;
+      let chainScope = null;
+      if (review) {
+        const folded = loadRunnerAgent(agent.id);
+        const scopeCheck = verifyReviewerChainScopeSync({ id: agent.id, agent: folded ?? agent, loadAgent: loadRunnerAgent });
+        if (scopeCheck.reason === "target-scoped") continue;
+        chainScope = folded ? scopeCheck : { ok: false, reason: "incomplete", detail: `unreadable reviewer log (${agent.id})` };
+      }
       const branches = reviewBranchesOf(labels, cwd);
       const branch = stamped || branches[0];
       if (!branch || (!review && !branchWriterRuns(branch, [agent]).length)) continue;
@@ -148,6 +184,7 @@ function collectUnits(home) {
       // lane conflicts. An absent or unclear verdict still counts as an attempt.
       if (review) {
         agent.notes = opening.oversized ? ["unknown-first-attempt"] : [];
+        if (chainScope && !chainScope.ok) agent.notes.push("unverified-chain");
         if (!opening.oversized) agent.reply = firstReply(agent, agent.notes);
         if (agent.reply?.kind === "non-code") continue;
       }
@@ -171,7 +208,7 @@ function attestations(home) {
     optional(() => {
       for (const event of lines(file)) {
         const att = entryVerdict(event);
-        if (!att) continue;
+        if (!att || isTargetVerdictRecord(att) || isTargetVerdictRecord(event.verdict)) continue;
         if (!result.has(att.reviewer)) result.set(att.reviewer, []);
         result.get(att.reviewer).push({ team: team.name, line: att.line });
       }
@@ -352,6 +389,7 @@ function evidence(unit, repository, attest) {
       !/^[a-z0-9-]+(?:\+[a-z0-9-]+)*$/.test(labels["vs.review-writers"] ?? ""))
     reasons.push("missing-review-stamp");
   if (REVIEW_RANGE_LABEL_KEYS.some(k => labels[k]) || labels["vs.review-evidence"] === "delta") reasons.push("partial-review");
+  if (reviews.some(r => r.notes?.includes("unverified-chain"))) reasons.push("unverified-chain");
 
   const paths = [];
   const stakesSeen = new Set();
